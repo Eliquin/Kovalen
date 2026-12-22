@@ -70,13 +70,21 @@
  * Wi-Fi, its name (both must match: a stranger's access point with the
  * same name has another gateway). Root marks the network the machine is
  * on Home (`firewall network home`); every other network is Public:
- * nothing in but what a rule for Public allows, and no pings. The profile
- * is Home only while every adapter with an address is on a Home network;
- * while the network changes, or its gateway's MAC isn't learned yet, it
- * is Public. A change is logged and audited. The net thread finds it
+ * nothing in but what a rule for Public allows, and no pings. EACH
+ * ADAPTER HAS ITS OWN PROFILE (K422): Home only while the network on it
+ * is a Home network; Public with none, while its network changes, or
+ * while its gateway's MAC isn't learned yet. What comes in is judged in
+ * the profile of the adapter it came in on; what goes out, in that of the
+ * adapter its route leaves on. Where the adapter can't be known
+ * (FIREWALL_ADAPTER_UNKNOWN: loopback, a peer with no route), the
+ * strictest of the adapters' holds - Home only while every adapter with
+ * an address is on a Home network - so it fails closed. A change is
+ * logged and audited, per adapter. The net thread finds it
  * (firewall_tick, from net.c's tick, which runs whenever an adapter
  * changes); until it has looked, a packet sees the network has changed
- * (netdev_generation) and gets Public.
+ * (netdev_generation) and gets Public. An adapter on another network than
+ * the one last seen there makes the guard forget the sources that came in
+ * on it - only on it (fwguard_forget_adapter).
  *
  * TIMED RULES end by themselves: a packet never matches an ended rule (the
  * check compares the time), and firewall_tick - on the net thread's
@@ -129,7 +137,10 @@
  *
  * LOCKING. One spinlock, a leaf: nothing is called with it held, so it can
  * be taken under inet_lock and net_lock alike. firewall_tick and the
- * changes take net_lock / inet_lock themselves, never with it held.
+ * changes take net_lock / inet_lock themselves, never with it held; so do
+ * firewall_outgoing (when it has something to decide) and
+ * firewall_explain, which look up the route's adapter (net_lock, K422) -
+ * never call them with net_lock held.
  */
 #ifndef NET_FIREWALL_H
 #define NET_FIREWALL_H
@@ -143,6 +154,11 @@
 #define FIREWALL_ICMP   NET_FW_PROTO_ICMP
 #define FIREWALL_TCP    NET_FW_PROTO_TCP
 #define FIREWALL_UDP    NET_FW_PROTO_UDP
+
+/* The adapter something came in or goes out on is its netdev index
+ * (below NET_ADAPTERS_MAX); this where none can be known - loopback, a
+ * test's packet, no route: the strictest profile (PROFILES above). */
+#define FIREWALL_ADAPTER_UNKNOWN 0xFFu
 
 /* Where the rules are kept, and the settings "domain" they belong to. */
 #define FIREWALL_STORE_PATH "/home/root/Settings/firewall.conf"
@@ -170,31 +186,35 @@
  * the first packet, with no rules: it denies. */
 void firewall_init(void);
 
-/* May a new connection / datagram of `protocol` from `source` reach
- * `port`, whose socket belongs to `app` (its installed app's name; NULL
- * or "" for a system program or no socket)? Counts the deciding rule's
- * hit. firewall_allows is the same for no app. */
-bool firewall_allows_in(uint8_t protocol, uint32_t source, uint16_t port, const char *app);
-bool firewall_allows(uint8_t protocol, uint32_t source, uint16_t port);
+/* May a new connection / datagram of `protocol` from `source`, come in on
+ * `adapter`, reach `port`, whose socket belongs to `app` (its installed
+ * app's name; NULL or "" for a system program or no socket)? Counts the
+ * deciding rule's hit. firewall_allows is the same for no app. (Every
+ * check below that takes an `adapter` judges in that adapter's profile.) */
+bool firewall_allows_in(uint32_t adapter, uint8_t protocol, uint32_t source, uint16_t port,
+                        const char *app);
+bool firewall_allows(uint32_t adapter, uint8_t protocol, uint32_t source, uint16_t port);
 /* Is `peer` a blocked address (the header: replies from it are dropped)?
  * One load, inline, while there are no such rules: the cost per packet of
  * an established flow is unchanged then. */
 extern uint32_t firewall_blocked_count; /* firewall.c's, read-only here */
-bool firewall_peer_blocked_check(uint32_t peer);
-static inline bool firewall_peer_blocked(uint32_t peer)
+bool firewall_peer_blocked_check(uint32_t adapter, uint32_t peer);
+static inline bool firewall_peer_blocked(uint32_t adapter, uint32_t peer)
 {
     if (__atomic_load_n(&firewall_blocked_count, __ATOMIC_ACQUIRE) == 0)
         return false;
-    return firewall_peer_blocked_check(peer);
+    return firewall_peer_blocked_check(adapter, peer);
 }
-/* Is a ping from `source` answered? */
-bool firewall_allows_ping(uint32_t source);
+/* Is a ping from `source`, come in on `adapter`, answered? */
+bool firewall_allows_ping(uint32_t adapter, uint32_t source);
 /* May the calling program start this (the header, "out")? `first`: a new
  * connection or a datagram to an address given with it; false for a
  * datagram on a connected socket, which only block rules can stop now
  * (its connect was checked). 0, or -EACCES (counted, audited). While no
  * rule is about what goes out and strict is off: one load, inline, no
- * call - so a datagram's cost is unchanged. */
+ * call - so a datagram's cost is unchanged. Judged in the profile of the
+ * adapter the route to `destination` leaves on (K422: looked up here,
+ * net_lock; no route: the strictest). */
 #define FIREWALL_OUT_RULES   (1u << 0)
 #define FIREWALL_OUT_STRICT  (1u << 1)
 extern uint32_t firewall_out_active;    /* firewall.c's, read-only here */
@@ -215,26 +235,27 @@ static inline int firewall_outgoing(uint8_t protocol, uint32_t destination, uint
 /* G8, for security/agents.c: would root's rules let agent `agent` reach
  * this (an allow rule about it, no block)? Nothing counted. Does any
  * allow rule name it (then it has a network, as with a grant)? */
-bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destination,
-                            uint16_t port);
+bool firewall_agent_allowed(uint32_t adapter, const char *agent, uint8_t protocol,
+                            uint32_t destination, uint16_t port);
 bool firewall_agent_has_rules(const char *agent);
 /* The same for the app named (NULL: a system program), without counting or
  * auditing - the outgoing check's core, for the tests and the benchmark. */
-bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,
-                               const char *app);
+bool firewall_outgoing_allowed(uint32_t adapter, uint8_t protocol, uint32_t destination,
+                               uint16_t port, const char *app);
 /* K420 review, for socket.c's connect: the rules' change count (any
  * rule added, removed, ended or the profile changed bumps it), and the
  * calling program's outgoing check made again without counting or
  * auditing - a connect whose check raced a change of the rules judges
  * itself again once the change scans can see it (sock_connect). */
 uint64_t firewall_generation(void);
-bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port);
+bool firewall_outgoing_still_allowed(uint32_t adapter, uint8_t protocol, uint32_t destination,
+                                     uint16_t port);
 /* K430, the same for an agent's connect: does a block rule (about the
  * agent, the calling program's app, or everyone) refuse it now? Only block rules: what its
  * grants allowed is the agents' own business (security/agents.c).
  * Nothing counted or audited; fw_lock, a leaf - inet_lock may be held. */
-bool firewall_agent_blocked(const char *agent, uint8_t protocol, uint32_t destination,
-                            uint16_t port);
+bool firewall_agent_blocked(uint32_t adapter, const char *agent, uint8_t protocol,
+                            uint32_t destination, uint16_t port);
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);
@@ -280,8 +301,11 @@ void firewall_get_report(struct net_fw_report *out);
  * Home, or forget it (profile PUBLIC); the errors of NET_FW_NETWORK_SET. */
 int  firewall_network_set(const struct net_fw_network *n, bool persist);
 size_t firewall_get_networks(struct net_fw_network *out, size_t max);
-/* The profile now (NET_FW_PROFILE_HOME / _PUBLIC). */
+/* The profile now (NET_FW_PROFILE_HOME / _PUBLIC): firewall_profile_on,
+ * `adapter`'s (K422); firewall_profile, the strictest of the adapters'
+ * (where the adapter isn't known). */
 uint32_t firewall_profile(void);
+uint32_t firewall_profile_on(uint32_t adapter);
 
 /* The firewall's clock: uptime - plus, for the tests, an offset. A test
  * starts it (offset 0), advances it (the offset grows, and firewall_tick
@@ -293,6 +317,15 @@ void firewall_test_clock_start(void);
 void firewall_test_clock_advance(uint64_t ms);
 void firewall_test_clock_stop(void);
 void firewall_test_network(const struct net_fw_network *n);
+/* K422: the networks as if they were n[0..count), n[i] on adapter
+ * adapters[i] (ascending, each below NET_ADAPTERS_MAX; named "testN").
+ * As the net thread's look: each adapter's profile from its network, and
+ * one that moved to another network makes the guard forget what came in
+ * on it. firewall_test_network(n) is n on adapter 0; (NULL) lets go of
+ * them all, and the real networks are measured against what was seen
+ * before the test. */
+void firewall_test_networks(const struct net_fw_network *n, const uint8_t *adapters,
+                            size_t count);
 /* Tests: wait (up to timeout_ms) until the firewall thread has nothing
  * left to save - a rule a test added or removed is written in the
  * background, which a test measuring the whole system's memory must not

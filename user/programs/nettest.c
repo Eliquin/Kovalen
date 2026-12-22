@@ -255,8 +255,22 @@ static void test_firewall(void)
     EXPECT(firewall_report(record, NET_FW_REPORT_SIZE_V1 - 1), -EINVAL);
     EXPECT(firewall_report((void *)KERNEL_ADDRESS, sizeof record), -EFAULT);
     EXPECT(firewall_report((void *)CODE, NET_FW_REPORT_SIZE_V1), -EFAULT);
+    EXPECT(r->reserved2, 0);
+    for (uint32_t i = 0; i < r->adapter_count && i < NET_ADAPTERS_MAX; i++)   /* K422 */
+        EXPECT(r->adapters[i].network.gateway_mac[0] | r->adapters[i].network.gateway_mac[5] |
+               (r->adapters[i].profile != NET_FW_PROFILE_HOME &&
+                r->adapters[i].profile != NET_FW_PROFILE_PUBLIC), 0);
+    EXPECT(r->adapter_count <= NET_ADAPTERS_MAX, 1);
     EXPECT(firewall_report(record, NET_FW_REPORT_SIZE_V1), 0);
     EXPECT(r->rules_written, 0);
+    /* A caller built for version 1 (K422): version 1, its rules after
+     * version 1's header. */
+    EXPECT(r->version, 1);
+    EXPECT(r->rule_offset, NET_FW_REPORT_SIZE_V1);
+    EXPECT(firewall_report(record, NET_FW_REPORT_SIZE_V1 + sizeof(struct net_fw_rule2)), 0);
+    EXPECT(r->version, 1);
+    EXPECT(r->rules_written == (r->rule_count > 0 ? 1u : 0u), 1);
+    EXPECT(r->size, NET_FW_REPORT_SIZE_V1 + r->rules_written * sizeof(struct net_fw_rule2));
     static struct net_fw_explain e;
     memset(&e, 0, sizeof e);
     e.direction = NET_FW_IN;

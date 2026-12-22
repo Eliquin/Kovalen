@@ -15,8 +15,11 @@
  *   firewall rules               every rule: id, hits, last use, end
  *   firewall explain PROTO ADDRESS[:PORT] [in|out] [app NAME] [reply]
  *                                which rule decides, and why
- *   firewall network             the network now, its profile, the Home ones
- *   firewall network home|public mark the network now Home, or forget it
+ *   firewall network             each adapter's network and profile, the
+ *                                Home ones
+ *   firewall network home|public [ADAPTER]   mark the networks now (or
+ *                                only the one on ADAPTER, "wlan0") Home,
+ *                                or forget them
  *   firewall ping on | off       answer pings on Home networks, or not
  *   firewall strict on | off     every app needs an outgoing allow rule
  *   firewall on | off            filter what comes in, or let it all in
@@ -174,6 +177,25 @@ static int rules(void)
     return 0;
 }
 
+/* K422: each adapter with a network, with its own profile ("  eth0:
+ * Home - wired, gateway ..."). Version 1 of the record (an older kernel)
+ * has only the first network: said as before. */
+static bool has_adapters(const struct net_fw_report *r)
+{
+    return r->version >= 2 && r->size >= NET_FW_REPORT_SIZE_V2;
+}
+
+static void print_adapters(const struct net_fw_report *r)
+{
+    for (uint32_t i = 0; i < r->adapter_count && i < NET_ADAPTERS_MAX; i++) {
+        const struct net_fw_adapter_profile *a = &r->adapters[i];
+        printf("  %.8s: %s - ", a->ifname[0] ? a->ifname : "?",
+               a->profile == NET_FW_PROFILE_HOME ? "Home" : "Public");
+        print_network(&a->network);
+        printf("\n");
+    }
+}
+
 static int status(void)
 {
     int err;
@@ -185,16 +207,25 @@ static int status(void)
         printf("The firewall is ON: other machines reach only what the rules allow.\n");
     else
         printf("The firewall is OFF: every port is open (block rules still hold).\n");
-    printf("Profile: %s", home ? "Home" : "Public");
-    if (r->networks_up == 0)
-        printf(" (no network)");
-    else {
-        printf(" - ");
-        print_network(&r->network);
-        if (r->networks_up > 1)
-            printf(" and %u more", r->networks_up - 1);
+    if (has_adapters(r) && r->adapter_count > 0) {
+        /* Each adapter is judged by its own network (K422). */
+        printf("Profile, each adapter by its own network:\n");
+        print_adapters(r);
+        if (r->adapter_count > 1)
+            printf("  (where the adapter can't be known: %s, the strictest)\n",
+                   home ? "Home" : "Public");
+    } else {
+        printf("Profile: %s", home ? "Home" : "Public");
+        if (r->networks_up == 0)
+            printf(" (no network)");
+        else {
+            printf(" - ");
+            print_network(&r->network);
+            if (r->networks_up > 1)
+                printf(" and %u more", r->networks_up - 1);
+        }
+        printf("\n");
     }
-    printf("\n");
     if (!home)
         printf("  A Public network gets nothing in but what a rule for Public allows, and no "
                "pings.\n  At home? As root: firewall network home\n");
@@ -437,18 +468,57 @@ static int explain(int argc, char **argv)
     return 0;
 }
 
+/* The network on adapter `name` now, as the record has it (root sees
+ * the gateway's MAC and the name): what NET_FW_NETWORK_SET marks without
+ * NET_FW_NETWORK_CURRENT. 0, or an error said here. */
+static int network_on(const char *name, struct net_fw_network *out)
+{
+    int err;
+    const struct net_fw_report *r = read_record(&err);
+    if (r == NULL)
+        return complain(err, "network");
+    if (!has_adapters(r)) {
+        printf("firewall: this kernel has one profile for every adapter (no ADAPTER)\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < r->adapter_count && i < NET_ADAPTERS_MAX; i++) {
+        const struct net_fw_adapter_profile *a = &r->adapters[i];
+        if (strncmp(a->ifname, name, sizeof a->ifname) != 0 || strlen(name) >= sizeof a->ifname)
+            continue;
+        if (a->network.flags & NET_FW_NETWORK_MAC_HIDDEN)
+            return complain(-EPERM, "network home|public");
+        if (a->network.flags & NET_FW_NETWORK_UNKNOWN) {
+            printf("firewall: the network on %s can't be known yet (no gateway, or its MAC "
+                   "address isn't learned yet: try again in a moment)\n", name);
+            return 1;
+        }
+        memset(out, 0, sizeof *out);
+        memcpy(out->gateway_mac, a->network.gateway_mac, sizeof out->gateway_mac);
+        out->ssid_len = a->network.ssid_len;
+        memcpy(out->ssid, a->network.ssid, sizeof out->ssid);
+        return 0;
+    }
+    printf("firewall: %s has no network now (see: firewall network)\n", name);
+    return 1;
+}
+
 static int network(int argc, char **argv)
 {
-    if (argc == 3) {
+    if (argc == 3 || argc == 4) {
         struct net_fw_network n;
         memset(&n, 0, sizeof n);
         n.flags = NET_FW_NETWORK_CURRENT;
+        if (argc == 4) {
+            int bad = network_on(argv[3], &n);  /* that adapter's only (K422) */
+            if (bad != 0)
+                return bad;
+        }
         if (strcmp(argv[2], "home") == 0)
             n.profile = NET_FW_PROFILE_HOME;
         else if (strcmp(argv[2], "public") == 0 || strcmp(argv[2], "forget") == 0)
             n.profile = NET_FW_PROFILE_PUBLIC;
         else {
-            printf("usage: firewall network [home | public]\n");
+            printf("usage: firewall network [home | public [ADAPTER]]\n");
             return 1;
         }
         int err = firewall_network_set(&n);
@@ -460,22 +530,26 @@ static int network(int argc, char **argv)
         if (err < 0)
             return complain(err, "network home|public");
         printf(n.profile == NET_FW_PROFILE_HOME
-               ? "This network is Home now: Home rules hold here, pings as `firewall ping` says.\n"
+               ? "This network is Home now: Home rules hold on the adapter on it, pings as "
+                 "`firewall ping` says.\n"
                : "This network is forgotten: Public (nothing in, no pings).\n");
         return 0;
     }
     if (argc != 2) {
-        printf("usage: firewall network [home | public]\n");
+        printf("usage: firewall network [home | public [ADAPTER]]\n");
         return 1;
     }
     int err;
     const struct net_fw_report *r = read_record(&err);
     if (r == NULL)
         return complain(err, "network");
-    printf("Profile: %s\n", r->profile == NET_FW_PROFILE_HOME ? "Home" : "Public");
-    if (r->networks_up == 0) {
-        printf("No network.\n");
+    if (has_adapters(r) && r->adapter_count > 0) {
+        printf("Each adapter's network and profile:\n");
+        print_adapters(r);
+    } else if (r->networks_up == 0) {
+        printf("Profile: Public\nNo network.\n");
     } else {
+        printf("Profile: %s\n", r->profile == NET_FW_PROFILE_HOME ? "Home" : "Public");
         printf("The network now: ");
         print_network(&r->network);
         printf("\n");
@@ -518,6 +592,18 @@ static int report(void)
            (unsigned long)r->profile_since_ms, (unsigned long)r->profile_changes);
     printf("networks_up=%u\nnetworks_known=%u\nnetwork_pending=%d\n", r->networks_up,
            r->networks_known, !!(r->flags & NET_FW_NETWORK_PENDING));
+    /* K422: each adapter's own profile (version 2). */
+    if (has_adapters(r)) {
+        printf("adapters=%u\n", r->adapter_count);
+        for (uint32_t i = 0; i < r->adapter_count && i < NET_ADAPTERS_MAX; i++) {
+            const struct net_fw_adapter_profile *a = &r->adapters[i];
+            printf("adapter.%u.name=%.8s\nadapter.%u.index=%u\nadapter.%u.profile=%s\n"
+                   "adapter.%u.profile_since_ms=%lu\nadapter.%u.wireless=%d\n", i, a->ifname,
+                   i, a->adapter, i, a->profile == NET_FW_PROFILE_HOME ? "home" : "public", i,
+                   (unsigned long)a->profile_since_ms, i,
+                   !!(a->network.flags & NET_FW_NETWORK_WIRELESS));
+        }
+    }
     if (r->networks_up > 0) {
         printf("network.wireless=%d\nnetwork.gateway=",
                !!(r->network.flags & NET_FW_NETWORK_WIRELESS));

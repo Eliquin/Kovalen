@@ -41,7 +41,7 @@ static void allows(void *arg, uint64_t n)
 {
     (void)arg;
     for (uint64_t i = 0; i < n; i++)
-        (void)firewall_allows(FIREWALL_TCP, BENCH_PEER, 9);
+        (void)firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, BENCH_PEER, 9);
 }
 
 static void udp_connect(void *arg, uint64_t n)
@@ -55,14 +55,14 @@ static void peer_blocked(void *arg, uint64_t n)
 {
     (void)arg;
     for (uint64_t i = 0; i < n; i++)
-        (void)firewall_peer_blocked(BENCH_PEER);
+        (void)firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, BENCH_PEER);
 }
 
 static void outgoing_app(void *arg, uint64_t n)
 {
     (void)arg;
     for (uint64_t i = 0; i < n; i++)
-        (void)firewall_outgoing_allowed(FIREWALL_TCP, BENCH_PEER, 81, "benchapp");
+        (void)firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, BENCH_PEER, 81, "benchapp");
 }
 
 static void settle(void *arg, uint64_t n)
@@ -138,7 +138,7 @@ static void bench_g7b(struct kbench_context *kb)
 
 KBENCH(net_fw)
 {
-    if (firewall_allows(FIREWALL_TCP, BENCH_PEER, 9)) {
+    if (firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, BENCH_PEER, 9)) {
         kbench_fail(kb, "the firewall lets TCP port 9 in: the walk can't be measured");
         return;
     }

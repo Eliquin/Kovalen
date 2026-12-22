@@ -25,6 +25,7 @@
 #define NET_INET_H
 
 #include "net/netlog.h"
+#include "net/firewall.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -70,6 +71,13 @@ int  ip_send(uint32_t source, uint32_t destination, uint8_t protocol,
 /* For a socket: which of our addresses talks to `destination`, and the
  * largest IP packet that goes there unfragmented. 0 or an error. */
 int  ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu);
+/* The same, and in *adapter the adapter the route goes out on (its
+ * netdev index), or FIREWALL_ADAPTER_UNKNOWN for none (loopback): the
+ * firewall judges what goes out by that adapter's profile (K422). */
+int  ip_route_on(uint32_t destination, uint32_t *source, uint32_t *mtu, uint32_t *adapter);
+/* Only the adapter (FIREWALL_ADAPTER_UNKNOWN: loopback, or no route).
+ * Takes net_lock: never with fw_lock held. */
+uint32_t ip_route_adapter(uint32_t destination);
 /* Is `address` this machine (127.x.x.x, or an adapter's address)? */
 bool ip_is_local(uint32_t address);
 /* Is `address` one to many: 255.255.255.255, an adapter's network's
@@ -88,7 +96,9 @@ uint16_t inet_checksum(uint32_t source, uint32_t destination, uint8_t protocol,
 void icmp_send_unreachable(const uint8_t *ip, size_t length, uint8_t code);
 
 /* Deliver a whole IPv4 packet as if it had arrived (loopback, tests):
- * checks it, then hands it to UDP/TCP/ICMP. No locks held. */
+ * checks it, then hands it to UDP/TCP/ICMP. No locks held. It arrived on
+ * no adapter (FIREWALL_ADAPTER_UNKNOWN) - unless a test put the test
+ * link's networks behind pretend adapters (ip_set_test_adapters). */
 void ip_input_packet(const uint8_t *ip, size_t length);
 
 /* Wake the inet thread; tcp_timer_hint: only if it would sleep past
@@ -113,6 +123,13 @@ void     ip_reassembly_flush(void);
  * not call back into the stack (inet_lock may be held): it queues. */
 typedef void (*ip_tap_t)(const uint8_t *ip, size_t length);
 void ip_set_test_tap(ip_tap_t tap, uint32_t mtu);
+/* K422's tests: the test link's two networks behind two pretend adapters
+ * - 198.51.100.0/24 behind `net_a`, 192.0.2.0/24 behind `net_b` (indexes
+ * below NET_ADAPTERS_MAX, or FIREWALL_ADAPTER_UNKNOWN, the default). A
+ * packet the test delivers (ip_input_packet) from a machine on one of
+ * them arrived on its adapter, and what is sent to one goes out on it.
+ * Back to unknown when the tap is taken away. */
+void ip_set_test_adapters(uint32_t net_a, uint32_t net_b);
 #define TEST_NET_A          NET_IPV4(198, 51, 100, 1)
 #define TEST_NET_B          NET_IPV4(192, 0, 2, 2)
 
@@ -273,6 +290,11 @@ struct sock {
      * block rule about the agent added later ends this connection
      * (firewall.c end_blocked_connections). */
     char     out_agent[NET_FW_APP_NAME_MAX];
+    /* K422: the adapter a TCP connection runs on, for the firewall's
+     * profile when a rule change ends connections: a listener's child,
+     * the one its SYN came in on; one started here, the one its route
+     * went out on (FIREWALL_ADAPTER_UNKNOWN: loopback, or not known). */
+    uint8_t  fw_adapter;
     /* Whose it is, for the connection log (netlog.h; G7). */
     struct netlog_tag log;
     struct tcp_conn tcp;
@@ -349,8 +371,10 @@ extern struct list_node sock_table;
 
 /* ------------------------------------------------------------- udp.c -- */
 
-void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t ip_length,
-               const uint8_t *udp, size_t length);
+/* `adapter`: the one it arrived on (netdev index; FIREWALL_ADAPTER_UNKNOWN
+ * for loopback and tests): the firewall's profile is that adapter's. */
+void udp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *ip,
+               size_t ip_length, const uint8_t *udp, size_t length);
 void udp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, int error);
 long udp_send(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
@@ -363,7 +387,8 @@ void udp_datagram_free(struct sock *s, struct udp_datagram *d);    /* read or dr
 
 /* ------------------------------------------------------ tcp.c, tcp_out.c -- */
 
-void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length);
+void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *tcp,
+               size_t length);                 /* adapter: as udp_input's */
 void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, uint32_t sequence, int error, uint32_t mtu);
 /* The timers, about every 10 ms (the inet thread); returns when the next

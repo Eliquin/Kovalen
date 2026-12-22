@@ -115,6 +115,9 @@ static void put_ip_header(uint8_t *ip, uint32_t source, uint32_t destination,
 
 static ip_tap_t test_tap;
 static uint32_t test_mtu;
+/* K422: the adapters the test link's two networks pretend to be behind
+ * (ip_set_test_adapters): [0] 198.51.100.0/24, [1] 192.0.2.0/24. */
+static uint32_t test_adapter[2] = { FIREWALL_ADAPTER_UNKNOWN, FIREWALL_ADAPTER_UNKNOWN };
 
 static bool is_test_net(uint32_t a)
 {
@@ -125,7 +128,26 @@ static bool is_test_net(uint32_t a)
 void ip_set_test_tap(ip_tap_t tap, uint32_t mtu)
 {
     test_mtu = mtu;
+    if (tap == NULL)
+        ip_set_test_adapters(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_ADAPTER_UNKNOWN);
     __atomic_store_n(&test_tap, tap, __ATOMIC_RELEASE);
+}
+
+void ip_set_test_adapters(uint32_t net_a, uint32_t net_b)
+{
+    __atomic_store_n(&test_adapter[0], net_a < NET_ADAPTERS_MAX ? net_a
+                                                                : FIREWALL_ADAPTER_UNKNOWN,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&test_adapter[1], net_b < NET_ADAPTERS_MAX ? net_b
+                                                                : FIREWALL_ADAPTER_UNKNOWN,
+                     __ATOMIC_RELEASE);
+}
+
+/* The pretend adapter of a machine on the test link (tap on). */
+static uint32_t test_adapter_of(uint32_t address)
+{
+    bool net_a = (address & 0xFFFFFF00u) == (TEST_NET_A & 0xFFFFFF00u);
+    return __atomic_load_n(&test_adapter[net_a ? 0 : 1], __ATOMIC_ACQUIRE);
 }
 
 bool ip_is_local(uint32_t address)
@@ -151,8 +173,9 @@ bool ip_is_broadcast(uint32_t address)
     return false;
 }
 
-int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
+int ip_route_on(uint32_t destination, uint32_t *source, uint32_t *mtu, uint32_t *adapter)
 {
+    *adapter = FIREWALL_ADAPTER_UNKNOWN;
     if (destination == 0 || destination == IPV4_BROADCAST || (destination >> 28) >= 0xE)
         return -ENETUNREACH;
     if (ip_is_local(destination)) {
@@ -164,6 +187,7 @@ int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
         *source = (destination & 0xFFFFFF00u) == (TEST_NET_A & 0xFFFFFF00u) ? TEST_NET_B
                                                                              : TEST_NET_A;
         *mtu = test_mtu;
+        *adapter = test_adapter_of(destination);
         return 0;
     }
     uint64_t flags = spin_lock_irqsave(&net_lock);
@@ -173,9 +197,24 @@ int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
     if (err == 0) {
         *source = dev->ip.address;
         *mtu = ETHERNET_MTU;
+        *adapter = dev->index < NET_ADAPTERS_MAX ? dev->index : FIREWALL_ADAPTER_UNKNOWN;
     }
     spin_unlock_irqrestore(&net_lock, flags);
     return err;
+}
+
+int ip_route(uint32_t destination, uint32_t *source, uint32_t *mtu)
+{
+    uint32_t adapter;
+    return ip_route_on(destination, source, mtu, &adapter);
+}
+
+uint32_t ip_route_adapter(uint32_t destination)
+{
+    uint32_t source, mtu, adapter;
+    if (ip_route_on(destination, &source, &mtu, &adapter) < 0)
+        return FIREWALL_ADAPTER_UNKNOWN;
+    return adapter;
 }
 
 /* ----------------------------------------------------- waiting for ARP -- */
@@ -565,8 +604,10 @@ static bool header_ok(const uint8_t *ip, size_t length, size_t *header, size_t *
 
 /* A whole datagram, checked: to its protocol. `dev` and `eth` are NULL
  * for loopback and test packets. */
-static void dispatch(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t total,
-                     size_t header)
+/* `adapter`: the one it arrived on (dev's index; without dev - loopback,
+ * the tests - FIREWALL_ADAPTER_UNKNOWN or the test link's pretend one). */
+static void dispatch(struct netdev *dev, uint32_t adapter, const uint8_t *eth,
+                     const uint8_t *ip, size_t total, size_t header)
 {
     uint32_t source = be32(ip + 12), destination = be32(ip + 16);
     const uint8_t *payload = ip + header;
@@ -574,7 +615,7 @@ static void dispatch(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, 
     COUNT(delivered);
     switch (ip[9]) {
     case IP_PROTO_TCP:
-        tcp_input(source, destination, payload, length);
+        tcp_input(adapter, source, destination, payload, length);
         break;
     case IP_PROTO_UDP:
         if (length >= UDP_HEADER && be16(payload) == 67 && be16(payload + 2) == 68) {
@@ -582,7 +623,7 @@ static void dispatch(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, 
                 net_ipv4_local(dev, eth, ip, total);    /* DHCP */
             break;
         }
-        udp_input(source, destination, ip, total, payload, length);
+        udp_input(adapter, source, destination, ip, total, payload, length);
         break;
     case IP_PROTO_ICMP:
         if (length >= 8 && (payload[0] == 3 || payload[0] == 11)) {
@@ -598,11 +639,11 @@ static void dispatch(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, 
 }
 
 /* Header checked; put fragments together, then dispatch. */
-static void deliver(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, size_t total,
-                    size_t header)
+static void deliver(struct netdev *dev, uint32_t adapter, const uint8_t *eth,
+                    const uint8_t *ip, size_t total, size_t header)
 {
     if ((be16(ip + 6) & 0x3FFF) == 0) {
-        dispatch(dev, eth, ip, total, header);
+        dispatch(dev, adapter, eth, ip, total, header);
         return;
     }
     COUNT(fragments);
@@ -611,7 +652,7 @@ static void deliver(struct netdev *dev, const uint8_t *eth, const uint8_t *ip, s
     if (whole == NULL)
         return;
     COUNT(reassembled);
-    dispatch(dev, eth, whole, whole_length, IP_HEADER);
+    dispatch(dev, adapter, eth, whole, whole_length, IP_HEADER);
     kfree(whole);
 }
 
@@ -659,7 +700,8 @@ void ip_receive(struct netdev *dev, const uint8_t *eth, size_t length)
     }
     if (broadcast && ip[9] == IP_PROTO_TCP)
         return;                                 /* TCP is one to one */
-    deliver(dev, eth, ip, total, header);
+    deliver(dev, dev->index < NET_ADAPTERS_MAX ? dev->index : FIREWALL_ADAPTER_UNKNOWN, eth, ip,
+            total, header);
 }
 
 void ip_input_packet(const uint8_t *ip, size_t length)
@@ -670,7 +712,13 @@ void ip_input_packet(const uint8_t *ip, size_t length)
         COUNT(bad_header);
         return;
     }
-    deliver(NULL, NULL, ip, total, header);
+    /* Loopback and the tests: no adapter - but a test's packet from a
+     * machine on the test link came in on that network's pretend adapter
+     * (K422). Loopback's sources are this machine, never on it. */
+    uint32_t source = be32(ip + 12);
+    uint32_t adapter = __atomic_load_n(&test_tap, __ATOMIC_ACQUIRE) != NULL && is_test_net(source)
+                     ? test_adapter_of(source) : FIREWALL_ADAPTER_UNKNOWN;
+    deliver(NULL, adapter, NULL, ip, total, header);
 }
 
 void ip_get_stats(struct ip_stats *out)

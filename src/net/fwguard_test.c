@@ -96,7 +96,7 @@ static void end(void)
  * probe that got its source blocked). */
 static bool probe(uint32_t source, uint16_t port)
 {
-    return fwguard_udp(source, ME, port, false);
+    return fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, source, ME, port, false);
 }
 
 static uint64_t block_length(uint32_t source)
@@ -295,21 +295,21 @@ static void bucket_checks(struct ktest_context *ktest_ctx)
     /* TCP: a burst of FWGUARD_TCP_BURST new connections at once, then one
      * per 1000 / FWGUARD_TCP_PER_S ms. */
     for (uint32_t i = 0; i < FWGUARD_TCP_BURST; i++)
-        KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
-    KCHECK(fwguard_tcp(CLIENT, 80, 0x02, true));               /* over: dropped */
+        KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true));
+    KCHECK(fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true));               /* over: dropped */
     clock_step(1000 / FWGUARD_TCP_PER_S);
-    KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
-    KCHECK(fwguard_tcp(CLIENT, 80, 0x02, true));
+    KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true));
+    KCHECK(fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true));
     /* Segments that are not a new connection never take a token. */
     for (int i = 0; i < 100; i++) {
-        KCHECK(!fwguard_tcp(CLIENT, 80, 0x10, true));          /* an ACK  */
-        KCHECK(!fwguard_tcp(CLIENT, 80, 0x04, false));         /* a reset */
+        KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x10, true));          /* an ACK  */
+        KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x04, false));         /* a reset */
     }
     KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
     /* A second at the rate: all pass, nothing blocked. */
     clock_step(5000);
     for (uint32_t i = 0; i < FWGUARD_TCP_PER_S * 10; i++) {
-        KCHECK(!fwguard_tcp(CLIENT, 80, 0x02, true));
+        KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true));
         clock_step(1000 / FWGUARD_TCP_PER_S);
     }
     KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
@@ -317,7 +317,7 @@ static void bucket_checks(struct ktest_context *ktest_ctx)
      * filled again, a block for a flood. */
     uint32_t dropped = 0;
     for (uint32_t i = 0; i < 1000 && !fwguard_blocked(CLIENT, NULL, NULL); i++)
-        dropped += fwguard_tcp(CLIENT, 80, 0x02, true);
+        dropped += fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, CLIENT, 80, 0x02, true);
     uint32_t reason = 0;
     KCHECK(fwguard_blocked(CLIENT, NULL, &reason));
     KCHECK_EQ(reason, NET_GUARD_FLOOD);
@@ -327,21 +327,21 @@ static void bucket_checks(struct ktest_context *ktest_ctx)
     /* UDP has its own bucket, larger. */
     const uint32_t udp = NET_IPV4(203, 0, 113, 30);
     for (uint32_t i = 0; i < FWGUARD_UDP_BURST; i++)
-        KCHECK(!fwguard_udp(udp, ME, 53, true));
-    KCHECK(fwguard_udp(udp, ME, 53, true));
+        KCHECK(!fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, udp, ME, 53, true));
+    KCHECK(fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, udp, ME, 53, true));
     clock_step(1000);
     for (uint32_t i = 0; i < FWGUARD_UDP_PER_S; i++)
-        KCHECK(!fwguard_udp(udp, ME, 53, true));
+        KCHECK(!fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, udp, ME, 53, true));
     KCHECK(!fwguard_blocked(udp, NULL, NULL));
     /* Broadcasts are neither limited nor probes. */
     for (uint32_t i = 0; i < 5000; i++)
-        KCHECK(!fwguard_udp(udp, IPV4_BROADCAST, (uint16_t)(i % 3000 + 1), i & 1));
+        KCHECK(!fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, udp, IPV4_BROADCAST, (uint16_t)(i % 3000 + 1), i & 1));
     KCHECK(!fwguard_blocked(udp, NULL, NULL));
 
     /* Loopback and our own addresses: never, whatever they do. */
     block_by_scan(INET_LOOPBACK);
     for (uint32_t i = 0; i < 3 * FWGUARD_TCP_BURST; i++)
-        fwguard_tcp(INET_LOOPBACK, 80, 0x02, true);
+        fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, INET_LOOPBACK, 80, 0x02, true);
     KCHECK(!fwguard_blocked(INET_LOOPBACK, NULL, NULL));
     for (size_t i = 0; i < netdev_count(); i++) {
         uint32_t mine = netdev_at(i)->ip.address;
@@ -364,9 +364,9 @@ KTEST(fwguard_token_buckets_on_the_test_clock)
 static void gateway_checks(struct ktest_context *ktest_ctx, uint32_t gateway)
 {
     for (uint32_t i = 0; i < 20 * FWGUARD_TCP_BURST; i++)
-        KCHECK(!fwguard_tcp(gateway, 80, 0x02, true));
+        KCHECK(!fwguard_tcp(FIREWALL_ADAPTER_UNKNOWN, gateway, 80, 0x02, true));
     for (uint32_t i = 0; i < 3 * FWGUARD_UDP_BURST; i++)
-        KCHECK(!fwguard_udp(gateway, ME, 53, true));
+        KCHECK(!fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, gateway, ME, 53, true));
     KCHECK(!fwguard_blocked(gateway, NULL, NULL));
     block_by_scan(gateway);
     uint32_t reason = 0;
@@ -1098,4 +1098,59 @@ KTEST(firewall_another_network_is_told_by_gateway_and_name)
     b[0].gateway_mac[5] = 0x12;                    /* another router */
     KCHECK(!firewall_test_same_networks(a, 1, b, 1));
     KCHECK(!firewall_test_same_networks(a, 1, b, 0));
+}
+
+/* K422: "another network" is per adapter. A source the guard blocked
+ * remembers the adapter it came in on; when that adapter is on another
+ * network its block is forgotten, and the blocks of what came in on the
+ * other adapter stay. The same network again, or an adapter away for a
+ * while and back on the same network, forgets nothing. */
+static void block_on(uint32_t adapter, uint32_t source)
+{
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        fwguard_udp(adapter, source, ME, (uint16_t)(4000 + p), false);
+}
+
+KTEST(firewall_a_network_change_on_one_adapter_leaves_the_others_guard_blocks)
+{
+    begin();
+    static const uint8_t both[2] = { 0, 1 };
+    struct net_fw_network n[2];
+    memset(n, 0, sizeof n);
+    n[0].gateway_mac[0] = n[1].gateway_mac[0] = 0x02;
+    n[0].gateway_mac[5] = 0x41;
+    n[1].gateway_mac[5] = 0x42;
+    firewall_test_networks(n, both, 2);
+    block_on(0, SCANNER);
+    block_on(1, CLIENT);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+    /* The same networks looked at again: nothing forgotten. */
+    firewall_test_networks(n, both, 2);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+    /* Adapter 0 on another network: what came in on it is forgotten;
+     * adapter 1's block stays. */
+    n[0].gateway_mac[5] = 0x51;
+    firewall_test_networks(n, both, 2);
+    KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+    /* Adapter 1 without a network a while, then back on the same one:
+     * still blocked. */
+    firewall_test_networks(n, both, 1);
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+    firewall_test_networks(n, both, 2);
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+    /* Now adapter 1 moves: forgotten too. */
+    n[1].gateway_mac[5] = 0x52;
+    firewall_test_networks(n, both, 2);
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+    /* A source seen on no known adapter (loopback, a test's packet) is
+     * left to its block's own end: no adapter's move forgets it. */
+    block_on(FIREWALL_ADAPTER_UNKNOWN, SCANNER);
+    n[0].gateway_mac[5] = 0x61;
+    firewall_test_networks(n, both, 2);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    firewall_test_network(NULL);
+    end();
 }

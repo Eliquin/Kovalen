@@ -722,7 +722,7 @@ static bool socket_covered(const struct close_pass *pass, struct sock *s, bool a
     if (remote == 0)
         return any_network;             /* unconnected: each send is checked */
     return net_granted(pass->id, protocol, remote, port, false) ||
-           firewall_agent_allowed(pass->name, protocol, remote, port);
+           firewall_agent_allowed(s->fw_adapter, pass->name, protocol, remote, port);
 }
 
 static void close_in(struct process *p, void *arg)

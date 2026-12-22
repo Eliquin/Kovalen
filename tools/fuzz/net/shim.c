@@ -468,16 +468,18 @@ int64_t net_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, 
 #include "net/netlog.h"
 
 bool fwguard_refuses(uint32_t source) { (void)source; return false; }
-bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open)
+bool fwguard_tcp(uint32_t adapter, uint32_t source, uint16_t port, uint8_t flags, bool open)
 {
-    (void)source; (void)port; (void)flags; (void)open;
+    (void)adapter; (void)source; (void)port; (void)flags; (void)open;
     return false;
 }
-bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open)
+bool fwguard_udp(uint32_t adapter, uint32_t source, uint32_t destination, uint16_t port,
+                 bool open)
 {
-    (void)source; (void)destination; (void)port; (void)open;
+    (void)adapter; (void)source; (void)destination; (void)port; (void)open;
     return false;
 }
+size_t fwguard_forget_adapter(uint32_t adapter) { (void)adapter; return 0; }
 void fwguard_flush_audit(void) {}
 bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
 {

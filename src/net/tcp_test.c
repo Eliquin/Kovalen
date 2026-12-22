@@ -213,12 +213,12 @@ static bool quiet(uint64_t ms)
     return !take(&s, ms);
 }
 
-/* A pretend machine at `from` (in 192.0.2.0/24) sends a segment.
+/* A pretend machine at `from` sends a segment to our address `to`.
  * `options` (a multiple of 4 bytes) may be NULL. */
-static void inject_from(uint32_t from, uint16_t source_port, uint16_t destination_port,
-                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
-                        const uint8_t *options, size_t options_length, const void *data,
-                        size_t length)
+static void inject_between(uint32_t from, uint32_t to, uint16_t source_port,
+                           uint16_t destination_port, uint32_t seq, uint32_t ack,
+                           uint8_t flags, uint16_t window, const uint8_t *options,
+                           size_t options_length, const void *data, size_t length)
 {
     size_t header = 20 + options_length;
     size_t total = 20 + header + length;
@@ -230,7 +230,7 @@ static void inject_from(uint32_t from, uint16_t source_port, uint16_t destinatio
     p[8] = 64;
     p[9] = IP_PROTO_TCP;
     put_be32(p + 12, from);
-    put_be32(p + 16, ME);
+    put_be32(p + 16, to);
     put_be16(p + 10, net_checksum(p, 20));
     uint8_t *t = p + 20;
     put_be16(t, source_port);
@@ -244,9 +244,19 @@ static void inject_from(uint32_t from, uint16_t source_port, uint16_t destinatio
         memcpy(t + 20, options, options_length);
     if (length)
         memcpy(t + header, data, length);
-    put_be16(t + 16, inet_checksum(from, ME, IP_PROTO_TCP, t, header + length));
+    put_be16(t + 16, inet_checksum(from, to, IP_PROTO_TCP, t, header + length));
     ip_input_packet(p, total);
     kfree(p);
+}
+
+/* A pretend machine at `from` (in 192.0.2.0/24) sends a segment to us. */
+static void inject_from(uint32_t from, uint16_t source_port, uint16_t destination_port,
+                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                        const uint8_t *options, size_t options_length, const void *data,
+                        size_t length)
+{
+    inject_between(from, ME, source_port, destination_port, seq, ack, flags, window, options,
+                   options_length, data, length);
 }
 
 /* The peer (192.0.2.2) sends a segment. */
@@ -988,7 +998,7 @@ KTEST(tcp_garbage_segments_never_crash)
             put_be16(packet + 16, 0);
             put_be16(packet + 16, inet_checksum(PEER, ME, IP_PROTO_TCP, packet, length));
         }
-        tcp_input(PEER, ME, packet, length);
+        tcp_input(FIREWALL_ADAPTER_UNKNOWN, PEER, ME, packet, length);
         if (i % 1000 == 0)
             tap_clear();
     }
@@ -1348,9 +1358,9 @@ KTEST(firewall_rule_checks_and_limits)
     r.source = NET_IPV4(10, 0, 0, 0);
     KCHECK_EQ(firewall_add(&r, false), 0);
     KCHECK_EQ(firewall_add(&r, false), -EEXIST);
-    KCHECK(firewall_allows(FIREWALL_UDP, NET_IPV4(10, 9, 8, 7), 1));
-    KCHECK(!firewall_allows(FIREWALL_UDP, NET_IPV4(11, 0, 0, 1), 1));
-    KCHECK(!firewall_allows(FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, NET_IPV4(10, 9, 8, 7), 1));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, NET_IPV4(11, 0, 0, 1), 1));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
     KCHECK_EQ(firewall_remove(&r), 0);
     KCHECK_EQ(firewall_remove(&r), -ENOENT);
     /* At most NET_FW_RULES2_MAX (G7b; there may be others' rules). */
@@ -2866,5 +2876,179 @@ KTEST(tcp_timestamps_and_paws_rfc7323)
         sock_close(l);
     }
     abort_leftovers();
+    harness_stop();
+}
+
+/*
+ * K422: each adapter has its own profile. The test link's two networks
+ * sit behind two pretend adapters (ip_set_test_adapters): 198.51.100.0/24
+ * behind adapter 0, on a network marked Home, and 192.0.2.0/24 behind
+ * adapter 1, on a Public one. A Home-only rule opens a port to what comes
+ * in on adapter 0 and not on adapter 1, and an app's Home-only list lets
+ * it reach a machine behind adapter 0 and not behind adapter 1. The
+ * report says each one's; where the adapter can't be known, the
+ * strictest (Public) holds. A block rule for Public ends the connection
+ * that runs on adapter 1 and leaves the one on adapter 0.
+ */
+#define K422_HOME_PEER      NET_IPV4(198, 51, 100, 7)   /* behind adapter 0 */
+#define K422_PUBLIC_PEER    NET_IPV4(192, 0, 2, 9)      /* behind adapter 1 */
+#define K422_PORT           7470
+
+static void k422_networks(struct net_fw_network n[2])
+{
+    memset(n, 0, 2 * sizeof n[0]);
+    static const uint8_t home[6] = { 0x02, 0x00, 0x00, 0x00, 0x04, 0x22 };
+    static const uint8_t cafe[6] = { 0x02, 0x00, 0x00, 0x00, 0x04, 0x23 };
+    memcpy(n[0].gateway_mac, home, 6);
+    memcpy(n[1].gateway_mac, cafe, 6);
+    n[0].profile = NET_FW_PROFILE_HOME;
+    n[1].profile = NET_FW_PROFILE_PUBLIC;
+}
+
+/* A connection this machine starts to `peer`:80 (a system program, so
+ * no list of its own), completed by hand. Our address on that side is
+ * the one the route gives. */
+static bool k422_open_to(struct conn *k, uint32_t peer)
+{
+    if (sock_create(SOCKET_STREAM, &k->s) < 0)
+        return false;
+    sock_setopt(k->s, SOCKET_OPT_NONBLOCK, 1);
+    if (sock_connect(k->s, peer, 80) != -EINPROGRESS)
+        return false;
+    struct seen syn;
+    if (!take_to(peer, 80, &syn, WAIT_MS) || syn.flags != F_SYN)
+        return false;
+    k->port = syn.source_port;
+    k->our_seq = syn.seq + 1;
+    k->peer_seq = 5000000;
+    inject_between(peer, syn.source, 80, k->port, k->peer_seq, k->our_seq, F_SYN | F_ACK,
+                   65535, NULL, 0, NULL, 0);
+    k->peer_seq++;
+    struct seen ack;
+    return take_to(peer, 80, &ack, WAIT_MS) && ack.flags == F_ACK &&
+           k->s->tcp.state == SOCKET_STATE_ESTABLISHED;
+}
+
+static void k422_body(struct ktest_context *ktest_ctx, int64_t *ids, struct sock **sockets)
+{
+    KCHECK_EQ(firewall_profile_on(0), NET_FW_PROFILE_HOME);
+    KCHECK_EQ(firewall_profile_on(1), NET_FW_PROFILE_PUBLIC);
+    KCHECK_EQ(firewall_profile_on(2), NET_FW_PROFILE_PUBLIC);        /* no network */
+    KCHECK_EQ(firewall_profile(), NET_FW_PROFILE_PUBLIC);            /* the strictest */
+    struct net_fw_report *r = kzalloc(sizeof *r);
+    KCHECK(r != NULL);
+    if (r != NULL) {
+        firewall_get_report(r);
+        KCHECK_EQ(r->version, NET_FW_REPORT_VERSION);
+        KCHECK_EQ(r->profile, NET_FW_PROFILE_PUBLIC);
+        KCHECK_EQ(r->adapter_count, 2u);
+        KCHECK_EQ(r->adapters[0].adapter, 0u);
+        KCHECK_EQ(r->adapters[0].profile, NET_FW_PROFILE_HOME);
+        KCHECK(strcmp(r->adapters[0].ifname, "test0") == 0);
+        KCHECK_EQ(r->adapters[0].network.gateway_mac[5], 0x22);
+        KCHECK_EQ(r->adapters[1].adapter, 1u);
+        KCHECK_EQ(r->adapters[1].profile, NET_FW_PROFILE_PUBLIC);
+        KCHECK_EQ(r->adapters[1].network.gateway_mac[5], 0x23);
+        KCHECK_EQ(r->reserved2, 0u);
+        kfree(r);
+    }
+
+    /* In: a listener on a port open on Home networks only. */
+    ids[0] = add_rule_text("allow in tcp 7470 profile home");
+    KCHECK(ids[0] > 0);
+    struct sock *l;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    sockets[0] = l;
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, 0, K422_PORT), 0);
+    KCHECK_EQ(sock_listen(l, 4), 0);
+    /* Open to some of the network: those behind the Home adapter. */
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_SOME);
+    struct net_fw_status before, after;
+    firewall_get_status(&before);
+    struct seen synack;
+    inject_between(K422_HOME_PEER, TEST_NET_B, 30001, K422_PORT, 1000, 0, F_SYN, 8192, NULL, 0,
+                   NULL, 0);
+    KCHECK(take_to(K422_HOME_PEER, 30001, &synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    inject_from(K422_PUBLIC_PEER, 30002, K422_PORT, 2000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));                          /* dropped: no answer at all */
+    firewall_get_status(&after);
+    KCHECK_EQ(after.dropped_tcp, before.dropped_tcp + 1);
+    KCHECK_EQ(l->tcp.half_open_count, 1u);      /* the Home peer's only */
+
+    /* Out: an app whose list allows port 7471 on Home networks only. */
+    ids[1] = add_rule_text("allow out tcp 7471 app ktk422 profile home");
+    KCHECK(ids[1] > 0);
+    firewall_test_app("ktk422");
+    struct sock *t;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &t), 0);
+    sockets[1] = t;
+    sock_setopt(t, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_connect(t, K422_HOME_PEER, 7471), -EINPROGRESS);
+    struct seen syn;
+    KCHECK(take_to(K422_HOME_PEER, 7471, &syn, WAIT_MS));
+    KCHECK_EQ(syn.flags, F_SYN);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &t), 0);
+    sockets[2] = t;
+    KCHECK_EQ(sock_connect(t, K422_PUBLIC_PEER, 7471), -EACCES);
+    firewall_test_app(NULL);
+    /* explain says the same, each in its adapter's profile. */
+    struct net_fw_explain e;
+    memset(&e, 0, sizeof e);
+    e.direction = NET_FW_OUT;
+    e.protocol = NET_FW_PROTO_TCP;
+    e.port = 7471;
+    e.peer = K422_HOME_PEER;
+    strlcpy(e.app, "ktk422", sizeof e.app);
+    KCHECK_EQ(firewall_explain(&e), 0);
+    KCHECK_EQ(e.verdict, NET_FW_VERDICT_ALLOW);
+    KCHECK_EQ(e.profile, NET_FW_PROFILE_HOME);
+    e.peer = K422_PUBLIC_PEER;
+    KCHECK_EQ(firewall_explain(&e), 0);
+    KCHECK_EQ(e.verdict, NET_FW_VERDICT_BLOCK);
+    KCHECK_EQ(e.profile, NET_FW_PROFILE_PUBLIC);
+    tap_clear();
+
+    /* A block rule for Public ends what runs on the Public adapter only. */
+    struct conn home = { 0 }, cafe = { 0 };
+    KCHECK(k422_open_to(&home, K422_HOME_PEER));
+    KCHECK(k422_open_to(&cafe, K422_PUBLIC_PEER));
+    sockets[3] = home.s;
+    sockets[4] = cafe.s;
+    KCHECK_EQ(home.s != NULL ? home.s->fw_adapter : 0xEE, 0);
+    KCHECK_EQ(cafe.s != NULL ? cafe.s->fw_adapter : 0xEE, 1);
+    ids[2] = add_rule_text("block out tcp 80 profile public");
+    KCHECK(ids[2] > 0);
+    KCHECK_EQ(cafe.s != NULL ? state_of(cafe.s) : 0, SOCKET_STATE_CLOSED);
+    KCHECK_EQ(cafe.s != NULL ? sock_getopt(cafe.s, SOCKET_OPT_ERROR) : 0, EACCES);
+    KCHECK_EQ(home.s != NULL ? state_of(home.s) : 0, SOCKET_STATE_ESTABLISHED);
+}
+
+KTEST(firewall_each_adapter_is_judged_by_its_own_network)
+{
+    harness_start(1500);
+    ip_set_test_adapters(0, 1);
+    struct net_fw_network n[2];
+    k422_networks(n);
+    KCHECK_EQ(firewall_network_set(&n[0], false), 0);   /* Home, not saved */
+    static const uint8_t both[2] = { 0, 1 };
+    firewall_test_networks(n, both, 2);
+    int64_t ids[3] = { 0, 0, 0 };
+    struct sock *sockets[5] = { NULL, NULL, NULL, NULL, NULL };
+    k422_body(ktest_ctx, ids, sockets);
+    firewall_test_app(NULL);
+    for (size_t i = 0; i < 3; i++)
+        if (ids[i] > 0)
+            firewall_rule_remove((uint32_t)ids[i]);
+    abort_leftovers();
+    for (size_t i = 0; i < 5; i++)
+        if (sockets[i] != NULL)
+            sock_close(sockets[i]);
+    struct net_fw_network forget = n[0];
+    forget.profile = NET_FW_PROFILE_PUBLIC;
+    KCHECK_EQ(firewall_network_set(&forget, false), 0);
+    firewall_test_network(NULL);
+    tap_clear();
     harness_stop();
 }

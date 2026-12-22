@@ -123,6 +123,7 @@ struct segment {
     uint32_t tsval, tsecr;
     const uint8_t *raw;
     size_t   raw_length;
+    uint8_t  adapter;                   /* it came in on (K422; tcp_input)  */
 };
 
 static uint32_t min32(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -539,6 +540,7 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
     child->remote_address = seg->source;
     child->remote_port = seg->source_port;
     child->mtu = mtu;
+    child->fw_adapter = seg->adapter;           /* K422: its SYN's adapter */
     if (tcp_prepare(child) < 0) {               /* (no ISN key: never, past listen) */
         tcp_stats.syn_dropped++;
         kobject_put(&child->object);            /* not in the table: freed */
@@ -616,6 +618,7 @@ static void listen_input(struct sock *l, const struct segment *seg)
     child->remote_address = seg->source;
     child->remote_port = seg->source_port;
     child->mtu = mtu;
+    child->fw_adapter = seg->adapter;           /* K422: its SYN's adapter */
     if (tcp_prepare(child) < 0) {               /* (no ISN key: never, past listen) */
         tcp_stats.syn_dropped++;
         kobject_put(&child->object);
@@ -1225,7 +1228,8 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
         tcp_output(s);
 }
 
-void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t length)
+void tcp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *tcp,
+               size_t length)
 {
     struct segment seg;
     __atomic_fetch_add(&tcp_stats.segments_in, 1, __ATOMIC_RELAXED);   /* (no lock yet) */
@@ -1233,6 +1237,9 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
         __atomic_fetch_add(&tcp_stats.dropped, 1, __ATOMIC_RELAXED);
         return;
     }
+    if (adapter >= NET_ADAPTERS_MAX)
+        adapter = FIREWALL_ADAPTER_UNKNOWN;
+    seg.adapter = (uint8_t)adapter;
     /* From this machine (loopback) the firewall has nothing to say. */
     bool from_network = !ip_is_local(source);
     uint64_t flags = spin_lock_irqsave(&inet_lock);
@@ -1242,7 +1249,8 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
      * passes, unless root blocked its peer (G7b: one load while nobody
      * is); one for a listener, or for nobody, only as the rules say -
      * which may name the listening program's app. The rest is dropped
-     * without a word - not even a reset. */
+     * without a word - not even a reset. In the profile of the adapter
+     * it came in on (K422). */
     bool new_one = s == NULL || s->tcp.state == SOCKET_STATE_LISTEN;
     bool fresh = new_one && from_network;
     /* G7b: the scan and flood guard (fwguard.h), on this path only - a
@@ -1252,15 +1260,16 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
         return;
     }
     bool allowed = !from_network ||
-                   (new_one ? firewall_allows_in(FIREWALL_TCP, source, seg.destination_port,
+                   (new_one ? firewall_allows_in(adapter, FIREWALL_TCP, source,
+                                                 seg.destination_port,
                                                  s != NULL ? s->log.app : NULL)
-                            : !firewall_peer_blocked(source));
+                            : !firewall_peer_blocked(adapter, source));
     /* K497: a straggler of a connection we just ended is no probe. */
     bool straggler = fresh && s == NULL &&
                      fwguard_tcp_after_end(source, seg.source_port, destination,
                                            seg.destination_port);
     if (fresh && !straggler &&
-        fwguard_tcp(source, seg.destination_port, seg.flags, allowed && s != NULL)) {
+        fwguard_tcp(adapter, source, seg.destination_port, seg.flags, allowed && s != NULL)) {
         spin_unlock_irqrestore(&inet_lock, flags);
         return;
     }

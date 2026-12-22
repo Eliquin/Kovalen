@@ -385,7 +385,7 @@ static void icmp_input(struct netdev *dev, const uint8_t *eth, const uint8_t *ip
             return;
         if (fwguard_refuses(source))
             return;                             /* G7b: a blocked source (fwguard.h) */
-        if (!firewall_allows_ping(source)) {
+        if (!firewall_allows_ping(dev->index, source)) {
             firewall_dropped(FIREWALL_ICMP, source, 0, destination, 0);
             return;
         }
