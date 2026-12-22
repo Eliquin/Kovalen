@@ -611,6 +611,12 @@ static void test_watchdog(void)
     CHECK(row != NULL && strstr(row, "MSI-X") != NULL && strstr(row, "2500") != NULL,
           "an MSI-X row with its rate");
     CHECK(strstr(text, "(1 more not listed)") != NULL, "truncation said");
+    CHECK(strstr(text, "steps of 16") == NULL, "exact counts: no coarse note");
+    hand.irq_coarse = true;             /* not root (K473): the note says why */
+    n = report_build(&hand, NULL, "test", text, sizeof text);
+    CHECK(strstr(text, "(counts and rates in steps of 16: exact only for root)") != NULL,
+          "coarse counts said");
+    hand.irq_coarse = false;
     hand.wd_valid = false;
     hand.irq_source_count = 0;
     report_build(&hand, NULL, "test", text, sizeof text);

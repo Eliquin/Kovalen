@@ -1059,7 +1059,14 @@ static void build_interrupts(struct snapshot *s, uint64_t *storm_line, uint64_t 
     *storm_rate = 0;
     storm_name[0] = '\0';
     s->irq_source_count = s->irq_source_total = 0;
-    int g = group_add(s, "Interrupts", "legacy lines, device messages (MSI, MSI-X), IPIs");
+    /* Anyone but root gets every count rounded down to 16 (abi/hwinfo.h,
+     * K473): the rates below are then right to within 16 a second, and
+     * the group says so rather than show a quiet line as 0 unexplained. */
+    s->irq_coarse = irq_valid && (irq_now.h.flags & HWINFO_FLAG_COARSE) != 0;
+    int g = group_add(s, "Interrupts",
+                      s->irq_coarse ? "legacy lines, MSI, MSI-X, IPIs; in steps of 16 "
+                                      "(exact for root)"       /* fits group.detail */
+                                    : "legacy lines, device messages (MSI, MSI-X), IPIs");
     char key[32], name[48];
     if (!irq_valid) {
         struct sensor *sen = sensor_add(s, g, "irq.all", "Interrupt counters", UNIT_PER_SECOND);

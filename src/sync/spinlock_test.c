@@ -91,6 +91,25 @@ KTEST(spinlock_timeout_option_is_parsed_and_bounded)
     KCHECK_EQ(spinlock_watchdog_configure(back), had);
 }
 
+/* K460: the option takes effect from the real boot command line, not
+ * only through spinlock_watchdog_configure() called by a test. Every test
+ * image boots with "spinlock_timeout=6" (tests/limine-test.conf; 6 so it
+ * differs from the 5 s default), which kmain read before the other CPUs
+ * started (step_interrupt_controller_and_timer in kernel.c). The value is
+ * parsed here on its own and must be the limit in effect. (The configure
+ * test above changes the limit, but puts the boot's value back.) */
+KTEST(spinlock_timeout_given_at_boot_is_the_limit_in_effect)
+{
+    char v[16];
+    bool given = boot_cmdline_value(boot_info()->cmdline, "spinlock_timeout", v, sizeof v);
+    KCHECK(given);                      /* tests/limine-test.conf sets it */
+    if (!given)
+        return;
+    uint32_t want = 0;
+    KCHECK(spinlock_timeout_parse(v, &want));
+    KCHECK_EQ(spinlock_timeout_seconds(), want);
+}
+
 /* G2c: the deadlock report says how long, how many spins, who holds it -
  * "not recorded (changing hands)" for 0, never "free" - and names the
  * one-CPU, same-CPU and timeout cases apart. Text only: nothing panics. */

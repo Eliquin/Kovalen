@@ -700,10 +700,12 @@ KTEST(tickless_nohz_off_boot_option)
         }
         KCHECK(entries > 0);
     }
-    /* HWINFO_INTERRUPTS version 3 carries each CPU's part. */
+    /* HWINFO_INTERRUPTS version 3 carries each CPU's part. Root's answer:
+     * anyone else's counts are rounded down to 16 (K473), too coarse for
+     * the "+ 5" below. */
     struct hwinfo_interrupts *irq = kzalloc(sizeof *irq);
     KCHECK(irq != NULL);
-    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, irq), 0);
+    KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, true, irq), 0);
     KCHECK_EQ(irq->h.version, 3);
     for (uint32_t i = 0; i < irq->cpu_count && i < HWINFO_CPUS_MAX; i++) {
         KCHECK(irq->cpu_idle[i].ticks <= irq->cpus[i].timer_ticks + 5 ||

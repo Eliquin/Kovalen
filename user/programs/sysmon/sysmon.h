@@ -381,6 +381,7 @@ struct snapshot {
     struct wd_event wd_events[WD_EVENTS_MAX];
     /* Interrupts by source (0 on a kernel with only version 1). */
     uint32_t irq_source_count, irq_source_total;
+    bool     irq_coarse;            /* counts rounded to 16: not root (K473) */
     struct irq_source irq_sources[HWINFO_IRQ_SOURCES_MAX];
     /* Identity, for the Summary. */
     char     cpu_brand[64];

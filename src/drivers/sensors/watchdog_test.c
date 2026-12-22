@@ -143,6 +143,92 @@ KTEST(watchdog_and_interrupt_sources_answers)
         irq_vector_free(vector);
 }
 
+/* K473: HWINFO_INTERRUPTS is exact for root and rounded down to
+ * HWINFO_INTERRUPTS_COARSE for anyone else, so nobody but root can time
+ * key presses by the keyboard line. A pool vector of our own, fired a
+ * known number of times with self-IPIs (one at a time: two sent at once
+ * may merge in the APIC), gives a count only this test changes. */
+static void fire_until(uint32_t apic_id, uint8_t vector, uint64_t *calls, uint64_t want)
+{
+    for (int tries = 0; tries < 1000 && __atomic_load_n(calls, __ATOMIC_RELAXED) < want;
+         tries++) {
+        uint64_t before = __atomic_load_n(calls, __ATOMIC_RELAXED);
+        lapic_send_ipi(apic_id, vector);
+        for (int spin = 0; spin < 1000000 && __atomic_load_n(calls, __ATOMIC_RELAXED) == before;
+             spin++)
+            cpu_relax();
+    }
+}
+
+/* Our source's count in an answer, or UINT64_MAX when it is not listed. */
+static uint64_t our_count(const struct hwinfo_interrupts *q, uint8_t vector)
+{
+    for (uint32_t i = 0; i < q->source_count && i < HWINFO_IRQ_SOURCES_MAX; i++)
+        if (q->sources[i].vector == vector &&
+            strcmp(q->sources[i].name, "hwinfo coarse test") == 0)
+            return q->sources[i].count;
+    return UINT64_MAX;
+}
+
+KTEST(hwinfo_interrupts_is_exact_for_root_and_coarse_for_others)
+{
+    const char *reason;
+    if (!irq_vector_usable(&reason))
+        return;                         /* no local APIC: no pool vectors */
+    static uint64_t calls;
+    calls = 0;
+    uint8_t vector;
+    uint32_t cpu, apic_id;
+    KCHECK_EQ(irq_vector_alloc("hwinfo coarse test", IRQ_KIND_OTHER, count_call, &calls, -1,
+                               &vector, &cpu, &apic_id), 0);
+    struct hwinfo_interrupts *root = kzalloc(sizeof *root);
+    struct hwinfo_interrupts *other = kzalloc(sizeof *other);
+    KCHECK(root != NULL && other != NULL);
+    if (root == NULL || other == NULL) {
+        kfree(root);
+        kfree(other);
+        irq_vector_free(vector);
+        return;
+    }
+    /* 5 interrupts: root sees 5, anyone else 0; then 21: 21 and 16. (The
+     * dispatcher counts before it calls the handler, so once `calls` says
+     * N the source's count is N.) */
+    static const uint64_t steps[][2] = { { 5, 0 }, { 21, 16 } };
+    for (size_t k = 0; k < sizeof steps / sizeof steps[0]; k++) {
+        fire_until(apic_id, vector, &calls, steps[k][0]);
+        KCHECK_EQ(__atomic_load_n(&calls, __ATOMIC_RELAXED), steps[k][0]);
+        KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, true, root), 0);
+        KCHECK_EQ(hwinfo_fill(HWINFO_INTERRUPTS, 0, false, other), 0);
+        KCHECK_EQ(our_count(root, vector), steps[k][0]);
+        KCHECK_EQ(our_count(other, vector), steps[k][1]);
+    }
+    /* The flag says which; the header and the layout are the same. */
+    KCHECK(!(root->h.flags & HWINFO_FLAG_COARSE));
+    KCHECK(other->h.flags & HWINFO_FLAG_COARSE);
+    KCHECK_EQ(other->h.version, 3);
+    KCHECK_EQ(other->h.size, sizeof *other);
+    KCHECK_EQ(other->cpu_count, root->cpu_count);
+    /* Every count anyone else gets is a whole number of steps. */
+    const uint64_t m = HWINFO_INTERRUPTS_COARSE - 1;
+    for (int line = 0; line < 16; line++)
+        KCHECK_EQ(other->irq[line] & m, 0);
+    KCHECK_EQ(other->spurious & m, 0);
+    for (uint32_t i = 0; i < other->source_count && i < HWINFO_IRQ_SOURCES_MAX; i++)
+        KCHECK_EQ(other->sources[i].count & m, 0);
+    for (uint32_t i = 0; i < other->cpu_count && i < HWINFO_CPUS_MAX; i++) {
+        KCHECK_EQ(other->cpus[i].timer_ticks & m, 0);
+        KCHECK_EQ(other->cpus[i].ipis & m, 0);
+        KCHECK_EQ(other->cpus[i].shootdowns & m, 0);
+        KCHECK_EQ(other->cpu_idle[i].ticks & m, 0);
+        KCHECK_EQ(other->cpu_idle[i].sleeps & m, 0);
+        /* Read after root's and only rounded down: within one step. */
+        KCHECK(other->cpus[i].timer_ticks + m >= root->cpus[i].timer_ticks);
+    }
+    kfree(root);
+    kfree(other);
+    irq_vector_free(vector);
+}
+
 /* --------------------------------------------------------------- storm -- */
 
 KTEST(watchdog_notices_an_interrupt_storm)

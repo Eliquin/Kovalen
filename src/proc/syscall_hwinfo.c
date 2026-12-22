@@ -8,7 +8,9 @@
  * memory first (they are a few KiB, too big for the kernel stack), then
  * copied with copy_to_user - no lock is held while user memory is
  * touched. Serial numbers, UUIDs are blanked for anyone but root
- * (HWINFO_FLAG_MASKED); the kernel log only goes to root.
+ * (HWINFO_FLAG_MASKED); the kernel log only goes to root; interrupt
+ * counts, energies and the random generator's counts are coarse for
+ * anyone but root (or, for the generator, the person at the computer).
  */
 #include "drivers/backlight.h"
 #include "proc/syscall_hwinfo.h"
@@ -340,6 +342,40 @@ static int hwinfo_boot_check(struct hwinfo_boot_check *c, bool root)
     return 0;
 }
 
+/*
+ * HWINFO_INTERRUPTS for anyone but root (K473; abi/hwinfo.h, "WHO MAY"):
+ * every count rounded down to HWINFO_INTERRUPTS_COARSE. Exact and read in
+ * a fast loop, the keyboard's line (IRQ 1, or the USB controller's
+ * vector) and an idle CPU's wake-ups step at each key press, which times
+ * someone's typing from another account. Rounding keeps the answer live
+ * (no kept copy, as HWINFO_RANDOM has): System Monitor computes rates
+ * from its own clock between two samples, and a copy up to a second old
+ * would make those rates jump. Rounding down keeps every count monotonic
+ * and keeps a <= b between two counts that had it.
+ */
+_Static_assert((HWINFO_INTERRUPTS_COARSE & (HWINFO_INTERRUPTS_COARSE - 1)) == 0,
+               "the step is a power of two (a mask rounds down)");
+#define IRQ_COARSE(n) ((n) & ~(uint64_t)(HWINFO_INTERRUPTS_COARSE - 1))
+
+static void interrupts_coarsen(struct hwinfo_interrupts *q)
+{
+    for (int line = 0; line < 16; line++)
+        q->irq[line] = IRQ_COARSE(q->irq[line]);
+    q->spurious = IRQ_COARSE(q->spurious);
+    /* All entries, not only cpu_count/source_count ones: the unused ones
+     * are zero (hwinfo_fill cleared the answer), and so stay. */
+    for (int i = 0; i < HWINFO_CPUS_MAX; i++) {
+        q->cpus[i].timer_ticks = IRQ_COARSE(q->cpus[i].timer_ticks);
+        q->cpus[i].ipis = IRQ_COARSE(q->cpus[i].ipis);
+        q->cpus[i].shootdowns = IRQ_COARSE(q->cpus[i].shootdowns);
+        q->cpu_idle[i].ticks = IRQ_COARSE(q->cpu_idle[i].ticks);
+        q->cpu_idle[i].sleeps = IRQ_COARSE(q->cpu_idle[i].sleeps);
+    }
+    for (int i = 0; i < HWINFO_IRQ_SOURCES_MAX; i++)
+        q->sources[i].count = IRQ_COARSE(q->sources[i].count);
+    q->h.flags |= HWINFO_FLAG_COARSE;
+}
+
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 {
     size_t full = answer_size(op);
@@ -370,7 +406,11 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         }
         break;
     }
-    case HWINFO_INTERRUPTS: inventory_interrupts(answer); break;
+    case HWINFO_INTERRUPTS:
+        inventory_interrupts(answer);
+        if (!root)
+            interrupts_coarsen(answer);
+        break;
     case HWINFO_SYSTEM:     inventory_system(answer); break;
     case HWINFO_WATCHDOG:   watchdog_read(answer); break;
     case HWINFO_DRIVERS:

@@ -124,7 +124,10 @@ kit"). The kernel side is `src/drivers/power/`.
   a thread. The top list is a guide to who wakes the machine, not a
   partition of the wake-ups. Kernel threads' counts are coarse (multiples
   of 16) for anyone but root, as their CPU times are in SYS_STATS. Other
-  accounts' threads are only summed.
+  accounts' threads are only summed. `HWINFO_INTERRUPTS` is coarse the
+  same way for anyone but root (K473): every count in steps of 16, so the
+  keyboard's line can't time someone's typing. `power report` reads the
+  kernel's counts directly and stays exact.
 - **Device activity** (`HWINFO_ENERGY.activity[]`;
   `src/drivers/power/power_activity.h`). Each driver adds one line where
   the work completes:
