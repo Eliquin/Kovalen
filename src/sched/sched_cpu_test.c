@@ -18,6 +18,7 @@
 #include "sched/thread.h"
 #include "sched/wait.h"
 #include "sched/clock.h"
+#include "sched/sched_internal.h"
 #include "drivers/timer.h"
 #include "drivers/rtc.h"
 #include "arch/x86_64/smp.h"
@@ -33,7 +34,6 @@
 #include "test/ktest.h"
 
 #define NS_PER_US ((uint64_t)1000)
-#define NS_PER_MS ((uint64_t)1000000)
 #define MAX_TEST_CPUS 8
 
 static uint32_t online_count(void)
@@ -427,6 +427,64 @@ KTEST(every_cpu_runs_threads_and_levels_share_by_weight)
 }
 
 /*
+ * The same property without timing (K453): the live test below measures
+ * CPU shares, which the old rule passed now and then (1 run in 3 at its
+ * bound). Here a model run queue runs on the scheduler's own stride
+ * arithmetic (sched_join_pass, sched_stride_pick, sched_stride_charge,
+ * which sched.c's queues use), so it gives the same answer every time:
+ * a LOW thread runs alone for 1.5 s (charged nothing meanwhile, as on a
+ * CPU), then an IDLE level joins and the two share 10 ms slices for
+ * 200 ms. By the weights (1 : 4) IDLE gets exactly 4 of the 20 slices.
+ * The old rule (join at the pass of the last turn given) put IDLE a
+ * second of LOW's charge behind, and it got all 20.
+ */
+KTEST(a_level_joining_after_a_lone_run_joins_at_the_running_levels_time)
+{
+    const uint64_t slice = (uint64_t)SCHED_SLICE_MS * NS_PER_MS;
+    const uint64_t lone_ns = 1500ull * NS_PER_MS;
+    uint64_t pass[SCHED_PRIORITY_LEVELS] = { 0 };
+    uint64_t pass_now = 12345;              /* any earlier history     */
+    pass[SCHED_PRIORITY_LOW] = pass_now;    /* LOW was picked at it     */
+
+    /* Nothing running: a joining level takes the last turn's pass. */
+    KCHECK_EQ(sched_join_pass(pass_now, SCHED_PRIORITY_LEVELS, 0, lone_ns), pass_now);
+    /* A running level that is behind the last turn never pulls it back. */
+    KCHECK_EQ(sched_join_pass(pass_now, SCHED_PRIORITY_LOW, 0, 0), pass_now);
+
+    /* IDLE joins after LOW's lone run: at LOW's pass plus its (capped)
+     * run, not at pass_now. */
+    uint64_t charged = sched_stride_charge(SCHED_PRIORITY_LOW, lone_ns);
+    KCHECK(charged > 0);
+    KCHECK_EQ(charged, sched_stride_charge(SCHED_PRIORITY_LOW, 1000ull * NS_PER_MS));  /* cap */
+    pass[SCHED_PRIORITY_IDLE] = sched_join_pass(pass_now, SCHED_PRIORITY_LOW,
+                                                pass[SCHED_PRIORITY_LOW], lone_ns);
+    KCHECK_EQ(pass[SCHED_PRIORITY_IDLE], pass[SCHED_PRIORITY_LOW] + charged);
+    /* LOW's slice ends (IDLE waits now) and it pays for the lone run. */
+    pass[SCHED_PRIORITY_LOW] += charged;
+
+    uint32_t ready = (1u << SCHED_PRIORITY_IDLE) | (1u << SCHED_PRIORITY_LOW);
+    uint32_t idle_turns = 0, turns = 0;
+    for (uint64_t t = 0; t < 200ull * NS_PER_MS; t += slice, turns++) {
+        int level = sched_stride_pick(pass, ready);
+        KCHECK(level == SCHED_PRIORITY_IDLE || level == SCHED_PRIORITY_LOW);
+        if (level < 0)
+            return;
+        if (level == SCHED_PRIORITY_IDLE)
+            idle_turns++;
+        pass[level] += sched_stride_charge((uint8_t)level, slice);
+    }
+    KCHECK_EQ(turns, 20);
+    KCHECK_EQ(idle_turns, 4);               /* a fifth: no burst, no starving */
+
+    /* The pick: smallest pass, a tie to the higher level, none ready -1. */
+    uint64_t tie[SCHED_PRIORITY_LEVELS] = { 7, 7, 9, 7 };
+    KCHECK_EQ(sched_stride_pick(tie, 0xF), SCHED_PRIORITY_HIGH);
+    KCHECK_EQ(sched_stride_pick(tie, 0x3), SCHED_PRIORITY_LOW);
+    KCHECK_EQ(sched_stride_pick(tie, 0x4), SCHED_PRIORITY_NORMAL);
+    KCHECK_EQ(sched_stride_pick(tie, 0), -1);
+}
+
+/*
  * A newcomer after a long lone run (G2b, from an outside review). A LOW
  * thread runs alone on each CPU for 1.5 s - never switched out for one of
  * its own level, so charged only at the switches other work causes. Then
@@ -509,6 +567,8 @@ KTEST(a_level_joining_after_a_long_lone_run_gets_its_share_at_once)
     KCHECK(made);
     KCHECK(percent >= 5);               /* it runs: no starvation         */
     KCHECK(percent <= 30);              /* and no burst (19-22 measured)  */
+    /* (This live check is timing-based; the rule itself is checked
+     * deterministically by the model test above, K453.) */
 }
 
 /* A stress of everything that moves threads around: ping-pong pairs that
