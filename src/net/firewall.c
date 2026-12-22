@@ -55,6 +55,7 @@
 #include "drivers/net/netdev.h"
 #include "security/security.h"
 #include "fs/vfs.h"
+#include "block/block.h"
 #include "session/homes.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -70,6 +71,7 @@
 #include "lib/format.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/panic.h"
 #include "abi/security.h"
 #include <stdarg.h>
 #include "security/agents.h"
@@ -1161,6 +1163,13 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
         rebuild_locked();
         changed_locked(saved);
         result = r.id;
+        /* A timed rule: its end is the net thread's deadline - or, with
+         * no adapter, the firewall thread's, which may be asleep with no
+         * deadline at all (K425): it looks again now. */
+        if (r.expires_ms != 0 && netdev_count() == 0) {
+            fw.kick = true;
+            wait_queue_wake_all(&fw_wake);
+        }
     }
     spin_unlock_irqrestore(&fw_lock, flags);
     if (result > 0 && r.expires_ms != 0)
@@ -2032,10 +2041,26 @@ static int store_save(void)
     return err;
 }
 
-/* The firewall thread: loads the rules when /home is (newly) there,
- * saves them when they changed. Sleeps FIREWALL_RETRY_MS or until woken. */
+/*
+ * The firewall thread: loads the rules when /home is (newly) there, saves
+ * them when they changed. It sleeps until there is work (K425; before, it
+ * looked every FIREWALL_RETRY_MS, idle or not):
+ *   - a change to save, a file migrated: changed_locked kicks it;
+ *   - "/" mounted, /home moved (a disk mounted, unmounted, a folder bound
+ *     at /home): every such change calls block_changed, whose hook
+ *     (mounts_changed) kicks it;
+ *   - a load or save that failed (no root's home yet, a full or read-only
+ *     disk): it tries again after FIREWALL_RETRY_MS - work not done yet;
+ *   - a timed rule's end on a machine with no adapter (the net thread,
+ *     which ends them otherwise, has no tick then): its deadline.
+ * Otherwise it sleeps with no deadline at all.
+ */
 /* The thread is writing firewall.conf (firewall_test_settle). */
 static bool saving;
+/* The thread's wake-ups, and whether it sleeps now with no deadline
+ * (firewall_test_thread). Under fw_lock. */
+static uint64_t thread_wakes;
+static bool thread_idle;
 
 void firewall_test_settle(uint32_t timeout_ms)
 {
@@ -2049,12 +2074,31 @@ void firewall_test_settle(uint32_t timeout_ms)
     }
 }
 
+void firewall_test_thread(uint64_t *wakes, bool *idle)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    *wakes = thread_wakes;
+    *idle = thread_idle;
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+/* block_changed's hook: something was mounted, unmounted or bound - /home
+ * may have moved. Must not sleep (block.h); any context. */
+static void mounts_changed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
 static int firewall_thread(void *unused)
 {
     (void)unused;
     char homes[FILE_PATH_MAX] = "", now_homes[FILE_PATH_MAX];
     bool warned = false;
     for (;;) {
+        bool retry = false;
         if (vfs_mounted_at("/") != NULL) {
             homes_where(now_homes, sizeof now_homes);
             uint64_t flags = spin_lock_irqsave(&fw_lock);
@@ -2090,15 +2134,28 @@ static int firewall_thread(void *unused)
                 if (!warned && err != -ENOENT)
                     klog_warn("Firewall: %s; will retry", why);
                 warned = true;
+                retry = true;
             }
         }
         /* Timed rules end on the net thread's deadline; this only catches
          * a machine without an adapter, where that thread has no tick. */
-        if (netdev_count() == 0)
-            (void)end_rules(firewall_now());
+        uint64_t deadline = retry ? timer_deadline_ms(FIREWALL_RETRY_MS) : WAIT_FOREVER;
+        if (netdev_count() == 0) {
+            uint64_t next_end = end_rules(firewall_now());
+            if (next_end != UINT64_MAX) {
+                uint64_t now = timer_uptime_ms(), at = to_uptime(next_end);
+                uint64_t until = timer_deadline_ms(at > now ? at - now : 0);
+                if (until < deadline)
+                    deadline = until;
+            }
+        }
         uint64_t flags = spin_lock_irqsave(&fw_lock);
-        if (!fw.kick)
-            wait_queue_wait(&fw_wake, &fw_lock, timer_deadline_ms(FIREWALL_RETRY_MS));
+        if (!fw.kick) {
+            thread_idle = deadline == WAIT_FOREVER;
+            wait_queue_wait_idle(&fw_wake, &fw_lock, deadline);
+            thread_idle = false;
+        }
+        thread_wakes++;
         fw.kick = false;
         spin_unlock_irqrestore(&fw_lock, flags);
     }
@@ -2107,6 +2164,10 @@ static int firewall_thread(void *unused)
 
 void firewall_init(void)
 {
+    /* Before the thread: a mount between the two would kick a thread not
+     * there yet - harmless, it looks once when it starts anyway. */
+    if (block_add_change_hook(mounts_changed) < 0)
+        panic("firewall_init: no room for its block change hook");
     struct thread *t = thread_create("firewall", firewall_thread, NULL);
     if (t == NULL) {
         /* Filtering still works (deny, no rules); they just can't be kept. */

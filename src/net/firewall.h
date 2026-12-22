@@ -138,7 +138,7 @@
 
 /* Where the rules are kept, and the settings "domain" they belong to. */
 #define FIREWALL_STORE_PATH "/home/root/Settings/firewall.conf"
-#define FIREWALL_RETRY_MS   5000        /* how often the thread looks at /home */
+#define FIREWALL_RETRY_MS   5000        /* a failed load or save, tried again */
 #define FIREWALL_STORE_MAX  (64u * 1024)    /* firewall.conf is never bigger  */
 /* Audit records driven by packets (the header, AUDIT). */
 #define FIREWALL_AUDIT_MS     10000
@@ -266,6 +266,9 @@ void firewall_test_network(const struct net_fw_network *n);
  * background, which a test measuring the whole system's memory must not
  * see half done. */
 void firewall_test_settle(uint32_t timeout_ms);
+/* Tests (K425): how often the firewall thread has woken since boot, and
+ * whether it sleeps now with no deadline (nothing to do until kicked). */
+void firewall_test_thread(uint64_t *wakes, bool *idle);
 /* Tests: are two sets of networks the same by identity (gateway MAC, and
  * the Wi-Fi name where both know it)? What "another network" means for
  * forgetting the guard's blocks. */

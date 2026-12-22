@@ -1732,19 +1732,36 @@ uint64_t block_generation(void)
     return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
 }
 
-static void (*change_hook)(void);        /* release / acquire */
+/* Who is told of every change: a few fixed slots, filled at boot (the
+ * disk service's waiters, the firewall's thread - K425) and never
+ * emptied, so block_changed reads them without a lock (release /
+ * acquire per slot). */
+#define CHANGE_HOOKS 4
+static void (*change_hooks[CHANGE_HOOKS])(void);
+static struct spinlock hooks_lock = SPINLOCK_INIT("block change hooks");
 
-void block_set_change_hook(void (*hook)(void))
+int block_add_change_hook(void (*hook)(void))
 {
-    __atomic_store_n(&change_hook, hook, __ATOMIC_RELEASE);
+    int err = -ENOSPC;
+    uint64_t flags = spin_lock_irqsave(&hooks_lock);
+    for (size_t i = 0; i < CHANGE_HOOKS && err != 0; i++) {
+        if (__atomic_load_n(&change_hooks[i], __ATOMIC_ACQUIRE) == NULL) {
+            __atomic_store_n(&change_hooks[i], hook, __ATOMIC_RELEASE);
+            err = 0;
+        }
+    }
+    spin_unlock_irqrestore(&hooks_lock, flags);
+    return err;
 }
 
 void block_changed(void)
 {
     __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
-    void (*hook)(void) = __atomic_load_n(&change_hook, __ATOMIC_ACQUIRE);
-    if (hook != NULL)
-        hook();                         /* wakes whoever waits for changes */
+    for (size_t i = 0; i < CHANGE_HOOKS; i++) {
+        void (*hook)(void) = __atomic_load_n(&change_hooks[i], __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            hook();                     /* wakes whoever waits for changes */
+    }
 }
 
 int block_claim(struct block_device *disk)

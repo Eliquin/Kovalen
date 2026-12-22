@@ -737,6 +737,11 @@ int vfs_bind(const char *path, const char *target)
             remove_mount_at(normal);
     }
     release(fs);
+    /* A folder shown elsewhere is a mount point too: the Disks app, and
+     * the firewall's thread, which keeps its rules in /home - /home
+     * moving onto a disk is a bind (K425). */
+    if (err == 0)
+        block_changed();
     return err;
 }
 
@@ -826,6 +831,8 @@ static int unmount(const char *path, const char *discard_reason)
             if (err == 0)
                 remove_mount(i);
             mutex_unlock(&mount_lock);
+            if (err == 0)
+                block_changed();        /* (as vfs_bind: K425) */
             return err;
         }
         err = mounts[i].fs->users > 0 ? -EBUSY : 0;

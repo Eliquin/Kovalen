@@ -183,7 +183,10 @@ confirmed by measuring on the Legion:
   with its link up and one every 5 s without, and the stack's timers (a
   DHCP lease's end, ARP's questions, a fragment's 30 s) set the deadline
   themselves. The `inet` thread (TCP's timers) no longer wakes once a
-  second with no timer running. On QEMU's e1000 (benchmark `net.power`,
+  second with no timer running, and the `firewall` thread (it keeps
+  firewall.conf) no longer looks at /home every 5 s: it sleeps until a
+  rule changes, a disk is mounted or /home moves, or a failed save is due
+  again (K425; KTEST `firewall_thread_sleeps_until_there_is_work`). On QEMU's e1000 (benchmark `net.power`,
   medians of 5 boots): 90 -> 1 a second idle, 55 -> 1 with an idle TCP
   connection, 10 -> 1 with a DHCP lease; `inet` 1 -> 0.
   **On the Legion, `power report` should show the `net` thread at about

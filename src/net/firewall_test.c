@@ -48,6 +48,8 @@
 #include "test/ktest_disk.h"
 #include "net/firewall.h"
 #include "fs/vfs.h"
+#include "block/block.h"
+#include "sched/thread.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
@@ -611,3 +613,46 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum ktest_fs kind)
 KTEST(firewall_save_survives_power_cuts_fat32) { power_cuts(ktest_ctx, KTEST_FS_FAT32); }
 KTEST(firewall_save_survives_power_cuts_exfat) { power_cuts(ktest_ctx, KTEST_FS_EXFAT); }
 KTEST(firewall_save_survives_power_cuts_ext4)  { power_cuts(ktest_ctx, KTEST_FS_EXT4); }
+
+/* ---------------------------------------------- the thread's sleep (K425) -- */
+
+/* Wait up to `ms` for the firewall thread to sleep with no deadline. */
+static bool thread_goes_idle(uint32_t ms, uint64_t *wakes)
+{
+    bool idle = false;
+    for (uint32_t waited = 0; waited <= ms; waited += 20) {
+        firewall_test_thread(wakes, &idle);
+        if (idle)
+            return true;
+        thread_sleep_ms(20);
+    }
+    return false;
+}
+
+/* With nothing to do the thread sleeps with no deadline (it woke every
+ * FIREWALL_RETRY_MS, 5 s, before K425), and a change of the mounts - /home
+ * may have moved - wakes it, once, after which it sleeps again. */
+KTEST(firewall_thread_sleeps_until_there_is_work)
+{
+    firewall_test_settle(5000);
+    uint64_t before = 0, after = 0, woken = 0;
+    bool idle = thread_goes_idle(10000, &before);
+    if (!idle) {
+        struct net_fw_status st;
+        firewall_get_status(&st);
+        kprintf("\n      the firewall thread keeps a deadline (store: %s)", st.store);
+    }
+    KCHECK(idle);
+    /* Longer than the old period: not a single wake-up. */
+    thread_sleep_ms(FIREWALL_RETRY_MS + 2000);
+    firewall_test_thread(&after, &idle);
+    if (after != before)
+        kprintf("\n      it woke %lu times while idle", (unsigned long)(after - before));
+    KCHECK_EQ(after - before, 0);
+    KCHECK(idle);
+    /* What block_changed's hook does (vfs_mount, vfs_bind, unmounts). */
+    block_changed();
+    KCHECK(thread_goes_idle(5000, &woken));
+    KCHECK(woken > after);
+    KCHECK(woken - after <= 2);         /* the kick, and perhaps a disk service's */
+}
