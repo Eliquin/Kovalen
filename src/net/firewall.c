@@ -162,10 +162,13 @@ static struct {
     bool restored;                      /* K419: blocks given back on load   */
     /* K419 review: the file was damaged and its last good copy could not
      * be read (an error, not "there is none"): the copy may still hold
-     * block rules the damage cost, so no save writes over it - for this
-     * boot, root's changes included (a later damage then gives back an
-     * older copy's blocks: only closes more). Cleared by a load that
-     * reads the copy. */
+     * block rules the damage cost, so no save writes over it - root's
+     * changes included (a later damage then gives back an older copy's
+     * blocks: only closes more). Cleared by a load that reads the copy.
+     * K511: it outlives the boot - before a save writes the file whole
+     * while it is set, the mark FIREWALL_KEEP_PATH goes on the disk, and
+     * a load that finds the mark reads the copy even of a whole file
+     * (store_load). */
     bool keep_good;
     struct fw_rule rules[NET_FW_RULES2_MAX];
     size_t count;
@@ -2240,7 +2243,18 @@ static int store_load(void)
     size_t restored = 0, no_room = 0;
     int good_err = 0;
     bool good_damaged = false, need_good = false;
-    if (had_file && file->problems > 0) {
+    /* K511: the mark says an earlier boot could not read the copy after
+     * a damage, and its later save wrote the file whole without the
+     * blocks the damage cost: the copy is read now as for a damaged
+     * file, and its block rules (never its allow rules or options) go
+     * in. Read as root, like the copy. */
+    bool keep_mark = false;
+    if (had_file && file->problems == 0) {
+        saved = cred_begin_system_work();
+        keep_mark = exists(FIREWALL_KEEP_PATH);
+        cred_end_system_work(saved);
+    }
+    if (had_file && (file->problems > 0 || keep_mark)) {
         struct firewall_saved *good = kmalloc(sizeof *good);
         if (good == NULL) {
             good_err = -ENOMEM;
@@ -2297,10 +2311,12 @@ static int store_load(void)
         fw.strict = file->conf.strict;
         fw.forced = file->forced;
         fw.restored = restored > 0;
-        if (file->problems > 0 && good_err < 0 && good_err != -ENOENT)
+        bool read_good = file->problems > 0 || keep_mark;
+        if (read_good && good_err < 0 && good_err != -ENOENT)
             fw.keep_good = true;            /* (an -ENOMEM too: not looked at) */
-        else if (file->problems > 0 && good_err == 0)
-            fw.keep_good = false;           /* read: what it held is in force */
+        else if (read_good)
+            fw.keep_good = false;           /* read (what it held is in force),
+                                               or none left to keep */
         /* Each app's cap, as the file says (K412; lock order: fw_lock,
          * then apps_lock). */
         caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
@@ -2313,7 +2329,10 @@ static int store_load(void)
         guard_off = !guard.on;
         /* A G7 or an older version 2 file: written again in today's
          * version. */
-        fw.unsaved = file->migrated || file->outdated || need_good;
+        fw.unsaved = file->migrated || file->outdated || need_good ||
+                     (keep_mark && !fw.keep_good);  /* K511: the blocks given
+                                                       back saved, the mark
+                                                       taken off */
         fw.kick |= fw.unsaved;
         fw.generation++;
         rebuild_locked();
@@ -2322,6 +2341,9 @@ static int store_load(void)
         fw.unsaved = true;                      /* root's newer changes go in */
         restored = 0;                           /* (the file's rules, and so its
                                                    copy's, are not used) */
+        if (keep_mark)
+            fw.keep_good = true;                /* K511: the copy and its mark
+                                                   kept for a later load */
     }
     fw.changed_before_load = false;
     fw.loaded = true;
@@ -2352,6 +2374,28 @@ static int store_load(void)
     if (guard_off)
         klog_warn("Firewall: the scan and flood guard is OFF (as saved): no machine is "
                   "blocked for scanning or flooding (`firewall guard on`)");
+    if (keep_mark) {
+        if (restored > 0)
+            klog_warn("Firewall: gave back %lu block rule(s) from the last good copy, which "
+                      "an earlier boot could not read after %s was damaged (K511)",
+                      (unsigned long)restored, FIREWALL_STORE_PATH);
+        else if (good_err < 0 && good_err != -ENOENT)
+            klog_warn("Firewall: the last good copy (%s) still can't be read (%s): kept as it "
+                      "is, not written over until it can be", FIREWALL_GOOD_PATH,
+                      error_name(good_err));
+        else if (good_damaged)
+            klog_warn("Firewall: the last good copy (%s) is damaged: the block rules an "
+                      "earlier damage cost can't be given back", FIREWALL_GOOD_PATH);
+        if (no_room > 0)
+            klog_warn("Firewall: %lu block rule(s) of the last good copy did not fit",
+                      (unsigned long)no_room);
+        struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
+        audit_change(&w, "load: the last good copy kept from an earlier damage read: %lu block "
+                     "rule(s) given back%s", (unsigned long)restored,
+                     good_damaged ? " (it is damaged)"
+                     : good_err == -ENOENT ? " (there is none)"
+                     : good_err < 0 ? " (unreadable: still kept)" : "");
+    }
     if (had_file && file->problems > 0) {
         if (restored > 0)
             klog_warn("Firewall: gave back %lu block rule(s) the damaged %s had lost, from its "
@@ -2366,8 +2410,8 @@ static int store_load(void)
                       "the damage cost can't be given back", error_name(good_err));
         else if (good_err < 0)
             klog_warn("Firewall: the last good copy (%s) can't be read (%s): kept as it is, "
-                      "not written over until it can be, this boot", FIREWALL_GOOD_PATH,
-                      error_name(good_err));
+                      "not written over until a load can read it (this boot or a later one)",
+                      FIREWALL_GOOD_PATH, error_name(good_err));
         if (no_room > 0)
             klog_warn("Firewall: %lu block rule(s) of the last good copy did not fit",
                       (unsigned long)no_room);
@@ -2422,6 +2466,13 @@ static int store_save(void)
 
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
+    /* K511: the copy is kept (keep_good): the mark goes on the disk
+     * BEFORE the file is written whole, so a boot after this save still
+     * knows the copy holds blocks the file lost. Not written, no save. */
+    if (err == 0 && keep_good && !exists(FIREWALL_KEEP_PATH))
+        err = vfs_save_atomic(FIREWALL_KEEP_PATH, FIREWALL_KEEP_TEXT,
+                              sizeof FIREWALL_KEEP_TEXT - 1,
+                              FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
     if (err == 0)
         err = firewall_store_write(FIREWALL_STORE_PATH, conf);
     /* K419: then the last good copy, the same text and as safely - only
@@ -2429,6 +2480,14 @@ static int store_save(void)
      * If it can't be written, the save is tried again whole. */
     if (err == 0 && !keep_good)
         err = firewall_store_write(FIREWALL_GOOD_PATH, conf);
+    /* K511: the copy written from root's rules again: the mark is
+     * stale, and AFTER the copy (a power cut between leaves a mark that
+     * merges blocks the file already has: nothing). */
+    if (err == 0 && !keep_good && exists(FIREWALL_KEEP_PATH)) {
+        err = vfs_unlink(FIREWALL_KEEP_PATH);
+        if (err == -ENOENT)
+            err = 0;
+    }
     cred_end_system_work(saved);
     kfree(conf);
     if (err == 0) {
@@ -2476,6 +2535,16 @@ void firewall_test_settle(uint32_t timeout_ms)
 void firewall_test_reload(void)
 {
     uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.loaded = false;
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+void firewall_test_reboot(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.keep_good = false;               /* (a boot knows only the disk) */
     fw.loaded = false;
     fw.kick = true;
     wait_queue_wake_all(&fw_wake);

@@ -235,7 +235,11 @@ old file or the whole new one.
   since), the firewall stays in its safe mode and says so
   (`NET_FW_RESTORED`, the log, the audit record) until root's next
   change writes both whole. A copy damaged too gives nothing back. A
-  power cut between the two writes leaves the copy one save older: at
+  copy that can't be READ then is kept, not written over; before the
+  file is next written whole, a mark (`firewall.conf.keep-good`, K511)
+  goes on the disk, so a later boot still reads the copy and gives its
+  block rules back once it can, then writes the copy again and removes
+  the mark. A power cut between the two writes leaves the copy one save older: at
   worst a block rule root just removed comes back after damage - more
   closed, never more open.
   Version 3 (K412) also keeps each app's network cap (`net cap`), with

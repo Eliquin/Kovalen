@@ -150,6 +150,13 @@
  * the file; read only when the file is damaged, to give back its block
  * rules (firewall.c, FAILING SAFE). */
 #define FIREWALL_GOOD_PATH  "/home/root/Settings/firewall.conf.last-good"
+/* K511: on the disk while the copy must not be written over (an earlier
+ * load could not read it after a damage); its words are for a person
+ * looking - only whether it exists counts. */
+#define FIREWALL_KEEP_PATH  "/home/root/Settings/firewall.conf.keep-good"
+#define FIREWALL_KEEP_TEXT  "firewall.conf.last-good could not be read after firewall.conf " \
+                            "was damaged: it is kept, and its block rules go back in once " \
+                            "it reads.\n"
 #define FIREWALL_RETRY_MS   5000        /* a failed load or save, tried again */
 #define FIREWALL_STORE_MAX  (64u * 1024)    /* firewall.conf is never bigger  */
 /* Audit records driven by packets (the header, AUDIT). */
@@ -288,6 +295,9 @@ void firewall_test_settle(uint32_t timeout_ms);
 /* Tests: read firewall.conf again, as at boot or when /home moves (the
  * thread does it; firewall_test_settle waits for it). */
 void firewall_test_reload(void);
+/* Tests (K511): the same, as a boot would - forgetting what only memory
+ * held (that the last good copy is to be kept). */
+void firewall_test_reboot(void);
 /* Tests (K425): how often the firewall thread has woken since boot, and
  * whether it sleeps now with no deadline (nothing to do until kicked). */
 void firewall_test_thread(uint64_t *wakes, bool *idle);
