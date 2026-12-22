@@ -73,6 +73,7 @@
  */
 #include <stdint.h>
 #include <stdbool.h>
+#include "security/random_seed.h"
 #include "drivers/nvme.h"
 #include "drivers/driver_list.h"
 #include "drivers/pci.h"
@@ -902,6 +903,7 @@ static bool identify(struct nvme *n, struct nvme_controller_id *id)
         return false;
     nvme_parse_identify_controller(n->bounce, id);
     strlcpy(n->serial, id->serial, sizeof n->serial);
+    random_seed_note_disk('n', n->serial);    /* the seed's machine tie (K472) */
     strlcpy(n->firmware, id->firmware, sizeof n->firmware);
     strlcpy(n->device.model, id->model, sizeof n->device.model);
     n->vendor = id->vendor;
