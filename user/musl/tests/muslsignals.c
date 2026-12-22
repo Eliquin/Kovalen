@@ -6,8 +6,9 @@
  * SA_RESETHAND, SA_RESTART against EINTR, a handler changing the
  * interrupted registers, alarm, setitimer and POSIX timers (SIGEV_SIGNAL
  * and SIGEV_THREAD), and (K238) sigqueue's value, sigtimedwait and
- * sigwaitinfo on the kernel's SIGNAL_WAIT (how soon they wake), and
- * kill(0) and kill(-1). Exits 0 only if everything holds.
+ * sigwaitinfo on the kernel's SIGNAL_WAIT (how soon they wake),
+ * kill(0) and kill(-1), and (K239) ppoll's, pselect's and epoll_pwait's
+ * mask set atomically with the wait. Exits 0 only if everything holds.
  *
  * Other modes, for itself and the kernel tests (src/proc/musl_test.c):
  * "target PID" (a child waiting for SIGUSR1 from PID), "exit7",
@@ -15,9 +16,12 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <stdint.h>
@@ -223,6 +227,74 @@ static void check_eintr_and_restart(void)
 	close(restart_pipe[0]);
 	close(restart_pipe[1]);
 	signal(SIGALRM, SIG_DFL);
+}
+
+/* ------------------------------------------- ppoll's mask (K239) -- */
+
+/* The self-pipe race ppoll exists to close: SIGUSR1 blocked, sent, then
+ * ppoll with a mask that unblocks it must end at once with EINTR (the
+ * handler run), never sleep through it; afterwards the old mask is back.
+ * The same for pselect and epoll_pwait. */
+static void check_ppoll_mask(void)
+{
+	struct sigaction sa = { .sa_handler = on_alarm };
+	sigaction(SIGUSR1, &sa, NULL);
+	sigset_t usr1, before, empty, after;
+	sigemptyset(&usr1);
+	sigaddset(&usr1, SIGUSR1);
+	sigemptyset(&empty);
+	CHECK(sigprocmask(SIG_BLOCK, &usr1, &before) == 0);
+	int ends[2];
+	CHECK(pipe(ends) == 0);
+	struct timespec five = { 5, 0 };
+	for (int round = 0; round < 3; round++) {
+		got = 0;
+		CHECK(raise(SIGUSR1) == 0);
+		CHECK(got == 0);                /* blocked: pending */
+		struct timespec start, end;
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		errno = 0;
+		int r;
+		if (round == 0) {
+			struct pollfd p = { ends[0], POLLIN, 0 };
+			r = ppoll(&p, 1, &five, &empty);
+		} else if (round == 1) {
+			fd_set in;
+			FD_ZERO(&in);
+			FD_SET(ends[0], &in);
+			r = pselect(ends[0] + 1, &in, NULL, NULL, &five, &empty);
+		} else {
+			int ep = epoll_create1(0);
+			struct epoll_event ev = { .events = EPOLLIN };
+			CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, ends[0], &ev) == 0);
+			r = epoll_pwait(ep, &ev, 1, 5000, &empty);
+			close(ep);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		long ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+		CHECK(r == -1 && errno == EINTR);
+		CHECK(got == 1);
+		CHECK(ms < 2000);
+		CHECK(sigprocmask(SIG_BLOCK, NULL, &after) == 0 && sigismember(&after, SIGUSR1));
+	}
+	/* Ready with nothing pending: the mask is back, nothing delivered. */
+	CHECK(write(ends[1], "x", 1) == 1);
+	struct pollfd p = { ends[0], POLLIN, 0 };
+	got = 0;
+	CHECK(ppoll(&p, 1, &five, &empty) == 1 && (p.revents & POLLIN));
+	CHECK(got == 0);
+	CHECK(sigprocmask(SIG_BLOCK, NULL, &after) == 0 && sigismember(&after, SIGUSR1));
+	/* poll with nothing to watch sleeps its timeout. */
+	struct timespec start, end;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	CHECK(poll(NULL, 0, 50) == 0);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	long ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	CHECK(ms >= 49);
+	close(ends[0]);
+	close(ends[1]);
+	CHECK(sigprocmask(SIG_SETMASK, &before, NULL) == 0);
+	signal(SIGUSR1, SIG_DFL);
 }
 
 /* ------------------------------------------------- alarm and timers -- */
@@ -670,6 +742,7 @@ int main(int argc, char **argv)
 	check_altstack_and_resethand();
 	check_context_change();
 	check_eintr_and_restart();
+	check_ppoll_mask();
 	check_alarm();
 	check_posix_timers();
 	check_timer_thread();

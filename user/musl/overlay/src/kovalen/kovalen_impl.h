@@ -187,6 +187,7 @@ hidden long __kv_pause(void);
 
 /* poll.c */
 hidden long __kv_poll(void *fds, long n, long timeout_ms);
+hidden long __kv_poll_mask(void *fds, long n, long timeout_ms, const uint64_t *mask);
 hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size);
 hidden long __kv_pselect(long n, void *r, void *w, void *e, const void *ts, long tv_us,
                          const void *mask_arg);

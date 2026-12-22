@@ -620,6 +620,14 @@ and `process/posix_spawn{,p}.c`.
   `HANDLE_WAIT` (up to 128 handles). Files and folders are always ready;
   the console is polled in 20 ms slices of `CONSOLE_READ` with a timeout
   when mixed with handles, its read-ahead kept for the next `read` (K239).
+  `ppoll`'s, `pselect`'s and `epoll_pwait`'s signal mask goes to the
+  kernel with each wait (`struct handle_wait_signals`, abi/syscall.h),
+  which sets it in the same step as the wait begins - a signal it
+  unblocks, sent just before, ends the wait with EINTR instead of being
+  missed - and puts the old one back when the call returns, or after the
+  handler on EINTR (K239). With the console in the set, the mask's
+  signals are looked at between its slices. `poll` with no descriptors
+  sleeps for its timeout, as on Linux.
 * **Sockets** (`socket.c`): TCP and UDP over IPv4 on `SYS_SOCKET`,
   addresses and options translated; IPv6 and AF_UNIX are EAFNOSUPPORT.
   A UDP descriptor is marked (`KV_FDF_DATAGRAM`) and receives with
@@ -891,12 +899,12 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pipe` | **2 (done)** | `PIPE_CREATE` |
 | `pipe2` | **2 (done)** | `PIPE_CREATE` (O_NONBLOCK → `PIPE_SET_FLAGS`, O_CLOEXEC kept in the fd table) |
 | `poll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
-| `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
+| `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
 | `prctl` | **2 (done)** | PR_SET_NAME/GET_NAME kept in user space; others EINVAL |
 | `pread64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
-| `pselect6` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
+| `pselect6` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
 | `pwrite64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
@@ -972,7 +980,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
-| `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set around it as `ppoll` (K239) |
+| `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set atomically with the wait as `ppoll`'s |
 | `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
@@ -1691,7 +1699,7 @@ leave approximate, K275); no inode numbers or settable
 file times (K236); `fcntl` locks only approximate POSIX (K237; `pread`
 and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `kill(0)` and
 `kill(-1)` (K238, done: section 5.5); `poll` on the console in slices and
-`ppoll`'s mask not atomic (K239); no fork, process groups or sessions,
+the console seen in slices by `poll` when mixed with handles (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
 clock and count no overruns (K241); no shell or Unix tools (K242); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in

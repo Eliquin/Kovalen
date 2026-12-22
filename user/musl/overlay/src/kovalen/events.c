@@ -591,7 +591,7 @@ static __thread int epoll_depth;    /* an epoll watched by an epoll ... */
 /* Wait on epoll object o; `peek`: only say whether something is ready
  * (for poll on an epoll descriptor - one-shot entries stay armed). */
 static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, long timeout,
-                           int peek)
+                           int peek, const uint64_t *mask)
 {
 	unsigned long long deadline = 0;
 	if (timeout > 0)
@@ -605,7 +605,7 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 		int n = o->list ? snapshot(o, pfd, index) : 0;
 		unlock_obj(o, &saved);
 		epoll_depth++;
-		long r = __kv_poll(pfd, n, timeout);
+		long r = __kv_poll_mask(pfd, n, timeout, mask);
 		epoll_depth--;
 		if (r < 0) {
 			got = r;
@@ -664,16 +664,10 @@ hidden long __kv_epoll_pwait(long epfd, void *events_out, long max, long timeout
 		return -KE_INVAL;
 	if (epoll_depth > 4)
 		return -KE_INVAL;
-	uint64_t old_mask = 0;
-	if (mask) {
-		if (mask_size != 8)
-			return -KE_INVAL;
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, mask, &old_mask);
-	}
-	long got = epoll_wait_obj(&objs[i], events_out, max, timeout, 0);
-	if (mask)
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old_mask, 0);
-	return got;
+	if (mask && mask_size != 8)
+		return -KE_INVAL;
+	/* The mask is set with each wait, atomically (as ppoll, K239). */
+	return epoll_wait_obj(&objs[i], events_out, max, timeout, 0, mask);
 }
 
 /* ---------------------------------------------------- reads, writes -- */
@@ -740,7 +734,7 @@ hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, i
 		if (!(events & IN_BITS) || epoll_depth > 4)
 			return 0;
 		*slices = 1;
-		return epoll_wait_obj(o, 0, 1, 0, 1) > 0 ? (events & IN_BITS) : 0;
+		return epoll_wait_obj(o, 0, 1, 0, 1, 0) > 0 ? (events & IN_BITS) : 0;
 	}
 	default:
 		return L_EPOLLNVAL;

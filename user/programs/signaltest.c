@@ -20,6 +20,9 @@
  *     times out when the first call would have
  *   - the alternate stack (K96): refusals, handlers on it (nested ones
  *     further down), a stack overflow caught there
+ *   - SYS_HANDLE_WAIT with signals (K239, K245): the mask set with the
+ *     wait (a signal pending before it ends it), the old mask back, a
+ *     watched blocked signal ending the wait without being taken
  *
  * With no argument it runs all of these; exit code = failed checks. The
  * other modes are helpers for the tests above and for the kernel tests
@@ -1011,6 +1014,102 @@ static void test_faults(void)
     CHECK(code == EXIT_CRASHED(14), "segvtwice ended with %d", code);
 }
 
+/* ---- SYS_HANDLE_WAIT with signals (K239, K245) ------------------------- */
+
+static int64_t mask_now(void)
+{
+    uint64_t now = 0;
+    signal_mask(SIGNAL_BLOCK, 0, &now);
+    return (int64_t)now;
+}
+
+static void test_handle_wait_signals(void)
+{
+    main_thread = thread_self();
+    int ends[2];
+    CHECK(pipe_create(ends, 0) == 0, "pipe");
+    struct handle_wait w = { ends[0], HANDLE_READABLE, 0, 0 };
+    CHECK(signal_handle(SIGUSR1, counting_handler, 0) == 0, "signal_handle");
+    CHECK(signal_mask(SIGNAL_SETMASK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "block");
+
+    /* The mask is swapped in with the wait: a signal sent BEFORE the
+     * call, blocked until then, ends it at once (ppoll's race closed),
+     * its handler runs, and the old mask is back afterwards. */
+    handled[SIGUSR1] = 0;
+    CHECK(signal_send(getpid(), SIGUSR1) == 0, "send");
+    struct handle_wait_signals s = { 0, 0, 0, HANDLE_WAIT_SET_MASK, 0 };
+    uint64_t start = uptime_ms();
+    long r = handle_wait_signals(&w, 1, 5000, &s);
+    CHECK(r == -EINTR, "a pending signal under the wait's mask gave %ld", r);
+    CHECK(uptime_ms() - start < 3000, "the wait did not end at once");
+    CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
+    CHECK(mask_now() == (int64_t)SIGNAL_BIT(SIGUSR1), "mask after: %lx",
+          (unsigned long)mask_now());
+
+    /* ... and one sent during the wait. */
+    handled[SIGUSR1] = 0;
+    struct poke poke = { .delay_ms = 50, .sig = SIGUSR1, .futex = NULL, .pipe_write = -1 };
+    thread_t t = poke_main(&poke);
+    start = uptime_ms();
+    r = handle_wait_signals(&w, 1, 5000, &s);
+    thread_join(t, NULL);
+    CHECK(r == -EINTR, "a signal during the wait gave %ld", r);
+    CHECK(uptime_ms() - start < 3000, "the wait was not cut short");
+    CHECK(handled[SIGUSR1] == 1, "the handler ran %d times", handled[SIGUSR1]);
+    CHECK(mask_now() == (int64_t)SIGNAL_BIT(SIGUSR1), "mask after: %lx",
+          (unsigned long)mask_now());
+
+    /* Ready with no signal: the old mask is back at once. */
+    CHECK(file_write(ends[1], "x", 1) == 1, "write");
+    r = handle_wait_signals(&w, 1, 5000, &s);
+    CHECK(r == 1 && (w.ready & HANDLE_READABLE), "ready gave %ld", r);
+    CHECK(mask_now() == (int64_t)SIGNAL_BIT(SIGUSR1), "mask after a ready wait");
+    char byte;
+    CHECK(file_read(ends[0], &byte, 1) == 1, "read");
+
+    /* A watched signal ends the wait while it stays blocked and pending:
+     * not delivered, not taken; with no entries at all. */
+    handled[SIGUSR1] = 0;
+    t = poke_main(&poke);
+    struct handle_wait_signals watch = { 0, SIGNAL_BIT(SIGUSR1), 0, 0, 0 };
+    start = uptime_ms();
+    r = handle_wait_signals(NULL, 0, 5000, &watch);
+    thread_join(t, NULL);
+    CHECK(r == 0, "a watched signal gave %ld", r);
+    CHECK(uptime_ms() - start < 3000, "the watched signal did not end the wait");
+    CHECK(watch.pending == SIGNAL_BIT(SIGUSR1), "pending %lx", (unsigned long)watch.pending);
+    CHECK(handled[SIGUSR1] == 0, "a blocked signal's handler ran");
+    uint64_t pending = 0;
+    CHECK(signal_pending(&pending) == 0 && (pending & SIGNAL_BIT(SIGUSR1)), "not pending");
+    /* Pending already: the next wait ends at once, with the entries. */
+    r = handle_wait_signals(&w, 1, 5000, &watch);
+    CHECK(r == 0 && watch.pending == SIGNAL_BIT(SIGUSR1), "again: %ld", r);
+    CHECK(signal_mask(SIGNAL_UNBLOCK, SIGNAL_BIT(SIGUSR1), NULL) == 0, "unblock");
+    CHECK(handled[SIGUSR1] == 1, "delivered %d times on unblock", handled[SIGUSR1]);
+
+    /* No signal: a timeout, pending 0. */
+    watch.pending = ~0ull;
+    start = uptime_ms();
+    r = handle_wait_signals(NULL, 0, 30, &watch);
+    CHECK(r == 0 && watch.pending == 0, "timeout: %ld, pending %lx", r,
+          (unsigned long)watch.pending);
+    CHECK(uptime_ms() - start >= 30, "the timeout was short");
+
+    /* Refusals. */
+    struct handle_wait_signals bad = { 0, 0, 0, 2, 0 };
+    CHECK(handle_wait_signals(&w, 1, 0, &bad) == -EINVAL, "unknown flag");
+    bad.flags = 0;
+    bad.reserved = 1;
+    CHECK(handle_wait_signals(&w, 1, 0, &bad) == -EINVAL, "reserved");
+    CHECK(handle_wait(NULL, 0, 0) == -EINVAL, "no entries, no signals");
+    CHECK(handle_wait_signals(&w, 1, 0, (struct handle_wait_signals *)8) == -EFAULT,
+          "a bad pointer");
+    CHECK(signal_mask(SIGNAL_SETMASK, 0, NULL) == 0, "clear the mask");
+    CHECK(signal_default(SIGUSR1) == 0, "back to the default");
+    handle_close(ends[0]);
+    handle_close(ends[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -1026,6 +1125,7 @@ int main(int argc, char **argv)
     test_faults();
     test_queue();
     test_alt_stack();
+    test_handle_wait_signals();
 
     if (failures == 0)
         printf("signaltest: all passed\n");

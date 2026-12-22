@@ -843,6 +843,12 @@ static inline int display_present(int handle, const struct display_frame *frame,
  * Returns how many entries have a non-zero `ready`, 0 on timeout. */
 static inline long handle_wait(struct handle_wait *items, size_t count, uint64_t timeout_ms)
 { return syscall3(SYS_HANDLE_WAIT, items, count, timeout_ms); }
+/* The same with signals for the wait (struct handle_wait_signals in
+ * abi/syscall.h; K239): a mask set atomically with the wait and/or
+ * blocked signals whose arrival ends it. `count` may be 0. */
+static inline long handle_wait_signals(struct handle_wait *items, size_t count,
+                                       uint64_t timeout_ms, struct handle_wait_signals *signals)
+{ return syscall4(SYS_HANDLE_WAIT, items, count, timeout_ms, signals); }
 /* Stop every service and program, save all data and switch off
  * (POWER_OFF) or restart (POWER_RESTART). The request goes to initk,
  * process 1, which decides (root, or the program in the foreground: the

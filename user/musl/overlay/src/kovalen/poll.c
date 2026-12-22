@@ -9,7 +9,10 @@
  * moment, then the console (a read ahead with a timeout, console.c) -
  * until something is ready (debt K239: up to CONSOLE_SLICE_MS later than
  * the event). Signals end a wait with -EINTR, never restarted (as Linux's
- * poll after a handler).
+ * poll after a handler). ppoll's and pselect's mask goes to the kernel
+ * with each wait (struct handle_wait_signals), which sets it in the same
+ * step as the wait begins (K239); with the console, the mask's signals
+ * are looked at between its slices.
  *
  * The layer's objects (events.c: eventfd, timerfd, signalfd, epoll) say
  * what they are ready for now and which handle to wait on; those that
@@ -69,8 +72,9 @@ static short from_ready(unsigned ready, short events)
 	return r;
 }
 
-/* timeout_ms < 0: no timeout. */
-hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
+/* timeout_ms < 0: no timeout. `mask`: ppoll's signal mask for the wait,
+ * or 0 to keep the thread's. */
+hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t *mask)
 {
 	struct kv_pollfd *fds = fds_in;
 	if (n < 0 || n > KV_FD_MAX)
@@ -133,14 +137,24 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 	if (timeout_ms > 0)
 		deadline = __kv_monotonic_ns() + (unsigned long long)timeout_ms * 1000000ull;
 	long wait = ready ? 0 : timeout_ms;
+	/* The mask goes with every SYS_HANDLE_WAIT, set by the kernel in the
+	 * same step as the wait (K239): a signal it unblocks that came before
+	 * (or between two waits) ends the next one at once with -EINTR. */
+	struct handle_wait_signals sigs = { mask ? *mask : 0, 0, 0,
+	                                    mask ? HANDLE_WAIT_SET_MASK : 0, 0 };
 	for (;;) {
 		long slice = wait;
-		if ((console >= 0 && count > 0) || slicing)
+		/* (The console can't take a mask: with one, it is read in
+		 * slices too, the mask's signals looked at between them.) */
+		if ((console >= 0 && (count > 0 || mask)) || slicing)
 			if (slice < 0 || slice > CONSOLE_SLICE_MS)
 				slice = CONSOLE_SLICE_MS;
-		if (count > 0) {
-			long r = KVB3(SYS_HANDLE_WAIT, items, count,
-			              console >= 0 ? 0 : (slice < 0 ? (long)TIMEOUT_FOREVER : slice));
+		/* Nothing to watch at all: a plain wait for the time (poll with
+		 * no descriptors sleeps, as on Linux) or a signal. */
+		if (count > 0 || mask || (console < 0 && !slicing)) {
+			long r = KVB4(SYS_HANDLE_WAIT, count ? items : 0, count,
+			              console >= 0 ? 0 : (slice < 0 ? (long)TIMEOUT_FOREVER : slice),
+			              &sigs);
 			if (r < 0)
 				return __kv_err(r);
 			if (r > 0) {
@@ -154,7 +168,7 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				}
 			}
 		}
-		if (count == 0 && console < 0 && slicing && slice != 0) {
+		if (count == 0 && console < 0 && slicing && slice != 0 && !mask) {
 			long r = KVB2(SYS_SLEEP, slice, 0);
 			if (r == -KE_INTR)
 				return -KE_INTR;
@@ -191,7 +205,7 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				}
 			}
 		}
-		if (ready || wait == 0 || (count == 0 && console < 0 && !slicing))
+		if (ready || wait == 0)
 			return ready;
 		if (wait > 0) {
 			unsigned long long now = __kv_monotonic_ns();
@@ -199,9 +213,12 @@ hidden long __kv_poll(void *fds_in, long n, long timeout_ms)
 				return 0;
 			wait = (long)((deadline - now + 999999) / 1000000);
 		}
-		if (count == 0 && console < 0 && !slicing)
-			return 0;
 	}
+}
+
+hidden long __kv_poll(void *fds, long n, long timeout_ms)
+{
+	return __kv_poll_mask(fds, n, timeout_ms, 0);
 }
 
 struct kv_timespec {
@@ -219,14 +236,10 @@ static long timeout_of(const struct kv_timespec *ts)
 	return ts->sec * 1000 + (ts->nsec + 999999) / 1000000;
 }
 
-/* With a signal mask for the wait (not atomic with it: debt K239). */
-static long masked(const void *mask, long size, uint64_t *old)
+/* ppoll's and pselect's mask: none, or 8 bytes (Linux's sigset size). */
+static long mask_ok(const void *mask, long size)
 {
-	if (!mask)
-		return 0;
-	if (size != 8)
-		return -KE_INVAL;
-	return __kv_err(KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, mask, old));
+	return mask && size != 8 ? -KE_INVAL : 0;
 }
 
 hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size)
@@ -234,14 +247,10 @@ hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long
 	long t = timeout_of(ts);
 	if (t == -KE_INVAL - 1000)
 		return -KE_INVAL;
-	uint64_t old;
-	long r = masked(mask, size, &old);
+	long r = mask_ok(mask, size);
 	if (r < 0)
 		return r;
-	r = __kv_poll(fds, n, t);
-	if (mask)
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old, 0);
-	return r;
+	return __kv_poll_mask(fds, n, t, mask);
 }
 
 /* select and pselect6: the sets become a poll array. tv_us >= 0 is
@@ -277,18 +286,15 @@ hidden long __kv_pselect(long n, void *r_in, void *w_in, void *e_in, const void 
 		fds[count].revents = 0;
 		count++;
 	}
-	uint64_t old = 0;
 	const void *mask = 0;
 	if (mask_arg) {
 		const unsigned long *a = mask_arg;
 		mask = (const void *)a[0];
-		long r = masked(mask, (long)a[1], &old);
+		long r = mask_ok(mask, (long)a[1]);
 		if (r < 0)
 			return r;
 	}
-	long r = __kv_poll(fds, count, timeout);
-	if (mask)
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old, 0);
+	long r = __kv_poll_mask(fds, count, timeout, mask);
 	if (r < 0)
 		return r;
 	for (int i = 0; i < count; i++)
