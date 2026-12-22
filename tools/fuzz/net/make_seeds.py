@@ -79,9 +79,14 @@ def frames():
     }
 
 
-def segment(flags, mode, seq, ack, data=b"", options=b""):
+def segment(flags, mode, seq, ack, data=b"", options=b"", ts=None):
+    # ts=(tsval, tsecr): mode bit 2 (K401), the two after the options.
+    if ts is not None:
+        mode |= 0x04
     return (bytes([0, flags, mode]) + struct.pack("!IIH", seq, ack, 65535) +
-            bytes([len(options)]) + options + struct.pack("!H", len(data)) + data)
+            bytes([len(options)]) + options +
+            (struct.pack("!II", *ts) if ts is not None else b"") +
+            struct.pack("!H", len(data)) + data)
 
 
 def tcp_seeds():
@@ -92,7 +97,19 @@ def tcp_seeds():
     active = (b"\x06" + segment(0x12, 0x42, 5000, 0) + segment(0x18, 0x43, 0, 0, b"data") +
               b"\x02\x00" + struct.pack("!H", 3) + b"abc" + b"\x84\x00" + segment(0x11, 0x43, 0, 0))
     window = hand + b"\x01" + segment(0x10, 3, 0, 0) + b"\x07\x00\x06" + struct.pack("!I", 1024)
-    return {"handshake": hand, "conversation": talk, "active": active, "options": window}
+    # K401: timestamps both ways (bit 3: relative to the clocks), then an
+    # old TSval (PAWS), a segment without one, and an active open with them.
+    rel = 0x08
+    ts_hand = (segment(0x02, rel, 1000, 0, options=b"\x02\x04\x05\xb4\x01\x03\x03\x07", ts=(100, 0)) +
+               segment(0x10, 3 | rel, 0, 0, ts=(0, 0)))
+    stamps = (ts_hand + b"\x01" + segment(0x18, 3 | rel, 0, 0, b"GET /", ts=(0, 0)) +
+              segment(0x18, 3 | rel, 0, 0, b"old", ts=(0xFFFFFF00, 0)) +
+              segment(0x18, 3, 0, 0, b"bare") + b"\x05\x01\x00" +
+              segment(0x10, 3 | rel, 0, 0, ts=(5, 0)) +
+              b"\x06" + segment(0x12, 0x42 | rel, 5000, 0, ts=(9, 0)) +
+              segment(0x18, 0x43 | rel, 0, 0, b"data", ts=(0, 0)))
+    return {"handshake": hand, "conversation": talk, "active": active, "options": window,
+            "timestamps": stamps}
 
 
 def dhcp_seeds():

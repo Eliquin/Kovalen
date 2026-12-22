@@ -22,6 +22,8 @@
 #include "net/fwguard.h"
 #include "net/netlog.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
+#include "security/agents.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "mm/kheap.h"
@@ -133,6 +135,8 @@ struct seen {
     uint32_t length;
     uint16_t mss;
     int wscale;
+    bool ts;                            /* K401: a timestamp option */
+    uint32_t tsval, tsecr;
     uint8_t data[64];                   /* the first bytes only */
 };
 
@@ -168,6 +172,11 @@ static bool decode(const struct captured *c, struct seen *out)
             out->mss = be16(t + i + 2);
         if (t[i] == 3)
             out->wscale = t[i + 2];
+        if (t[i] == 8 && t[i + 1] == 10 && i + 10 <= header) {
+            out->ts = true;
+            out->tsval = be32(t + i + 2);
+            out->tsecr = be32(t + i + 6);
+        }
         i += t[i + 1] ? t[i + 1] : 1;
     }
     size_t copy = out->length < sizeof out->data ? out->length : sizeof out->data;
@@ -204,12 +213,12 @@ static bool quiet(uint64_t ms)
     return !take(&s, ms);
 }
 
-/* A pretend machine at `from` (in 192.0.2.0/24) sends a segment.
+/* A pretend machine at `from` sends a segment to our address `to`.
  * `options` (a multiple of 4 bytes) may be NULL. */
-static void inject_from(uint32_t from, uint16_t source_port, uint16_t destination_port,
-                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
-                        const uint8_t *options, size_t options_length, const void *data,
-                        size_t length)
+static void inject_between(uint32_t from, uint32_t to, uint16_t source_port,
+                           uint16_t destination_port, uint32_t seq, uint32_t ack,
+                           uint8_t flags, uint16_t window, const uint8_t *options,
+                           size_t options_length, const void *data, size_t length)
 {
     size_t header = 20 + options_length;
     size_t total = 20 + header + length;
@@ -221,7 +230,7 @@ static void inject_from(uint32_t from, uint16_t source_port, uint16_t destinatio
     p[8] = 64;
     p[9] = IP_PROTO_TCP;
     put_be32(p + 12, from);
-    put_be32(p + 16, ME);
+    put_be32(p + 16, to);
     put_be16(p + 10, net_checksum(p, 20));
     uint8_t *t = p + 20;
     put_be16(t, source_port);
@@ -235,9 +244,19 @@ static void inject_from(uint32_t from, uint16_t source_port, uint16_t destinatio
         memcpy(t + 20, options, options_length);
     if (length)
         memcpy(t + header, data, length);
-    put_be16(t + 16, inet_checksum(from, ME, IP_PROTO_TCP, t, header + length));
+    put_be16(t + 16, inet_checksum(from, to, IP_PROTO_TCP, t, header + length));
     ip_input_packet(p, total);
     kfree(p);
+}
+
+/* A pretend machine at `from` (in 192.0.2.0/24) sends a segment to us. */
+static void inject_from(uint32_t from, uint16_t source_port, uint16_t destination_port,
+                        uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                        const uint8_t *options, size_t options_length, const void *data,
+                        size_t length)
+{
+    inject_between(from, ME, source_port, destination_port, seq, ack, flags, window, options,
+                   options_length, data, length);
 }
 
 /* The peer (192.0.2.2) sends a segment. */
@@ -979,7 +998,7 @@ KTEST(tcp_garbage_segments_never_crash)
             put_be16(packet + 16, 0);
             put_be16(packet + 16, inet_checksum(PEER, ME, IP_PROTO_TCP, packet, length));
         }
-        tcp_input(PEER, ME, packet, length);
+        tcp_input(FIREWALL_ADAPTER_UNKNOWN, PEER, ME, packet, length);
         if (i % 1000 == 0)
             tap_clear();
     }
@@ -1339,9 +1358,9 @@ KTEST(firewall_rule_checks_and_limits)
     r.source = NET_IPV4(10, 0, 0, 0);
     KCHECK_EQ(firewall_add(&r, false), 0);
     KCHECK_EQ(firewall_add(&r, false), -EEXIST);
-    KCHECK(firewall_allows(FIREWALL_UDP, NET_IPV4(10, 9, 8, 7), 1));
-    KCHECK(!firewall_allows(FIREWALL_UDP, NET_IPV4(11, 0, 0, 1), 1));
-    KCHECK(!firewall_allows(FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, NET_IPV4(10, 9, 8, 7), 1));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, NET_IPV4(11, 0, 0, 1), 1));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, NET_IPV4(10, 0, 0, 1), 1));
     KCHECK_EQ(firewall_remove(&r), 0);
     KCHECK_EQ(firewall_remove(&r), -ENOENT);
     /* At most NET_FW_RULES2_MAX (G7b; there may be others' rules). */
@@ -2444,4 +2463,592 @@ KTEST(tcp_long_connection_retransmitting_again_and_again_leaks_nothing)
     abort_leftovers();
     harness_stop();
     KCHECK(settled(sockets, memory));
+}
+
+/*
+ * K411: an app over its network cap - the TCP download it has under way
+ * pauses: the window it offers stops growing, so it closes as the peer
+ * fills what was offered, though the program reads everything at once.
+ * Every byte sent is kept and read, in order. Probes are answered "shut"
+ * until the cap's hour starts over; then the room is offered again.
+ * Before K411 the window reopened with every read and the download went
+ * on past the cap.
+ */
+#define CAP_T0 5000000ull
+
+static void cap_window_body(struct ktest_context *ktest_ctx, struct conn *k)
+{
+    KCHECK(open_as(k, "ktcapwin"));
+    if (k->s == NULL)
+        return;
+    netlog_test_clock(CAP_T0);
+    KCHECK_EQ(netlog_app_cap("ktcapwin", NET_APP_CAP_MIN), 0);
+    static uint8_t piece[1000], got[1000];
+    uint32_t sent = 0, nread = 0;
+    bool shut = false, in_order = true;
+    while (sent < 4u * 1024 * 1024) {
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        uint32_t adv = k->s->tcp.rcv_adv;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        uint32_t room = SEQ_GT(adv, k->peer_seq) ? adv - k->peer_seq : 0;
+        if (room == 0) {
+            shut = true;
+            break;
+        }
+        uint32_t n = room < sizeof piece ? room : sizeof piece;
+        for (uint32_t i = 0; i < n; i++)
+            piece[i] = (uint8_t)((sent + i) * 13 + (sent + i) / 251);
+        inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, piece, n);
+        k->peer_seq += n;
+        sent += n;
+        /* The program reads at once: the buffer is never what shuts it. */
+        long r;
+        while ((r = sock_recv(k->s, got, sizeof got)) > 0) {
+            for (long i = 0; i < r; i++)
+                if (got[i] != (uint8_t)((nread + i) * 13 + (nread + i) / 251))
+                    in_order = false;
+            nread += (uint32_t)r;
+        }
+        tap_clear();
+    }
+    KCHECK(shut);                               /* paused, not run on */
+    KCHECK_EQ(nread, sent);                      /* nothing that came was lost */
+    KCHECK(in_order);
+    /* At most the cap and the window offered before it was reached. */
+    KCHECK(sent < NET_APP_CAP_MIN + k->s->tcp.rbuf_size + sizeof piece);
+    /* A probe (an old byte's number): the answer says still shut. */
+    struct seen a;
+    inject(80, k->port, k->peer_seq - 1, k->our_seq, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK((a.flags & F_ACK) && a.ack == k->peer_seq);
+    KCHECK_EQ(a.window, 0);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+    /* The hour starts over: the next probe's answer offers room again. */
+    netlog_test_clock(CAP_T0 + NET_APP_HOUR_MS);
+    tcp_reset_rate_limits();
+    inject(80, k->port, k->peer_seq - 1, k->our_seq, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK(a.window > 0);
+    /* And the data flows again. */
+    inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, "abc", 3);
+    k->peer_seq += 3;
+    char three[4];
+    KCHECK_EQ(sock_recv(k->s, three, sizeof three), 3);
+}
+
+KTEST(tcp_an_app_over_its_cap_has_its_download_paused_by_the_window)
+{
+    netlog_test_apps_reset();
+    harness_start(1500);
+    firewall_test_network(NULL);
+    struct conn k = { 0 };
+    cap_window_body(ktest_ctx, &k);
+    netlog_app_cap("ktcapwin", 0);
+    netlog_test_clock(0);
+    conn_drop(&k);
+    harness_stop();
+    netlog_test_apps_reset();
+}
+
+/*
+ * K430: a block rule about an agent ends the TCP connections its
+ * programs started - as a block rule about an app ends the app's - and
+ * nobody else's; a connect whose check raced the rule's adding is
+ * refused too. Before, the agent's open connections went on (its next
+ * connect was refused).
+ */
+#define AGENT_OWNER "kttcpagentowner"
+
+static int64_t agent_raced_rule;
+
+static void add_agent_block_in_the_race(void)
+{
+    agent_raced_rule = add_rule_text("block out tcp 80 to 192.0.2.2 agent kttcp-b profile all");
+}
+
+static bool open_as_agent(struct conn *k, const struct cred *as)
+{
+    struct cred saved = cred_set_current(*as);
+    bool ok = open_active(k, 65535, 3, 1460);
+    cred_set_current(saved);
+    tap_clear();
+    return ok;
+}
+
+static void agent_block_body(struct ktest_context *ktest_ctx, uint32_t a, uint32_t b,
+                             struct cred owner, struct conn *ka, struct conn *kb,
+                             struct conn *plain, int64_t *rule)
+{
+    struct agent_grant g;
+    KCHECK(agent_grant_parse("net tcp to 192.0.2.2 port 80", &g));
+    KCHECK(agent_grant_add(a, &g, UID_ROOT) > 0);
+    KCHECK(agent_grant_add(b, &g, UID_ROOT) > 0);
+    struct cred as_a = owner, as_b = owner;
+    as_a.agent = a;
+    as_b.agent = b;
+    KCHECK(open_as_agent(ka, &as_a));
+    KCHECK(open_as_agent(kb, &as_b));
+    KCHECK(open_active(plain, 65535, 3, 1460));
+    tap_clear();
+    KCHECK_EQ(ka->s->out_by, SOCK_OUT_AGENT);
+    KCHECK_EQ(strcmp(ka->s->out_agent, "kttcp-a"), 0);
+    /* The block about kttcp-a: its connection ends (-EACCES, a reset);
+     * kttcp-b's and the program's go on. */
+    *rule = add_rule_text("block out tcp 80 to 192.0.2.2 agent kttcp-a profile all");
+    KCHECK(*rule > 0);
+    KCHECK_EQ(state_of(ka->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(ka->s, SOCKET_OPT_ERROR), EACCES);
+    struct seen rst;
+    KCHECK(take(&rst, WAIT_MS) && (rst.flags & F_RST) && rst.source_port == ka->port);
+    KCHECK_EQ(state_of(kb->s), SOCKET_STATE_ESTABLISHED);
+    KCHECK_EQ(state_of(plain->s), SOCKET_STATE_ESTABLISHED);
+    /* A block about kttcp-b made between its connect's check and the
+     * connection's start: refused all the same. */
+    struct sock *s = NULL;
+    struct cred saved = cred_set_current(as_b);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &s), 0);
+    if (s != NULL) {
+        sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+        sock_test_connect_hook(add_agent_block_in_the_race);
+        KCHECK_EQ(sock_connect(s, PEER, 80), -EACCES);
+        sock_test_connect_hook(NULL);
+        KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+    }
+    cred_set_current(saved);
+    KCHECK(agent_raced_rule > 0);
+    /* ... and that rule ended kttcp-b's open one too. */
+    KCHECK_EQ(state_of(kb->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(state_of(plain->s), SOCKET_STATE_ESTABLISHED);
+    if (s != NULL)
+        sock_close(s);
+}
+
+KTEST(firewall_a_block_rule_about_an_agent_ends_its_connections)
+{
+    harness_start(1500);
+    firewall_test_network(NULL);
+    uint32_t uid = 0, a = 0, b = 0;
+    struct account_entry e;
+    bool have = account_by_name(AGENT_OWNER, &e) ? (uid = e.uid, true)
+                : account_create(AGENT_OWNER, "tcp agent test password 1", &uid) == 0;
+    KCHECK(have);
+    have = have && account_by_uid(uid, &e);
+    KCHECK(have);
+    struct conn ka = { 0 }, kb = { 0 }, plain = { 0 };
+    int64_t rule = 0;
+    agent_raced_rule = 0;
+    if (have) {
+        KCHECK_EQ(agent_create("kttcp-a", uid, UID_ROOT, &a), 0);
+        KCHECK_EQ(agent_create("kttcp-b", uid, UID_ROOT, &b), 0);
+        if (a != 0 && b != 0)
+            agent_block_body(ktest_ctx, a, b, (struct cred){ uid, e.gid, 0 }, &ka, &kb, &plain,
+                             &rule);
+    }
+    sock_test_connect_hook(NULL);
+    if (rule > 0)
+        firewall_rule_remove((uint32_t)rule);
+    if (agent_raced_rule > 0)
+        firewall_rule_remove((uint32_t)agent_raced_rule);
+    conn_drop(&ka);
+    conn_drop(&kb);
+    conn_drop(&plain);
+    if (a != 0)
+        agent_remove(a, UID_ROOT);
+    if (b != 0)
+        agent_remove(b, UID_ROOT);
+    if (have)
+        account_delete(AGENT_OWNER);
+    tap_clear();
+    harness_stop();
+}
+
+/*
+ * K401: RFC 7323 timestamps. An active open offers them; a SYN-ACK
+ * that carries them makes every later segment carry them (TSecr echoing
+ * TS.Recent), the data per segment 12 bytes smaller. PAWS drops an old
+ * TSval (with an ACK) and a segment without the option; malformed
+ * options count as none; an RST needs none. RTT comes from TSecr, and
+ * a TSecr from the future gives no sample. A passive open agrees only
+ * when the client's SYN offered them; the 24-day rule; the test clock's
+ * stop never takes TSval back.
+ */
+static void ts_option(uint8_t out[12], uint32_t tsval, uint32_t tsecr)
+{
+    out[0] = 1;
+    out[1] = 1;
+    out[2] = 8;
+    out[3] = 10;
+    put_be32(out + 4, tsval);
+    put_be32(out + 8, tsecr);
+}
+
+/* The peer sends `length` bytes with TSval `tsval` (TSecr `tsecr`). */
+static void ts_data(struct conn *k, uint32_t seq, uint32_t tsval, uint32_t tsecr,
+                    const void *data, size_t length)
+{
+    uint8_t o[12];
+    ts_option(o, tsval, tsecr);
+    inject(80, k->port, seq, k->our_seq, F_ACK | F_PSH, 65535, o, sizeof o, data, length);
+}
+
+static void tcp_send_ack_now(struct conn *k);
+
+static void ts_active_body(struct ktest_context *ktest_ctx, struct conn *k)
+{
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &k->s), 0);
+    if (k->s == NULL)
+        return;
+    sock_setopt(k->s, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_connect(k->s, PEER, 80), -EINPROGRESS);
+    struct seen syn;
+    KCHECK(take(&syn, WAIT_MS));
+    KCHECK_EQ(syn.flags, F_SYN);
+    KCHECK(syn.ts);                             /* offered */
+    KCHECK_EQ(syn.tsecr, 0u);
+    KCHECK_EQ(syn.mss, 1460);
+    k->port = syn.source_port;
+    k->our_seq = syn.seq + 1;
+    k->peer_seq = 50000;
+    /* Our TSval is no uptime: a keyed offset (two such numbers are equal
+     * once in 2^32). */
+    KCHECK(syn.tsval != (uint32_t)tcp_now());
+    uint8_t o[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 0 };
+    ts_option(o + 8, 1000, syn.tsval);
+    inject(80, k->port, k->peer_seq, k->our_seq, F_SYN | F_ACK, 65535, o, 20, NULL, 0);
+    k->peer_seq++;
+    struct seen a;
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK_EQ(a.flags, F_ACK);
+    KCHECK(a.ts);
+    KCHECK_EQ(a.tsecr, 1000u);                  /* TS.Recent: the SYN-ACK's */
+    KCHECK(k->s->tcp.ts_ok);
+    KCHECK_EQ(k->s->tcp.mss, 1460 - 12);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+
+    /* In order, a newer TSval: taken, and echoed. */
+    char buf[64];
+    ts_data(k, k->peer_seq, 1001, a.tsval, "hello", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 1001u);
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts && a.tsecr == 1001);
+
+    /* PAWS: an older TSval, in the window - an old duplicate: dropped,
+     * answered with an ACK. */
+    uint64_t paws = tcp_stats.paws_dropped, missing = tcp_stats.ts_missing_dropped;
+    ts_data(k, k->peer_seq, 999, a.tsval, "OLD!!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(k->s->tcp.rcv_nxt, k->peer_seq);
+    KCHECK_EQ(tcp_stats.paws_dropped, paws + 1);
+    KCHECK(take(&a, WAIT_MS) && a.flags == F_ACK && a.ack == k->peer_seq);
+    /* Without the option: dropped, without a word. */
+    inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, "bare!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.ts_missing_dropped, missing + 1);
+    /* Malformed timestamp options are none: length 9, 11, cut short. */
+    static const uint8_t bad[3][12] = {
+        { 1, 1, 8, 9, 0, 0, 4, 0, 0, 0, 0, 1 },
+        { 1, 8, 11, 0, 0, 4, 0, 0, 0, 0, 0, 0 },
+        { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 8, 10 },
+    };
+    for (int i = 0; i < 3; i++)
+        inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, bad[i], 12, "bad!!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.ts_missing_dropped, missing + 4);
+    tap_clear();
+    /* A TSval far ahead in 32-bit order (past 2^31 up is "older"; just
+     * under is newer): wraps as sequence numbers do. */
+    ts_data(k, k->peer_seq, 1001u + 0x7FFFFFF0u, 0, "wrap1", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 1001u + 0x7FFFFFF0u);
+    uint32_t recent = k->s->tcp.ts_recent;
+    ts_data(k, k->peer_seq, recent + 0x80000000u, 0, "older", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.paws_dropped, paws + 2);
+    tap_clear();
+
+    /* RTT from TSecr: our data, ACKed 120 ms later echoing its TSval. */
+    KCHECK_EQ(sock_send(k->s, "ping", 4), 4);
+    struct seen d;
+    KCHECK(take(&d, WAIT_MS));
+    while (d.length == 0 && take(&d, WAIT_MS))
+        ;
+    KCHECK_EQ(d.length, 4u);
+    KCHECK(d.ts);
+    k->s->tcp.have_rtt = false;                 /* (this sample is the first) */
+    tcp_test_clock_advance(120);
+    uint8_t to[12];
+    ts_option(to, recent + 1, d.tsval);
+    inject(80, k->port, k->peer_seq, k->our_seq + 4, F_ACK, 65535, to, 12, NULL, 0);
+    k->our_seq += 4;
+    KCHECK(k->s->tcp.have_rtt);
+    KCHECK_EQ(k->s->tcp.srtt8 >> 3, 120u);
+    /* A TSecr from the future (hostile): no sample. */
+    KCHECK_EQ(sock_send(k->s, "pong", 4), 4);
+    KCHECK(take(&d, WAIT_MS));
+    while (d.length == 0 && take(&d, WAIT_MS))
+        ;
+    uint32_t srtt = k->s->tcp.srtt8;
+    k->s->tcp.timing = false;                   /* (only the timestamp could sample) */
+    ts_option(to, recent + 2, d.tsval + 1000000u);
+    inject(80, k->port, k->peer_seq, k->our_seq + 4, F_ACK, 65535, to, 12, NULL, 0);
+    k->our_seq += 4;
+    KCHECK_EQ(k->s->tcp.snd_una, k->our_seq);   /* (the ACK itself counts) */
+    KCHECK_EQ(k->s->tcp.srtt8, srtt);
+
+    /* TS.Recent untouched for over 24 days: an older TSval is taken. */
+    tcp_test_clock_advance(25ull * 24 * 3600 * 1000);
+    ts_data(k, k->peer_seq, 5, 0, "late!", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 5u);
+    tap_clear();
+
+    /* The test clock's stop sends uptime back by 25 days: our TSval
+     * must still not go back. */
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts);
+    uint32_t before = a.tsval;
+    tcp_test_clock_stop();
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts);
+    KCHECK((int32_t)(a.tsval - before) >= 0);
+
+    /* An RST needs no timestamp. */
+    inject(80, k->port, k->peer_seq, 0, F_RST, 0, NULL, 0, NULL, 0);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+}
+
+/* The test's ACK, now (no delayed ACK to wait for). */
+static void tcp_send_ack_now(struct conn *k)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    tcp_send_ack(k->s);
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
+static void ts_passive_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    /* A SYN that offers timestamps: the SYN-ACK agrees, echoing it. */
+    uint8_t o[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    ts_option(o + 8, 777, 0);
+    inject_from(PEER, 30001, 18080, 9000, 0, F_SYN, 8192, o, 20, NULL, 0);
+    struct seen sa;
+    KCHECK(take_to(PEER, 30001, &sa, WAIT_MS));
+    KCHECK_EQ(sa.flags, F_SYN | F_ACK);
+    KCHECK(sa.ts);
+    KCHECK_EQ(sa.tsecr, 777u);
+    /* The last ACK must carry one too: without, dropped (not accepted). */
+    inject_from(PEER, 30001, 18080, 9001, sa.seq + 1, F_ACK, 8192, NULL, 0, NULL, 0);
+    KCHECK(first_ready(l) == NULL);
+    uint8_t t[12];
+    ts_option(t, 778, sa.tsval);
+    inject_from(PEER, 30001, 18080, 9001, sa.seq + 1, F_ACK, 8192, t, 12, NULL, 0);
+    struct sock *child = first_ready(l);
+    KCHECK(child != NULL);
+    if (child != NULL) {
+        KCHECK(child->tcp.ts_ok);
+        KCHECK_EQ(child->tcp.mss, 1460 - 12);
+    }
+    /* A SYN without: none in the SYN-ACK, none after. */
+    static const uint8_t plain[8] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    inject_from(PEER, 30002, 18080, 19000, 0, F_SYN, 8192, plain, 8, NULL, 0);
+    KCHECK(take_to(PEER, 30002, &sa, WAIT_MS));
+    KCHECK_EQ(sa.flags, F_SYN | F_ACK);
+    KCHECK(!sa.ts);
+}
+
+KTEST(tcp_timestamps_and_paws_rfc7323)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    struct conn k = { 0 };
+    ts_active_body(ktest_ctx, &k);
+    tcp_test_clock_stop();
+    conn_drop(&k);
+    tap_clear();
+    struct sock *l = listener(4);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        ts_passive_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
+    harness_stop();
+}
+
+/*
+ * K422: each adapter has its own profile. The test link's two networks
+ * sit behind two pretend adapters (ip_set_test_adapters): 198.51.100.0/24
+ * behind adapter 0, on a network marked Home, and 192.0.2.0/24 behind
+ * adapter 1, on a Public one. A Home-only rule opens a port to what comes
+ * in on adapter 0 and not on adapter 1, and an app's Home-only list lets
+ * it reach a machine behind adapter 0 and not behind adapter 1. The
+ * report says each one's; where the adapter can't be known, the
+ * strictest (Public) holds. A block rule for Public ends the connection
+ * that runs on adapter 1 and leaves the one on adapter 0.
+ */
+#define K422_HOME_PEER      NET_IPV4(198, 51, 100, 7)   /* behind adapter 0 */
+#define K422_PUBLIC_PEER    NET_IPV4(192, 0, 2, 9)      /* behind adapter 1 */
+#define K422_PORT           7470
+
+static void k422_networks(struct net_fw_network n[2])
+{
+    memset(n, 0, 2 * sizeof n[0]);
+    static const uint8_t home[6] = { 0x02, 0x00, 0x00, 0x00, 0x04, 0x22 };
+    static const uint8_t cafe[6] = { 0x02, 0x00, 0x00, 0x00, 0x04, 0x23 };
+    memcpy(n[0].gateway_mac, home, 6);
+    memcpy(n[1].gateway_mac, cafe, 6);
+    n[0].profile = NET_FW_PROFILE_HOME;
+    n[1].profile = NET_FW_PROFILE_PUBLIC;
+}
+
+/* A connection this machine starts to `peer`:80 (a system program, so
+ * no list of its own), completed by hand. Our address on that side is
+ * the one the route gives. */
+static bool k422_open_to(struct conn *k, uint32_t peer)
+{
+    if (sock_create(SOCKET_STREAM, &k->s) < 0)
+        return false;
+    sock_setopt(k->s, SOCKET_OPT_NONBLOCK, 1);
+    if (sock_connect(k->s, peer, 80) != -EINPROGRESS)
+        return false;
+    struct seen syn;
+    if (!take_to(peer, 80, &syn, WAIT_MS) || syn.flags != F_SYN)
+        return false;
+    k->port = syn.source_port;
+    k->our_seq = syn.seq + 1;
+    k->peer_seq = 5000000;
+    inject_between(peer, syn.source, 80, k->port, k->peer_seq, k->our_seq, F_SYN | F_ACK,
+                   65535, NULL, 0, NULL, 0);
+    k->peer_seq++;
+    struct seen ack;
+    return take_to(peer, 80, &ack, WAIT_MS) && ack.flags == F_ACK &&
+           k->s->tcp.state == SOCKET_STATE_ESTABLISHED;
+}
+
+static void k422_body(struct ktest_context *ktest_ctx, int64_t *ids, struct sock **sockets)
+{
+    KCHECK_EQ(firewall_profile_on(0), NET_FW_PROFILE_HOME);
+    KCHECK_EQ(firewall_profile_on(1), NET_FW_PROFILE_PUBLIC);
+    KCHECK_EQ(firewall_profile_on(2), NET_FW_PROFILE_PUBLIC);        /* no network */
+    KCHECK_EQ(firewall_profile(), NET_FW_PROFILE_PUBLIC);            /* the strictest */
+    struct net_fw_report *r = kzalloc(sizeof *r);
+    KCHECK(r != NULL);
+    if (r != NULL) {
+        firewall_get_report(r);
+        KCHECK_EQ(r->version, NET_FW_REPORT_VERSION);
+        KCHECK_EQ(r->profile, NET_FW_PROFILE_PUBLIC);
+        KCHECK_EQ(r->adapter_count, 2u);
+        KCHECK_EQ(r->adapters[0].adapter, 0u);
+        KCHECK_EQ(r->adapters[0].profile, NET_FW_PROFILE_HOME);
+        KCHECK(strcmp(r->adapters[0].ifname, "test0") == 0);
+        KCHECK_EQ(r->adapters[0].network.gateway_mac[5], 0x22);
+        KCHECK_EQ(r->adapters[1].adapter, 1u);
+        KCHECK_EQ(r->adapters[1].profile, NET_FW_PROFILE_PUBLIC);
+        KCHECK_EQ(r->adapters[1].network.gateway_mac[5], 0x23);
+        KCHECK_EQ(r->reserved2, 0u);
+        kfree(r);
+    }
+
+    /* In: a listener on a port open on Home networks only. */
+    ids[0] = add_rule_text("allow in tcp 7470 profile home");
+    KCHECK(ids[0] > 0);
+    struct sock *l;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
+    sockets[0] = l;
+    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_bind(l, 0, K422_PORT), 0);
+    KCHECK_EQ(sock_listen(l, 4), 0);
+    /* Open to some of the network: those behind the Home adapter. */
+    KCHECK_EQ(sock_getopt(l, SOCKET_OPT_FIREWALL), NET_FW_CHECK_SOME);
+    struct net_fw_status before, after;
+    firewall_get_status(&before);
+    struct seen synack;
+    inject_between(K422_HOME_PEER, TEST_NET_B, 30001, K422_PORT, 1000, 0, F_SYN, 8192, NULL, 0,
+                   NULL, 0);
+    KCHECK(take_to(K422_HOME_PEER, 30001, &synack, WAIT_MS));
+    KCHECK_EQ(synack.flags, F_SYN | F_ACK);
+    inject_from(K422_PUBLIC_PEER, 30002, K422_PORT, 2000, 0, F_SYN, 8192, NULL, 0, NULL, 0);
+    KCHECK(quiet(30));                          /* dropped: no answer at all */
+    firewall_get_status(&after);
+    KCHECK_EQ(after.dropped_tcp, before.dropped_tcp + 1);
+    KCHECK_EQ(l->tcp.half_open_count, 1u);      /* the Home peer's only */
+
+    /* Out: an app whose list allows port 7471 on Home networks only. */
+    ids[1] = add_rule_text("allow out tcp 7471 app ktk422 profile home");
+    KCHECK(ids[1] > 0);
+    firewall_test_app("ktk422");
+    struct sock *t;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &t), 0);
+    sockets[1] = t;
+    sock_setopt(t, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_connect(t, K422_HOME_PEER, 7471), -EINPROGRESS);
+    struct seen syn;
+    KCHECK(take_to(K422_HOME_PEER, 7471, &syn, WAIT_MS));
+    KCHECK_EQ(syn.flags, F_SYN);
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &t), 0);
+    sockets[2] = t;
+    KCHECK_EQ(sock_connect(t, K422_PUBLIC_PEER, 7471), -EACCES);
+    firewall_test_app(NULL);
+    /* explain says the same, each in its adapter's profile. */
+    struct net_fw_explain e;
+    memset(&e, 0, sizeof e);
+    e.direction = NET_FW_OUT;
+    e.protocol = NET_FW_PROTO_TCP;
+    e.port = 7471;
+    e.peer = K422_HOME_PEER;
+    strlcpy(e.app, "ktk422", sizeof e.app);
+    KCHECK_EQ(firewall_explain(&e), 0);
+    KCHECK_EQ(e.verdict, NET_FW_VERDICT_ALLOW);
+    KCHECK_EQ(e.profile, NET_FW_PROFILE_HOME);
+    e.peer = K422_PUBLIC_PEER;
+    KCHECK_EQ(firewall_explain(&e), 0);
+    KCHECK_EQ(e.verdict, NET_FW_VERDICT_BLOCK);
+    KCHECK_EQ(e.profile, NET_FW_PROFILE_PUBLIC);
+    tap_clear();
+
+    /* A block rule for Public ends what runs on the Public adapter only. */
+    struct conn home = { 0 }, cafe = { 0 };
+    KCHECK(k422_open_to(&home, K422_HOME_PEER));
+    KCHECK(k422_open_to(&cafe, K422_PUBLIC_PEER));
+    sockets[3] = home.s;
+    sockets[4] = cafe.s;
+    KCHECK_EQ(home.s != NULL ? home.s->fw_adapter : 0xEE, 0);
+    KCHECK_EQ(cafe.s != NULL ? cafe.s->fw_adapter : 0xEE, 1);
+    ids[2] = add_rule_text("block out tcp 80 profile public");
+    KCHECK(ids[2] > 0);
+    KCHECK_EQ(cafe.s != NULL ? state_of(cafe.s) : 0, SOCKET_STATE_CLOSED);
+    KCHECK_EQ(cafe.s != NULL ? sock_getopt(cafe.s, SOCKET_OPT_ERROR) : 0, EACCES);
+    KCHECK_EQ(home.s != NULL ? state_of(home.s) : 0, SOCKET_STATE_ESTABLISHED);
+}
+
+KTEST(firewall_each_adapter_is_judged_by_its_own_network)
+{
+    harness_start(1500);
+    ip_set_test_adapters(0, 1);
+    struct net_fw_network n[2];
+    k422_networks(n);
+    KCHECK_EQ(firewall_network_set(&n[0], false), 0);   /* Home, not saved */
+    static const uint8_t both[2] = { 0, 1 };
+    firewall_test_networks(n, both, 2);
+    int64_t ids[3] = { 0, 0, 0 };
+    struct sock *sockets[5] = { NULL, NULL, NULL, NULL, NULL };
+    k422_body(ktest_ctx, ids, sockets);
+    firewall_test_app(NULL);
+    for (size_t i = 0; i < 3; i++)
+        if (ids[i] > 0)
+            firewall_rule_remove((uint32_t)ids[i]);
+    abort_leftovers();
+    for (size_t i = 0; i < 5; i++)
+        if (sockets[i] != NULL)
+            sock_close(sockets[i]);
+    struct net_fw_network forget = n[0];
+    forget.profile = NET_FW_PROFILE_PUBLIC;
+    KCHECK_EQ(firewall_network_set(&forget, false), 0);
+    firewall_test_network(NULL);
+    tap_clear();
+    harness_stop();
 }

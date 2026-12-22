@@ -70,8 +70,8 @@ static void remember_peer(struct sock *s, uint32_t address, uint16_t port)
     slot->sent_ms = now != 0 ? now : 1;
 }
 
-void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t ip_length,
-               const uint8_t *udp, size_t length)
+void udp_input(uint32_t adapter, uint32_t source, uint32_t destination, const uint8_t *ip,
+               size_t ip_length, const uint8_t *udp, size_t length)
 {
     if (length < UDP_HEADER)
         return;
@@ -99,15 +99,17 @@ void udp_input(uint32_t source, uint32_t destination, const uint8_t *ip, size_t 
         /* G7b: the scan and flood guard (fwguard.h), for what is not a
          * reply: a blocked source first, then probes and new datagrams. A
          * reply passes unless root blocked its peer; anything else only
-         * as the rules say - perhaps for this socket's app. */
+         * as the rules say - perhaps for this socket's app - in the
+         * profile of the adapter it came in on (K422). */
         if (!reply && fwguard_refuses(source)) {
             spin_unlock_irqrestore(&inet_lock, flags);
             return;
         }
-        bool allowed = reply ? !firewall_peer_blocked(source)
-                             : firewall_allows_in(FIREWALL_UDP, source, destination_port,
+        bool allowed = reply ? !firewall_peer_blocked(adapter, source)
+                             : firewall_allows_in(adapter, FIREWALL_UDP, source,
+                                                  destination_port,
                                                   s != NULL ? s->log.app : NULL);
-        if (!reply && fwguard_udp(source, destination, destination_port,
+        if (!reply && fwguard_udp(adapter, source, destination, destination_port,
                                   allowed && s != NULL && !s->shut_read)) {
             spin_unlock_irqrestore(&inet_lock, flags);
             return;

@@ -111,12 +111,12 @@ KTEST(firewall_block_rules_win_both_ways)
     firewall_test_network(NULL);
     int64_t allow = add("allow in tcp 7400 profile all");
     KCHECK(allow > 0);
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7400));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7400));
     int64_t block = add("block in tcp 7400 from 10.77.0.1");
     KCHECK(block > 0);
-    KCHECK(!firewall_allows(FIREWALL_TCP, X, 7400));     /* block wins */
-    KCHECK(firewall_allows(FIREWALL_TCP, Y, 7400));
-    KCHECK(!firewall_peer_blocked(X));          /* a port's block: replies pass */
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7400));     /* block wins */
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, Y, 7400));
+    KCHECK(!firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, X));          /* a port's block: replies pass */
 
     /* A blocked address: nothing in, nothing out, replies stopped - for
      * an app with a rule that allows it too. */
@@ -125,23 +125,23 @@ KTEST(firewall_block_rules_win_both_ways)
     KCHECK(list > 0 && wall > 0);
     int64_t in_z = add("allow in tcp 7401 from 10.88.0.0/16 profile all");
     KCHECK(in_z > 0);
-    KCHECK(!firewall_allows(FIREWALL_TCP, Z, 7401));
-    KCHECK(firewall_allows(FIREWALL_TCP, NET_IPV4(10, 88, 0, 10), 7401));
-    KCHECK(firewall_peer_blocked(Z));
-    KCHECK(!firewall_peer_blocked(NET_IPV4(10, 88, 0, 10)));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, Z, 443, "fwtest"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, NET_IPV4(10, 88, 1, 1), 443, "fwtest"));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, Z, 80, NULL));      /* system too */
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_UDP, Z, 53, NULL));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_ICMP, Z, 0, NULL));
-    KCHECK(!firewall_allows_ping(Z));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, Z, 7401));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, NET_IPV4(10, 88, 0, 10), 7401));
+    KCHECK(firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Z));
+    KCHECK(!firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, NET_IPV4(10, 88, 0, 10)));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, Z, 443, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, NET_IPV4(10, 88, 1, 1), 443, "fwtest"));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, Z, 80, NULL));      /* system too */
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, Z, 53, NULL));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_ICMP, Z, 0, NULL));
+    KCHECK(!firewall_allows_ping(FIREWALL_ADAPTER_UNKNOWN, Z));
 
     /* Off: everything in but what a block rule names. */
     KCHECK_EQ(firewall_set(NET_FW_OPT_ENABLED, false, false), 0);
-    KCHECK(firewall_allows(FIREWALL_UDP, Y, 9));
-    KCHECK(!firewall_allows(FIREWALL_TCP, X, 7400));
-    KCHECK(!firewall_allows(FIREWALL_UDP, Z, 9));
-    KCHECK(firewall_peer_blocked(Z));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, Y, 9));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7400));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, Z, 9));
+    KCHECK(firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Z));
     KCHECK_EQ(firewall_set(NET_FW_OPT_ENABLED, true, false), 0);
 
     /* The hits are counted on the deciding rules. */
@@ -165,8 +165,8 @@ KTEST(firewall_block_rules_win_both_ways)
     KCHECK(last != 0);
     KCHECK_EQ(allow_hits, 2);
     KCHECK_EQ(firewall_rule_remove((uint32_t)wall), 0);
-    KCHECK(!firewall_peer_blocked(Z));
-    KCHECK(firewall_allows(FIREWALL_TCP, Z, 7401));
+    KCHECK(!firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Z));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, Z, 7401));
     KCHECK_EQ(firewall_rule_remove((uint32_t)in_z), 0);
     KCHECK_EQ(firewall_rule_remove((uint32_t)list), 0);
     KCHECK_EQ(firewall_rule_remove((uint32_t)block), 0);
@@ -238,7 +238,7 @@ KTEST(firewall_index_agrees_with_every_rule)
             uint32_t source = NET_IPV4(10, 66, NEXT() % 4, NEXT() % 256);
             uint16_t port = (uint16_t)(1 + NEXT() % 2400);
             bool want = reference_allows(rules, added, protocol, source, port, profile);
-            bool got = firewall_allows(protocol, source, port);
+            bool got = firewall_allows(FIREWALL_ADAPTER_UNKNOWN, protocol, source, port);
             if (want != got) {
                 kprintf("\n      %s %u.%u.%u.%u port %u (profile %u): index %d, walk %d",
                         protocol == NET_FW_PROTO_TCP ? "tcp" : "udp", source >> 24,
@@ -366,8 +366,8 @@ KTEST(firewall_outgoing_index_agrees_with_every_rule)
             bool want = reference_out(rules, added, protocol, destination, port, app, agent,
                                       profile);
             bool got = agent != NULL
-                     ? firewall_agent_allowed(agent, protocol, destination, port)
-                     : firewall_outgoing_allowed(protocol, destination, port, app);
+                     ? firewall_agent_allowed(FIREWALL_ADAPTER_UNKNOWN, agent, protocol, destination, port)
+                     : firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, protocol, destination, port, app);
             asked++;
             denied += !got;
             if (want != got) {
@@ -405,18 +405,18 @@ KTEST(firewall_profiles_follow_the_network)
     int64_t public_rule = add("allow in tcp 7411 profile public");
     KCHECK(home_rule > 0 && public_rule > 0);
     KCHECK_EQ(firewall_set(NET_FW_OPT_PING, true, false), 0);
-    KCHECK(!firewall_allows(FIREWALL_TCP, X, 7410));
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7411));
-    KCHECK(!firewall_allows_ping(X));           /* Public: never */
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7410));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7411));
+    KCHECK(!firewall_allows_ping(FIREWALL_ADAPTER_UNKNOWN, X));           /* Public: never */
 
     KCHECK_EQ(mark(&home, NET_FW_PROFILE_HOME), 0);
     KCHECK_EQ(mark(&home, NET_FW_PROFILE_HOME), -EEXIST);
     KCHECK_EQ(firewall_profile(), NET_FW_PROFILE_HOME);
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7410));
-    KCHECK(!firewall_allows(FIREWALL_TCP, X, 7411));
-    KCHECK(firewall_allows_ping(X));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7410));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7411));
+    KCHECK(firewall_allows_ping(FIREWALL_ADAPTER_UNKNOWN, X));
     KCHECK_EQ(firewall_set(NET_FW_OPT_PING, false, false), 0);
-    KCHECK(!firewall_allows_ping(X));
+    KCHECK(!firewall_allows_ping(FIREWALL_ADAPTER_UNKNOWN, X));
     struct net_fw_report report;
     firewall_get_report(&report);
     KCHECK_EQ(report.profile, NET_FW_PROFILE_HOME);
@@ -547,38 +547,38 @@ KTEST(firewall_outgoing_rules_per_app)
     firewall_test_network(NULL);                /* Public */
     const uint32_t mail = NET_IPV4(10, 1, 2, 3), other_net = NET_IPV4(10, 2, 0, 1);
     /* No rules: as G7 - every app, every system program. */
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "fwtest"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, NULL));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, NULL));
     /* A list for fwtest. */
     int64_t list = add("allow out tcp 443 to 10.1.0.0/16 app fwtest");
     int64_t home_only = add("allow out udp 53 app fwtest profile home");
     KCHECK(list > 0 && home_only > 0);
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "fwtest"));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, mail, 80, "fwtest"));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, other_net, 443, "fwtest"));
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_UDP, mail, 53, "fwtest"));  /* Home only */
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_ICMP, mail, 0, "fwtest"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, other_net, 80, "other"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, other_net, 80, NULL));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, "fwtest"));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 80, "fwtest"));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, other_net, 443, "fwtest"));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, mail, 53, "fwtest"));  /* Home only */
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_ICMP, mail, 0, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, other_net, 80, "other"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, other_net, 80, NULL));
     /* On a Home network its DNS rule holds too. */
     struct net_fw_network home = network(9, NULL);
     firewall_test_network(&home);
     KCHECK_EQ(mark(&home, NET_FW_PROFILE_HOME), 0);
-    KCHECK(firewall_outgoing_allowed(FIREWALL_UDP, mail, 53, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, mail, 53, "fwtest"));
     KCHECK_EQ(mark(&home, NET_FW_PROFILE_PUBLIC), 0);
     firewall_test_network(NULL);
     /* Strict: an app needs a rule; system programs don't. */
     KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, true, false), 0);
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, other_net, 80, "other"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, other_net, 80, NULL));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "fwtest"));
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, other_net, 80, "other"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, other_net, 80, NULL));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, "fwtest"));
     KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, false), 0);
     /* A block over the list. */
     int64_t block = add("block out tcp 443 to 10.1.2.3 app fwtest");
     KCHECK(block > 0);
-    KCHECK(!firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "fwtest"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, NET_IPV4(10, 1, 2, 4), 443, "fwtest"));
-    KCHECK(firewall_outgoing_allowed(FIREWALL_TCP, mail, 443, "other"));   /* fwtest's only */
+    KCHECK(!firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, NET_IPV4(10, 1, 2, 4), 443, "fwtest"));
+    KCHECK(firewall_outgoing_allowed(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, mail, 443, "other"));   /* fwtest's only */
 
     /* Through the socket calls, as a program of the app would. */
     as_app("fwtest");
@@ -701,20 +701,20 @@ KTEST(firewall_timed_rules_end_on_the_test_clock)
     KCHECK(allow > 0 && block > 0 && kept > 0);
     firewall_get_status(&status);
     KCHECK_EQ((status.flags & NET_FW_UNSAVED) != 0, unsaved_before);
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7420));
-    KCHECK(firewall_peer_blocked(Y));
-    KCHECK(firewall_allows(FIREWALL_UDP, X, 7421));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7420));
+    KCHECK(firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Y));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, X, 7421));
 
     firewall_test_clock_advance(10 * 60 * 1000 + 1);
-    KCHECK(!firewall_allows(FIREWALL_UDP, X, 7421));
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7420));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, X, 7421));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7420));
     firewall_test_clock_advance(19 * 60 * 1000);
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7420));               /* 29 min */
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7420));               /* 29 min */
     firewall_test_clock_advance(60 * 1000);
-    KCHECK(!firewall_allows(FIREWALL_TCP, X, 7420));              /* 30 min */
-    KCHECK(firewall_peer_blocked(Y));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7420));              /* 30 min */
+    KCHECK(firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Y));
     firewall_test_clock_advance(30 * 60 * 1000);
-    KCHECK(!firewall_peer_blocked(Y));                            /* the hour */
+    KCHECK(!firewall_peer_blocked(FIREWALL_ADAPTER_UNKNOWN, Y));                            /* the hour */
     struct net_fw_report after;
     firewall_get_report(&after);
     KCHECK_EQ(after.rules_ended, before.rules_ended + 3);
@@ -865,7 +865,10 @@ KTEST(firewall_record_has_its_layout)
     KCHECK_EQ(offsetof(struct net_fw_report, app_refused), 168);
     KCHECK_EQ(offsetof(struct net_fw_report, rules_ended), 176);
     KCHECK_EQ(offsetof(struct net_fw_report, uptime_ms), 184);
-    KCHECK_EQ(sizeof(struct net_fw_report), NET_FW_REPORT_SIZE_V1);
+    KCHECK_EQ(offsetof(struct net_fw_report, adapter_count), NET_FW_REPORT_SIZE_V1);
+    KCHECK_EQ(offsetof(struct net_fw_report, adapters), 264);
+    KCHECK_EQ(offsetof(struct net_fw_adapter_profile, network), 24);
+    KCHECK_EQ(sizeof(struct net_fw_report), NET_FW_REPORT_SIZE_V2);
     KCHECK_EQ(offsetof(struct net_fw_rule2, profiles), 16);
     KCHECK_EQ(offsetof(struct net_fw_rule2, duration_s), 20);
     KCHECK_EQ(offsetof(struct net_fw_rule2, expires_ms), 24);
@@ -882,8 +885,8 @@ KTEST(firewall_record_has_its_layout)
     int64_t a = add("allow in tcp 7440 profile all");
     int64_t b = add("block in udp 7441");
     KCHECK(a > 0 && b > 0);
-    KCHECK(firewall_allows(FIREWALL_TCP, X, 7440));
-    KCHECK(!firewall_allows(FIREWALL_UDP, X, 7441));
+    KCHECK(firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_TCP, X, 7440));
+    KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, X, 7441));
     struct net_fw_report r;
     firewall_get_report(&r);
     KCHECK_EQ(r.version, NET_FW_REPORT_VERSION);
@@ -945,7 +948,7 @@ KTEST(firewall_changes_and_refusals_are_audited)
     firewall_test_clock_start();
     firewall_test_clock_advance(FIREWALL_AUDIT_MS + 1);
     for (int i = 0; i < 20; i++)
-        KCHECK(!firewall_allows(FIREWALL_UDP, X, 47124));
+        KCHECK(!firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, X, 47124));
     ksnprintf(want, sizeof want, "rule #%u stopped", (uint32_t)id);
     KCHECK_EQ(events_since(seq, SECURITY_EVENT_FIREWALL_REFUSED, want), 0);
     firewall_test_clock_advance(FIREWALL_AUDIT_MS + 1);

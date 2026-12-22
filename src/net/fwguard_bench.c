@@ -258,7 +258,7 @@ static uint32_t fill_table(void)
     for (uint32_t i = 0; i < 4u * FWGUARD_SETS; i++) {
         uint32_t source = SOURCES_BASE + 0x8000 + i;
         for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
-            fwguard_udp(source, BENCH_ADDRESS, (uint16_t)(20000 + p), false);
+            fwguard_udp(FIREWALL_ADAPTER_UNKNOWN, source, BENCH_ADDRESS, (uint16_t)(20000 + p), false);
         if (fwguard_blocked(source, NULL, NULL))
             blocked = source;
     }
@@ -294,7 +294,7 @@ static void packets(struct kbench_context *kb)
     memset(&f, 0, sizeof f);
     f.protocol = IP_PROTO_UDP;
     make_frame(&f, BENCH_PEER, CLOSED_PORT);
-    if (firewall_allows(FIREWALL_UDP, BENCH_PEER, CLOSED_PORT)) {
+    if (firewall_allows(FIREWALL_ADAPTER_UNKNOWN, FIREWALL_UDP, BENCH_PEER, CLOSED_PORT)) {
         kbench_fail(kb, "the firewall lets UDP port 9 in: the drop path can't be measured");
         return;
     }

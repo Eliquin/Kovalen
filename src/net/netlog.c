@@ -184,6 +184,29 @@ int netlog_may_send(struct sock *s, uint32_t address)
     return over ? -EDQUOT : 0;
 }
 
+bool netlog_receive_paused(struct sock *s)
+{
+    if (s->log.born_ms == 0)
+        return false;                           /* the kernel's own */
+    uint16_t slot = s->log.app_slot;
+    if (slot >= APP_ENTRIES)
+        return false;
+    struct app_use *e = &apps[slot];
+    if (__atomic_load_n(&e->cap, __ATOMIC_RELAXED) == 0)
+        return false;                           /* the common case: one load */
+    if (s->remote_address == 0 || is_local(s->remote_address))
+        return false;                           /* loopback is never capped */
+    uint64_t now = apps_now();
+    uint64_t flags = spin_lock_irqsave(&apps_lock);   /* (a leaf, under inet_lock) */
+    bool over = false;
+    if (e->cap != 0) {
+        roll_hour(e, now);
+        over = network_bytes(e) - e->hour_base >= e->cap;
+    }
+    spin_unlock_irqrestore(&apps_lock, flags);
+    return over;
+}
+
 size_t netlog_app_usage(struct net_app_usage *out, size_t max)
 {
     uint64_t now = apps_now();

@@ -197,8 +197,9 @@ closed handle gets `-EBADF`. Each closing is a record.
 Honest limits: an operation already inside the kernel on that handle
 finishes; a socket closed this way ends with a normal close (data already
 handed to it may still go out); a file the program **mapped into memory**
-stays mapped; root's block rule about an agent stops its next connection,
-not one already open (PLAN.md debt rows).
+stays mapped (PLAN.md debt rows). Root's block rule about an agent ends
+its TCP connections already open too, as a block about an app does
+(K430: the socket keeps the agent's name its connect was checked for).
 
 ### 2.4 Asking the person (TK5b, K429)
 
@@ -449,8 +450,6 @@ entry has the numbers.
   attests as an interrupted write's (verify names each such place).
 - **Revocation and mappings**: a file an agent mapped into memory stays
   mapped after its grant is taken back.
-- **Root's block of an agent**: stops its next connection, not one
-  already open (the connection log tags sockets by app, not by agent).
 - **Agents and incoming connections**: an agent may listen, but only
   root's rules for any program let the network in.
 - **Energy, CPU and memory budgets per agent** (FR-13): resource groups
