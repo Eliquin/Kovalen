@@ -1420,8 +1420,10 @@ uint32_t kui_undo_states(const kui_app *app, const void **out, uint32_t max);
  * frame of w x h pixels when it needs one (kui_app_frame: 0, or kui_end's
  * error; it does nothing when nothing changed), give it input
  * (kui_app_event: the kui_event bits) and time (kui_app_tick: timers,
- * posts, the caret; the ms until it wants to be called again). The
- * platform layer (kui_run) does exactly this with a window. */
+ * posts - at most 64 a tick, then 0 ms to come back for the rest - and
+ * the caret; the ms until it wants to be called again). The app's clock
+ * only moves forward: an older time, from an event or a tick, is taken
+ * as now. The platform layer (kui_run) does exactly this with a window. */
 int      kui_app_create(const struct kui_app_def *def, kui_app **out);
 void     kui_app_destroy(kui_app *app);
 int      kui_app_frame(kui_app *app, int32_t width, int32_t height);

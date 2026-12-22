@@ -220,15 +220,39 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
     return 0;
 }
 
+#ifdef KUI_HOST
+void (*kui__test_text_freed)(const char *text, uint32_t size);
+#endif
+
+/* Wipe the frame text that held passwords (K522): a password box's text
+ * is copied into the frame's text space like any label, and that space is
+ * reused, not cleared, by the next frame - so its bytes are zeroed when
+ * the frame they belong to is given up. Only the span the passwords used,
+ * not the whole space each frame. volatile: not optimised away. */
+static void wipe_secrets(struct kui_ui *ui)
+{
+    if (ui->secret_hi == 0)
+        return;
+    volatile char *wipe = ui->text;
+    for (uint32_t i = ui->secret_lo; i < ui->secret_hi; i++)
+        wipe[i] = 0;
+    ui->secret_lo = ui->secret_hi = 0;
+}
+
 void kui_destroy(kui_ui *ui)
 {
     if (ui == NULL)
         return;
+    wipe_secrets(ui);
     for (uint32_t i = 0; i < ui->records.capacity; i++)
         kui__edit_free(ui->records.slots[i].edit);
     for (uint32_t i = 0; i < ui->old_records.capacity; i++)
         kui__edit_free(ui->old_records.slots[i].edit);
     free(ui->nodes);
+#ifdef KUI_HOST
+    if (kui__test_text_freed != NULL)
+        kui__test_text_freed(ui->text, ui->text_bytes + 1);
+#endif
     free(ui->text);
     free(ui->records.slots);
     free(ui->old_records.slots);
@@ -348,6 +372,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
         ui->height = height;
         ui->everything = true;
     }
+    wipe_secrets(ui);                   /* the last frame's passwords (K522) */
     ui->building = true;
     ui->node_count = 0;
     ui->text[0] = '\0';
@@ -797,6 +822,14 @@ void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
         n->p.width.mode == KUI_SIZE_FIT)
         n->p.width = KUI_GROW;
     keep_text(ui, label, length, &n->text, &n->text_len);
+    if (kind == KUI_PASSWORD && n->text_len > 0) {
+        /* note where the secret lies, to wipe it when this frame goes */
+        uint32_t end = n->text + n->text_len;
+        if (ui->secret_hi == 0 || n->text < ui->secret_lo)
+            ui->secret_lo = n->text;
+        if (end > ui->secret_hi)
+            ui->secret_hi = end;
+    }
     if ((kind == KUI_MENU_TITLE || kind == KUI_MENU_ITEM) && n->text_len > 0)
         n->text_len = kui__access(ui->text + n->text, n->text_len, &n->access, &n->access_at);
     expand(ui, index);

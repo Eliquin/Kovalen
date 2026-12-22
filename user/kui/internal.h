@@ -130,6 +130,9 @@ struct kui_ui {
     uint32_t node_count, node_capacity;
     char    *text;
     uint32_t text_used;
+    uint32_t secret_lo, secret_hi;      /* the frame text holding passwords
+                                           ([lo, hi), hi 0: none), wiped at the
+                                           next kui_begin and at destroy (K522) */
     int32_t  open[KUI_MAX_DEPTH + 1];   /* the open containers, root at 0     */
     uint32_t open_depth;
     uint32_t skipped_depth;             /* inside containers left out         */
@@ -251,6 +254,7 @@ void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);
 /* The template control node i shows (built-in or the program's). */
 const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
+void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates);
 int  kui__fail(struct kui_ui *ui, int error);
 
 /* core.c, for the other parts */
@@ -334,5 +338,11 @@ extern const uint8_t kui__status_tokens[4];
  * with its length; and the number of `word` in the list, or -1. */
 const char *kui__word(const char *words, uint32_t index, size_t *length);
 int32_t kui__word_index(const char *words, const char *word, size_t length);
+
+#ifdef KUI_HOST
+/* The host tests' look at the frame text just before kui_destroy frees it
+ * (K522: no password may be left in it). NULL outside those tests. */
+extern void (*kui__test_text_freed)(const char *text, uint32_t size);
+#endif
 
 #endif

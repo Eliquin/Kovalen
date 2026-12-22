@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kui/kui.h"
+#include "kui/internal.h"
 #include "programs/kui_examples.h"
 
 bool kui_host_fonts(const char *path);
@@ -873,6 +874,64 @@ static void refused(const char *text, size_t length, int error, uint32_t line, c
 
 #define REFUSED(text, line, why) refused((text), sizeof(text) - 1, -EINVAL, (line), (why))
 
+
+/* K523: installing a layout file is all or nothing. Its second class's
+ * name is already taken in the ui: the install is refused and leaves no
+ * class or template behind - the first class's name is free again. */
+static void test_install_all_or_nothing(void)
+{
+    static const char body[] =
+        "<kui-layout version=\"1\">\n"
+        "  <class name=\"first\"><set font=\"strong\"/></class>\n"
+        "  <class name=\"taken\"><set font=\"strong\"/></class>\n"
+        "  <template name=\"t\"><stack><text source=\"label\"/></stack></template>\n"
+        "  <row/>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    kui_ui *ui = new_ui();
+    CHECK(kui_class_add(ui, "taken", NULL, 0) == 0, "the clashing class");
+    uint32_t classes = ui->class_count, templates = ui->template_count;
+    CHECK(kui_layout_install(ui, l) == -EEXIST, "a taken name refused");
+    CHECK(ui->class_count == classes && ui->template_count == templates,
+          "a refused install left %u classes, %u templates (was %u, %u)", ui->class_count,
+          ui->template_count, classes, templates);
+    CHECK(kui_class_add(ui, "first", NULL, 0) == 0, "the first class's name is free again");
+    kui_destroy(ui);
+    /* on a ui without the clash it installs, and fully */
+    ui = new_ui();
+    classes = ui->class_count;
+    templates = ui->template_count;
+    CHECK(kui_layout_install(ui, l) == 0, "install");
+    CHECK(ui->class_count == classes + 2 && ui->template_count == templates + 1,
+          "installed %u classes, %u templates", ui->class_count - classes,
+          ui->template_count - templates);
+    kui_destroy(ui);
+    /* no room: refused before anything is added (a layout is installed
+     * once: a fresh copy of the file) */
+    kui_layout_free(l);
+    l = NULL;
+    if (kui_layout_load(body, strlen(body), &l, &e) != 0)
+        return;
+    ui = new_ui();
+    char name[16];
+    for (uint32_t i = ui->class_count; i < KUI_MAX_CLASSES - 1; i++) {
+        snprintf(name, sizeof name, "c%u", i);
+        kui_class_add(ui, name, NULL, 0);
+    }
+    classes = ui->class_count;
+    r = kui_layout_install(ui, l);
+    CHECK(r == -E2BIG && ui->class_count == classes,
+          "one class's room for two: refused (%d), nothing added (%u, was %u)", r,
+          ui->class_count, classes);
+    kui_destroy(ui);
+    kui_layout_free(l);
+}
+
 static void test_refusals(void)
 {
     REFUSED("", 0, "empty");
@@ -1197,6 +1256,7 @@ int main(int argc, char **argv)
     test_builtin_templates();
     test_every(&dark);
     test_refusals();
+    test_install_all_or_nothing();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);
         return 1;

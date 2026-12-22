@@ -1854,25 +1854,32 @@ int kui_layout_install(kui_ui *ui, kui_layout *l)
 {
     if (ui == NULL || l == NULL || l->installed != NULL)
         return -EINVAL;
-    for (uint32_t c = 0; c < l->class_count; c++) {
-        const struct lclass *lc = &l->classes[c];
-        int r = kui_class_add(ui, l->pool + lc->name, &l->setters[lc->first], lc->count);
-        if (r < 0)
-            return r;
-    }
+    /* All or nothing (K523): the room is checked first, then everything is
+     * added; if anything is refused on the way (a name taken, memory),
+     * what this call added is given up again and the ui is as it was. */
+    if (l->class_count > KUI_MAX_CLASSES - ui->class_count ||
+        l->template_count > KUI_MAX_TEMPLATES - ui->template_count)
+        return -E2BIG;
+    uint32_t *ids = NULL;
     if (l->template_count > 0) {
-        l->template_ids = calloc(l->template_count, sizeof *l->template_ids);
-        if (l->template_ids == NULL)
+        ids = calloc(l->template_count, sizeof *ids);
+        if (ids == NULL)
             return -ENOMEM;
-        for (uint32_t t = 0; t < l->template_count; t++) {
-            int r = kui_template_add(ui, &l->templates[t].t, &l->template_ids[t]);
-            if (r < 0) {
-                free(l->template_ids);
-                l->template_ids = NULL;
-                return r;
-            }
-        }
     }
+    uint32_t classes = ui->class_count, templates = ui->template_count;
+    int r = 0;
+    for (uint32_t c = 0; c < l->class_count && r == 0; c++) {
+        const struct lclass *lc = &l->classes[c];
+        r = kui_class_add(ui, l->pool + lc->name, &l->setters[lc->first], lc->count);
+    }
+    for (uint32_t t = 0; t < l->template_count && r == 0; t++)
+        r = kui_template_add(ui, &l->templates[t].t, &ids[t]);
+    if (r < 0) {
+        kui__style_truncate(ui, classes, templates);
+        free(ids);
+        return r;
+    }
+    l->template_ids = ids;
     l->installed = ui;
     return 0;
 }

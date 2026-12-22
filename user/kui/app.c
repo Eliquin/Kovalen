@@ -26,11 +26,13 @@
  * THREADS. Everything runs on the UI thread except kui_post, which takes
  * a short spin lock around a ring of KUI_POSTS messages and then calls
  * the platform's wake function (kui_run writes a byte into a pipe its
- * loop watches).
+ * loop watches). A tick takes at most KUI_POSTS_PER_TICK of them, so
+ * a busy poster can't keep timers and input waiting.
  */
 #include "kui/internal.h"
 
 #define KUI_POSTS       256
+#define KUI_POSTS_PER_TICK 64          /* K524: the rest on the next tick    */
 /* KUI_UNDO_STEPS (100) is in kui.h */
 #define KUI_UNDO_BYTES  (32u * 1024u * 1024u)
 #define TIMER_MAX_MS    (24u * 60u * 60u * 1000u)
@@ -308,7 +310,9 @@ int kui_undoable(kui_app *app)
 
 uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
 {
-    if (e != NULL && e->size >= sizeof *e && e->time_ms != 0)
+    /* the app's clock only moves forward (K525): an old or out-of-order
+     * event must not move timers' deadlines back, as kui_app_tick's rule */
+    if (e != NULL && e->size >= sizeof *e && e->time_ms > app->now)
         app->now = e->time_ms;
     uint32_t r = kui_event(app->ui, e);
     if (r & KUI_REBUILD)
@@ -464,9 +468,17 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
 {
     if (now_ms > app->now)
         app->now = now_ms;
-    /* posts, in order */
-    for (;;) {
+    /* posts, in order, at most KUI_POSTS_PER_TICK (K524): a thread that
+     * keeps posting must not hold the app here while timers and input
+     * wait; the rest go on the next tick, which comes at once (wait 0) */
+    bool posts_left = false;
+    for (uint32_t taken = 0;; taken++) {
         lock(app);
+        if (taken == KUI_POSTS_PER_TICK) {
+            posts_left = app->post_count > 0 && !app->done;
+            unlock(app);
+            break;
+        }
         if (app->post_count == 0 || app->done) {
             unlock(app);
             break;
@@ -515,5 +527,5 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
         if (left < wait)
             wait = (uint32_t)left;
     }
-    return wait;
+    return posts_left ? 0 : wait;
 }

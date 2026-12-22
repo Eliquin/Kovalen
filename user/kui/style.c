@@ -602,6 +602,23 @@ void kui__style_free(struct kui_ui *ui)
     free(ui->setters);
 }
 
+/* Give up the classes and templates added after the first `classes` and
+ * `templates` (K523: a layout file's install that failed half-way). Only
+ * for additions nothing has used yet - no frame in between. */
+void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates)
+{
+    while (ui->class_count > classes) {
+        ui->class_count--;
+        free(ui->classes[ui->class_count].setters);
+        ui->classes[ui->class_count].setters = NULL;
+    }
+    while (ui->template_count > templates) {
+        ui->template_count--;
+        free(ui->templates[ui->template_count]);
+        ui->templates[ui->template_count] = NULL;
+    }
+}
+
 /* The problem with a template, or NULL (internal.h: the tests and the
  * layout files' templates). */
 const char *kui__template_check(const struct kui_template *t)

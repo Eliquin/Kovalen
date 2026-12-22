@@ -22,6 +22,7 @@
 #include <string.h>
 #include "system_prefs.h"
 #include "kui/kui.h"
+#include "kui/internal.h"
 #include "gfx/bmp.h"
 #include "gfx/font.h"
 #include <pthread.h>
@@ -2156,7 +2157,10 @@ static void test_app(void)
     for (int i = 0; i < 256; i++)
         kui_post(app, T_ONCE, 0);
     CHECK(kui_post(app, T_ONCE, 0) == -ENOSPC && kui_post(app, 0, 0) == -EINVAL, "a full queue");
-    kui_app_tick(app, 2000);
+    int ticks = 1;
+    while (kui_app_tick(app, 2000) == 0 && ticks < 10)   /* 64 a tick (K524) */
+        ticks++;
+    CHECK(ticks == 4, "a full queue takes 4 ticks (%d)", ticks);
 
     /* undo: steps, the redo list, who did it, the limit */
     kui_ui *ui = kui_app_ui(app);
@@ -2256,6 +2260,49 @@ static void test_app(void)
 /* The caret blinks while a text box has the keys, then rests; spinners
  * turn; the pointer's shape follows what is under it; a double-click in
  * a text box chooses a word. */
+
+/* K524: a tick takes at most 64 posts and asks to come back at once for
+ * the rest, so timers still run on a tick while posts keep coming.
+ * K525: the app's clock only moves forward, from events as from ticks. */
+static void test_app_fairness(void)
+{
+    static struct tstate s;
+    memset(&s, 0, sizeof s);
+    s.in_order = true;
+    struct kui_app_def def = { .size = sizeof def, .state = &s, .state_size = sizeof s,
+                               .view = t_view, .update = t_update, .close_msg = T_CLOSE };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "kui_app_create");
+    kui_app_frame(app, 200, 100);
+    kui_app_tick(app, 1000);
+    for (int i = 1; i <= 200; i++)
+        CHECK(kui_post(app, T_POST, i) == 0, "post %d", i);
+    int timer = kui_timer_start(app, T_ONCE, 10, false);
+    CHECK(timer > 0, "a timer");
+    CHECK(kui_app_tick(app, 1010) == 0, "posts left: come back at once");
+    CHECK(s.posts[0] == 64 && s.once == 1, "first tick: 64 posts (%d) and the due timer (%d)",
+          (int)s.posts[0], (int)s.once);
+    kui_app_tick(app, 1011);
+    kui_app_tick(app, 1012);
+    CHECK(s.posts[0] == 192, "three ticks: 192 posts (%d)", (int)s.posts[0]);
+    CHECK(kui_app_tick(app, 1013) == UINT32_MAX && s.posts[0] == 200 && s.in_order,
+          "the last 8, in order, then nothing to wait for (%d)", (int)s.posts[0]);
+
+    /* the clock: an event from the past doesn't move a timer's deadline */
+    timer = kui_timer_start(app, T_REPEAT, 100, false);
+    CHECK(timer > 0, "a second timer");             /* due at 1113 */
+    struct kui_event old = { .size = sizeof old, .kind = KUI_EV_POINTER_MOVE, .x = 5, .y = 5,
+                             .time_ms = 500 };
+    kui_app_event(app, &old);
+    CHECK(kui_timer_stop(app, timer), "stop it");
+    timer = kui_timer_start(app, T_REPEAT, 100, false);  /* from now: 1113 still */
+    CHECK(kui_app_tick(app, 1112) == 1 && s.repeat == 0,
+          "the clock went back with an old event (%d)", (int)s.repeat);
+    kui_app_tick(app, 1113);
+    CHECK(s.repeat == 1, "the timer at its time");
+    kui_app_destroy(app);
+}
+
 static void test_time(void)
 {
     kui_ui *ui = new_ui();
@@ -3864,6 +3911,76 @@ static bool read_theme(const char *path, struct kui_theme *out)
     return true;
 }
 
+
+/* K522: a password's text, copied into the frame's text space, is wiped
+ * when that frame is given up - at the next kui_begin (also after a
+ * failed frame) and at kui_destroy - and only the passwords' bytes. */
+static const char secret[] = "Hunter2-K522-root";
+static bool secret_left;
+
+static bool text_has(const char *text, uint32_t size, const char *what)
+{
+    return memmem(text, size, what, strlen(what)) != NULL;
+}
+
+static void look_at_freed_text(const char *text, uint32_t size)
+{
+    secret_left = text_has(text, size, secret);
+}
+
+static void test_password_wipe(void)
+{
+    kui_ui *ui = new_ui();
+    uint32_t size = ui->text_bytes + 1;
+    kui_begin(ui, 300, 100);
+    kui_column(ui) {
+        kui_text(ui, "Root password");
+        kui_password(ui, secret, KUI_KEY("pw"));
+        kui_text(ui, "after");
+    }
+    CHECK(kui_end(ui) == 0, "password frame");
+    CHECK(text_has(ui->text, size, secret), "the password is in the frame (the test's premise)");
+    CHECK(ui->secret_hi > ui->secret_lo, "the password's span is noted");
+    /* the box goes: the next frame wipes the last one's password */
+    kui_begin(ui, 300, 100);
+    CHECK(!text_has(ui->text, size, secret), "password left after kui_begin");
+    CHECK(ui->secret_hi == 0, "span cleared");
+    kui_text(ui, "Root password");
+    CHECK(kui_end(ui) == 0, "frame without the box");
+    CHECK(!text_has(ui->text, size, secret), "password back without a box");
+    /* two boxes; then a frame that fails: the next begin still wipes */
+    kui_begin(ui, 300, 100);
+    kui_column(ui) {
+        kui_password(ui, "first-secret-A", KUI_KEY("a"));
+        kui_text(ui, "between");
+        kui_password(ui, secret, KUI_KEY("b"));
+    }
+    CHECK(kui_end(ui) == 0, "two boxes");
+    kui_begin(ui, 300, 100);
+    kui_close(ui);                              /* a close without an open */
+    CHECK(kui_end(ui) == -EINVAL, "failed frame");
+    kui_begin(ui, 300, 100);
+    CHECK(!text_has(ui->text, size, secret) && !text_has(ui->text, size, "first-secret-A"),
+          "passwords left after a failed frame");
+    kui_end(ui);
+    /* only the passwords' span: other text of the frame is not touched
+     * before kui_begin resets it (the wipe is not a full clear) */
+    kui_begin(ui, 300, 100);
+    kui_column(ui) {
+        kui_text(ui, "label-before");
+        kui_password(ui, secret, KUI_KEY("pw"));
+    }
+    kui_end(ui);
+    CHECK(ui->secret_lo > 0 && text_has(ui->text, ui->secret_lo, "label-before"),
+          "the label lies before the password's span");
+    /* destroy with a password showing: wiped before the free */
+    kui__test_text_freed = look_at_freed_text;
+    secret_left = true;
+    kui_destroy(ui);
+    kui__test_text_freed = NULL;
+    CHECK(!secret_left, "password left in freed frame text");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -3882,6 +3999,7 @@ int main(int argc, char **argv)
     test_diff_and_input();
     test_actions();
     test_limits();
+    test_password_wipe();
     test_meaning();
     test_golden(&dark, &light);
     test_controls(&dark, &light);
@@ -3894,6 +4012,7 @@ int main(int argc, char **argv)
     test_control_width();
     test_choose_scene(&dark, &light);
     test_app();
+    test_app_fairness();
     test_time();
     test_multi();
     test_tooltips();
