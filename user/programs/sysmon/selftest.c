@@ -1108,6 +1108,44 @@ static void test_drivers(void)
         mouse_attention |= hand.findings[i].severity == SEV_ATTENTION;
     }
     CHECK(mouse_info && !mouse_attention, "no PS/2 mouse: Info about I2C, not Attention");
+    /* With Intel's serial-IO I2C controllers in the PCI list (the Legion:
+     * 00:15.0 and 00:15.1), it says the touchpad is probably on I2C and
+     * where; a look-alike at another slot, or another vendor, is not one. */
+    bool had_dp = hand.devpower_valid;
+    uint32_t had_dp_count = hand.devpower_count;
+    struct hwinfo_devpower_fn had_dp_fns[4];
+    memcpy(had_dp_fns, hand.devpower, sizeof had_dp_fns);
+    memset(hand.devpower, 0, sizeof had_dp_fns);
+    hand.devpower_valid = true;
+    hand.devpower_count = 4;
+    for (int k = 0; k < 4; k++) {
+        hand.devpower[k].vendor = 0x8086;
+        hand.devpower[k].class_code = 0x0C;
+        hand.devpower[k].subclass = 0x80;
+        hand.devpower[k].slot = 0x15;
+        hand.devpower[k].function = (uint8_t)k;
+    }
+    hand.devpower[2].slot = 0x1E;        /* serial IO UART/SPI: not I2C    */
+    hand.devpower[3].vendor = 0x1022;    /* not Intel                      */
+    diagnose(&in, &hand);
+    bool probably = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        probably |= hand.findings[i].severity == SEV_INFO &&
+                    strcmp(hand.findings[i].title, "The touchpad is probably on I2C") == 0 &&
+                    strstr(hand.findings[i].detail, "2 I2C serial bus controllers") != NULL &&
+                    strstr(hand.findings[i].detail, "00:15.0, 00:15.1") != NULL &&
+                    strstr(hand.findings[i].detail, "no driver for yet") != NULL;
+    CHECK(probably, "I2C controllers: the touchpad is probably on I2C, with where");
+    hand.devpower_count = 1;
+    hand.devpower[0].slot = 0x1E;
+    diagnose(&in, &hand);
+    probably = false;
+    for (uint32_t i = 0; i < hand.finding_count; i++)
+        probably |= strcmp(hand.findings[i].title, "The touchpad is probably on I2C") == 0;
+    CHECK(!probably, "no I2C controller: no I2C guess");
+    hand.devpower_valid = had_dp;
+    hand.devpower_count = had_dp_count;
+    memcpy(hand.devpower, had_dp_fns, sizeof had_dp_fns);
     memcpy(hand.drivers, list, sizeof list);
 
     /* The report lists them, and the services. */
