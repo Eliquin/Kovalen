@@ -352,7 +352,11 @@ laptop.
   bigalloc, ...) stay read-only, and the kernel log and the shell say
   why. Big folders keep their hashed index (htree) up to date, as Linux
   does, so a name is found among tens of thousands without reading them
-  all. `format --ext4 sata1` makes a new ext4 volume (flex_bg, folder
+  all. `disk format PART exfat` makes a new exFAT volume (written from
+  Microsoft's specification: Windows' cluster sizes, the recommended
+  up-case table; the host's `fsck.exfat` checks what it makes), so a big
+  USB drive can take files over 4 GiB.
+  `format --ext4 sata1` makes a new ext4 volume (flex_bg, folder
   indexes, and room set aside to grow it, as `mkfs.ext4` does); `disk
   resize` and `disk grow` make an ext4 volume bigger, crash-safe through
   its journal (never smaller), and `fsck` checks one (it only looks;
@@ -926,6 +930,7 @@ Read the files in the order the computer runs them:
 | 82d | `src/fs/ext4_mkfs.c`, `ext4_fsck.c` | **Making and checking ext4:** the layout of a new volume (groups, flex groups, backups, the reserved descriptor blocks, the journal), and checking that every block is owned once |
 | 82e | `src/fs/ext4_htree.c` | **Folder indexes (htree):** Linux's name hashes, a B-tree of hash ranges two or three levels deep, splitting a full leaf, and what "continued" means when two names share a hash |
 | 82f | `src/fs/ext4_grow.c` | **Growing a volume:** new block groups, the resize inode's odd lists, and growing in steps that each commit whole through the journal |
+| 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |

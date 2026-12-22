@@ -1061,6 +1061,67 @@ KTEST(diskman_checks_exfat_and_ext4_and_formats_ext4)
     drop_disk(disk);
 }
 
+/*
+ * K492: a format job with DISK_REQ_EXFAT makes an exFAT volume over the
+ * FAT32 one on a GPT partition: mounted after, written, checked clean by
+ * the job's check, its label's case kept, PartitionOffset the partition's
+ * start. The flag goes only with a format, and not with DISK_REQ_EXT4.
+ */
+KTEST(diskman_formats_exfat)
+{
+    struct block_device *disk = make_disk("ktdmf", DISK_GIB);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(gpt_with_partition("ktdmf", MIB, 300 * MIB, true), 0);
+    struct disk_request bad = request(DISK_OP_CREATE, "ktdmf");
+    bad.flags = DISK_REQ_EXFAT;
+    bad.start = 400 * MIB;
+    bad.sectors = 10 * MIB;
+    RUN_EQ(bad, -EINVAL);                       /* only a format makes exFAT */
+    struct disk_request f = request(DISK_OP_FORMAT, "ktdmf");
+    f.number = 1;
+    f.flags = DISK_REQ_EXFAT | DISK_REQ_EXT4;
+    RUN_EQ(f, -EINVAL);                         /* one kind, not both */
+    f.flags = DISK_REQ_EXFAT | DISK_REQ_MOUNT;
+    strlcpy(f.label, "a:b", sizeof f.label);
+    RUN_EQ(f, -EINVAL);                         /* a label it can't take */
+    strlcpy(f.label, "Films 2026", sizeof f.label);
+    RUN_EQ(f, 0);
+    KCHECK(strstr(last.message, "formatted exFAT as \"Films 2026\"") != NULL);
+    KCHECK(strstr(last.message, "Mounted at") != NULL);
+    char mount[FILE_PATH_MAX];
+    strlcpy(mount, last.mount, sizeof mount);
+    struct disk_layout *l = describe("ktdmf");
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        KCHECK_EQ(part_of(l, 1)->fs, DISK_FS_EXFAT);
+        kfree(l);
+    }
+    struct fs_info info;
+    KCHECK_EQ(vfs_statfs(mount, &info), 0);
+    KCHECK_STR_EQ(info.type, "exfat");
+    KCHECK_STR_EQ(info.label, "Films 2026");
+    KCHECK(!info.read_only);
+    KCHECK_EQ(info.block_size, 32768);          /* 300 MiB: Windows' 32 KiB */
+    KCHECK_EQ(write_file(mount, "film.bin"), 0);
+    KCHECK_EQ(check_part("ktdmf", 1, false), 0);
+    KCHECK(strstr(last.message, "No problems found on ktdmfp1") != NULL);
+    KCHECK_EQ(unmount_part("ktdmf", 1), 0);
+    /* The boot sector, read through the disk: the partition's start. */
+    uint8_t sector[512];
+    KCHECK_EQ(block_read(disk, MIB, 1, sector), 0);
+    KCHECK(memcmp(sector + 3, "EXFAT   ", 8) == 0);
+    uint64_t offset, length;
+    memcpy(&offset, sector + 0x40, 8);
+    memcpy(&length, sector + 0x48, 8);
+    KCHECK_EQ(offset, MIB);
+    KCHECK_EQ(length, 300 * MIB);
+    KCHECK_EQ(mount_part("ktdmf", 1, mount), 0);
+    KCHECK(file_intact(mount, "FILM.BIN"));       /* names ignore case */
+    drop_disk(disk);
+}
+
 /* ------------------------------------------------------- damaged MBR -- */
 
 static void mbr_entry(uint8_t *s, int slot, uint8_t type, uint32_t start, uint32_t sectors)

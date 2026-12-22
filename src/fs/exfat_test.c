@@ -1,10 +1,13 @@
 /*
  * exfat_test.c - tests for writing exFAT volumes.
  *
- * Kovalen doesn't format exFAT, so the tests make their volumes by hand,
- * on RAM disks (ktest_make_exfat, test/ktest_disk.c): a boot region with
- * its checksum, a FAT, the allocation bitmap, an upcase table and a root
- * directory - what mkfs.exfat writes, small. Then they use the volume through the VFS, as
+ * Most tests make their volumes by hand, on RAM disks (ktest_make_exfat,
+ * test/ktest_disk.c): a boot region with its checksum, a FAT, the
+ * allocation bitmap, an upcase table and a root directory, small and with
+ * a layout the tests know - independent of Kovalen's own formatter, which
+ * has tests of its own at the end (exfat_format, K492; the host check
+ * tests/host/exfat_format_test.c has fsck.exfat judge its volumes). Then
+ * they use the volume through the VFS, as
  * programs do, and after every step exfat_check (exfat.h) must find it
  * consistent: every entry set's checksum and name hash, every chain, and
  * the bitmap agreeing with what the files own. A few tests look at the
@@ -19,6 +22,7 @@
 #include "test/ktest_disk.h"
 #include "fs/vfs.h"
 #include "fs/exfat.h"
+#include "fs/fat.h"
 #include "fs/storage.h"
 #include "block/block.h"
 #include "shell/files.h"
@@ -992,4 +996,179 @@ KTEST(exfat_fsck_repair_fixes_checksums_and_refuses_what_it_does_not_understand)
     KCHECK_EQ(fsck_device(true, &r), -EROFS);
     disk->read_only = false;
     teardown();
+}
+
+/* ------------------------------------------------- making volumes -- */
+
+/*
+ * K492: exfat_format (exfat_mkfs.c) makes a volume this driver mounts
+ * writable and that exfat_check and exfat_fsck_device find clean, over a
+ * FAT32 volume that was there: files and folders written, unmounted,
+ * mounted again and read back. Then the refusals, each writing nothing:
+ * a mounted device, a read-only one, a bad label, under 1 MiB.
+ */
+KTEST(exfat_format_makes_a_volume_that_mounts_writes_and_checks_clean)
+{
+    const uint64_t sectors = 48 * 2048;                 /* 48 MiB: 4 KiB clusters */
+    disk = ramdisk_create("ktexfatw", sectors);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    disk->ejected = true;                               /* mounted only here */
+    KCHECK_EQ(block_register(disk), 0);
+    KCHECK_EQ(fat_format(disk, "OLD"), 0);              /* something to erase */
+    KCHECK_EQ(exfat_format(disk, "New Vol", NULL), 0);
+    KCHECK(exfat_probe(disk));
+    uint8_t sector[512];
+    KCHECK_EQ(block_read(disk, 0, 1, sector), 0);
+    uint64_t length;
+    memcpy(&length, sector + 0x48, 8);
+    KCHECK_EQ(length, sectors);
+    KCHECK_EQ(sector[0x6D], 3);                         /* 4 KiB clusters */
+    KCHECK_EQ(rd32(sector + 0x58) % 8, 0);              /* heap on a cluster boundary */
+    KCHECK_EQ(rd32(sector + 0x40), 0);                  /* a whole disk: no partition */
+    uint32_t clusters = rd32(sector + 0x5C);
+
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    struct fs_info info;
+    KCHECK_EQ(vfs_statfs(MOUNT, &info), 0);
+    KCHECK_STR_EQ(info.type, "exfat");
+    KCHECK_STR_EQ(info.label, "New Vol");               /* exFAT keeps the case */
+    KCHECK(!info.read_only);
+    KCHECK_EQ(info.block_size, 4096);
+    /* Used: the bitmap (1 cluster), the up-case table (2), the root (1). */
+    KCHECK_EQ(info.free_bytes, (uint64_t)(clusters - 4) * 4096);
+    KCHECK_CLEAN();
+
+    enum { BIG = 3u << 20 };                            /* (vfs_read_whole: up to 4 MiB) */
+    uint8_t *data = kmalloc(BIG);
+    KCHECK(data != NULL);
+    if (data == NULL) {
+        teardown();
+        return;
+    }
+    for (uint32_t i = 0; i < BIG; i++)
+        data[i] = pattern(i);
+    KCHECK_EQ(put_file(MOUNT "/film.bin", data, BIG), 0);
+    KCHECK_EQ(vfs_mkdir(MOUNT "/Photos"), 0);
+    char path[64];
+    for (int i = 0; i < 40; i++) {                      /* the root's cluster fills */
+        ksnprintf(path, sizeof path, MOUNT "/Photos/picture number %02d.jpg", i);
+        KCHECK_EQ(put_file(path, data + i, 3000 + (size_t)i * 50), 0);
+    }
+    KCHECK_CLEAN();
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+    KCHECK(!r.marked_dirty);                            /* unmounted cleanly */
+    KCHECK_EQ(r.files, 41);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK(reads_pattern(MOUNT "/FILM.BIN", BIG, 0));   /* names ignore case */
+    KCHECK(reads_pattern(MOUNT "/photos/PICTURE NUMBER 39.JPG", 3000 + 39 * 50, 39));
+    KCHECK_CLEAN();
+    kfree(data);
+
+    /* Mounted: refused, nothing written. */
+    KCHECK_EQ(exfat_format(disk, "X", NULL), -EBUSY);
+    KCHECK_EQ(vfs_statfs(MOUNT, &info), 0);
+    KCHECK_STR_EQ(info.label, "New Vol");
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    /* A bad label, a read-only device: refused, sector 0 as it was. */
+    uint8_t before[512], after[512];
+    KCHECK_EQ(block_read(disk, 0, 1, before), 0);
+    KCHECK_EQ(exfat_format(disk, "a/b", NULL), -EINVAL);
+    KCHECK_EQ(exfat_format(disk, "Twelve chars", NULL), -EINVAL);
+    disk->read_only = true;
+    KCHECK_EQ(exfat_format(disk, "RO", NULL), -EROFS);
+    disk->read_only = false;
+    KCHECK_EQ(block_read(disk, 0, 1, after), 0);
+    KCHECK(memcmp(before, after, 512) == 0);
+    vfs_rmdir(MOUNT);
+    block_unregister(disk);
+    ramdisk_destroy(disk);
+    disk = NULL;
+
+    struct block_device *tiny = ramdisk_create("ktexfatt", 2047);
+    KCHECK(tiny != NULL);
+    if (tiny != NULL) {
+        KCHECK_EQ(exfat_format(tiny, NULL, NULL), -ENOSPC);
+        KCHECK_EQ(exfat_format_fits(2047), -ENOSPC);
+        KCHECK_EQ(exfat_format_fits(2048), 0);
+        ramdisk_destroy(tiny);
+    }
+}
+
+/*
+ * K492: a format cut off by a power cut after any of its writes leaves
+ * either no exFAT volume at all (sector 0 doesn't say exFAT, so nothing
+ * mounts a half-made one) or the whole new volume, clean. The format's
+ * order (exfat_format.c): the old boot region cleared and flushed first,
+ * the main boot sector the very last write, after a flush.
+ */
+KTEST(exfat_format_cut_off_by_a_power_cut_leaves_no_half_made_volume)
+{
+    const uint64_t sectors = 8 * 2048;
+    disk = ramdisk_create("ktexfatw", sectors);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    disk->ejected = true;
+    KCHECK_EQ(powercut_attach(disk), 0);
+    KCHECK_EQ(block_register(disk), 0);
+    /* The volume there before: an exFAT one, the place every cut starts
+     * from (powercut_mark). */
+    KCHECK_EQ(exfat_format(disk, "OLD", NULL), 0);
+    uint8_t old0[512], now0[512];
+    KCHECK_EQ(block_read(disk, 0, 1, old0), 0);
+    KCHECK_EQ(block_unregister(disk), 0);
+    powercut_mark();
+    KCHECK_EQ(block_register(disk), 0);
+    /* How many write requests a whole format makes. */
+    powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+    KCHECK_EQ(exfat_format(disk, "NEW", NULL), 0);
+    uint64_t requests = powercut_requests();
+    /* At least one request per stage between its flushes: the old boot
+     * region cleared; the FAT, bitmap, up-case table, root and backup
+     * region; the main boot sectors 1-11; sector 0. (The block cache
+     * joins neighbouring blocks into one request, so not many more.) */
+    KCHECK(requests >= 4);
+    int old = 0, none = 0, whole = 0, half = 0;
+    for (uint64_t cut = 0; cut <= requests; cut++) {
+        KCHECK_EQ(block_unregister(disk), 0);
+        powercut_replug(disk);
+        powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+        KCHECK_EQ(powercut_rewind(), 0);                /* the old volume again */
+        KCHECK_EQ(block_register(disk), 0);
+        powercut_arm_writes(cut, POWERCUT_DROP);
+        int err = exfat_format(disk, "NEW", NULL);
+        /* The power back: the disk holds what reached it. */
+        KCHECK_EQ(block_unregister(disk), 0);
+        powercut_replug(disk);
+        powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+        KCHECK_EQ(block_register(disk), 0);
+        if (err != 0 || !exfat_probe(disk)) {
+            none++;
+            continue;
+        }
+        struct exfat_fsck_report r;
+        bool clean = fsck_device(false, &r) == 0 && exfat_fsck_problems(&r) == 0 &&
+                     !r.marked_dirty;
+        bool unchanged = block_read(disk, 0, 1, now0) == 0 && memcmp(now0, old0, 512) == 0;
+        if (!clean)
+            half++;
+        else if (unchanged)
+            old++;                                      /* nothing reached the disk */
+        else
+            whole++;
+    }
+    kprintf("(%lu write requests; cut after each: %d left the old volume, %d no volume, "
+            "%d the new one) ", requests, old, none, whole);
+    KCHECK_EQ(half, 0);
+    KCHECK(none > 0);
+    KCHECK(whole > 0);
+    block_unregister(disk);
+    powercut_detach(disk);
+    ramdisk_destroy(disk);
+    disk = NULL;
 }
