@@ -19,6 +19,10 @@
  *                        before the thread ends still wakes it, the word
  *                        left as it was (G4b; src/proc/thread_test.c
  *                        checks the log line)
+ *   threadtest clearidshared   the same with the word in shared memory,
+ *                        unmapped while the joiner sleeps on it: the
+ *                        joiner's futex is named by the object, and the
+ *                        wake still reaches it (K464)
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
  * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
@@ -887,7 +891,8 @@ static void let_them_sleep(void)
  * slept until its timeout (forever, in a C library's pthread_join).
  */
 
-enum clearid_case { CLEARID_NORMAL, CLEARID_UNMAPPED, CLEARID_READ_ONLY };
+enum clearid_case { CLEARID_NORMAL, CLEARID_UNMAPPED, CLEARID_READ_ONLY,
+                    CLEARID_SHARED_UNMAPPED };   /* K464: `threadtest clearidshared` */
 
 static volatile uint32_t *clearid_word;
 static volatile int64_t clearid_wait_result;
@@ -906,13 +911,22 @@ static int clearid_joiner(void *argument)
 static bool clearid_round(enum clearid_case which)
 {
     int error = 0;
-    uint8_t *page = memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
-                                  MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
+    /* K464: the word in shared memory, so the joiner's futex is named by
+     * the object (abi/thread.h); kept (its handle open) until the end, so
+     * the object outlives the unmapping, as one another program maps
+     * would. */
+    int shm = which == CLEARID_SHARED_UNMAPPED ? shm_create(4096) : -1;
+    uint8_t *page = which == CLEARID_SHARED_UNMAPPED
+                        ? (shm >= 0 ? shm_map(shm, MAP_READ | MAP_WRITE, &error) : NULL)
+                        : memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
+                                        MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
     CHECK(page != NULL);
     void *stack = malloc(RAW_STACK);
     CHECK(stack != NULL);
     if (page == NULL || stack == NULL) {
         free(stack);
+        if (shm >= 0)
+            handle_close(shm);
         return true;
     }
     clearid_word = (volatile uint32_t *)(page + 64);
@@ -930,7 +944,7 @@ static bool clearid_round(enum clearid_case which)
     thread_t joiner;
     CHECK(thread_create(&joiner, clearid_joiner, NULL) == 0);
     let_them_sleep();
-    if (which == CLEARID_UNMAPPED)
+    if (which == CLEARID_UNMAPPED || which == CLEARID_SHARED_UNMAPPED)
         CHECK(memory_unmap(page) == 0);
     else if (which == CLEARID_READ_ONLY)
         CHECK(memory_protect(page, 4096, MEMORY_READ) == 0);
@@ -941,7 +955,8 @@ static bool clearid_round(enum clearid_case which)
     uint64_t took = uptime_ns() - start;
     bool conclusive = clearid_wait_result != -EFAULT;
     printf("threadtest clearid: case %d: wait %ld, word %u, %lu ms\n", (int)which,
-           (long)clearid_wait_result, which == CLEARID_UNMAPPED ? 0u : *clearid_word,
+           (long)clearid_wait_result,
+           which == CLEARID_UNMAPPED || which == CLEARID_SHARED_UNMAPPED ? 0u : *clearid_word,
            (unsigned long)(took / 1000000));
     if (conclusive) {
         CHECK(clearid_wait_result == 0);    /* woken, not timed out */
@@ -958,9 +973,24 @@ static bool clearid_round(enum clearid_case which)
         sleep_ms(10);
     CHECK(find_entry(getpid(), &e) && e.threads == 1);
     free(stack);
-    if (which != CLEARID_UNMAPPED)
+    if (which != CLEARID_UNMAPPED && which != CLEARID_SHARED_UNMAPPED)
         CHECK(memory_unmap(page) == 0);
+    if (shm >= 0)
+        CHECK(handle_close(shm) == 0);
     return conclusive;
+}
+
+/* K464: the word in shared memory, unmapped while the joiner sleeps:
+ * the joiner's futex is named by the object, and the kernel's wake must
+ * still reach it (before, it slept for its whole 5 s). */
+static int mode_clearidshared(void)
+{
+    int tries = 0;
+    while (!clearid_round(CLEARID_SHARED_UNMAPPED) && ++tries < 5)
+        ;
+    CHECK(tries < 5);
+    printf("threadtest clearidshared: done (%d retries), %d failure(s)\n", tries, failures);
+    return failures != 0;
 }
 
 static int mode_clearid(void)
@@ -1368,6 +1398,8 @@ int main(int argc, char **argv)
         return mode_futexmany();
     if (strcmp(mode, "clearid") == 0)
         return mode_clearid();
+    if (strcmp(mode, "clearidshared") == 0)
+        return mode_clearidshared();
     if (strcmp(mode, "requeuestorm") == 0)
         return mode_requeuestorm((uint64_t)parse_or(argc > 2 ? argv[2] : NULL, 1000));
     if (strcmp(mode, "many") == 0)
