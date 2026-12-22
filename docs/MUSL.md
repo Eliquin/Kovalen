@@ -610,6 +610,16 @@ and `process/posix_spawn{,p}.c`.
   `THREAD_CREATE_EX`, every signal blocked, its own mapped stack) sleeps
   with `FUTEX_WAIT_NS` until the next deadline and sends the signal to
   the process or thread. 32 timers; slot 0 is `setitimer`/`alarm`.
+  A `timer_create` timer's signal carries a value naming the timer
+  (`SIGNAL_SEND_VALUE`), and only one is out at a time: further
+  expirations until it is taken are counted (K241). When a handler or a
+  sigwait takes it, the layer fills `SI_TIMER`, `si_timerid`,
+  `si_overrun` and the sigevent's `si_value`, and `timer_getoverrun`
+  answers that count. A signal thrown away (made ignored) or taken
+  without its value frees the timer to send again, so it never falls
+  silent. Absolute `CLOCK_REALTIME` deadlines are converted to the
+  monotonic clock once: a step of the wall clock is not followed (K241:
+  the kernel tells nobody of one).
 * **Files and folders** (`file.c`): paths resolved in user space against
   the working folder or a dirfd's path; `struct stat` from `FILE_STAT`
   (`st_ino` a hash of the path, K236); `fcntl` locks on `SYS_LOCK`
@@ -866,7 +876,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getcwd` | **2 (done)** | `GETCWD` |
 | `getdents` | **2 (done)** | never called (musl uses getdents64) |
 | `getdents64` | **2 (done)** | `DIR_READ` → linux_dirent64 (d_ino a hash of the path) |
-| `getitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `getitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `getpeername` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `getpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `getppid` | **2 (done)** | `PROCESS_INFO`'s parent (0 for a program the kernel started) |
@@ -939,7 +949,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `set_robust_list` | **2 (done)** | accepted, not kept: a thread that dies holding a robust mutex ends the program on Kovalen (K234) |
-| `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `setpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `setpriority` | **2 (done)** | PRIO_PROCESS → `SCHED_GET_PRIORITY`/`SCHED_SET_PRIORITY` mapped to nice values; others EINVAL |
 | `setsid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
@@ -960,11 +970,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `syncfs` | **2 (done)** | `FS_SYNC` with the descriptor's path (the one file system it is on; all of them if the path isn't known) |
 | `sysinfo` | **2 (done)** | `SYS_SYSTEM_INFO` (uptime, memory, processes) |
 | `tee` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
-| `timer_create` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241); SIGEV_THREAD timers are musl's own threads |
-| `timer_delete` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_getoverrun` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_gettime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_settime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `timer_create` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241); SIGEV_THREAD timers are musl's own threads |
+| `timer_delete` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_getoverrun` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_gettime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_settime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `times` | **2 (done)** | `CLOCK` process CPU time |
 | `tkill` | **2 (done)** | `SIGNAL_SEND_THREAD` (pthread_kill, pthread_cancel) |
 | `rt_tgsigqueueinfo` | **2 (done)** | `SIGNAL_SEND_THREAD_VALUE` to a thread of this program, as `rt_sigqueueinfo` (K238) |
@@ -1701,7 +1711,8 @@ and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `
 `kill(-1)` (K238, done: section 5.5); `poll` on the console in slices and
 the console seen in slices by `poll` when mixed with handles (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
-clock and count no overruns (K241); no shell or Unix tools (K242); no
+clock, so a step of the wall clock is not followed, and CPU-time timers are
+EINVAL (K241; overruns are counted now); no shell or Unix tools (K242); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
 Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 

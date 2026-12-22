@@ -98,10 +98,21 @@ _Static_assert(sizeof(struct kv_ucontext) == 936, "ucontext_t");
 enum { R8, R9, R10, R11, R12, R13, R14, R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP,
        EFL, CSGSFS, ERR, TRAPNO, OLDMASK, CR2 };
 
+static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo *si);
+
 static void fill_siginfo(int sig, const struct signal_info *ki, struct kv_siginfo *si)
 {
 	__builtin_memset(si, 0, sizeof *si);
 	si->signo = sig;
+	fill_kinds(sig, ki, si);
+	/* Taken, but not as a timer's (no value left for it, K241): a timer
+	 * that waits for its signal to be taken waits no longer. */
+	if (si->code != -2)
+		__kv_timer_signal_dropped(sig);
+}
+
+static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo *si)
+{
 	switch (ki->code) {
 	case SIGNAL_FROM_PROCESS:
 		si->code = L_SI_USER;
@@ -109,6 +120,14 @@ static void fill_siginfo(int sig, const struct signal_info *ki, struct kv_siginf
 		si->kill.uid = ki->sender_uid;
 		break;
 	case SIGNAL_FROM_QUEUE:
+		/* A timer's signal (timer.c, K241): from this program's own
+		 * helper, with the value that names the timer. */
+		if ((ki->value >> 32) == 0x4b56544dull /* TIMER_MAGIC */ &&
+		    ki->sender_pid == KV0(SYS_GETPID) &&
+		    __kv_timer_taken(sig, ki->value, si) == 0) {
+			si->code = -2;  /* SI_TIMER */
+			break;
+		}
 		/* sigqueue / pthread_sigqueue (K238): si_value is the union
 		 * sigval the sender gave, both of its members. */
 		si->code = L_SI_QUEUE;
@@ -204,6 +223,17 @@ static void trampoline(int sig, struct signal_info *ki, struct signal_context *k
 
 /* ------------------------------------------------------- sigaction -- */
 
+/* Whether `sig` sent now would be thrown away (its action ignores it:
+ * SIG_IGN, or SIG_DFL for SIGCHLD, as the kernel's default_ignores) -
+ * unless blocked. For timer.c's helper (no TLS: only the table read). */
+hidden int __kv_signal_discarded(int sig)
+{
+	if (sig < 1 || sig > SIGNAL_MAX)
+		return 1;
+	unsigned long h = __atomic_load_n(&actions[sig].handler, __ATOMIC_ACQUIRE);
+	return h == L_SIG_IGN || (h == L_SIG_DFL && sig == L_SIGCHLD);
+}
+
 hidden long __kv_sigaction(long sig, const void *act_in, void *old_out, long size)
 {
 	if (size != 8)
@@ -246,6 +276,10 @@ hidden long __kv_sigaction(long sig, const void *act_in, void *old_out, long siz
 		actions[sig].mask = saved_mask;
 		return __kv_err(r);
 	}
+	/* Ignored now: the kernel threw away what was queued of it, the
+	 * timers' signals too (timer.c, K241). */
+	if (act && __kv_signal_discarded((int)sig))
+		__kv_timer_signal_dropped((int)sig);
 	if (old_out) {
 		struct kv_ksigaction *old = old_out;
 		__builtin_memset(old, 0, sizeof *old);

@@ -7,8 +7,9 @@
  * interrupted registers, alarm, setitimer and POSIX timers (SIGEV_SIGNAL
  * and SIGEV_THREAD), and (K238) sigqueue's value, sigtimedwait and
  * sigwaitinfo on the kernel's SIGNAL_WAIT (how soon they wake),
- * kill(0) and kill(-1), and (K239) ppoll's, pselect's and epoll_pwait's
- * mask set atomically with the wait. Exits 0 only if everything holds.
+ * kill(0) and kill(-1), (K239) ppoll's, pselect's and epoll_pwait's
+ * mask set atomically with the wait, and (K241) timer overruns with
+ * SI_TIMER and the sigevent's value. Exits 0 only if everything holds.
  *
  * Other modes, for itself and the kernel tests (src/proc/musl_test.c):
  * "target PID" (a child waiting for SIGUSR1 from PID), "exit7",
@@ -353,6 +354,106 @@ static void check_timer_thread(void)
 		usleep(5000);
 	CHECK(thread_notified == 5);
 	CHECK(timer_delete(t) == 0);
+}
+
+/*
+ * Overruns (K241): a timer whose signal is blocked sends it once; the
+ * expirations meanwhile are counted, handed over with it (si_overrun,
+ * then timer_getoverrun), with SI_TIMER, the timer's id and the
+ * sigevent's value - taken by sigtimedwait and by a handler. A timer
+ * whose pending signal was thrown away (made ignored) keeps sending.
+ */
+static volatile int ov_code, ov_overrun;
+static void *volatile ov_value;
+
+static void on_overrun(int sig, siginfo_t *si, void *ctx)
+{
+	(void)sig;
+	(void)ctx;
+	ov_code = si->si_code;
+	ov_overrun = si->si_overrun;
+	ov_value = si->si_value.sival_ptr;
+	got++;
+}
+
+static void check_timer_overruns(void)
+{
+	int sig = SIGRTMIN + 3;
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, sig);
+	CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	struct sigevent sev = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = sig,
+	                        .sigev_value.sival_ptr = (void *)0x1234 };
+	timer_t t;
+	CHECK(timer_create(CLOCK_MONOTONIC, &sev, &t) == 0);
+	CHECK(timer_getoverrun(t) == 0);
+	struct itimerspec its = { { 0, 2 * 1000000 }, { 0, 2 * 1000000 } };
+	struct itimerspec off = { { 0, 0 }, { 0, 0 } };
+	struct timespec zero = { 0, 0 };
+
+	/* Blocked for ~100 ms: ~50 expirations, one signal. */
+	CHECK(timer_settime(t, 0, &its, NULL) == 0);
+	usleep(100 * 1000);
+	CHECK(timer_settime(t, 0, &off, NULL) == 0);
+	siginfo_t si;
+	CHECK(sigtimedwait(&set, &si, &zero) == sig);
+	CHECK(si.si_code == SI_TIMER);
+	CHECK(si.si_value.sival_ptr == (void *)0x1234);
+	CHECK(si.si_timerid == (int)(intptr_t)t);
+	CHECK(si.si_overrun >= 10 && si.si_overrun <= 1000);
+	CHECK(timer_getoverrun(t) == si.si_overrun);
+	CHECK(sigtimedwait(&set, &si, &zero) == -1 && errno == EAGAIN);   /* only one */
+
+	/* The same through a handler, when the mask lets it in. */
+	struct sigaction sa = { .sa_sigaction = on_overrun, .sa_flags = SA_SIGINFO };
+	CHECK(sigaction(sig, &sa, NULL) == 0);
+	got = 0;
+	CHECK(timer_settime(t, 0, &its, NULL) == 0);
+	usleep(60 * 1000);
+	CHECK(got == 0);
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0);
+	CHECK(got >= 1);
+	CHECK(ov_code == SI_TIMER && ov_value == (void *)0x1234);
+	CHECK(ov_overrun >= 5);
+	/* Unblocked, it goes on firing (taken each time: few overruns). */
+	int before = got;
+	for (int i = 0; i < 100 && got < before + 5; i++)
+		usleep(5000);
+	CHECK(got >= before + 5);
+
+	/* Its pending signal thrown away (made ignored while blocked): the
+	 * timer still sends the next one. */
+	CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	usleep(20 * 1000);
+	signal(sig, SIG_IGN);
+	CHECK(sigaction(sig, &sa, NULL) == 0);
+	got = 0;
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0);
+	for (int i = 0; i < 100 && got == 0; i++)
+		usleep(5000);
+	CHECK(got >= 1);
+	CHECK(timer_settime(t, 0, &off, NULL) == 0);
+
+	/* No sigevent: the value is the timer's id (as Linux). */
+	timer_t plain;
+	sigaddset(&set, SIGALRM);
+	CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	CHECK(timer_create(CLOCK_MONOTONIC, NULL, &plain) == 0);
+	struct itimerspec once = { { 0, 0 }, { 0, 1000000 } };
+	CHECK(timer_settime(plain, 0, &once, NULL) == 0);
+	struct timespec second = { 1, 0 };
+	sigset_t alrm;
+	sigemptyset(&alrm);
+	sigaddset(&alrm, SIGALRM);
+	CHECK(sigtimedwait(&alrm, &si, &second) == SIGALRM);
+	CHECK(si.si_code == SI_TIMER && si.si_value.sival_int == (int)(intptr_t)plain);
+	CHECK(timer_getoverrun(plain) == 0);
+	CHECK(timer_delete(plain) == 0);
+	CHECK(timer_delete(t) == 0);
+	CHECK(timer_getoverrun(t) == -1 && errno == EINVAL);
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, NULL) == 0);
+	signal(sig, SIG_DFL);
 }
 
 /* -------------------------------------- other copies of this program -- */
@@ -746,6 +847,7 @@ int main(int argc, char **argv)
 	check_alarm();
 	check_posix_timers();
 	check_timer_thread();
+	check_timer_overruns();
 	check_sigqueue();
 	check_sigtimedwait();
 	check_kill_groups();

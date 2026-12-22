@@ -213,6 +213,13 @@ hidden long __kv_timer_create(long clock, void *sev, int *id);
 hidden long __kv_timer_settime(long id, long flags, const void *value, void *old);
 hidden long __kv_timer_gettime(long id, void *value);
 hidden long __kv_timer_getoverrun(long id);
+/* A timer's signal taken: fills siginfo's timer part (K241); -1 if
+ * `value` names no live timer. */
+hidden int __kv_timer_taken(int sig, unsigned long long value, void *siginfo);
+/* `sig` thrown away or taken without a timer's value: no timer waits on it. */
+hidden void __kv_timer_signal_dropped(int sig);
+/* signal.c: whether `sig` sent now would be thrown away (ignored). */
+hidden int __kv_signal_discarded(int sig);
 hidden long __kv_timer_delete(long id);
 
 /* time.c: nanoseconds on the monotonic clock. */

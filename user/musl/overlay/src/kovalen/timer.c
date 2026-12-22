@@ -11,9 +11,23 @@
  * long as the program.
  *
  * Deadlines are on the monotonic clock: an absolute CLOCK_REALTIME time
- * is converted when it is set (a clock change afterwards is not followed;
- * debt K241). Overruns are not counted (timer_getoverrun says 0).
+ * is converted when it is set (a clock change afterwards is not followed:
+ * the kernel tells nobody that the wall clock stepped; debt K241).
  * ITIMER_VIRTUAL and ITIMER_PROF (CPU time) are not kept: -EINVAL.
+ *
+ * OVERRUNS (K241), as POSIX has them for timer_create's timers: while a
+ * timer's signal is sent and not yet taken (`queued`), further
+ * expirations send nothing and are counted instead; the count goes to
+ * the one signal when it is taken (si_overrun, and timer_getoverrun
+ * from then on). The signal goes with a value (SIGNAL_SEND_VALUE) that
+ * names the timer - TIMER_MAGIC, the slot and its generation - so the
+ * signal code (signal.c: fill_siginfo -> __kv_timer_taken) knows which
+ * timer it was when a handler or a sigwait takes it, and fills in
+ * SI_TIMER, si_timerid, si_overrun and the sigevent's value. A signal
+ * that will be thrown away (its action ignores it) is never `queued`,
+ * one thrown away later (the action changed: __kv_timer_signal_dropped)
+ * is forgotten, and a process-wide one the helper no longer sees
+ * pending was taken some other way: a timer can't stay silent.
  */
 #include "kovalen_impl.h"
 
@@ -27,7 +41,18 @@ struct timer {
 	unsigned long long deadline;    /* monotonic ns; 0: disarmed */
 	unsigned long long interval;
 	int obj;                    /* a timerfd's object + 1 (events.c), or 0 */
+	unsigned gen;               /* bumped by timer_create (TIMER_MAGIC) */
+	int queued;                 /* its signal sent, not yet taken */
+	unsigned long long overrun; /* expirations since that signal was sent */
+	int last_overrun;           /* what the last signal taken carried */
+	unsigned long value;        /* the sigevent's value (si_value) */
 };
+
+/* The value a timer's signal carries: "KVTM", the generation, the slot. */
+#define TIMER_MAGIC 0x4b56544dull
+#define TIMER_VALUE(i) (TIMER_MAGIC << 32 | (unsigned long long)(timers[i].gen & 0xffffff) << 8 | \
+                        (unsigned long long)(i))
+#define OVERRUN_MAX 0x7fffffff      /* DELAYTIMER_MAX: the count stops there */
 
 static struct timer timers[TIMERS];
 static int table_lock;
@@ -62,9 +87,13 @@ static void helper(void *unused)
 	for (;;) {
 		unsigned seen = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
 		unsigned long long now = __kv_monotonic_ns(), next = 0;
-		int fire[TIMERS], fire_obj[TIMERS], fire_count = 0;
+		int fire[TIMERS], fire_obj[TIMERS], fire_slot[TIMERS], fire_count = 0;
 		long fire_thread[TIMERS];
-		unsigned long long fire_periods[TIMERS];
+		unsigned long long fire_periods[TIMERS], fire_value[TIMERS];
+		/* Which signals are pending for the program now (the helper's
+		 * own are none: it blocks all and is never sent one). */
+		uint64_t pending = 0;
+		KV2(SYS_SIGNAL, SIGNAL_PENDING, &pending);
 		while (__atomic_exchange_n(&table_lock, 1, __ATOMIC_ACQUIRE))
 			KV0(SYS_YIELD);
 		for (int i = 0; i < TIMERS; i++) {
@@ -76,16 +105,41 @@ static void helper(void *unused)
 				fire[fire_count] = t->signo;
 				fire_obj[fire_count] = t->obj;
 				fire_thread[fire_count] = t->thread;
+				fire_slot[fire_count] = i;
+				fire_value[fire_count] = 0;
 				if (t->interval) {
-					/* Skipped periods: overruns for a signal (not
-					 * counted), expirations for a timerfd. */
+					/* Skipped periods: overruns for a signal,
+					 * expirations for a timerfd. */
 					unsigned long long late = now - t->deadline;
 					periods = late / t->interval + 1;
 					t->deadline += periods * t->interval;
 				} else {
 					t->deadline = 0;
 				}
-				fire_periods[fire_count++] = periods;
+				fire_periods[fire_count] = periods;
+				/* A timer_create timer's signal (not alarm's, not a
+				 * timerfd's): one at a time, the rest counted. */
+				if (i > 0 && !t->obj && t->signo) {
+					/* Taken without the helper seeing it (a
+					 * process-wide one no longer pending): free. */
+					if (t->queued && !t->thread &&
+					    !(pending & SIGNAL_BIT(t->signo)))
+						t->queued = 0;
+					if (t->queued) {
+						t->overrun += periods;
+						if (t->overrun > OVERRUN_MAX)
+							t->overrun = OVERRUN_MAX;
+						fire[fire_count] = 0;   /* nothing sent */
+					} else {
+						t->overrun = periods - 1;
+						if (t->overrun > OVERRUN_MAX)
+							t->overrun = OVERRUN_MAX;
+						/* Thrown away when sent: never taken. */
+						t->queued = !__kv_signal_discarded(t->signo);
+						fire_value[fire_count] = TIMER_VALUE(i);
+					}
+				}
+				fire_count++;
 			}
 			if (t->deadline && (next == 0 || t->deadline < next))
 				next = t->deadline;
@@ -97,11 +151,26 @@ static void helper(void *unused)
 				continue;
 			}
 			if (fire[i] == 0)
-				continue;       /* SIGEV_NONE */
-			if (fire_thread[i])
-				KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, fire_thread[i], fire[i]);
+				continue;       /* SIGEV_NONE, or counted as an overrun */
+			long r;
+			if (fire_value[i] && fire_thread[i])
+				r = KV4(SYS_SIGNAL, SIGNAL_SEND_THREAD_VALUE, fire_thread[i], fire[i],
+				        fire_value[i]);
+			else if (fire_value[i])
+				r = KV4(SYS_SIGNAL, SIGNAL_SEND_VALUE, pid, fire[i], fire_value[i]);
+			else if (fire_thread[i])
+				r = KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, fire_thread[i], fire[i]);
 			else
-				KV3(SYS_SIGNAL, SIGNAL_SEND, pid, fire[i]);
+				r = KV3(SYS_SIGNAL, SIGNAL_SEND, pid, fire[i]);
+			if (r < 0 && fire_value[i]) {
+				/* Not sent (the thread is gone): nothing to wait for. */
+				while (__atomic_exchange_n(&table_lock, 1, __ATOMIC_ACQUIRE))
+					KV0(SYS_YIELD);
+				int k = fire_slot[i];
+				if (timers[k].used && TIMER_VALUE(k) == fire_value[i])
+					timers[k].queued = 0;
+				__atomic_store_n(&table_lock, 0, __ATOMIC_RELEASE);
+			}
 		}
 		if (fire_count)
 			continue;       /* look again: time went on */
@@ -322,7 +391,11 @@ hidden long __kv_timer_create(long clock, void *sev_in, int *id)
 	const struct kv_sigevent *sev = sev_in;
 	int signo = SIGALRM;
 	long thread = 0;
+	unsigned long value = 0;
+	int value_given = 0;
 	if (sev) {
+		__builtin_memcpy(&value, &sev->value, sizeof value);
+		value_given = 1;
 		switch (sev->notify) {
 		case L_SIGEV_NONE:      signo = 0; break;
 		case L_SIGEV_SIGNAL:    signo = sev->signo; break;
@@ -343,6 +416,12 @@ hidden long __kv_timer_create(long clock, void *sev_in, int *id)
 			timers[i].deadline = 0;
 			timers[i].interval = 0;
 			timers[i].used |= (clock == 0) ? 2 : 0;     /* realtime */
+			timers[i].gen++;
+			timers[i].queued = 0;
+			timers[i].overrun = 0;
+			timers[i].last_overrun = 0;
+			/* No sigevent: si_value is the timer's id, as Linux. */
+			timers[i].value = value_given ? value : (unsigned long)i;
 			unlock(&saved);
 			*id = i;
 			return 0;
@@ -378,7 +457,68 @@ hidden long __kv_timer_gettime(long id, void *value)
 
 hidden long __kv_timer_getoverrun(long id)
 {
-	return valid(id) ? 0 : -KE_INVAL;
+	if (!valid(id))
+		return -KE_INVAL;
+	return __atomic_load_n(&timers[id].last_overrun, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * A timer's signal taken (signal.c, for a handler or a sigwait): which
+ * timer `value` names, its overrun count handed over, the timer free to
+ * send again. Fills the Linux siginfo's timer part: si_timerid (+16),
+ * si_overrun (+20), si_value (+24). 0, or -1 if `value` names no live
+ * timer (then nothing is filled).
+ */
+hidden int __kv_timer_taken(int sig, unsigned long long value, void *siginfo)
+{
+	if ((value >> 32) != TIMER_MAGIC)
+		return -1;
+	int i = (int)(value & 0xff);
+	if (i < 1 || i >= TIMERS)
+		return -1;
+	uint64_t saved;
+	lock(&saved);
+	struct timer *t = &timers[i];
+	int found = t->used && !t->obj && t->signo == sig && TIMER_VALUE(i) == value;
+	int overrun = 0;
+	unsigned long sigval = 0;
+	if (found) {
+		overrun = (int)t->overrun;
+		sigval = t->value;
+		t->overrun = 0;
+		t->queued = 0;
+		__atomic_store_n(&t->last_overrun, overrun, __ATOMIC_RELEASE);
+	}
+	unlock(&saved);
+	if (!found)
+		return -1;
+	char *si = siginfo;
+	int id = i;
+	__builtin_memcpy(si + 16, &id, 4);
+	__builtin_memcpy(si + 20, &overrun, 4);
+	__builtin_memcpy(si + 24, &sigval, 8);
+	return 0;
+}
+
+/* Signal `sig` thrown away now (its action set to ignore it), or taken
+ * without a timer's value (the kernel had no queue record left for one
+ * sent to a thread, abi/signal.h QUEUING): the timers that sent it wait
+ * for nothing - a count lost at worst, never a timer that stays silent.
+ * Cheap when no timer waits on `sig` (looked at without the lock). */
+hidden void __kv_timer_signal_dropped(int sig)
+{
+	int any = 0;
+	for (int i = 1; i < TIMERS && !any; i++)
+		any = __atomic_load_n(&timers[i].queued, __ATOMIC_RELAXED) &&
+		      __atomic_load_n(&timers[i].signo, __ATOMIC_RELAXED) == sig;
+	if (!any)
+		return;
+	uint64_t saved;
+	lock(&saved);
+	for (int i = 1; i < TIMERS; i++)
+		if (timers[i].used && timers[i].signo == sig)
+			timers[i].queued = 0;
+	unlock(&saved);
 }
 
 hidden long __kv_timer_delete(long id)
@@ -389,6 +529,8 @@ hidden long __kv_timer_delete(long id)
 	lock(&saved);
 	timers[id].used = 0;
 	timers[id].deadline = 0;
+	timers[id].queued = 0;
+	timers[id].gen++;           /* a signal still on its way names nothing */
 	unlock(&saved);
 	poke();
 	return 0;
