@@ -42,7 +42,9 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
+struct net_report;
 struct process;
 struct vfs_file;
 
@@ -74,6 +76,13 @@ bool netaccess_is_off(void);
  * and NET_APP_CAP (each app's network use and its cap: netlog.h) - net.c
  * passes them on. */
 int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3);
+
+/* NET_REPORT's record for a caller whose struct is `size` bytes (at least
+ * NET_REPORT_SIZE_V1): all of `r` filled, `version` and `size` saying what
+ * fits in `size` (version 2, with the guard's counters, only when all of
+ * it fits). 0, -EINVAL (`size` too small), -ENOMEM. The system call
+ * copies min(size, sizeof *r) bytes of it out; tests read it directly. */
+int  netaccess_report(struct net_report *r, size_t size);
 
 /* Tests: forget which apps were already logged as undeclared, and the
  * counters (so a test sees its own log lines). */

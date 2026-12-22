@@ -3153,7 +3153,7 @@ confirming.
 | K414 | Spoofed probes can get an address blocked (inherent to scan blocking; new traffic only, at most 1 hour) | G7b guard | accepted |
 | K415 | nmap -T0 (one probe every 5 minutes) is not detected | G7b guard | accepted |
 | K416 | The guard reads the clock once per new packet (~1 us on QEMU's HPET): measure on the Legion's TSC | G7b guard | open (Legion) |
-| K417 | NET_REPORT does not carry the guard's counters (NET_GUARD_STATUS does): a NET_REPORT v2 if wanted | G7b guard | open |
+| K417 | NET_REPORT does not carry the guard's counters (NET_GUARD_STATUS does): a NET_REPORT v2 if wanted **Done:** NET_REPORT version 2 (616 bytes) adds the guard's counters at the end (blocked now, tracked, blocks, scans, floods, dropped blocked and limited, untracked), read the same way as NET_GUARD_STATUS; a caller passing version 1's 560 bytes gets version 1 and nothing past its struct, and a size between the two is told version 1 (`netaccess_report`); `net status` prints `guard.*` lines from version 2. NET_REPORT is not in the frozen v1 interface (v1.lock), so abiprobe has nothing on it. KTEST `net_report_version_2_carries_the_guards_counters_and_version_1_still_works` | G7b guard | done |
 | K418 | The Settings Network page knows only G7's allow-in rules: no profiles, blocks, app rules or explain (toolkit) | G7b rules | open (toolkit) |
 | K419 | A damaged firewall.conf can lose block rules: flagged (FORCED, audit, strict on) but not recovered; a last-good copy could restore them | G7b rules | open |
 | K420 | Changing an app's outgoing list doesn't cut its existing flows (block rules do end TCP connections) | G7b rules | open |

@@ -14,6 +14,7 @@
 #include "net/net.h"
 #include "net/inet.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "net/wifi/wifi.h"
 #include "drivers/net/netdev.h"
 #include "security/apps.h"
@@ -350,7 +351,40 @@ static int build_report(struct net_report *r)
     spin_unlock_irqrestore(&lock, flags);
     if (netaccess_is_off())
         r->flags |= NET_REPORT_OFF;
+    /* Version 2 (K417): the guard's counters, read the same way as
+     * NET_GUARD_STATUS reads them (one consistent snapshot under the
+     * guard's own lock). */
+    struct net_guard_status guard;
+    fwguard_get_status(&guard);
+    r->guard_blocked_now = guard.blocked_now;
+    r->guard_tracked = guard.tracked;
+    r->guard_blocks_started = guard.blocks_started;
+    r->guard_scans = guard.scans;
+    r->guard_floods = guard.floods;
+    r->guard_dropped_blocked = guard.dropped_blocked;
+    r->guard_dropped_limited = guard.dropped_limited;
+    r->guard_untracked = guard.untracked;
     r->uptime_ms = timer_uptime_ms();
+    return 0;
+}
+
+int netaccess_report(struct net_report *r, size_t size)
+{
+    if (size < NET_REPORT_SIZE_V1)
+        return -EINVAL;
+    int err = build_report(r);
+    if (err < 0)
+        return err;
+    /* What the caller's struct holds: a version 1 program (560 bytes)
+     * gets version 1 and never a byte past its struct; anything shorter
+     * than all of version 2 is told version 1 too, so `version` never
+     * promises a field that was cut off. */
+    if (size >= sizeof *r) {
+        r->size = (uint32_t)sizeof *r;
+    } else {
+        r->size = (uint32_t)size;
+        r->version = 1;
+    }
     return 0;
 }
 
@@ -422,8 +456,7 @@ int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         struct net_report *r = kmalloc(sizeof *r);
         if (r == NULL)
             return -ENOMEM;
-        int64_t result = build_report(r);
-        r->size = (uint32_t)size;
+        int64_t result = netaccess_report(r, size);
         if (result == 0 && copy_to_user((void *)a1, r, size) < 0)
             result = -EFAULT;
         kfree(r);

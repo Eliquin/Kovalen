@@ -593,6 +593,55 @@ KTEST(fwguard_audit_records_are_rate_limited_and_blocks_can_be_listed_and_lifted
     end();
 }
 
+/* ------------------------------------------ NET_REPORT's version 2 -- */
+
+/* K417: NET_REPORT carries the guard's counters (version 2), the same as
+ * NET_GUARD_STATUS; a version 1 caller (560 bytes) is told version 1 and
+ * gets nothing past its struct; a size between the two is version 1 too,
+ * so `version` never names a field that was cut off. */
+static void report_checks(struct ktest_context *ktest_ctx, struct net_report *r)
+{
+    for (uint32_t i = 0; i < 3; i++)
+        block_by_scan(NET_IPV4(203, 0, 113, 40) + i);
+    struct net_guard_status st;
+    fwguard_get_status(&st);
+    KCHECK_EQ(netaccess_report(r, sizeof *r), 0);
+    KCHECK_EQ(r->version, 2u);
+    KCHECK_EQ(r->size, (uint32_t)NET_REPORT_SIZE_V2);
+    KCHECK_EQ(r->guard_blocked_now, 3u);
+    KCHECK_EQ(r->guard_blocks_started, st.blocks_started);
+    KCHECK_EQ(r->guard_scans, 3u);
+    KCHECK_EQ(r->guard_floods, 0u);
+    KCHECK_EQ(r->guard_tracked, st.tracked);
+    KCHECK_EQ(r->guard_dropped_blocked, st.dropped_blocked);
+    KCHECK_EQ(r->guard_dropped_limited, st.dropped_limited);
+    KCHECK_EQ(r->guard_untracked, st.untracked);
+
+    KCHECK_EQ(netaccess_report(r, NET_REPORT_SIZE_V1), 0);
+    KCHECK_EQ(r->version, 1u);
+    KCHECK_EQ(r->size, (uint32_t)NET_REPORT_SIZE_V1);
+    KCHECK_EQ(netaccess_report(r, NET_REPORT_SIZE_V2 - 8), 0);
+    KCHECK_EQ(r->version, 1u);
+    KCHECK_EQ(r->size, (uint32_t)(NET_REPORT_SIZE_V2 - 8));
+    KCHECK_EQ(netaccess_report(r, NET_REPORT_SIZE_V1 - 1), -EINVAL);
+    /* The system call refuses a short struct before touching memory. */
+    KCHECK_EQ(netaccess_syscall(NET_REPORT, 0, NET_REPORT_SIZE_V1 - 1, 0), -EINVAL);
+}
+
+KTEST(net_report_version_2_carries_the_guards_counters_and_version_1_still_works)
+{
+    struct net_report *r = kmalloc(sizeof *r);
+    KCHECK(r != NULL);
+    if (r == NULL)
+        return;
+    begin();
+    report_checks(ktest_ctx, r);
+    fwguard_unblock(0);
+    fwguard_flush_audit();
+    end();
+    kfree(r);
+}
+
 /* ------------------------------------- kept across off and a restart -- */
 
 KTEST_WITH_NETK(fwguard_blocks_outlive_the_network_switch_and_a_netk_restart)
