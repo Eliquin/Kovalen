@@ -17,9 +17,13 @@
  * costs one load while there are no blocked addresses; with them, a
  * binary search per distinct prefix length in the sorted list of blocked
  * networks. An outgoing check (at connect, never per packet) is one load
- * for programs no rule is about; else a walk over the rules for what goes
- * out, under the lock. The index is rebuilt (n log n, n <= 256) at every
- * change of the rules - rare - under the lock that the checks take.
+ * for programs no rule is about; else, under the lock, the block rules
+ * about any program (those for any protocol with a peer by a binary
+ * search per prefix length, the rest in turn) and only the rules about
+ * the caller's own app or agent, found by a binary search of an index by
+ * subject (K421; before, a walk over every rule for what goes out). The
+ * indexes are rebuilt (n log n, n <= 256) at every change of the rules -
+ * rare - under the lock that the checks take.
  *
  * KEEPING THE RULES. Files can't be read or written with a spinlock held,
  * nor on the packet path, so a small kernel thread ("firewall") does it:
@@ -107,11 +111,28 @@ struct fw_span {
 };
 
 /* A blocked address (firewall.h): a block rule in/both, any protocol,
- * with a peer. Sorted by (prefix, peer); prefixes[] the distinct lengths. */
+ * with a peer. Sorted by (prefix, peer); prefixes[] the distinct lengths.
+ * The same shape indexes the block rules OUT/both, any protocol and any
+ * program, with a peer (K421: out_peer). */
 struct fw_blocked {
     uint32_t peer;
     uint8_t  prefix;
     uint16_t rule;
+};
+
+/* The index for what goes out by whom (K421): every out/both rule about
+ * an app or an agent, sorted by (kind, hash of the name, rule index), so
+ * a connect looks only at the rules about its own app or agent. */
+struct fw_subject {
+    uint32_t hash;                      /* name_hash(r.subject)              */
+    uint8_t  kind;                      /* NET_FW_SUBJECT_APP / _AGENT       */
+    uint16_t rule;
+};
+
+/* The distinct prefix lengths of a sorted fw_blocked table, longest first. */
+struct fw_prefixes {
+    uint8_t len[33];
+    size_t count;
 };
 
 static struct spinlock fw_lock = SPINLOCK_INIT("firewall");
@@ -119,7 +140,7 @@ static struct wait_queue fw_wake = WAIT_QUEUE_INIT(fw_wake, "firewall");
 
 /* Read without the lock on the hot paths (atomics; written under it). */
 uint32_t firewall_blocked_count;        /* fw.blocked entries (firewall.h)   */
-static uint32_t out_count;              /* fw.out entries                    */
+static uint32_t out_count;              /* rules out/both                    */
 static uint32_t out_block_count;        /* of them, block rules              */
 /* firewall.h's inline fast path: nonzero while anything out is decided
  * (FIREWALL_OUT_RULES, FIREWALL_OUT_STRICT). */
@@ -144,7 +165,19 @@ static struct {
     struct fw_blocked blocked[NET_FW_RULES2_MAX];
     uint8_t blocked_prefixes[33];
     size_t blocked_prefix_count;
-    uint16_t out[NET_FW_RULES2_MAX];    /* out/both                          */
+    /* What goes out (K421; decide_out_locked). Block rules out/both about
+     * any program: those for any protocol with a peer by address
+     * (out_peer, as `blocked`), the rest in rule order (out_any). Rules
+     * about an app or an agent, block or allow: by subject. Allow rules
+     * about any program decide nothing out (firewall.h, "out") and are in
+     * none of them. */
+    struct fw_blocked out_peer[NET_FW_RULES2_MAX];
+    size_t out_peer_count;
+    struct fw_prefixes out_peer_prefixes;
+    uint16_t out_any[NET_FW_RULES2_MAX];
+    size_t out_any_count;
+    struct fw_subject out_subject[NET_FW_RULES2_MAX];
+    size_t out_subject_count;
     /* Networks. */
     struct net_fw_network homes[NET_FW_NETWORKS_MAX];
     size_t home_count;
@@ -227,7 +260,8 @@ static bool subject_fits(const struct fw_rule *f, const char *app)
 {
     if (f->r.subject_kind == NET_FW_SUBJECT_ANY)
         return true;
-    /* A rule about an agent is matched only by agent_fits (G8). */
+    /* A rule about an agent holds only for that agent's connections
+     * (decide_out_locked's second pass; G8). */
     return f->r.subject_kind == NET_FW_SUBJECT_APP && app != NULL && app[0] != '\0' &&
            strcmp(f->r.subject, app) == 0;
 }
@@ -242,35 +276,26 @@ static const char *calling_app(void)
                      : test_app[0] != '\0' ? test_app : NULL;
 }
 
-/* Does rule `f` hold for this, apart from its direction (the caller's
- * index chose that)? port 0: ICMP (only rules for any protocol). */
-static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
-                 const char *app, uint32_t profile, uint64_t now)
+/* Does rule `f` hold for this peer and port, now, in this profile - its
+ * subject and direction aside (the caller checked them, or its index
+ * chose them)? port 0: ICMP (only rules for any protocol). */
+static bool target_fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer,
+                        uint16_t port, uint32_t profile, uint64_t now)
 {
-    if (!(f->r.profiles & profile) || ended(f, now))
-        return false;
-    if (f->r.protocol != NET_FW_PROTO_ANY &&
-        (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
-        return false;
-    return (peer & f->mask) == f->r.peer && subject_fits(f, app);
-}
-
-/* Does rule `f`, about an AGENT, hold for agent `agent`'s connection
- * (G8, docs/AGENTS.md)? As fits(), the subject being the agent's name -
- * the kernel's registry's, from the program's credentials, never a name
- * the program gives. */
-static bool agent_fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
-                       const char *agent, uint32_t profile, uint64_t now)
-{
-    if (agent == NULL || f->r.subject_kind != NET_FW_SUBJECT_AGENT ||
-        strcmp(f->r.subject, agent) != 0)
-        return false;
     if (!(f->r.profiles & profile) || ended(f, now))
         return false;
     if (f->r.protocol != NET_FW_PROTO_ANY &&
         (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
         return false;
     return (peer & f->mask) == f->r.peer;
+}
+
+/* Does rule `f` hold for this, apart from its direction (the caller's
+ * index chose that)? */
+static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
+                 const char *app, uint32_t profile, uint64_t now)
+{
+    return target_fits(f, protocol, peer, port, profile, now) && subject_fits(f, app);
 }
 
 /* The profile now (lock held): Public while the network changed and the
@@ -370,44 +395,117 @@ enum out_reason {
                                            its own grants decide (G8)     */
 };
 
+/* The lowest index of a block rule in out_peer that holds for
+ * `destination` now (lock held), or -1: a binary search per distinct
+ * prefix length, as blocked_locked. */
+static int out_peer_blocked_locked(uint32_t destination, uint32_t profile, uint64_t now)
+{
+    int found = -1;
+    for (size_t k = 0; k < fw.out_peer_prefixes.count; k++) {
+        uint8_t prefix = fw.out_peer_prefixes.len[k];
+        uint32_t key = destination & prefix_mask(prefix);
+        size_t lo = 0, hi = fw.out_peer_count;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            const struct fw_blocked *b = &fw.out_peer[mid];
+            if (b->prefix < prefix || (b->prefix == prefix && b->peer < key))
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (size_t i = lo; i < fw.out_peer_count && fw.out_peer[i].prefix == prefix &&
+                            fw.out_peer[i].peer == key; i++) {
+            const struct fw_rule *f = &fw.rules[fw.out_peer[i].rule];
+            if ((f->r.profiles & profile) && !ended(f, now) &&
+                (found < 0 || fw.out_peer[i].rule < found))
+                found = fw.out_peer[i].rule;
+        }
+    }
+    return found;
+}
+
+/* The first entry of out_subject about (kind, hash) (lock held); the
+ * group runs while kind and hash stay the same. */
+static size_t out_subject_first(uint8_t kind, uint32_t hash)
+{
+    size_t lo = 0, hi = fw.out_subject_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        const struct fw_subject *e = &fw.out_subject[mid];
+        if (e->kind < kind || (e->kind == kind && e->hash < hash))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 /* What goes out (lock held): the reason (firewall.h, "out") and in *rule
- * the deciding rule's index, or -1. */
+ * the deciding rule's index, or -1.
+ *
+ * K421: before, this walked every out/both rule for each connect (11.6 us
+ * at 256 rules under QEMU). Now it looks only at what can matter: the
+ * block rules about any program (by destination for those with a peer
+ * and any protocol - the common "block both with ADDRESS" - the others
+ * in turn), and the rules about the caller's own app or agent (one group
+ * of out_subject). The answer is the same as the walk's: a block wins and
+ * names the oldest matching block rule (the lowest index, as the walk in
+ * rule order found first); otherwise the oldest matching allow rule. */
 static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination, uint16_t port,
                                          const char *app, const char *agent, bool first,
                                          uint32_t profile, uint64_t now, int *rule)
 {
     *rule = -1;
-    bool listed = false;
-    int allow = -1;
     if (app != NULL && app[0] == '\0')
         app = NULL;
-    uint32_t app_hash = app != NULL ? name_hash(app) : 0;
-    for (size_t i = 0; i < out_count; i++) {
-        const struct fw_rule *f = &fw.rules[fw.out[i]];
-        if (f->r.action == NET_FW_BLOCK) {
-            if (fits(f, protocol, destination, port, app, profile, now) ||
-                agent_fits(f, protocol, destination, port, agent, profile, now)) {
-                *rule = fw.out[i];
-                return OUT_BLOCKED;
+    /* 1. Block rules, any program's (the lowest index wins). */
+    int block = out_peer_blocked_locked(destination, profile, now);
+    for (size_t i = 0; i < fw.out_any_count; i++) {
+        if (block >= 0 && fw.out_any[i] > block)
+            break;                              /* (in rule order: none older) */
+        if (fits(&fw.rules[fw.out_any[i]], protocol, destination, port, NULL, profile, now)) {
+            block = fw.out_any[i];
+            break;
+        }
+    }
+    /* 2. The rules about its app, and about its agent (block or allow). */
+    bool listed = false;
+    int allow = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        const char *name = pass == 0 ? app : agent;
+        uint8_t kind = pass == 0 ? NET_FW_SUBJECT_APP : NET_FW_SUBJECT_AGENT;
+        if (name == NULL)
+            continue;
+        uint32_t hash = name_hash(name);
+        for (size_t i = out_subject_first(kind, hash);
+             i < fw.out_subject_count && fw.out_subject[i].kind == kind &&
+             fw.out_subject[i].hash == hash; i++) {
+            int index = fw.out_subject[i].rule;
+            const struct fw_rule *f = &fw.rules[index];
+            if (strcmp(f->r.subject, name) != 0)
+                continue;                       /* (another name, same hash) */
+            /* The subject is checked (the kind by the index, the name
+             * here): only the target is left. */
+            bool holds = target_fits(f, protocol, destination, port, profile, now);
+            if (f->r.action == NET_FW_BLOCK) {
+                if (holds && (block < 0 || index < block))
+                    block = index;
+                continue;
             }
-            continue;
+            /* An agent (G8): only root's allow rules about it count; an
+             * app's list is not an agent's (it is stricter: nothing
+             * without a rule or a grant). */
+            if (!first || (pass == 0 && agent != NULL))
+                continue;
+            if (pass == 0 && !ended(f, now))
+                listed = true;                  /* in any profile: a list */
+            if (holds && (allow < 0 || index < allow))
+                allow = index;
         }
-        /* An agent (G8): only root's allow rules about it count here; an
-         * app's list is not an agent's (it is stricter: nothing without a
-         * rule or a grant). */
-        if (agent != NULL) {
-            if (first && agent_fits(f, protocol, destination, port, agent, profile, now) &&
-                (allow < 0 || fw.out[i] < allow))
-                allow = fw.out[i];
-            continue;
-        }
-        if (!first || app == NULL || f->r.subject_kind != NET_FW_SUBJECT_APP ||
-            f->subject_hash != app_hash || strcmp(f->r.subject, app) != 0 || ended(f, now))
-            continue;
-        listed = true;                          /* in any profile: a list */
-        if (fits(f, protocol, destination, port, app, profile, now) &&
-            (allow < 0 || fw.out[i] < allow))
-            allow = fw.out[i];
+    }
+    if (block >= 0) {
+        *rule = block;
+        return OUT_BLOCKED;
     }
     if (!first)
         return OUT_ALLOWED;
@@ -476,7 +574,8 @@ static int span_order(const struct fw_span *a, const struct fw_span *b)
 /* Rebuild the indexes after any change of fw.rules (lock held). */
 static void rebuild_locked(void)
 {
-    size_t in_n[2] = { 0, 0 }, any_n = 0, blocked_n = 0, out_n = 0;
+    size_t in_n[2] = { 0, 0 }, any_n = 0, blocked_n = 0, out_n = 0, out_blocks = 0;
+    size_t peer_n = 0, any_out_n = 0, subject_n = 0;
     uint64_t next_end = UINT64_MAX;
     for (size_t i = 0; i < fw.count; i++) {
         struct fw_rule *f = &fw.rules[i];
@@ -484,8 +583,39 @@ static void rebuild_locked(void)
         f->subject_hash = f->r.subject_kind != NET_FW_SUBJECT_ANY ? name_hash(f->r.subject) : 0;
         if (f->r.expires_ms != 0 && f->r.expires_ms < next_end)
             next_end = f->r.expires_ms;
-        if (f->r.direction == NET_FW_OUT || f->r.direction == NET_FW_BOTH)
-            fw.out[out_n++] = (uint16_t)i;
+        if (f->r.direction == NET_FW_OUT || f->r.direction == NET_FW_BOTH) {
+            out_n++;
+            out_blocks += f->r.action == NET_FW_BLOCK;
+            if (f->r.subject_kind != NET_FW_SUBJECT_ANY) {
+                /* Insertion sort by (kind, hash, index): n <= 256, at a
+                 * change of the rules; i grows, so equal keys stay in
+                 * rule order. */
+                struct fw_subject e = { .hash = f->subject_hash, .kind = f->r.subject_kind,
+                                        .rule = (uint16_t)i };
+                size_t at = subject_n++;
+                while (at > 0 && (fw.out_subject[at - 1].kind > e.kind ||
+                                  (fw.out_subject[at - 1].kind == e.kind &&
+                                   fw.out_subject[at - 1].hash > e.hash))) {
+                    fw.out_subject[at] = fw.out_subject[at - 1];
+                    at--;
+                }
+                fw.out_subject[at] = e;
+            } else if (f->r.action == NET_FW_BLOCK && f->r.protocol == NET_FW_PROTO_ANY &&
+                       f->r.prefix > 0) {
+                struct fw_blocked b = { .peer = f->r.peer, .prefix = f->r.prefix,
+                                        .rule = (uint16_t)i };
+                size_t at = peer_n++;
+                while (at > 0 && (fw.out_peer[at - 1].prefix > b.prefix ||
+                                  (fw.out_peer[at - 1].prefix == b.prefix &&
+                                   fw.out_peer[at - 1].peer > b.peer))) {
+                    fw.out_peer[at] = fw.out_peer[at - 1];
+                    at--;
+                }
+                fw.out_peer[at] = b;
+            } else if (f->r.action == NET_FW_BLOCK) {
+                fw.out_any[any_out_n++] = (uint16_t)i;
+            }
+        }
         if (f->r.direction == NET_FW_OUT)
             continue;
         for (int which = 0; which < 2; which++) {
@@ -539,11 +669,16 @@ static void rebuild_locked(void)
         if (fw.blocked_prefix_count == 0 ||
             fw.blocked_prefixes[fw.blocked_prefix_count - 1] != fw.blocked[i].prefix)
             fw.blocked_prefixes[fw.blocked_prefix_count++] = fw.blocked[i].prefix;
+    fw.out_peer_count = peer_n;
+    fw.out_peer_prefixes.count = 0;
+    for (size_t i = peer_n; i-- > 0;)
+        if (fw.out_peer_prefixes.count == 0 ||
+            fw.out_peer_prefixes.len[fw.out_peer_prefixes.count - 1] != fw.out_peer[i].prefix)
+            fw.out_peer_prefixes.len[fw.out_peer_prefixes.count++] = fw.out_peer[i].prefix;
+    fw.out_any_count = any_out_n;
+    fw.out_subject_count = subject_n;
     fw.next_end = next_end;
     __atomic_store_n(&firewall_blocked_count, (uint32_t)blocked_n, __ATOMIC_RELEASE);
-    size_t out_blocks = 0;
-    for (size_t i = 0; i < out_n; i++)
-        out_blocks += fw.rules[fw.out[i]].r.action == NET_FW_BLOCK;
     __atomic_store_n(&out_count, (uint32_t)out_n, __ATOMIC_RELEASE);
     __atomic_store_n(&out_block_count, (uint32_t)out_blocks, __ATOMIC_RELEASE);
     __atomic_store_n(&firewall_out_active, (out_n > 0 ? FIREWALL_OUT_RULES : 0u) |
@@ -836,7 +971,7 @@ int firewall_check_caller(uint8_t protocol, uint16_t port)
  * look at for a packet to it. A rule about ANOTHER app never lets anyone
  * in to this socket (or blocks anyone), so it doesn't count; one about
  * this app counts as a rule for everyone does. Rules about an agent are
- * never inbound rules (agent_fits is for what agents send). */
+ * never inbound rules (they are about what agents send). */
 int firewall_check(uint8_t protocol, uint16_t port, const char *app)
 {
     uint64_t now = firewall_now();
