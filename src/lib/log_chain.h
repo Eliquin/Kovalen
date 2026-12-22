@@ -54,8 +54,10 @@
  *     the edit to the end. The chain has no secret key; it shows that the
  *     log is one unbroken sequence, not who wrote it. Tail lines cut off
  *     after the last one, or the oldest copies deleted, leave a chain
- *     that still checks. PLAN.md's debt register holds the next step: the
- *     chain's end kept where the disk's writer can't reach it.
+ *     that still checks. Within one start the kernel keeps each log's end
+ *     where the disk's writer can't reach it (security/store.c, THE
+ *     KERNEL'S ANCHOR, K439) and `security verify` compares; across
+ *     starts, a TPM-sealed key is the next step (PLAN.md K439).
  *   - A chain that starts again mid-log (a writer that could not read
  *     where the log ended: a disk error) is reported as a restart, with
  *     its place: lines before and after it can't be checked against each

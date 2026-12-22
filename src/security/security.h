@@ -163,6 +163,16 @@ bool security_store_log_may_attest(const char *name);
 void security_store_log_written(const char *name, int err);
 bool security_store_logs_open(void);
 int  security_store_close_logs(bool busy);
+/*
+ * K439 (store.c, THE KERNEL'S ANCHOR): the service's log writes tell the
+ * kernel before (the log's full path; this boot's first write reads where
+ * its chain ends) and after (the end read back), so the kernel knows each
+ * log's chain for the boot; the kernel's own appends do both themselves.
+ * security_store_log_anchors: the records (SECURITY_LOG_ANCHORS).
+ */
+void   security_store_log_anchor_before(const char *path);
+void   security_store_log_anchor_after(const char *path);
+size_t security_store_log_anchors(struct security_log_anchor *out, size_t max);
 /* For tests: forget what this start knows of the logs, as at a new start
  * after a clean (or unclean) stop, and open them again. The next attach
  * is taken as a new start's too (it reads "stopped cleanly" again). */

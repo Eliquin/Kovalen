@@ -115,6 +115,20 @@
  *                        lot, -EACCES, with a record): it is the person's
  *                        own act, never a loop's. a, b and c must be 0.
  *
+ * THE LOGS' ANCHOR (K439; security/store.c, THE KERNEL'S ANCHOR)
+ *   SECURITY_LOG_ANCHORS (struct security_log_anchor *out, size_t max)  root
+ *                        -> how many records were copied (at most max,
+ *                        at most SECURITY_ANCHORS_MAX): one per log
+ *                        written in this boot - where its chain ended
+ *                        before the boot's first write to it (`start`)
+ *                        and after the last (`end`), how many writes and
+ *                        rotations - for `security verify` to compare
+ *                        the files with. A last record with no name and
+ *                        SECURITY_ANCHOR_OVERFLOW: more logs were
+ *                        written than the kernel keeps records of (those
+ *                        are not anchored). c and d must be 0. Agents may
+ *                        not (their lot).
+ *
  * Errors: -EINVAL (unknown op, bad flags, bad path), -EFAULT, -EPERM
  * (not root / not the service), -ENOENT (no such place or file),
  * -ENOSPC (SECURITY_PLACES_MAX places already), -EEXIST (already
@@ -143,6 +157,7 @@
 #define SECURITY_SERVICE_WAIT   16u
 #define SECURITY_SERVICE_DONE   17u
 #define SECURITY_RANDOM_FOLD    18u     /* the person's randomness, folded in now */
+#define SECURITY_LOG_ANCHORS    19u     /* the kernel's record of the logs' chains (K439) */
 
 /* SECURITY_ALLOW flags. */
 #define SECURITY_ALLOW_REMOVABLE  (1u << 0)     /* yes, it is a USB stick   */
@@ -287,6 +302,28 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
                                            * list of APPS_MAX apps (G8) */
 #define SECURITY_LOG_ROTATE        (256u * 1024u)
 #define SECURITY_LOG_KEEP          4u
+/* SECURITY_LOG_ANCHORS: one log's record for this boot. */
+#define SECURITY_ANCHORS_MAX        65      /* 64 logs and the overflow record */
+#define SECURITY_ANCHOR_START_KNOWN (1u << 0)   /* the log had a chain before this
+                                                 * boot's first write: `start` is
+                                                 * its last link then */
+#define SECURITY_ANCHOR_END_KNOWN   (1u << 1)   /* `end` is a link (else: no
+                                                 * linked line after the last write) */
+#define SECURITY_ANCHOR_LOST        (1u << 2)   /* a read of the log's end failed:
+                                                 * the record proves nothing */
+#define SECURITY_ANCHOR_OVERFLOW    (1u << 3)   /* (no name) logs past the table */
+#define SECURITY_ANCHOR_CHANGED     (1u << 4)   /* before a write, its end was not
+                                                 * where the last write left it */
+struct security_log_anchor {
+    char     name[64];              /* the log's file name ("security.log") */
+    uint8_t  start[32];             /* SHA-256 links (lib/log_chain.h)      */
+    uint8_t  end[32];
+    uint32_t flags;                 /* SECURITY_ANCHOR_*                    */
+    uint32_t rotations;             /* new files begun in this boot         */
+    uint64_t writes;                /* writes to it in this boot            */
+};
+_Static_assert(sizeof(struct security_log_anchor) == 144, "security_log_anchor is ABI");
+
 struct security_request {
     uint64_t id;
     uint32_t kind;                  /* SECURITY_REQUEST_*               */
