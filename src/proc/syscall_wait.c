@@ -12,11 +12,18 @@
  *
  * The array is copied into the kernel once and back once: the program
  * can't change it under our feet, and a bad pointer is just -EFAULT.
+ *
+ * With a struct handle_wait_signals (K239, K245) the wait also sets the
+ * thread's signal mask for its length, atomically with it (ppoll), and
+ * ends when a watched signal is pending even though it is blocked (what
+ * a signalfd in a poll needs): proc/signal.c does both under the signal
+ * lock, before the first look.
  */
 #include "proc/syscall_wait.h"
 #include "proc/process.h"
 #include "proc/object.h"
 #include "proc/uaccess.h"
+#include "proc/signal.h"
 #include "abi/syscall.h"
 #include "sched/poll.h"
 #include "drivers/timer.h"
@@ -56,10 +63,21 @@ static size_t check_all(struct handle_table *handles, struct handle_wait *items,
 
 WAIT_SYSCALL(sys_handle_wait)
 {
-    (void)a4; (void)a5;
+    (void)a5;
     size_t count = (size_t)a2;
     uint64_t timeout_ms = a3;
-    if (count == 0 || count > HANDLE_WAIT_MAX)
+    /* Signals for the wait (K239, K245: abi/syscall.h). */
+    struct handle_wait_signals sigs;
+    bool with_signals = a4 != 0;
+    if (with_signals) {
+        if (copy_from_user(&sigs, (const void *)a4, sizeof sigs) < 0)
+            return -EFAULT;
+        if (sigs.reserved != 0 || (sigs.flags & ~HANDLE_WAIT_SET_MASK) != 0)
+            return -EINVAL;
+        if (!user_range_ok(a4, sizeof sigs))
+            return -EFAULT;             /* (written back at the end) */
+    }
+    if ((count == 0 && !with_signals) || count > HANDLE_WAIT_MAX)
         return -EINVAL;
 
     /* The usual case - an event loop waiting on a few handles - uses the
@@ -70,7 +88,7 @@ WAIT_SYSCALL(sys_handle_wait)
     struct handle_wait *items = count <= 16 ? few : kmalloc(bytes);
     if (items == NULL)
         return -ENOMEM;
-    if (copy_from_user(items, (const void *)a1, bytes) < 0) {
+    if (count > 0 && copy_from_user(items, (const void *)a1, bytes) < 0) {
         if (items != few)
             kfree(items);
         return -EFAULT;
@@ -86,29 +104,52 @@ WAIT_SYSCALL(sys_handle_wait)
     uint64_t deadline = timeout_ms == TIMEOUT_FOREVER ? WAIT_FOREVER
                       : timer_deadline_ms(timeout_ms);
     struct handle_table *handles = &process_current()->handles;
+    /* The mask and the watch are in place before the first look: a
+     * watched signal sent from now on sets the thread's signal flag,
+     * which ends poll_wait's sleep (or keeps it from starting). */
+    uint64_t watch = with_signals ? sigs.watch : 0;
+    if (with_signals)
+        signal_handle_wait_begin((sigs.flags & HANDLE_WAIT_SET_MASK) != 0, sigs.mask, watch);
     int64_t result;
+    uint64_t watched = 0;
     for (;;) {
         uint64_t seen = poll_generation();          /* BEFORE looking */
         uint64_t mask;
         size_t ready = check_all(handles, items, count, &mask);
-        if (ready > 0 || timeout_ms == 0) {
+        if (watch != 0)
+            watched = signal_handle_wait_watched(watch);
+        if (ready > 0 || watched != 0 || timeout_ms == 0) {
             result = (int64_t)ready;
             break;
         }
         int waited = poll_wait(seen, mask, deadline);
         if (waited == -EINTR) {
-            result = -EINTR;                        /* being killed */
+            /* A watched signal came (one last look), or one to deliver,
+             * or the thread is being ended. */
+            ready = check_all(handles, items, count, &mask);
+            if (watch != 0)
+                watched = signal_handle_wait_watched(watch);
+            result = watched != 0 ? (int64_t)ready : -EINTR;
             break;
         }
         if (waited == -ETIMEDOUT) {
             /* One last look: something may have changed with the timeout. */
             result = (int64_t)check_all(handles, items, count, &mask);
+            if (watch != 0)
+                watched = signal_handle_wait_watched(watch);
             break;
         }
     }
+    if (with_signals)
+        signal_handle_wait_end(result == -EINTR);
 
-    if (result >= 0 && copy_to_user((void *)a1, items, bytes) < 0)
+    if (result >= 0 && count > 0 && copy_to_user((void *)a1, items, bytes) < 0)
         result = -EFAULT;
+    if (result >= 0 && with_signals) {
+        sigs.pending = watched;
+        if (copy_to_user((void *)a4, &sigs, sizeof sigs) < 0)
+            result = -EFAULT;
+    }
     if (items != few)
         kfree(items);
     return result;

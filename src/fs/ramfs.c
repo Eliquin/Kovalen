@@ -323,10 +323,10 @@ static struct ram_node *new_name(struct ramfs *r, const char *name, struct ram_i
     return n;
 }
 
-/* A new file, folder or link, owned by the caller, under the name `name`.
- * NULL: no memory or a limit reached (the caller says -ENOSPC). */
-static struct ram_node *new_node(struct ramfs *r, const char *name, uint32_t type,
-                                 struct ram_node *parent)
+/* A new inode of `type`, owned by the caller, with no name yet (not
+ * counted in r->inodes: the caller does that once it keeps it). NULL: no
+ * memory or the inode limit reached. */
+static struct ram_inode *new_inode(struct ramfs *r, uint32_t type)
 {
     if (r->inodes >= r->limits.max_inodes)
         return NULL;
@@ -340,6 +340,17 @@ static struct ram_node *new_node(struct ramfs *r, const char *name, uint32_t typ
     inode->uid = c.uid;
     inode->gid = c.gid;
     inode->mode = type == FILE_TYPE_DIR ? 0755u : type == FILE_TYPE_LINK ? 0777u : 0644u;
+    return inode;
+}
+
+/* A new file, folder or link, owned by the caller, under the name `name`.
+ * NULL: no memory or a limit reached (the caller says -ENOSPC). */
+static struct ram_node *new_node(struct ramfs *r, const char *name, uint32_t type,
+                                 struct ram_node *parent)
+{
+    struct ram_inode *inode = new_inode(r, type);
+    if (inode == NULL)
+        return NULL;
     struct ram_node *n = new_name(r, name, inode, parent);
     if (n == NULL)
         kfree(inode);
@@ -489,6 +500,28 @@ static int ramfs_open(struct filesystem *fs, const char *path, unsigned flags,
     struct ramfs *r = ramfs_of(fs);
     int err = 0;
     struct ram_node *n = walk(r, path, NULL, NULL, &err);
+    if (flags & FILE_UNNAMED) {
+        /* K246: a file with no name at all, in the folder `path` (the VFS
+         * checked the rights). It is never in any folder, so nobody can
+         * reach it but through this open (and what is passed on from
+         * it); it lives while it is open (a mapping holds an open) and
+         * goes with the last, as an unlinked open file here does. Only
+         * where names of open files may go (vfs.h: unnamed_files). */
+        KASSERT(r->unlink_open);
+        if (n == NULL)
+            return err;
+        if (n->inode->type != FILE_TYPE_DIR)
+            return -ENOTDIR;
+        struct ram_inode *inode = new_inode(r, FILE_TYPE_FILE);
+        if (inode == NULL)
+            return -ENOSPC;
+        inode->mode = 0600u;            /* (it has no name to share by) */
+        r->inodes++;
+        inode->open_count = 1;
+        file->node = inode;
+        file->type = FILE_TYPE_FILE;
+        return 0;
+    }
     if (n == NULL && err == -ENOENT && (flags & FILE_CREATE)) {
         struct ram_node *parent;
         const char *name;
@@ -1038,6 +1071,7 @@ void ramfs_make_private(struct filesystem *fs)
 void ramfs_unlink_open(struct filesystem *fs)
 {
     ramfs_of(fs)->unlink_open = true;
+    fs->unnamed_files = true;           /* FILE_UNNAMED too (K246) */
 }
 
 int ramfs_set_limits(struct filesystem *fs, const struct ramfs_limits *limits)

@@ -16,23 +16,28 @@
  *              the count; readable while it is not 0
  *   signalfd   a signal set; read takes pending signals of the set
  *              (sigtimedwait, signal.c) as signalfd_siginfo records.
- *              Nothing tells a waiter that a blocked signal came, so a
- *              poll or epoll that watches one looks again every few
- *              milliseconds (debt K245)
+ *              A poll or epoll that watches one hands the set to the
+ *              kernel's wait (struct handle_wait_signals' watch): a
+ *              blocked signal of the set ends the wait at once (K245)
  *   epoll      an interest list (descriptor, events, data, the
  *              descriptor's table entry when added); epoll_wait is a
- *              poll of the list. Edge-triggered entries are reported as
+ *              poll of the list. An epoll inside a poll or an epoll
+ *              adds its members' wake-ups to that wait (epoll_wake), so
+ *              it too wakes at once (K245); a member added to it while
+ *              someone already waits is seen at that wait's next wake-
+ *              up or slice. Edge-triggered entries are reported as
  *              level-triggered (correct for programs that read until
  *              EAGAIN, as EPOLLET requires; more wake-ups). An entry
  *              whose descriptor was closed (or now names something
  *              else) is dropped - Linux keeps watching the open file
  *              while any duplicate of it lives (K245)
  *
- * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c),
- * created under a unique name and unlinked at once - which /dev/shm
- * allows - so it is an ordinary descriptor (read, write, ftruncate,
- * mmap MAP_SHARED, fstat) whose memory goes with its last open or
- * mapping, as on Linux.
+ * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c)
+ * made with no name at all (FILE_UNNAMED, K246), so it is an ordinary
+ * descriptor (read, write, ftruncate, mmap MAP_SHARED, fstat) that no
+ * other program can find, whose memory goes with its last open or
+ * mapping, as on Linux. Its pages count in /dev/shm's file system, and
+ * file seals are refused (fd.c; debt K246).
  *
  * Locking: each object has a spin lock, taken with every signal blocked
  * (a handler may write to an eventfd); timer.c's helper thread takes it
@@ -74,7 +79,6 @@ enum { OBJ_FREE, OBJ_EVENT, OBJ_TIMER, OBJ_SIGNAL, OBJ_EPOLL };
 #define L_MFD_ALLOW_SEALING 2u
 #define L_MFD_HUGETLB       4u
 #define COUNTER_MAX 0xfffffffffffffffeull
-#define SLICE_MS 20
 
 struct interest {
 	int fd;
@@ -590,7 +594,7 @@ static __thread int epoll_depth;    /* an epoll watched by an epoll ... */
 /* Wait on epoll object o; `peek`: only say whether something is ready
  * (for poll on an epoll descriptor - one-shot entries stay armed). */
 static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, long timeout,
-                           int peek)
+                           int peek, const uint64_t *mask)
 {
 	unsigned long long deadline = 0;
 	if (timeout > 0)
@@ -604,7 +608,7 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 		int n = o->list ? snapshot(o, pfd, index) : 0;
 		unlock_obj(o, &saved);
 		epoll_depth++;
-		long r = __kv_poll(pfd, n, timeout);
+		long r = __kv_poll_mask(pfd, n, timeout, mask);
 		epoll_depth--;
 		if (r < 0) {
 			got = r;
@@ -663,16 +667,10 @@ hidden long __kv_epoll_pwait(long epfd, void *events_out, long max, long timeout
 		return -KE_INVAL;
 	if (epoll_depth > 4)
 		return -KE_INVAL;
-	uint64_t old_mask = 0;
-	if (mask) {
-		if (mask_size != 8)
-			return -KE_INVAL;
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, mask, &old_mask);
-	}
-	long got = epoll_wait_obj(&objs[i], events_out, max, timeout, 0);
-	if (mask)
-		KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &old_mask, 0);
-	return got;
+	if (mask && mask_size != 8)
+		return -KE_INVAL;
+	/* The mask is set with each wait, atomically (as ppoll, K239). */
+	return epoll_wait_obj(&objs[i], events_out, max, timeout, 0, mask);
 }
 
 /* ---------------------------------------------------- reads, writes -- */
@@ -705,11 +703,73 @@ hidden long __kv_obj_write(int i, const void *data, unsigned long size, unsigned
 #define IN_BITS  (L_EPOLLIN | L_EPOLLRDNORM)
 #define OUT_BITS (L_EPOLLOUT | L_EPOLLWRNORM)
 
-hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, int *slices)
+/*
+ * What would wake a waiter on epoll o when one of its members becomes
+ * ready (K245): each member's own wake-up added to `b` - a pipe's or
+ * socket's handle, an object's readiness pipe or signals, a nested
+ * epoll's members in turn. Read a few entries at a time (no copy of the
+ * whole list on the stack: epolls nest); a list changed meanwhile is
+ * looked at again in a slice.
+ */
+#define WAKE_CHUNK 32
+
+static void epoll_wake(struct obj *o, struct kv_wait_build *b)
 {
-	*handle = -1;
-	*wanted = 0;
-	*slices = 0;
+	struct { int fd; short events; unsigned long long entry; } m[WAKE_CHUNK];
+	epoll_depth++;
+	for (int k = 0;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		int n = o->list ? o->n : 0, got = 0;
+		for (; k < n && got < WAKE_CHUNK; k++) {
+			struct interest *t = &o->list[k];
+			if (t->disabled)
+				continue;
+			m[got].fd = t->fd;
+			m[got].events = (short)(t->events & POLL_BITS);
+			m[got].entry = t->entry;
+			got++;
+		}
+		unlock_obj(o, &saved);
+		for (int j = 0; j < got; j++) {
+			unsigned long long e = __kv_fd_get(m[j].fd);
+			if (e != m[j].entry)
+				continue;           /* closed or reused: dropped at the next look */
+			short ev = m[j].events;
+			switch (KV_FD_KIND(e)) {
+			case KV_FD_PIPE:
+			case KV_FD_SOCKET:
+				__kv_wait_wake(b, KV_FD_HANDLE(e),
+				               ((ev & IN_BITS) ? HANDLE_READABLE : 0) |
+				               ((ev & OUT_BITS) ? HANDLE_WRITABLE : 0));
+				break;
+			case KV_FD_OBJ:
+				/* Ready meanwhile (after the look found nothing):
+				 * looked at again soon. */
+				if (__kv_obj_poll(KV_FD_HANDLE(e), ev, b))
+					b->slices = 1;
+				break;
+			case KV_FD_CONSOLE:
+				if (ev & IN_BITS)
+					b->slices = 1;  /* not a handle (K239) */
+				break;
+			}
+		}
+		if (k >= n)
+			break;
+		lock_obj(o, &saved);
+		int changed = (o->list ? o->n : 0) != n;
+		unlock_obj(o, &saved);
+		if (changed) {
+			b->slices = 1;
+			break;
+		}
+	}
+	epoll_depth--;
+}
+
+hidden short __kv_obj_poll(int i, short events, struct kv_wait_build *b)
+{
 	if ((unsigned)i >= OBJ_MAX)
 		return L_EPOLLNVAL;
 	struct obj *o = &objs[i];
@@ -721,25 +781,30 @@ hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, i
 			now |= events & IN_BITS;
 		if (o->type == OBJ_EVENT && __atomic_load_n(&o->count, __ATOMIC_ACQUIRE) < COUNTER_MAX)
 			now |= events & OUT_BITS;
-		if (!now && (events & IN_BITS)) {
-			*handle = o->rd;
-			*wanted = HANDLE_READABLE;
-		}
+		if (!now && (events & IN_BITS))
+			__kv_wait_wake(b, o->rd, HANDLE_READABLE);
 		return now;
 	case OBJ_SIGNAL: {
+		/* Not pending yet: the wait ends when one of the set comes
+		 * (the kernel's watch, K245) - blocked, as signalfd's are. */
+		uint64_t set = __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE);
 		uint64_t pending = 0;
 		KV2(SYS_SIGNAL, SIGNAL_PENDING, &pending);
-		if (pending & __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE))
+		if (pending & set)
 			now |= events & IN_BITS;
-		*slices = (events & IN_BITS) != 0;
+		else if (events & IN_BITS)
+			b->watch |= set;
 		return now;
 	}
 	case OBJ_EPOLL: {
-		/* Ready if anything it watches is (looked at, not waited on). */
+		/* Ready if anything it watches is; if not, its members'
+		 * wake-ups go into this wait (K245). */
 		if (!(events & IN_BITS) || epoll_depth > 4)
 			return 0;
-		*slices = 1;
-		return epoll_wait_obj(o, 0, 1, 0, 1) > 0 ? (events & IN_BITS) : 0;
+		if (epoll_wait_obj(o, 0, 1, 0, 1, 0) > 0)
+			return events & IN_BITS;
+		epoll_wake(o, b);
+		return 0;
 	}
 	default:
 		return L_EPOLLNVAL;
@@ -763,32 +828,32 @@ static char *put_number(char *p, unsigned long v)
 
 hidden long __kv_memfd_create(const char *name, long flags)
 {
-	/* (Seals are accepted and not kept; no huge pages.) */
+	/* No huge pages; seals are refused by fcntl (fd.c, K246). */
 	if ((unsigned long)flags & ~(unsigned long)(L_MFD_CLOEXEC | L_MFD_ALLOW_SEALING))
 		return -KE_INVAL;
 	unsigned long length = 0;
 	while (name[length])
 		if (++length > 249)
 			return -KE_INVAL;
+	/* A file with no name in /dev/shm (FILE_UNNAMED, abi/file.h): made
+	 * and opened in one step, so it is never seen in the folder. */
+	__kv_std_resolve();
+	long h = KV2(SYS_FILE_OPEN, "/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE);
+	if (h < 0)
+		return h == -KE_NOENT ? -KE_NOSYS : __kv_err(h);   /* no /dev/shm */
+	/* The path the layer keeps for a handle names no file here (fstat's
+	 * st_ino is a hash of it, so it must be one per memfd); Linux shows
+	 * "/memfd:NAME (deleted)" in /proc. */
 	static unsigned sequence;
-	long pid = KV0(SYS_GETPID);
-	for (int attempt = 0; attempt < 100; attempt++) {
-		char path[64] = "/dev/shm/.memfd-";
-		char *p = path + 16;
-		p = put_number(p, (unsigned long)pid);
-		*p++ = '-';
-		p = put_number(p, __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED));
-		*p = 0;
-		long fd = __kv_openat(-100, path, 02 /* O_RDWR */ | 0100 /* O_CREAT */ |
-		                      0200 /* O_EXCL */ | 0400000 /* O_NOFOLLOW */ |
-		                      ((flags & L_MFD_CLOEXEC) ? L_O_CLOEXEC : 0), 0600);
-		if (fd == -KE_EXIST)
-			continue;
-		if (fd < 0)
-			return fd == -KE_NOENT ? -KE_NOSYS : fd;   /* no /dev/shm */
-		/* Nameless from now on: it goes with its last open or mapping. */
-		__kv_unlinkat(-100, path, 0);
-		return fd;
-	}
-	return -KE_EXIST;
+	char path[64] = "/dev/shm/.memfd-";
+	char *p = path + 16;
+	p = put_number(p, (unsigned long)KV0(SYS_GETPID));
+	*p++ = '-';
+	p = put_number(p, __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED));
+	*p = 0;
+	__kv_set_handle_path((int)h, path);
+	__kv_handle_opened((int)h);
+	unsigned fdf = (flags & L_MFD_CLOEXEC) ? KV_FDF_CLOEXEC : 0;
+	/* (A failed install has closed the handle already.) */
+	return __kv_fd_install(kv_fd_entry((int)h, KV_FD_FILE, fdf), 0);
 }

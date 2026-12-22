@@ -1186,6 +1186,67 @@ uint64_t signal_pending_current(void)
     return pending;
 }
 
+/*
+ * SYS_HANDLE_WAIT with signals (K239, K245; abi/syscall.h, struct
+ * handle_wait_signals). Begin: the mask, if one is given, replaces the
+ * thread's for the wait in the same step as the wait starts (ppoll's
+ * atomic swap: no signal can come between "mask set" and "asleep"), and
+ * the `watch` set makes its signals - blocked ones too - wake the thread
+ * as SIGNAL_WAIT's set does (`waiting`), without being taken.
+ */
+void signal_handle_wait_begin(bool set_mask, uint64_t mask, uint64_t watch)
+{
+    struct thread *t = thread_current();
+    struct process *p = t->process;
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    uint64_t old = t->signals.blocked;
+    if (set_mask) {
+        t->signals.saved_blocked = old;
+        t->signals.has_saved_blocked = true;
+        t->signals.blocked = mask & ~KILL_BIT;
+    }
+    t->signals.waiting = watch & ~KILL_BIT;
+    bool retarget = (p->signals.pending & t->signals.blocked & ~old) != 0;
+    recompute_locked(p, t);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+    if (retarget)
+        process_with_lock(p, retarget_locked, NULL);
+}
+
+/* Of `watch`, the signals pending for the calling thread now. */
+uint64_t signal_handle_wait_watched(uint64_t watch)
+{
+    return signal_pending_current() & watch & ~KILL_BIT;
+}
+
+/*
+ * End: the watch is over. The mask goes back now - unless the call
+ * returns -EINTR (`interrupted`): then the signal that ended the wait is
+ * delivered under the wait's mask and the old one is back when its
+ * handler returns (or at once if it needed nothing), as for
+ * SIGNAL_SUSPEND (signal_deliver).
+ */
+void signal_handle_wait_end(bool interrupted)
+{
+    struct thread *t = thread_current();
+    struct process *p = t->process;
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    uint64_t watched = t->signals.waiting;
+    t->signals.waiting = 0;
+    uint64_t before = t->signals.blocked;
+    if (t->signals.has_saved_blocked && !interrupted) {
+        t->signals.blocked = t->signals.saved_blocked;
+        t->signals.has_saved_blocked = false;
+    }
+    /* A process-wide signal now blocked here, or one that was watched
+     * here: another thread that does not block it may take it. */
+    bool retarget = (p->signals.pending & ((t->signals.blocked & ~before) | watched)) != 0;
+    recompute_locked(p, t);
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+    if (retarget)
+        process_with_lock(p, retarget_locked, NULL);
+}
+
 static int64_t signal_suspend(uint64_t mask_user)
 {
     struct thread *t = thread_current();

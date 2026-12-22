@@ -313,8 +313,11 @@ hidden long __kv_fcntl(long fd, long cmd, long arg)
 	case 5: case 6: case 7:                 /* F_GETLK, F_SETLK, F_SETLKW */
 	case 36: case 37: case 38:              /* F_OFD_GETLK, _SETLK, _SETLKW */
 		return __kv_fcntl_lock(fd, cmd, (void *)arg);
-	case 1033:                              /* F_ADD_SEALS: no sealing */
+	case 1033:                              /* F_ADD_SEALS */
 	case 1034:                              /* F_GET_SEALS */
+		/* Linux's answer for a file that can't be sealed. A seal the
+		 * layer kept would bind only this program's own calls, not a
+		 * sender using the kernel directly, so none is claimed (K246). */
 		return -KE_INVAL;
 	default:
 		return -KE_INVAL;

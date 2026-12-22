@@ -81,6 +81,7 @@ static void summary(const struct exfat_fsck_report *r)
         { r->lost_clusters, "lost cluster(s) (used, but no file owns them)" },
         { r->used_but_free, "cluster(s) in use but marked free" },
         { r->stray_entries, "stray entr(ies) that belong to no file" },
+        { r->duplicate_sets, "file(s) in their folder twice (a replace cut off)" },
         { r->not_understood, "thing(s) the repair won't touch" },
     };
     for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++)

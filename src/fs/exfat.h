@@ -72,6 +72,9 @@ struct exfat_fsck_report {
     uint32_t lost_clusters;     /* marked used, owned by nothing            */
     uint32_t used_but_free;     /* owned by a file, marked free             */
     uint32_t stray_entries;     /* in-use entries outside any set           */
+    uint32_t duplicate_sets;    /* a set in its folder twice, byte for byte: a
+                                 * replace cut off (K320); the repair drops
+                                 * the second                                */
     uint32_t not_understood;    /* what the repair won't touch (any: no repair) */
     uint8_t  percent_on_disk;   /* the boot sector's PercentInUse (0xFF: unknown) */
     uint8_t  percent_real;
@@ -103,8 +106,9 @@ int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_f
  * marks used ones used, cuts a file that runs into another's clusters (or
  * whose chain breaks) to its good part - never deletes one - ends chains
  * that run past their size, writes wrong set checksums again when the set
- * is otherwise sane, then syncs, writes PercentInUse and clears VolumeDirty
- * last. A volume found clean after it mounts read-write again.
+ * is otherwise sane, drops the second of two identical sets in a folder
+ * (a replace cut off, K320), then syncs, writes PercentInUse and clears
+ * VolumeDirty last. A volume found clean after it mounts read-write again.
  */
 int exfat_fsck_device(struct block_device *dev, bool repair, struct exfat_fsck_report *out,
                       exfat_say_fn say, void *context);

@@ -353,7 +353,8 @@ too, with one set of permission checks. `shm_open` is musl's own,
 unchanged: it opens a file in `/dev/shm` and maps it `MAP_SHARED`, which
 Kovalen's page cache keeps coherent between programs - so the video frame
 path can share a frame buffer by name. No new system call was needed.
-`memfd_create` is a file in `/dev/shm` removed at once (section 5.6).
+`memfd_create` is a file in `/dev/shm` made with no name at all
+(`FILE_UNNAMED`, abi/file.h; K246; section 5.6).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
 
@@ -609,6 +610,16 @@ and `process/posix_spawn{,p}.c`.
   `THREAD_CREATE_EX`, every signal blocked, its own mapped stack) sleeps
   with `FUTEX_WAIT_NS` until the next deadline and sends the signal to
   the process or thread. 32 timers; slot 0 is `setitimer`/`alarm`.
+  A `timer_create` timer's signal carries a value naming the timer
+  (`SIGNAL_SEND_VALUE`), and only one is out at a time: further
+  expirations until it is taken are counted (K241). When a handler or a
+  sigwait takes it, the layer fills `SI_TIMER`, `si_timerid`,
+  `si_overrun` and the sigevent's `si_value`, and `timer_getoverrun`
+  answers that count. A signal thrown away (made ignored) or taken
+  without its value frees the timer to send again, so it never falls
+  silent. Absolute `CLOCK_REALTIME` deadlines are converted to the
+  monotonic clock once: a step of the wall clock is not followed (K241:
+  the kernel tells nobody of one).
 * **Files and folders** (`file.c`): paths resolved in user space against
   the working folder or a dirfd's path; `struct stat` from `FILE_STAT`
   (`st_ino` a hash of the path, K236); `fcntl` locks on `SYS_LOCK`
@@ -619,6 +630,14 @@ and `process/posix_spawn{,p}.c`.
   `HANDLE_WAIT` (up to 128 handles). Files and folders are always ready;
   the console is polled in 20 ms slices of `CONSOLE_READ` with a timeout
   when mixed with handles, its read-ahead kept for the next `read` (K239).
+  `ppoll`'s, `pselect`'s and `epoll_pwait`'s signal mask goes to the
+  kernel with each wait (`struct handle_wait_signals`, abi/syscall.h),
+  which sets it in the same step as the wait begins - a signal it
+  unblocks, sent just before, ends the wait with EINTR instead of being
+  missed - and puts the old one back when the call returns, or after the
+  handler on EINTR (K239). With the console in the set, the mask's
+  signals are looked at between its slices. `poll` with no descriptors
+  sleeps for its timeout, as on Linux.
 * **Sockets** (`socket.c`): TCP and UDP over IPv4 on `SYS_SOCKET`,
   addresses and options translated; IPv6 and AF_UNIX are EAFNOSUPPORT.
   A UDP descriptor is marked (`KV_FDF_DATAGRAM`) and receives with
@@ -673,21 +692,32 @@ and `process/posix_spawn{,p}.c`.
     into the object instead of sending a signal; relative and
     `TFD_TIMER_ABSTIME`, intervals, `timerfd_gettime`.
   * signalfd: reads pending signals of its set (through `sigtimedwait`) as
-    `signalfd_siginfo` records. Nothing tells a waiter that a *blocked*
-    signal arrived, so a poll or epoll that includes one looks again in
-    20 ms slices (K245).
+    `signalfd_siginfo` records. A poll or epoll that includes one hands
+    its set to the kernel's wait as `struct handle_wait_signals`' watch:
+    a *blocked* signal of the set ends the wait at once, without being
+    taken (K245).
   * epoll: an interest list of up to 1024 entries in an anonymous
-    mapping; `epoll_wait` is a poll of the list (an epoll inside a poll or
-    another epoll is looked at without waiting, then in slices).
+    mapping; `epoll_wait` is a poll of the list. An epoll inside a poll or
+    another epoll is looked at, then its members' own wake-ups (their
+    handles, readiness pipes, signal sets, nested epolls) join the outer
+    wait, so it wakes at once too (K245). Each turn of a wait looks at
+    everything again, so such a wake-up only needs to be a hint. A member
+    added while someone already waits is seen at that wait's next wake-up.
     `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
     correct for programs that read until EAGAIN, as edge-triggered use
     requires, with more wake-ups; an entry whose fd was closed (or now
     names something else) is dropped, where Linux watches the open file
     while any duplicate lives (K245).
-* **memfd_create**: a file `/dev/shm/.memfd-PID-N`, removed as soon as it
-  is open, so it is an ordinary fd (read, write, `ftruncate`, `mmap
-  MAP_SHARED`, `fstat`) whose memory goes with its last fd or mapping.
-  `MFD_ALLOW_SEALING` is accepted; seals themselves are EINVAL (K246).
+* **memfd_create**: a file in `/dev/shm` with no name
+  (`SYS_FILE_OPEN("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE)`,
+  K246): made and opened in one step under the file system's lock, so no
+  program ever sees it in the folder or opens it by a name. It is an
+  ordinary fd (read, write, `ftruncate`, `mmap MAP_SHARED`, `fstat`)
+  whose memory goes with its last fd or mapping. Its pages count in
+  `/dev/shm`'s file system. `MFD_ALLOW_SEALING` is accepted; seals
+  themselves are EINVAL (`F_ADD_SEALS`, `F_GET_SEALS`): a seal kept by the
+  layer would bind only the program's own calls, not a sender that uses
+  the kernel directly, so none is claimed (K246).
 * **The small-mapping arena** (`arena.c`): musl's malloc asks for its
   memory in many small anonymous mappings; Linux merges neighbouring ones,
   Kovalen keeps each as a region with a guard page and allows a program
@@ -851,7 +881,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getcwd` | **2 (done)** | `GETCWD` |
 | `getdents` | **2 (done)** | never called (musl uses getdents64) |
 | `getdents64` | **2 (done)** | `DIR_READ` → linux_dirent64 (d_ino a hash of the path) |
-| `getitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `getitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `getpeername` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `getpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `getppid` | **2 (done)** | `PROCESS_INFO`'s parent (0 for a program the kernel started) |
@@ -884,12 +914,12 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pipe` | **2 (done)** | `PIPE_CREATE` |
 | `pipe2` | **2 (done)** | `PIPE_CREATE` (O_NONBLOCK → `PIPE_SET_FLAGS`, O_CLOEXEC kept in the fd table) |
 | `poll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
-| `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
+| `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
 | `prctl` | **2 (done)** | PR_SET_NAME/GET_NAME kept in user space; others EINVAL |
 | `pread64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
-| `pselect6` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask is set around the wait, not atomically |
+| `pselect6` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
 | `pwrite64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
@@ -924,7 +954,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `sendmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
 | `sendto` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `set_robust_list` | **2 (done)** | accepted, not kept: a thread that dies holding a robust mutex ends the program on Kovalen (K234) |
-| `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `setitimer` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `setpgid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
 | `setpriority` | **2 (done)** | PRIO_PROCESS → `SCHED_GET_PRIORITY`/`SCHED_SET_PRIORITY` mapped to nice values; others EINVAL |
 | `setsid` | **2 (done)** | a program's process group and session are itself; other pids ESRCH (K240) |
@@ -945,11 +975,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `syncfs` | **2 (done)** | `FS_SYNC` with the descriptor's path (the one file system it is on; all of them if the path isn't known) |
 | `sysinfo` | **2 (done)** | `SYS_SYSTEM_INFO` (uptime, memory, processes) |
 | `tee` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
-| `timer_create` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241); SIGEV_THREAD timers are musl's own threads |
-| `timer_delete` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_getoverrun` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_gettime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
-| `timer_settime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns 0, CPU-time timers EINVAL (K241) |
+| `timer_create` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241); SIGEV_THREAD timers are musl's own threads |
+| `timer_delete` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_getoverrun` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_gettime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
+| `timer_settime` | **2 (done)** | a helper thread of the layer (timer.c: `THREAD_CREATE_EX`, `FUTEX_WAIT_NS` absolute) sends the signal; 32 timers, slot 0 for setitimer/alarm; overruns counted (one signal out at a time), CPU-time timers EINVAL, a step of the wall clock not followed (K241) |
 | `times` | **2 (done)** | `CLOCK` process CPU time |
 | `tkill` | **2 (done)** | `SIGNAL_SEND_THREAD` (pthread_kill, pthread_cancel) |
 | `rt_tgsigqueueinfo` | **2 (done)** | `SIGNAL_SEND_THREAD_VALUE` to a thread of this program, as `rt_sigqueueinfo` (K238) |
@@ -965,13 +995,13 @@ dispatcher, so a program calling it directly gets the same answers.
 | `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
-| `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set around it as `ppoll` (K239) |
+| `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set atomically with the wait as `ppoll`'s |
 | `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
-| `memfd_create` | **3 (done)** | a file in `/dev/shm`, removed at once: an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
-| `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
-| `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
+| `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
+| `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; a wait on it ends when a signal of the set comes (the kernel's watch, K245) |
+| `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; a wait on it ends when a signal of the set comes (the kernel's watch, K245) |
 | `timerfd_create` | **3 (done)** | a layer object fed by a slot of timer.c's helper thread (expirations counted) |
 | `timerfd_gettime` | **3 (done)** | the slot's remaining time and interval |
 | `timerfd_settime` | **3 (done)** | the slot armed: relative or TFD_TIMER_ABSTIME, with an interval |
@@ -1614,10 +1644,10 @@ Phase 1's and Phase 2's questions were answered (below). Phase 3's:
    `clock_gettime` mattering. Agree to leave it until a profile on real
    hardware asks for it?
 4. **Event objects in the layer** (section 5.6): signalfd and epoll's
-   approximations (slices, level-triggered ET, dropped closed fds, K245).
-   A kernel event object (a waitable counter, signals as a waitable
-   source) would remove the slices; worth it before Rust's async
-   runtimes arrive?
+   approximations (level-triggered ET, dropped closed fds, K245; the
+   slices are gone: signals and nested epolls wake the wait). A kernel
+   event object would give true edge triggering; worth it before Rust's
+   async runtimes arrive?
 5. **Lua as the real program**: unchanged source, checked by a script the
    KTEST writes. Should Lua's own test suite (lua-5.4.7-tests) follow, or
    is the next real program the Rust standard library (ROADMAP step 3)?
@@ -1684,16 +1714,16 @@ leave approximate, K275); no inode numbers or settable
 file times (K236); `fcntl` locks only approximate POSIX (K237; `pread`
 and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `kill(0)` and
 `kill(-1)` (K238, done: section 5.5); `poll` on the console in slices and
-`ppoll`'s mask not atomic (K239); no fork, process groups or sessions,
+the console seen in slices by `poll` when mixed with handles (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
-clock and count no overruns (K241); no shell or Unix tools (K242); no
+clock, so a step of the wall clock is not followed, and CPU-time timers are
+EINVAL (K241; overruns are counted now); no shell or Unix tools (K242); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
 Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 
-K245-K249 (Phase 3): signalfd and an epoll inside a poll are looked at
-in 20 ms slices, epoll reports EPOLLET as level-triggered and drops
-entries whose fd was closed (K245); `memfd_create` has no seals and its
-file shows in `/dev/shm` for a moment (K246); the small-mapping arena
+K245-K249 (Phase 3): epoll reports EPOLLET as level-triggered and drops
+entries whose fd was closed, and an entry added during a wait is seen at
+its next wake-up (K245; signalfd and nested epolls wake at once now); `memfd_create` has no seals (K246); the small-mapping arena
 gives up guard pages between small mappings, and a page touched after
 its `munmap` reads zeroes (K247); the benchmarks are from emulation only,
 and musl's misaligned large `memcpy` is 4× slower there (K248); POSIX
