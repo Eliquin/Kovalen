@@ -193,7 +193,12 @@ reads the end of the file before it appends: after half a line it puts a
 write (sha256 ...)`), then its own lines, linked to the last whole line.
 So a cut never joins two lines, never breaks the chain, and `security
 verify` reports it as an interrupted write - while a line put in by hand
-does break it. Rotation (one rename per step, as before) keeps the chain:
+does break it. Only where a write can have been cut is anything attested
+(K440): the first write to a log after a stop that was not clean, or
+after a write to it failed or its writer died in this start. A clean
+shutdown leaves the store's `logs-closed` file once no more lines can
+come; the next start reads it and takes it away before writing. So lines
+added at the end of a log after a clean stop break the chain too. Rotation (one rename per step, as before) keeps the chain:
 a rotated log's first line links to the last line of its old copy.
 `src/security/log_chain_test.c` cuts a line and checks all of this
 through the kernel's writer.

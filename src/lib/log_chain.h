@@ -44,9 +44,12 @@
  *     or LOG_CHAIN_STRAY_MAX bytes are no power cut's: they are not
  *     attested, and break the chain where they are.
  *   - Lines added by hand at the END, unchained, look exactly like a
- *     power cut's remains until the next write attests them: `security
- *     verify` names every attested place, so they are seen, but the
- *     chain alone can't tell them from a cut.
+ *     power cut's remains. The writer attests them only where a write
+ *     can have been cut (security/store.c, K440: the first write after
+ *     an unclean stop, or after a write to that log failed); otherwise
+ *     they break the chain. Where they are attested, `security verify`
+ *     names the place, so they are seen, but the chain alone can't tell
+ *     them from a cut.
  *   - NOT: someone who can write the file and recomputes every link from
  *     the edit to the end. The chain has no secret key; it shows that the
  *     log is one unbroken sequence, not who wrote it. Tail lines cut off

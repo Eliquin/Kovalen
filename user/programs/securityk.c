@@ -217,10 +217,15 @@ static size_t piece_size(const char *data, size_t size, const struct log_chain_e
     return taken;
 }
 
-static int append(const char *path, const void *data, size_t size)
+/* `attest`: the kernel says the bytes after the last link may be an
+ * interrupted write's (SECURITY_REQUEST_ATTEST, K440); otherwise they
+ * are left unattested, as the kernel's own writer does. */
+static int append(const char *path, bool attest, const void *data, size_t size)
 {
     struct log_chain_end end;
     chain_end(path, &end);
+    if (!attest)
+        end.attestable = false;
     struct file_info info;
     if (file_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE &&
         rotate(path))
@@ -282,12 +287,13 @@ int main(int argc, char **argv)
         }
         request.path[sizeof request.path - 1] = '\0';
         int result;
-        switch (request.kind) {
+        bool attest = (request.kind & SECURITY_REQUEST_ATTEST) != 0;
+        switch (request.kind & ~SECURITY_REQUEST_ATTEST) {
         case SECURITY_REQUEST_REPLACE:
-            result = replace(request.path, request.data, request.size);
+            result = attest ? -EINVAL : replace(request.path, request.data, request.size);
             break;
         case SECURITY_REQUEST_APPEND:
-            result = append(request.path, request.data, request.size);
+            result = append(request.path, attest, request.data, request.size);
             break;
         default:
             result = -EINVAL;

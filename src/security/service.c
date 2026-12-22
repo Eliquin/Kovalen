@@ -97,6 +97,7 @@ static bool     log_in_flight;
 static uint64_t log_request_id;
 static struct security_log_batch log_request_batch;
 static uint64_t log_retry_after;
+static bool     logs_closing;           /* the shutdown: no more log lines */
 
 static struct wait_queue work_queue = WAIT_QUEUE_INIT(work_queue, "security service work");
 static struct wait_queue done_queue = WAIT_QUEUE_INIT(done_queue, "security service answers");
@@ -239,9 +240,9 @@ static bool make_log_request(struct security_request *out)
     if (!security_store_path(folder))
         return false;
     uint64_t flags = spin_lock_irqsave(&service_lock);
-    bool busy = log_in_flight || timer_uptime_ms() < log_retry_after;
+    bool busy = log_in_flight || logs_closing || timer_uptime_ms() < log_retry_after;
     spin_unlock_irqrestore(&service_lock, flags);
-    if (busy)
+    if (busy || !security_store_logs_open())
         return false;
     /* The next lines of whichever log has some: the events, the
      * reports, an agent's records (security_logs_pending). */
@@ -268,7 +269,9 @@ static bool make_log_request(struct security_request *out)
     log_request_id = out->id;
     log_request_batch = batch;
     spin_unlock_irqrestore(&service_lock, flags);
-    out->kind = SECURITY_REQUEST_APPEND;
+    /* K440: whether what follows the log's last link may be a cut write's. */
+    out->kind = SECURITY_REQUEST_APPEND |
+                (security_store_log_may_attest(batch.name) ? SECURITY_REQUEST_ATTEST : 0);
     out->size = (uint32_t)n;
     return true;
 }
@@ -349,6 +352,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
     uint64_t flags = spin_lock_irqsave(&service_lock);
     int64_t err = -EINVAL;
     struct security_log_batch written = { 0 };
+    char log_name[sizeof log_request_batch.name] = "";
     if (slot.active && slot.taken && !slot.completed && slot.id == id) {
         slot.result = result;
         slot.completed = true;
@@ -356,13 +360,17 @@ int64_t security_service_done(uint64_t id, int64_t result)
         err = 0;
     } else if (log_in_flight && log_request_id == id) {
         log_in_flight = false;
+        strlcpy(log_name, log_request_batch.name, sizeof log_name);
         if (result == 0)
             written = log_request_batch;
         else
             log_retry_after = timer_uptime_ms() + LOG_RETRY_MS;
+        wait_queue_wake_all(&done_queue);       /* the shutdown may wait for it */
         err = 0;
     }
     spin_unlock_irqrestore(&service_lock, flags);
+    if (log_name[0] != '\0')
+        security_store_log_written(log_name, (int)result);   /* K440 */
     if (written.source != 0)
         security_logs_written(&written);
     return err;
@@ -406,6 +414,10 @@ void security_service_ended(struct process *p, int code)
     bool stopped = stopped_by_us;
     if (ours) {
         running = false;
+        /* K440: it may have died halfway through a line: the log's next
+         * writer (the kernel's, woken below) attests what it left. */
+        if (log_in_flight)
+            security_store_log_written(log_request_batch.name, -EPIPE);
         log_in_flight = false;
         protected_pid = 0;
         stopped_by_us = false;
@@ -452,7 +464,7 @@ __attribute__((noreturn)) static int log_writer(void *argument)
         if (text == NULL && (text = kmalloc(SECURITY_REQUEST_DATA_MAX)) == NULL)
             continue;
         char folder[FILE_PATH_MAX];
-        if (!security_store_path(folder))
+        if (!security_store_path(folder) || !security_store_logs_open())
             continue;
         /* Every log with lines waiting, one batch at a time. */
         struct security_log_batch batch;
@@ -461,6 +473,21 @@ __attribute__((noreturn)) static int log_writer(void *argument)
                security_store_write_kernel(SECURITY_REQUEST_APPEND, batch.name, text, n) == 0)
             security_logs_written(&batch);
     }
+}
+
+/* How long the shutdown waits for a log write the service is doing. */
+#define CLOSE_WAIT_MS 2000
+
+void security_logs_close(void)
+{
+    uint64_t flags = spin_lock_irqsave(&service_lock);
+    logs_closing = true;
+    uint64_t until = timer_deadline_ms(CLOSE_WAIT_MS);
+    while (log_in_flight && running && timer_ticks() < until)
+        wait_queue_wait(&done_queue, &service_lock, until);
+    bool busy = log_in_flight && running;
+    spin_unlock_irqrestore(&service_lock, flags);
+    security_store_close_logs(busy);
 }
 
 void security_service_init(void)

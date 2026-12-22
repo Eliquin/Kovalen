@@ -7,7 +7,12 @@
  *   - lines appended across two rotations check end to end, from the
  *     oldest copy to the log itself;
  *   - a power cut's remains (half a line, no '\n') are attested by the
- *     next write and reported as cut, not as tampering;
+ *     next write after an unclean stop and reported as cut, not as
+ *     tampering;
+ *   - K440: the same bytes after a clean stop, during a run, or after a
+ *     write that succeeded are NOT attested (a hand's lines break the
+ *     chain); after a write that failed they are; the shutdown's "stopped
+ *     cleanly" file is written, read and taken away;
  *   - a byte changed in an old copy, and a line put in, break the chain
  *     at their place;
  *   - `security verify --report` (the program, as root) says the same:
@@ -133,9 +138,11 @@ static void chain_checks(struct ktest_context *ktest_ctx)
     KCHECK_EQ(v.linked, written);
     KCHECK(!v.started_mid_chain);
 
-    /* A power cut's half line, then the writer again: attested, cut. */
+    /* A power cut's half line, then the writer again in the next start
+     * (the stop was not clean): attested, cut. */
     KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, "2026-12-16 12:00:01 ktest half a li"),
               0);
+    security_store_test_restart(false);
     KCHECK(verify_store_log(&v));
     KCHECK(v.broken == 0 && v.cut == 1 && v.cut_at_end);
     KCHECK_EQ(append_lines(written, 5), 0);
@@ -159,6 +166,86 @@ static void chain_checks(struct ktest_context *ktest_ctx)
     KCHECK(verify_store_log(&v));
     KCHECK(v.broken >= 2);
     KCHECK(strstr(v.first_broken.file, ".old.2") != NULL);
+}
+
+/* K440: which stray bytes the writer attests. Each scenario adds one
+ * short line by hand (under every limit of a power cut's remains), sets
+ * up what the start knows, and appends: an attested one counts as cut,
+ * an unattested one as broken. */
+static void attest_checks(struct ktest_context *ktest_ctx)
+{
+    KCHECK_EQ(append_lines(0, 3), 0);
+    struct log_chain_verify v;
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == 0 && v.cut == 0);
+    const char *hand = "2026-12-16 12:00:02 ktest a line nobody wrote\n";
+    uint64_t broken = 0, cut = 0;
+
+    /* 1. During a run, after a write that worked: not attested. */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, hand), 0);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));     /* attached again: kept */
+    KCHECK_EQ(append_lines(10, 1), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == broken + 1 && v.cut == cut);
+    broken = v.broken;
+
+    /* 2. After a clean stop, the first write of the start: not attested. */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, hand), 0);
+    security_store_test_restart(true);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));
+    KCHECK_EQ(append_lines(20, 1), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == broken + 1 && v.cut == cut);
+    broken = v.broken;
+
+    /* 3. After an unclean stop, the first write: attested (a cut's). */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, hand), 0);
+    security_store_test_restart(false);
+    KCHECK(security_store_log_may_attest(CHAIN_LOG));
+    KCHECK_EQ(append_lines(30, 1), 0);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));     /* written since */
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == broken && v.cut == cut + 1);
+    cut = v.cut;
+
+    /* 4. After a write to it failed in this start: attested once. */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, hand), 0);
+    security_store_test_restart(true);
+    security_store_log_written(CHAIN_LOG, -EIO);
+    KCHECK(security_store_log_may_attest(CHAIN_LOG));
+    KCHECK(!security_store_log_may_attest("ktchain-other.log"));
+    KCHECK_EQ(append_lines(40, 1), 0);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == broken && v.cut == cut + 1);
+    cut = v.cut;
+
+    /* 5. The shutdown: not while a log waits to be attested; then the
+     * "stopped cleanly" file, no append after it, and the next start
+     * reads it, takes it away, and attests nothing. */
+    security_store_log_written(CHAIN_LOG, -EIO);
+    KCHECK_EQ(security_store_close_logs(false), -EBUSY);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/logs-closed", &info), -ENOENT);
+    security_store_test_restart(true);
+    KCHECK_EQ(security_store_close_logs(true), -EBUSY);     /* the service busy */
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/logs-closed", &info), -ENOENT);
+    security_store_test_restart(true);
+    KCHECK_EQ(security_store_close_logs(false), 0);
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/logs-closed", &info), 0);
+    KCHECK(!security_store_logs_open());
+    KCHECK_EQ(append_lines(50, 1), -ECANCELED);
+    security_store_test_restart(false);     /* the next start: unknown yet */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, hand), 0);  /* attaches */
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/logs-closed", &info), -ENOENT);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));
+    KCHECK_EQ(append_lines(60, 1), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == broken + 1 && v.cut == cut);
+    /* The same store attached again in the start keeps what it knows. */
+    KCHECK_EQ(tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, ""), 0);
+    KCHECK(!security_store_log_may_attest(CHAIN_LOG));
+    security_store_test_restart(false);
 }
 
 #define VERIFY_OUT "/tmp/ktchain-verify.out"
@@ -267,4 +354,9 @@ KTEST(security_verify_program_reports_intact_and_broken_logs)
 KTEST(security_logs_are_one_chain_through_rotation_and_power_cuts)
 {
     with_test_store(ktest_ctx, chain_checks);
+}
+
+KTEST(security_logs_attest_cut_lines_only_after_an_unclean_stop)
+{
+    with_test_store(ktest_ctx, attest_checks);
 }

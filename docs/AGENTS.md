@@ -445,8 +445,10 @@ entry has the numbers.
 - **The records' chain has no anchor off the disk** (G8c): someone who
   can write the store's disk and recomputes every link after a change,
   or cuts records off the end, is not caught by `security verify`; nor
-  are a few unchained lines added at the very end, which the next write
-  attests as an interrupted write's (verify names each such place).
+  are a few unchained lines added at the very end after an unclean stop
+  (the next write attests them as an interrupted write's, and verify
+  names each such place; after a clean stop they break the chain, K440 -
+  unless the same hand also removed the store's `logs-closed` file).
 - **Revocation and mappings**: a file an agent mapped into memory stays
   mapped after its grant is taken back.
 - **Root's block of an agent**: stops its next connection, not one
