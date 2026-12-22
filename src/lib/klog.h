@@ -40,6 +40,19 @@ enum klog_level {
 
 void klog(enum klog_level level, const char *format, ...) KPRINTF_FORMAT(2, 3);
 
+/*
+ * The same with the SOURCE given (K444): the record's source is exactly
+ * `source` (cut to KLOG_SOURCE_MAX - 1 bytes) and its text exactly the
+ * formatted message, whatever either holds; the screen, the serial port
+ * and `log` show "source: message", as klog would. For a source that
+ * the "Name: " rule below can't see - a name with other characters
+ * (a program's file name may hold anything), one longer than a source
+ * may be, or a message that itself starts like "Name: ". klog keeps the
+ * rule, so the kernel's many fixed "Timer: ..." lines need no change.
+ */
+void klog_from(enum klog_level level, const char *source, const char *format, ...)
+    KPRINTF_FORMAT(3, 4);
+
 #define klog_ok(...)     klog(KLOG_OK, __VA_ARGS__)
 #define klog_info(...)   klog(KLOG_INFO, __VA_ARGS__)
 #define klog_warn(...)   klog(KLOG_WARN, __VA_ARGS__)
@@ -90,9 +103,10 @@ uint64_t klog_stream_position(void);
  *             the numbers is a gap in what was kept, never a silent one
  *   time_ms   uptime when it was logged
  *   level     enum klog_level
- *   source    who said it: the start of the message up to ": " when that
- *             is a short name ("Timer", "Wi-Fi", "PS/2 mouse",
- *             "files[12] uid 1000" for a program's line); a detail with
+ *   source    who said it: the one klog_from was given (K444: a
+ *             program's line, "files[12] uid 1000", is logged so); for
+ *             klog, the start of the message up to ": " when that is a
+ *             short name ("Timer", "Wi-Fi", "PS/2 mouse"); a detail with
  *             none of its own has its message's. "" when there is none
  *   text      the rest of the message
  *

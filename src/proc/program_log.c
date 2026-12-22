@@ -164,7 +164,7 @@ static void report_dropped(struct process *p, uint32_t dropped, const char *when
     make_tag(p, name, sizeof name, tag, sizeof tag);
     ksnprintf(text, sizeof text, "%u line%s dropped (more than %u at once)%s", dropped,
               dropped == 1 ? "" : "s", LOG_BURST, when);
-    klog_warn("%s: %s", tag, text);
+    klog_from(KLOG_WARN, tag, "%s", text);
     keep_record(p, LOG_WARNING, name, text, timer_uptime_ms());
 }
 
@@ -201,7 +201,11 @@ static int64_t write_op(uint64_t level, uint64_t user_text, uint64_t length)
         report_dropped(p, dropped, "");
     char name[PROGRAM_NAME_MAX], tag[PROGRAM_NAME_MAX + 48];
     make_tag(p, name, sizeof name, tag, sizeof tag);
-    klog(levels[level], "%s: %s", tag, text);
+    /* The tag is the record's source as it is (K444): a name the "Name: "
+     * rule can't read (a '(' or a '+' in it, longer than a source) would
+     * otherwise leave the line with none, and the program's own text
+     * could start like a source. */
+    klog_from(levels[level], tag, "%s", text);
     keep_record(p, (unsigned)level, name, text, now);
     return (int64_t)n;
 }

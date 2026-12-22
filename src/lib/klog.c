@@ -185,6 +185,8 @@ struct history_entry {
     uint64_t time_ms;                   /* since the timer started        */
     uint8_t  level;
     uint8_t  flags;                     /* KLOG_ENTRY_*                    */
+    uint16_t skip;                      /* text bytes that are the source's
+                                           "source: " (K444); 0 none       */
     char     source[KLOG_SOURCE_MAX];   /* its own, or its message's      */
     char     text[HISTORY_TEXT_MAX];
 };
@@ -229,9 +231,24 @@ size_t klog_source_length(const char *text)
     return 0;                           /* too long to be a name */
 }
 
-static void remember(enum klog_level level, const char *text)
+/* `text` as shown; `given`: klog_from's source (NULL: klog's rule),
+ * which `text` starts with, followed by ": ". */
+static void remember(enum klog_level level, const char *given, const char *text)
 {
-    size_t source = klog_source_length(text);
+    /* The source's length in the record, and the bytes of "source: " the
+     * record's text leaves out (K444). */
+    size_t source, skip;
+    if (given != NULL) {
+        size_t whole = strlen(given);
+        source = whole < KLOG_SOURCE_MAX ? whole : KLOG_SOURCE_MAX - 1;
+        skip = whole + 2;
+    } else {
+        source = klog_source_length(text);
+        skip = source > 0 ? source + 2 : 0;
+    }
+    size_t length = strlen(text);
+    if (skip > length)
+        skip = length;                  /* (cannot happen: text holds it) */
     uint64_t flags = spin_lock_irqsave(&history_lock);
     struct history_entry *e = NULL;
     uint64_t sequence = ++history_sequence;
@@ -253,7 +270,7 @@ static void remember(enum klog_level level, const char *text)
     }
     /* A detail without a source of its own belongs to the message before. */
     if (level != KLOG_DETAIL || source > 0) {
-        memcpy(last_source, text, source);
+        memcpy(last_source, given != NULL ? given : text, source);
         last_source[source] = '\0';
     }
     if (e != NULL) {
@@ -261,7 +278,8 @@ static void remember(enum klog_level level, const char *text)
         e->time_ms = timer_uptime_ms();
         e->level = (uint8_t)level;
         e->flags = (uint8_t)((history_booting ? KLOG_ENTRY_BOOT : 0) |
-                             (strlen(text) >= sizeof e->text ? KLOG_ENTRY_CUT : 0));
+                             (length >= sizeof e->text ? KLOG_ENTRY_CUT : 0));
+        e->skip = (uint16_t)(skip < sizeof e->text ? skip : sizeof e->text - 1);
         memcpy(e->source, last_source, sizeof e->source);
         strlcpy(e->text, text, sizeof e->text);
     }
@@ -365,6 +383,8 @@ static unsigned wrap_width(void)
     return columns > 1 ? (unsigned)(columns - 1) : 0;
 }
 
+static void klog_text(enum klog_level level, const char *given, const char *text);
+
 void klog(enum klog_level level, const char *format, ...)
 {
     char text[MESSAGE_MAX];
@@ -372,8 +392,31 @@ void klog(enum klog_level level, const char *format, ...)
     va_start(args, format);
     kvsnprintf(text, sizeof text, format, args);
     va_end(args);
+    klog_text(level, NULL, text);
+}
 
-    remember(level, text);
+void klog_from(enum klog_level level, const char *source, const char *format, ...)
+{
+    /* Shown as "source: message", as a klog line with a source is; the
+     * record takes the source as given, not by the rule (remember). */
+    char text[MESSAGE_MAX];
+    size_t used = ksnprintf(text, sizeof text, "%s: ", source);
+    if (used >= sizeof text) {
+        /* A source longer than a message: the record could not tell
+         * them apart - shown cut, with no source of its own. */
+        klog_text(level, NULL, text);
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(text + used, sizeof text - used, format, args);
+    va_end(args);
+    klog_text(level, source, text);
+}
+
+static void klog_text(enum klog_level level, const char *given, const char *text)
+{
+    remember(level, given, text);
 
     /*
      * The serial copy gets the time since boot in front, "[   1.234] ":
@@ -579,12 +622,9 @@ size_t klog_entries(uint64_t from, struct klog_entry *out, size_t max,
         memcpy(o->source, e.source, sizeof o->source);
         o->source[sizeof o->source - 1] = '\0';
         /* The text without "source: " - when the source is the entry's
-         * own (a detail inheriting its message's has none in its text). */
-        size_t skip = klog_source_length(e.text);
-        if (skip > 0 && strncmp(e.text, e.source, skip) == 0 && e.source[skip] == '\0')
-            skip += 2;
-        else
-            skip = 0;
+         * own (a detail inheriting its message's has none in its text):
+         * remembered when it was logged (K444). */
+        size_t skip = e.skip < sizeof e.text ? e.skip : 0;
         strlcpy(o->text, e.text + skip, sizeof o->text);
     }
     return n;
