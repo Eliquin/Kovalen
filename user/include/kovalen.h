@@ -676,6 +676,10 @@ static inline int net_guard_status(struct net_guard_status *out)
 { return (int)syscall3(SYS_NET, NET_GUARD_STATUS, out, sizeof *out); }
 static inline int net_guard_unblock(uint32_t address)
 { return (int)syscall2(SYS_NET, NET_GUARD_UNBLOCK, address); }
+/* K413, root: switch the guard on or off, or change its allow-list
+ * (abi/net.h NET_GUARD_SET); kept in firewall.conf. */
+static inline int net_guard_set(const struct net_guard_change *change)
+{ return (int)syscall2(SYS_NET, NET_GUARD_SET, change); }
 /* G7b, each app's network use (root and the person logged in), and root's
  * cap on an app in bytes per hour (0: none; NET_APP_SYSTEM_NAME for the
  * system's programs). Over its cap an app's sends fail with -EDQUOT. */

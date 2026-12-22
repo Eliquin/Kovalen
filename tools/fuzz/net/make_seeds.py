@@ -205,12 +205,18 @@ def fwconf_seeds():
     # byte before the checksum line.
     v4_body = v3.replace('version = 3', 'version = 4').encode()
     v4 = v4_body + b"checksum = sha256 " + hashlib.sha256(v4_body).hexdigest().encode() + b"\n"
+    # Version 5 (K413): the guard's switch and allow-list after strict.
+    v5_body = v3.replace('version = 3', 'version = 5').replace(
+        'strict = false\n',
+        'strict = false\nguard = false\nguard_allow = ["192.168.1.50/32", "10.9.0.0/16"]\n'
+    ).encode()
+    v5 = v5_body + b"checksum = sha256 " + hashlib.sha256(v5_body).hexdigest().encode() + b"\n"
     rules2 = (b"allow tcp 80\nallow in tcp 8080 app httpd for 30m\n"
               b"block both with 10.0.0.0/8 profile public\nblock out any app game\n"
               b"allow out udp 53 to 10.0.2.3 app mail profile all for 7d\n")
     return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
             "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n",
-            "v2": v2.encode(), "v3": v3.encode(), "v4": v4, "rules2": rules2,
+            "v2": v2.encode(), "v3": v3.encode(), "v4": v4, "v5": v5, "rules2": rules2,
             "v2strict": b"[firewall]\nversion = 2\nstrict = true\nrules = 0\nrule = []\n"}
 
 

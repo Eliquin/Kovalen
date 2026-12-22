@@ -114,6 +114,17 @@
  * the "new" path above, never for an established connection's segments
  * (measured: suite net.guard, fwguard_bench.c).
  *
+ * ROOT'S SETTINGS (K413). Root may switch the guard off (it then counts
+ * nothing and blocks nothing, and every block is lifted) and keep an
+ * ALLOW-LIST of up to NET_GUARD_ALLOW_MAX networks it never counts - a
+ * monitoring host that scans this machine on purpose. Both are kept in
+ * firewall.conf (firewall_conf.c; a damaged file keeps the guard ON and
+ * its allow-list's valid entries) and changed only by NET_GUARD_SET:
+ * root's, never an agent's (an agent's program is refused even as root,
+ * and SYS_NET's agent filter, security/agents.c, never lets it call 99).
+ * An allow-listed source costs a look through at most 16 entries on the
+ * new path only. The thresholds stay fixed at build time (PLAN.md K502).
+ *
  * KEPT ACROSS: the guard lives in the kernel, so killing or restarting
  * netk changes nothing, nor does the network-off switch (netaccess.h):
  * a scanner blocked before is blocked after, and switching the network
@@ -210,12 +221,34 @@ void fwguard_get_status(struct net_guard_status *out);
  * permission check (the system call checks): the kernel's own use. */
 int  fwguard_unblock(uint32_t address);
 
-/* SYS_NET 96-99 (net.c passes them on). */
+/* ---- root's settings (K413) ------------------------------------------- */
+
+struct fwguard_config {
+    bool on;
+    size_t allow_count;
+    struct net_guard_allow allow[NET_GUARD_ALLOW_MAX];
+};
+/* The settings now. */
+void fwguard_config_get(struct fwguard_config *out);
+/* Replace them (firewall.c's load of firewall.conf): entries that are not
+ * valid (net_guard_allow_valid) or twice are left out, and counted in the
+ * result. Switching off lifts every block. Any lock but guard_lock may be
+ * held (firewall.c holds fw_lock: order fw_lock, then guard_lock). */
+size_t fwguard_config_replace(const struct fwguard_config *config);
+/* One change (NET_GUARD_SET's op, validated here): 0, -EINVAL, -EEXIST,
+ * -ENOENT, -ENOSPC; *lifted: how many blocks it lifted. No permission
+ * check, no audit: firewall_guard_set does both, and keeps it in the
+ * file. Order as fwguard_config_replace. */
+int fwguard_change(const struct net_guard_change *change, size_t *lifted);
+
+/* SYS_NET 96-99 (net.c passes them on; 99, NET_GUARD_SET, goes on to
+ * firewall_guard_set, which keeps the settings in firewall.conf). */
 int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2);
 
 /* ---- for the tests and benchmarks -------------------------------------- */
 
-/* Forget every source and bucket and zero the counters (the key stays). */
+/* Forget every source and bucket and zero the counters (the key stays);
+ * the settings back to on with an empty allow-list (as no file says). */
 void fwguard_test_reset(void);
 /* The guard's clock: `ms` from now on (0: uptime again). */
 void fwguard_test_clock(uint64_t ms);

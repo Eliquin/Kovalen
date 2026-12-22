@@ -21,6 +21,7 @@
  * drift, and a long silence fills the bucket in one step.
  */
 #include "net/fwguard.h"
+#include "net/firewall.h"
 #include "net/inet.h"
 #include "net/net.h"
 #include "drivers/net/netdev.h"
@@ -106,6 +107,12 @@ struct ended_conn {
 static struct ended_conn ended[FWGUARD_ENDED_SLOTS];
 static size_t ended_next;
 static uint64_t stragglers;             /* segments not counted as probes     */
+/* Root's settings (K413): off, and the allow-list. `guard_off` is also
+ * read without the lock (fwguard_refuses' first load). */
+static bool guard_off;
+static struct net_guard_allow allow_list[NET_GUARD_ALLOW_MAX];
+static size_t allow_count;
+static uint64_t allowed_packets;        /* from allow-listed sources          */
 static struct audit_record audit[AUDIT_QUEUE];
 static size_t audit_head, audit_count;
 static uint64_t audit_minute;           /* the minute (uptime / 60 s) counted */
@@ -417,6 +424,8 @@ static void kick_if(bool queued)
 
 bool fwguard_refuses(uint32_t source)
 {
+    /* Off (K413): every block was lifted when it was switched off, so
+     * blocked_count is 0 and this is still one load. */
     if (__atomic_load_n(&blocked_count, __ATOMIC_ACQUIRE) == 0 || source == 0)
         return false;
     uint64_t flags = spin_lock_irqsave(&guard_lock);
@@ -436,16 +445,35 @@ bool fwguard_refuses(uint32_t source)
     return blocked;
 }
 
+/* Is `address` in root's allow-list (lock held)? */
+static bool allow_listed(uint32_t address)
+{
+    for (size_t i = 0; i < allow_count; i++) {
+        uint8_t prefix = allow_list[i].prefix;
+        uint32_t mask = prefix >= 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> prefix);
+        if ((address & mask) == allow_list[i].address)
+            return true;
+    }
+    return false;
+}
+
 /* A probe or a new packet from `source` (lock taken here). */
 static bool inbound(uint32_t source, uint16_t port, int bucket, bool open)
 {
     /* Loopback: never (callers don't ask either). 0.0.0.0 never gets
-     * here (ip.c drops it as a martian), and 0 marks a free way. */
-    if ((source >> 24) == 127 || source == 0)
+     * here (ip.c drops it as a martian), and 0 marks a free way. Root
+     * switched the guard off: nothing is counted (K413). */
+    if ((source >> 24) == 127 || source == 0 || __atomic_load_n(&guard_off, __ATOMIC_ACQUIRE))
         return false;
     uint64_t now = now_ms();
     bool queued = false, drop = false;
     uint64_t flags = spin_lock_irqsave(&guard_lock);
+    /* Root's allow-list (K413): never counted, so never blocked. */
+    if (allow_count > 0 && allow_listed(source)) {
+        allowed_packets++;
+        spin_unlock_irqrestore(&guard_lock, flags);
+        return false;
+    }
     ensure_key();
     struct guard_entry *e = take(source, now);
     if (e != NULL && !settle(e, now)) {
@@ -647,6 +675,10 @@ void fwguard_get_status(struct net_guard_status *out)
     out->untracked = stats.untracked;
     out->audit_suppressed = stats.audit_suppressed;
     out->stragglers = stragglers;
+    out->flags = guard_off ? NET_GUARD_STATUS_OFF : 0;
+    out->allow_count = (uint32_t)allow_count;
+    memcpy(out->allow, allow_list, allow_count * sizeof allow_list[0]);
+    out->allowed = allowed_packets;
     spin_unlock_irqrestore(&guard_lock, flags);
     out->table_size = FWGUARD_SETS * FWGUARD_WAYS;
     out->scan_ports = FWGUARD_SCAN_PORTS;
@@ -702,6 +734,119 @@ int fwguard_unblock(uint32_t address)
     return result;
 }
 
+/* --------------------------------------------------- root's settings -- */
+
+/* Lift every block whose address `allow` holds (allow NULL: every block);
+ * lock held. How many were running. */
+static size_t lift_in(const struct net_guard_allow *allow, uint64_t now)
+{
+    size_t lifted = 0;
+    uint32_t mask = allow == NULL ? 0 : allow->prefix >= 32 ? 0xFFFFFFFFu
+                                       : ~(0xFFFFFFFFu >> allow->prefix);
+    for (size_t s = 0; s < FWGUARD_SETS; s++)
+        for (int w = 0; w < FWGUARD_WAYS; w++) {
+            uint32_t a = sets[s].address[w];
+            if (a == 0 || (allow != NULL && (a & mask) != allow->address))
+                continue;
+            if (settle(&sets[s].e[w], now))
+                lifted++;
+            lift(&sets[s].e[w]);
+        }
+    return lifted;
+}
+
+static bool same_allow(const struct net_guard_allow *a, const struct net_guard_allow *b)
+{
+    return a->address == b->address && a->prefix == b->prefix;
+}
+
+void fwguard_config_get(struct fwguard_config *out)
+{
+    memset(out, 0, sizeof *out);
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    out->on = !guard_off;
+    out->allow_count = allow_count;
+    memcpy(out->allow, allow_list, allow_count * sizeof allow_list[0]);
+    spin_unlock_irqrestore(&guard_lock, flags);
+}
+
+size_t fwguard_config_replace(const struct fwguard_config *config)
+{
+    uint64_t now = now_ms();
+    size_t refused = 0;
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    allow_count = 0;
+    size_t n = config->allow_count < NET_GUARD_ALLOW_MAX ? config->allow_count
+                                                         : NET_GUARD_ALLOW_MAX;
+    refused += config->allow_count - n;
+    for (size_t i = 0; i < n; i++) {
+        const struct net_guard_allow *a = &config->allow[i];
+        bool twice = false;
+        for (size_t k = 0; k < allow_count && !twice; k++)
+            twice = same_allow(&allow_list[k], a);
+        if (!net_guard_allow_valid(a) || twice) {
+            refused++;
+            continue;
+        }
+        allow_list[allow_count++] = *a;
+        lift_in(a, now);
+    }
+    __atomic_store_n(&guard_off, !config->on, __ATOMIC_RELEASE);
+    if (!config->on)
+        lift_in(NULL, now);
+    spin_unlock_irqrestore(&guard_lock, flags);
+    return refused;
+}
+
+int fwguard_change(const struct net_guard_change *change, size_t *lifted)
+{
+    *lifted = 0;
+    const struct net_guard_allow *a = &change->allow;
+    bool list_op = change->op == NET_GUARD_SET_ALLOW_ADD ||
+                   change->op == NET_GUARD_SET_ALLOW_REMOVE;
+    if (change->reserved != 0 || (list_op && !net_guard_allow_valid(a)))
+        return -EINVAL;
+    if (!list_op) {
+        static const struct net_guard_allow none;
+        if (change->op != NET_GUARD_SET_ON && change->op != NET_GUARD_SET_OFF)
+            return -EINVAL;
+        if (memcmp(a, &none, sizeof none) != 0)
+            return -EINVAL;                     /* (all 0: the struct's rule) */
+    }
+    uint64_t now = now_ms();
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    if (change->op == NET_GUARD_SET_ON) {
+        __atomic_store_n(&guard_off, false, __ATOMIC_RELEASE);
+    } else if (change->op == NET_GUARD_SET_OFF) {
+        __atomic_store_n(&guard_off, true, __ATOMIC_RELEASE);
+        *lifted = lift_in(NULL, now);
+    } else {
+        size_t at = allow_count;
+        for (size_t i = 0; i < allow_count; i++)
+            if (same_allow(&allow_list[i], a))
+                at = i;
+        if (change->op == NET_GUARD_SET_ALLOW_ADD) {
+            if (at < allow_count)
+                err = -EEXIST;
+            else if (allow_count >= NET_GUARD_ALLOW_MAX)
+                err = -ENOSPC;
+            else {
+                allow_list[allow_count++] = *a;
+                *lifted = lift_in(a, now);
+            }
+        } else if (at == allow_count) {
+            err = -ENOENT;
+        } else {
+            for (size_t i = at + 1; i < allow_count; i++)
+                allow_list[i - 1] = allow_list[i];
+            allow_count--;
+        }
+    }
+    spin_unlock_irqrestore(&guard_lock, flags);
+    return err;
+}
+
 /* ------------------------------------------------------------ the calls -- */
 
 int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
@@ -730,6 +875,8 @@ int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
         fwguard_get_status(&status);
         size_t size = a2 < sizeof status ? (size_t)a2 : sizeof status;
         status.size = (uint32_t)size;
+        if (size < NET_GUARD_STATUS_SIZE_V3)
+            status.version = 2;                 /* never a version cut off */
         return copy_to_user((void *)a1, &status, size) < 0 ? -EFAULT : 0;
     }
     case NET_GUARD_UNBLOCK: {
@@ -749,6 +896,17 @@ int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
                        p ? p->name : "kernel", "lifted the guard's block on %s", who);
         return 0;
     }
+    case NET_GUARD_SET: {
+        /* Root's, never an agent's (fwguard.h, ROOT'S SETTINGS), checked
+         * before the pointer is touched; firewall.c keeps it in the file. */
+        struct net_guard_change change;
+        int err = firewall_guard_set_allowed();
+        if (err < 0)
+            return err;
+        if (copy_from_user(&change, (const void *)a1, sizeof change) < 0)
+            return -EFAULT;
+        return firewall_guard_set(&change);
+    }
     default:
         return -EINVAL;
     }
@@ -767,6 +925,9 @@ void fwguard_test_reset(void)
             }
     memset(buckets, 0, sizeof buckets);
     memset(&stats, 0, sizeof stats);
+    __atomic_store_n(&guard_off, false, __ATOMIC_RELEASE);
+    allow_count = 0;
+    allowed_packets = 0;
     memset(ended, 0, sizeof ended);
     ended_next = 0;
     stragglers = 0;

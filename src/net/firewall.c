@@ -43,9 +43,13 @@
  *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile. The
  *     rules in memory, the ones that filter, never depend on a save.
  *   - A G7 file is read (its allow rules become Home-only) and saved again
- *     in today's version at once, as is a version 2 or 3 one (version 4
- *     carries a checksum, K404); a damaged one fails safe
- *     (firewall_conf.c).
+ *     in today's version at once, as is a version 2, 3 or 4 one (version
+ *     4 carries a checksum, K404; version 5 the guard's settings, K413);
+ *     a damaged one fails safe (firewall_conf.c).
+ *   - THE GUARD'S SETTINGS (fwguard.h ROOT'S SETTINGS) are kept in the
+ *     same file (K413): NET_GUARD_SET goes through firewall_guard_set,
+ *     the load hands them to fwguard_config_replace, the save asks
+ *     fwguard_config_get. Lock order: fw_lock, then the guard's lock.
  *   - EACH APP'S NETWORK CAP (netlog.h) is kept in the same file (K412):
  *     NET_APP_CAP goes through firewall_app_cap, the load hands the file's
  *     caps to netlog_caps_replace, the save asks netlog_caps_get. Lock
@@ -1244,6 +1248,51 @@ int firewall_app_cap(const char *app, uint64_t bytes)
     return err;
 }
 
+static bool caller_is_root(void);
+static int64_t refuse_change(const char *what);
+
+int firewall_guard_set_allowed(void)
+{
+    /* An agent's program never, root or not (fwguard.h ROOT'S SETTINGS):
+     * what watches the network for attacks is the person's to change. */
+    if (agent_current() != 0) {
+        struct who w;
+        who_is_calling(&w);
+        audit_refusal(&w, "guard-set refused: an agent may never change the guard");
+        return -EPERM;
+    }
+    return caller_is_root() ? 0 : (int)refuse_change("guard-set");
+}
+
+int firewall_guard_set(const struct net_guard_change *change)
+{
+    size_t lifted = 0;
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int err = fwguard_change(change, &lifted);
+    if (err == 0)
+        changed_locked(true);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    struct who w;
+    who_is_calling(&w);
+    const struct net_guard_allow *a = &change->allow;
+    char what[48];
+    if (change->op == NET_GUARD_SET_ON || change->op == NET_GUARD_SET_OFF)
+        ksnprintf(what, sizeof what, "guard %s", change->op == NET_GUARD_SET_ON ? "on" : "off");
+    else
+        ksnprintf(what, sizeof what, "guard %s %u.%u.%u.%u/%u",
+                  change->op == NET_GUARD_SET_ALLOW_ADD ? "allow" : "remove",
+                  IPV4_ARGS(a->address), a->prefix);
+    if (err < 0) {
+        audit_change(&w, "%s failed (%s)", what, error_name(err));
+        return err;
+    }
+    wake_thread();
+    klog_info("Firewall: %s set %s%s", w.text, what,
+              lifted > 0 ? " (lifted the guard's blocks in it)" : "");
+    audit_change(&w, "%s ok, %lu block(s) lifted", what, (unsigned long)lifted);
+    return 0;
+}
+
 /* A rule just added blocks something: end the TCP connections it would
  * have stopped (as the network-off switch does, netaccess.c), so that
  * "block" means now, not from the next connection. Only rules for any
@@ -2153,7 +2202,8 @@ static int store_load(void)
 
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    size_t dropped = 0, caps_refused = 0;
+    size_t dropped = 0, caps_refused = 0, guard_refused = 0;
+    bool guard_off = false;
     if (had_file && !fw.changed_before_load) {
         /* The file wins; what is never saved (temporary, timed) stays. */
         size_t kept = 0;
@@ -2182,6 +2232,13 @@ static int store_load(void)
         /* Each app's cap, as the file says (K412; lock order: fw_lock,
          * then apps_lock). */
         caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
+        /* The guard's switch and allow-list (K413; order: fw_lock, then
+         * the guard's lock). A damaged file: on (firewall_store_read). */
+        struct fwguard_config guard = { .on = file->conf.guard,
+                                        .allow_count = file->conf.guard_allow_count };
+        memcpy(guard.allow, file->conf.guard_allow, sizeof guard.allow);
+        guard_refused = fwguard_config_replace(&guard);
+        guard_off = !guard.on;
         /* A G7 or an older version 2 file: written again in today's
          * version. */
         fw.unsaved = file->migrated || file->outdated;
@@ -2215,6 +2272,12 @@ static int store_load(void)
         klog_warn("Firewall: %lu saved app network cap(s) could not be set (no room for "
                   "another app); `net apps` shows the caps in force",
                   (unsigned long)caps_refused);
+    if (guard_refused > 0)
+        klog_warn("Firewall: %lu saved guard allow-list entr(y/ies) left out (not valid); "
+                  "`firewall guard` shows the list in force", (unsigned long)guard_refused);
+    if (guard_off)
+        klog_warn("Firewall: the scan and flood guard is OFF (as saved): no machine is "
+                  "blocked for scanning or flooding (`firewall guard on`)");
     if (had_file && file->problems > 0) {
         struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
         audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s",
@@ -2253,6 +2316,13 @@ static int store_save(void)
      * changes the generation (firewall_app_cap), so the file is written
      * again rather than marked saved without it. */
     conf->cap_count = netlog_caps_get(conf->caps, NETLOG_CAPS_MAX);
+    /* The guard's settings likewise (firewall_guard_set changes the
+     * generation in the same step). */
+    struct fwguard_config guard;
+    fwguard_config_get(&guard);
+    conf->guard = guard.on;
+    conf->guard_allow_count = guard.allow_count;
+    memcpy(conf->guard_allow, guard.allow, sizeof conf->guard_allow);
 
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;

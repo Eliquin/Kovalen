@@ -320,6 +320,11 @@ static int show_guard(void)
            "first, twice as long each time after, at most %u min.\n", st.scan_ports,
            st.scan_window_ms / 1000, st.tcp_per_s, st.udp_per_s, st.block_first_ms / 1000,
            st.block_max_ms / 60000);
+    if (st.version >= 3 && (st.flags & NET_GUARD_STATUS_OFF))
+        printf("Root switched the guard OFF: nothing is counted or blocked (firewall guard on).\n");
+    else if (st.version >= 3 && st.allow_count > 0)
+        printf("%u network(s) on its allow-list are never counted (firewall guard).\n",
+               st.allow_count);
     if (n == 0)
         printf("Nobody is blocked now.\n");
     else

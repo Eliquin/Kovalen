@@ -292,6 +292,14 @@ bool firewall_test_same_networks(const struct net_fw_network *a, size_t na,
  * runs an installed app). */
 void firewall_test_app(const char *app);
 
+/* NET_GUARD_SET (K413; fwguard.c's syscall asks): may the caller change
+ * the guard's settings? 0, or -EPERM - not root, or an agent's program
+ * (never, even as root) - audited. Then firewall_guard_set: the change
+ * (fwguard_change) and firewall.conf marked unsaved in one step under
+ * the firewall's lock, logged and audited; fwguard_change's results. */
+int firewall_guard_set_allowed(void);
+int firewall_guard_set(const struct net_guard_change *change);
+
 /* NET_APP_CAP (the caller checked root): netlog_app_cap, and firewall.conf
  * marked unsaved in the same step under the firewall's lock, so the cap is
  * kept across a restart (K412) and a load can't come between the two.
@@ -304,6 +312,11 @@ int firewall_app_cap(const char *app, uint64_t bytes);
  */
 struct firewall_conf {
     bool enabled, ping, strict;
+    /* The scan and flood guard's switch and allow-list (version 5, K413;
+     * fwguard.h ROOT'S SETTINGS). An older file: on, none. */
+    bool guard;
+    size_t guard_allow_count;
+    struct net_guard_allow guard_allow[NET_GUARD_ALLOW_MAX];
     size_t count;                       /* rules                             */
     struct net_fw_rule2 rules[NET_FW_RULES2_MAX];
     size_t network_count;               /* Home networks                     */
@@ -322,7 +335,7 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
  * (firewall_conf.c FAILING SAFE). */
 struct firewall_parse_info {
     bool migrated;
-    bool outdated;                      /* a whole version 2 or 3 file:
+    bool outdated;                      /* a whole version 2, 3 or 4 file:
                                            written again in today's version */
     size_t rule_problems;
 };
@@ -341,7 +354,7 @@ struct firewall_saved {
                                            (fail safe)                       */
     bool forced;                        /* a damaged file said otherwise     */
     bool migrated;                      /* a G7 file                         */
-    bool outdated;                      /* a version 2 or 3 file             */
+    bool outdated;                      /* a version 2, 3 or 4 file          */
     size_t problems;                    /* lines not understood              */
 };
 /* Read the rules from firewall.conf at `path` - what the firewall thread

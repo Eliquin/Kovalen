@@ -117,6 +117,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     for (size_t i = 0; i < conf.network_count; i++)
         CHECK(conf.networks[i].profile == NET_FW_PROFILE_HOME &&
               conf.networks[i].ssid_len <= sizeof conf.networks[i].ssid);
+    /* The guard's allow-list (K413): valid entries only, none twice. */
+    CHECK(conf.guard_allow_count <= NET_GUARD_ALLOW_MAX);
+    for (size_t i = 0; i < conf.guard_allow_count; i++) {
+        CHECK(net_guard_allow_valid(&conf.guard_allow[i]));
+        for (size_t j = 0; j < i; j++)
+            CHECK(conf.guard_allow[i].address != conf.guard_allow[j].address ||
+                  conf.guard_allow[i].prefix != conf.guard_allow[j].prefix);
+    }
     CHECK(conf.cap_count <= NETLOG_CAPS_MAX);
     for (size_t i = 0; i < conf.cap_count; i++) {
         CHECK(memchr(conf.caps[i].app, '\0', sizeof conf.caps[i].app) != NULL);
@@ -132,10 +140,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     again.enabled = !conf.enabled;
     again.ping = !conf.ping;
     again.strict = !conf.strict;
+    again.guard = !conf.guard;
     size_t problems = firewall_parse(out, n, &again, &info);
     CHECK(problems == 0 && info.rule_problems == 0 && !info.migrated);
     CHECK(again.enabled == conf.enabled && again.ping == conf.ping &&
-          again.strict == conf.strict);
+          again.strict == conf.strict && again.guard == conf.guard);
+    CHECK(again.guard_allow_count == conf.guard_allow_count);
+    CHECK(memcmp(again.guard_allow, conf.guard_allow,
+                 conf.guard_allow_count * sizeof conf.guard_allow[0]) == 0);
     CHECK(again.count == conf.count);
     for (size_t i = 0; i < conf.count; i++)
         CHECK(net_fw_rule2_same(&again.rules[i], &conf.rules[i]));
@@ -161,15 +173,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         CHECK(flipped > 0 && info.rule_problems > 0);
         out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
     }
-    const char *version = strstr(out, "version = 4\n");
+    const char *version = strstr(out, "version = 5\n");
     CHECK(version != NULL);
     size_t version_end = (size_t)(version - out) + 12;
     for (size_t k = 0; k < 8 && n > 0; k++) {
         size_t cut = (size_t)(size > k ? data[k] * 131u + k * 977u : k * 4099u) % (n + 1);
         memset(&cut_conf, 0, sizeof cut_conf);
         cut_conf.enabled = true;
+        cut_conf.guard = true;
         size_t cut_problems = firewall_parse(out, cut, &cut_conf, &info);
         CHECK(cut_conf.enabled || !conf.enabled);
+        CHECK(cut_conf.guard || !conf.guard);           /* K413: never off unless written */
+        for (size_t i = 0; i < cut_conf.guard_allow_count; i++) {
+            bool known = false;
+            for (size_t j = 0; j < conf.guard_allow_count; j++)
+                known |= cut_conf.guard_allow[i].address == conf.guard_allow[j].address &&
+                         cut_conf.guard_allow[i].prefix == conf.guard_allow[j].prefix;
+            CHECK(known);
+        }
         CHECK(!cut_conf.ping || conf.ping);
         CHECK(cut_conf.strict || !conf.strict || info.rule_problems > 0);
         for (size_t i = 0; i < cut_conf.count; i++)

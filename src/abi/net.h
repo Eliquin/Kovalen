@@ -1349,6 +1349,19 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
  *       Root: lift the block on `address` and forget its repeats (0: every
  *       source). -ENOENT it was not blocked; -EPERM not root. Logged, and
  *       a security event.
+ *   SYS_NET(NET_GUARD_SET, const struct net_guard_change *change)   -> 0
+ *       Root (K413): switch the guard off or on, or add or take away an
+ *       entry of its ALLOW-LIST - networks the guard never counts and
+ *       never blocks (a monitoring host that scans on purpose). Kept in
+ *       firewall.conf with the firewall's settings (its version and
+ *       checksum rules apply: a damaged file keeps the guard ON). Off
+ *       lifts every block; an entry added lifts the blocks of the
+ *       addresses in it. The firewall's rules are untouched either way.
+ *       -EPERM not root, or an agent's program (never, even as root:
+ *       what watches the network for attacks is the person's to change);
+ *       -EINVAL a bad op, a prefix of 0 (use off) or over 32, reserved
+ *       fields not 0; -EEXIST, -ENOENT, -ENOSPC (NET_GUARD_ALLOW_MAX) for
+ *       the list. Logged, audited. `firewall guard ...` drives it.
  *
  * EACH APP'S NETWORK USE (100-103; src/net/netlog.h, FR-13, P8). Every
  * byte a program sends or receives through its sockets is counted for its
@@ -1377,8 +1390,9 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
 #define NET_GUARD_LIST          96u
 #define NET_GUARD_STATUS        97u
 #define NET_GUARD_UNBLOCK       98u
+#define NET_GUARD_SET           99u     /* K413: root's switch, allow-list */
 #define NET_GUARD_FIRST         NET_GUARD_LIST
-#define NET_GUARD_LAST          99u     /* 99: free, for the guard        */
+#define NET_GUARD_LAST          99u
 #define NET_APP_USAGE           100u
 #define NET_APP_CAP             101u
 #define NET_APP_FIRST           NET_APP_USAGE
@@ -1402,8 +1416,32 @@ struct net_guard_entry {
 };
 _Static_assert(sizeof(struct net_guard_entry) == 48, "struct net_guard_entry is ABI");
 
-#define NET_GUARD_STATUS_VERSION 2u  /* 2: stragglers (K497), in what was
-                                        reserved2 - the size is unchanged */
+#define NET_GUARD_STATUS_VERSION 3u  /* 2: stragglers (K497), in what was
+                                        reserved2 - the size is unchanged;
+                                        3: the switch and the allow-list
+                                        (K413), NET_GUARD_STATUS_SIZE_V3 */
+#define NET_GUARD_ALLOW_MAX     16      /* allow-list entries (K413)       */
+#define NET_GUARD_STATUS_OFF    (1u << 0)   /* root switched the guard off */
+
+/* An allow-list entry: a network the guard never counts (K413). */
+struct net_guard_allow {
+    uint32_t address;           /* the network (no bits past the prefix)      */
+    uint8_t  prefix;            /* 1-32                                       */
+    uint8_t  reserved[3];       /* 0                                          */
+};
+_Static_assert(sizeof(struct net_guard_allow) == 8, "struct net_guard_allow is ABI");
+
+/* NET_GUARD_SET (K413). */
+#define NET_GUARD_SET_ON            1u
+#define NET_GUARD_SET_OFF           2u
+#define NET_GUARD_SET_ALLOW_ADD     3u  /* `allow` added to the allow-list  */
+#define NET_GUARD_SET_ALLOW_REMOVE  4u  /* `allow` taken off it             */
+struct net_guard_change {
+    uint32_t op;                /* NET_GUARD_SET_*                            */
+    uint32_t reserved;          /* 0                                          */
+    struct net_guard_allow allow;   /* ALLOW_ADD / _REMOVE; else all 0        */
+};
+_Static_assert(sizeof(struct net_guard_change) == 16, "struct net_guard_change is ABI");
 struct net_guard_status {
     uint32_t version;           /* NET_GUARD_STATUS_VERSION of what was written */
     uint32_t size;              /* bytes written                              */
@@ -1427,10 +1465,32 @@ struct net_guard_status {
      * but belonged to a connection this machine had just ended (a reset,
      * a connect given up) - stragglers, not counted as probes. */
     uint64_t stragglers;
+    /* Version 3 (K413): root's settings, as firewall.conf keeps them. A
+     * caller whose size ends before here is told version 2. */
+    uint32_t flags;             /* NET_GUARD_STATUS_OFF                       */
+    uint32_t allow_count;       /* entries of allow[] in use                  */
+    struct net_guard_allow allow[NET_GUARD_ALLOW_MAX];
+    uint64_t allowed;           /* packets from allow-listed sources the
+                                   guard did not count, since boot           */
 };
 #define NET_GUARD_STATUS_SIZE_V1 128u
-_Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V1,
+#define NET_GUARD_STATUS_SIZE_V3 272u
+_Static_assert(__builtin_offsetof(struct net_guard_status, flags) == NET_GUARD_STATUS_SIZE_V1,
+               "struct net_guard_status: version 3 starts after version 1's");
+_Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V3,
                "struct net_guard_status is ABI");
+
+/* An allow-list entry is valid as NET_GUARD_SET takes it (and as
+ * firewall.conf keeps it): a prefix of 1-32, no bits past it, reserved
+ * 0, not loopback (never counted anyway). */
+static inline bool net_guard_allow_valid(const struct net_guard_allow *a)
+{
+    if (a->prefix == 0 || a->prefix > 32 || a->reserved[0] || a->reserved[1] ||
+        a->reserved[2])
+        return false;
+    uint32_t mask = a->prefix == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> a->prefix);
+    return (a->address & ~mask) == 0 && (a->address >> 24) != 127 && a->address != 0;
+}
 
 #define NET_APP_NAME_MAX        40      /* with its '\0' (app names: 32)   */
 #define NET_APP_SYSTEM_NAME     "(system)"  /* NET_APP_CAP: the system's own */

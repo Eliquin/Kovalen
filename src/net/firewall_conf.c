@@ -1,8 +1,9 @@
 /*
  * firewall_conf.c - firewall.conf: the rules, the options, the Home
- * networks and each app's network cap as text, and the file on the disk
- * (G7; version 2 in G7b; version 3, the caps, K412; version 4, the
- * checksum, K404).
+ * networks, each app's network cap and the guard's settings as text, and
+ * the file on the disk (G7; version 2 in G7b; version 3, the caps, K412;
+ * version 4, the checksum, K404; version 5, the guard's switch and
+ * allow-list, K413).
  * firewall.c keeps the rules in memory and decides; this file only turns
  * them into text and back and reads and writes the file. No locks here.
  *
@@ -10,10 +11,12 @@
  * [firewall] section counts, other sections and unknown keys are ignored):
  *
  *   [firewall]
- *   version = 4
+ *   version = 5
  *   enabled = true
  *   ping = false
  *   strict = false
+ *   guard = true
+ *   guard_allow = ["192.168.1.50/32"]
  *   caps = 1
  *   rules = 2
  *   rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", ...]
@@ -33,7 +36,9 @@
  * cut after it shows by the count. `checksum` is the last line: the
  * SHA-256 of every byte before it (K404), so that bit rot which still
  * reads as a valid rule - "allow in tcp 22" turned "allow in tcp 23" - is
- * told from what the kernel wrote. Several `rule` and `network` lines add up: the
+ * told from what the kernel wrote. `guard` is the scan and flood guard's
+ * switch and `guard_allow` its allow-list, networks as ADDRESS/BITS
+ * (fwguard.h ROOT'S SETTINGS; K413). Several `rule` and `network` lines add up: the
  * kernel writes at most FIREWALL_RULES_PER_LINE rules and
  * FIREWALL_NETWORKS_PER_LINE networks on each, so that every line stays
  * within the settings format's SETTINGS_LINE_MAX (1,024 bytes; a G7 build
@@ -47,7 +52,8 @@
  * VERSION 2 FILE (G7b) is today's without the caps and the checksum, a
  * VERSION 3 FILE (K412) without the checksum: both are read as they are
  * (a checksum is never asked of a file written before there was one),
- * and the caller saves any of them again in today's version.
+ * and the caller saves any of them again in today's version. A VERSION 4
+ * FILE (K404) has no guard lines: the guard on, no allow-list.
  *
  * FAILING SAFE (G7, extended in G7b). Whatever happens to the file, the
  * firewall that comes out of reading it is never more open than its valid
@@ -85,7 +91,12 @@
  *     checked too. What it cannot do is say WHICH line rotted: a rule
  *     changed into another valid one is kept with the rest, and the log
  *     and NET_FW_FORCED say the file is not what the kernel wrote; root's
- *     next change with the `firewall` program writes it whole again.
+ *     next change with the `firewall` program writes it whole again;
+ *   - the guard (version 5): a damaged file keeps it ON whatever it says
+ *     (off is more open), and its allow-list's valid entries - an entry
+ *     lost only makes the guard count more. A version 5 file without a
+ *     `guard` line, or with a damaged `guard_allow` entry, is a problem
+ *     (failing safe as above), not a rule's.
  * What failing safe cannot do: give back a BLOCK rule that was in a
  * damaged entry. The log and the record say the file was damaged
  * (NET_FW_FORCED), so root can look. vfs_save_atomic makes such damage a
@@ -109,7 +120,7 @@
 /* Caps per line: a name of 32 and 20 digits, a blank, quoted and a ", "
  * (57); 16 make 912 bytes with the key. */
 #define FIREWALL_CAPS_PER_LINE      16
-#define FIREWALL_CONF_VERSION       4
+#define FIREWALL_CONF_VERSION       5
 /* "checksum = sha256 " and 64 hex digits (K404). */
 #define CHECKSUM_KEY                "checksum = sha256 "
 #define NETWORK_TEXT_MAX            96
@@ -158,10 +169,25 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
         "# changes it with the `firewall` program (or Settings > Network);\n"
         "# read at boot. Rules: abi/net.h; this file: net/firewall_conf.c.\n"
         "[firewall]\n"
-        "version = 4\n");
+        "version = 5\n");
     put(out, size, &n, conf->enabled ? "enabled = true\n" : "enabled = false\n");
     put(out, size, &n, conf->ping ? "ping = true\n" : "ping = false\n");
     put(out, size, &n, conf->strict ? "strict = true\n" : "strict = false\n");
+    put(out, size, &n, conf->guard ? "guard = true\n" : "guard = false\n");
+    /* The allow-list on one line: 16 of "255.255.255.255/32" quoted with
+     * ", " make 368 bytes, within SETTINGS_LINE_MAX. */
+    put(out, size, &n, "guard_allow = [");
+    for (size_t k = 0; k < conf->guard_allow_count && k < NET_GUARD_ALLOW_MAX; k++) {
+        char text[24];
+        const struct net_guard_allow *a = &conf->guard_allow[k];
+        ksnprintf(text, sizeof text, "%u.%u.%u.%u/%u", a->address >> 24,
+                  (a->address >> 16) & 0xFF, (a->address >> 8) & 0xFF, a->address & 0xFF,
+                  a->prefix);
+        put(out, size, &n, k > 0 ? ", \"" : "\"");
+        put(out, size, &n, text);
+        put(out, size, &n, "\"");
+    }
+    put(out, size, &n, "]\n");
     char count[32];
     ksnprintf(count, sizeof count, "caps = %lu\n", (unsigned long)conf->cap_count);
     put(out, size, &n, count);
@@ -305,7 +331,7 @@ static bool same_network(const struct net_fw_network *a, const struct net_fw_net
            memcmp(a->ssid, b->ssid, a->ssid_len <= sizeof a->ssid ? a->ssid_len : 0) == 0;
 }
 
-enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK, LIST_CAP };
+enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK, LIST_CAP, LIST_GUARD };
 
 /* "NAME BYTES": an app's name as NET_APP_CAP takes it and a decimal cap of
  * at least NET_APP_CAP_MIN (no sign, no leading zero, no overflow). */
@@ -337,6 +363,29 @@ static bool cap_parse(const char *text, struct netlog_cap *out)
 /* One entry of a list, as text: add it. False if it makes no sense. */
 static bool take_entry(enum list_kind kind, const char *text, struct firewall_conf *conf)
 {
+    if (kind == LIST_GUARD) {
+        /* "ADDRESS/BITS", exactly as written: no bits past the prefix
+         * (net_fw_take_network would mask them: here they are damage). */
+        struct net_guard_allow a;
+        memset(&a, 0, sizeof a);
+        const char *p = text;
+        if (strchr(text, '/') == NULL || !net_fw_take_network(&p, &a.address, &a.prefix) ||
+            *p != '\0' || conf->guard_allow_count >= NET_GUARD_ALLOW_MAX)
+            return false;
+        /* The masked value must be what was written. */
+        char again[24];
+        ksnprintf(again, sizeof again, "%u.%u.%u.%u/%u", a.address >> 24,
+                  (a.address >> 16) & 0xFF, (a.address >> 8) & 0xFF, a.address & 0xFF,
+                  a.prefix);
+        if (strcmp(again, text) != 0 || !net_guard_allow_valid(&a))
+            return false;
+        for (size_t i = 0; i < conf->guard_allow_count; i++)
+            if (conf->guard_allow[i].address == a.address &&
+                conf->guard_allow[i].prefix == a.prefix)
+                return false;                   /* twice: damage, the first stays */
+        conf->guard_allow[conf->guard_allow_count++] = a;
+        return true;
+    }
     if (kind == LIST_CAP) {
         struct netlog_cap cap;
         if (!cap_parse(text, &cap) || conf->cap_count >= NETLOG_CAPS_MAX)
@@ -470,11 +519,13 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
     bool in_section = false, seen_enabled = false, seen_ping = false, seen_strict = false;
     bool seen_version = false, saw_allow = false, seen_rules = false, saw_rule = false;
     bool seen_caps = false, saw_cap = false, seen_checksum = false, after_checksum = false;
+    bool seen_guard = false, seen_guard_allow = false;
     unsigned version = 1;
     uint32_t rules_said = 0, caps_said = 0;
     conf->count = 0;
     conf->network_count = 0;
     conf->cap_count = 0;
+    conf->guard_allow_count = 0;
     /* Lines may be as long as the file (bounded by the caller:
      * FIREWALL_STORE_MAX on disk); a G7 build's "allow" line may be
      * longer than SETTINGS_LINE_MAX. */
@@ -533,6 +584,18 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
         } else if (KEY("strict")) {
             problems += seen_strict || !parse_bool(q, line_end, &conf->strict);
             seen_strict = true;
+        } else if (KEY("guard")) {
+            problems += seen_guard || !parse_bool(q, line_end, &conf->guard);
+            seen_guard = true;
+        } else if (KEY("guard_allow")) {
+            /* A second list: which did root mean? A problem; its entries
+             * are not taken (they could only exempt more). */
+            if (seen_guard_allow) {
+                problems++;
+            } else {
+                problems += parse_list(LIST_GUARD, q, line_end, conf);
+            }
+            seen_guard_allow = true;
         } else if (KEY("version")) {
             bool ok = !seen_version && parse_version(q, line_end, &version);
             problems += !ok;
@@ -592,6 +655,9 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
         problems++;
         rule_damage++;
     }
+    /* Version 5 always says whether the guard is on (K413). */
+    if (version >= 5 && !seen_guard)
+        problems++;
     /* Version 3 always says how many caps it holds (a version 2 file has
      * none); a `cap` line or a count in any file must agree with it. */
     if ((version >= 3 || seen_caps || saw_cap) && (!seen_caps || caps_said != conf->cap_count))
@@ -650,6 +716,7 @@ int firewall_store_read(const char *path, struct firewall_saved *out)
 {
     memset(out, 0, sizeof *out);
     out->conf.enabled = true;                   /* what no file means */
+    out->conf.guard = true;
     store_recover(path);
     void *data = NULL;
     size_t size = 0;
@@ -666,10 +733,12 @@ int firewall_store_read(const char *path, struct firewall_saved *out)
         /* Fail safe (the header): the valid rules, but on and no pings -
          * and strict if a rule may be lost. */
         bool want_strict = in_rules > 0 || out->conf.strict;
-        out->forced = !out->conf.enabled || out->conf.ping || want_strict != out->conf.strict;
+        out->forced = !out->conf.enabled || out->conf.ping || want_strict != out->conf.strict ||
+                      !out->conf.guard;
         out->conf.enabled = true;
         out->conf.ping = false;
         out->conf.strict = want_strict;
+        out->conf.guard = true;                 /* (K413: off is more open) */
     }
     return 0;
 }

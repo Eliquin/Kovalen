@@ -1,6 +1,7 @@
 /*
  * firewall_test.c - firewall.conf (G7, version 2 in G7b, version 3 with
- * each app's network cap in K412, version 4 with its checksum in K404):
+ * each app's network cap in K412, version 4 with its checksum in K404,
+ * version 5 with the guard's switch and allow-list in K413):
  * its text, and the file on disk under faults. (The rule model itself, profiles,
  * outgoing rules, timed rules, explain and the record: firewall_rules_test.c.)
  *
@@ -170,7 +171,7 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
     KCHECK(n < FIREWALL_STORE_MAX);
-    const char *version = strstr(text, "version = 4\n");
+    const char *version = strstr(text, "version = 5\n");
     KCHECK(version != NULL);
     size_t version_end = (size_t)(version - text) + 12;
     bool bad = false;
@@ -976,3 +977,4 @@ KTEST(firewall_thread_sleeps_until_there_is_work)
     KCHECK(thread_goes_idle(5000, &settled));
     KCHECK(settled - after <= 2);       /* the kick, and perhaps another change's */
 }
+

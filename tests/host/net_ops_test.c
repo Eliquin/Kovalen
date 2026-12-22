@@ -60,6 +60,7 @@ static const struct op PINNED[] = {
     { "NET_SVC_HANDSHAKE_FAILED", 70 },
     { "NET_REPORT", 80 }, { "NET_OFF", 81 }, { "NET_CONN_LOG", 82 },
     { "NET_GUARD_LIST", 96 }, { "NET_GUARD_STATUS", 97 }, { "NET_GUARD_UNBLOCK", 98 },
+    { "NET_GUARD_SET", 99 },
     { "NET_APP_USAGE", 100 }, { "NET_APP_CAP", 101 },
 };
 

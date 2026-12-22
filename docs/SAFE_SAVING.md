@@ -238,6 +238,11 @@ old file or the whole new one.
   3) have no checksum and are read as they are, then saved again as
   version 4. A hand edit breaks the checksum too: the firewall then
   fails safe until root's next change with `firewall` writes it whole.
+  Version 5 (K413) adds the scan and flood guard's switch and allow-list
+  (`firewall guard`): a damaged file keeps the guard ON whatever it says
+  and only the allow-list's valid entries; a version 5 file without its
+  `guard` line is damaged. Older files read as "on, no allow-list" and
+  are saved again as version 5.
 - `src/security/store_test.c` (G8) does the same for the kernel's own
   store write (`security_store_write_survives_power_cuts_{fat32,exfat,ext4}`):
   a cut after every write request, dropped and failing, over an old file

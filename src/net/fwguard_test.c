@@ -47,6 +47,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include <stddef.h>
 
 #define T0          10000000ull                 /* the guard's clock at the start */
 #define ME          TEST_NET_A                  /* 198.51.100.1 */
@@ -559,7 +560,7 @@ static void straggler_checks(struct ktest_context *ktest_ctx)
     KCHECK(!fwguard_blocked(client, NULL, NULL));
     struct net_guard_status st;
     fwguard_get_status(&st);
-    KCHECK_EQ(st.version, 2u);
+    KCHECK(st.version >= 2u);                   /* (3 since K413) */
     KCHECK_EQ(st.stragglers, (uint64_t)ports);
     KCHECK_EQ(st.scans, 0u);
 
@@ -602,6 +603,161 @@ KTEST(fwguard_does_not_count_stragglers_of_connections_we_reset_as_probes)
     firewall_remove_temporary(FIREWALL_TCP, ENDED_PORT, ENDED_PORT + FWGUARD_SLOW_PORTS);
     fwguard_flush_audit();
     end();
+}
+
+/* ------------------------------------- root's settings (K413) -- */
+
+static int guard_set(uint32_t op, uint32_t address, uint8_t prefix)
+{
+    struct net_guard_change c;
+    memset(&c, 0, sizeof c);
+    c.op = op;
+    c.allow.address = address;
+    c.allow.prefix = prefix;
+    return firewall_guard_set(&c);
+}
+
+static void settings_checks(struct ktest_context *ktest_ctx)
+{
+    struct net_guard_status st;
+    /* Off: every block lifted, and nothing counted - forty closed ports
+     * block nobody. The settings are in the status (version 3). */
+    block_by_scan(SCANNER);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK_EQ(guard_set(NET_GUARD_SET_OFF, 0, 0), 0);
+    KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+    KCHECK(!fwguard_refuses(SCANNER));
+    for (uint16_t p = 0; p < 40; p++)
+        KCHECK(!probe(CLIENT, (uint16_t)(6000 + p)));
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+    fwguard_get_status(&st);
+    KCHECK_EQ(st.version, 3u);
+    KCHECK(st.flags & NET_GUARD_STATUS_OFF);
+    struct fwguard_config config;
+    fwguard_config_get(&config);
+    KCHECK(!config.on);
+    /* On again: a scan blocks again. */
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ON, 0, 0), 0);
+    block_by_scan(CLIENT);
+    KCHECK(fwguard_blocked(CLIENT, NULL, NULL));
+
+    /* The allow-list: adding 203.0.113.0/24 lifts CLIENT's block; a
+     * scan from inside it is never counted; outside it still is. */
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(203, 0, 113, 0), 24), 0);
+    KCHECK(!fwguard_blocked(CLIENT, NULL, NULL));
+    for (uint16_t p = 0; p < 40; p++)
+        KCHECK(!probe(SCANNER, (uint16_t)(6000 + p)));
+    KCHECK(!fwguard_blocked(SCANNER, NULL, NULL));
+    fwguard_get_status(&st);
+    KCHECK_EQ(st.allow_count, 1u);
+    KCHECK_EQ(st.allow[0].address, NET_IPV4(203, 0, 113, 0));
+    KCHECK_EQ(st.allow[0].prefix, 24u);
+    KCHECK(st.allowed >= 40u);
+    block_by_scan(NET_IPV4(198, 51, 100, 90));
+    KCHECK(fwguard_blocked(NET_IPV4(198, 51, 100, 90), NULL, NULL));
+    /* Refused: twice, a /0 (that is "off"), bits past the prefix,
+     * loopback, an unknown op, reserved fields, data with on/off. */
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(203, 0, 113, 0), 24), -EEXIST);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, 0, 0), -EINVAL);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(10, 1, 2, 3), 24), -EINVAL);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(127, 0, 0, 1), 32), -EINVAL);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(10, 1, 2, 3), 33), -EINVAL);
+    KCHECK_EQ(guard_set(9, 0, 0), -EINVAL);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_OFF, NET_IPV4(10, 1, 2, 3), 32), -EINVAL);
+    struct net_guard_change bad;
+    memset(&bad, 0, sizeof bad);
+    bad.op = NET_GUARD_SET_ON;
+    bad.reserved = 1;
+    KCHECK_EQ(firewall_guard_set(&bad), -EINVAL);
+    /* Full at NET_GUARD_ALLOW_MAX. */
+    for (uint32_t i = 1; i < NET_GUARD_ALLOW_MAX; i++)
+        KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(10, 50, i, 0), 24), 0);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, NET_IPV4(10, 51, 0, 0), 16), -ENOSPC);
+    for (uint32_t i = 1; i < NET_GUARD_ALLOW_MAX; i++)
+        KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_REMOVE, NET_IPV4(10, 50, i, 0), 24), 0);
+    /* Taken off: counted again. */
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_REMOVE, NET_IPV4(203, 0, 113, 0), 24), 0);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_REMOVE, NET_IPV4(203, 0, 113, 0), 24), -ENOENT);
+    block_by_scan(SCANNER);
+    KCHECK(fwguard_blocked(SCANNER, NULL, NULL));
+
+    /* Root's only, and never an agent's - checked before the pointer is
+     * touched (0 here: an -EFAULT would mean it was). */
+    struct cred old = cred_set_current(CRED_USER);
+    int64_t as_user = fwguard_syscall(NET_GUARD_SET, 0, 0);
+    cred_set_current(old);
+    KCHECK_EQ(as_user, -EPERM);
+    struct cred agent = CRED_ROOT;
+    agent.agent = 7;                            /* (no agent is root: the last word) */
+    old = cred_set_current(agent);
+    int64_t as_agent = fwguard_syscall(NET_GUARD_SET, 0, 0);
+    cred_set_current(old);
+    KCHECK_EQ(as_agent, -EPERM);
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_SET, 0, 0), -EFAULT);    /* root: it reads */
+    /* A version 2 caller (128 bytes) is told version 2. */
+    KCHECK_EQ(offsetof(struct net_guard_status, flags), (size_t)NET_GUARD_STATUS_SIZE_V1);
+}
+
+KTEST(fwguard_root_switch_and_allow_list)
+{
+    begin();
+    settings_checks(ktest_ctx);
+    fwguard_flush_audit();
+    end();
+    firewall_test_settle(5000);
+}
+
+/* Kept in firewall.conf (version 5): written by the firewall thread, and
+ * read back as at boot. */
+static bool guard_in_file(bool *on, uint32_t address, uint8_t prefix)
+{
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    if (got == NULL)
+        return false;
+    bool found = false;
+    if (firewall_store_read(FIREWALL_STORE_PATH, got) == 0 && got->problems == 0) {
+        *on = got->conf.guard;
+        for (size_t i = 0; i < got->conf.guard_allow_count; i++)
+            found |= got->conf.guard_allow[i].address == address &&
+                     got->conf.guard_allow[i].prefix == prefix;
+    }
+    kfree(got);
+    return found;
+}
+
+KTEST(fwguard_settings_are_kept_in_firewall_conf_across_a_reload)
+{
+    const uint32_t net = NET_IPV4(192, 0, 2, 0);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_ADD, net, 28), 0);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_OFF, 0, 0), 0);
+    firewall_test_settle(5000);
+    bool on = true;
+    KCHECK(guard_in_file(&on, net, 28));
+    KCHECK(!on);
+    /* Forgotten in memory (as after a restart), then the file read again:
+     * back as root left it. */
+    fwguard_test_reset();
+    struct fwguard_config config;
+    fwguard_config_get(&config);
+    KCHECK(config.on && config.allow_count == 0);
+    firewall_test_reload();
+    bool back = false;
+    for (uint32_t waited = 0; waited < 5000 && !back; waited += 10) {
+        fwguard_config_get(&config);
+        back = !config.on && config.allow_count == 1 && config.allow[0].address == net &&
+               config.allow[0].prefix == 28;
+        if (!back)
+            thread_sleep_ms(10);
+    }
+    KCHECK(back);
+    firewall_test_settle(5000);
+    /* Put back: on, the list empty - in the file too. */
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ON, 0, 0), 0);
+    KCHECK_EQ(guard_set(NET_GUARD_SET_ALLOW_REMOVE, net, 28), 0);
+    firewall_test_settle(5000);
+    on = false;
+    KCHECK(!guard_in_file(&on, net, 28));
+    KCHECK(on);
 }
 
 /* ------------------------------------------- audit, list, lifting -- */
@@ -674,7 +830,7 @@ static void audit_checks(struct ktest_context *ktest_ctx)
     KCHECK(!fwguard_refuses(NET_IPV4(203, 0, 113, 100)));
     KCHECK_EQ(fwguard_syscall(NET_GUARD_UNBLOCK, 1ull << 32, 0), -EINVAL);
     KCHECK_EQ(fwguard_syscall(NET_GUARD_STATUS, 0, 8), -EINVAL);
-    KCHECK_EQ(fwguard_syscall(NET_GUARD_LIST + 3, 0, 0), -EINVAL);
+    KCHECK_EQ(fwguard_syscall(NET_GUARD_LAST + 1, 0, 0), -EINVAL);
 }
 
 KTEST(fwguard_audit_records_are_rate_limited_and_blocks_can_be_listed_and_lifted)
