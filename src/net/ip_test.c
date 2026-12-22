@@ -484,6 +484,65 @@ KTEST(ip_reassembly_refuses_a_first_piece_with_options)
     kfree(whole);
 }
 
+/* Refuse datagram `id` by its first piece (with options), at `now`. */
+static bool refuse(uint16_t id, uint64_t now)
+{
+    size_t plength, length;
+    uint8_t *p = fragment_with_options(id, 0, 800, true, &plength);
+    if (p == NULL)
+        return false;
+    uint8_t *whole = ip_reassemble(p, plength, now, &length);
+    kfree(p);
+    kfree(whole);
+    return whole == NULL;
+}
+
+/* K405: the later pieces of a datagram refused for its options are
+ * dropped at once - no slot, no 64 KiB buffer, no 30 s wait - for as long
+ * as they could still have been put together, and the memory for that is
+ * bounded (a fixed table: the refusal that would end first goes). */
+KTEST(ip_reassembly_drops_the_rest_of_a_refused_datagram_at_once)
+{
+    fill();
+    ip_reassembly_flush();
+    struct ip_stats before, after;
+    ip_get_stats(&before);
+    size_t length;
+    uint64_t t0 = now_ms();
+    KCHECK(refuse(50, t0));
+    KCHECK(feed(50, data, 800, 800, true, t0, &length) == NULL);
+    KCHECK(feed(50, data, 1600, 200, false, t0 + 1000, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);      /* (was 1 before K405) */
+    ip_get_stats(&after);
+    KCHECK_EQ(after.reassembly_refused_pieces - before.reassembly_refused_pieces, 2);
+    /* Another datagram from the same peer is not touched. */
+    KCHECK(feed(51, data, 0, 800, true, t0, &length) == NULL);
+    uint8_t *whole = feed(51, data, 800, 200, false, t0, &length);
+    KCHECK(whole != NULL);
+    kfree(whole);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    /* Its time is bounded: after IP_REASSEMBLY_TIMEOUT a piece with that
+     * id is a new datagram again (an id comes round again in time). */
+    KCHECK(feed(50, data, 800, 800, true, t0 + IP_REASSEMBLY_TIMEOUT, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1);
+    ip_reassembly_flush();
+    /* Its memory is bounded: of 9 refused at once, the first is
+     * forgotten for the ninth, the rest are remembered. */
+    for (uint16_t id = 60; id < 69; id++)
+        KCHECK(refuse(id, t0 + (id - 60)));
+    KCHECK(feed(68, data, 800, 200, false, t0 + 10, &length) == NULL);
+    KCHECK(feed(61, data, 800, 200, false, t0 + 10, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    KCHECK(feed(60, data, 800, 200, false, t0 + 10, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1);
+    /* A clock that went back never keeps a refusal longer than its time. */
+    ip_reassembly_flush();
+    KCHECK(refuse(70, t0 + 100000));
+    KCHECK(feed(70, data, 800, 200, false, t0, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1);
+    ip_reassembly_flush();
+}
+
 KTEST(ip_reassembles_a_64k_datagram_last_piece_first)
 {
     ip_reassembly_flush();

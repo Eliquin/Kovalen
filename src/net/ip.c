@@ -704,7 +704,28 @@ void ip_get_stats(struct ip_stats *out)
  * the way up. Nothing Kovalen speaks needs options on a fragmented
  * datagram (RFC 7126 recommends dropping most of them anyway), so
  * refusing it is honest and costs nothing real.
+ *
+ * REFUSED DATAGRAMS (K405). The pieces of a refused datagram that come
+ * after its first piece would otherwise start a new slot each and hold a
+ * 64 KiB buffer until the 30 s timeout - and push a real datagram's slot
+ * out. So a refused datagram is remembered: its source, destination, id
+ * and protocol, in a small fixed table (REFUSED_MAX entries, the oldest
+ * replaced), for IP_REASSEMBLY_TIMEOUT - as long as its pieces could
+ * still be put together. A piece of one is dropped at once, no memory
+ * spent (counted as reassembly_refused_pieces). Bounded both ways: a
+ * flood of refused first pieces only replaces entries, and a spoofed one
+ * can only make pieces of that same (source, id) be dropped - which a
+ * spoofed overlapping piece can already do (RFC 5722).
  */
+#define REFUSED_MAX 8
+
+struct refused {
+    uint64_t until_ms;                          /* 0: a free entry        */
+    uint32_t source, destination;
+    uint16_t id;
+    uint8_t  protocol;
+};
+static struct refused refused[REFUSED_MAX];     /* under reassembly_lock */
 #define BLOCKS  (65536 / 8)                     /* 8-byte blocks in 64 KiB */
 
 struct reassembly {
@@ -749,6 +770,69 @@ static struct reassembly *slot_find(const uint8_t *ip)
             return r;
     }
     return NULL;
+}
+
+static bool refused_matches(const struct refused *f, const uint8_t *ip)
+{
+    return f->source == be32(ip + 12) && f->destination == be32(ip + 16) &&
+           f->id == be16(ip + 4) && f->protocol == ip[9];
+}
+
+/* Is entry `f` in force at `now_ms`? Not if its time is up, nor if it
+ * would last longer than it ever could (a clock that went back). */
+static bool refused_live(const struct refused *f, uint64_t now_ms)
+{
+    return f->until_ms > now_ms && f->until_ms - now_ms <= IP_REASSEMBLY_TIMEOUT;
+}
+
+/* Lock held: remember that the datagram `ip` is a piece of was refused,
+ * until now + IP_REASSEMBLY_TIMEOUT: its own entry again if it has one,
+ * else a free one, else the one that would end first. */
+static void refused_remember(const uint8_t *ip, uint64_t now_ms)
+{
+    struct refused *pick = NULL;
+    bool pick_live = false;
+    for (size_t i = 0; i < REFUSED_MAX; i++) {
+        struct refused *f = &refused[i];
+        bool live = refused_live(f, now_ms);
+        if (live && refused_matches(f, ip)) {
+            pick = f;
+            break;
+        }
+        if (!live) {
+            if (pick == NULL || pick_live) {
+                pick = f;
+                pick_live = false;
+            }
+        } else if (pick == NULL || (pick_live && f->until_ms < pick->until_ms)) {
+            pick = f;
+            pick_live = true;
+        }
+    }
+    pick->until_ms = now_ms + IP_REASSEMBLY_TIMEOUT;
+    pick->source = be32(ip + 12);
+    pick->destination = be32(ip + 16);
+    pick->id = be16(ip + 4);
+    pick->protocol = ip[9];
+}
+
+/* Lock held: is `ip` a piece of a datagram refused lately? An entry whose
+ * time is up (or "began" after now: never trust a clock going back) is
+ * forgotten here too. */
+static bool refused_piece(const uint8_t *ip, uint64_t now_ms)
+{
+    for (size_t i = 0; i < REFUSED_MAX; i++) {
+        struct refused *f = &refused[i];
+        if (f->until_ms == 0)
+            continue;
+        if (!refused_live(f, now_ms)) {
+            memset(f, 0, sizeof *f);
+            continue;
+        }
+        if (refused_matches(f, ip))
+            return true;
+    }
+    return false;
 }
 
 /* Lock held: a slot for a new datagram, with `buffer` (allocated by the
@@ -855,6 +939,7 @@ uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t
         uint64_t flags = spin_lock_irqsave(&reassembly_lock);
         struct reassembly *r = slot_find(ip);
         uint8_t *dropped = r != NULL ? slot_clear(r) : NULL;
+        refused_remember(ip, now_ms);           /* its later pieces too */
         spin_unlock_irqrestore(&reassembly_lock, flags);
         if (dropped != NULL)
             COUNT(reassembly_failed);
@@ -865,6 +950,14 @@ uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t
     uint8_t *spare = NULL, *evicted = NULL, *dropped = NULL, *whole = NULL;
     uint64_t flags = spin_lock_irqsave(&reassembly_lock);
     struct reassembly *r = slot_find(ip);
+    if (r == NULL && refused_piece(ip, now_ms)) {
+        /* A piece of a datagram already refused (K405): no slot, no
+         * buffer, no 30 s wait. (A slot for it can't exist: the refusal
+         * emptied it, and none is started while it is remembered.) */
+        spin_unlock_irqrestore(&reassembly_lock, flags);
+        COUNT(reassembly_refused_pieces);
+        return NULL;
+    }
     if (r == NULL) {
         /* A new datagram: its buffer is allocated without the lock, then
          * looked for again (another processor may have started it). */
@@ -943,6 +1036,7 @@ void ip_reassembly_flush(void)
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
         if (slots[i].used)
             buffers[i] = slot_clear(&slots[i]);
+    memset(refused, 0, sizeof refused);         /* (K405) */
     spin_unlock_irqrestore(&reassembly_lock, flags);
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++)
         kfree(buffers[i]);

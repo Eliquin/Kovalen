@@ -119,6 +119,7 @@ struct ip_stats {
              loopback, loopback_dropped;
     uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
     uint64_t reassembly_options;        /* first pieces with options refused */
+    uint64_t reassembly_refused_pieces; /* later pieces of those, dropped at once (K405) */
 };
 void ip_get_stats(struct ip_stats *out);
 
