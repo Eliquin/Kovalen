@@ -2360,3 +2360,114 @@ int kui_element_close(kui_ui *ui)
     close_how(ui, ui->element_how[--ui->element_depth]);
     return 0;
 }
+
+/* ---------------------------------------------- the inspector (TK8c) -- */
+
+void kui_set_inspect(kui_ui *ui, bool on)
+{
+    if (ui != NULL)
+        ui->inspect = on;
+}
+
+bool kui_inspect_allowed(const kui_ui *ui)
+{
+    return ui != NULL && ui->inspect;
+}
+
+/* A text of the last frame ([at, at + length) of its text) as a string:
+ * copied into buf, cut at a whole byte count with "..." when longer. */
+static const char *frame_string(const kui_ui *ui, uint32_t at, uint32_t length, char *buf,
+                                size_t size)
+{
+    if (length == 0 || at > ui->text_used || length > ui->text_used - at)
+        return "";
+    size_t n = length < size - 1 ? length : size - 4;
+    memcpy(buf, ui->text + at, n);
+    if (n < length)
+        memcpy(buf + n, "...", 4);
+    else
+        buf[n] = '\0';
+    return buf;
+}
+
+int kui_inspect(const kui_ui *ui, kui_id id, char **out, size_t *length)
+{
+    if (ui == NULL || out == NULL)
+        return -EINVAL;
+    *out = NULL;
+    if (!ui->inspect)
+        return -EACCES;
+    int32_t i = kui__node_of(ui, id);
+    if (i < 0)
+        return -ENOENT;
+    const struct kui_node *n = &ui->nodes[i];
+    uint32_t count = 0;
+    const struct kui_cat_element *cat = kui_catalog(&count), *e = NULL;
+    for (uint32_t k = 0; k < count && e == NULL; k++)
+        if (cat[k].kind == n->kind)
+            e = &cat[k];
+    struct out o = { 0 };
+    putf(&o, "kui-inspect 1\nelement %s\nid %016llx\n", e != NULL ? e->name : "?",
+         (unsigned long long)n->id);
+    struct gfx_rect r;
+    if (kui_rect_of(ui, id, &r))
+        putf(&o, "rect %d %d %d %d\n", (int)r.x, (int)r.y, (int)r.w, (int)r.h);
+    putf(&o, "focused %s\n", kui_focused(ui) == id ? "yes" : "no");
+    if (n->class_count > 0) {
+        puts_(&o, "classes");
+        for (uint32_t c = 0; c < n->class_count && c < KUI_ELEMENT_CLASSES; c++)
+            if (n->classes[c] < ui->class_count)
+                putf(&o, " %s", ui->classes[n->classes[c]].name);
+        puts_(&o, "\n");
+    }
+    if (e != NULL) {
+        /* the properties the element has, as a layout file writes them; the
+         * strings come from the frame. A password box's text is never
+         * given out (TOOLKIT.md section 9). */
+        char text[1024], name[1024], place[1024], tip[1024], detail[1024];
+        const char *strs[KUI__P_TOTAL];
+        for (uint32_t k = 0; k < KUI__P_TOTAL; k++)
+            strs[k] = "";
+        size_t name_len = 0;
+        const char *nm = kui__name(ui, n, &name_len);
+        strs[KUI__P_TEXT] = n->kind == KUI_PASSWORD ? "(hidden)"
+                            : frame_string(ui, n->text, n->text_len, text, sizeof text);
+        strs[KUI__P_NAME] = nm != NULL ? frame_string(ui, (uint32_t)(nm - ui->text),
+                                                      (uint32_t)name_len, name, sizeof name) : "";
+        strs[KUI__P_PLACEHOLDER] = frame_string(ui, n->placeholder, n->placeholder_len, place,
+                                                sizeof place);
+        strs[KUI__P_TOOLTIP] = frame_string(ui, n->tooltip, n->tooltip_len, tip, sizeof tip);
+        strs[KUI__P_DETAIL] = frame_string(ui, n->detail, n->detail_len, detail, sizeof detail);
+        struct lnode ln = { 0 };
+        ln.p = n->p;
+        ln.open = n->p.checked;
+        const struct kui_cat_prop *props = kui_catalog_props(NULL);
+        for (uint32_t k = 0; k < KUI__P_TOTAL; k++) {
+            if (!(e->props & KUI__BIT(k)))
+                continue;
+            uint8_t type = props[k].type;
+            if (type == KUI_CAT_NAME)
+                continue;               /* key, msg, template, anchor: not kept */
+            if ((type == KUI_CAT_TEXT && strs[k][0] == '\0') ||
+                (type == KUI_CAT_SHORTCUT && n->p.shortcut == 0) ||
+                (k == KUI__P_FONT && n->p.font == 0))
+                continue;               /* not given: the look's own */
+            if (k == KUI__P_SOURCE || k == KUI__P_PART || k == KUI__P_BIND ||
+                k == KUI__P_FILL || k == KUI__P_SHOW || k == KUI__P_STATUS)
+                continue;               /* a template part's or a file's own */
+            putf(&o, "%s = ", props[k].name);
+            put_value(&o, &ln, e, k, strs);
+            puts_(&o, "\n");
+        }
+        if (n->p.msg != 0)
+            putf(&o, "msg %u\n", n->p.msg);
+    }
+    if (o.failed) {
+        free(o.buf);
+        return -ENOMEM;
+    }
+    *out = o.buf;
+    if (length != NULL)
+        *length = o.length;
+    return 0;
+}

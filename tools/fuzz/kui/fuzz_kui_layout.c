@@ -148,6 +148,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         abort();
     }
     describe(l, data, size);
+    /* TK8c: previewed without an app - a sample for every name, slots as
+     * placeholders - it draws or is refused cleanly, never faults */
+    {
+        static uint32_t pixels[96 * 64];
+        struct gfx_surface s;
+        static const struct kui_preview_sample samples[] = {
+            { "count", "3" }, { "nothing", "true" }, { "name", "x" }, { "on", "false" },
+        };
+        char missing[128];
+        struct kui_preview p = { .size = sizeof p, .samples = samples, .sample_count = 4,
+                                 .scale = size % 2 ? 150 : 100, .missing = missing,
+                                 .missing_size = sizeof missing };
+        if (gfx_surface_init(&s, pixels, 96, 64, 96)) {
+            int pr = kui_layout_preview(l, &p, &s);
+            if (pr > 0 || memchr(missing, 0, sizeof missing) == NULL)
+                abort();
+        }
+    }
     free(one);
     free(two);
     kui_layout_free(l2);

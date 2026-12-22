@@ -702,6 +702,30 @@ hold alone, checking that what it sends is listed (it found four old
 one-line descriptions that were wrong: a tab and a nav send 1, a menu
 title 1 or 0, a header the direction).
 
+**As built (TK8c): the preview and the inspector.**
+`kui_layout_preview` draws a layout file headless, in a theme, at a
+scale, into a surface of any size, **without running the app's code**:
+there is no app - bound values come from the designer's samples (or stay
+the file's own, and their names are reported as missing), messages go
+nowhere, and every `<slot>` is drawn as a placeholder reading
+"slot NAME". The file is installed into the preview's own ui, so one
+file can be previewed any number of times. The host tests check that the
+counter's file previewed with the C counter's values draws exactly the C
+counter's pixels, and the layout fuzzer previews every file it takes.
+`build/host/kui-preview FILE.xml OUT.bmp [--light] [--scale N]
+[--size WxH] [--set NAME=VALUE]...` (`make kui-preview`) is the
+designer's preview on the build machine until the IDE has its own.
+
+`kui_inspect(ui, id)` gives one element of the last frame as versioned
+text ("kui-inspect 1": the element, its id, rectangle, focus, classes,
+then each property the catalogue gives it, written as a layout file
+writes it, and its message number). It is **off** unless
+`kui_set_inspect` turns it on - the program's switch, which no
+`kui_act*` call can reach - and a password box's text is "(hidden)".
+Not yet: the person's own switch for installed apps and the way for an
+IDE to read another program's window (through the desktop, like the
+agent transport): K530.
+
 Layout files are XML, as the owner chose (XAML's way; the other options
 were a block format and an indented one):
 

@@ -1301,6 +1301,31 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size);
 
 /* ------------------------------------------------------ looking back -- */
 
+/* THE INSPECTOR (TK8c; TOOLKIT.md section 6c): a developer's view of one
+ * element of the last frame, like a web browser's developer tools. Off
+ * unless the program (or the platform, for the person) turns it on:
+ * kui_set_inspect. No kui_act* call can turn it on. kui_inspect gives a
+ * versioned text, one fact a line:
+ *
+ *     kui-inspect 1
+ *     element button
+ *     id 3f2a...
+ *     rect 12 8 96 32
+ *     focused no
+ *     classes danger
+ *     text = Delete
+ *     variant = danger
+ *     ...                  (every property the catalogue gives the element,
+ *                           as a layout file writes it)
+ *     msg 5
+ *
+ * A text property is left out when empty; key, template and anchor are
+ * not kept by a frame. A password box's text is "(hidden)". 0 and *out
+ * (malloc'd, NUL-ended; free it), -EACCES (off), -ENOENT (no such
+ * element), -ENOMEM. */
+void kui_set_inspect(kui_ui *ui, bool on);
+bool kui_inspect_allowed(const kui_ui *ui);
+int  kui_inspect(const kui_ui *ui, kui_id id, char **out, size_t *length);
 /* The id an element with `key` under `parent` has (0 parent: the root). */
 kui_id kui_child_id(kui_id parent, uint64_t key);
 /* The rectangle (pixels) of element `id` in the last frame; false if none. */
@@ -1786,6 +1811,33 @@ int  kui_layout_install(kui_ui *ui, kui_layout *layout);
  * element sends nothing, the value is the file's or empty, the built-in
  * look is used), -EINVAL (no binding where the file needs one). */
 int  kui_layout_view(kui_ui *ui, const kui_layout *layout, const struct kui_layout_binding *b);
+
+/* THE PREVIEW (TK8c; TOOLKIT.md section 6c): a layout file drawn headless
+ * without its app, as a designer shows it - in a theme, at a scale, into
+ * a surface of any size. It never runs an app's code: "{name}" values
+ * come from the samples (text as given; a number or true/false property
+ * takes "12", "true", "false"), or stay the file's own when there is no
+ * sample; messages go nowhere; each <slot> is drawn as a placeholder
+ * reading "slot NAME". The names with no sample (or a sample that isn't
+ * a number where one is needed) are put in `missing`, space-separated
+ * (at most 16; NULL: not wanted). 0, or -EINVAL (bad options; scale
+ * outside 50-400), -ENOMEM, kui_layout_install's error (the file is
+ * installed into the preview's own ui, so any number of previews of one
+ * file can be drawn), kui_end's. */
+struct kui_preview_sample {
+    const char *name;                   /* "count"                            */
+    const char *value;                  /* "3"                                */
+};
+struct kui_preview {
+    uint32_t size;                      /* sizeof(struct kui_preview)         */
+    const struct kui_theme *theme;      /* NULL: the built-in dark theme      */
+    uint32_t scale;                     /* percent; 0: 100                    */
+    const struct kui_preview_sample *samples;
+    uint32_t sample_count;
+    char    *missing;                   /* out; NULL: not wanted              */
+    size_t   missing_size;
+};
+int  kui_layout_preview(kui_layout *layout, const struct kui_preview *p, struct gfx_surface *s);
 
 /* ---------------------------------------------- elements by name (TK6) --
  * What a language binding uses (Lua's kui-lua; C# later): one element of

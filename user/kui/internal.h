@@ -220,6 +220,7 @@ struct kui_ui {
     const char *refusal;
     kui_agent_watch_fn agent_watch;
     void    *agent_watch_user;
+    bool     inspect;                   /* kui_inspect allowed (TK8c)         */
 };
 
 /* core.c */

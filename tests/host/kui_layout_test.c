@@ -435,6 +435,115 @@ static void test_counter(const struct kui_theme *dark)
     kui_layout_free(layout);
 }
 
+/* -------------------------------------- the preview and inspector -- */
+
+/* TK8c: the counter's file previewed without its app - samples for its
+ * bound values - draws the C counter's pixels exactly; what has no
+ * sample is named; a slot is a placeholder; bad options are refused. */
+static void test_preview(const struct kui_theme *dark)
+{
+    kui_layout *layout = NULL;
+    struct kui_layout_error e;
+    CHECK(kui_layout_load(counter_layout_xml, sizeof counter_layout_xml - 1, &layout, &e) == 0,
+          "the counter's file");
+    if (layout == NULL)
+        return;
+    struct counter s = { .count = 7 };
+    kui_ui *a = new_ui();
+    kui_set_theme(a, dark);
+    kui_set_scale(a, 150);
+    kui_begin(a, 400, 300);
+    counter_view(a, &s, NULL);
+    CHECK(kui_end(a) == 0, "C view");
+    struct canvas ca, cb;
+    canvas_init(&ca, 400, 300);
+    canvas_init(&cb, 400, 300);
+    kui_paint(a, &ca.s, true);
+    static const struct kui_preview_sample samples[] = {
+        { "count", "7" }, { "nothing", "false" }, { "counting", "false" },
+    };
+    char missing[256] = "x";
+    struct kui_preview p = { .size = sizeof p, .theme = dark, .scale = 150, .samples = samples,
+                             .sample_count = 3, .missing = missing,
+                             .missing_size = sizeof missing };
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0, "the preview");
+    CHECK(memcmp(ca.pixels, cb.pixels, 400 * 300 * 4) == 0,
+          "the preview draws other pixels than the C counter");
+    CHECK(missing[0] == '\0', "nothing missing: %s", missing);
+    /* the same file previewed twice more: it installs into each preview */
+    p.sample_count = 1;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0, "a second preview");
+    CHECK(strcmp(missing, "nothing counting") == 0, "missing: %s", missing);
+    struct kui_preview_sample bad = { "count", "seven" };
+    p.samples = &bad;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0 && strstr(missing, "nothing") != NULL,
+          "a text sample stays text: %s", missing);
+    p.scale = 20;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == -EINVAL, "a scale of 20%%");
+    p.scale = 100;
+    p.size = 4;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == -EINVAL, "an old size");
+    CHECK(kui_layout_preview(NULL, &p, &cb.s) == -EINVAL, "no file");
+    kui_layout_free(layout);
+
+    /* a slot: never the program's code, a placeholder with its name */
+    static const char slotted[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <column key=\"top\" width=\"*\" height=\"*\">\n"
+        "    <slot key=\"rows\"/>\n"
+        "  </column>\n"
+        "</kui-layout>\n";
+    CHECK(kui_layout_load(slotted, sizeof slotted - 1, &layout, &e) == 0,
+          "the slotted file: line %u: %s", e.line, e.message);
+    if (layout != NULL) {
+        struct kui_preview q = { .size = sizeof q };
+        CHECK(kui_layout_preview(layout, &q, &cb.s) == 0, "a slot's preview");
+        bool marked = false;            /* the placeholder's frame is drawn */
+        for (size_t i = 0; i < 400 * 300 && !marked; i++)
+            marked = cb.pixels[i] != cb.pixels[0];
+        CHECK(marked, "the slot's placeholder is drawn");
+        kui_layout_free(layout);
+    }
+    free(ca.pixels);
+    free(cb.pixels);
+
+    /* the inspector: off unless allowed; then one element's facts */
+    kui_id add = EXAMPLE_ID("counter", "buttons", "add");
+    char *text = NULL;
+    size_t length = 0;
+    CHECK(!kui_inspect_allowed(a) && kui_inspect(a, add, &text, &length) == -EACCES && text == NULL,
+          "the inspector is off");
+    kui_set_inspect(a, true);
+    CHECK(kui_inspect(a, add, &text, &length) == 0 && text != NULL, "inspect Add one");
+    if (text != NULL) {
+        CHECK(strncmp(text, "kui-inspect 1\nelement button\n", 29) == 0 &&
+              strstr(text, "\nfont = ") == NULL &&
+              strstr(text, "\ntext = Add one\n") != NULL &&
+              strstr(text, "\nvariant = primary\n") != NULL &&
+              strstr(text, "\nrect ") != NULL && strstr(text, "\nmsg ") != NULL &&
+              strlen(text) == length, "the inspector's text:\n%s", text);
+        free(text);
+    }
+    CHECK(kui_inspect(a, 12345, &text, &length) == -ENOENT, "no such element");
+    kui_destroy(a);
+
+    /* a password box's text never comes out */
+    kui_ui *pw = new_ui();
+    kui_set_inspect(pw, true);
+    kui_begin(pw, 300, 100);
+    kui_password(pw, "hunter2", KUI_KEY("pw"), .msg = 1, .name = "Password");
+    CHECK(kui_end(pw) == 0, "password frame");
+    CHECK(kui_inspect(pw, kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("pw")),
+                      &text, &length) == 0 && text != NULL, "inspect a password box");
+    if (text != NULL) {
+        CHECK(strstr(text, "hunter2") == NULL && strstr(text, "(hidden)") != NULL,
+              "the password came out:\n%s", text);
+        free(text);
+    }
+    kui_destroy(pw);
+}
+
 /* ------------------------------------------- elements by name (TK6) -- */
 
 /* The counter described with kui_element, as a binding does it. */
@@ -1503,6 +1612,7 @@ int main(int argc, char **argv)
         return 2;
     test_catalogue(argv[3]);
     test_counter(&dark);
+    test_preview(&dark);
     test_elements(&dark);
     test_builtin_templates();
     test_every(&dark);

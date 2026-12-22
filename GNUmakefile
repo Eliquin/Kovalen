@@ -1277,6 +1277,21 @@ build/host/kuilua_test: tests/host/kuilua_test.c user/musl/kuilua/binding.c user
 	    tests/host/kuilua_test.c user/musl/kuilua/binding.c \
 	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
 	    $(KUILUA_HOST_LUA_DIR)/liblua.a -lm -pthread -o $@
+# The designer's preview (TK8c; tools/kui_preview.c): a layout file drawn
+# without its app into a BMP, `build/host/kui-preview FILE OUT.bmp ...`
+# from the top folder. The host check draws the counter's file with it.
+build/host/kui-preview: tools/kui_preview.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                        $(wildcard user/kui/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    tools/kui_preview.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    -lm -pthread -o $@
+.PHONY: kui-preview
+kui-preview: build/host/kui-preview
+kui-host-test: build/host/kui-preview
+
 # The Contacts sample app (apps/contacts, TK8b): its own self-test on the
 # build machine with the sanitizers (tests/host/contacts_test.c), the
 # pictures' hashes the same as on Kovalen.
