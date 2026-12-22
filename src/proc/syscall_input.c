@@ -34,6 +34,12 @@
  * keyboard (input_may_configure; abi/input.h). Anyone may read them.
  * The values are checked by the hub (input_config_valid), which also
  * limits how often the key repeat changes (-EAGAIN).
+ *
+ * WHY (K436)
+ * The calls return only an error number; INPUT_CONFIG_EXPLAIN answers
+ * which rule refused, as a stable number (INPUT_REASON_*) and in words,
+ * from the same two checks the calls make (input_open_check,
+ * input_may_configure), so the explanation can't drift from the rule.
  */
 #include "proc/syscall_input.h"
 #include "proc/process.h"
@@ -94,31 +100,62 @@ static const struct kobject_ops input_handle_ops = {
     .poll_key = input_handle_poll_key,
 };
 
-int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, const char **why)
+/* The words for each INPUT_REASON_* (abi/input.h). One table, so the
+ * number a program switches on and the text a person reads can never
+ * disagree (K436). Each fits INPUT_EXPLAIN_TEXT_MAX with its '\0'. */
+static const char *const reason_texts[] = {
+    [INPUT_REASON_ALLOWED] =
+        "allowed: no rule refuses it now",
+    [INPUT_REASON_NOT_FOREGROUND] =
+        "not the foreground program: only the program the person is looking at "
+        "(or one it started) may take or change the keyboard and mouse",
+    [INPUT_REASON_BARRED] =
+        "the person took the keyboard back from this program (Ctrl+Alt+Backspace); "
+        "it may take it again once the foreground has been handed over",
+    [INPUT_REASON_NOT_SECURE_SCREEN] =
+        "only the kernel's secure screen may open the input on top",
+    [INPUT_REASON_TAKEN] =
+        "another program has the input already: one at a time",
+    [INPUT_REASON_SECURE_OR_LOCKED] =
+        "the secure screen or a locked session has the keyboard",
+    [INPUT_REASON_NOBODY_LOGGED_IN] =
+        "nobody is logged in: only root may change the keyboard and mouse",
+    [INPUT_REASON_OTHER_ACCOUNT] =
+        "only the person logged in, or root, may change the keyboard and mouse",
+};
+_Static_assert(sizeof reason_texts / sizeof reason_texts[0] == INPUT_REASON_OTHER_ACCOUNT + 1,
+               "a text for every INPUT_REASON_*");
+
+const char *input_reason_text(uint32_t reason)
 {
-    const char *unused;
-    if (why == NULL)
-        why = &unused;
-    *why = "";
+    if (reason >= sizeof reason_texts / sizeof reason_texts[0])
+        return "unknown reason";
+    return reason_texts[reason];
+}
+
+int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, uint32_t *reason)
+{
+    uint32_t unused;
+    if (reason == NULL)
+        reason = &unused;
+    *reason = INPUT_REASON_ALLOWED;
     int64_t pid = process_pid(p);
     int64_t barred = input_barrier(seen);
     /* The secure screen is not in the foreground (the desktop is, under
      * it): it is let in because the kernel started it as that. */
     if (secure_screen) {
         if (!session_is_secure_screen(pid)) {
-            *why = "only the kernel's secure screen may open the input on top";
+            *reason = INPUT_REASON_NOT_SECURE_SCREEN;
             return -EPERM;
         }
         return 0;
     }
     if (!process_in_foreground(p)) {
-        *why = "not the foreground program: only the program the person is looking at "
-               "may take the keyboard";
+        *reason = INPUT_REASON_NOT_FOREGROUND;
         return -EPERM;
     }
     if (barred != 0 && (pid == barred || process_descends_from(p, barred))) {
-        *why = "the person took the keyboard back from this program (Ctrl+Alt+Backspace); "
-               "it may take it again once the foreground has been handed over";
+        *reason = INPUT_REASON_BARRED;
         return -EPERM;
     }
     return 0;
@@ -225,31 +262,75 @@ INPUT_SYSCALL(sys_input_state)
     return copy_to_user((void *)a1, &state, sizeof state);
 }
 
-int input_may_configure(const struct cred *who, bool foreground, const char **why)
+int input_may_configure(const struct cred *who, bool foreground, uint32_t *reason)
 {
-    const char *unused;
-    if (why == NULL)
-        why = &unused;
-    *why = "";
+    uint32_t unused;
+    if (reason == NULL)
+        reason = &unused;
+    *reason = INPUT_REASON_ALLOWED;
     if (input_secure_or_held()) {
-        *why = "the secure screen or a locked session has the keyboard";
+        *reason = INPUT_REASON_SECURE_OR_LOCKED;
         return -EBUSY;
     }
     if (cred_is_root(who))
         return 0;
     struct cred session;
     if (!session_user(NULL, 0, &session)) {
-        *why = "nobody is logged in: only root may change the keyboard and mouse";
+        *reason = INPUT_REASON_NOBODY_LOGGED_IN;
         return -EPERM;
     }
     if (session.uid != who->uid) {
-        *why = "only the person logged in, or root, may change the keyboard and mouse";
+        *reason = INPUT_REASON_OTHER_ACCOUNT;
         return -EPERM;
     }
     if (!foreground) {
-        *why = "only the foreground program may change the keyboard and mouse";
+        *reason = INPUT_REASON_NOT_FOREGROUND;
         return -EPERM;
     }
+    return 0;
+}
+
+int input_explain_for(struct process *p, struct input_explain *io)
+{
+    if (io->reserved != 0)
+        return -EINVAL;
+    uint32_t reason = INPUT_REASON_ALLOWED;
+    int result;
+    switch (io->question) {
+    case INPUT_EXPLAIN_OPEN:
+    case INPUT_EXPLAIN_OPEN_SECURE: {
+        bool on_top = io->question == INPUT_EXPLAIN_OPEN_SECURE;
+        result = input_open_check(p, on_top, NULL, &reason);
+        if (result == 0) {
+            /* The rules let it in; the grab can still find the place
+             * taken, as sys_input_open's would (input_grab_unbarred /
+             * input_grab_secure: one grabber, one secure screen). */
+            struct input_owner owner;
+            input_get_owner(&owner, false);
+            uint32_t taken = on_top ? INPUT_OWNER_SECURE : INPUT_OWNER_GRAB;
+            if (owner.flags & taken) {
+                result = -EBUSY;
+                reason = INPUT_REASON_TAKEN;
+            }
+        }
+        break;
+    }
+    case INPUT_EXPLAIN_CONFIGURE: {
+        struct cred who = process_cred(p);
+        result = input_may_configure(&who, process_in_foreground(p), &reason);
+        break;
+    }
+    default:
+        return -EINVAL;
+    }
+    uint32_t question = io->question;
+    memset(io, 0, sizeof *io);
+    io->version = INPUT_EXPLAIN_VERSION;
+    io->size = sizeof *io;
+    io->question = question;
+    io->result = result;
+    io->reason = reason;
+    strlcpy(io->text, input_reason_text(reason), sizeof io->text);
     return 0;
 }
 
@@ -284,6 +365,17 @@ INPUT_SYSCALL(sys_input_config)
                      (session_user(NULL, 0, &session) && session.uid == me.uid);
         input_get_owner(&owner, names);
         return copy_to_user((void *)a2, &owner, sizeof owner) < 0 ? -EFAULT : 0;
+    }
+    case INPUT_CONFIG_EXPLAIN: {
+        /* Which rule refuses this program (K436, abi/input.h): asked
+         * after a refusal, answered by the same checks the calls make. */
+        struct input_explain io;
+        if (copy_from_user(&io, (const void *)a2, sizeof io) < 0)
+            return -EFAULT;
+        int err = input_explain_for(process_current(), &io);
+        if (err < 0)
+            return err;
+        return copy_to_user((void *)a2, &io, sizeof io) < 0 ? -EFAULT : 0;
     }
     case INPUT_CONFIG_SET_LAYOUT: {
         char name[INPUT_LAYOUT_NAME_MAX];

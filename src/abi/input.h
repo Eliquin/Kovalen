@@ -226,6 +226,8 @@ struct input_owner {
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_SET_LAYOUT, const char *name)       -> 0
  *   SYS_INPUT_CONFIG(INPUT_CONFIG_GET_OWNER, struct input_owner *out) -> 0
  *                  who has the keyboard (above); anyone
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_EXPLAIN, struct input_explain *io)  -> 0
+ *                  which rule refuses this program a call (below); anyone
  *
  *   pointer_speed  per cent, INPUT_SPEED_MIN..INPUT_SPEED_MAX: a relative
  *                  mouse's (PS/2) movements are multiplied by it (with
@@ -262,6 +264,7 @@ struct input_owner {
  *             locked: nothing about the keys changes under a password
  *   -EPERM    not root, and not the foreground program of the person
  *             logged in (or nobody is logged in)
+ *   (INPUT_CONFIG_EXPLAIN says which of the -EBUSY / -EPERM rules it was)
  *   -EAGAIN   the key repeat was changed too often: a PS/2 keyboard
  *             loses the keys typed while it is told (0xF3), so a change
  *             of the repeat is allowed INPUT_REPEAT_CHANGE_BURST times at
@@ -276,6 +279,7 @@ struct input_owner {
 #define INPUT_CONFIG_SET            1u
 #define INPUT_CONFIG_SET_LAYOUT     2u
 #define INPUT_CONFIG_GET_OWNER      3u    /* struct input_owner *out (G8b) */
+#define INPUT_CONFIG_EXPLAIN        4u    /* struct input_explain *io (K436) */
 
 #define INPUT_SPEED_MIN             25u     /* per cent                    */
 #define INPUT_SPEED_DEFAULT         100u
@@ -301,5 +305,67 @@ struct input_config {
 };
 _Static_assert(sizeof(struct input_config) == 16, "struct input_config is ABI");
 _Static_assert(sizeof(struct input_owner) == 104, "struct input_owner is ABI");
+
+/*
+ * WHY A CALL IS REFUSED (K436; docs/AI.md 3.1: a refusal says which rule
+ * decided). SYS_INPUT_OPEN and SYS_INPUT_CONFIG's SET and SET_LAYOUT
+ * return only an error number; the rule behind it is asked for with
+ *
+ *   SYS_INPUT_CONFIG(INPUT_CONFIG_EXPLAIN, struct input_explain *io) -> 0
+ *
+ * as `firewall explain` asks NET_FW_EXPLAIN. The program fills in
+ * `question` (and 0 in `reserved`); the kernel answers for THE CALLING
+ * PROGRAM, as it is now, by the very checks the call itself makes:
+ * `result` is what the call would return from its permission rules (0
+ * or -EPERM / -EBUSY), `reason` the rule that decided (INPUT_REASON_*,
+ * a number programs may switch on: they never change meaning, new ones
+ * are only added), `text` the same in words for a person ('\0'-ended).
+ * Anyone may ask; it says nothing about other programs that the owner
+ * record (INPUT_CONFIG_GET_OWNER) doesn't already say. An answer is a
+ * moment: the person can hand the foreground over right after it.
+ *
+ * What it does not explain: errors about the call's own values (-EINVAL,
+ * -EFAULT, -ENOENT for an unknown layout, -EAGAIN for the key repeat's
+ * rate limit, above) - the error number is the whole reason there. An
+ * agent gets -EACCES for every input call from the agent gate before
+ * any of these rules (docs/AGENTS.md: the refusal is in its action log,
+ * with the reason).
+ *
+ * Errors: -EINVAL an unknown question or reserved not 0; -EFAULT.
+ */
+#define INPUT_EXPLAIN_VERSION       1u
+#define INPUT_EXPLAIN_OPEN          1u  /* SYS_INPUT_OPEN(0)                */
+#define INPUT_EXPLAIN_OPEN_SECURE   2u  /* SYS_INPUT_OPEN(INPUT_OPEN_SECURE)*/
+#define INPUT_EXPLAIN_CONFIGURE     3u  /* INPUT_CONFIG_SET / _SET_LAYOUT   */
+
+#define INPUT_REASON_ALLOWED        0u  /* no rule refuses it now           */
+#define INPUT_REASON_NOT_FOREGROUND 1u  /* -EPERM: not the program the person
+                                           is looking at (nor started by it) */
+#define INPUT_REASON_BARRED         2u  /* -EPERM: Ctrl+Alt+Backspace took the
+                                           input from it or a program it
+                                           descends from (barred_pid)       */
+#define INPUT_REASON_NOT_SECURE_SCREEN 3u /* -EPERM: INPUT_OPEN_SECURE is the
+                                           kernel's secure screen's only    */
+#define INPUT_REASON_TAKEN          4u  /* -EBUSY: a program has the input
+                                           already (one at a time); for
+                                           OPEN_SECURE: a secure screen     */
+#define INPUT_REASON_SECURE_OR_LOCKED 5u /* -EBUSY: the secure screen or a
+                                           locked session has the keyboard  */
+#define INPUT_REASON_NOBODY_LOGGED_IN 6u /* -EPERM: nobody is logged in: root
+                                           only                             */
+#define INPUT_REASON_OTHER_ACCOUNT  7u  /* -EPERM: neither root nor the
+                                           person logged in                 */
+#define INPUT_EXPLAIN_TEXT_MAX      160u
+
+struct input_explain {
+    uint32_t version;           /* out: INPUT_EXPLAIN_VERSION               */
+    uint32_t size;              /* out: sizeof(struct input_explain)        */
+    uint32_t question;          /* in:  INPUT_EXPLAIN_*                     */
+    uint32_t reserved;          /* in:  0                                   */
+    int32_t  result;            /* out: 0 or the call's -errno              */
+    uint32_t reason;            /* out: INPUT_REASON_*                      */
+    char     text[INPUT_EXPLAIN_TEXT_MAX];  /* out: the reason in words     */
+};
+_Static_assert(sizeof(struct input_explain) == 184, "struct input_explain is ABI");
 
 #endif

@@ -7,6 +7,7 @@
  *
  *   input_ctrl_alt_backspace_bars_the_program_until_a_hand_over
  *                                      the game case and the desktop case
+ *   input_explain_names_the_rule_that_refuses    INPUT_CONFIG_EXPLAIN (K436)
  *   input_new_owner_starts_clean       dead keys forgotten, held keys hidden
  *   input_readers_woken_once_per_burst_never_asleep_with_events
  *   input_owner_record_says_who_has_the_keyboard
@@ -26,6 +27,7 @@
 #include "proc/process.h"
 #include "proc/syscall_input.h"
 #include "proc/cred.h"
+#include "session/session.h"
 #include "sched/poll.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
@@ -62,9 +64,24 @@ struct barrier_fixture {
     struct input_event *ev;
 };
 
+/* INPUT_CONFIG_EXPLAIN's answer for program `p` (K436): the result, and
+ * the rule; the text is the rule's own. */
+static int explain(struct process *p, uint32_t question, uint32_t *reason)
+{
+    struct input_explain io = { .question = question };
+    int err = input_explain_for(p, &io);
+    if (err < 0)
+        return err;
+    *reason = io.reason;
+    if (io.version != INPUT_EXPLAIN_VERSION || io.size != sizeof io ||
+        strcmp(io.text, input_reason_text(io.reason)) != 0)
+        return -EPROTO;                 /* a malformed answer fails the test */
+    return io.result;
+}
+
 static void barrier_body(struct ktest_context *ktest_ctx, struct barrier_fixture *f)
 {
-    const char *why;
+    uint32_t why;
     uint64_t seen;
     int64_t a = process_pid(f->a), b = process_pid(f->b);
 
@@ -85,8 +102,15 @@ static void barrier_body(struct ktest_context *ktest_ctx, struct barrier_fixture
 
     /* Neither it nor its child can take the input straight back. */
     KCHECK_EQ(input_open_check(f->a, false, &seen, &why), -EPERM);
-    KCHECK(strstr(why, "Ctrl+Alt+Backspace") != NULL);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
+    KCHECK(strstr(input_reason_text(why), "Ctrl+Alt+Backspace") != NULL);
     KCHECK_EQ(input_open_check(f->b, false, &seen, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
+    /* ... and INPUT_CONFIG_EXPLAIN says so, for each (K436). */
+    KCHECK_EQ(explain(f->a, INPUT_EXPLAIN_OPEN, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
+    KCHECK_EQ(explain(f->b, INPUT_EXPLAIN_OPEN, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_BARRED);
 
     /* Backspace still held: its repeats are nobody's (L2), so the
      * console gets no Alt+Backspace. */
@@ -127,8 +151,13 @@ static void barrier_body(struct ktest_context *ktest_ctx, struct barrier_fixture
 
     /* Handed over again: it may take the input. */
     process_set_foreground(a);
+    KCHECK_EQ(explain(f->a, INPUT_EXPLAIN_OPEN, &why), 0);
+    KCHECK_EQ(why, INPUT_REASON_ALLOWED);
     KCHECK_EQ(input_open_check(f->a, false, &seen, &why), 0);
     KCHECK_EQ(input_grab_unbarred(f->client, seen), 0);
+    /* Held now: a second open would get -EBUSY, and the answer says why. */
+    KCHECK_EQ(explain(f->b, INPUT_EXPLAIN_OPEN, &why), -EBUSY);
+    KCHECK_EQ(why, INPUT_REASON_TAKEN);
     input_release(f->client);
 
     /* A barrier that moved between the check and the grab: checked
@@ -193,6 +222,78 @@ out:
     kfree(f.client);
     kfree(f.other);
     kfree(f.ev);
+}
+
+/* --------------------------------------------------- explain (K436) -- */
+
+static void explain_body(struct ktest_context *ktest_ctx, struct process *fg,
+                         struct process *bg)
+{
+    uint32_t why;
+    /* Not the foreground: the rule's number and words. */
+    KCHECK_EQ(explain(bg, INPUT_EXPLAIN_OPEN, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_NOT_FOREGROUND);
+    KCHECK_EQ(explain(fg, INPUT_EXPLAIN_OPEN, &why), 0);
+    KCHECK_EQ(why, INPUT_REASON_ALLOWED);
+    /* On top: the secure screen's only. */
+    KCHECK_EQ(explain(fg, INPUT_EXPLAIN_OPEN_SECURE, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_NOT_SECURE_SCREEN);
+    /* Changing the keyboard: the same rule as INPUT_CONFIG_SET. */
+    struct cred user = CRED_USER;
+    uint32_t direct;
+    int expected = input_may_configure(&user, true, &direct);
+    KCHECK_EQ(explain(fg, INPUT_EXPLAIN_CONFIGURE, &why), expected);
+    KCHECK_EQ(why, direct);
+    if (!session_user(NULL, 0, NULL)) {
+        KCHECK_EQ(why, INPUT_REASON_NOBODY_LOGGED_IN);
+        KCHECK_EQ(expected, -EPERM);
+    }
+    input_secure_hold(true);
+    KCHECK_EQ(explain(fg, INPUT_EXPLAIN_CONFIGURE, &why), -EBUSY);
+    KCHECK_EQ(why, INPUT_REASON_SECURE_OR_LOCKED);
+    input_secure_hold(false);
+    /* Bad questions are refused, and the record is left as it was. */
+    struct input_explain io = { .question = 99 };
+    KCHECK_EQ(input_explain_for(fg, &io), -EINVAL);
+    KCHECK_EQ(io.question, 99u);
+    KCHECK_EQ(io.version, 0u);
+    io = (struct input_explain){ .question = INPUT_EXPLAIN_OPEN, .reserved = 1 };
+    KCHECK_EQ(input_explain_for(fg, &io), -EINVAL);
+    io = (struct input_explain){ .question = 0 };
+    KCHECK_EQ(input_explain_for(fg, &io), -EINVAL);
+    /* Every reason has words that fit the record; past the last, a
+     * clear "unknown", never NULL. */
+    for (uint32_t r = 0; r <= INPUT_REASON_OTHER_ACCOUNT; r++) {
+        const char *text = input_reason_text(r);
+        KCHECK(text != NULL && text[0] != '\0' && strlen(text) < INPUT_EXPLAIN_TEXT_MAX);
+    }
+    KCHECK_STR_EQ(input_reason_text(INPUT_REASON_OTHER_ACCOUNT + 1), "unknown reason");
+}
+
+KTEST(input_explain_names_the_rule_that_refuses)
+{
+    struct cred user = CRED_USER;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *fg = NULL, *bg = NULL;
+    input_reset_state();
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND | SPAWN_HOLD, &user,
+                               &fg), 0);
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &user, &bg), 0);
+    if (fg != NULL && bg != NULL)
+        explain_body(ktest_ctx, fg, bg);
+    input_secure_hold(false);
+    process_set_foreground(0);              /* the tests own the console again */
+    struct process *both[] = { bg, fg };
+    for (int i = 0; i < 2; i++) {
+        if (both[i] == NULL)
+            continue;
+        process_kill(both[i]);
+        process_put(both[i]);
+        int code;
+        process_wait(both[i], &code, false, WAIT_FOREVER);
+        process_release(both[i]);
+    }
+    input_reset_state();
 }
 
 /* --------------------------------------------- a new owner, clean -- */

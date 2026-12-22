@@ -932,6 +932,15 @@ sees, and a screen only the kernel can call up.**
   the shell's third Ctrl+C can still end it. `INPUT_CONFIG_GET_OWNER`
   says who has the keyboard and who is barred (`inputtest state`, the
   shell's `input`).
+- **Why a call was refused (K436).** SYS_INPUT_OPEN and SYS_INPUT_CONFIG's
+  SET and SET_LAYOUT return only `-EPERM` or `-EBUSY`;
+  `INPUT_CONFIG_EXPLAIN` answers which rule refused the calling program,
+  as `firewall explain` does for the network: a stable number
+  (`INPUT_REASON_*`: not the foreground, barred, not the secure screen,
+  taken, secure screen or lock, nobody logged in, another account) and
+  the same in words. The answer comes from the very checks the calls
+  make. `keymap`, Settings > Keyboard, the desktop and `inputtest` print
+  the kernel's words on a refusal (abi/input.h).
 - **Ctrl+Alt+Pause** (G8b), like Ctrl+Alt+Del, is never delivered to any
   program, the secure screen included: it pauses every agent
   (docs/AGENTS.md section 5).

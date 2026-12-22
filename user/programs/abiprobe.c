@@ -277,6 +277,16 @@ static void check_devices(void)
     struct input_config ic;
     CHECK(syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, &ic) == 0);
     CHECK(ic.pointer_speed >= INPUT_SPEED_MIN && ic.pointer_speed <= INPUT_SPEED_MAX);
+    /* Why a call would be refused (K436): this program is not the secure
+     * screen, so the rule, its number and its words come back; and the
+     * real call is refused by that very rule. */
+    struct input_explain ie;
+    CHECK(input_explain(INPUT_EXPLAIN_OPEN_SECURE, &ie) == 0);
+    CHECK(ie.version == INPUT_EXPLAIN_VERSION && ie.size == sizeof ie);
+    CHECK(ie.result == -EPERM && ie.reason == INPUT_REASON_NOT_SECURE_SCREEN);
+    CHECK(strstr(ie.text, "secure screen") != NULL);
+    CHECK(syscall1(SYS_INPUT_OPEN, INPUT_OPEN_SECURE) == -EPERM);
+    CHECK(input_explain(77, &ie) == -EINVAL);
     struct display_info di;
     int64_t r = syscall1(SYS_DISPLAY_INFO, &di);
     CHECK(r == 0 || r == -ENODEV);
@@ -465,6 +475,7 @@ static struct memory_map_request z_map_ok, z_map_flags;
 static struct clock_zone z_zone;
 static struct audio_stream_config z_stream_ok, z_stream_reserved, z_stream_flags;
 static struct input_config z_input_reserved, z_input_flags;
+static struct input_explain z_input_explain;           /* K436 */
 static struct socket_address z_bind, z_to;
 static struct net_fw_explain z_explain_reserved, z_explain_flags;
 static struct net_fw_rule2 z_rule;
@@ -648,6 +659,8 @@ static const struct zero_case zero_cases[] = {
        INPUT_CONFIG_SET, P(&z_input_flags)),
     ZA("INPUT_CONFIG_GET a3", SYS_INPUT_CONFIG, 2, 0, INPUT_CONFIG_GET, P(z_out), 1), /* K461 */
     ZA("INPUT_CONFIG_GET a5", SYS_INPUT_CONFIG, 4, 0, INPUT_CONFIG_GET, P(z_out), 0, 0, 1),
+    ZF("INPUT_CONFIG_EXPLAIN reserved", SYS_INPUT_CONFIG, z_input_explain.reserved, 0,
+       INPUT_CONFIG_EXPLAIN, P(&z_input_explain)),                              /* K436 */
     /* abi/socket.h */
     ZA("SOCKET_CREATE flags", SYS_SOCKET, 2, 0, SOCKET_CREATE, SOCKET_DATAGRAM, 1u << 5),
     ZF("SOCKET_BIND reserved", SYS_SOCKET, z_bind.reserved, 0, SOCKET_BIND, Z_UDP, P(&z_bind)),
@@ -762,6 +775,7 @@ static bool reserved_prepare(void)
     z_input_flags = z_input_reserved;
     z_input_reserved.reserved = 1;
     z_input_flags.flags |= 1u << 5;
+    z_input_explain = (struct input_explain){ .question = INPUT_EXPLAIN_CONFIGURE, .reserved = 1 };
     z_bind = (struct socket_address){ .address = NET_IPV4(127, 0, 0, 1), .reserved = 1 };
     z_to = (struct socket_address){ .address = NET_IPV4(127, 0, 0, 1), .port = 9, .reserved = 1 };
     z_explain_reserved = (struct net_fw_explain){ .direction = NET_FW_IN,

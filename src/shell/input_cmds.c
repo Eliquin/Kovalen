@@ -43,9 +43,9 @@ void cmd_keymap(const char *args)
     struct cred me = cred_current();
     /* As SYS_INPUT_CONFIG (audit 2, G8b): the person typed this at the
      * shell, which is the console's foreground. */
-    const char *why;
-    if (input_may_configure(&me, true, &why) < 0) {
-        kprintf("keymap: %s\n", why);
+    uint32_t reason;
+    if (input_may_configure(&me, true, &reason) < 0) {
+        kprintf("keymap: %s\n", input_reason_text(reason));
         return;
     }
     if (input_set_layout(name) < 0) {

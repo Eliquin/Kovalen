@@ -82,7 +82,14 @@ static int current_layout(void)
 
 static void refused(int err, const char *what)
 {
-    if (err == -EPERM)
+    /* The kernel says which rule refused (K436); its words, when it
+     * still refuses for that reason. */
+    struct input_explain why;
+    const char *text = err == -EPERM || err == -EBUSY
+                     ? input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why) : NULL;
+    if (text != NULL)
+        app_toast(true, "The %s could not be changed: %s.", what, text);
+    else if (err == -EPERM)
         app_toast(true, "Only the person logged in (or root) may change the %s.", what);
     else
         app_toast(true, "The %s could not be changed: %s.", what, error_name(err));

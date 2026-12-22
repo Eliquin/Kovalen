@@ -807,6 +807,27 @@ static inline int input_config_set(const struct input_config *config)
  * Ctrl+Alt+Backspace. Anyone may ask. */
 static inline int input_owner_get(struct input_owner *out)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER, out); }
+/* Which rule refuses THIS program an input call now (K436, abi/input.h):
+ * `question` INPUT_EXPLAIN_OPEN, _OPEN_SECURE or _CONFIGURE; fills in
+ * out->result (0 or the call's -EPERM / -EBUSY), out->reason
+ * (INPUT_REASON_*) and out->text (in words). Ask it after a refusal. */
+static inline int input_explain(uint32_t question, struct input_explain *out)
+{
+    memset(out, 0, sizeof *out);
+    out->question = question;
+    return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_EXPLAIN, out);
+}
+/* The words for a refusal `err` of the call `question` asks about: the
+ * kernel's reason when it still refuses for that error, else NULL (the
+ * error number is then the whole story: a bad value, or the rule changed
+ * in between). `out` holds the text. */
+static inline const char *input_refusal(uint32_t question, int err, struct input_explain *out)
+{
+    if (input_explain(question, out) < 0 || out->result != err || out->result == 0)
+        return NULL;
+    out->text[sizeof out->text - 1] = '\0';
+    return out->text;
+}
 /* Switch the keyboard layout ("us", "de"...), as `keymap` does: -ENOENT
  * for an unknown one; root and the logged-in person's foreground program
  * (-EPERM), not under the secure screen or a lock (-EBUSY). */
