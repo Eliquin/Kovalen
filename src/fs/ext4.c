@@ -1316,6 +1316,51 @@ static int ext4_replace(struct filesystem *fs, const char *from, const char *to)
     return err < 0 ? err : ext4_sync(fs);
 }
 
+/* An inode time with its nanoseconds (a hostile disk's out-of-range
+ * nanoseconds read as 0). */
+static void time_of(const struct volume *v, const uint8_t *raw, uint32_t at, uint32_t extra_at,
+                    int64_t *seconds, uint32_t *ns)
+{
+    bool extra = ext4_inode_fits(v, raw, extra_at, 4);
+    *seconds = ext4_time(raw, at, extra_at, extra);
+    uint32_t frac = extra ? get32(raw + extra_at) >> 2 : 0;
+    *ns = frac < 1000000000u ? frac : 0;
+}
+
+static int ext4_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                      struct file_times *out)
+{
+    struct volume *v = volume_of(fs);
+    struct node *n = NULL;
+    if (path == NULL) {
+        n = file->node;
+        ext4_node_hold(n);
+    } else {
+        int err = ext4_walk(v, path, &n);
+        if (err < 0)
+            return err;
+    }
+    memset(out, 0, sizeof *out);
+    time_of(v, n->raw, I_ATIME, I_ATIME_EXTRA, &out->accessed, &out->accessed_ns);
+    time_of(v, n->raw, I_MTIME, I_MTIME_EXTRA, &out->modified, &out->modified_ns);
+    time_of(v, n->raw, I_CTIME, I_CTIME_EXTRA, &out->changed, &out->changed_ns);
+    out->kept = FILE_TIME_ACCESSED | FILE_TIME_MODIFIED | FILE_TIME_CHANGED;
+    if (ext4_inode_fits(v, n->raw, I_CRTIME, 4)) {
+        time_of(v, n->raw, I_CRTIME, I_CRTIME_EXTRA, &out->created, &out->created_ns);
+        out->kept |= FILE_TIME_CREATED;
+    }
+    ext4_node_put(v, n);
+    return 0;
+}
+
+static int ext4_set_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                          const struct file_times *in)
+{
+    return can_write(volume_of(fs)) ? ext4_w_set_times(fs, path, path == NULL ? file->node : NULL,
+                                                       in)
+                                    : -EROFS;
+}
+
 static int ext4_chmod(struct filesystem *fs, const char *path, uint32_t mode)
 {
     return can_write(volume_of(fs)) ? ext4_w_chmod(fs, path, mode) : -EROFS;
@@ -1447,7 +1492,8 @@ static const struct fs_ops ext4_ops = {
     .open = ext4_open, .close = ext4_close, .read = ext4_read, .write = ext4_write,
     .truncate = ext4_truncate, .readdir = ext4_readdir, .listing_keeps_place = true, .fstat = ext4_fstat,
     .stat = ext4_stat, .mkdir = ext4_mkdir, .unlink = ext4_unlink, .rmdir = ext4_rmdir,
-    .rename = ext4_rename, .replace = ext4_replace, .chmod = ext4_chmod, .chown = ext4_chown,
+    .rename = ext4_rename, .replace = ext4_replace, .chmod = ext4_chmod, .chown = ext4_chown, .times = ext4_times,
+    .set_times = ext4_set_times,
     .symlink = ext4_symlink, .readlink = ext4_readlink, .link = ext4_link,
     .sync = ext4_sync, .statfs = ext4_statfs, .unmount = ext4_unmount,
     .fsync = ext4_fsync, .stamp = ext4_stamp,

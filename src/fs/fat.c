@@ -464,6 +464,24 @@ static int64_t fat_to_unix(uint16_t date, uint16_t time)
     return time_is_valid(&dt) ? time_to_unix(&dt) : 0;
 }
 
+/* `seconds` + `ns` as a FAT date, time (2 s steps) and 10 ms count (the
+ * odd second and the hundredths, 0-199): false if FAT can't hold it
+ * (before 1980 or after 2107). */
+static bool fat_stamp(int64_t seconds, uint32_t ns, uint16_t *date, uint16_t *time,
+                      uint8_t *tenth)
+{
+    if (seconds < FAT_EPOCH)
+        return false;
+    struct date_time dt;
+    time_from_unix(seconds, &dt);
+    if (dt.year > 2107)
+        return false;
+    *date = (uint16_t)(((dt.year - 1980) << 9) | (dt.month << 5) | dt.day);
+    *time = (uint16_t)((dt.hour << 11) | (dt.minute << 5) | (dt.second / 2));
+    *tenth = (uint8_t)((dt.second % 2) * 100 + ns / 10000000u);
+    return true;
+}
+
 static void touch_modified(struct fat_dirent *d)
 {
     uint16_t date, time;
@@ -2427,6 +2445,84 @@ static int fat_stat(struct filesystem *fs, const char *path, struct file_info *o
     return 0;
 }
 
+/* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES). The entry - through its
+ * node, which holds the copy an open file writes back. The root folder
+ * has no entry: no times (GET 0s, SET -ENOSYS). */
+static int fat_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                     struct file_times *out)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_dirent de;
+    bool is_root;
+    if (path == NULL) {
+        struct fat_node *n = file->node;
+        is_root = n->slot == NO_SLOT;
+        de = n->de;
+    } else {
+        struct fat_entry e;
+        int err = walk(v, path, strlen(path), &e, &is_root);
+        if (err < 0)
+            return err;
+        struct fat_node *open = is_root ? NULL : node_find(v, e.dir, e.slot);
+        de = open != NULL ? open->de : e.de;
+    }
+    memset(out, 0, sizeof *out);
+    if (is_root)
+        return 0;
+    out->modified = out->changed = fat_to_unix(de.modified_date, de.modified_time);
+    out->accessed = fat_to_unix(de.accessed_date, 0);
+    out->created = fat_to_unix(de.created_date, de.created_time);
+    if (out->created != 0 && de.created_tenth < 200) {
+        out->created += de.created_tenth / 100;
+        out->created_ns = (uint32_t)(de.created_tenth % 100) * 10000000u;
+    }
+    out->kept = FILE_TIME_ACCESSED | FILE_TIME_MODIFIED | FILE_TIME_CREATED;
+    return 0;
+}
+
+static int fat_set_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                         const struct file_times *in)
+{
+    struct fat_volume *v = volume_of(fs);
+    if (v->read_only)
+        return -EROFS;
+    uint16_t a_date = 0, a_time, m_date = 0, m_time;
+    uint8_t tenth;
+    if ((in->accessed_ns != FILE_TIME_OMIT &&
+         !fat_stamp(in->accessed, in->accessed_ns, &a_date, &a_time, &tenth)) ||
+        (in->modified_ns != FILE_TIME_OMIT &&
+         !fat_stamp(in->modified, in->modified_ns, &m_date, &m_time, &tenth)))
+        return -EINVAL;                 /* before 1980 or after 2107 */
+    struct fat_node *n;
+    if (path == NULL) {
+        n = file->node;
+        n->refs++;
+    } else {
+        struct fat_entry e;
+        bool is_root;
+        int err = walk(v, path, strlen(path), &e, &is_root);
+        if (err < 0)
+            return err;
+        if (is_root)
+            return -ENOSYS;
+        n = node_get(v, &e);
+        if (n == NULL)
+            return -ENOMEM;
+    }
+    int err = -ENOSYS;
+    if (n->slot != NO_SLOT) {
+        if (in->accessed_ns != FILE_TIME_OMIT)
+            n->de.accessed_date = a_date;           /* the day only */
+        if (in->modified_ns != FILE_TIME_OMIT) {
+            n->de.modified_date = m_date;
+            n->de.modified_time = m_time;           /* 2 s steps */
+        }
+        err = node_store(v, n);
+    }
+    node_put(n);
+    return err;
+}
+
 /* chmod: FAT keeps only "read-only" - set when the mode has no w bit at
  * all, cleared otherwise. The other bits can't be stored (see FAT_MODE);
  * stat shows what was kept. The root folder has no attributes. */
@@ -2845,7 +2941,7 @@ static const struct fs_ops fat_ops = {
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
     .rename = fat_rename, .replace = fat_replace, .sync = fat_sync, .fsync = fat_fsync,
     .statfs = fat_statfs, .unmount = fat_unmount,
-    .chmod = fat_chmod,                 /* no chown: FAT has no owners (-ENOSYS) */
+    .chmod = fat_chmod, .times = fat_times, .set_times = fat_set_times,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
 
 bool fat_is_fat(const struct filesystem *fs)

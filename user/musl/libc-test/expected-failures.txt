@@ -27,8 +27,6 @@ functional/pthread_mutex_pi      PTHREAD_PRIO_INHERIT: ENOSYS
 functional/pthread_robust        pthread_mutexattr_setrobust: ENOSYS (then times out)
 regression/pthread-robust-detach pthread_mutexattr_setrobust: ENOSYS
 
-# A file's times can't be set: utimensat, futimens (K236).
-functional/utime                 utimensat: ENOSYS
 # Named semaphores: sem_open tells semaphores apart by st_ino, and the
 # layer's st_ino is a hash of the path, so the name made by link() from
 # a temporary file gets another number than the file it maps (K236).

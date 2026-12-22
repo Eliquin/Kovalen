@@ -93,6 +93,11 @@ struct ram_inode {
     char             *target;            /* links: the target text      */
     struct ram_node  *dir;               /* folders: their (one) name   */
     int64_t           created, modified;
+    /* The rest of the times (SYS_FILE_TIMES, K236): reading never moves
+     * `accessed` (abi/file.h, FILE TIMES); `changed` moves with every
+     * change of the contents or the metadata. */
+    int64_t           accessed, changed;
+    uint32_t          accessed_ns, modified_ns, changed_ns, created_ns;
     uint32_t          open_count;
     uint32_t          links;             /* names (ram_nodes) it has    */
     /* Permissions (abi/file.h): kept exactly, as Unix filesystems do. */
@@ -199,6 +204,14 @@ static int64_t now(void)
 {
     int64_t t;
     return time_now(&t) ? t : 0;
+}
+
+/* The contents (or a folder's names) changed: the modified and change
+ * times move to now. */
+static void stamp(struct ram_inode *inode)
+{
+    inode->modified = inode->changed = now();
+    inode->modified_ns = inode->changed_ns = 0;
 }
 
 /* ------------------------------------------------------ a folder's names -- */
@@ -317,7 +330,7 @@ static struct ram_node *new_name(struct ramfs *r, const char *name, struct ram_i
         inode->dir = n;
     if (parent != NULL) {
         attach(parent, n);
-        parent->inode->modified = now();
+        stamp(parent->inode);
         changed(parent->inode);
     }
     return n;
@@ -335,7 +348,7 @@ static struct ram_inode *new_inode(struct ramfs *r, uint32_t type)
         return NULL;
     inode->type = type;
     inode->identity = next_in_sequence();
-    inode->created = inode->modified = now();
+    inode->created = inode->modified = inode->accessed = inode->changed = now();
     struct cred c = cred_current();
     inode->uid = c.uid;
     inode->gid = c.gid;
@@ -692,7 +705,7 @@ static long ramfs_write(struct vfs_file *file, uint64_t offset, const void *buff
         return -ENOSPC;
     if (offset + done > n->size)
         n->size = offset + done;
-    n->modified = now();
+    stamp(n);
     changed(n);
     return (long)done;
 }
@@ -715,7 +728,7 @@ static int ramfs_truncate(struct vfs_file *file, uint64_t size)
                    PAGE_SIZE - size % PAGE_SIZE);
     }
     n->size = size;                 /* growing just makes a hole */
-    n->modified = now();
+    stamp(n);
     changed(n);
     return 0;
 }
@@ -824,7 +837,7 @@ static int remove_node(struct filesystem *fs, const char *path, bool folder)
         return -EBUSY;
     if (folder && !list_empty(&n->children))
         return -ENOTEMPTY;
-    n->parent->inode->modified = now();
+    stamp(n->parent->inode);
     free_node(ramfs_of(fs), n);
     return 0;
 }
@@ -856,11 +869,11 @@ static int ramfs_rename(struct filesystem *fs, const char *from, const char *to)
     if (parent != n->parent && parent->count >= r->limits.max_entries)
         return -ENOSPC;
     detach(n);
-    n->parent->inode->modified = now();
+    stamp(n->parent->inode);
     changed(n->parent->inode);
     strlcpy(n->name, name, sizeof n->name);
     attach(parent, n);              /* a new place: at the end */
-    parent->inode->modified = now();
+    stamp(parent->inode);
     changed(parent->inode);
     changed(n->inode);
     return 0;
@@ -886,7 +899,7 @@ static int ramfs_replace(struct filesystem *fs, const char *from, const char *to
         return -EISDIR;
     if (!r->unlink_open && (n->inode->open_count > 0 || old->inode->open_count > 0))
         return -EBUSY;
-    old->parent->inode->modified = now();
+    stamp(old->parent->inode);
     free_node(r, old);
     return ramfs_rename(fs, from, to);
 }
@@ -1008,6 +1021,8 @@ static int ramfs_chmod(struct filesystem *fs, const char *path, uint32_t mode)
     if (n->inode->type == FILE_TYPE_LINK)
         return -ELOOP;                      /* a link's mode is always 0777 */
     n->inode->mode = mode;
+    n->inode->changed = now();
+    n->inode->changed_ns = 0;
     changed(n->inode);
     return 0;
 }
@@ -1020,7 +1035,60 @@ static int ramfs_chown(struct filesystem *fs, const char *path, uint32_t uid, ui
         return err;
     n->inode->uid = uid;
     n->inode->gid = gid;
+    n->inode->changed = now();
+    n->inode->changed_ns = 0;
     changed(n->inode);
+    return 0;
+}
+
+/* The inode SYS_FILE_TIMES is about: `path`'s, or the open file's. */
+static struct ram_inode *times_inode(struct filesystem *fs, const char *path,
+                                     struct vfs_file *file, int *err)
+{
+    if (path == NULL)
+        return file->node;
+    struct ram_node *n = walk(ramfs_of(fs), path, NULL, NULL, err);
+    return n != NULL ? n->inode : NULL;
+}
+
+static int ramfs_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                       struct file_times *out)
+{
+    int err = 0;
+    struct ram_inode *i = times_inode(fs, path, file, &err);
+    if (i == NULL)
+        return err;
+    memset(out, 0, sizeof *out);
+    out->accessed = i->accessed;
+    out->accessed_ns = i->accessed_ns;
+    out->modified = i->modified;
+    out->modified_ns = i->modified_ns;
+    out->changed = i->changed;
+    out->changed_ns = i->changed_ns;
+    out->created = i->created;
+    out->created_ns = i->created_ns;
+    out->kept = FILE_TIME_ACCESSED | FILE_TIME_MODIFIED | FILE_TIME_CHANGED | FILE_TIME_CREATED;
+    return 0;
+}
+
+static int ramfs_set_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                           const struct file_times *in)
+{
+    int err = 0;
+    struct ram_inode *i = times_inode(fs, path, file, &err);
+    if (i == NULL)
+        return err;
+    if (in->accessed_ns != FILE_TIME_OMIT) {
+        i->accessed = in->accessed;
+        i->accessed_ns = in->accessed_ns;
+    }
+    if (in->modified_ns != FILE_TIME_OMIT) {
+        i->modified = in->modified;
+        i->modified_ns = in->modified_ns;
+    }
+    i->changed = in->changed;
+    i->changed_ns = in->changed_ns;
+    changed(i);
     return 0;
 }
 
@@ -1030,7 +1098,7 @@ static const struct fs_ops ramfs_ops = {
     .stat = ramfs_stat, .mkdir = ramfs_mkdir, .unlink = ramfs_unlink,
     .rmdir = ramfs_rmdir, .rename = ramfs_rename, .replace = ramfs_replace, .sync = ramfs_sync,
     .statfs = ramfs_statfs, .unmount = ramfs_unmount,
-    .chmod = ramfs_chmod, .chown = ramfs_chown,
+    .chmod = ramfs_chmod, .chown = ramfs_chown, .times = ramfs_times, .set_times = ramfs_set_times,
     .symlink = ramfs_symlink, .readlink = ramfs_readlink, .link = ramfs_link,
     .stamp = ramfs_stamp,
 };

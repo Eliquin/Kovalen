@@ -469,6 +469,7 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
     case SYS_FS_SYNC: case SYS_FS_INFO: case SYS_CHDIR: case SYS_GETCWD:
     case SYS_CHMOD: case SYS_CHOWN: case SYS_LINK: case SYS_LOCK:
     case SYS_FILE_SYNC: case SYS_FILE_REPLACE: case SYS_FILE_PREAD: case SYS_FILE_PWRITE:
+    case SYS_FILE_TIMES:
     /* Signals and priorities: only its own programs (agent_may_touch). */
     case SYS_SIGNAL: case SYS_SCHED:
     /* Who it is; read-only facts about the machine programs need to run

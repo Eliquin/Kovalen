@@ -116,6 +116,18 @@ struct fs_ops {
      * change (-ENOSYS). New files and directories get the caller's
      * credentials (cred_current()) as owner, if the driver keeps owners. */
     int  (*chmod)(struct filesystem *fs, const char *path, uint32_t mode);
+    /* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES), both optional. The
+     * file is `path` - or the open `file` when path is NULL (its name may
+     * be gone). `times`: all four times and which are kept (NULL: the VFS
+     * fills them from stat). `set_times`: the VFS has checked the caller
+     * and the values and put the clock's time in for FILE_TIME_NOW; an
+     * _ns of FILE_TIME_OMIT leaves that time; `changed`/`changed_ns` is
+     * now, for the change time (NULL: -ENOSYS). A time the format can't
+     * hold: -EINVAL, nothing changed. */
+    int  (*times)(struct filesystem *fs, const char *path, struct vfs_file *file,
+                  struct file_times *out);
+    int  (*set_times)(struct filesystem *fs, const char *path, struct vfs_file *file,
+                      const struct file_times *in);
     int  (*chown)(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid);
     /* Links (optional: NULL means the file system has none, and the VFS
      * answers -EPERM). stat reports a link as FILE_TYPE_LINK, its size the
@@ -431,6 +443,15 @@ int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t m
  * (root only: -EPERM; an unknown account: -EINVAL). A filesystem that
  * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */
 int  vfs_chmod(const char *path, uint32_t mode);
+/* A file's times (SYS_FILE_TIMES, abi/file.h FILE TIMES): by path
+ * (`follow`: a link as the last part is followed) or by open file. SET
+ * checks the caller (the owner or root; "now" also whoever may write)
+ * and the values, refuses the security store (its guard) and read-only
+ * volumes. */
+int  vfs_get_times(const char *path, bool follow, struct file_times *out);
+int  vfs_fget_times(struct vfs_file *file, struct file_times *out);
+int  vfs_set_times(const char *path, bool follow, const struct file_times *in);
+int  vfs_fset_times(struct vfs_file *file, const struct file_times *in);
 int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);
 /* The volume `path` is on: its size and free space. For an agent only
  * through a place its folder grants cover (K430: -EACCES otherwise, and

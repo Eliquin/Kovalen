@@ -925,6 +925,35 @@ static void exfat_now(uint32_t *stamp, uint8_t *increment)
     *increment = (uint8_t)((dt.second % 2) * 100);
 }
 
+/* `seconds` + `ns` as an exFAT timestamp and its 10 ms increment (the
+ * odd second and the hundredths, 0-199): false before 1980 or after 2107. */
+static bool exfat_stamp(int64_t seconds, uint32_t ns, uint32_t *stamp, uint8_t *increment)
+{
+    if (seconds < EXFAT_EPOCH)
+        return false;
+    struct date_time dt;
+    time_from_unix(seconds, &dt);
+    if (dt.year > 2107)
+        return false;
+    *stamp = ((uint32_t)(dt.year - 1980) << 25) | ((uint32_t)dt.month << 21) |
+             ((uint32_t)dt.day << 16) | ((uint32_t)dt.hour << 11) |
+             ((uint32_t)dt.minute << 5) | (dt.second / 2u);
+    *increment = (uint8_t)((dt.second % 2) * 100 + ns / 10000000u);
+    return true;
+}
+
+/* A timestamp with its 10 ms increment (none: 0xFF) as seconds and ns. */
+static void exfat_time_ns(uint32_t stamp, uint8_t increment, uint8_t utc_offset,
+                          int64_t *seconds, uint32_t *ns)
+{
+    *seconds = exfat_time(stamp, utc_offset);
+    *ns = 0;
+    if (*seconds != 0 && increment < 200) {
+        *seconds += increment / 100;
+        *ns = (uint32_t)(increment % 100) * 10000000u;
+    }
+}
+
 static uint16_t upcase(const struct volume *v, uint16_t c)
 {
     if (v->upcase != NULL)
@@ -1027,8 +1056,11 @@ static void fill_info(const struct volume *v, const struct node *n, struct file_
     }
     out->size = n->dir ? 0 : n->size;
     if (!n->is_root) {
-        out->created = exfat_time(get32(n->set + 8), n->set[22]);
-        out->modified = exfat_time(get32(n->set + 12), n->set[23]);
+        /* With the 10 ms fields' whole second (the odd one): the same
+         * seconds SYS_FILE_TIMES gives (K236). */
+        uint32_t ns;
+        exfat_time_ns(get32(n->set + 8), n->set[20], n->set[22], &out->created, &ns);
+        exfat_time_ns(get32(n->set + 12), n->set[21], n->set[23], &out->modified, &ns);
     }
 }
 
@@ -2199,6 +2231,87 @@ static int exfat_chmod(struct filesystem *fs, const char *path, uint32_t mode)
     return err;
 }
 
+/* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES): the file entry's three
+ * timestamps. The root folder has no entry: no times (GET 0s, SET
+ * -ENOSYS). The node of `path` (shared with its opens) or of `file`. */
+static struct node *times_node(struct volume *v, const char *path, struct vfs_file *file,
+                               int *err)
+{
+    if (path == NULL) {
+        struct node *n = file->node;
+        n->refs++;
+        return n;
+    }
+    struct node *copy = kmalloc(sizeof *copy);
+    if (copy == NULL) {
+        *err = -ENOMEM;
+        return NULL;
+    }
+    struct node *n = NULL;
+    *err = walk(v, path, copy);
+    if (*err == 0 && (n = node_get(v, copy)) == NULL)
+        *err = -ENOMEM;
+    kfree(copy);
+    return n;
+}
+
+static int exfat_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                       struct file_times *out)
+{
+    struct volume *v = volume_of(fs);
+    int err = 0;
+    struct node *n = times_node(v, path, file, &err);
+    if (n == NULL)
+        return err;
+    memset(out, 0, sizeof *out);
+    if (!n->is_root) {
+        exfat_time_ns(get32(n->set + 12), n->set[21], n->set[23], &out->modified,
+                      &out->modified_ns);
+        exfat_time_ns(get32(n->set + 8), n->set[20], n->set[22], &out->created,
+                      &out->created_ns);
+        exfat_time_ns(get32(n->set + 16), 0xFF, n->set[24], &out->accessed, &out->accessed_ns);
+        out->changed = out->modified;
+        out->changed_ns = out->modified_ns;
+        out->kept = FILE_TIME_ACCESSED | FILE_TIME_MODIFIED | FILE_TIME_CREATED;
+    }
+    node_put(n);
+    return 0;
+}
+
+static int exfat_set_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                           const struct file_times *in)
+{
+    struct volume *v = volume_of(fs);
+    if (v->read_only)
+        return -EROFS;
+    uint32_t a_stamp = 0, m_stamp = 0;
+    uint8_t a_inc, m_inc = 0;
+    if ((in->accessed_ns != FILE_TIME_OMIT &&
+         !exfat_stamp(in->accessed, in->accessed_ns, &a_stamp, &a_inc)) ||
+        (in->modified_ns != FILE_TIME_OMIT &&
+         !exfat_stamp(in->modified, in->modified_ns, &m_stamp, &m_inc)))
+        return -EINVAL;                 /* before 1980 or after 2107 */
+    int err = 0;
+    struct node *n = times_node(v, path, file, &err);
+    if (n == NULL)
+        return err;
+    err = n->is_root ? -ENOSYS : begin_change(v);
+    if (err == 0) {
+        if (in->accessed_ns != FILE_TIME_OMIT) {
+            put32(n->set + 16, a_stamp);        /* 2 s steps: no 10 ms field */
+            n->set[24] = 0;                     /* UTC offset: not known */
+        }
+        if (in->modified_ns != FILE_TIME_OMIT) {
+            put32(n->set + 12, m_stamp);
+            n->set[21] = m_inc;
+            n->set[23] = 0;
+        }
+        err = node_store(v, n);
+    }
+    node_put(n);
+    return err;
+}
+
 static int exfat_sync_volume(struct volume *v)
 {
     if (v->read_only)
@@ -2314,7 +2427,7 @@ static const struct fs_ops exfat_ops = {
     .truncate = exfat_truncate, .readdir = exfat_readdir, .listing_keeps_place = true, .fstat = exfat_fstat,
     .stat = exfat_stat, .mkdir = exfat_mkdir, .unlink = exfat_unlink, .rmdir = exfat_rmdir,
     .rename = exfat_rename, .replace = exfat_replace,
-    .chmod = exfat_chmod,                           /* no chown: exFAT has no owners */
+    .chmod = exfat_chmod, .times = exfat_times, .set_times = exfat_set_times,                           /* no chown: exFAT has no owners */
     .sync = exfat_sync, .fsync = exfat_fsync, .statfs = exfat_statfs, .unmount = exfat_unmount,
 };
 
