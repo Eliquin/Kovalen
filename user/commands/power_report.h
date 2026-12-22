@@ -539,8 +539,9 @@ static void summary(struct text *t, const struct moment *a, const struct moment 
 
 /* ------------------------------------------------------------ the run -- */
 
-/* `power report [seconds] [file]` (argv[0] is "report"). */
-static void power_report(int argc, char **argv)
+/* `power report [seconds] [file]` (argv[0] is "report"): 2 for a usage
+ * error (said), else 0 (what failed is in c's status). */
+static int power_report(int argc, char **argv)
 {
     unsigned long seconds = REPORT_DEFAULT_S;
     char file[FILE_PATH_MAX] = "";
@@ -560,23 +561,22 @@ static void power_report(int argc, char **argv)
         size_t n = strlen(argv[at]);
         if (n >= sizeof file) {
             command_error(&c, -ENAMETOOLONG, "the file name is too long");
-            return;
+            return 0;
         }
         memcpy(file, argv[at], n + 1);
         at++;
     }
     if (seconds == 0 || seconds > REPORT_MAX_S || at != argc) {
-        command_usage(&c, "power report [seconds] [file]: 1-%u seconds (default %u); the "
-                      "file defaults to power-report-<uptime>.txt", REPORT_MAX_S,
-                      REPORT_DEFAULT_S);
-        return;
+        return command_usage(&c, "power report [seconds] [file]: 1-%u seconds (default %u); "
+                             "the file defaults to power-report-<uptime>.txt", REPORT_MAX_S,
+                             REPORT_DEFAULT_S);
     }
     if (file[0] == '\0')
         snprintf(file, sizeof file, "power-report-%lu.txt", uptime_ms() / 1000);
     if (c.preview) {
         say("Would record %lu s of power figures into %s. (--preview: nothing was done.)\n",
             seconds, file);
-        return;
+        return 0;
     }
     struct account_entry me;
     bool root = identity(&me) == 0 && me.uid == 0;
@@ -656,6 +656,7 @@ out:
     ends_free(&last);
     free(m);
     free(t.buf);
+    return 0;
 }
 
 #undef say

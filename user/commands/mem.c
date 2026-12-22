@@ -129,7 +129,8 @@ static int show_memory_check(void)
 static int selftest(void)
 {
     int failures = 0;
-    static char out[8192];
+    /* A UEFI memory map can have a few hundred regions (70 bytes each). */
+    static char out[65536];
     const char *plain[] = { "mem" };
     COMMAND_CHECK(failures, command_run_capture(plain, 1, out, sizeof out) == 0 &&
                             command_contains(out, "RAM (firmware)") &&

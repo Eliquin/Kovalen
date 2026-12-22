@@ -445,8 +445,8 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "report") == 0) {
         if (c.json)
             return command_usage(&c, "'power report' writes a file; it takes no --json");
-        power_report(argc - 1, argv + 1);
-        return command_end(&c);
+        int code = power_report(argc - 1, argv + 1);
+        return code != 0 ? code : command_end(&c);
     }
     for (uint32_t p = 0; p < HWINFO_PROFILE_COUNT && argc == 2; p++) {
         if (strcmp(argv[1], profile_words[p]) == 0 ||
