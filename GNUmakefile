@@ -935,12 +935,12 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 
 # src/lib's pure code with the sanitizers (G8c): unicode, format, time,
 # dns, the log chain, the error explanations, the entropy judge and the
-# saved random seed's files (tests/host/lib_test.c).
+# saved random seed's files and crc32's constant tables (tests/host/lib_test.c).
 # The error codes' list is made from abi/errno.h itself, so a code added
 # there without a name and an explanation fails here.
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
-                    src/lib/random_seed_file.c src/lib/blake2b.c
+                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@

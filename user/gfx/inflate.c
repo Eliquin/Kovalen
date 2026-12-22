@@ -23,6 +23,7 @@
 #include "gfx/inflate.h"
 #include "gfx/decode.h"
 #include "lib/string.h"
+#include "lib/crc32_table.h"
 
 #define FAST_BITS   10
 #define MAX_BITS    15
@@ -50,24 +51,17 @@ uint32_t gfx_adler32(uint32_t adler, const void *data, size_t size)
     return b << 16 | a;
 }
 
-static uint32_t crc_table[256];
-static bool crc_ready;
-
+/* The table is src/lib's constant one (crc32_table.h, K442: this file
+ * used to build its own copy on first use, and two threads could race to
+ * build it). The loop is crc32()'s; it is repeated here rather than
+ * called because the musl bridge library builds user/gfx without
+ * src/lib/crc32.c, and a `crc32` symbol there would collide with zlib's. */
 uint32_t gfx_crc32(uint32_t crc, const void *data, size_t size)
 {
-    if (!crc_ready) {
-        for (uint32_t n = 0; n < 256; n++) {
-            uint32_t c = n;
-            for (int k = 0; k < 8; k++)
-                c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            crc_table[n] = c;
-        }
-        crc_ready = true;
-    }
     const uint8_t *p = data;
     crc = ~crc;
     while (size-- > 0)
-        crc = crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+        crc = crc32_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
     return ~crc;
 }
 

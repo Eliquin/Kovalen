@@ -22,6 +22,9 @@
  *   errno      every code abi/errno.h defines has a name and a plain
  *              explanation (the list comes from the header itself:
  *              build/host/errno_codes.h, made by the GNUmakefile)
+ *   crc32      the constant tables (K442) rebuilt from their polynomials,
+ *              entry by entry; the standard check values of CRC-32 and
+ *              CRC-32C; pieces give the same result as the whole
  *
  * The library's string functions are the host's here (memcpy, strlen,
  * strlcpy: glibc's): string.c has its own test, string_test.c.
@@ -41,6 +44,7 @@
 #include "lib/errno.h"
 #include "lib/entropy_health.h"
 #include "lib/random_seed_file.h"
+#include "lib/crc32.h"
 
 static unsigned failures;
 
@@ -761,6 +765,38 @@ static void test_random_seed(void)
         CHECK(strcmp(random_seed_parse_name((enum random_seed_parse)p), "?") != 0);
 }
 
+/* --------------------------------------------------------------- crc32 -- */
+
+/* crc32_table.h's tables are written out as constants (K442). Rebuild
+ * each entry from its polynomial; entry b shows through the API as the
+ * one byte b (crc32 from ~0 leaves ~table[b], crc32c_raw from 0 leaves
+ * the CRC-32C table's entry b). */
+static void test_crc32(void)
+{
+    for (uint32_t b = 0; b < 256; b++) {
+        uint32_t c = b, cc = b;
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            cc = (cc & 1) ? 0x82F63B78u ^ (cc >> 1) : cc >> 1;
+        }
+        uint8_t byte = (uint8_t)b;
+        CHECK(~crc32(~0u, &byte, 1) == c);
+        CHECK(crc32c_raw(0, &byte, 1) == cc);
+    }
+    CHECK(crc32(0, "123456789", 9) == 0xCBF43926u);
+    CHECK(crc32(0, "", 0) == 0);
+    CHECK(~crc32c_raw(~0u, "123456789", 9) == 0xE3069283u);
+    /* In pieces, at every split, the same as at once. */
+    static const char text[] = "The quick brown fox jumps over the lazy dog";
+    size_t n = sizeof text - 1;
+    CHECK(crc32(0, text, n) == 0x414FA339u);
+    for (size_t split = 0; split <= n; split++) {
+        CHECK(crc32(crc32(0, text, split), text + split, n - split) == 0x414FA339u);
+        CHECK(crc32c_raw(crc32c_raw(~0u, text, split), text + split, n - split) ==
+              crc32c_raw(~0u, text, n));
+    }
+}
+
 int main(void)
 {
     test_unicode();
@@ -771,11 +807,12 @@ int main(void)
     test_errno();
     test_entropy_health();
     test_random_seed();
+    test_crc32();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;
     }
-    printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health and the "
-           "saved seed passed\n");
+    printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health, the "
+           "saved seed and crc32 passed\n");
     return 0;
 }
