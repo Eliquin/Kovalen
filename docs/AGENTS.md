@@ -73,6 +73,11 @@ handed to it (a pipe or a file); the files and sockets handed to it as
 open handles (handles are capabilities: whoever gave it one chose to
 share it).
 
+**A volume's size and free space** (`SYS_FS_INFO`, `df`) only through
+a place its folder grants cover (or the boot image): the free space of
+a volume it has no grant on - or of a folder outside them on the same
+volume - is refused (`-EACCES`) and recorded like a file (K430).
+
 **The console is the person's (G8b)**: an agent may not read what the
 person types at the console (`CONSOLE_READ` when its input is not
 redirected), change the console's mode (`CONSOLE_MODE_SET`,
@@ -192,12 +197,20 @@ needs a write grant left), and sockets to destinations no grant or rule
 allows any more (`close_uncovered`). A handle the taken grant never
 covered - a file the person handed the agent, its output redirected to a
 file - stays: that was the person's choice. The program's next use of a
-closed handle gets `-EBADF`. Each closing is a record.
+closed handle gets `-EBADF`. Its **mappings of files** end the same way
+(K430): a mapping keeps no handle, only the file's page cache, which
+knows the volume and the path its first reader opened (perhaps another
+link to the file), so the rule fails closed - a mapping of a file on a
+volume a taken folder grant was on is unmapped unless the grants left
+cover that path (for a shared writable mapping, with write), even a file
+the person handed it there; one on another volume, or of the boot image
+read-only, stays, and so does the program's own image (running code).
+The program's next touch of an ended mapping faults, as at any address
+nothing maps. Each closing and unmapping is a record.
 
 Honest limits: an operation already inside the kernel on that handle
 finishes; a socket closed this way ends with a normal close (data already
-handed to it may still go out); a file the program **mapped into memory**
-stays mapped; root's block rule about an agent stops its next connection,
+handed to it may still go out); root's block rule about an agent stops its next connection,
 not one already open (PLAN.md debt rows).
 
 ### 2.4 Asking the person (TK5b, K429)
@@ -449,8 +462,6 @@ entry has the numbers.
   (the next write attests them as an interrupted write's, and verify
   names each such place; after a clean stop they break the chain, K440 -
   unless the same hand also removed the store's `logs-closed` file).
-- **Revocation and mappings**: a file an agent mapped into memory stays
-  mapped after its grant is taken back.
 - **Root's block of an agent**: stops its next connection, not one
   already open (the connection log tags sockets by app, not by agent).
 - **Agents and incoming connections**: an agent may listen, but only

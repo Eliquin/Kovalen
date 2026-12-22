@@ -129,6 +129,11 @@ int  page_cache_get(struct vfs_file *file, struct page_cache **out);
 struct page_cache *page_cache_find(struct vfs_file *file);
 void page_cache_hold(struct page_cache *pc);
 void page_cache_put(struct page_cache *pc);
+/* Where the cache's file is: its file system, and the path inside it its
+ * reader was opened by (NULL: not known; another link to the same file
+ * may be what a program opened). Both fixed for the cache's life: valid
+ * while a reference is held. For an agent's revocation (K430). */
+struct filesystem *page_cache_place(const struct page_cache *pc, const char **relative_out);
 
 /* --- for the VFS (fs/vfs.c): read() and write() while a cache exists --- */
 

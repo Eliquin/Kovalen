@@ -691,6 +691,12 @@ struct page_cache *page_cache_find(struct vfs_file *file)
     return pc;
 }
 
+struct filesystem *page_cache_place(const struct page_cache *pc, const char **relative_out)
+{
+    *relative_out = pc->relative;
+    return pc->fs;
+}
+
 void page_cache_hold(struct page_cache *pc)
 {
     mutex_lock(&registry_lock);

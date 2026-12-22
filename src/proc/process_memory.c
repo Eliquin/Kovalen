@@ -730,6 +730,45 @@ int process_unmap(struct process *p, uintptr_t address)
     return err;
 }
 
+/* ------------------------------------- file mappings, for revocation -- */
+
+size_t process_file_mappings(struct process *p, uintptr_t from,
+                             struct process_file_mapping *out, size_t max)
+{
+    size_t count = 0;
+    mutex_lock(&p->memory_lock);
+    struct vm_region *r;
+    for_regions_from(p, from, r) {
+        if (count == max)
+            break;
+        if (r->start < from || r->kind != REGION_FILE || r->image)
+            continue;
+        page_cache_hold(r->cache);
+        out[count++] = (struct process_file_mapping){
+            .mapping_id = r->mapping_id, .cache = r->cache, .start = r->start,
+            .writes_file = r->shared && (r->max_prot & MEMORY_WRITE),
+        };
+    }
+    mutex_unlock(&p->memory_lock);
+    return count;
+}
+
+bool process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cache *cache)
+{
+    bool removed = false;
+    mutex_lock(&p->memory_lock);
+    struct vm_region *r;
+    for_regions_from(p, 0, r) {
+        if (r->kind == REGION_FILE && !r->image && r->mapping_id == mapping_id &&
+            r->cache == cache) {
+            destroy_region(p, r);
+            removed = true;
+        }
+    }
+    mutex_unlock(&p->memory_lock);
+    return removed;
+}
+
 /* ---------------------------------------------------------- SYS_MEMORY -- */
 
 int process_map(struct process *p, const struct memory_map_request *request,

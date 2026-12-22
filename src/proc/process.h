@@ -799,6 +799,30 @@ int  process_unmap_range(struct process *p, uintptr_t address, size_t length);
 int  process_protect(struct process *p, uintptr_t address, size_t length, uint32_t prot);
 int  process_sync(struct process *p, uintptr_t address, size_t length);
 int  process_advise_dont_need(struct process *p, uintptr_t address, size_t length);
+/*
+ * A program's file mappings, for an agent's revocation (K430,
+ * security/agents.c): one entry per piece of a mapping, in address
+ * order from `from`, the program's own image left out (it is running
+ * code, not data it opened). process_file_mappings fills at most `max`
+ * and returns how many it filled (`max`: there may be more; call again
+ * from past the last start); each entry holds a reference to its cache
+ * (page_cache_put it). process_end_mapping
+ * removes every piece of mapping `mapping_id` that still maps `cache`
+ * (changed shared pages go to the file's cache first, as an unmap): the
+ * program's next touch there faults, as at any address nothing maps.
+ * true if anything was removed (false: unmapped since).
+ */
+struct page_cache;
+struct process_file_mapping {
+    uint64_t           mapping_id;
+    struct page_cache *cache;
+    uintptr_t          start;           /* its first piece's address now */
+    bool               writes_file;     /* shared and may write: a write right */
+};
+size_t process_file_mappings(struct process *p, uintptr_t from,
+                             struct process_file_mapping *out, size_t max);
+bool   process_end_mapping(struct process *p, uint64_t mapping_id, struct page_cache *cache);
+
 /* The range is completely mapped by regions SYS_MEMORY may change: 0,
  * -ENOMEM (a hole), -EINVAL (image or stack). For MEMORY_ADVISE. */
 int  process_check_range(struct process *p, uintptr_t address, size_t length);

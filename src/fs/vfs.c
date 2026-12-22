@@ -1911,9 +1911,19 @@ static int statfs_with_device(struct filesystem *fs, struct fs_info *out)
     return err;
 }
 
+/* Lock held. An agent sees a volume's size and free space only through
+ * a place its grants cover (K430): a volume it has no grant on is none
+ * of its business, as its files are not. */
+static int statfs_checked(struct filesystem *fs, const char *relative, struct fs_info *out)
+{
+    struct cred cred = cred_current();
+    int err = agent_check(fs, relative, &cred, false);
+    return err == 0 ? statfs_with_device(fs, out) : err;
+}
+
 int vfs_statfs(const char *path, struct fs_info *out)
 {
-    return NAME_OP(path, FOLLOW, false, statfs_with_device(fs, out));
+    return NAME_OP(path, FOLLOW, false, statfs_checked(fs, relative, out));
 }
 
 static int serial_of(struct filesystem *fs, uint32_t *out)
