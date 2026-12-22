@@ -1631,6 +1631,11 @@ int vfs_readdir(struct vfs_file *file, struct file_entry *out)
     return result;
 }
 
+bool vfs_listing_keeps_place(const struct vfs_file *dir)
+{
+    return dir->type == FILE_TYPE_DIR && dir->fs->ops->listing_keeps_place;
+}
+
 int vfs_fstat(struct vfs_file *file, struct file_info *out)
 {
     mutex_lock(&file->fs->lock);

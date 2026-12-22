@@ -263,9 +263,22 @@ struct fat_volume {
      * cluster chain from its start again - O(directory size) FAT lookups
      * per slot. With this, the next access continues from here. Forgotten
      * whenever a chain is cut or freed (fat_set), since `slot_pos` might
-     * then point into clusters that are no longer this directory's. */
-    uint32_t slot_dir;                  /* 0: nothing remembered             */
-    struct chain_pos slot_pos;
+     * then point into clusters that are no longer this directory's.
+     * Two directories (K521): removing a name also writes its folder's
+     * own entry (the new modified time) in the folder above, and with one
+     * the next removal walked the chain from its start again. The one
+     * used longer ago is replaced. */
+    uint32_t slot_dir[2];               /* 0: nothing remembered             */
+    struct chain_pos slot_pos[2];
+    uint8_t  slot_next;                 /* which is replaced next            */
+
+    /* The same for the last listing (fat_readdir, K521): each entry used
+     * to walk the directory's chain from its first cluster to its slot, so
+     * listing n entries cost n^2/slots-per-cluster FAT lookups (5,000
+     * files: the listing 11 times as long as for 1,000). Forgotten with
+     * slot_dir. */
+    uint32_t list_dir;                  /* 0: nothing remembered             */
+    struct chain_pos list_pos;
 
     /* Where the last name found in each of a few directories starts
      * (dir_lookup_named, K431): the next lookup there reads on from it,
@@ -287,6 +300,8 @@ struct fat_volume {
         struct chain_pos pos;
     } hints[LOOKUP_HINTS];
     uint32_t hint_next;                 /* the one replaced next (round robin) */
+    uint64_t slots_read;                /* directory slots scanned (fat_steps) */
+    uint64_t chain_steps;               /* links followed by chain_get (same)  */
     bool     was_dirty;                 /* not unmounted cleanly last time    */
 
     /* Geometry, from the boot sector. */
@@ -633,7 +648,8 @@ static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
      * appends (end-of-chain -> link) and allocations keep it valid. */
     value &= FAT_MASK;
     if (value == 0 || valid_cluster(v, old)) {
-        v->slot_dir = 0;
+        v->slot_dir[0] = v->slot_dir[1] = 0;
+        v->list_dir = 0;
         /* The same for the lookup hints: a freed directory's cluster may
          * become another directory's, where the slot is no entry's start. */
         for (size_t i = 0; i < LOOKUP_HINTS; i++)
@@ -770,6 +786,7 @@ static int chain_get(struct fat_volume *v, uint32_t first, struct chain_pos *pos
     }
     while (pos->index < index) {
         uint32_t next;
+        v->chain_steps++;
         int err = fat_get(v, pos->cluster, &next);
         if (err < 0)
             return err;
@@ -948,17 +965,20 @@ static int slot_locate(struct fat_volume *v, uint32_t dir, struct chain_pos *pos
 }
 
 /* slot_locate for single accesses, continuing from the remembered
- * position when it is the same directory (see fat_volume.slot_pos). */
+ * position when it is one of the last two directories (fat_volume.slot_pos). */
 static int slot_locate_cached(struct fat_volume *v, uint32_t dir, uint32_t slot,
                               uint64_t *sector, uint32_t *offset)
 {
-    if (v->slot_dir != dir) {
-        v->slot_dir = dir;
-        v->slot_pos = (struct chain_pos){ 0, 0 };
+    unsigned i = v->slot_dir[0] == dir ? 0 : v->slot_dir[1] == dir ? 1 : 2;
+    if (i == 2) {
+        i = v->slot_next;
+        v->slot_dir[i] = dir;
+        v->slot_pos[i] = (struct chain_pos){ 0, 0 };
     }
-    int err = slot_locate(v, dir, &v->slot_pos, slot, sector, offset);
+    v->slot_next = (uint8_t)(1 - i);     /* the other is the older now */
+    int err = slot_locate(v, dir, &v->slot_pos[i], slot, sector, offset);
     if (err < 0)
-        v->slot_dir = 0;                /* don't keep a failed walk */
+        v->slot_dir[i] = 0;             /* don't keep a failed walk */
     return err;
 }
 
@@ -1046,6 +1066,7 @@ static int scan_raw(struct dir_scan *s, struct fat_dirent **d, uint32_t *slot_ou
         return 0;
     uint64_t sector;
     uint32_t offset;
+    s->v->slots_read++;                 /* (the volume's lock is held) */
     int r = slot_locate(s->v, s->dir, &s->pos, s->slot, &sector, &offset);
     if (r < 0) {
         /* slot_locate turns END_OF_CHAIN into -EIO; tell them apart. */
@@ -2351,9 +2372,15 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
     if (dir == 0)
         return -EIO;
     scan_start(&s, v, dir, (uint32_t)*cookie);
+    /* Go on along the chain from where the last listing of this folder
+     * stopped (chain_get starts over if the cookie is before it). */
+    if (v->list_dir == dir && valid_cluster(v, v->list_pos.cluster))
+        s.pos = v->list_pos;
     struct fat_owner owner;
     for (;;) {
         int r = scan_entry(&s, &e, out->name);
+        v->list_dir = r < 0 ? 0 : dir;  /* never keep a failed walk */
+        v->list_pos = s.pos;
         if (r <= 0)
             return r;
         owner = owner_below(v, &n->owner, dir, &e, out->name);
@@ -2814,7 +2841,7 @@ static void fat_unmount(struct filesystem *fs)
 
 static const struct fs_ops fat_ops = {
     .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
-    .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
+    .truncate = fat_truncate, .readdir = fat_readdir, .listing_keeps_place = true, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
     .rename = fat_rename, .replace = fat_replace, .sync = fat_sync, .fsync = fat_fsync,
     .statfs = fat_statfs, .unmount = fat_unmount,
@@ -2824,6 +2851,17 @@ static const struct fs_ops fat_ops = {
 bool fat_is_fat(const struct filesystem *fs)
 {
     return fs->ops == &fat_ops;
+}
+
+bool fat_steps(struct filesystem *fs, uint64_t *slots_read, uint64_t *chain_steps)
+{
+    if (fs == NULL || !fat_is_fat(fs))
+        return false;
+    mutex_lock(&fs->lock);
+    *slots_read = volume_of(fs)->slots_read;
+    *chain_steps = volume_of(fs)->chain_steps;
+    mutex_unlock(&fs->lock);
+    return true;
 }
 
 /* --------------------------------------------------------------- mount -- */

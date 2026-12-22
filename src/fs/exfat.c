@@ -2311,7 +2311,7 @@ static void exfat_unmount(struct filesystem *fs)
 
 static const struct fs_ops exfat_ops = {
     .open = exfat_open, .close = exfat_close, .read = exfat_read, .write = exfat_write,
-    .truncate = exfat_truncate, .readdir = exfat_readdir, .fstat = exfat_fstat,
+    .truncate = exfat_truncate, .readdir = exfat_readdir, .listing_keeps_place = true, .fstat = exfat_fstat,
     .stat = exfat_stat, .mkdir = exfat_mkdir, .unlink = exfat_unlink, .rmdir = exfat_rmdir,
     .rename = exfat_rename, .replace = exfat_replace,
     .chmod = exfat_chmod,                           /* no chown: exFAT has no owners */

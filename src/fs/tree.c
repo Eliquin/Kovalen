@@ -11,23 +11,31 @@
  * their batch is full. The listing is closed, then each name is looked at
  * (vfs_stat_beneath without following: a link is a link), a folder
  * emptied the same way one level deeper and removed, anything else
- * deleted. Then the folder is read again from its start, until a pass
- * finds it empty.
+ * deleted. Then the next batch is read (see below), until a pass from
+ * the start finds the folder empty.
  *
- * WHY FROM THE START EACH TIME. A listing that continued while names in
- * it are deleted works on FAT and ext4 (a deleted entry stays where it
- * was, or joins the one before) but not on every file system: the RAM
- * file system's position counts entries, and those after a deleted one
- * move up - half the names would be skipped. Reading from the start is
- * right on all of them; with TREE_BATCH names per pass the passes are n /
- * 64, and what they read again (FAT's deleted entries at the start) is
- * 1/64 of what the one-name-per-pass loop before read.
+ * WHERE EACH BATCH IS READ FROM (K521). On a file system whose listing
+ * keeps its place while names it gave are removed (vfs_listing_keeps_
+ * place: FAT and exFAT keep a removed entry as a free slot, ext4 joins it
+ * to the one before), the listing stays open and the next batch is read
+ * on from where the last one ended: one sweep reads the folder once.
+ * Reading from the start each time, as before, read FAT's freed slots
+ * again in every batch - n^2/128 entries for n names (5,000 names: the
+ * listing 7.3 times as long as for 1,000, measured). On the others (the
+ * RAM file system: its place counts entries, and those after a removed
+ * one move up, so going on would skip names) each batch is read from the
+ * start, which costs nothing there: the removed names are gone.
+ * Either way a sweep that found something is followed by one from the
+ * start, and only a sweep from the start that finds the folder empty
+ * ends it - so a name the listing went past (added behind it meanwhile,
+ * or skipped by a file system that moved it) is never left behind.
  *
  * MEMORY. Each level holds its batch of names (TREE_NAMES_BYTES, packed)
  * while the levels below it are deleted: at most TREE_DEPTH_MAX + 1
  * batches. The path below the top is one buffer, extended for a child and
- * cut back after it; one struct file_entry serves every listing (each is
- * closed before the level below starts).
+ * cut back after it; one struct file_entry serves every listing (a
+ * batch's names are copied out before the level below starts; the
+ * listing itself may stay open meanwhile - at most TREE_DEPTH_MAX + 1).
  */
 #include "fs/tree.h"
 #include "fs/vfs.h"
@@ -105,19 +113,27 @@ static int delete_contents(struct tree_walk *w, uint32_t depth)
     uint64_t held = 0, handled = 0;
     bool first = true;
     int err = 0;
+    struct vfs_file *dir = NULL;        /* the listing, open while it goes on */
+    bool swept = false;                 /* names found since it was opened  */
     for (;;) {
-        struct vfs_file *dir;
-        err = vfs_open_beneath(w->base, length > 0 ? w->rel : ".",
-                               FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
-        if (err < 0)
-            break;
+        if (dir == NULL) {
+            err = vfs_open_beneath(w->base, length > 0 ? w->rel : ".",
+                                   FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW, &dir);
+            if (err < 0) {
+                dir = NULL;
+                break;
+            }
+            swept = false;
+        }
         __atomic_add_fetch(&passes_done, 1, __ATOMIC_RELAXED);
         size_t count = 0, used = 0;
         uint64_t total = 0;
+        bool at_end = false;
         for (;;) {
             int r = vfs_readdir(dir, &w->entry);
             if (r <= 0) {
                 err = r;
+                at_end = true;
                 break;
             }
             const char *name = w->entry.name;
@@ -134,15 +150,25 @@ static int delete_contents(struct tree_walk *w, uint32_t depth)
                 break;                  /* the batch is full: enough */
             }
         }
-        vfs_close(dir);
         if (err < 0)
             break;
+        /* The first pass read the whole listing (to count it); a file
+         * system that loses its place reads every batch from the start;
+         * a listing at its end is over. Each reopens for the next batch. */
+        if (first || at_end || !vfs_listing_keeps_place(dir)) {
+            vfs_close(dir);
+            dir = NULL;
+        }
         if (first) {
             held = total;
             first = false;
         }
-        if (count == 0)
-            break;                      /* empty */
+        if (count == 0) {
+            if (!swept)
+                break;                  /* empty, read from the start */
+            continue;                   /* a sweep ended: once more from the start */
+        }
+        swept = true;
         const char *name = names;
         for (size_t i = 0; i < count; i++, name += strlen(name) + 1) {
             /* More handled than it ever held, twice over: something keeps
@@ -174,6 +200,8 @@ static int delete_contents(struct tree_walk *w, uint32_t depth)
         if (err < 0)
             break;
     }
+    if (dir != NULL)
+        vfs_close(dir);
     kfree(names);
     return err;
 }

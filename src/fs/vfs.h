@@ -87,6 +87,14 @@ struct fs_ops {
     /* Next directory entry after *cookie (0 = start), skipping "." and
      * "..". Returns 1 (and advances *cookie), 0 at the end, or an error. */
     int  (*readdir)(struct vfs_file *file, uint64_t *cookie, struct file_entry *out);
+    /* true: a listing's cookie keeps its place when entries before it are
+     * removed (FAT, exFAT: a removed entry stays a free slot; ext4: it
+     * joins the one before) - a listing may go on after deleting names it
+     * gave. false (the RAM file system: the cookie counts entries, and
+     * those after a removed one move up): it would skip names. Only a
+     * hint for speed (fs/tree.c, K521): tree.c ends with a pass from the
+     * start either way. */
+    bool listing_keeps_place;
     int  (*fstat)(struct vfs_file *file, struct file_info *out);
 
     int  (*stat)(struct filesystem *fs, const char *path, struct file_info *out);
@@ -335,6 +343,9 @@ uint64_t vfs_file_system_reads(void);
 int64_t vfs_seek(struct vfs_file *file, int64_t offset, int whence);
 int  vfs_truncate(struct vfs_file *file, uint64_t size);
 int  vfs_readdir(struct vfs_file *file, struct file_entry *out);    /* 1, 0, error */
+/* Does `dir`'s listing keep its place when names it gave are removed
+ * (fs_ops.listing_keeps_place)? */
+bool vfs_listing_keeps_place(const struct vfs_file *dir);
 int  vfs_fstat(struct vfs_file *file, struct file_info *out);
 /* SYS_FILE_SYNC, fsync: what the open `file` changed (its mapped pages
  * too) on the disk before it returns - its data and what describes it

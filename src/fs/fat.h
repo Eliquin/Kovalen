@@ -173,4 +173,9 @@ int  fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *o
 /* Is this filesystem ours? */
 bool fat_is_fat(const struct filesystem *fs);
 
+/* For the tests: how many directory slots the volume has scanned since it
+ * was mounted (readdir, look-ups, creates), and how many cluster-chain
+ * links it has followed. false: not a FAT volume. */
+bool fat_steps(struct filesystem *fs, uint64_t *slots_read, uint64_t *chain_steps);
+
 #endif

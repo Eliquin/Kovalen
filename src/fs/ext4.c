@@ -1445,7 +1445,7 @@ static void ext4_unmount(struct filesystem *fs)
 
 static const struct fs_ops ext4_ops = {
     .open = ext4_open, .close = ext4_close, .read = ext4_read, .write = ext4_write,
-    .truncate = ext4_truncate, .readdir = ext4_readdir, .fstat = ext4_fstat,
+    .truncate = ext4_truncate, .readdir = ext4_readdir, .listing_keeps_place = true, .fstat = ext4_fstat,
     .stat = ext4_stat, .mkdir = ext4_mkdir, .unlink = ext4_unlink, .rmdir = ext4_rmdir,
     .rename = ext4_rename, .replace = ext4_replace, .chmod = ext4_chmod, .chown = ext4_chown,
     .symlink = ext4_symlink, .readlink = ext4_readlink, .link = ext4_link,
