@@ -735,16 +735,30 @@ const char *rtl8168_test_restart_gives_up(volatile uint8_t *regs)
     return problem;
 }
 
-int rtl8168_probe(const struct pci_device *pci)
+/* Ours by the IDs alone (netdev.h: the names, K447); `pcie` is set for
+ * the PCI Express chips. */
+static bool rtl_ids(const struct pci_device *pci, bool *pcie)
 {
     if (pci->vendor_id != 0x10EC)
-        return 0;
-    bool pcie;
+        return false;
     switch (pci->device_id) {
-    case 0x8168: case 0x8161: pcie = true; break;      /* RTL8111/8168 */
-    case 0x8169: case 0x8167: pcie = false; break;     /* RTL8169, 8110 */
-    default: return 0;
+    case 0x8168: case 0x8161: *pcie = true; return true;      /* RTL8111/8168 */
+    case 0x8169: case 0x8167: *pcie = false; return true;     /* RTL8169, 8110 */
+    default: return false;
     }
+}
+
+bool rtl8168_claims(const struct pci_device *pci)
+{
+    bool pcie;
+    return rtl_ids(pci, &pcie);
+}
+
+int rtl8168_probe(const struct pci_device *pci)
+{
+    bool pcie;
+    if (!rtl_ids(pci, &pcie))
+        return 0;
     /* The registers: the first memory BAR (BAR 2 on the 8168, BAR 1 on
      * the 8169; BAR 0 is the same registers as I/O ports). */
     const struct pci_bar *bar = NULL;
