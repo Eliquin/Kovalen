@@ -4,7 +4,8 @@
  * tools/kovalen-musl-gcc. It prints a greeting and then checks what Phase
  * 1 promises - the start (arguments, the auxiliary vector, static TLS from
  * PT_TLS), stdio, malloc, clocks and sleeping, random bytes, uname - and
- * exits 0 only if all of it holds. The kernel's test
+ * exits 0 only if all of it holds ("random-wait": only getrandom's wait
+ * for an unseeded generator, K466). The kernel's test
  * (src/proc/musl_test.c) runs it and reads its exit code and output.
  */
 #include <errno.h>
@@ -43,8 +44,27 @@ static long long now_ns(clockid_t clock)
 	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+/* "muslhello random-wait", run by the kernel's test on a generator made
+ * not ready (K466): GRND_NONBLOCK says EAGAIN, a plain getrandom waits
+ * until the test makes the generator ready again, as Linux's blocks. */
+static int random_wait(void)
+{
+	unsigned char r[32];
+	errno = 0;
+	CHECK(getrandom(r, sizeof r, GRND_NONBLOCK) == -1 && errno == EAGAIN);
+	printf("muslhello: waiting for the generator\n");
+	fflush(stdout);
+	CHECK(getrandom(r, sizeof r, 0) == sizeof r);
+	if (failures != 0)
+		return 1;
+	printf("muslhello: random-wait passed\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "random-wait") == 0)
+		return random_wait();
 	printf("Hello from musl on Kovalen!\n");
 	fflush(stdout);
 

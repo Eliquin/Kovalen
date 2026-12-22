@@ -134,17 +134,30 @@ hidden long __kv_nanosleep(const void *request, void *remaining)
 	return __kv_err(r);
 }
 
+#define GRND_NONBLOCK_FLAG 1L        /* <sys/random.h>'s values */
+#define GRND_INSECURE_FLAG 4L
+
 hidden long __kv_getrandom(void *buffer, long size, long flags)
 {
 	if (flags & ~7L)        /* GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE */
 		return -KE_INVAL;
 	if (size < 0)
 		return -KE_INVAL;
-	/* Kovalen's generator never blocks and never runs dry. */
+	/* Kovalen's generator never runs dry once it is seeded. Until then
+	 * SOCKET_RANDOM waits up to a second and gives -EAGAIN (abi/socket.h).
+	 * Linux's getrandom without GRND_NONBLOCK blocks until the pool is
+	 * ready (K466), so a plain call tries again - each try is itself a
+	 * kernel wait of a second, never a busy loop. GRND_NONBLOCK gets the
+	 * EAGAIN (after that one wait: the kernel has no zero-wait form).
+	 * Differences from Linux, on purpose: GRND_INSECURE gets no unseeded
+	 * bytes (it behaves as GRND_NONBLOCK), and a signal does not end the
+	 * wait with EINTR (its handler runs; the wait goes on). */
 	long done = 0;
 	while (done < size) {
 		long n = size - done > (long)SOCKET_RANDOM_MAX ? (long)SOCKET_RANDOM_MAX : size - done;
 		long r = KV3(SYS_SOCKET, SOCKET_RANDOM, (char *)buffer + done, n);
+		if (r == -KE_AGAIN && done == 0 && !(flags & (GRND_NONBLOCK_FLAG | GRND_INSECURE_FLAG)))
+			continue;               /* not seeded yet: wait as Linux does */
 		if (r < 0)
 			return done > 0 ? done : __kv_err(r);
 		done += n;

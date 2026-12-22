@@ -94,12 +94,12 @@ static void say(struct sock *s, const char *text)
 }
 
 /* Run a program as an ordinary user; its exit code, and how long it took. */
-static int run(const char **argv, size_t argc, uint64_t *ms)
+static int run_in(const char *cwd, const char **argv, size_t argc, uint64_t *ms)
 {
     struct cred user = CRED_USER;
     struct process *p;
     uint64_t start = timer_uptime_ms();
-    if (process_spawn_as(argv[0], argv, argc, NULL, "/", 0, &user, &p) < 0)
+    if (process_spawn_as(argv[0], argv, argc, NULL, cwd, 0, &user, &p) < 0)
         return -1;
     int code = -1;
     process_wait(p, &code, false, WAIT_FOREVER);
@@ -107,6 +107,24 @@ static int run(const char **argv, size_t argc, uint64_t *ms)
     if (ms)
         *ms = timer_uptime_ms() - start;
     return code;
+}
+
+/* As an ordinary user, in / (where it can't write: FILE must be named). */
+static int run(const char **argv, size_t argc, uint64_t *ms)
+{
+    return run_in("/", argv, argc, ms);
+}
+
+/* A small file put there by the test (root's), to see it survive. */
+static int put_text(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text) ? 0 : -EIO;
 }
 
 /* "HTTP 34567 3145728 <sha256> DNS 34568" */
@@ -248,10 +266,16 @@ static void tls_side(struct ktest_context *ktest_ctx, struct sock *control,
         struct file_info st;
         KCHECK_EQ(vfs_stat("/tmp/tls-proper.bin", &st), 0);
         KCHECK_EQ(st.size, 100000u);
+        /* K480: the download goes to FILE.part; a cut one is deleted and
+         * the FILE already there is left as it was. */
         ksnprintf(url, sizeof url, "https://10.0.2.2:%s/until-close-cut", good);
+        KCHECK_EQ(put_text("/tmp/tls-cut.bin", "kept"), 0);
         const char *cut[] = { "fetch", "-q", url, "/tmp/tls-cut.bin" };
         KCHECK_EQ(run(cut, 4, NULL), 1);
-        KCHECK(vfs_stat("/tmp/tls-cut.bin", &st) < 0);
+        KCHECK_EQ(vfs_stat("/tmp/tls-cut.bin", &st), 0);
+        KCHECK_EQ(st.size, 4u);
+        KCHECK(vfs_stat("/tmp/tls-cut.bin.part", &st) < 0);
+        KCHECK(vfs_stat("/tmp/tls-proper.bin.part", &st) < 0);
         /* Never from https:// down to http://. */
         ksnprintf(url, sizeof url, "https://10.0.2.2:%s/to-http", good);
         const char *down[] = { "fetch", "-q", url, "/tmp/tls-down.bin" };
@@ -309,6 +333,22 @@ static void guest_side(struct ktest_context *ktest_ctx, struct sock *control,
     ksnprintf(url, sizeof url, "http://10.0.2.2:%s/redirect-chunked", plan->http_port);
     const char *chunked[] = { "fetch", "-q", "--sha256", plan->sha, url, "/tmp/e2e2.bin" };
     KCHECK_EQ(run(chunked, 6, NULL), 0);
+    /* K480: without FILE, the name is the typed address's, not the one a
+     * redirect led to; nothing is left as .part. */
+    const char *named[] = { "fetch", "-q", "--sha256", plan->sha, url };
+    KCHECK_EQ(run_in("/tmp", named, 5, NULL), 0);
+    struct file_info st;
+    KCHECK_EQ(vfs_stat("/tmp/redirect-chunked", &st), 0);
+    KCHECK_EQ(st.size, bytes);
+    KCHECK(vfs_stat("/tmp/chunked.bin", &st) < 0);
+    KCHECK(vfs_stat("/tmp/redirect-chunked.part", &st) < 0);
+    /* A wrong SHA-256 saves nothing (exit 5). */
+    const char *wrong[] = { "fetch", "-q", "--sha256",
+                            "0000000000000000000000000000000000000000000000000000000000000000",
+                            url, "/tmp/e2e-wrong.bin" };
+    KCHECK_EQ(run(wrong, 6, NULL), 5);
+    KCHECK(vfs_stat("/tmp/e2e-wrong.bin", &st) < 0);
+    KCHECK(vfs_stat("/tmp/e2e-wrong.bin.part", &st) < 0);
 
     const char *a[] = { "nslookup", "-p", plan->dns_port, "--expect", "192.0.2.77",
                         "e2e.kovalen.test", "10.0.2.2" };
