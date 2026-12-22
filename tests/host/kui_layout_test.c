@@ -989,6 +989,55 @@ static void test_install_many(void)
     kui_layout_free(l);
 }
 
+
+/* TK8a: person-only in a file: the column and the button in it are the
+ * person's; an agent's press is refused, the person's isn't; saving gives
+ * the same bytes. */
+static void test_person_only(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <column key=\"danger\" person-only=\"true\">\n"
+        "    <button key=\"wipe\" msg=\"wipe\">Wipe</button>\n"
+        "  </column>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    static const struct kui_layout_msg msgs[] = { { "wipe", 7 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 200, 100);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    static char text[4096];
+    kui_meaning(ui, text, sizeof text);
+    const char *wipe = strstr(text, "name=\"Wipe\"");
+    CHECK(wipe != NULL && strstr(wipe, " for=person") != NULL, "the button is the person's");
+    /* its id, from the meaning tree, as an agent would find it */
+    unsigned long long raw = 0;
+    const char *at = wipe != NULL ? wipe : text;
+    while (at > text && strncmp(at, " id=", 4) != 0)
+        at--;
+    CHECK(sscanf(at, " id=%llx", &raw) == 1, "the button's id");
+    kui_id id = (kui_id)raw;
+    CHECK(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == -EACCES, "an agent's press");
+    CHECK(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "the person's: %s",
+          kui_refusal(ui));
+    kui_destroy(ui);
+    kui_layout_free(l);
+}
+
 static void test_refusals(void)
 {
     REFUSED("", 0, "empty");
@@ -1315,6 +1364,7 @@ int main(int argc, char **argv)
     test_refusals();
     test_install_all_or_nothing();
     test_install_many();
+    test_person_only();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);
         return 1;

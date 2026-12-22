@@ -96,7 +96,7 @@ Children side by side, left to right.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### column
 
@@ -105,7 +105,7 @@ Children one under another.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### stack
 
@@ -114,7 +114,7 @@ Children on top of each other, later ones on top.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### grid
 
@@ -123,7 +123,7 @@ Children in equal columns, row by row.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `columns`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `columns`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### scroll
 
@@ -132,7 +132,7 @@ A column in a viewport that scrolls up and down.
 - Role in the meaning tree: `scroll`
 - Holds: elements
 - In layout files: yes
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### text
 
@@ -142,7 +142,7 @@ A line of text, or with wrap a paragraph.
 - Holds: text (its label)
 - In layout files: yes; a template part
 - States: disabled
-- Properties: `key`, `text`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `background`, `color`, `font`, `text-align`, `wrap`, `tooltip`, `font-size`
+- Properties: `key`, `text`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `background`, `color`, `font`, `text-align`, `wrap`, `tooltip`, `font-size`, `person-only`
 
 ### button
 
@@ -155,7 +155,7 @@ A push button; an icon button shows its mark.
 - Variants: normal primary danger flat icon tool
 - Sends: pressed: its value
 - States: hot pressed focused disabled away
-- Properties: `key`, `text`, `variant`, `disabled`, `value`, `msg`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `value`, `msg`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### custom
 
@@ -166,7 +166,7 @@ Drawn by the program (a painter): put a slot in a file.
 - In layout files: no
 - Sends: pressed (when focusable)
 - States: hot pressed focused
-- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`, `track`
+- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`, `track`, `person-only`
 
 ### box
 
@@ -175,7 +175,7 @@ A decorated box with no children (a knob, a swatch's face).
 - Role in the meaning tree: `decoration`
 - Holds: nothing
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `background`, `border`, `radius`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `background`, `border`, `radius`, `tooltip`, `person-only`
 
 ### mark
 
@@ -184,7 +184,7 @@ A small drawn sign, scaled to its room.
 - Role in the meaning tree: `decoration`
 - Holds: nothing
 - In layout files: yes; a template part
-- Properties: `key`, `disabled`, `value`, `mark`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `color`, `tooltip`
+- Properties: `key`, `disabled`, `value`, `mark`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `color`, `tooltip`, `person-only`
 
 ### checkbox
 
@@ -196,7 +196,7 @@ A check box and its label.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: !checked
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### switch
 
@@ -208,7 +208,7 @@ An on/off switch.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: !checked
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### radio
 
@@ -220,7 +220,7 @@ One choice of several.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: 1
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### image
 
@@ -229,7 +229,7 @@ A picture, scaled to fit (the program's pixels: put a slot in a file).
 - Role in the meaning tree: `image`
 - Holds: nothing
 - In layout files: no; a template part
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `radius`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `radius`, `tooltip`, `person-only`
 
 ### link
 
@@ -241,7 +241,7 @@ Text that acts.
 - A control (a template draws it); takes input
 - Sends: pressed: its value
 - States: hot pressed focused disabled away
-- Properties: `key`, `text`, `disabled`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### badge
 
@@ -252,7 +252,7 @@ A count in a pill, or a status sign.
 - In layout files: yes
 - A control (a template draws it)
 - Variants: count info warning error question
-- Properties: `key`, `text`, `variant`, `disabled`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`, `person-only`
 
 ### progress
 
@@ -263,7 +263,7 @@ A bar filled by its value.
 - In layout files: yes
 - A control (a template draws it)
 - States: warning danger
-- Properties: `key`, `disabled`, `value`, `min`, `max`, `warn-at`, `danger-at`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`
+- Properties: `key`, `disabled`, `value`, `min`, `max`, `warn-at`, `danger-at`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`, `person-only`
 
 ### slider
 
@@ -275,7 +275,7 @@ A value chosen along a track.
 - A control (a template draws it); takes input
 - Sends: while dragged and for keys: the new value
 - States: hot pressed focused disabled away
-- Properties: `key`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### segment
 
@@ -287,7 +287,7 @@ One part of a segmented control.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: 1
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### spinner
 
@@ -297,7 +297,7 @@ Busy: a turning arc.
 - Holds: nothing
 - In layout files: yes
 - A control (a template draws it)
-- Properties: `key`, `disabled`, `value`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`
+- Properties: `key`, `disabled`, `value`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `font-size`, `person-only`
 
 ### field
 
@@ -310,7 +310,7 @@ A one-line text box (search: a magnifier, Esc clears).
 - Variants: plain search
 - Sends: each edit: the new text
 - States: hot focused disabled over empty away
-- Properties: `key`, `text`, `variant`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### password
 
@@ -322,7 +322,7 @@ The system's password box: never restyled, never read by agents.
 - A control (a template draws it); takes input
 - Sends: each edit: the new text
 - States: hot focused disabled over empty away
-- Properties: `key`, `text`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`
+- Properties: `key`, `text`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`, `person-only`
 
 ### textarea
 
@@ -334,7 +334,7 @@ Several lines of text.
 - A control (a template draws it); takes input
 - Sends: each edit: the new text
 - States: hot focused disabled over empty away
-- Properties: `key`, `text`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `msg`, `placeholder`, `max-length`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### spinbox
 
@@ -347,7 +347,7 @@ A number (or a time) typed or stepped.
 - Variants: number time
 - Sends: on Enter, leaving it, a key or a chevron: the new value
 - States: hot focused disabled over empty away
-- Properties: `key`, `variant`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `variant`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### editor
 
@@ -368,7 +368,7 @@ Rows the program describes as they come into sight: put a slot in a file.
 - Variants: rows grid tiles
 - Sends: keys and clicks: the chosen index
 - States: focused
-- Properties: `key`, `variant`, `disabled`, `value`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `count`, `item-height`, `item-width`, `tooltip`, `multi`
+- Properties: `key`, `variant`, `disabled`, `value`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `count`, `item-height`, `item-width`, `tooltip`, `multi`, `person-only`
 
 ### item
 
@@ -380,7 +380,7 @@ A list's row or tile.
 - Not a template's; takes input; can be checked
 - Sends: activated: its index
 - States: hot checked away
-- Properties: `key`, `disabled`, `checked`, `value`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `level`, `tooltip`
+- Properties: `key`, `disabled`, `checked`, `value`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `level`, `tooltip`, `person-only`
 
 ### header
 
@@ -393,7 +393,7 @@ A column header that sorts (checked: sorted by it).
 - Variants: ascending descending
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### cell
 
@@ -404,7 +404,7 @@ A data grid's cell.
 - In layout files: no
 - Not a template's; takes input; can be checked
 - States: checked
-- Properties: `key`, `disabled`, `checked`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`
+- Properties: `key`, `disabled`, `checked`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `tooltip`, `person-only`
 
 ### disclosure
 
@@ -417,7 +417,7 @@ A fold chevron (header: with its label, an expander's).
 - Variants: plain header
 - Sends: pressed: !checked
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### layer
 
@@ -428,7 +428,7 @@ A pop-up above everything: a menu, a list, a tooltip, a dialog.
 - In layout files: yes
 - Variants: menu list tooltip dialog flyout toast
 - Sends: a click outside or Esc: close
-- Properties: `key`, `variant`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `placement`, `anchor`, `at-x`, `at-y`, `tooltip`
+- Properties: `key`, `variant`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `align-x`, `align-y`, `background`, `border`, `radius`, `clip`, `placement`, `anchor`, `at-x`, `at-y`, `tooltip`, `person-only`
 
 ### menu-item
 
@@ -441,7 +441,7 @@ A menu's row.
 - Variants: plain submenu choice
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `detail`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `detail`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### menu-title
 
@@ -453,7 +453,7 @@ A menu bar's title (checked: its menu is open).
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### dropdown
 
@@ -465,7 +465,7 @@ A closed drop-down: its text is the value.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: the program opens its list
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### tab
 
@@ -478,7 +478,7 @@ A tab (page: joins the page under it).
 - Variants: plain page
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### nav
 
@@ -490,7 +490,7 @@ A sidebar's item (checked: you are here).
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `disabled`, `checked`, `value`, `msg`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `disabled`, `checked`, `value`, `msg`, `mark`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### splitter
 
@@ -503,7 +503,7 @@ Between two panes: its value is the size of the one before it, points.
 - Variants: columns rows
 - Sends: dragged or keyed: the new size
 - States: hot pressed focused disabled away
-- Properties: `key`, `variant`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `variant`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### crumb
 
@@ -516,7 +516,7 @@ A breadcrumb's step.
 - Variants: plain edit
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `text`, `variant`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### calendar
 
@@ -527,7 +527,7 @@ A month of days (code: kui_calendar; put a slot in a file).
 - In layout files: no
 - Sends: keys: the date
 - States: focused
-- Properties: `key`, `disabled`, `value`, `min`, `msg`, `name`, `tooltip`
+- Properties: `key`, `disabled`, `value`, `min`, `msg`, `name`, `tooltip`, `person-only`
 
 ### day
 
@@ -539,7 +539,7 @@ A calendar's day.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: its date
 - States: hot pressed focused disabled checked away today outside marked weekend
-- Properties: `key`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### swatch
 
@@ -551,7 +551,7 @@ A colour to choose.
 - A control (a template draws it); takes input; can be checked
 - Sends: pressed: its value
 - States: hot pressed focused disabled checked away
-- Properties: `key`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `disabled`, `checked`, `value`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`
 
 ### command
 
@@ -572,7 +572,7 @@ Shares side by side, each as wide as its share (at least item-width points, 0: 4
 - In layout files: yes
 - Sends: keys and clicks: the chosen share's place
 - States: focused
-- Properties: `key`, `disabled`, `value`, `msg`, `placeholder`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `font`, `item-width`, `tooltip`
+- Properties: `key`, `disabled`, `value`, `msg`, `placeholder`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `font`, `item-width`, `tooltip`, `person-only`
 
 ### share
 
@@ -584,7 +584,7 @@ One share of a share bar: its colour, how full (value of max), chosen; free: hat
 - Not a template's; takes input; can be checked
 - Variants: used free
 - States: hot checked
-- Properties: `key`, `variant`, `disabled`, `checked`, `value`, `max`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `align-x`, `align-y`, `color`, `tooltip`, `share`
+- Properties: `key`, `variant`, `disabled`, `checked`, `value`, `max`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `align-x`, `align-y`, `color`, `tooltip`, `share`, `person-only`
 
 ### slot
 
@@ -602,7 +602,7 @@ A column on the card colour, 8-point corners, 12 points in.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes
-- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `align-x`, `align-y`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `align-x`, `align-y`, `tooltip`, `person-only`
 
 ### group
 
@@ -611,7 +611,7 @@ A caption over a card.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes
-- Properties: `key`, `title`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`
+- Properties: `key`, `title`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`, `person-only`
 
 ### expander
 
@@ -621,7 +621,7 @@ A header that shows or hides its content (the program keeps open).
 - Holds: elements
 - In layout files: yes
 - Sends: pressed: the open state asked for
-- Properties: `key`, `text`, `disabled`, `open`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`
+- Properties: `key`, `text`, `disabled`, `open`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`, `person-only`
 
 ### dialog
 
@@ -631,7 +631,7 @@ A modal pop-up in the window's middle: content, then a row of buttons.
 - Holds: elements
 - In layout files: yes
 - Sends: Esc: close
-- Properties: `key`, `title`, `disabled`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `tooltip`
+- Properties: `key`, `title`, `disabled`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `tooltip`, `person-only`
 
 ### menu
 
@@ -641,7 +641,7 @@ A menu's pop-up (menu-items).
 - Holds: elements
 - In layout files: yes
 - Sends: a click outside or Esc: close
-- Properties: `key`, `disabled`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `placement`, `anchor`, `at-x`, `at-y`, `tooltip`
+- Properties: `key`, `disabled`, `msg`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `placement`, `anchor`, `at-x`, `at-y`, `tooltip`, `person-only`
 
 ### menu-separator
 
@@ -713,7 +713,7 @@ The card page tabs join.
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes
-- Properties: `key`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `pad`, `gap`, `tooltip`, `person-only`
 
 ### segmented
 
@@ -722,7 +722,7 @@ A segmented control's track (segments).
 - Role in the meaning tree: `group`
 - Holds: elements
 - In layout files: yes
-- Properties: `key`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `tooltip`
+- Properties: `key`, `disabled`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `gap`, `tooltip`, `person-only`
 
 ### empty
 
@@ -731,7 +731,7 @@ An empty page: a big grey sign, its title and a hint.
 - Role in the meaning tree: `group`
 - Holds: nothing
 - In layout files: yes
-- Properties: `key`, `title`, `hint`, `disabled`, `mark`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`
+- Properties: `key`, `title`, `hint`, `disabled`, `mark`, `name`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `tooltip`, `person-only`
 
 ### infobar
 
@@ -752,4 +752,4 @@ A time typed or stepped as 24-hour 14:30.
 - In layout files: yes
 - Sends: the new time (minutes)
 - States: hot focused disabled over empty away
-- Properties: `key`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`
+- Properties: `key`, `disabled`, `value`, `min`, `max`, `step`, `msg`, `name`, `classes`, `template`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `color`, `radius`, `font`, `tooltip`, `shortcut`, `font-size`, `person-only`

@@ -204,7 +204,7 @@ const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
 /* -------------------------------------------------------- the elements -- */
 
 #define SIZE   (B(WIDTH) | B(HEIGHT) | B(MIN_WIDTH) | B(MAX_WIDTH) | B(MIN_HEIGHT) | B(MAX_HEIGHT))
-#define ID     (B(KEY) | B(NAME) | B(DISABLED) | B(TOOLTIP))
+#define ID     (B(KEY) | B(NAME) | B(DISABLED) | B(TOOLTIP) | B(PERSON_ONLY))
 #define STYLED (B(CLASSES))
 #define BOXL   (B(PAD) | B(GAP) | B(ALIGN_X) | B(ALIGN_Y) | B(BACKGROUND) | B(BORDER) | \
                 B(RADIUS) | B(CLIP))
