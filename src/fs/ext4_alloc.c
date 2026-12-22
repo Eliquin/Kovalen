@@ -509,6 +509,20 @@ static void put_time(struct volume *v, struct node *n, uint32_t at, uint32_t ext
     }
 }
 
+/* The times SYS_FILE_TIMES sets (K236): the access and modification
+ * times unless FILE_TIME_OMIT, and the change time (in->changed). The
+ * caller checked they fit (ext4_time_fits). */
+void ext4_inode_set_times(struct volume *v, struct node *n, const struct file_times *in)
+{
+    if (in->accessed_ns != FILE_TIME_OMIT)
+        put_time(v, n, I_ATIME, I_ATIME_EXTRA, in->accessed, in->accessed_ns);
+    if (in->modified_ns != FILE_TIME_OMIT) {
+        put_time(v, n, I_MTIME, I_MTIME_EXTRA, in->modified, in->modified_ns);
+        n->info.modified = in->modified;
+    }
+    put_time(v, n, I_CTIME, I_CTIME_EXTRA, in->changed, in->changed_ns);
+}
+
 void ext4_inode_touch(struct volume *v, struct node *n, unsigned which)
 {
     int64_t now;

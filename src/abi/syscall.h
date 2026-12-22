@@ -261,6 +261,10 @@ enum syscall_number {
      * `users` and `passwd NAME`; struct account_request below). */
     SYS_ACCOUNT         = 95, /* (uint32_t op = ACCOUNT_*, const struct account_request *,
                                *  void *out, size_t out_size)            -> see ACCOUNT_* */
+    /* A file's times: read all four, set the access and modification
+     * times (K236; abi/file.h, FILE TIMES, has the rules). */
+    SYS_FILE_TIMES      = 96, /* (uint32_t op = FILE_TIMES_*, uint64_t a, uint64_t b,
+                               *  uint32_t flags)                         -> 0 */
     SYS_COUNT
 };
 

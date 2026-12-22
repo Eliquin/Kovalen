@@ -590,6 +590,44 @@ KTEST(security_store_guard_sees_every_spelling_on_fat)
 
 /* ------------------------------------------------------------ service -- */
 
+/* reports.log holds `text`, and the kernel's record of it (K439) has
+ * the link of its last line as the end. */
+static bool text_in(const char *data, size_t size, const char *text)
+{
+    size_t n = strlen(text);
+    for (size_t i = 0; i + n <= size; i++)
+        if (memcmp(data + i, text, n) == 0)
+            return true;
+    return false;
+}
+
+static bool service_log_anchored(const char *text)
+{
+    static struct security_log_anchor list[SECURITY_ANCHORS_MAX];
+    void *data = NULL;
+    size_t size = 0;
+    if (security_store_read("reports.log", 1u << 20, &data, &size) < 0)
+        return false;
+    bool ok = false;
+    const char *log = data;
+    if (size > 1 && log[size - 1] == '\n' && text_in(log, size, text)) {
+        size_t start = size - 1;
+        while (start > 0 && log[start - 1] != '\n')
+            start--;
+        uint8_t link[LOG_CHAIN_HASH];
+        size_t body;
+        size_t n = security_store_log_anchors(list, SECURITY_ANCHORS_MAX);
+        if (log_chain_parse(log + start, size - 1 - start, link, &body))
+            for (size_t i = 0; i < n; i++)
+                if (strcmp(list[i].name, "reports.log") == 0)
+                    ok = list[i].writes > 0 && (list[i].flags & SECURITY_ANCHOR_END_KNOWN) &&
+                         !(list[i].flags & (SECURITY_ANCHOR_LOST | SECURITY_ANCHOR_CHANGED)) &&
+                         memcmp(list[i].end, link, LOG_CHAIN_HASH) == 0;
+    }
+    kfree(data);
+    return ok;
+}
+
 KTEST(security_service_is_protected_and_writes_the_store)
 {
     struct cred root = CRED_ROOT;
@@ -661,6 +699,17 @@ KTEST(security_service_is_protected_and_writes_the_store)
         KCHECK_EQ(security_store_read("ktsvc", 64, &data, &size), 0);
         KCHECK(size == 5 && memcmp(data, "again", 5) == 0);
         kfree(data);
+        /* K439: the service's log writes are anchored too - the kernel's
+         * record of reports.log (SECURITY_REPORT's) ends at the file's
+         * last linked line. */
+        KCHECK_EQ(security_events_report(UID_ROOT, 0, "kttest", "anchored by the service"), 0);
+        bool anchored = false;
+        for (int i = 0; i < 100 && !anchored; i++) {
+            anchored = service_log_anchored("anchored by the service");
+            if (!anchored)
+                thread_sleep_ms(50);
+        }
+        KCHECK(anchored);
         restore_store(&saved);
     }
     /* The kernel may stop it (shutdown does), programs may not. */

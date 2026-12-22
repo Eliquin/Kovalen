@@ -576,6 +576,15 @@ void ext4_inode_set_links(struct node *n, uint32_t links);
 #define TOUCH_M 4
 #define TOUCH_CR 8                      /* the creation time (new inodes) */
 void ext4_inode_touch(struct volume *v, struct node *n, unsigned which);
+void ext4_inode_set_times(struct volume *v, struct node *n, const struct file_times *in);
+/* Can an inode time hold `seconds`? 32 bits signed and two epoch bits
+ * (with the extra fields): 1901-12-13 to 2446-05-10; without them only
+ * the 32 bits. */
+static inline bool ext4_time_fits(bool extra, int64_t seconds)
+{
+    int64_t high = extra ? (1ll << 34) - (1ll << 31) - 1 : INT32_MAX;
+    return seconds >= INT32_MIN && seconds <= high;
+}
 /* Extent trees. Map [lblk, lblk + count) to physical blocks from pblk on
  * (the range must be a hole). */
 int  ext4_extent_insert(struct volume *v, struct node *n, uint32_t lblk, uint64_t pblk,
@@ -645,6 +654,9 @@ int  ext4_w_rmdir(struct filesystem *fs, const char *path);
 int  ext4_w_rename(struct filesystem *fs, const char *from, const char *to);
 int  ext4_w_chmod(struct filesystem *fs, const char *path, uint32_t mode);
 int  ext4_w_chown(struct filesystem *fs, const char *path, uint32_t uid, uint32_t gid);
+/* SYS_FILE_TIMES: `path`'s times, or `open`'s (an open file's node). */
+int  ext4_w_set_times(struct filesystem *fs, const char *path, struct node *open,
+                      const struct file_times *in);
 int  ext4_w_symlink(struct filesystem *fs, const char *path, const char *target);
 int  ext4_w_link(struct filesystem *fs, const char *existing, const char *path);
 

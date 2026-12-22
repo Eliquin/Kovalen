@@ -11,8 +11,10 @@
  *     path (FNV-1a, never 0): the same name gives the same number, which
  *     is what programs compare (cp a a, find's loop check). Two hard links
  *     to one file get two numbers (debt K236).
- *   - access times: st_atime is the modification time; utimensat is
- *     ENOSYS (debt K236).
+ *   - access times are kept but never moved by reading (abi/file.h,
+ *     FILE TIMES: "noatime"); utimensat and futimens set them, and the
+ *     modification time, through SYS_FILE_TIMES (K236). What each file
+ *     system keeps is there too (FAT32 keeps an access day, no ctime).
  *   - a mode at creation: Kovalen's FILE_OPEN makes files with its
  *     defaults; a new file then gets mode & ~umask with SYS_CHMOD.
  */
@@ -271,6 +273,19 @@ static void fill_stat(struct kv_stat *st, const struct file_info *info, const ch
 	st->st_ctime_sec = info->created ? info->created : info->modified;
 }
 
+/* The four times with their nanoseconds (SYS_FILE_TIMES), over what
+ * fill_stat put there from struct file_info. On a kernel or a file that
+ * gives none (a device), fill_stat's stay. */
+static void fill_times(struct kv_stat *st, const struct file_times *t)
+{
+	st->st_atime_sec = t->accessed;
+	st->st_atime_nsec = t->accessed_ns;
+	st->st_mtime_sec = t->modified;
+	st->st_mtime_nsec = t->modified_ns;
+	st->st_ctime_sec = t->changed;
+	st->st_ctime_nsec = t->changed_ns;
+}
+
 /* A descriptor with no file behind it: a pipe, socket or the console. */
 static long stat_special(unsigned long long e, struct kv_stat *st)
 {
@@ -302,6 +317,9 @@ hidden long __kv_fstat(long fd, void *out)
 	if (r < 0)
 		return __kv_err(r);
 	fill_stat(out, &info, __kv_handle_path(KV_FD_HANDLE(e)));
+	struct file_times t;
+	if (KV4(SYS_FILE_TIMES, FILE_TIMES_FGET, KV_FD_HANDLE(e), &t, 0) == 0)
+		fill_times(out, &t);
 	return 0;
 }
 
@@ -330,7 +348,102 @@ hidden long __kv_fstatat(long dirfd, const char *path, void *out, long flags)
 	if (r < 0)
 		return __kv_err(r);
 	fill_stat(out, &info, abs);
+	struct file_times t;
+	if (KV4(SYS_FILE_TIMES, FILE_TIMES_GET, abs, &t,
+	        (flags & L_AT_SYMLINK_NOFOLLOW) ? FILE_TIMES_NOFOLLOW : 0) == 0)
+		fill_times(out, &t);
 	return 0;
+}
+
+/* ------------------------------------------------------------- times -- */
+
+#define L_UTIME_NOW  0x3fffffffL
+#define L_UTIME_OMIT 0x3ffffffeL
+
+struct kv_timespec { long tv_sec, tv_nsec; };
+
+/* One time of utimensat's pair into Kovalen's: UTIME_NOW and UTIME_OMIT
+ * are FILE_TIME_NOW and FILE_TIME_OMIT; anything else must be a real
+ * nanosecond count. */
+static long one_time(const struct kv_timespec *ts, int64_t *seconds, uint32_t *ns)
+{
+	if (ts->tv_nsec == L_UTIME_NOW || ts->tv_nsec == L_UTIME_OMIT) {
+		*seconds = 0;
+		*ns = ts->tv_nsec == L_UTIME_NOW ? FILE_TIME_NOW : FILE_TIME_OMIT;
+		return 0;
+	}
+	if (ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L)
+		return -KE_INVAL;
+	*seconds = ts->tv_sec;
+	*ns = (uint32_t)ts->tv_nsec;
+	return 0;
+}
+
+/* utimensat (and futimens: path NULL, or "" with AT_EMPTY_PATH, means
+ * the descriptor's own file). times NULL: both now. A link's own times
+ * can't be set (AT_SYMLINK_NOFOLLOW on a link: EOPNOTSUPP). */
+hidden long __kv_utimensat(long dirfd, const char *path, const void *times, long flags)
+{
+	if (flags & ~(L_AT_SYMLINK_NOFOLLOW | L_AT_EMPTY_PATH))
+		return -KE_INVAL;
+	struct file_times t;
+	__builtin_memset(&t, 0, sizeof t);
+	if (times == 0) {
+		t.accessed_ns = t.modified_ns = FILE_TIME_NOW;
+	} else {
+		const struct kv_timespec *ts = times;
+		long r = one_time(&ts[0], &t.accessed, &t.accessed_ns);
+		if (r == 0)
+			r = one_time(&ts[1], &t.modified, &t.modified_ns);
+		if (r < 0)
+			return r;
+	}
+	if (path == 0 || (path[0] == 0 && (flags & L_AT_EMPTY_PATH))) {
+		unsigned long long e = __kv_fd_get(dirfd);
+		if (e == 0)
+			return -KE_BADF;
+		if (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR)
+			return -KE_NOSYS;       /* a pipe, socket or the console */
+		return __kv_err(KV4(SYS_FILE_TIMES, FILE_TIMES_FSET, KV_FD_HANDLE(e), &t, 0));
+	}
+	if (path[0] == 0)
+		return -KE_NOENT;
+	char abs[FILE_PATH_MAX];
+	long r = __kv_resolve(dirfd, path, abs);
+	if (r < 0)
+		return r;
+	int nofollow = (flags & L_AT_SYMLINK_NOFOLLOW) != 0;
+	r = KV4(SYS_FILE_TIMES, FILE_TIMES_SET, abs, &t, nofollow ? FILE_TIMES_NOFOLLOW : 0);
+	if (r == -KE_LOOP && nofollow)
+		return -KE_OPNOTSUPP;           /* the link itself was meant */
+	return __kv_err(r);
+}
+
+/* utimes and futimesat (timevals, microseconds) - musl's own functions
+ * go through utimensat; these are for a direct syscall(). */
+hidden long __kv_futimesat(long dirfd, const char *path, const void *tv)
+{
+	if (tv == 0)
+		return __kv_utimensat(dirfd, path, 0, 0);
+	const long *v = tv;
+	struct kv_timespec ts[2];
+	for (int i = 0; i < 2; i++) {
+		if (v[2 * i + 1] < 0 || v[2 * i + 1] >= 1000000L)
+			return -KE_INVAL;
+		ts[i].tv_sec = v[2 * i];
+		ts[i].tv_nsec = v[2 * i + 1] * 1000;
+	}
+	return __kv_utimensat(dirfd, path, ts, 0);
+}
+
+/* utime: struct utimbuf (seconds only). */
+hidden long __kv_utime(const char *path, const void *buf)
+{
+	if (buf == 0)
+		return __kv_utimensat(L_AT_FDCWD, path, 0, 0);
+	const long *v = buf;
+	struct kv_timespec ts[2] = { { v[0], 0 }, { v[1], 0 } };
+	return __kv_utimensat(L_AT_FDCWD, path, ts, 0);
 }
 
 /* statx: what musl's fstatat does not use on x86-64, but programs may

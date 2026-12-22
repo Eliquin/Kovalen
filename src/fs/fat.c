@@ -263,9 +263,22 @@ struct fat_volume {
      * cluster chain from its start again - O(directory size) FAT lookups
      * per slot. With this, the next access continues from here. Forgotten
      * whenever a chain is cut or freed (fat_set), since `slot_pos` might
-     * then point into clusters that are no longer this directory's. */
-    uint32_t slot_dir;                  /* 0: nothing remembered             */
-    struct chain_pos slot_pos;
+     * then point into clusters that are no longer this directory's.
+     * Two directories (K521): removing a name also writes its folder's
+     * own entry (the new modified time) in the folder above, and with one
+     * the next removal walked the chain from its start again. The one
+     * used longer ago is replaced. */
+    uint32_t slot_dir[2];               /* 0: nothing remembered             */
+    struct chain_pos slot_pos[2];
+    uint8_t  slot_next;                 /* which is replaced next            */
+
+    /* The same for the last listing (fat_readdir, K521): each entry used
+     * to walk the directory's chain from its first cluster to its slot, so
+     * listing n entries cost n^2/slots-per-cluster FAT lookups (5,000
+     * files: the listing 11 times as long as for 1,000). Forgotten with
+     * slot_dir. */
+    uint32_t list_dir;                  /* 0: nothing remembered             */
+    struct chain_pos list_pos;
 
     /* Where the last name found in each of a few directories starts
      * (dir_lookup_named, K431): the next lookup there reads on from it,
@@ -287,6 +300,8 @@ struct fat_volume {
         struct chain_pos pos;
     } hints[LOOKUP_HINTS];
     uint32_t hint_next;                 /* the one replaced next (round robin) */
+    uint64_t slots_read;                /* directory slots scanned (fat_steps) */
+    uint64_t chain_steps;               /* links followed by chain_get (same)  */
     bool     was_dirty;                 /* not unmounted cleanly last time    */
 
     /* Geometry, from the boot sector. */
@@ -447,6 +462,24 @@ static int64_t fat_to_unix(uint16_t date, uint16_t time)
         .minute = (uint8_t)((time >> 5) & 63), .second = (uint8_t)((time & 31) * 2),
     };
     return time_is_valid(&dt) ? time_to_unix(&dt) : 0;
+}
+
+/* `seconds` + `ns` as a FAT date, time (2 s steps) and 10 ms count (the
+ * odd second and the hundredths, 0-199): false if FAT can't hold it
+ * (before 1980 or after 2107). */
+static bool fat_stamp(int64_t seconds, uint32_t ns, uint16_t *date, uint16_t *time,
+                      uint8_t *tenth)
+{
+    if (seconds < FAT_EPOCH)
+        return false;
+    struct date_time dt;
+    time_from_unix(seconds, &dt);
+    if (dt.year > 2107)
+        return false;
+    *date = (uint16_t)(((dt.year - 1980) << 9) | (dt.month << 5) | dt.day);
+    *time = (uint16_t)((dt.hour << 11) | (dt.minute << 5) | (dt.second / 2));
+    *tenth = (uint8_t)((dt.second % 2) * 100 + ns / 10000000u);
+    return true;
 }
 
 static void touch_modified(struct fat_dirent *d)
@@ -633,7 +666,8 @@ static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
      * appends (end-of-chain -> link) and allocations keep it valid. */
     value &= FAT_MASK;
     if (value == 0 || valid_cluster(v, old)) {
-        v->slot_dir = 0;
+        v->slot_dir[0] = v->slot_dir[1] = 0;
+        v->list_dir = 0;
         /* The same for the lookup hints: a freed directory's cluster may
          * become another directory's, where the slot is no entry's start. */
         for (size_t i = 0; i < LOOKUP_HINTS; i++)
@@ -770,6 +804,7 @@ static int chain_get(struct fat_volume *v, uint32_t first, struct chain_pos *pos
     }
     while (pos->index < index) {
         uint32_t next;
+        v->chain_steps++;
         int err = fat_get(v, pos->cluster, &next);
         if (err < 0)
             return err;
@@ -948,17 +983,20 @@ static int slot_locate(struct fat_volume *v, uint32_t dir, struct chain_pos *pos
 }
 
 /* slot_locate for single accesses, continuing from the remembered
- * position when it is the same directory (see fat_volume.slot_pos). */
+ * position when it is one of the last two directories (fat_volume.slot_pos). */
 static int slot_locate_cached(struct fat_volume *v, uint32_t dir, uint32_t slot,
                               uint64_t *sector, uint32_t *offset)
 {
-    if (v->slot_dir != dir) {
-        v->slot_dir = dir;
-        v->slot_pos = (struct chain_pos){ 0, 0 };
+    unsigned i = v->slot_dir[0] == dir ? 0 : v->slot_dir[1] == dir ? 1 : 2;
+    if (i == 2) {
+        i = v->slot_next;
+        v->slot_dir[i] = dir;
+        v->slot_pos[i] = (struct chain_pos){ 0, 0 };
     }
-    int err = slot_locate(v, dir, &v->slot_pos, slot, sector, offset);
+    v->slot_next = (uint8_t)(1 - i);     /* the other is the older now */
+    int err = slot_locate(v, dir, &v->slot_pos[i], slot, sector, offset);
     if (err < 0)
-        v->slot_dir = 0;                /* don't keep a failed walk */
+        v->slot_dir[i] = 0;             /* don't keep a failed walk */
     return err;
 }
 
@@ -1046,6 +1084,7 @@ static int scan_raw(struct dir_scan *s, struct fat_dirent **d, uint32_t *slot_ou
         return 0;
     uint64_t sector;
     uint32_t offset;
+    s->v->slots_read++;                 /* (the volume's lock is held) */
     int r = slot_locate(s->v, s->dir, &s->pos, s->slot, &sector, &offset);
     if (r < 0) {
         /* slot_locate turns END_OF_CHAIN into -EIO; tell them apart. */
@@ -2351,9 +2390,15 @@ static int fat_readdir(struct vfs_file *file, uint64_t *cookie, struct file_entr
     if (dir == 0)
         return -EIO;
     scan_start(&s, v, dir, (uint32_t)*cookie);
+    /* Go on along the chain from where the last listing of this folder
+     * stopped (chain_get starts over if the cookie is before it). */
+    if (v->list_dir == dir && valid_cluster(v, v->list_pos.cluster))
+        s.pos = v->list_pos;
     struct fat_owner owner;
     for (;;) {
         int r = scan_entry(&s, &e, out->name);
+        v->list_dir = r < 0 ? 0 : dir;  /* never keep a failed walk */
+        v->list_pos = s.pos;
         if (r <= 0)
             return r;
         owner = owner_below(v, &n->owner, dir, &e, out->name);
@@ -2398,6 +2443,84 @@ static int fat_stat(struct filesystem *fs, const char *path, struct file_info *o
     struct fat_node *open = is_root ? NULL : node_find(v, e.dir, e.slot);
     fill_info(v, open != NULL ? &open->de : &e.de, is_root, &owner, out);
     return 0;
+}
+
+/* SYS_FILE_TIMES (K236; abi/file.h, FILE TIMES). The entry - through its
+ * node, which holds the copy an open file writes back. The root folder
+ * has no entry: no times (GET 0s, SET -ENOSYS). */
+static int fat_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                     struct file_times *out)
+{
+    struct fat_volume *v = volume_of(fs);
+    struct fat_dirent de;
+    bool is_root;
+    if (path == NULL) {
+        struct fat_node *n = file->node;
+        is_root = n->slot == NO_SLOT;
+        de = n->de;
+    } else {
+        struct fat_entry e;
+        int err = walk(v, path, strlen(path), &e, &is_root);
+        if (err < 0)
+            return err;
+        struct fat_node *open = is_root ? NULL : node_find(v, e.dir, e.slot);
+        de = open != NULL ? open->de : e.de;
+    }
+    memset(out, 0, sizeof *out);
+    if (is_root)
+        return 0;
+    out->modified = out->changed = fat_to_unix(de.modified_date, de.modified_time);
+    out->accessed = fat_to_unix(de.accessed_date, 0);
+    out->created = fat_to_unix(de.created_date, de.created_time);
+    if (out->created != 0 && de.created_tenth < 200) {
+        out->created += de.created_tenth / 100;
+        out->created_ns = (uint32_t)(de.created_tenth % 100) * 10000000u;
+    }
+    out->kept = FILE_TIME_ACCESSED | FILE_TIME_MODIFIED | FILE_TIME_CREATED;
+    return 0;
+}
+
+static int fat_set_times(struct filesystem *fs, const char *path, struct vfs_file *file,
+                         const struct file_times *in)
+{
+    struct fat_volume *v = volume_of(fs);
+    if (v->read_only)
+        return -EROFS;
+    uint16_t a_date = 0, a_time, m_date = 0, m_time;
+    uint8_t tenth;
+    if ((in->accessed_ns != FILE_TIME_OMIT &&
+         !fat_stamp(in->accessed, in->accessed_ns, &a_date, &a_time, &tenth)) ||
+        (in->modified_ns != FILE_TIME_OMIT &&
+         !fat_stamp(in->modified, in->modified_ns, &m_date, &m_time, &tenth)))
+        return -EINVAL;                 /* before 1980 or after 2107 */
+    struct fat_node *n;
+    if (path == NULL) {
+        n = file->node;
+        n->refs++;
+    } else {
+        struct fat_entry e;
+        bool is_root;
+        int err = walk(v, path, strlen(path), &e, &is_root);
+        if (err < 0)
+            return err;
+        if (is_root)
+            return -ENOSYS;
+        n = node_get(v, &e);
+        if (n == NULL)
+            return -ENOMEM;
+    }
+    int err = -ENOSYS;
+    if (n->slot != NO_SLOT) {
+        if (in->accessed_ns != FILE_TIME_OMIT)
+            n->de.accessed_date = a_date;           /* the day only */
+        if (in->modified_ns != FILE_TIME_OMIT) {
+            n->de.modified_date = m_date;
+            n->de.modified_time = m_time;           /* 2 s steps */
+        }
+        err = node_store(v, n);
+    }
+    node_put(n);
+    return err;
 }
 
 /* chmod: FAT keeps only "read-only" - set when the mode has no w bit at
@@ -2836,16 +2959,27 @@ static void fat_unmount(struct filesystem *fs)
 
 static const struct fs_ops fat_ops = {
     .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
-    .truncate = fat_truncate, .readdir = fat_readdir, .fstat = fat_fstat,
+    .truncate = fat_truncate, .readdir = fat_readdir, .listing_keeps_place = true, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
     .rename = fat_rename, .replace = fat_replace, .sync = fat_sync, .fsync = fat_fsync,
     .statfs = fat_statfs, .unmount = fat_unmount,
-    .chmod = fat_chmod,                 /* no chown: FAT has no owners (-ENOSYS) */
+    .chmod = fat_chmod, .times = fat_times, .set_times = fat_set_times,                 /* no chown: FAT has no owners (-ENOSYS) */
 };
 
 bool fat_is_fat(const struct filesystem *fs)
 {
     return fs->ops == &fat_ops;
+}
+
+bool fat_steps(struct filesystem *fs, uint64_t *slots_read, uint64_t *chain_steps)
+{
+    if (fs == NULL || !fat_is_fat(fs))
+        return false;
+    mutex_lock(&fs->lock);
+    *slots_read = volume_of(fs)->slots_read;
+    *chain_steps = volume_of(fs)->chain_steps;
+    mutex_unlock(&fs->lock);
+    return true;
 }
 
 /* --------------------------------------------------------------- mount -- */

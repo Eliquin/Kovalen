@@ -21,6 +21,11 @@
  *     to an agent's log, by securityk and by the kernel's writer, on FAT32
  *     and ext4, loses no line but the oldest copy's and breaks no link
  *     (agent_log_rotation_survives_power_cuts, at the end).
+ *   - K439, the kernel's record of this start: a last line cut off, the
+ *     links recomputed from a forged start, a copy deleted, and the whole
+ *     log deleted are each caught (anchor=cut, changed, dropped,
+ *     missing) where the chain alone still checks; only root may read
+ *     the record.
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -34,8 +39,8 @@
 #include "lib/log_chain.h"
 #include "lib/string.h"
 #include "lib/format.h"
-#include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "lib/errno.h"
 
 #define CHAIN_MOUNT  "/tmp/ktchain"
 #define CHAIN_STORE  CHAIN_MOUNT "/Kovalen/System"
@@ -353,6 +358,194 @@ static void with_test_store(struct ktest_context *ktest_ctx,
     KCHECK_EQ(unmounted, 0);
     vfs_rmdir(CHAIN_MOUNT);
     kfree(saved_mount);
+}
+
+/* ------------------------------------------------ the anchor (K439) -- */
+
+/* Guard off for a moment, as a disk in another computer: */
+/* the last line of `path` cut off; */
+static int cut_last_line(const char *path)
+{
+    security_store_detach();
+    void *data = NULL;
+    size_t size = 0;
+    int err = vfs_read_whole(path, 1u << 20, &data, &size);
+    if (err == 0 && size < 2)
+        err = -EINVAL;
+    if (err == 0) {
+        const char *text = data;
+        size_t keep = size - 1;
+        while (keep > 0 && text[keep - 1] != '\n')
+            keep--;
+        struct vfs_file *f;
+        err = vfs_open(path, FILE_WRITE, &f);
+        if (err == 0) {
+            err = vfs_truncate(f, keep);
+            vfs_close(f);
+        }
+    }
+    kfree(data);
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+    return err;
+}
+
+/* `path` replaced by `count` new lines whose links are all computed
+ * again from the start - a chain that checks by itself; */
+static int recompute(const char *path, unsigned count)
+{
+    static char text[4096], sealed[8192];
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++)
+        used += ksnprintf(text + used, sizeof text - used,
+                          "2026-12-16 12:00:00 ktest uid=0 pid=1 forged line %u\n", i);
+    struct log_chain chain;
+    memset(&chain, 0, sizeof chain);
+    size_t need = log_chain_sealed_size(text, used, NULL);
+    if (need > sizeof sealed)
+        return -ENOSPC;
+    size_t n = log_chain_seal(&chain, NULL, text, used, sealed, sizeof sealed);
+    security_store_detach();
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err == 0) {
+        long w = vfs_write(f, sealed, n);
+        err = w == (long)n ? 0 : -EIO;
+        vfs_close(f);
+    }
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+    return err;
+}
+
+/* `path` deleted. */
+static int drop(const char *path)
+{
+    security_store_detach();
+    int err = vfs_unlink(path);
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+    return err;
+}
+
+/* A new start: forgotten what this one knew, the store attached again
+ * before anything is written (as a boot does). */
+static void new_start(void)
+{
+    security_store_test_restart(false);
+    security_store_detach();
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+}
+
+/* The kernel's record of the test log, or NULL. */
+static const struct security_log_anchor *chain_anchor(void)
+{
+    static struct security_log_anchor list[SECURITY_ANCHORS_MAX];
+    size_t n = security_store_log_anchors(list, SECURITY_ANCHORS_MAX);
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(list[i].name, CHAIN_LOG) == 0)
+            return &list[i];
+    return NULL;
+}
+
+/* `security verify --report`: its exit code, and whether the test log's
+ * line holds `result` and `anchor` (words as the program prints them). */
+static int verify_says(const char *result, const char *anchor, bool *says)
+{
+    static char out[8192];
+    int code = run_verify(out, sizeof out);
+    const char *line = strstr(out, "log=" CHAIN_LOG " ");
+    char want[96];
+    ksnprintf(want, sizeof want, "result=%s anchor=%s\n", result, anchor);
+    const char *end = line != NULL ? strchr(line, '\n') : NULL;
+    const char *at = line != NULL ? strstr(line, want) : NULL;
+    *says = at != NULL && end != NULL && at + strlen(want) - 1 == end;
+    if (!*says)
+        kprintf("(verify said: %s) ", out);
+    return code;
+}
+
+static void anchor_checks(struct ktest_context *ktest_ctx)
+{
+    bool says;
+    struct log_chain_verify v;
+    /* Written in this start: the files agree with the record. */
+    KCHECK_EQ(append_lines(0, 20), 0);
+    const struct security_log_anchor *a = chain_anchor();
+    KCHECK(a != NULL);
+    if (a == NULL)
+        return;
+    KCHECK_EQ(a->writes, 1);
+    KCHECK_EQ(a->flags, SECURITY_ANCHOR_END_KNOWN);   /* a new log: no start */
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+
+    /* 1. The last line cut off: the chain alone still checks; the
+     * record doesn't. */
+    KCHECK_EQ(cut_last_line(CHAIN_STORE "/" CHAIN_LOG), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == 0 && v.restarts == 0 && v.linked == 19);
+    KCHECK_EQ(verify_says("broken", "cut", &says), 1);
+    KCHECK(says);
+    /* ... and the next write can't hide it: it finds the end moved. */
+    KCHECK_EQ(append_lines(20, 2), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && (a->flags & SECURITY_ANCHOR_CHANGED));
+    KCHECK_EQ(verify_says("broken", "changed", &says), 1);
+    KCHECK(says);
+
+    /* 2. A new start finds the log as it is (what came before a start is
+     * not covered); then every link computed again from a forged
+     * start: it checks by itself, not against the record. */
+    new_start();
+    KCHECK_EQ(append_lines(30, 3), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && a->flags == (SECURITY_ANCHOR_START_KNOWN | SECURITY_ANCHOR_END_KNOWN));
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+    KCHECK_EQ(recompute(CHAIN_STORE "/" CHAIN_LOG, 12), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == 0 && v.restarts == 0 && !v.started_mid_chain);
+    KCHECK_EQ(verify_says("broken", "cut", &says), 1);
+    KCHECK(says);
+
+    /* 3. Another start; rotated once: still agrees. The copy that holds
+     * where this start began deleted: the chain alone calls the rest
+     * intact ("its start was rotated away"), the record doesn't. */
+    new_start();
+    KCHECK_EQ(append_lines(40, 1), 0);
+    int err = 0;
+    for (unsigned call = 0; call < 20 && err == 0; call++)
+        err = append_lines(100 + call * 100, 100);
+    KCHECK_EQ(err, 0);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/" CHAIN_LOG ".old", &info), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && a->rotations == 1 && a->writes == 21);
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+    KCHECK_EQ(drop(CHAIN_STORE "/" CHAIN_LOG ".old"), 0);
+    KCHECK(verify_store_log(&v));
+    KCHECK(v.broken == 0 && v.started_mid_chain);
+    KCHECK_EQ(verify_says("broken", "dropped", &says), 1);
+    KCHECK(says);
+
+    /* 4. Every copy gone: the record says it was written. */
+    KCHECK_EQ(drop(CHAIN_STORE "/" CHAIN_LOG), 0);
+    KCHECK_EQ(verify_says("broken", "missing", &says), 1);
+    KCHECK(says);
+
+    /* Only root may read the record; agents never (their lot). */
+    struct cred user = CRED_USER;
+    struct cred saved = cred_set_current(user);
+    struct security_log_anchor one;
+    KCHECK_EQ(security_syscall(SECURITY_LOG_ANCHORS, (uint64_t)(uintptr_t)&one, 1, 0, 0),
+              -EPERM);
+    cred_set_current(saved);
+    security_store_test_restart(false);
+}
+
+/* The record lives in the start; the checks run as the others do. */
+KTEST(security_verify_compares_the_logs_with_the_kernels_record)
+{
+    with_test_store(ktest_ctx, anchor_checks);
 }
 
 KTEST(security_verify_program_reports_intact_and_broken_logs)

@@ -322,10 +322,16 @@ reports.log, every agent's - from its oldest copy and names the first
 broken link: a record edited, removed or put in, or a whole old copy
 taken away. `security verify --report` says the same as versioned lines
 (`verify v1 log=... result=intact|broken|restarted ...`; a chain that
-starts again mid-log is "restarted": not proven). What it does not catch:
-someone who can write the disk and recomputes every link after the
-change, or who cuts records off the end - the chain has no secret key
-(PLAN.md debt).
+starts again mid-log is "restarted": not proven). **The kernel's record
+(K439):** for every log written in this start the kernel keeps where its
+chain ended before the first write and after the last, read back from
+the disk; `security verify` compares (`anchor=match|cut|changed|dropped|
+missing|none|lost|busy`), so records cut off the end, links recomputed,
+a copy deleted or the whole log deleted in this start are caught - also
+when the next write came first (`changed`). What it does not catch: what
+was done to the disk before this start's first write to a log (another
+computer, a rescue boot) - the chain has no secret key; a key sealed in
+the TPM is the next step (PLAN.md K439).
 
 **The quota per principal.** An agent banging on a locked door fills
 only its own ring and its own file: it can't push another agent's
@@ -462,9 +468,10 @@ entry has the numbers.
   this delete"); that waits for named tools (K429).
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
-- **The records' chain has no anchor off the disk** (G8c): someone who
-  can write the store's disk and recomputes every link after a change,
-  or cuts records off the end, is not caught by `security verify`; nor
+- **The records' chain is anchored only for the current start** (G8c,
+  K439): someone who can write the store's disk while Kovalen is not
+  running and recomputes every link after a change, or cuts records off
+  the end, is not caught by `security verify`; nor
   are a few unchained lines added at the very end after an unclean stop
   (the next write attests them as an interrupted write's, and verify
   names each such place; after a clean stop they break the chain, K440 -

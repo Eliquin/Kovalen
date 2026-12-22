@@ -898,11 +898,11 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path) |
 | `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |
-| `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236); `FILE_FSTAT` for an fd |
+| `fstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); the times with nanoseconds from `FILE_TIMES`; `FILE_FSTAT` for an fd |
 | `fstatfs` | **2 (done)** | `FS_INFO` on the fd's path |
 | `fsync` | **2 (done)** | `FILE_SYNC` (91) on the descriptor's handle: that file's data and what describes it on the disk, not the whole volume (K250); a folder too; EINVAL for a pipe, socket or the console |
 | `ftruncate` | **2 (done)** | `FILE_TRUNCATE` |
-| `futimesat` | **2 (done)** | ENOSYS: no settable file times (K236) |
+| `futimesat` | **2 (done)** | `FILE_TIMES` SET (microseconds to nanoseconds), as utimensat (K236) |
 | `get_robust_list` | **2 (done)** | ENOSYS |
 | `getcpu` | **2 (done)** | 0: Kovalen moves threads freely |
 | `getcwd` | **2 (done)** | `GETCWD` |
@@ -923,7 +923,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `link` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `linkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
 | `listen` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
-| `lstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236); symbolic links not followed |
+| `lstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); the times with nanoseconds from `FILE_TIMES`; symbolic links not followed |
 | `mincore` | **2 (done)** | ENOSYS |
 | `mkdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
 | `mkdirat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
@@ -933,7 +933,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `mremap` | **2 (done)** | ENOSYS: musl's realloc maps and copies |
 | `munlock` | **2 (done)** | 0 |
 | `munlockall` | **2 (done)** | 0 |
-| `newfstatat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236) |
+| `newfstatat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); the times with nanoseconds from `FILE_TIMES` |
 | `open` | **2 (done)** | `FILE_OPEN` (flags translated; O_APPEND → `FILE_APPEND`; dirfd resolved by its path) |
 | `openat` | **2 (done)** | `FILE_OPEN` (flags translated; O_APPEND → `FILE_APPEND`; dirfd resolved by its path) |
 | `pause` | **2 (done)** | `SIGNAL_SUSPEND` on the current mask |
@@ -992,7 +992,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `socket` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `socketpair` | **2 (done)** | EOPNOTSUPP for AF_UNIX, else EAFNOSUPPORT: Kovalen has no local sockets yet |
 | `splice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
-| `stat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path, st_atime = st_mtime (K236) |
+| `stat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); the times with nanoseconds from `FILE_TIMES` |
 | `statfs` | **2 (done)** | `FS_INFO` → struct statfs (f_files = blocks: no node counts) |
 | `statx` | **2 (done)** | ENOSYS: musl uses newfstatat on x86_64 |
 | `symlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
@@ -1014,8 +1014,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `umask` | **2 (done)** | kept in user space, applied to the mode of `FILE_OPEN` / `DIR_CREATE` |
 | `unlink` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
 | `unlinkat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
-| `utimensat` | **2 (done)** | ENOSYS: no settable file times (K236) |
-| `utimes` | **2 (done)** | ENOSYS: no settable file times (K236) |
+| `utimensat` | **2 (done)** | `FILE_TIMES` SET / FSET (abi/file.h, FILE TIMES; K236): UTIME_NOW and UTIME_OMIT; a NULL path is the descriptor's file (futimens); AT_SYMLINK_NOFOLLOW on a link is EOPNOTSUPP; the access time is never moved by reads |
+| `utimes` | **2 (done)** | `FILE_TIMES` SET, as utimensat (K236) |
 | `vmsplice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |
 | `wait4` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; exit codes and signal deaths as Linux statuses |
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |

@@ -1545,6 +1545,39 @@ static int change_inode(struct filesystem *fs, const char *path, bool set_mode, 
     return err;
 }
 
+int ext4_w_set_times(struct filesystem *fs, const char *path, struct node *open,
+                     const struct file_times *in)
+{
+    struct volume *v = volume_of(fs);
+    struct node *n = open;
+    int err = 0;
+    if (n != NULL)
+        ext4_node_hold(n);
+    else
+        err = ext4_walk(v, path, &n);
+    if (err < 0)
+        return err;
+    /* Inside the inode's own size: whether the high epoch bits are there. */
+    bool extra = ext4_inode_fits(v, n->raw, I_MTIME_EXTRA, 4) &&
+                 ext4_inode_fits(v, n->raw, I_ATIME_EXTRA, 4);
+    if ((in->accessed_ns != FILE_TIME_OMIT && !ext4_time_fits(extra, in->accessed)) ||
+        (in->modified_ns != FILE_TIME_OMIT && !ext4_time_fits(extra, in->modified)) ||
+        !ext4_time_fits(extra, in->changed))
+        err = -EINVAL;
+    if (err == 0 && (n->flags & FL_IMMUTABLE))
+        err = -EPERM;
+    if (err == 0)
+        err = ext4_tx_room(v, 8);
+    if (err == 0) {
+        ext4_inode_set_times(v, n, in);
+        err = ext4_inode_store(v, n);
+        if (err < 0)
+            ext4_fail(v, "setting an inode's times failed");
+    }
+    ext4_node_put(v, n);
+    return err;
+}
+
 int ext4_w_chmod(struct filesystem *fs, const char *path, uint32_t mode)
 {
     return change_inode(fs, path, true, mode, 0, 0);

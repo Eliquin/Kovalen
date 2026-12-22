@@ -392,11 +392,42 @@ void sched_assert_may_block(void)
  * -------------------------------------------------------------------------- */
 
 /* What `ran_ns` of CPU time adds to level `level`'s pass (capped). */
-static uint64_t stride_charge(uint8_t level, uint64_t ran_ns)
+uint64_t sched_stride_charge(uint8_t level, uint64_t ran_ns)
 {
+    KASSERT(level < SCHED_PRIORITY_LEVELS);
     if (ran_ns > STRIDE_CAP_NS)
         ran_ns = STRIDE_CAP_NS;
     return ran_ns * (STRIDE_BIG / level_weight[level]) / STRIDE_SLICE_NS;
+}
+
+/* The rule of rq_pass_now as a pure function, so the scheduler's tests
+ * can run the real arithmetic on a model queue (K453): the current time
+ * is the pass of the last turn given, or - if larger - the running
+ * level's pass plus what its thread has run since its turn began.
+ * running_level == SCHED_PRIORITY_LEVELS: nothing (or the idle thread)
+ * runs. */
+uint64_t sched_join_pass(uint64_t pass_now, uint8_t running_level, uint64_t running_pass,
+                         uint64_t ran_ns)
+{
+    if (running_level >= SCHED_PRIORITY_LEVELS)
+        return pass_now;
+    uint64_t running_now = running_pass + sched_stride_charge(running_level, ran_ns);
+    return running_now > pass_now ? running_now : pass_now;
+}
+
+/* rq_pop's choice as a pure function: among the levels whose bit is set
+ * in `ready`, the one with the smallest pass, on a tie the higher level.
+ * -1 if none is ready. */
+int sched_stride_pick(const uint64_t pass[SCHED_PRIORITY_LEVELS], uint32_t ready)
+{
+    int best = -1;
+    for (int level = SCHED_PRIORITY_LEVELS - 1; level >= 0; level--) {
+        if (!(ready & (1u << level)))
+            continue;
+        if (best < 0 || pass[level] < pass[best])
+            best = level;
+    }
+    return best;
 }
 
 /*
@@ -415,9 +446,7 @@ static uint64_t rq_pass_now(struct run_queue *rq)
         return pass;
     uint64_t tick = __atomic_load_n(&rq->last_tick_ns, __ATOMIC_RELAXED);
     uint64_t ran = tick > rq->switched_at_ns ? tick - rq->switched_at_ns : 0;
-    uint64_t running_pass = rq->level_pass[running->priority] +
-                            stride_charge(running->priority, ran);
-    return running_pass > pass ? running_pass : pass;
+    return sched_join_pass(pass, running->priority, rq->level_pass[running->priority], ran);
 }
 
 static void rq_push(struct run_queue *rq, struct thread *t)
@@ -450,13 +479,11 @@ static void rq_remove(struct run_queue *rq, struct thread *t)
  * its stride. NULL if nothing is ready. */
 static struct thread *rq_pop(struct run_queue *rq)
 {
-    int best = -1;
-    for (int level = SCHED_PRIORITY_LEVELS - 1; level >= 0; level--) {
-        if (list_empty(&rq->levels[level]))
-            continue;
-        if (best < 0 || rq->level_pass[level] < rq->level_pass[best])
-            best = level;
-    }
+    uint32_t ready = 0;
+    for (int level = 0; level < SCHED_PRIORITY_LEVELS; level++)
+        if (!list_empty(&rq->levels[level]))
+            ready |= 1u << level;
+    int best = sched_stride_pick(rq->level_pass, ready);
     if (best < 0)
         return NULL;
     struct thread *t = list_entry(rq->levels[best].next, struct thread, run_node);
@@ -477,7 +504,7 @@ static void charge_level(struct run_queue *rq, const struct thread *t, uint64_t 
         return;
     if (list_empty(&rq->levels[level]) && rq->level_pass[level] < rq->pass_now)
         rq->level_pass[level] = rq->pass_now;
-    uint64_t charge = stride_charge(level, ran_ns);
+    uint64_t charge = sched_stride_charge(level, ran_ns);
     rq->level_pass[level] += charge ? charge : 1;
 }
 

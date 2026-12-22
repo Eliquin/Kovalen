@@ -363,11 +363,10 @@ hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f
 	case SYS_syncfs:        return __kv_syncfs(a);
 	case SYS_sync:          KV0(SYS_FS_SYNC); return 0;
 	case SYS_umask:         return __kv_umask(a);
-	case SYS_utimensat:
-	case SYS_utimes:
-	case SYS_futimesat:
-	case SYS_utime:
-		return -KE_NOSYS;   /* Kovalen keeps no settable times (K236) */
+	case SYS_utimensat:     return __kv_utimensat(a, (const char *)b, (const void *)c, d);
+	case SYS_utimes:        return __kv_futimesat(L_AT_FDCWD, (const char *)a, (const void *)b);
+	case SYS_futimesat:     return __kv_futimesat(a, (const char *)b, (const void *)c);
+	case SYS_utime:         return __kv_utime((const char *)a, (const void *)b);
 	case SYS_mknod:
 	case SYS_mknodat:
 		return -KE_PERM;    /* no device or FIFO files */

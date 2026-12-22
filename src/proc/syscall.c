@@ -897,6 +897,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FILE_PREAD]      = sys_file_pread,      /* proc/syscall_file.c */
     [SYS_FILE_PWRITE]     = sys_file_pwrite,     /* proc/syscall_file.c */
     [SYS_ACCOUNT]         = sys_account,         /* session/account_sys.c */
+    [SYS_FILE_TIMES]      = sys_file_times,      /* proc/syscall_file.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

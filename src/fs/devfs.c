@@ -66,6 +66,25 @@ static bool is_dir_node(uintptr_t node)
     return node == NODE_ROOT || node == NODE_SHM;
 }
 
+/* Why `path` names nothing: -ENOTDIR when a part before its last names a
+ * device ("null/x": a device is no folder, as on Unix), else -ENOENT. */
+static int missing(const char *path)
+{
+    const char *slash = strchr(path, '/');
+    if (slash != NULL) {
+        char first[FILE_NAME_MAX];
+        size_t n = (size_t)(slash - path);
+        if (n < sizeof first) {
+            memcpy(first, path, n);
+            first[n] = '\0';
+            uintptr_t node = find(first);
+            if (node != 0 && !is_dir_node(node))
+                return -ENOTDIR;
+        }
+    }
+    return -ENOENT;
+}
+
 static void info_of(uintptr_t node, struct file_info *out)
 {
     bool dir = is_dir_node(node);
@@ -85,7 +104,7 @@ static int devfs_open(struct filesystem *fs, const char *path, unsigned flags,
     (void)fs;
     uintptr_t node = find(path);
     if (node == 0)
-        return (flags & FILE_CREATE) ? -EPERM : -ENOENT;
+        return missing(path) == -ENOTDIR ? -ENOTDIR : (flags & FILE_CREATE) ? -EPERM : -ENOENT;
     if ((flags & FILE_EXCLUSIVE) && (flags & FILE_CREATE))
         return -EEXIST;
     if (is_dir_node(node) && (flags & (FILE_WRITE | FILE_TRUNCATE | FILE_APPEND)))
@@ -162,7 +181,7 @@ static int devfs_stat(struct filesystem *fs, const char *path, struct file_info 
     (void)fs;
     uintptr_t node = find(path);
     if (node == 0)
-        return -ENOENT;
+        return missing(path);
     info_of(node, out);
     return 0;
 }
