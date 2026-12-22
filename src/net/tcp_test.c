@@ -2445,3 +2445,89 @@ KTEST(tcp_long_connection_retransmitting_again_and_again_leaks_nothing)
     harness_stop();
     KCHECK(settled(sockets, memory));
 }
+
+/*
+ * K411: an app over its network cap - the TCP download it has under way
+ * pauses: the window it offers stops growing, so it closes as the peer
+ * fills what was offered, though the program reads everything at once.
+ * Every byte sent is kept and read, in order. Probes are answered "shut"
+ * until the cap's hour starts over; then the room is offered again.
+ * Before K411 the window reopened with every read and the download went
+ * on past the cap.
+ */
+#define CAP_T0 5000000ull
+
+static void cap_window_body(struct ktest_context *ktest_ctx, struct conn *k)
+{
+    KCHECK(open_as(k, "ktcapwin"));
+    if (k->s == NULL)
+        return;
+    netlog_test_clock(CAP_T0);
+    KCHECK_EQ(netlog_app_cap("ktcapwin", NET_APP_CAP_MIN), 0);
+    static uint8_t piece[1000], got[1000];
+    uint32_t sent = 0, nread = 0;
+    bool shut = false, in_order = true;
+    while (sent < 4u * 1024 * 1024) {
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        uint32_t adv = k->s->tcp.rcv_adv;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        uint32_t room = SEQ_GT(adv, k->peer_seq) ? adv - k->peer_seq : 0;
+        if (room == 0) {
+            shut = true;
+            break;
+        }
+        uint32_t n = room < sizeof piece ? room : sizeof piece;
+        for (uint32_t i = 0; i < n; i++)
+            piece[i] = (uint8_t)((sent + i) * 13 + (sent + i) / 251);
+        inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, piece, n);
+        k->peer_seq += n;
+        sent += n;
+        /* The program reads at once: the buffer is never what shuts it. */
+        long r;
+        while ((r = sock_recv(k->s, got, sizeof got)) > 0) {
+            for (long i = 0; i < r; i++)
+                if (got[i] != (uint8_t)((nread + i) * 13 + (nread + i) / 251))
+                    in_order = false;
+            nread += (uint32_t)r;
+        }
+        tap_clear();
+    }
+    KCHECK(shut);                               /* paused, not run on */
+    KCHECK_EQ(nread, sent);                      /* nothing that came was lost */
+    KCHECK(in_order);
+    /* At most the cap and the window offered before it was reached. */
+    KCHECK(sent < NET_APP_CAP_MIN + k->s->tcp.rbuf_size + sizeof piece);
+    /* A probe (an old byte's number): the answer says still shut. */
+    struct seen a;
+    inject(80, k->port, k->peer_seq - 1, k->our_seq, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK((a.flags & F_ACK) && a.ack == k->peer_seq);
+    KCHECK_EQ(a.window, 0);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+    /* The hour starts over: the next probe's answer offers room again. */
+    netlog_test_clock(CAP_T0 + NET_APP_HOUR_MS);
+    tcp_reset_rate_limits();
+    inject(80, k->port, k->peer_seq - 1, k->our_seq, F_ACK, 65535, NULL, 0, NULL, 0);
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK(a.window > 0);
+    /* And the data flows again. */
+    inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, "abc", 3);
+    k->peer_seq += 3;
+    char three[4];
+    KCHECK_EQ(sock_recv(k->s, three, sizeof three), 3);
+}
+
+KTEST(tcp_an_app_over_its_cap_has_its_download_paused_by_the_window)
+{
+    netlog_test_apps_reset();
+    harness_start(1500);
+    firewall_test_network(NULL);
+    struct conn k = { 0 };
+    cap_window_body(ktest_ctx, &k);
+    netlog_app_cap("ktcapwin", 0);
+    netlog_test_clock(0);
+    conn_drop(&k);
+    harness_stop();
+    netlog_test_apps_reset();
+}
+

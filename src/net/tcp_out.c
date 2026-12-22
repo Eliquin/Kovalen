@@ -30,6 +30,7 @@
  */
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/netlog.h"
 #include "drivers/timer.h"
 #include "lib/sha256.h"
 #include "lib/random.h"
@@ -200,6 +201,11 @@ uint32_t tcp_receive_window(struct sock *s)
     uint32_t free = c->rbuf_size - c->rbuf_len;
     uint32_t offered = SEQ_GT(c->rcv_adv, c->rcv_nxt) ? c->rcv_adv - c->rcv_nxt : 0;
     if (free <= offered)
+        return offered;
+    /* K411: its app over its network cap - the window doesn't grow, so
+     * it closes as what was offered fills: the download pauses, and
+     * nothing that came is dropped (netlog.h THE CAP). */
+    if (netlog_receive_paused(s))
         return offered;
     if (free - offered < min32(c->rbuf_size / 2, c->mss))
         return offered;
@@ -461,7 +467,8 @@ void tcp_send_window_update(struct sock *s)
         return;
     uint32_t free = c->rbuf_size - c->rbuf_len;
     uint32_t offered = SEQ_GT(c->rcv_adv, c->rcv_nxt) ? c->rcv_adv - c->rcv_nxt : 0;
-    if (free > offered && (free - offered >= 2u * c->mss || free - offered >= c->rbuf_size / 2))
+    if (free > offered && (free - offered >= 2u * c->mss || free - offered >= c->rbuf_size / 2) &&
+        !netlog_receive_paused(s))              /* (K411: it would offer nothing more) */
         tcp_send_ack(s);
 }
 

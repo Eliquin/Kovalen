@@ -58,9 +58,17 @@
  *     the link, so dropping them saves nothing - TCP would only send them
  *     again (costing more), and the app's protocol would break instead of
  *     pausing. Without sending, an app can't ask for more, so its use
- *     stops growing. A download already under way still finishes; closing
- *     the TCP window for an app over its cap is written down as debt
- *     (PLAN.md G7b).
+ *     stops growing. A TCP download already under way is PAUSED (K411):
+ *     the window its connections offer no longer grows
+ *     (netlog_receive_paused, tcp_receive_window), so it closes as the
+ *     peer fills what was already offered (RFC 9293 forbids taking an
+ *     offered window back, so at most one window - the receive buffer -
+ *     still comes in), and every byte that came is kept and read as
+ *     usual. The peer's zero-window probes keep the connection alive;
+ *     when the hour starts over or root lifts the cap, the next probe's
+ *     answer, or the program's next read, offers the room again.
+ *     Nothing is lost on either side. UDP has no window: datagrams are
+ *     counted, never dropped.
  * The caps are root's settings, kept in firewall.conf with the
  * firewall's (K412): NET_APP_CAP goes through firewall_app_cap, which sets
  * the cap here and marks the file unsaved in one step; the firewall
@@ -124,6 +132,11 @@ void netlog_count_out(struct sock *s, size_t n, uint32_t peer);
  * its cap (counted; the first time in an hour also a security event and a
  * log line). Sends to this machine itself are never refused. */
 int  netlog_may_send(struct sock *s, uint32_t address);
+/* tcp_out.c, working out the window to offer (inet_lock held; K411):
+ * is `s`'s app over its cap, and its peer another machine? Then the
+ * window must not grow (tcp_receive_window). No refusal is counted: it
+ * is not a send. One load when the app has no cap. */
+bool netlog_receive_paused(struct sock *s);
 
 /* NET_APP_USAGE: one record per app with an entry, into `out` (kernel
  * memory, up to `max`); returns how many there are. */
