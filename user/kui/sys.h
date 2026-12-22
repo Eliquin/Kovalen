@@ -23,4 +23,57 @@
 #  include "kovalen.h"
 #endif
 
+/* Threads, for kui's task helper (kui_task_start, app.c): pthreads on the
+ * build machine and in the musl bridge (a raw Kovalen thread would skip
+ * musl's own thread setup), Kovalen's threads in a native program. A
+ * worker gets KUI__TASK_STACK bytes of stack. */
+#define KUI__TASK_STACK (512u * 1024u)
+#if defined(KUI_HOST) || defined(KOVALEN_MUSL)
+#  include <pthread.h>
+typedef pthread_t kui__thread;
+struct kui__thread_start { int (*fn)(void *); void *arg; };
+static inline void *kui__thread_trampoline(void *p)
+{
+    struct kui__thread_start start = *(struct kui__thread_start *)p;
+    free(p);
+    return (void *)(intptr_t)start.fn(start.arg);
+}
+/* 0, or a negative error. */
+static inline int kui__thread_start(kui__thread *t, int (*fn)(void *), void *arg)
+{
+    struct kui__thread_start *start = malloc(sizeof *start);
+    if (start == NULL)
+        return -ENOMEM;
+    start->fn = fn;
+    start->arg = arg;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(start);
+        return -ENOMEM;
+    }
+    pthread_attr_setstacksize(&attr, KUI__TASK_STACK);
+    int e = pthread_create(t, &attr, kui__thread_trampoline, start);
+    pthread_attr_destroy(&attr);
+    if (e != 0) {
+        free(start);
+        return -e;
+    }
+    return 0;
+}
+static inline void kui__thread_join(kui__thread t)
+{
+    pthread_join(t, NULL);
+}
+#else
+typedef thread_t kui__thread;
+static inline int kui__thread_start(kui__thread *t, int (*fn)(void *), void *arg)
+{
+    return thread_create_sized(t, fn, arg, KUI__TASK_STACK);
+}
+static inline void kui__thread_join(kui__thread t)
+{
+    thread_join(t, NULL);
+}
+#endif
+
 #endif

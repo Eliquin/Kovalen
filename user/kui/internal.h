@@ -255,6 +255,7 @@ void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);
 const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
 void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates);
+void kui__app_end_tasks(kui_app *app);
 int  kui__fail(struct kui_ui *ui, int error);
 
 /* core.c, for the other parts */

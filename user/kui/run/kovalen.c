@@ -591,6 +591,7 @@ int kui_run_app(const struct kui_app_def *def)
             break;
         }
     }
+    kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
     kui_app_set_wake(r.app, NULL, NULL);
     running = NULL;
     /* Saves left unfinished: thrown away (the old files stay as they were). */

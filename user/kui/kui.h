@@ -1132,6 +1132,10 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * .last the request. */
 #define KUI_WHAT_CHOSEN   19
 #define KUI_WHAT_SAVED    20
+/* TK8a: a task's work returned (kui_task_start), source PROGRAM: .value
+ * what the work returned (>= 0 a result, < 0 an error, -ECANCELED when it
+ * stopped because it was asked to), .last the task's id. */
+#define KUI_WHAT_TASK     21
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1392,6 +1396,48 @@ bool kui_timer_stop(kui_app *app, int id);
  * waiting already). Only while the app runs: stop the threads that post
  * before it quits (kui_run frees what kui_post uses when it returns). */
 int  kui_post(kui_app *app, uint32_t msg, int64_t value);
+/* TASKS (TK8a): work that would hold the UI thread - reading a folder,
+ * loading a picture, asking the network - runs on a worker thread, and its
+ * result comes back to update as a message:
+ *
+ *     static int64_t load(void *data, const kui_task *task)
+ *     {
+ *         struct request *r = data;        // the program's, given at start
+ *         for (...) {
+ *             if (kui_task_cancelled(task))
+ *                 return -ECANCELED;
+ *             ... a piece of the work, into r ...
+ *         }
+ *         return r->count;                 // >= 0 a result, < 0 an error
+ *     }
+ *     int id = kui_task_start(app, MSG_LOADED, load, request);
+ *
+ * update then gets MSG_LOADED with .what KUI_WHAT_TASK, .value the work's
+ * return and .last the id. The rules: the work runs on another thread, so
+ * it touches only its own data and may call kui_post (progress, say) -
+ * never the app's state, the ui or any other kui call; `data` belongs to
+ * the program and must stay valid until the task's message arrives (it is
+ * the sign the worker is done with it). kui_task_cancel asks a task to
+ * stop - the work sees kui_task_cancelled and returns early - and its
+ * message still comes, so the program knows when to free `data`.
+ * kui_app_destroy (and so the end of kui_run) cancels every task and waits
+ * for each worker to return; their messages are not delivered then. Start
+ * and cancel only from the UI thread (update, or the code around
+ * kui_app_*). A worker has 512 KiB of stack. */
+typedef struct kui_task kui_task;
+typedef int64_t (*kui_task_fn)(void *data, const kui_task *task);
+#define KUI_MAX_TASKS 16
+/* The task's id (> 0), or -EINVAL (msg 0, no work, the app quitting),
+ * -E2BIG (KUI_MAX_TASKS running or waiting to be delivered), -ENOMEM or
+ * -EAGAIN (no thread could be made). */
+int  kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data);
+/* Ask task `id` to stop: 0, or -ENOENT (no such task, or it has already
+ * returned: its message is on the way). */
+int  kui_task_cancel(kui_app *app, int id);
+/* In the work: true once the task was asked to stop. */
+bool kui_task_cancelled(const kui_task *task);
+/* Tasks started and not yet delivered. */
+uint32_t kui_tasks_running(const kui_app *app);
 /* Take back the last undoable step, or do again the last one taken back
  * (also from update: an Undo button). 0, or -ENOENT (nothing to undo /
  * redo). */

@@ -44,6 +44,20 @@ struct timer {
     uint64_t due;
 };
 
+/* A task (kui_task_start): a slot is taken until its message is
+ * delivered, so the worker's pointer to it stays good while it runs. */
+struct kui_task {
+    int      id;                        /* 0: free                            */
+    uint32_t msg;
+    kui_task_fn work;
+    void    *data;
+    struct kui_app *app;
+    bool     cancel;                    /* atomic: asked to stop              */
+    bool     done;                      /* atomic: the work returned          */
+    int64_t  result;                    /* written before done                */
+    kui__thread thread;
+};
+
 struct step {                           /* an undo (or redo) step             */
     void    *state;                     /* state_size bytes                   */
     struct kui_undo_info info;
@@ -71,6 +85,10 @@ struct kui_app {
     uint32_t post_head, post_count;
     void  (*wake)(void *user);
     void   *wake_user;
+    /* tasks: started and joined on the UI thread; a worker only sets its
+     * slot's result and done */
+    struct kui_task tasks[KUI_MAX_TASKS];
+    int     next_task_id;
 };
 
 static void lock(struct kui_app *app)
@@ -129,6 +147,7 @@ int kui_app_create(const struct kui_app_def *def, kui_app **out)
         kui_set_theme(app->ui, def->theme);
     kui_set_scale(app->ui, def->scale != 0 ? def->scale : 100);
     app->next_timer_id = 1;
+    app->next_task_id = 1;
     app->dirty = true;
     if (def->setup != NULL) {           /* the app's classes and templates */
         int r = def->setup(app, def->user);
@@ -152,6 +171,7 @@ void kui_app_destroy(kui_app *app)
 {
     if (app == NULL)
         return;
+    kui__app_end_tasks(app);
     drop_steps(app->undo, &app->undo_count);
     drop_steps(app->redo, &app->redo_count);
     kui_destroy(app->ui);
@@ -464,8 +484,112 @@ int kui_post(kui_app *app, uint32_t msg, int64_t value)
     return 0;
 }
 
+/* ---------------------------------------------------------------- tasks -- */
+
+static int task_main(void *p)
+{
+    struct kui_task *t = p;
+    int64_t result = t->work(t->data, t);
+    t->result = result;
+    __atomic_store_n(&t->done, true, __ATOMIC_RELEASE);
+    /* wake the loop as kui_post does (the wake function is set before
+     * kui_run's loop starts and cleared only after the tasks are joined) */
+    struct kui_app *app = t->app;
+    lock(app);
+    void (*wake)(void *) = app->wake;
+    void *user = app->wake_user;
+    unlock(app);
+    if (wake != NULL)
+        wake(user);
+    return 0;
+}
+
+int kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data)
+{
+    if (app == NULL || msg == 0 || work == NULL || app->done)
+        return -EINVAL;
+    struct kui_task *t = NULL;
+    for (int i = 0; i < KUI_MAX_TASKS && t == NULL; i++)
+        if (app->tasks[i].id == 0)
+            t = &app->tasks[i];
+    if (t == NULL)
+        return -E2BIG;
+    int id = app->next_task_id;
+    app->next_task_id = id == INT32_MAX ? 1 : id + 1;
+    *t = (struct kui_task){ .id = id, .msg = msg, .work = work, .data = data, .app = app };
+    int e = kui__thread_start(&t->thread, task_main, t);
+    if (e < 0) {
+        t->id = 0;
+        return e;
+    }
+    return id;
+}
+
+int kui_task_cancel(kui_app *app, int id)
+{
+    if (app == NULL || id <= 0)
+        return -ENOENT;
+    for (int i = 0; i < KUI_MAX_TASKS; i++) {
+        struct kui_task *t = &app->tasks[i];
+        if (t->id == id) {
+            if (__atomic_load_n(&t->done, __ATOMIC_ACQUIRE))
+                return -ENOENT;         /* returned: its message is on the way */
+            __atomic_store_n(&t->cancel, true, __ATOMIC_RELEASE);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+bool kui_task_cancelled(const kui_task *task)
+{
+    return task != NULL && __atomic_load_n(&task->cancel, __ATOMIC_ACQUIRE);
+}
+
+uint32_t kui_tasks_running(const kui_app *app)
+{
+    uint32_t n = 0;
+    for (int i = 0; app != NULL && i < KUI_MAX_TASKS; i++)
+        n += app->tasks[i].id != 0;
+    return n;
+}
+
+/* Every task asked to stop, then waited for; their messages are dropped
+ * (internal.h: kui_app_destroy, and kui_run before it closes the pipe a
+ * worker's wake writes to). Their data is the program's: no worker may
+ * run on once the app is gone. */
+void kui__app_end_tasks(kui_app *app)
+{
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        if (app->tasks[i].id != 0)
+            __atomic_store_n(&app->tasks[i].cancel, true, __ATOMIC_RELEASE);
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        if (app->tasks[i].id != 0) {
+            kui__thread_join(app->tasks[i].thread);
+            app->tasks[i].id = 0;
+        }
+}
+
+/* The tasks whose work returned: each joined, its slot freed, then its
+ * message to update (in the order of their slots). */
+static void deliver_tasks(struct kui_app *app)
+{
+    for (int i = 0; i < KUI_MAX_TASKS && !app->done; i++) {
+        struct kui_task *t = &app->tasks[i];
+        if (t->id == 0 || !__atomic_load_n(&t->done, __ATOMIC_ACQUIRE))
+            continue;
+        kui__thread_join(t->thread);
+        struct kui_msg m = { .size = sizeof m, .msg = t->msg, .value = t->result,
+                             .what = KUI_WHAT_TASK, .last = t->id,
+                             .source = KUI_SOURCE_PROGRAM };
+        t->id = 0;                      /* free before update: it may start another */
+        run_update(app, &m);
+    }
+}
+
 uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
 {
+    deliver_tasks(app);
     if (now_ms > app->now)
         app->now = now_ms;
     /* posts, in order, at most KUI_POSTS_PER_TICK (K524): a thread that

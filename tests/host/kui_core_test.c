@@ -2303,6 +2303,143 @@ static void test_app_fairness(void)
     kui_app_destroy(app);
 }
 
+
+/* TK8a: the task helper - work on a worker thread, its result back to
+ * update as a message; cancelling; the limit; destroy waits for workers. */
+enum { TASK_DONE = 40, TASK_PROGRESS };
+struct task_state {
+    int     done, progress;
+    int64_t value;
+    int64_t id;
+    uint32_t what;
+};
+struct task_data {
+    kui_app *app;
+    int64_t  answer;
+    volatile int gate;                  /* the work waits while 0            */
+    volatile int started;
+    bool     wait_for_cancel, post;
+};
+
+static void task_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_text(ui, "tasks");
+}
+
+static void task_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)user;
+    struct task_state *s = state;
+    if (m->msg == TASK_DONE) {
+        s->done++;
+        s->value = m->value;
+        s->id = m->last;
+        s->what = m->what;
+    } else if (m->msg == TASK_PROGRESS) {
+        s->progress++;
+    }
+}
+
+static int64_t task_work(void *data, const kui_task *task)
+{
+    struct task_data *d = data;
+    __atomic_store_n(&d->started, 1, __ATOMIC_RELEASE);
+    if (d->post)
+        kui_post(d->app, TASK_PROGRESS, 1);
+    while (!__atomic_load_n(&d->gate, __ATOMIC_ACQUIRE)) {
+        if (d->wait_for_cancel && kui_task_cancelled(task))
+            return -ECANCELED;
+        sched_yield();
+    }
+    return d->answer;
+}
+
+/* Tick until n task messages came (or about 5 s went by). */
+static void task_wait(kui_app *app, const struct task_state *s, int n)
+{
+    for (int i = 0; i < 50000 && s->done < n; i++) {
+        kui_app_tick(app, 1000);
+        if (s->done < n)
+            sched_yield();
+    }
+}
+
+static void test_tasks(void)
+{
+    static struct task_state s;
+    memset(&s, 0, sizeof s);
+    struct kui_app_def def = { .size = sizeof def, .state = &s, .state_size = sizeof s,
+                               .view = task_view, .update = task_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "kui_app_create");
+    kui_app_frame(app, 100, 50);
+    struct task_data one = { .app = app, .answer = 42, .gate = 1, .post = true };
+    CHECK(kui_task_start(app, 0, task_work, &one) == -EINVAL &&
+          kui_task_start(app, TASK_DONE, NULL, &one) == -EINVAL, "bad tasks");
+    int id = kui_task_start(app, TASK_DONE, task_work, &one);
+    CHECK(id > 0, "a task: %d", id);
+    task_wait(app, &s, 1);
+    CHECK(s.done == 1 && s.value == 42 && s.id == id && s.what == KUI_WHAT_TASK &&
+          s.progress == 1, "its message: done %d value %lld id %lld what %u, progress %d",
+          s.done, (long long)s.value, (long long)s.id, s.what, s.progress);
+    CHECK(kui_tasks_running(app) == 0, "its slot freed");
+    CHECK(kui_task_cancel(app, id) == -ENOENT && kui_task_cancel(app, 999) == -ENOENT,
+          "cancelling a task that is no more");
+
+    /* cancelled: the work sees it and returns; its message still comes */
+    struct task_data waits = { .app = app, .answer = 7, .wait_for_cancel = true };
+    id = kui_task_start(app, TASK_DONE, task_work, &waits);
+    while (!__atomic_load_n(&waits.started, __ATOMIC_ACQUIRE))
+        sched_yield();
+    CHECK(kui_task_cancel(app, id) == 0, "cancel");
+    task_wait(app, &s, 2);
+    CHECK(s.done == 2 && s.value == -ECANCELED && s.id == id, "a cancelled task's message");
+
+    /* returned but not yet delivered: no longer cancellable */
+    struct task_data quick = { .app = app, .answer = 5, .gate = 1 };
+    id = kui_task_start(app, TASK_DONE, task_work, &quick);
+    for (int i = 0; i < 50000 && kui_task_cancel(app, id) == 0; i++)
+        sched_yield();
+    CHECK(kui_task_cancel(app, id) == -ENOENT && kui_tasks_running(app) == 1,
+          "returned, waiting for the tick");
+    task_wait(app, &s, 3);
+    CHECK(s.done == 3 && s.value == 5, "and then delivered");
+
+    /* the limit: 16 at once; ids differ */
+    static struct task_data many[KUI_MAX_TASKS];
+    int ids[KUI_MAX_TASKS];
+    for (int i = 0; i < KUI_MAX_TASKS; i++) {
+        many[i] = (struct task_data){ .app = app, .answer = i };
+        ids[i] = kui_task_start(app, TASK_DONE, task_work, &many[i]);
+        CHECK(ids[i] > 0, "task %d: %d", i, ids[i]);
+        for (int j = 0; j < i; j++)
+            CHECK(ids[i] != ids[j], "two tasks with one id");
+    }
+    struct task_data extra = { .app = app, .gate = 1 };
+    CHECK(kui_task_start(app, TASK_DONE, task_work, &extra) == -E2BIG, "a 17th refused");
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        __atomic_store_n(&many[i].gate, 1, __ATOMIC_RELEASE);
+    task_wait(app, &s, 3 + KUI_MAX_TASKS);
+    CHECK(s.done == 3 + KUI_MAX_TASKS && kui_tasks_running(app) == 0, "all 16 delivered (%d)",
+          s.done - 3);
+
+    /* destroy with workers still running: each asked to stop and waited for
+     * (the data is freed right after: ASan sees any worker left) */
+    struct task_data *left = calloc(3, sizeof *left);
+    CHECK(left != NULL, "memory");
+    for (int i = 0; left != NULL && i < 3; i++) {
+        left[i] = (struct task_data){ .app = app, .wait_for_cancel = true };
+        CHECK(kui_task_start(app, TASK_DONE, task_work, &left[i]) > 0, "a last task");
+    }
+    int before = s.done;
+    kui_app_destroy(app);
+    CHECK(s.done == before, "no messages after destroy");
+    free(left);
+}
+
 static void test_time(void)
 {
     kui_ui *ui = new_ui();
@@ -4013,6 +4150,7 @@ int main(int argc, char **argv)
     test_choose_scene(&dark, &light);
     test_app();
     test_app_fairness();
+    test_tasks();
     test_time();
     test_multi();
     test_tooltips();

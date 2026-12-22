@@ -247,7 +247,20 @@ int main(void)
 was before that message, and Ctrl+Z / Ctrl+Y move through the steps
 (typing in one text box is one step; each step says who acted, so an
 agent's work can be shown and taken back). Timers (`kui_timer_start`)
-and `kui_post` (from any thread) arrive as messages like any other. The
+and `kui_post` (from any thread) arrive as messages like any other; a
+tick takes at most 64 posts, so a busy thread can't keep input and timers
+waiting (K524). **Tasks (TK8a).** Work that would hold the UI thread -
+reading a folder, loading a picture, asking the network - goes to
+`kui_task_start(app, msg, work, data)`: `work(data, task)` runs on a
+worker thread (512 KiB of stack), touches only its own `data` (and may
+call `kui_post`, for progress), and what it returns comes to update as
+`msg` with `.what` `KUI_WHAT_TASK`, `.value` the result (or a negative
+error) and `.last` the task's id. `kui_task_cancel` asks it to stop (the
+work polls `kui_task_cancelled` and returns `-ECANCELED`); the message
+still comes, which is when the program may free `data`. Up to 16 at once;
+quitting cancels every task and waits for its worker, and no message comes
+after that. Lua apps have no tasks yet: a Lua state is one thread's, so a
+script's work would need a state of its own (a later step). The
 same app runs without a screen through `kui_app_create`, `kui_app_frame`,
 `kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s
 and the host tests run it.
@@ -687,7 +700,9 @@ so C#, Rust and Lua can call it without glue code in C:
 6. **Errors are return codes** (negative errno style, as the rest of
    Kovalen), never `exit` and never a crash for bad input from the app.
 7. **One UI thread per window**; other threads hand work back with
-   `kui_post(window, msg)`.
+   `kui_post(window, msg)`, or the work is a task (`kui_task_start`,
+   TK8a): it runs on a worker thread and its result comes back as a
+   message, `KUI_WHAT_TASK`.
 8. **Versioned**: `kui_version()`, and symbols are only ever added.
    Something removed or changed gets a new name. Version 1.0 is frozen
    in TK8; before that, breaking changes are allowed and listed.
