@@ -543,6 +543,45 @@ KTEST(ip_reassembly_drops_the_rest_of_a_refused_datagram_at_once)
     ip_reassembly_flush();
 }
 
+/* K422 review: the pieces of one datagram must all come in on one
+ * adapter (the firewall judges it by that adapter's profile). A piece on
+ * another throws the datagram away, and its later pieces are refused. */
+static uint8_t *feed_on(uint16_t id, uint32_t adapter, size_t offset, size_t size, bool more,
+                        size_t *whole_length)
+{
+    size_t length;
+    uint8_t *p = fragment(id, data, offset, size, more, &length);
+    uint8_t *whole = ip_reassemble_on(p, length, adapter, now_ms(), whole_length);
+    kfree(p);
+    return whole;
+}
+
+KTEST(ip_reassembly_refuses_pieces_from_two_adapters)
+{
+    fill();
+    ip_reassembly_flush();
+    size_t length;
+    /* All on adapter 1: whole. */
+    KCHECK(feed_on(60, 1, 0, 800, true, &length) == NULL);
+    uint8_t *whole = feed_on(60, 1, 800, 200, false, &length);
+    KCHECK(whole != NULL);
+    kfree(whole);
+    /* The first piece on 1, the last on 2: nothing, nothing kept. */
+    KCHECK(feed_on(61, 1, 0, 800, true, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 1);
+    KCHECK(feed_on(61, 2, 800, 200, false, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    /* And its pieces after that are refused, on either adapter. */
+    KCHECK(feed_on(61, 1, 800, 200, false, &length) == NULL);
+    KCHECK(feed_on(61, 1, 0, 800, true, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+    /* The same id from the same peer on two adapters at once doesn't
+     * mix either: the second adapter's piece ends the first's datagram. */
+    KCHECK(feed_on(62, 2, 800, 200, false, &length) == NULL);
+    KCHECK(feed_on(62, 1, 0, 800, true, &length) == NULL);
+    KCHECK_EQ(ip_reassembly_pending(), 0);
+}
+
 KTEST(ip_reassembles_a_64k_datagram_last_piece_first)
 {
     ip_reassembly_flush();

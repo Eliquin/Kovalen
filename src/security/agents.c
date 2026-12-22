@@ -797,6 +797,12 @@ static void close_mappings(struct process *p, struct close_pass *pass, uint64_t 
 static void close_in(struct process *p, void *arg)
 {
     struct close_pass *pass = arg;
+    /* Held from the handles' closing to the mappings' look (process.h,
+     * agent_map_lock): a file map in flight either added its mapping
+     * before (close_mappings finds it) or takes its handle after (closed:
+     * it fails). K430 review: before, a map that took its handle just
+     * before the close and added the mapping after the look kept it. */
+    mutex_lock(&p->agent_map_lock);
     uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(pass->id);
     bool any_network = a != NULL && a->net_grants > 0;
@@ -844,6 +850,7 @@ static void close_in(struct process *p, void *arg)
         kobject_put(object);
     }
     close_mappings(p, pass, now);
+    mutex_unlock(&p->agent_map_lock);
 }
 
 /* `pass` holds the grants taken back (pass->count of them). */

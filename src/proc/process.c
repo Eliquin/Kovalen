@@ -220,6 +220,7 @@ static struct process *process_allocate(const char *name)
     strlcpy(p->cwd, "/", sizeof p->cwd);
     p->cwd_lock = (struct spinlock)SPINLOCK_INIT("process cwd");
     mutex_init(&p->memory_lock, "process memory");
+    mutex_init(&p->agent_map_lock, "agent map");
     list_init(&p->regions);
     region_tree_init(&p->region_tree);
     handle_table_init(&p->handles);

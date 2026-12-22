@@ -648,7 +648,7 @@ static void deliver(struct netdev *dev, uint32_t adapter, const uint8_t *eth,
     }
     COUNT(fragments);
     size_t whole_length;
-    uint8_t *whole = ip_reassemble(ip, total, timer_uptime_ms(), &whole_length);
+    uint8_t *whole = ip_reassemble_on(ip, total, adapter, timer_uptime_ms(), &whole_length);
     if (whole == NULL)
         return;
     COUNT(reassembled);
@@ -782,6 +782,7 @@ struct reassembly {
     uint32_t source, destination;
     uint16_t id;
     uint8_t  protocol;
+    uint32_t adapter;                           /* the first piece's (K422) */
     uint64_t started_ms;
     uint32_t total;                             /* data bytes; 0: unknown  */
     uint32_t highest;                           /* the furthest end stored */
@@ -887,8 +888,8 @@ static bool refused_piece(const uint8_t *ip, uint64_t now_ms)
  * caller, without the lock): a free one, or the oldest - thrown away, so
  * a flood of first pieces can't lock others out; its buffer goes to
  * *evicted for the caller to free. */
-static struct reassembly *slot_start(const uint8_t *ip, uint8_t *buffer, uint64_t now_ms,
-                                     uint8_t **evicted)
+static struct reassembly *slot_start(const uint8_t *ip, uint32_t adapter, uint8_t *buffer,
+                                     uint64_t now_ms, uint8_t **evicted)
 {
     struct reassembly *r = NULL;
     for (size_t i = 0; i < IP_REASSEMBLY_SLOTS && (r == NULL || r->used); i++) {
@@ -905,6 +906,7 @@ static struct reassembly *slot_start(const uint8_t *ip, uint8_t *buffer, uint64_
     r->destination = be32(ip + 16);
     r->id = be16(ip + 4);
     r->protocol = ip[9];
+    r->adapter = adapter;
     r->started_ms = now_ms;
     r->buffer = buffer;
     return r;
@@ -968,6 +970,12 @@ static bool store_piece(struct reassembly *r, const uint8_t *ip, size_t header, 
 
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length)
 {
+    return ip_reassemble_on(ip, length, 0, now_ms, out_length);
+}
+
+uint8_t *ip_reassemble_on(const uint8_t *ip, size_t length, uint32_t adapter, uint64_t now_ms,
+                          size_t *out_length)
+{
     size_t header = (size_t)(ip[0] & 0xF) * 4;
     size_t total = be16(ip + 2);
     if (header < IP_HEADER || total < header || total > length)
@@ -1018,11 +1026,21 @@ uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t
         flags = spin_lock_irqsave(&reassembly_lock);
         r = slot_find(ip);
         if (r == NULL) {
-            r = slot_start(ip, spare, now_ms, &evicted);
+            r = slot_start(ip, adapter, spare, now_ms, &evicted);
             spare = NULL;                       /* the slot's now */
         }
     }
-    if (!store_piece(r, ip, header, offset, piece, more)) {
+    if (r->adapter != adapter) {
+        /* K422 review: the datagram is judged by the firewall of the
+         * adapter it came in on, so its pieces must all come in on one -
+         * else a first piece sent on a Public network, completed by one on
+         * a Home network, would be judged as Home. Pieces of one datagram
+         * on two adapters are no real path: the whole datagram goes, and
+         * its later pieces with it. */
+        COUNT(reassembly_failed);
+        dropped = slot_clear(r);
+        refused_remember(ip, now_ms);
+    } else if (!store_piece(r, ip, header, offset, piece, more)) {
         COUNT(reassembly_failed);
         dropped = slot_clear(r);
     } else if (r->have_first && r->total != 0 && r->blocks_have == (r->total + 7) / 8) {

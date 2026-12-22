@@ -270,6 +270,13 @@ struct process {
     struct wait_queue  resume_waiters;  /* its threads while suspended      */
 
     struct mutex       memory_lock; /* protects regions and the counts     */
+    /* An agent's program (K430 review): held by SYS_MEMORY's file map from
+     * taking the file's handle until the mapping is added, and by a
+     * revocation from closing the handles until it has looked at the
+     * mappings - so a map can't slip in between (a handle taken just
+     * before it closed, its mapping added after the look). Only agents'
+     * programs take it; before memory_lock. */
+    struct mutex       agent_map_lock;
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
     /* Pages that have RAM right now: its own (private_pages), and all

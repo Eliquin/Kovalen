@@ -110,6 +110,12 @@ void tcp_timer_hint(uint64_t when);
  * datagram (header + data) in *out (kmalloc'd, the caller frees) when
  * this fragment completed one, else NULL. */
 uint8_t *ip_reassemble(const uint8_t *ip, size_t length, uint64_t now_ms, size_t *out_length);
+/* The same for a piece that came in on adapter `adapter` (ip_reassemble:
+ * adapter 0). All of a datagram's pieces must come in on one adapter
+ * (the firewall judges the datagram by it, K422): a piece on another
+ * throws the datagram away, and its later pieces are refused. */
+uint8_t *ip_reassemble_on(const uint8_t *ip, size_t length, uint32_t adapter, uint64_t now_ms,
+                          size_t *out_length);
 uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);

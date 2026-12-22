@@ -23,6 +23,13 @@
 #include "mm/memory.h"
 #include "lib/errno.h"
 
+static void (*agent_map_hook)(struct process *p);
+
+void memory_test_agent_map_hook(void (*hook)(struct process *p))
+{
+    __atomic_store_n(&agent_map_hook, hook, __ATOMIC_RELEASE);
+}
+
 static int64_t memory_map_op(struct process *p, uint64_t user_request)
 {
     struct memory_map_request request;
@@ -44,17 +51,30 @@ static int64_t memory_map_op(struct process *p, uint64_t user_request)
     struct vfs_file *file = NULL;
     uint32_t rights = 0;
     struct kobject *object = NULL;
+    /* An agent's program: the handle and the mapping in one step against
+     * a revocation (process.h agent_map_lock; security/agents.c). */
+    bool agent = !(flags & MEMORY_ANONYMOUS) && process_cred(p).agent != 0;
     if (!(flags & MEMORY_ANONYMOUS)) {
         if (request.offset & (PAGE_SIZE - 1))
             return -EINVAL;
+        if (agent)
+            mutex_lock(&p->agent_map_lock);
         int err = handle_get(&p->handles, handle_from_user((uint64_t)request.handle),
                              KOBJECT_FILE, 0, &object, &rights);
-        if (err < 0)
+        if (err < 0) {
+            if (agent)
+                mutex_unlock(&p->agent_map_lock);
             return err == -EPERM ? -EACCES : err;
+        }
         file = vfs_file_from_object(object);
+        void (*hook)(struct process *) = __atomic_load_n(&agent_map_hook, __ATOMIC_ACQUIRE);
+        if (agent && hook != NULL)
+            hook(p);
     }
     uintptr_t address = 0;
     int err = process_map(p, &request, file, rights, &address);
+    if (agent)
+        mutex_unlock(&p->agent_map_lock);
     if (object != NULL)
         kobject_put(object);            /* the mapping holds its own */
     return err < 0 ? err : (int64_t)address;
