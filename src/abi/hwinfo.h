@@ -159,6 +159,20 @@
  * into one "other accounts" line); kernel threads' wake-up counts coarse
  * for anyone but root (as SYS_STATS's CPU times).
  *
+ * HWINFO_INTERRUPTS (K473): for anyone but root every COUNT in it - the
+ * legacy lines (irq[], spurious), each source's count, each CPU's timer
+ * ticks, IPIs and shootdowns, and cpu_idle[]'s ticks and sleeps - is
+ * rounded down to a multiple of HWINFO_INTERRUPTS_COARSE (16), and
+ * header.flags has HWINFO_FLAG_COARSE. Read fast and exactly, the
+ * keyboard's or the mouse's line steps at each key press and release, so
+ * another account could time someone's typing. Rounded, it steps only
+ * at every 16th interrupt, so no two key presses in a row can be timed;
+ * rates per second still read right to within 16/s, which is what
+ * System Monitor shows. The idle durations (sleep_us,
+ * tickless_us) stay exact (PLAN.md K491). Root's answer is exact; the
+ * kernel's own `power report` reads the counts directly, at the start and
+ * the end of a run.
+ *
  * Errors: -EINVAL unknown op, size below the header, a non-zero unused
  * argument or index; -EFAULT a bad pointer; -ENODEV no such NVMe disk;
  * -EPERM HWINFO_LOG for someone other than root; -ENOMEM.
@@ -208,6 +222,8 @@ _Static_assert(sizeof(struct hwinfo_header) == 16, "struct hwinfo_header is ABI"
 
 #define HWINFO_FLAG_MASKED      (1u << 0)   /* serials/UUIDs left out: not root  */
 #define HWINFO_FLAG_TRUNCATED   (1u << 1)   /* more entries than fit             */
+#define HWINFO_FLAG_COARSE      (1u << 2)   /* counts rounded down (not root):
+                                               HWINFO_INTERRUPTS, "WHO MAY"     */
 
 #define HWINFO_TEXT             64          /* most strings, with their '\0'     */
 #define HWINFO_CPUS_MAX         64          /* = the kernel's MAX_CPUS           */
@@ -628,6 +644,9 @@ struct hwinfo_irq_source {
     uint64_t count;                         /* since boot / since allocated   */
 };
 _Static_assert(sizeof(struct hwinfo_irq_source) == 48, "struct hwinfo_irq_source is ABI");
+
+/* Not root: the counts are rounded down to this step (see "WHO MAY"). */
+#define HWINFO_INTERRUPTS_COARSE 16u
 
 /*
  * Version 3: each CPU's tick and idle sleeps (tickless idle, PLAN.md
