@@ -3158,7 +3158,7 @@ confirming.
 | K420 | Changing an app's outgoing list doesn't cut its existing flows (block rules do end TCP connections) | G7b rules | open |
 | K421 | The outgoing check walks every outgoing rule (~11.6 us at 256 under QEMU, per connect): index by app | G7b rules | open |
 | K422 | The profile is per machine, not per adapter (Home only when every network is Home) | G7b rules | open |
-| K423 | NET_FW_CHECK / SOCKET_OPT_FIREWALL answer SOME for rules about an app, whatever the asking socket's app | G7b rules | open |
+| K423 | NET_FW_CHECK / SOCKET_OPT_FIREWALL answer SOME for rules about an app, whatever the asking socket's app. **Done:** `firewall_check` takes the app and counts only the rules that hold for that app's socket (the ones the inbound decision looks at): another app's rule lets nobody in, so it doesn't count; one about this app counts as a rule for everyone does (ALLOWED, or BLOCKED for its block); rules about an agent are never inbound. SOCKET_OPT_FIREWALL answers for the socket's app, NET_FW_CHECK for the calling program's (abi/net.h, abi/socket.h). KTEST `firewall_check_answers_for_the_asking_app` (each answer, the system call and the socket option) | G7b rules | fixed |
 | K424 | NET_FW_SUBJECT_AGENT gives -ENOSYS until G8's agent identities exist | G7b rules | open (G8) |
 | K425 | The firewall thread still wakes every 5 s when idle | G7b rules | open |
 | K426 | A first save of a store file cut before its rename can leave a short NAME.new, which is promoted at the next attach; for accounts that locks root until a recovery | G8 accounts | open |

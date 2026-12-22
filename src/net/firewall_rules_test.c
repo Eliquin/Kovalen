@@ -43,6 +43,7 @@
 #include "net/firewall.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/netlog.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "security/security.h"
@@ -482,6 +483,62 @@ KTEST(firewall_outgoing_rules_per_app)
     KCHECK_EQ(firewall_rule_remove((uint32_t)list), 0);
     /* No rules left: no lock, no cost, everything allowed again. */
     KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, other_net, 80, true), 0);
+}
+
+/* K423: "may the network reach this port?" is answered for the asking
+ * socket's app (SOCKET_OPT_FIREWALL) or the calling program's
+ * (NET_FW_CHECK): a rule about another app lets nobody in to it. */
+KTEST(firewall_check_answers_for_the_asking_app)
+{
+    firewall_test_network(NULL);                /* Public */
+    const uint16_t port = 47123;
+    KCHECK_EQ(firewall_check(FIREWALL_TCP, port, "fwtest"), NET_FW_CHECK_BLOCKED);
+    int64_t mine = add("allow in tcp 47123 app fwtest");
+    KCHECK(mine > 0);
+    int fw_mine = firewall_check(FIREWALL_TCP, port, "fwtest");
+    int fw_other = firewall_check(FIREWALL_TCP, port, "other");
+    int fw_system = firewall_check(FIREWALL_TCP, port, NULL);
+    int fw_empty = firewall_check(FIREWALL_TCP, port, "");
+    int64_t others = add("allow in tcp 47123 from 10.77.0.0/16 app other");
+    int fw_other_some = others > 0 ? firewall_check(FIREWALL_TCP, port, "other") : -1;
+    int fw_mine_still = firewall_check(FIREWALL_TCP, port, "fwtest");
+    int64_t block = add("block in tcp 47123 app fwtest");
+    int fw_mine_blocked = block > 0 ? firewall_check(FIREWALL_TCP, port, "fwtest") : -1;
+    int fw_other_after = firewall_check(FIREWALL_TCP, port, "other");
+    /* The system call: the caller's own app. */
+    as_app("other");
+    int call_other = firewall_check_caller(FIREWALL_TCP, port);
+    as_app(NULL);
+    as_app("fwtest");
+    int call_mine = firewall_check_caller(FIREWALL_TCP, port);
+    as_app(NULL);
+    /* The socket option: the socket's app, whoever asks. */
+    struct sock *s = NULL;
+    int64_t opt = -1;
+    if (sock_create(SOCKET_STREAM, &s) == 0) {
+        netlog_test_tag(s, "other");
+        if (sock_bind(s, 0, port) == 0)
+            opt = sock_getopt(s, SOCKET_OPT_FIREWALL);
+        sock_close(s);
+    }
+    if (block > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)block), 0);
+    if (others > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)others), 0);
+    KCHECK_EQ(firewall_rule_remove((uint32_t)mine), 0);
+    KCHECK_EQ(fw_mine, NET_FW_CHECK_ALLOWED);
+    KCHECK_EQ(fw_other, NET_FW_CHECK_BLOCKED);         /* was SOME before K423 */
+    KCHECK_EQ(fw_system, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(fw_empty, NET_FW_CHECK_BLOCKED);
+    KCHECK(others > 0 && block > 0);
+    KCHECK_EQ(fw_other_some, NET_FW_CHECK_SOME);
+    KCHECK_EQ(fw_mine_still, NET_FW_CHECK_ALLOWED);    /* other's rule isn't fwtest's */
+    KCHECK_EQ(fw_mine_blocked, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(fw_other_after, NET_FW_CHECK_SOME);      /* fwtest's block isn't other's */
+    KCHECK_EQ(call_other, NET_FW_CHECK_SOME);
+    KCHECK_EQ(call_mine, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(opt, NET_FW_CHECK_SOME);
+    KCHECK_EQ(firewall_check(FIREWALL_TCP, port, "fwtest"), NET_FW_CHECK_BLOCKED);
 }
 
 /* ------------------------------------------------------------- timed -- */

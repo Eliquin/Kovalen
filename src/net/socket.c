@@ -1021,7 +1021,7 @@ int64_t sock_getopt(struct sock *s, uint32_t option)
          * the network could reach it (firewall.h). */
         value = !s->bound ? -ENOTCONN
               : firewall_check(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
-                               s->local_port);
+                               s->local_port, s->log.app);     /* this socket's app (K423) */
         break;
     case SOCKET_OPT_FIREWALL_DROPS: value = s->firewall_drops; break;
     default:                      value = -EINVAL; break;

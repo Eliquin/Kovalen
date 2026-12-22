@@ -224,6 +224,16 @@ static bool subject_fits(const struct fw_rule *f, const char *app)
            strcmp(f->r.subject, app) == 0;
 }
 
+/* The app a call of the current thread speaks for: its process's (G7b),
+ * or for the kernel's own threads the tests' (firewall_test_app). NULL:
+ * a system program, or no app. */
+static const char *calling_app(void)
+{
+    struct process *p = process_current();
+    return p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
+                     : test_app[0] != '\0' ? test_app : NULL;
+}
+
 /* Does rule `f` hold for this, apart from its direction (the caller's
  * index chose that)? port 0: ICMP (only rules for any protocol). */
 static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
@@ -741,9 +751,7 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     bool rules = (active & FIREWALL_OUT_RULES) != 0;
     if (!first && __atomic_load_n(&out_block_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
-    struct process *p = process_current();
-    const char *app = p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
-                    : test_app[0] != '\0' ? test_app : NULL;
+    const char *app = calling_app();
     /* An agent's program (G8): its name from the kernel's registry. One
      * removed meanwhile has none, matches no rule and holds no grant. */
     uint32_t agent_id = agent_current();
@@ -811,39 +819,41 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     return -EACCES;
 }
 
-int firewall_check(uint8_t protocol, uint16_t port)
+int firewall_check_caller(uint8_t protocol, uint16_t port)
+{
+    return firewall_check(protocol, port, calling_app());
+}
+
+/* K423: judged for one app's socket - the rules decide_in_locked would
+ * look at for a packet to it. A rule about ANOTHER app never lets anyone
+ * in to this socket (or blocks anyone), so it doesn't count; one about
+ * this app counts as a rule for everyone does. Rules about an agent are
+ * never inbound rules (agent_fits is for what agents send). */
+int firewall_check(uint8_t protocol, uint16_t port, const char *app)
 {
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     uint32_t profile = profile_locked();
     int answer = NET_FW_CHECK_BLOCKED;
-    bool everyone = !fw.enabled, some = false, any_block = false;
+    bool everyone = !fw.enabled, some = false, any_block = false, blocked_all = false;
     for (size_t i = 0; i < fw.count; i++) {
         const struct fw_rule *f = &fw.rules[i];
         if (f->r.direction == NET_FW_OUT || !(f->r.profiles & profile) || ended(f, now) ||
             (f->r.protocol != NET_FW_PROTO_ANY &&
-             (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last)))
+             (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last)) ||
+            !subject_fits(f, app))
             continue;
         if (f->r.action == NET_FW_BLOCK) {
+            /* A block for every peer on this port wins; one that narrows
+             * it to some peers leaves "some" at best. */
             any_block = true;
+            blocked_all |= f->r.prefix == 0;
             continue;
         }
-        if (f->r.prefix == 0 && f->r.subject_kind == NET_FW_SUBJECT_ANY)
+        if (f->r.prefix == 0)
             everyone = true;
         else
             some = true;
-    }
-    /* A block for everyone on this port wins; else "everyone" only when
-     * no block narrows it. */
-    bool blocked_all = false;
-    for (size_t i = 0; i < fw.count && any_block; i++) {
-        const struct fw_rule *f = &fw.rules[i];
-        blocked_all |= f->r.action == NET_FW_BLOCK && f->r.direction != NET_FW_OUT &&
-                       (f->r.profiles & profile) && !ended(f, now) && f->r.prefix == 0 &&
-                       f->r.subject_kind == NET_FW_SUBJECT_ANY &&
-                       (f->r.protocol == NET_FW_PROTO_ANY ||
-                        (f->r.protocol == protocol && port >= f->r.port_first &&
-                         port <= f->r.port_last));
     }
     if (blocked_all)
         answer = NET_FW_CHECK_BLOCKED;
@@ -2245,7 +2255,7 @@ int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
     case NET_FW_CHECK:
         if ((a1 != FIREWALL_TCP && a1 != FIREWALL_UDP) || a2 == 0 || a2 > 65535)
             return -EINVAL;
-        return firewall_check((uint8_t)a1, (uint16_t)a2);
+        return firewall_check_caller((uint8_t)a1, (uint16_t)a2);   /* its own app's */
     case NET_FW_CLEAR: {
         if (!caller_is_root())
             return refuse_change("clear");

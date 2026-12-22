@@ -206,8 +206,12 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);
-/* NET_FW_CHECK: would anyone on the network reach `port`, now? */
-int  firewall_check(uint8_t protocol, uint16_t port);
+/* SOCKET_OPT_FIREWALL: would anyone on the network reach `port` of a
+ * socket of `app` (NULL or "": a system program's), now? Only the rules
+ * that hold for that app's socket count (K423). */
+int  firewall_check(uint8_t protocol, uint16_t port, const char *app);
+/* NET_FW_CHECK: the same for the calling program's own app. */
+int  firewall_check_caller(uint8_t protocol, uint16_t port);
 /* NET_FW_EXPLAIN: answer the question in `io` (abi/net.h). 0 or -EINVAL. */
 int  firewall_explain(struct net_fw_explain *io);
 

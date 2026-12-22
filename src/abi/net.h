@@ -94,6 +94,8 @@
  *   SYS_NET(NET_FW_CHECK, protocol, port)                        -> NET_FW_CHECK_*
  *       Would a connection to this port from the network get through?
  *       What a server asks after it starts listening, to warn its user.
+ *       Answered for a socket of the CALLER's app: rules about another
+ *       app don't count (SOCKET_OPT_FIREWALL answers for the socket's).
  *   SYS_NET(NET_FW_CLEAR)                                        -> 0
  *       Zero the counters and forget the drop list.
  *   ADD, REMOVE, SET and CLEAR are for root only (-EPERM). Every change is
