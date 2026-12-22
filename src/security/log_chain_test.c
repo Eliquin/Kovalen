@@ -25,7 +25,13 @@
  *     links recomputed from a forged start, a copy deleted, and the whole
  *     log deleted are each caught (anchor=cut, changed, dropped,
  *     missing) where the chain alone still checks; only root may read
- *     the record.
+ *     the record;
+ *   - the K439 review: a securityk write cut by its death and followed
+ *     by the kernel's writer before its end is read is no "changed"; a
+ *     write begun and not ended is "busy", not "cut"; an end unreadable
+ *     before a write makes the record "lost", not a later "match"; and
+ *     a start taken from the newest old copy is not "dropped" after
+ *     SECURITY_LOG_KEEP rotations.
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -540,6 +546,135 @@ static void anchor_checks(struct ktest_context *ktest_ctx)
               -EPERM);
     cred_set_current(saved);
     security_store_test_restart(false);
+}
+
+/* Lines sealed onto the chain's end as securityk would write them (the
+ * test plays it: its request begun, its lines on the disk, its answer
+ * not in yet), past the guard as tamper() does. */
+static int foreign_lines(unsigned first, unsigned count)
+{
+    static char text[2048], sealed[4096];
+    struct log_chain_verify v;
+    if (!verify_store_log(&v))
+        return -EIO;
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++)
+        used += ksnprintf(text + used, sizeof text - used,
+                          "2026-12-16 12:00:00 securityk uid=0 pid=2 line %u\n", first + i);
+    struct log_chain chain = v.chain;
+    if (log_chain_sealed_size(text, used, NULL) >= sizeof sealed)
+        return -ENOSPC;
+    size_t n = log_chain_seal(&chain, NULL, text, used, sealed, sizeof sealed - 1);
+    sealed[n] = '\0';
+    return tamper(CHAIN_STORE "/" CHAIN_LOG, UINT64_MAX, sealed);
+}
+
+/*
+ * The fresh review of K439:
+ *   1. securityk dies in a write and the kernel's writer, woken by its
+ *      end, writes before the dead write's end is read back: no false
+ *      "changed" (the next write's before ends the dead one; the late
+ *      after does nothing);
+ *   2. a write begun and not ended (securityk writing) is reported busy,
+ *      not cut, and matches once ended;
+ *   3. an end that can't be read before a write: lost for the start, not
+ *      a later "match" that would hide a cut in between;
+ *   4. a start read from the newest old copy (the log itself gone at the
+ *      start's first write) is not called dropped after SECURITY_LOG_KEEP
+ *      rotations, when it was rotated away.
+ */
+static void anchor_review_checks(struct ktest_context *ktest_ctx)
+{
+    bool says;
+    const char *path = CHAIN_STORE "/" CHAIN_LOG;
+    KCHECK_EQ(append_lines(0, 5), 0);
+
+    /* 2: begun, its lines on the disk, not ended: busy; ended: match. */
+    uint64_t token = security_store_log_anchor_before(path);
+    KCHECK(token != 0);
+    KCHECK_EQ(foreign_lines(100, 3), 0);
+    const struct security_log_anchor *a = chain_anchor();
+    KCHECK(a != NULL && (a->flags & SECURITY_ANCHOR_BUSY));
+    KCHECK_EQ(verify_says("intact", "busy", &says), 0);
+    KCHECK(says);
+    security_store_log_anchor_after(path, token);
+    a = chain_anchor();
+    KCHECK(a != NULL && !(a->flags & SECURITY_ANCHOR_BUSY) && a->writes == 2);
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+
+    /* 1: begun, lines written, the writer gone; the kernel's writer comes
+     * first, the dead write's after late. */
+    token = security_store_log_anchor_before(path);
+    KCHECK_EQ(foreign_lines(200, 2), 0);
+    KCHECK_EQ(append_lines(10, 4), 0);
+    security_store_log_anchor_after(path, token);       /* late: nothing */
+    a = chain_anchor();
+    KCHECK(a != NULL);
+    if (a != NULL) {
+        KCHECK_EQ(a->flags & (SECURITY_ANCHOR_CHANGED | SECURITY_ANCHOR_BUSY |
+                              SECURITY_ANCHOR_LOST), 0);
+        KCHECK_EQ(a->writes, 4);                        /* both, once each */
+    }
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+    KCHECK_EQ(append_lines(20, 2), 0);                  /* and on as before */
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+
+    /* 3: the last line cut off between two writes, and the next write
+     * can't read the end first: not a match - lost. */
+    KCHECK_EQ(cut_last_line(path), 0);
+    security_store_test_fail_end_reads(CHAIN_LOG, 1);
+    KCHECK_EQ(append_lines(30, 2), 0);
+    security_store_test_fail_end_reads(NULL, 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && (a->flags & SECURITY_ANCHOR_LOST));
+    KCHECK_EQ(verify_says("intact", "lost", &says), 0);
+    KCHECK(says);
+
+    /* 4: a new start; the log itself gone, its old copy there: the start
+     * comes from the old copy. Rotated SECURITY_LOG_KEEP times, that copy
+     * is gone by design: a match, not "dropped"; one rotation fewer, the
+     * start is still found. */
+    new_start();
+    int err = 0;
+    struct file_info info;
+    for (unsigned call = 0; call < 60 && vfs_stat(CHAIN_STORE "/" CHAIN_LOG ".old", &info) != 0
+                            && err == 0; call++)
+        err = append_lines(1000 + call * 100, 100);
+    KCHECK_EQ(err, 0);
+    KCHECK_EQ(vfs_stat(CHAIN_STORE "/" CHAIN_LOG ".old", &info), 0);
+    new_start();
+    KCHECK_EQ(drop(path), 0);
+    KCHECK_EQ(append_lines(9000, 1), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && (a->flags & SECURITY_ANCHOR_START_OLD) &&
+           (a->flags & SECURITY_ANCHOR_START_KNOWN));
+    for (unsigned call = 0; call < 400 && err == 0; call++) {
+        a = chain_anchor();
+        if (a == NULL || a->rotations == SECURITY_LOG_KEEP)
+            break;
+        uint32_t before = a->rotations;
+        err = append_lines(10000 + call * 100, 100);
+        a = chain_anchor();
+        if (a != NULL && a->rotations != before && a->rotations == SECURITY_LOG_KEEP - 1) {
+            bool found;
+            KCHECK_EQ(verify_says("intact", "match", &found), 0);
+            KCHECK(found);
+        }
+    }
+    KCHECK_EQ(err, 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && a->rotations == SECURITY_LOG_KEEP);
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+    security_store_test_restart(false);
+}
+
+KTEST(security_verify_anchor_survives_a_dead_writer_busy_and_lost_ends)
+{
+    with_test_store(ktest_ctx, anchor_review_checks);
 }
 
 /* The record lives in the start; the checks run as the others do. */

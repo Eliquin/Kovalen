@@ -314,6 +314,14 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
 #define SECURITY_ANCHOR_OVERFLOW    (1u << 3)   /* (no name) logs past the table */
 #define SECURITY_ANCHOR_CHANGED     (1u << 4)   /* before a write, its end was not
                                                  * where the last write left it */
+#define SECURITY_ANCHOR_BUSY        (1u << 5)   /* a write has begun and its end is
+                                                 * not read back yet: the files may
+                                                 * hold more than `end` (check again) */
+#define SECURITY_ANCHOR_START_OLD   (1u << 6)   /* `start` was read from the newest
+                                                 * old copy (the log itself missing or
+                                                 * empty then): one copy further on, so
+                                                 * SECURITY_LOG_KEEP - 1 rotations may
+                                                 * drop it */
 struct security_log_anchor {
     char     name[64];              /* the log's file name ("security.log") */
     uint8_t  start[32];             /* SHA-256 links (lib/log_chain.h)      */

@@ -97,6 +97,7 @@ static bool     log_in_flight;
 static uint64_t log_request_id;
 static struct security_log_batch log_request_batch;
 static char log_request_path[FILE_PATH_MAX];        /* its file (K439)        */
+static uint64_t log_request_anchor;                 /* its anchor token (K439) */
 static uint64_t log_retry_after;
 static bool     logs_closing;           /* the shutdown: no more log lines */
 
@@ -265,13 +266,14 @@ static bool make_log_request(struct security_request *out)
         return false;
     }
     /* K439: this boot's first write to it reads where its chain ends. */
-    security_store_log_anchor_before(out->path);
+    uint64_t anchor = security_store_log_anchor_before(out->path);
     flags = spin_lock_irqsave(&service_lock);
     out->id = next_id++;
     log_in_flight = true;
     log_request_id = out->id;
     log_request_batch = batch;
     strlcpy(log_request_path, out->path, sizeof log_request_path);
+    log_request_anchor = anchor;
     spin_unlock_irqrestore(&service_lock, flags);
     /* K440: whether what follows the log's last link may be a cut write's. */
     out->kind = SECURITY_REQUEST_APPEND |
@@ -336,11 +338,18 @@ int64_t security_service_wait(struct security_request *user_out, uint64_t timeou
         /* (user_range_ok passed, so only an unmapped page gets here.) The
          * request goes back to wait for the next ask. */
         uint64_t flags = spin_lock_irqsave(&service_lock);
+        char ended[FILE_PATH_MAX] = "";
+        uint64_t anchor = 0;
         if (slot.active && slot.id == req->id)
             slot.taken = false;
-        if (log_in_flight && log_request_id == req->id)
+        if (log_in_flight && log_request_id == req->id) {
             log_in_flight = false;
+            strlcpy(ended, log_request_path, sizeof ended);
+            anchor = log_request_anchor;
+        }
         spin_unlock_irqrestore(&service_lock, flags);
+        if (ended[0] != '\0')
+            security_store_log_anchor_after(ended, anchor);  /* never written (K439) */
         result = -EFAULT;
     }
     kfree(req);
@@ -358,6 +367,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
     struct security_log_batch written = { 0 };
     char log_name[sizeof log_request_batch.name] = "";
     char log_path[FILE_PATH_MAX] = "";
+    uint64_t anchor = 0;
     if (slot.active && slot.taken && !slot.completed && slot.id == id) {
         slot.result = result;
         slot.completed = true;
@@ -367,6 +377,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
         log_in_flight = false;
         strlcpy(log_name, log_request_batch.name, sizeof log_name);
         strlcpy(log_path, log_request_path, sizeof log_path);
+        anchor = log_request_anchor;
         if (result == 0)
             written = log_request_batch;
         else
@@ -377,7 +388,7 @@ int64_t security_service_done(uint64_t id, int64_t result)
     spin_unlock_irqrestore(&service_lock, flags);
     if (log_name[0] != '\0') {
         security_store_log_written(log_name, (int)result);   /* K440 */
-        security_store_log_anchor_after(log_path);           /* K439 */
+        security_store_log_anchor_after(log_path, anchor);   /* K439 */
     }
     if (written.source != 0)
         security_logs_written(&written);
@@ -418,6 +429,7 @@ void security_service_started(struct process *p)
 void security_service_ended(struct process *p, int code)
 {
     char died_writing[FILE_PATH_MAX] = "";
+    uint64_t died_anchor = 0;
     uint64_t flags = spin_lock_irqsave(&service_lock);
     bool ours = __atomic_load_n(&protected_process, __ATOMIC_ACQUIRE) == p;
     bool stopped = stopped_by_us;
@@ -428,6 +440,7 @@ void security_service_ended(struct process *p, int code)
         if (log_in_flight) {
             security_store_log_written(log_request_batch.name, -EPIPE);
             strlcpy(died_writing, log_request_path, sizeof died_writing);
+            died_anchor = log_request_anchor;
         }
         log_in_flight = false;
         protected_pid = 0;
@@ -441,8 +454,11 @@ void security_service_ended(struct process *p, int code)
     spin_unlock_irqrestore(&service_lock, flags);
     if (!ours)
         return;
+    /* What it left (K439). The log writer, woken above, may get there
+     * first: its write's before then ends this one (store.c, EACH WRITE
+     * IS BEGUN AND ENDED), and this does nothing. */
     if (died_writing[0] != '\0')
-        security_store_log_anchor_after(died_writing);  /* what it left (K439) */
+        security_store_log_anchor_after(died_writing, died_anchor);
     char reason[64];
     if (EXIT_IS_CRASH(code))
         ksnprintf(reason, sizeof reason, "crashed: %s", exception_name_of(EXIT_CRASH_VECTOR(code)));

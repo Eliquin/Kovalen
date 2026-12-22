@@ -328,7 +328,10 @@ chain ended before the first write and after the last, read back from
 the disk; `security verify` compares (`anchor=match|cut|changed|dropped|
 missing|none|lost|busy`), so records cut off the end, links recomputed,
 a copy deleted or the whole log deleted in this start are caught - also
-when the next write came first (`changed`). What it does not catch: what
+when the next write came first (`changed`). A write that has begun and
+not ended (securityk writing) is said so (`busy`: checked again, 50 ms
+apart), and one securityk died in is ended by whichever writer comes
+next, never a false `changed`. What it does not catch: what
 was done to the disk before this start's first write to a log (another
 computer, a rescue boot) - the chain has no secret key; a key sealed in
 the TPM is the next step (PLAN.md K439).

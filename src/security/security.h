@@ -166,12 +166,14 @@ int  security_store_close_logs(bool busy);
 /*
  * K439 (store.c, THE KERNEL'S ANCHOR): the service's log writes tell the
  * kernel before (the log's full path; this boot's first write reads where
- * its chain ends) and after (the end read back), so the kernel knows each
- * log's chain for the boot; the kernel's own appends do both themselves.
+ * its chain ends; returns the write's token, 0 for a log past the table)
+ * and after (with that token: the end read back, unless the next write
+ * ended it already), so the kernel knows each log's chain for the boot;
+ * the kernel's own appends do both themselves.
  * security_store_log_anchors: the records (SECURITY_LOG_ANCHORS).
  */
-void   security_store_log_anchor_before(const char *path);
-void   security_store_log_anchor_after(const char *path);
+uint64_t security_store_log_anchor_before(const char *path);
+void   security_store_log_anchor_after(const char *path, uint64_t token);
 size_t security_store_log_anchors(struct security_log_anchor *out, size_t max);
 /* For tests: forget what this start knows of the logs, as at a new start
  * after a clean (or unclean) stop, and open them again. The next attach
@@ -221,6 +223,9 @@ int  security_store_read_aside(const char *name, size_t max, void **data_out,
 /* For tests: the next `count` security_store_read()s of `name` fail with
  * `err` (a disk that can't be read); NULL or count 0 ends it. */
 void security_store_test_fail_reads(const char *name, int err, uint32_t count);
+/* For tests: the next `count` reads of the end of the log `name` (a file
+ * name; K439's anchor and the chain's own) fail with -EIO; NULL ends it. */
+void security_store_test_fail_end_reads(const char *name, uint32_t count);
 /* For tests, on any folder (no store attached): what an attach does with
  * leftover NAME.new files (0, or the first error; how many were left for
  * their reader - no NAME - and how many deleted), and the kernel's own

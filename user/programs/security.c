@@ -180,12 +180,15 @@ static void explain(const char *what, int err)
  *   none      not written in this boot: the chain alone speaks
  *   lost      the kernel could not read the log's end after a write: the
  *             chain alone speaks
- *   busy      it was being written while checked (three times): the
- *             chain alone speaks; run it again
+ *   busy      it was being written while checked (three times, 50 ms
+ *             apart; a write begun and not yet ended counts - the kernel
+ *             says so, SECURITY_ANCHOR_BUSY): the chain alone speaks; run
+ *             it again
  * What happened before this boot's first write is not covered.
  */
 #define VERIFY_LOGS_MAX  128
 #define VERIFY_ATTEMPTS  3
+#define VERIFY_PAUSE_MS  50             /* between them: a write ends meanwhile */
 
 static char verify_line[LOG_CHAIN_LINE_MAX + 1];
 static char verify_chunk[4096];
@@ -318,8 +321,13 @@ static const char *anchor_verdict(const struct security_log_anchor *a,
     if (end_known != v->chain.known ||
         (end_known && memcmp(a->end, v->chain.head, LOG_CHAIN_HASH) != 0))
         return "cut";
-    if (a->rotations <= SECURITY_LOG_KEEP) {
-        /* Not rotated away yet: where this boot began is still here. */
+    /* Not rotated away yet: where this boot began is still here. A start
+     * read from the newest old copy (the log itself missing or empty at
+     * the boot's first write) is one copy further on: gone one rotation
+     * sooner. */
+    uint32_t keeps = (a->flags & SECURITY_ANCHOR_START_OLD) ? SECURITY_LOG_KEEP - 1
+                                                             : SECURITY_LOG_KEEP;
+    if (a->rotations <= keeps) {
         if ((a->flags & SECURITY_ANCHOR_START_KNOWN) ? !seek_found : v->started_mid_chain)
             return "dropped";
     }
@@ -343,18 +351,23 @@ static int verify_log(const char *store, const char *log, bool report)
         if (!chain_pass(store, log, &v, &files))
             return -1;
         anchor = anchor_verdict(found != NULL ? &a : NULL, &v, files);
-        /* A write meanwhile moves the record: read both again. */
+        /* A write meanwhile moves the record, and one begun but not
+         * ended (BUSY) may have put lines past its `end`: read both again,
+         * a moment later. */
         if (read_anchors() < 0)
             break;
         const struct security_log_anchor *now = anchor_of(log);
         bool moved = (now == NULL) != (found == NULL) ||
-                     (now != NULL && now->writes != a.writes);
+                     (found != NULL && (a.flags & SECURITY_ANCHOR_BUSY)) ||
+                     (now != NULL && (now->writes != a.writes ||
+                                      (now->flags & SECURITY_ANCHOR_BUSY)));
         if (!moved)
             break;
         if (attempt == VERIFY_ATTEMPTS) {
             anchor = "busy";
             break;
         }
+        sleep_ms(VERIFY_PAUSE_MS);
     }
     seek_link = NULL;
     bool anchor_broken = strcmp(anchor, "cut") == 0 || strcmp(anchor, "dropped") == 0 ||
