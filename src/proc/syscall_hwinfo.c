@@ -428,6 +428,9 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 
 int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uint64_t a5)
 {
+    /* The fifth register is past HWINFO's arguments and must be 0, as
+     * abi/hwinfo.h says; one of the calls docs/APPS-SDK.md ("Reserved
+     * fields and unused arguments") lists as refusing it (K461). */
     if (op >= HWINFO_OP_COUNT || a5 != 0)
         return -EINVAL;
     if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES &&

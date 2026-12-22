@@ -98,9 +98,24 @@ old program's leftovers being read as one:
   `MEMORY_UNMAP`'s third (`-EINVAL` otherwise). Every library (Kovalen's
   `syscallN`, musl's `KVn`) passes them as 0.
 * **Reserved fields the kernel writes are 0.**
-* **Registers past a call's documented arguments are ignored**, as on
-  Linux. A library may leave them as they were: musl's three-argument
-  calls do.
+* **Registers past an operation's arguments: pass them as 0.** Every
+  Kovalen library does (`syscallN`, musl's `KVn` and `__syscallN`).
+  Whether the kernel checks them depends on the call, and in version 1
+  that is frozen as it is (K461):
+  * **refused** with `-EINVAL`: `SYS_HWINFO` (the fifth register),
+    `SYS_DISK`, `SYS_STATS` and `SYS_VOLUME` (the fourth and fifth),
+    `SYS_INPUT_CONFIG` (the third to the fifth), and every operation of
+    `SYS_AUDIO`, `SYS_LINK` and `SYS_POWER_POLICY`; `SYS_CLOCK`'s
+    `CLOCK_OP_SET`, `CLOCK_OP_ZONE` and `CLOCK_OP_SET_ZONE`;
+    `SYS_SECURITY`'s `SECURITY_RANDOM_FOLD`. `abiprobe reserved` has rows
+    for each of these calls; plain `abiprobe` checks that `SYS_GETPID`
+    and `CLOCK_OP_GET` ignore them.
+  * **ignored**, as on Linux: every other call and operation. musl's
+    thread start code (`src/thread/x86_64/clone.c`) makes three-argument
+    `SYS_THREAD` calls that leave the fourth and fifth registers as they
+    were, and `SYS_THREAD` ignores them.
+
+  A new call or operation refuses them, as the newer ones above do.
 * **Two documented exceptions in version 1**, kept because musl passes
   Linux's own structures through:
   * `struct signal_stack.reserved` is the padding of Linux's `stack_t`;
