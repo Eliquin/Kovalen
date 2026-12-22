@@ -28,11 +28,12 @@
  *              else) is dropped - Linux keeps watching the open file
  *              while any duplicate of it lives (K245)
  *
- * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c),
- * created under a unique name and unlinked at once - which /dev/shm
- * allows - so it is an ordinary descriptor (read, write, ftruncate,
- * mmap MAP_SHARED, fstat) whose memory goes with its last open or
- * mapping, as on Linux.
+ * memfd_create is not an object: it is a file in /dev/shm (src/fs/devfs.c)
+ * made with no name at all (FILE_UNNAMED, K246), so it is an ordinary
+ * descriptor (read, write, ftruncate, mmap MAP_SHARED, fstat) that no
+ * other program can find, whose memory goes with its last open or
+ * mapping, as on Linux. Its pages count in /dev/shm's file system, and
+ * file seals are refused (fd.c; debt K246).
  *
  * Locking: each object has a spin lock, taken with every signal blocked
  * (a handler may write to an eventfd); timer.c's helper thread takes it
@@ -763,32 +764,32 @@ static char *put_number(char *p, unsigned long v)
 
 hidden long __kv_memfd_create(const char *name, long flags)
 {
-	/* (Seals are accepted and not kept; no huge pages.) */
+	/* No huge pages; seals are refused by fcntl (fd.c, K246). */
 	if ((unsigned long)flags & ~(unsigned long)(L_MFD_CLOEXEC | L_MFD_ALLOW_SEALING))
 		return -KE_INVAL;
 	unsigned long length = 0;
 	while (name[length])
 		if (++length > 249)
 			return -KE_INVAL;
+	/* A file with no name in /dev/shm (FILE_UNNAMED, abi/file.h): made
+	 * and opened in one step, so it is never seen in the folder. */
+	__kv_std_resolve();
+	long h = KV2(SYS_FILE_OPEN, "/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE);
+	if (h < 0)
+		return h == -KE_NOENT ? -KE_NOSYS : __kv_err(h);   /* no /dev/shm */
+	/* The path the layer keeps for a handle names no file here (fstat's
+	 * st_ino is a hash of it, so it must be one per memfd); Linux shows
+	 * "/memfd:NAME (deleted)" in /proc. */
 	static unsigned sequence;
-	long pid = KV0(SYS_GETPID);
-	for (int attempt = 0; attempt < 100; attempt++) {
-		char path[64] = "/dev/shm/.memfd-";
-		char *p = path + 16;
-		p = put_number(p, (unsigned long)pid);
-		*p++ = '-';
-		p = put_number(p, __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED));
-		*p = 0;
-		long fd = __kv_openat(-100, path, 02 /* O_RDWR */ | 0100 /* O_CREAT */ |
-		                      0200 /* O_EXCL */ | 0400000 /* O_NOFOLLOW */ |
-		                      ((flags & L_MFD_CLOEXEC) ? L_O_CLOEXEC : 0), 0600);
-		if (fd == -KE_EXIST)
-			continue;
-		if (fd < 0)
-			return fd == -KE_NOENT ? -KE_NOSYS : fd;   /* no /dev/shm */
-		/* Nameless from now on: it goes with its last open or mapping. */
-		__kv_unlinkat(-100, path, 0);
-		return fd;
-	}
-	return -KE_EXIST;
+	char path[64] = "/dev/shm/.memfd-";
+	char *p = path + 16;
+	p = put_number(p, (unsigned long)KV0(SYS_GETPID));
+	*p++ = '-';
+	p = put_number(p, __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED));
+	*p = 0;
+	__kv_set_handle_path((int)h, path);
+	__kv_handle_opened((int)h);
+	unsigned fdf = (flags & L_MFD_CLOEXEC) ? KV_FDF_CLOEXEC : 0;
+	/* (A failed install has closed the handle already.) */
+	return __kv_fd_install(kv_fd_entry((int)h, KV_FD_FILE, fdf), 0);
 }

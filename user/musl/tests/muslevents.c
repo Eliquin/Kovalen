@@ -6,6 +6,7 @@
  * started again as "shm-child"). Exits 0 only if everything holds.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -286,10 +287,34 @@ static void check_epoll(void)
 
 /* ------------------------------------------------------------ memfd -- */
 
+/* How many names /dev/shm holds (-1: can't list it). */
+static int shm_names(void)
+{
+	DIR *d = opendir("/dev/shm");
+	if (!d)
+		return -1;
+	int n = 0;
+	while (readdir(d))
+		n++;
+	closedir(d);
+	return n;
+}
+
 static void check_memfd(void)
 {
+	int names = shm_names();
+	CHECK(names >= 0);
 	int fd = memfd_create("frames", MFD_CLOEXEC);
 	CHECK(fd >= 0);
+	/* K246: no name in /dev/shm, not even for a moment; two are two. */
+	CHECK(shm_names() == names);
+	int other = memfd_create("frames", 0);
+	CHECK(other >= 0);
+	struct stat st_other;
+	CHECK(fstat(other, &st_other) == 0 && st_other.st_size == 0);
+	close(other);
+	/* Seals are refused, not claimed (K246). */
+	CHECK(fcntl(fd, F_GET_SEALS) == -1 && errno == EINVAL);
 	CHECK(ftruncate(fd, 65536) == 0);
 	struct stat st;
 	CHECK(fstat(fd, &st) == 0 && st.st_size == 65536 && S_ISREG(st.st_mode));

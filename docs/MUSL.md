@@ -353,7 +353,8 @@ too, with one set of permission checks. `shm_open` is musl's own,
 unchanged: it opens a file in `/dev/shm` and maps it `MAP_SHARED`, which
 Kovalen's page cache keeps coherent between programs - so the video frame
 path can share a frame buffer by name. No new system call was needed.
-`memfd_create` is a file in `/dev/shm` removed at once (section 5.6).
+`memfd_create` is a file in `/dev/shm` made with no name at all
+(`FILE_UNNAMED`, abi/file.h; K246; section 5.6).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
 
@@ -684,10 +685,16 @@ and `process/posix_spawn{,p}.c`.
     requires, with more wake-ups; an entry whose fd was closed (or now
     names something else) is dropped, where Linux watches the open file
     while any duplicate lives (K245).
-* **memfd_create**: a file `/dev/shm/.memfd-PID-N`, removed as soon as it
-  is open, so it is an ordinary fd (read, write, `ftruncate`, `mmap
-  MAP_SHARED`, `fstat`) whose memory goes with its last fd or mapping.
-  `MFD_ALLOW_SEALING` is accepted; seals themselves are EINVAL (K246).
+* **memfd_create**: a file in `/dev/shm` with no name
+  (`SYS_FILE_OPEN("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE)`,
+  K246): made and opened in one step under the file system's lock, so no
+  program ever sees it in the folder or opens it by a name. It is an
+  ordinary fd (read, write, `ftruncate`, `mmap MAP_SHARED`, `fstat`)
+  whose memory goes with its last fd or mapping. Its pages count in
+  `/dev/shm`'s file system. `MFD_ALLOW_SEALING` is accepted; seals
+  themselves are EINVAL (`F_ADD_SEALS`, `F_GET_SEALS`): a seal kept by the
+  layer would bind only the program's own calls, not a sender that uses
+  the kernel directly, so none is claimed (K246).
 * **The small-mapping arena** (`arena.c`): musl's malloc asks for its
   memory in many small anonymous mappings; Linux merges neighbouring ones,
   Kovalen keeps each as a region with a guard page and allows a program
@@ -969,7 +976,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
-| `memfd_create` | **3 (done)** | a file in `/dev/shm`, removed at once: an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
+| `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
 | `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
 | `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
 | `timerfd_create` | **3 (done)** | a layer object fed by a slot of timer.c's helper thread (expirations counted) |
@@ -1692,8 +1699,7 @@ Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 
 K245-K249 (Phase 3): signalfd and an epoll inside a poll are looked at
 in 20 ms slices, epoll reports EPOLLET as level-triggered and drops
-entries whose fd was closed (K245); `memfd_create` has no seals and its
-file shows in `/dev/shm` for a moment (K246); the small-mapping arena
+entries whose fd was closed (K245); `memfd_create` has no seals (K246); the small-mapping arena
 gives up guard pages between small mappings, and a page touched after
 its `munmap` reads zeroes (K247); the benchmarks are from emulation only,
 and musl's misaligned large `memcpy` is 4× slower there (K248); POSIX

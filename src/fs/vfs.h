@@ -148,6 +148,11 @@ struct filesystem {
     const char          *type;          /* "fat32", "ramfs", "bootfs"       */
     struct block_device *device;        /* NULL for RAM filesystems         */
     bool                 read_only;
+    /* The driver's open makes FILE_UNNAMED files (K246): only the RAM
+     * file system where names of open files may go (/dev/shm). Any other
+     * driver would take the flag for a plain open of the folder, so the
+     * VFS refuses it (-EINVAL) unless this is set. */
+    bool                 unnamed_files;
     bool                 ignore_case;   /* names match whatever their ASCII
                                            case ("README" is "readme"): FAT,
                                            exFAT, NTFS. The VFS's own name
