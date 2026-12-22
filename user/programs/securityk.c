@@ -130,16 +130,25 @@ static bool old_copy(const char *path, unsigned n, char *out)
  * when PATH itself was moved away (the lines go into a new file). */
 static bool rotate(const char *path)
 {
+    /* Each step synced before the next (K430), as the kernel's writer
+     * does: a file system writes a folder's changes back in its own order,
+     * and unsynced renames landing out of order after a power cut put an
+     * old copy's name on lines one step newer. */
     char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
     if (!old_copy(path, SECURITY_LOG_KEEP, to))
         return false;
-    file_delete(to);
+    if (file_delete(to) == 0)
+        fs_sync_path(to);
     for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--) {
         if (!old_copy(path, n - 1, from) || !old_copy(path, n, to))
             return false;
-        file_rename(from, to);          /* -ENOENT: not that many yet */
+        if (file_rename(from, to) == 0) /* -ENOENT: not that many yet */
+            fs_sync_path(to);
     }
-    return old_copy(path, 1, to) && file_rename(path, to) == 0;
+    if (!old_copy(path, 1, to) || file_rename(path, to) != 0)
+        return false;
+    fs_sync_path(to);
+    return true;
 }
 
 /* The last LOG_CHAIN_TAIL bytes of `path` into tail[]: their number, 0

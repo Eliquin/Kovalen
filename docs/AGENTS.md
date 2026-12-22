@@ -307,7 +307,11 @@ tool-mediated action" comes with tools.
 
 Append-only (the store's guard lets only the service change it), synced
 after each append, and rotated at 256 KiB keeping `SECURITY_LOG_KEEP` (4)
-old copies (section 4).
+old copies (section 4). A power cut in the middle of a rotation loses no
+record but the oldest copy's (the one the rotation drops) and breaks no
+link, with either writer (the kernel's own on FAT32, exFAT and ext4;
+securityk on ext4): KTEST `agent_log_rotation_survives_power_cuts` cuts after every
+write request of a rotating append (K430).
 
 **Tamper-evident (G8c).** Each line ends with `chain=` and its link in a
 running SHA-256 chain: the hash of the line before's link and this

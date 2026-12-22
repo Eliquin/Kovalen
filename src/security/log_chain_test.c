@@ -16,9 +16,14 @@
  *   - a byte changed in an old copy, and a line put in, break the chain
  *     at their place;
  *   - `security verify --report` (the program, as root) says the same:
- *     result=intact, then result=broken naming the copy.
+ *     result=intact, then result=broken naming the copy;
+ *   - K430: a power cut after every write request of a rotating append
+ *     to an agent's log, by securityk and by the kernel's writer, on FAT32
+ *     and ext4, loses no line but the oldest copy's and breaks no link
+ *     (agent_log_rotation_survives_power_cuts, at the end).
  */
 #include "test/ktest.h"
+#include "test/ktest_disk.h"
 #include "security/security.h"
 #include "fs/vfs.h"
 #include "sched/thread.h"
@@ -30,14 +35,15 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 
 #define CHAIN_MOUNT  "/tmp/ktchain"
 #define CHAIN_STORE  CHAIN_MOUNT "/Kovalen/System"
 #define CHAIN_LOG    "ktchain.log"
 
-/* Every copy of the log, oldest first, through `v`; false if one could
- * not be read. */
-static bool verify_store_log(struct log_chain_verify *v)
+/* Every copy of the log `log` in the store folder `store`, oldest first,
+ * through `v`; false if one could not be read. */
+static bool verify_log_at(const char *store, const char *log, struct log_chain_verify *v)
 {
     static char line[LOG_CHAIN_LINE_MAX + 1];
     char *chunk = kmalloc(4096);
@@ -48,11 +54,11 @@ static bool verify_store_log(struct log_chain_verify *v)
     for (unsigned copy = SECURITY_LOG_KEEP + 1; copy-- > 0 && ok;) {
         char path[FILE_PATH_MAX];
         if (copy == 0)
-            ksnprintf(path, sizeof path, "%s/%s", CHAIN_STORE, CHAIN_LOG);
+            ksnprintf(path, sizeof path, "%s/%s", store, log);
         else if (copy == 1)
-            ksnprintf(path, sizeof path, "%s/%s.old", CHAIN_STORE, CHAIN_LOG);
+            ksnprintf(path, sizeof path, "%s/%s.old", store, log);
         else
-            ksnprintf(path, sizeof path, "%s/%s.old.%u", CHAIN_STORE, CHAIN_LOG, copy);
+            ksnprintf(path, sizeof path, "%s/%s.old.%u", store, log, copy);
         struct vfs_file *f;
         int err = vfs_open(path, FILE_READ, &f);
         if (err == -ENOENT)
@@ -83,6 +89,11 @@ static bool verify_store_log(struct log_chain_verify *v)
     log_chain_verify_end(v);
     kfree(chunk);
     return ok;
+}
+
+static bool verify_store_log(struct log_chain_verify *v)
+{
+    return verify_log_at(CHAIN_STORE, CHAIN_LOG, v);
 }
 
 /* `count` short lines through the kernel's writer, numbered from `first`. */
@@ -359,4 +370,320 @@ KTEST(security_logs_are_one_chain_through_rotation_and_power_cuts)
 KTEST(security_logs_attest_cut_lines_only_after_an_unclean_stop)
 {
     with_test_store(ktest_ctx, attest_checks);
+}
+
+/* ------------------------------------- power cuts in a rotation (K430) -- */
+
+/*
+ * K430: the power goes after every single write request of the append
+ * that ROTATES an agent's log (its oldest copy deleted, each copy renamed
+ * one older, the log itself renamed .old, the lines written into a new
+ * file), by each of the two writers: the kernel's own (security/store.c,
+ * append_locked) on FAT32, exFAT and ext4, and securityk (user/programs/
+ * securityk.c, rotate; started by the test) on ext4 - two codes that
+ * must do the same. Through the power-cut wrapper (test/ktest_disk.h), as
+ * accounts_store_test.c does. After each cut the "reboot", the volume's
+ * own checker (clean, or repaired to clean), and then:
+ *   - the chain over every copy checks: no link broken, no restart (a
+ *     copy lost from the middle, or two copies holding the same lines,
+ *     would break it; lines a cut left half are allowed);
+ *   - no line older than the append is lost but the oldest copy's (the
+ *     one the rotation deletes): the newest line before it is there, and
+ *     at least as many lines as were outside the oldest copy;
+ *   - a write that lost nothing left the new state exactly;
+ *   - the next start (not a clean stop) appends again, and the chain still
+ *     checks to the end: the writer finds where it ended after any cut.
+ */
+#define CUT_TOP      "/tmp/ktlogcut"
+#define CUT_STORE    CUT_TOP "/Kovalen/System"
+#define CUT_LOG      "agent-0-ktcut.log"
+#define CUT_FAT      (40u * 2048)          /* FAT32 and exFAT */
+#define CUT_EXT4     (24u * 2048)
+#define CUT_MAX      2000u
+#define CUT_LINES    100u              /* one request's lines (~15 KiB)   */
+
+static unsigned cut_written;            /* lines numbered so far            */
+
+/* `count` lines like an agent's records, numbered from cut_written; by
+ * the kernel's writer, or (`service`) by securityk. */
+static int cut_append(unsigned count, bool service)
+{
+    static char text[SECURITY_REQUEST_DATA_MAX];
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++)
+        used += ksnprintf(text + used, sizeof text - used,
+                          "2026-12-22 12:00:00 v1 seq=%u agent=ktcut id=1 uid=0 pid=1 kind=used "
+                          "right=read result=0 approval=none grant=0 detail=\"line %u\" "
+                          "target=\"\"\n", cut_written + i, cut_written + i);
+    cut_written += count;
+    if (!service)
+        return security_store_write_kernel(SECURITY_REQUEST_APPEND, CUT_LOG, text, used);
+    char path[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/%s", CUT_STORE, CUT_LOG);
+    uint32_t kind = SECURITY_REQUEST_APPEND |
+                    (security_store_log_may_attest(CUT_LOG) ? SECURITY_REQUEST_ATTEST : 0);
+    int err = security_service_request(kind, path, text, used);
+    security_store_log_written(CUT_LOG, err);
+    return err;
+}
+
+static int cut_use(struct ktest_volume *v)
+{
+    int err = ktest_volume_mount(v);
+    struct filesystem *fs = err == 0 ? vfs_mounted_at(CUT_TOP) : NULL;
+    if (fs == NULL)
+        return err < 0 ? err : -ENODEV;
+    security_store_attach(fs, CUT_TOP, "Kovalen/System");
+    return 0;
+}
+
+/* The store let go of and the volume unmounted (a log write the service
+ * or the kernel's log thread is finishing may hold it a moment). */
+static int cut_leave(struct ktest_volume *v)
+{
+    security_store_detach();
+    int err = ktest_volume_unmount(v);
+    for (int i = 0; i < 50 && err == -EBUSY; i++) {
+        thread_sleep_ms(100);
+        err = ktest_volume_unmount(v);
+    }
+    return err;
+}
+
+/* Lines in a store file ('\n's); 0 when it is missing. */
+static uint64_t cut_lines_in(const char *name)
+{
+    char path[FILE_PATH_MAX];
+    ksnprintf(path, sizeof path, "%s/%s", CUT_STORE, name);
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(path, 4u << 20, &data, &size) < 0)
+        return 0;
+    uint64_t n = 0;
+    for (size_t i = 0; i < size; i++)
+        n += ((char *)data)[i] == '\n';
+    kfree(data);
+    return n;
+}
+
+/* Print each copy's line count (said when a check is about to fail). */
+static void cut_dump(void)
+{
+    for (unsigned n = 0; n <= SECURITY_LOG_KEEP; n++) {
+        char name[64];
+        if (n == 0)
+            ksnprintf(name, sizeof name, CUT_LOG);
+        else if (n == 1)
+            ksnprintf(name, sizeof name, CUT_LOG ".old");
+        else
+            ksnprintf(name, sizeof name, CUT_LOG ".old.%u", n);
+        char path[FILE_PATH_MAX];
+        ksnprintf(path, sizeof path, "%s/%s", CUT_STORE, name);
+        struct file_info info;
+        int err = vfs_stat(path, &info);
+        kprintf(" [%s] %lu lines, %ld bytes", name + strlen(CUT_LOG),
+                (unsigned long)cut_lines_in(name), err < 0 ? (long)err : (long)info.size);
+    }
+}
+
+/* Whether the record numbered `seq` is in the log or its newest old copy. */
+static bool cut_has_line(unsigned seq)
+{
+    char needle[48];
+    ksnprintf(needle, sizeof needle, "detail=\"line %u\"", seq);
+    static const char *const names[] = { CUT_LOG, CUT_LOG ".old" };
+    bool found = false;
+    for (size_t k = 0; k < 2 && !found; k++) {
+        char path[FILE_PATH_MAX];
+        ksnprintf(path, sizeof path, "%s/%s", CUT_STORE, names[k]);
+        void *data = NULL;
+        size_t size = 0;
+        if (vfs_read_whole(path, 4u << 20, &data, &size) < 0)
+            continue;
+        char *text = kmalloc(size + 1);
+        if (text != NULL) {
+            memcpy(text, data, size);
+            text[size] = '\0';
+            found = strstr(text, needle) != NULL;
+            kfree(text);
+        }
+        kfree(data);
+    }
+    return found;
+}
+
+/* The log and all SECURITY_LOG_KEEP old copies, the log at the size
+ * where the next append rotates it. */
+static void cut_fill(struct ktest_context *ktest_ctx, bool service)
+{
+    char oldest[FILE_PATH_MAX], log[FILE_PATH_MAX];
+    ksnprintf(oldest, sizeof oldest, "%s/%s.old.%u", CUT_STORE, CUT_LOG, SECURITY_LOG_KEEP);
+    ksnprintf(log, sizeof log, "%s/%s", CUT_STORE, CUT_LOG);
+    for (unsigned call = 0; call < 200; call++) {
+        struct file_info info;
+        if (vfs_stat(oldest, &info) == 0 && vfs_stat(log, &info) == 0 &&
+            info.size >= SECURITY_LOG_ROTATE)
+            return;
+        KCHECK_EQ(cut_append(CUT_LINES, service), 0);
+    }
+    KCHECK(!"the log never grew to its rotation");
+}
+
+struct cut_counts {
+    uint64_t cuts;
+    unsigned old_state, new_state, between;
+};
+
+/* The checks, in their own function: a failed one returns here, and
+ * cut_rotations still takes the volume away. The store is attached and
+ * filled; on return the volume is unmounted, or mounted when a check
+ * failed. */
+static void cut_loop(struct ktest_context *ktest_ctx, struct ktest_volume *v, bool service,
+                     struct cut_counts *c)
+{
+    cut_fill(ktest_ctx, service);
+    if (ktest_ctx->failed)
+        return;
+    struct log_chain_verify before;
+    KCHECK(verify_log_at(CUT_STORE, CUT_LOG, &before));
+    KCHECK_EQ(before.broken, 0);
+    char oldest_name[64];
+    ksnprintf(oldest_name, sizeof oldest_name, CUT_LOG ".old.%u", SECURITY_LOG_KEEP);
+    uint64_t oldest = cut_lines_in(oldest_name);
+    KCHECK(oldest > 0);
+    unsigned newest = cut_written - 1, at_mark = cut_written;
+    KCHECK_EQ(cut_leave(v), 0);
+    powercut_mark();
+    for (c->cuts = 0; c->cuts < CUT_MAX; c->cuts++) {
+        cut_written = at_mark;
+        KCHECK_EQ(cut_use(v), 0);
+        powercut_arm_writes(c->cuts, POWERCUT_DROP);
+        int wrote = cut_append(CUT_LINES, service);
+        bool lost = powercut_dropped();
+        cut_leave(v);
+        lost |= powercut_dropped();
+        KCHECK(lost || wrote == 0);
+        KCHECK_EQ(ktest_volume_reboot(v), 0);
+        struct ktest_fsck check;
+        KCHECK_EQ(ktest_volume_fsck(v, true, &check), 0);
+        KCHECK_EQ(check.left, 0);
+        security_store_test_restart(false);     /* the next start: unclean */
+        KCHECK_EQ(cut_use(v), 0);
+        struct log_chain_verify after;
+        KCHECK(verify_log_at(CUT_STORE, CUT_LOG, &after));
+        if (after.broken != 0 || after.restarts != 0)
+            kprintf("\n      cut after write %lu: broken %lu (first %s:%lu), restarts %lu",
+                    (unsigned long)c->cuts, (unsigned long)after.broken,
+                    after.first_broken.file, (unsigned long)after.first_broken.line,
+                    (unsigned long)after.restarts);
+        if (after.linked < before.linked - oldest) {
+            kprintf("\n      cut after write %lu: %lu linked, %lu before, %lu in the oldest;",
+                    (unsigned long)c->cuts, (unsigned long)after.linked,
+                    (unsigned long)before.linked, (unsigned long)oldest);
+            cut_dump();
+        }
+        KCHECK_EQ(after.broken, 0);
+        KCHECK_EQ(after.restarts, 0);
+        KCHECK(after.linked >= before.linked - oldest);
+        KCHECK(cut_has_line(newest));
+        if (!lost)
+            KCHECK_EQ(after.linked, before.linked - oldest + CUT_LINES);
+        if (after.linked == before.linked)
+            c->old_state++;
+        else if (after.linked == before.linked - oldest + CUT_LINES)
+            c->new_state++;
+        else
+            c->between++;
+        /* The next start writes on: the chain still checks to the end. */
+        unsigned next = cut_written;
+        KCHECK_EQ(cut_append(10, service), 0);
+        KCHECK(verify_log_at(CUT_STORE, CUT_LOG, &after));
+        KCHECK_EQ(after.broken, 0);
+        KCHECK_EQ(after.restarts, 0);
+        KCHECK(!after.cut_at_end);
+        KCHECK(cut_has_line(next + 9));
+        KCHECK_EQ(cut_leave(v), 0);
+        KCHECK_EQ(ktest_volume_rewind(v), 0);
+        if (!lost)
+            return;
+    }
+    KCHECK(!"a rotation that never ends");
+}
+
+static void cut_rotations(struct ktest_context *ktest_ctx, enum ktest_fs kind, bool service)
+{
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, kind, "ktlogcut", kind != KTEST_FS_EXT4 ? CUT_FAT
+                                                                                : CUT_EXT4,
+                                CUT_TOP);
+    KCHECK_EQ(err, 0);
+    cut_written = 0;
+    /* securityk writes as its own account: the folder is its, as on a
+     * system disk (homes.c). */
+    bool ready = ktest_volume_mount(&v) == 0 && vfs_mkdir(CUT_TOP "/Kovalen") == 0 &&
+                 vfs_mkdir(CUT_STORE) == 0 && vfs_chmod(CUT_STORE, 0700) == 0 &&
+                 (!service ||
+                  vfs_chown(CUT_STORE, SECURITY_SERVICE_UID, SECURITY_SERVICE_UID) == 0) &&
+                 ktest_volume_unmount(&v) == 0 && cut_use(&v) == 0;
+    struct cut_counts c = { 0 };
+    struct process *keeper = NULL;
+    if (ready && service) {
+        /* Its own copy, protected, as initk starts it (security_test.c). */
+        const char *argv[] = { SECURITY_SERVICE_PROGRAM };
+        struct cred own = SECURITY_SERVICE_CRED;
+        ready = process_spawn_as(SECURITY_SERVICE_PROGRAM, argv, 1, NULL, "/",
+                                 SPAWN_PROTECTED, &own, &keeper) == 0;
+        for (int i = 0; i < 300 && ready && !security_service_running(NULL); i++)
+            thread_sleep_ms(10);
+        ready = ready && security_service_running(NULL);
+    }
+    if (ready)
+        cut_loop(ktest_ctx, &v, service, &c);
+    if (keeper != NULL) {
+        int code;
+        process_kill(keeper);
+        process_wait(keeper, &code, false, WAIT_FOREVER);
+        process_release(keeper);
+    }
+    powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+    kprintf("\n      %s, %s: %lu cuts: old state %u, new %u, between %u", ktest_fs_name(kind),
+            service ? "securityk" : "the kernel's writer", (unsigned long)c.cuts + 1,
+            c.old_state, c.new_state, c.between);
+    security_store_detach();
+    if (v.mounted)
+        cut_leave(&v);
+    ktest_volume_drop(&v);
+    vfs_rmdir(CUT_TOP);
+    KCHECK(ready);
+}
+
+KTEST(agent_log_rotation_survives_power_cuts)
+{
+    struct filesystem *saved_fs;
+    char *saved_mount = kmalloc(2 * FILE_PATH_MAX);
+    KCHECK(saved_mount != NULL);
+    if (saved_mount == NULL)
+        return;
+    char *saved_folder = saved_mount + FILE_PATH_MAX;
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    bool failed_before = security_service_failed();
+    uint32_t restarts_before = security_service_restarts();
+    /* The test kernel runs no securityk (the session's keeper does not
+     * start in test mode): the kernel's writer on both file systems, then
+     * a securityk of the test's own on ext4 (FAT has no owners to give the
+     * store folder to the service's account). */
+    cut_rotations(ktest_ctx, KTEST_FS_FAT32, false);
+    if (!ktest_ctx->failed)
+        cut_rotations(ktest_ctx, KTEST_FS_EXFAT, false);
+    if (!ktest_ctx->failed)
+        cut_rotations(ktest_ctx, KTEST_FS_EXT4, false);
+    if (!ktest_ctx->failed && !security_service_running(NULL))
+        cut_rotations(ktest_ctx, KTEST_FS_EXT4, true);
+    security_service_test_restore(failed_before, restarts_before);
+    security_store_test_restart(false);
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    kfree(saved_mount);
 }

@@ -29,7 +29,12 @@ marked used that no file owns ("lost": the volume is marked dirty and
 `file_replace(from, to)`:
 
 - `from` must be a file (a folder: -EISDIR; anything else: -EINVAL).
-- If `to` is not there, it is an ordinary rename.
+- If `to` is not there, it is an ordinary rename. On FAT a rename is two
+  directory writes (the new entry, then the old one taken away), synced
+  in that order (K430): a power cut between them leaves two names for the
+  file, and the volume's check takes the second back (`repair_entry`), so
+  the rename either happened or didn't - never an empty file, never no
+  file.
 - If `to` is a file, it is replaced in one step. A folder: -EISDIR.
   Never across volumes (-EXDEV). A file open anywhere: -EBUSY (the VFS
   first drops cached pages that nobody holds, then tries once more). A
@@ -198,10 +203,14 @@ does break it. Only where a write can have been cut is anything attested
 after a write to it failed or its writer died in this start. A clean
 shutdown leaves the store's `logs-closed` file once no more lines can
 come; the next start reads it and takes it away before writing. So lines
-added at the end of a log after a clean stop break the chain too. Rotation (one rename per step, as before) keeps the chain:
+added at the end of a log after a clean stop break the chain too. Rotation (one rename per step, each synced before the next, K430) keeps the chain:
 a rotated log's first line links to the last line of its old copy.
 `src/security/log_chain_test.c` cuts a line and checks all of this
-through the kernel's writer.
+through the kernel's writer, and (K430) cuts the power after every
+write request of a rotating append to an agent's log, by the kernel's
+writer on FAT32, exFAT and ext4 and by securityk on ext4: after the volume's own repair no
+line is lost but the oldest copy's, no link is broken, and the next
+start's append continues the chain.
 
 ## 5. The tests
 

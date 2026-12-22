@@ -419,14 +419,23 @@ static int append_locked(const char *path, bool attest, const void *data, size_t
         end.attestable = false;         /* no write can have been cut there (K440) */
     struct file_info info;
     if (vfs_stat(path, &info) == 0 && info.size >= SECURITY_LOG_ROTATE) {
+        /* Each step synced before the next (K430): a file system writes
+         * its folder's changes back in its own order, so unsynced renames
+         * could land out of order - a power cut then left an old copy's
+         * name on lines one step newer (FAT32: a broken chain; found by
+         * agent_log_rotation_survives_power_cuts). */
         char from[FILE_PATH_MAX], to[FILE_PATH_MAX];
         if (old_copy(path, SECURITY_LOG_KEEP, to)) {
-            vfs_unlink(to);
+            if (vfs_unlink(to) == 0)
+                vfs_sync_path(to);
             for (unsigned n = SECURITY_LOG_KEEP; n > 1; n--)
-                if (old_copy(path, n - 1, from) && old_copy(path, n, to))
-                    vfs_rename(from, to);       /* -ENOENT: not that many yet */
-            if (old_copy(path, 1, to) && vfs_rename(path, to) == 0)
+                if (old_copy(path, n - 1, from) && old_copy(path, n, to) &&
+                    vfs_rename(from, to) == 0)  /* -ENOENT: not that many yet */
+                    vfs_sync_path(to);
+            if (old_copy(path, 1, to) && vfs_rename(path, to) == 0) {
+                vfs_sync_path(to);
                 end.ends_cut = false;   /* a new file: its cut line stays behind */
+            }
         }
     }
     size_t sealed_size = log_chain_sealed_size(data, size, &end);

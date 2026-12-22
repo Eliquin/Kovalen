@@ -2559,6 +2559,16 @@ static int dir_is_inside(struct fat_volume *v, uint32_t dir, uint32_t cluster, b
     return -EIO;                            /* deeper than possible: a loop */
 }
 
+/* Everything changed so far on the disk before the next write: the FAT
+ * sector kept in memory into the cache, the cache to the disk. What
+ * orders the steps of fat_rename and fat_replace. */
+static int write_barrier(struct fat_volume *v)
+{
+    int err = window_flush(v);
+    int err2 = block_sync(v->dev);
+    return err < 0 ? err : err2;
+}
+
 static int fat_rename(struct filesystem *fs, const char *from, const char *to)
 {
     struct fat_volume *v = volume_of(fs);
@@ -2596,10 +2606,32 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
     }
 
     /* New entry first, old one removed after: a crash in between leaves two
-     * names for the file (fsck: cross-link) rather than none. */
+     * names for the file, which the check takes back to one (the second it
+     * finds goes: repair_entry) - the rename then didn't happen, or did.
+     * Barriers make that order the disk's too, as the cache writes sectors
+     * back in its own order (found by agent_log_rotation_survives_power_
+     * cuts, K430):
+     *   - the new entry whole before the old one goes: else a cut that
+     *     kept only the deletion lost the file under both names, or kept
+     *     the new short entry without its long name;
+     *   - the old short entry before its long-name slots, when they are
+     *     in another sector: else a cut that kept only the long name's
+     *     deletion left the old file under its 8.3 alias, a third name.
+     *     Long-name slots orphaned by a cut name nothing (the slot after
+     *     them is free, and a short entry put there later fails their
+     *     checksum: scan_entry); they only keep their few slots.
+     * One or two syncs per rename; a FAT rename is not on a hot path
+     * (saves over a file use fat_replace). */
     err = entry_create(v, parent, name, strlen(name), &source.de, &created);
     if (err == 0)
-        err = entry_delete(v, &source);
+        err = write_barrier(v);
+    if (err == 0)
+        err = slot_mark_free(v, source.dir, source.slot);
+    if (err == 0 && source.first_slot < source.slot &&
+        source.first_slot / (SECTOR / 32) != source.slot / (SECTOR / 32))
+        err = write_barrier(v);
+    for (uint32_t s = source.first_slot; s < source.slot && err == 0; s++)
+        err = slot_mark_free(v, source.dir, s);
     if (err == 0 && (source.de.attr & ATTR_DIRECTORY) && parent != source.dir) {
         /* A moved directory's ".." must point to its new parent. */
         uint32_t cluster = entry_cluster(&source.de);
@@ -2619,16 +2651,6 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
         dir_changed(v, to);
     }
     return err;
-}
-
-/* Everything changed so far on the disk before the next write: the FAT
- * sector kept in memory into the cache, the cache to the disk. What
- * orders the steps of fat_replace. */
-static int write_barrier(struct fat_volume *v)
-{
-    int err = window_flush(v);
-    int err2 = block_sync(v->dev);
-    return err < 0 ? err : err2;
 }
 
 /*
@@ -3386,6 +3408,15 @@ static int repair_entry(struct check_state *c, struct fat_entry *e, enum chain_p
     if (kept == 0) {
         if (is_dir) {
             *keep_entry = false;            /* a directory with no clusters */
+            return entry_delete(v, e);
+        }
+        if (problem == CHAIN_CROSS) {
+            /* A second name for clusters another entry already has, from
+             * their first one: what a rename cut between its two steps
+             * leaves (fat_rename). Taking the name away puts the volume
+             * back as it was before the rename or after it; emptying it
+             * would leave an empty file that never existed. */
+            *keep_entry = false;
             return entry_delete(v, e);
         }
         set_entry_cluster(&e->de, 0);
