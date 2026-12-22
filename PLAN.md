@@ -2678,8 +2678,9 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
     simulate` (a test fixture of the kernel, kept there on purpose); the
     others moved in stage 4 (below).
   - Stage 4 (owner's order, 21 December 2026: the session and accounts
-    first, then homes, diagnostics, disks last), session and accounts
-    done on wip/shell-out:
+    first, then homes, diagnostics, disks last), **done** on
+    wip/shell-out (22 December 2026) except the raw sector read for
+    `image`, which waits for the owner's choice (K491):
     - `lock` and `logout` as programs. LOGIN_LOCK and LOGIN_LOGOUT now
       also take the person logged in from a program at the keyboard
       (`process_at_keyboard`: in a terminal, the terminal's job in front
