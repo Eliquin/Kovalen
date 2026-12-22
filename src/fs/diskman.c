@@ -1767,9 +1767,10 @@ static void say_checked(struct run *r, const struct check_call *c, const char *n
                               ? " (marked as not unmounted cleanly)" : "");
         else
             say(r, "%s: %u lost clusters, %u broken chains, %u cross-links, %u wrong sizes, "
-                "%u wrong checksums, %u stray entries, %u used but marked free. Repair to "
-                "fix them.", name, x->lost_clusters, x->bad_chains, x->cross_links,
-                x->bad_sizes, x->bad_checksums, x->stray_entries, x->used_but_free);
+                "%u wrong checksums, %u stray entries, %u used but marked free, %u files "
+                "listed twice. Repair to fix them.", name, x->lost_clusters, x->bad_chains,
+                x->cross_links, x->bad_sizes, x->bad_checksums, x->stray_entries,
+                x->used_but_free, x->duplicate_sets);
         return;
     }
     const struct ext4_check_report *e = &c->ext4;

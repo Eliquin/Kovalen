@@ -122,12 +122,17 @@ entries may follow an "end" entry). So every set Kovalen made can be
 replaced in place.
 
 A set made by another system may start at that slot. Then the replace
-writes a **new set** with the name and the new data elsewhere in the
-folder (in one sector), barrier, deletes the old set, barrier. A cut
-between those two leaves the name in the folder twice, once with each
-file, both whole and both with good checksums; lookups find the first.
-No data is lost, but the folder has a duplicate name until someone
-deletes one (PLAN.md K320: `disk check` doesn't repair duplicates yet).
+first **moves the set unchanged**: an exact copy elsewhere in the folder
+(where its head fits one sector), barrier, the original deleted,
+barrier; then the copy's head is rewritten in one sector write as
+above (PLAN.md K320). A cut between the copy and the delete leaves the
+same set twice, byte for byte: the same name and the old file, either
+of which opens it whole. The volume is marked dirty, so it mounts
+read-only until `disk check`, which reports the second copy ("in the
+folder twice") and drops it without touching the clusters the two
+share. A cut anywhere else leaves one set, the old file or the new.
+`safe_save_exfat_split_set_cut_at_every_write` cuts after every write
+request of such a replace and runs the check after each.
 
 ### ext4 - `ext4_replace`
 
