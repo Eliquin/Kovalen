@@ -160,10 +160,12 @@
  *       Everything about the network a program (System Monitor, an
  *       assistant) needs, in one record: each adapter's link and address,
  *       the gateway and DNS, Wi-Fi's network and signal, the firewall's
- *       drop counts, the network-off switch. `size` is the caller's
- *       sizeof(struct net_report): at least NET_REPORT_SIZE_V1 (else
- *       -EINVAL); the kernel writes min(size, its own) bytes, and
- *       `version`/`size` say what it wrote. Fields are only ever added at
+ *       drop counts and the guard's, the network-off switch. `size` is
+ *       the caller's sizeof(struct net_report): at least
+ *       NET_REPORT_SIZE_V1 (else -EINVAL); the kernel writes min(size,
+ *       its own) bytes, and `version`/`size` say what it wrote (version
+ *       2, with the scan and flood guard's counters, only when `size`
+ *       holds all of it; else version 1). Fields are only ever added at
  *       the end (a newer version), so an old program keeps working. MAC
  *       addresses are never in it; the Wi-Fi network's name only for root
  *       and the person logged in (NET_REPORT_SSID_HIDDEN otherwise).
@@ -1233,7 +1235,7 @@ static inline void net_fw_rule2_format(const struct net_fw_rule2 *r, char *out, 
 
 /* ---- the network as one record (NET_REPORT) ----------------------------- */
 
-#define NET_REPORT_VERSION      1u
+#define NET_REPORT_VERSION      2u  /* 1: up to reserved2; 2: + the guard */
 
 #define NET_REPORT_OFF          (1u << 0)   /* the network-off switch is on    */
 #define NET_REPORT_WIFI_PRESENT (1u << 1)   /* a Wi-Fi adapter (driven or not) */
@@ -1280,9 +1282,23 @@ struct net_report {
     uint64_t generation;        /* changes when an adapter changes            */
     uint64_t uptime_ms;         /* when this record was taken                 */
     uint8_t  reserved2[64];     /* 0                                          */
+    /* Version 2 (K417): the scan and flood guard's counters, the same
+     * numbers as NET_GUARD_STATUS's, so one record answers "is this
+     * machine being probed?" too. A caller built for version 1 passes
+     * NET_REPORT_SIZE_V1 and gets version 1 without them. */
+    uint32_t guard_blocked_now;     /* sources blocked at this moment         */
+    uint32_t guard_tracked;         /* sources the guard remembers now        */
+    uint64_t guard_blocks_started;  /* since boot, both kinds                 */
+    uint64_t guard_scans, guard_floods;     /* ...of which scans, floods      */
+    uint64_t guard_dropped_blocked; /* packets from blocked sources, dropped  */
+    uint64_t guard_dropped_limited; /* over a source's rate, dropped          */
+    uint64_t guard_untracked;       /* sources it had no room for             */
 };
 #define NET_REPORT_SIZE_V1      560u
-_Static_assert(sizeof(struct net_report) == NET_REPORT_SIZE_V1, "struct net_report is ABI");
+#define NET_REPORT_SIZE_V2      616u
+_Static_assert(sizeof(struct net_report) == NET_REPORT_SIZE_V2, "struct net_report is ABI");
+_Static_assert(__builtin_offsetof(struct net_report, guard_blocked_now) == NET_REPORT_SIZE_V1,
+               "version 2's fields start where version 1 ends");
 
 /* ---- the connection log (NET_CONN_LOG) ---------------------------------- */
 
@@ -1351,9 +1367,11 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
  *   SYS_NET(NET_APP_CAP, const char *app, size_t length, uint64_t bytes) -> 0
  *       Root: cap `app` (its name, as in app.conf; NET_APP_SYSTEM_NAME for
  *       the system's programs) at `bytes` per hour; 0 takes the cap away.
- *       For this boot (kept with the firewall's settings later: PLAN.md).
- *       -EINVAL a bad name or a cap below NET_APP_CAP_MIN, -ENOSPC no room
- *       for another app, -ENOENT no cap to take away, -EPERM not root,
+ *       Kept across a restart in firewall.conf with the firewall's
+ *       settings (K412). -EINVAL a bad name (an app's name is what the
+ *       installer takes: a-z, 0-9, '-', '_') or a cap below
+ *       NET_APP_CAP_MIN, -ENOSPC no room for another app, -ENOENT no cap
+ *       to take away, -EPERM not root,
  *       -EFAULT.
  */
 #define NET_GUARD_LIST          96u

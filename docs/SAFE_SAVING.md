@@ -222,6 +222,17 @@ old file or the whole new one.
   its shape shows) also turns "strict" on, so that no app is let out by
   the loss of its outgoing rules. A damaged block rule can't be given
   back: the record says the file was damaged (`NET_FW_FORCED`).
+  Version 3 (K412) also keeps each app's network cap (`net cap`), with
+  its count before the rules: a damaged cap entry or a wrong count is a
+  problem (on, no pings) but not a rule's. Version 4 (K404) ends with
+  a SHA-256 of every byte before it: bit rot that still reads as a valid
+  rule ("tcp 22" turned "tcp 23"), a missing checksum (a cut file), a
+  damaged one or text after it fail safe as a damaged rule entry does
+  (on, no pings, strict); the test flips one bit at every byte of a
+  written file and each is seen. Files from before (G7, versions 2 and
+  3) have no checksum and are read as they are, then saved again as
+  version 4. A hand edit breaks the checksum too: the firewall then
+  fails safe until root's next change with `firewall` writes it whole.
 - `src/security/store_test.c` (G8) does the same for the kernel's own
   store write (`security_store_write_survives_power_cuts_{fat32,exfat,ext4}`):
   a cut after every write request, dropped and failing, over an old file

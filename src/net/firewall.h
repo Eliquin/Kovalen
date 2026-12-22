@@ -131,6 +131,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "abi/net.h"
+#include "net/netlog.h"
 
 #define FIREWALL_ICMP   NET_FW_PROTO_ICMP
 #define FIREWALL_TCP    NET_FW_PROTO_TCP
@@ -266,6 +267,9 @@ void firewall_test_network(const struct net_fw_network *n);
  * background, which a test measuring the whole system's memory must not
  * see half done. */
 void firewall_test_settle(uint32_t timeout_ms);
+/* Tests: read firewall.conf again, as at boot or when /home moves (the
+ * thread does it; firewall_test_settle waits for it). */
+void firewall_test_reload(void);
 /* Tests (K425): how often the firewall thread has woken since boot, and
  * whether it sleeps now with no deadline (nothing to do until kicked). */
 void firewall_test_thread(uint64_t *wakes, bool *idle);
@@ -281,6 +285,12 @@ bool firewall_test_same_networks(const struct net_fw_network *a, size_t na,
  * runs an installed app). */
 void firewall_test_app(const char *app);
 
+/* NET_APP_CAP (the caller checked root): netlog_app_cap, and firewall.conf
+ * marked unsaved in the same step under the firewall's lock, so the cap is
+ * kept across a restart (K412) and a load can't come between the two.
+ * netlog_app_cap's results. */
+int firewall_app_cap(const char *app, uint64_t bytes);
+
 /*
  * firewall.conf as text, and back (firewall_conf.c; exposed for the tests
  * and the fuzzer: no locks, no files).
@@ -291,6 +301,8 @@ struct firewall_conf {
     struct net_fw_rule2 rules[NET_FW_RULES2_MAX];
     size_t network_count;               /* Home networks                     */
     struct net_fw_network networks[NET_FW_NETWORKS_MAX];
+    size_t cap_count;                   /* each app's network cap (K412)     */
+    struct netlog_cap caps[NETLOG_CAPS_MAX];
 };
 /* format: the bytes wanted (>= size: cut off; always '\0'-terminated). Only
  * rules that may be saved (not timed, not temporary) - the caller's job. */
@@ -303,6 +315,8 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
  * (firewall_conf.c FAILING SAFE). */
 struct firewall_parse_info {
     bool migrated;
+    bool outdated;                      /* a whole version 2 or 3 file:
+                                           written again in today's version */
     size_t rule_problems;
 };
 size_t firewall_parse(const char *text, size_t length, struct firewall_conf *conf,
@@ -320,6 +334,7 @@ struct firewall_saved {
                                            (fail safe)                       */
     bool forced;                        /* a damaged file said otherwise     */
     bool migrated;                      /* a G7 file                         */
+    bool outdated;                      /* a version 2 or 3 file             */
     size_t problems;                    /* lines not understood              */
 };
 /* Read the rules from firewall.conf at `path` - what the firewall thread

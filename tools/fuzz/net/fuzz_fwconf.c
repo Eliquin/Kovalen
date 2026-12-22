@@ -8,18 +8,23 @@
  * cost its bad lines. The rule parsers in abi/net.h are the same code the
  * firewall program and Settings run on what a user types.
  *
- * Input: the text of a firewall.conf (G7's or version 2). Checked:
- *   - firewall_parse never takes more rules or networks than it has room
- *     for, and every rule it takes is valid (net_fw_rule2_valid) and not
- *     timed; a G7 file's rules are all "allow in ... profile home";
+ * Input: the text of a firewall.conf (G7's, version 2, 3 or 4). Checked:
+ *   - firewall_parse never takes more rules, networks or caps than it has
+ *     room for, every rule it takes is valid (net_fw_rule2_valid) and not
+ *     timed, every cap an app's name (or the system's) and at least
+ *     NET_APP_CAP_MIN, no app twice (K412); a G7 file's rules are all
+ *     "allow in ... profile home";
  *   - format then parse gives back exactly the same rules, networks and
  *     settings, with no problem at all (the file the kernel writes it can
  *     read), and the text written is within the size the kernel allows;
  *   - the written text cut short anywhere is never more open than the
  *     whole: off only if the whole says off, pings only if it says so, no
- *     rule or network that isn't one of the whole's - and a cut that lost
- *     a rule says so (a rule problem: the loader then makes apps strict);
+ *     rule, network or cap that isn't one of the whole's - and a cut that
+ *     lost a rule says so (a rule problem: the loader then makes apps
+ *     strict), one that lost a cap says so (a problem);
  *   - every line written stays within the settings format's 1,024 bytes;
+ *   - the written text with one bit flipped (where the input picks) is
+ *     always damage that may have cost a rule: its checksum (K404);
  *   - each line of the input through both rule parsers (G7's and the
  *     model's), and what they accept formats to text that parses to the
  *     same rule (the model's: the canonical text formats to itself).
@@ -50,6 +55,14 @@ static bool network_known(const struct net_fw_network *n, const struct firewall_
 {
     for (size_t j = 0; j < whole->network_count; j++)
         if (memcmp(n, &whole->networks[j], sizeof *n) == 0)
+            return true;
+    return false;
+}
+
+static bool cap_known(const struct netlog_cap *c, const struct firewall_conf *whole)
+{
+    for (size_t j = 0; j < whole->cap_count; j++)
+        if (memcmp(c, &whole->caps[j], sizeof *c) == 0)
             return true;
     return false;
 }
@@ -92,6 +105,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     conf.enabled = true;
     conf.count = 99999;
     conf.network_count = 99999;
+    conf.cap_count = 99999;
     struct firewall_parse_info info;
     firewall_parse(text, size, &conf, &info);
     CHECK(conf.count <= NET_FW_RULES2_MAX);
@@ -103,6 +117,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     for (size_t i = 0; i < conf.network_count; i++)
         CHECK(conf.networks[i].profile == NET_FW_PROFILE_HOME &&
               conf.networks[i].ssid_len <= sizeof conf.networks[i].ssid);
+    CHECK(conf.cap_count <= NETLOG_CAPS_MAX);
+    for (size_t i = 0; i < conf.cap_count; i++) {
+        CHECK(memchr(conf.caps[i].app, '\0', sizeof conf.caps[i].app) != NULL);
+        CHECK(netlog_cap_name_ok(conf.caps[i].app));
+        CHECK(conf.caps[i].bytes >= NET_APP_CAP_MIN);
+        for (size_t j = 0; j < i; j++)
+            CHECK(strcmp(conf.caps[i].app, conf.caps[j].app) != 0);
+    }
 
     size_t n = firewall_format(out, sizeof out, &conf);
     CHECK(n < sizeof out);
@@ -120,6 +142,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     CHECK(again.network_count == conf.network_count);
     CHECK(memcmp(again.networks, conf.networks,
                  conf.network_count * sizeof conf.networks[0]) == 0);
+    CHECK(again.cap_count == conf.cap_count);
+    CHECK(memcmp(again.caps, conf.caps, conf.cap_count * sizeof conf.caps[0]) == 0);
 
     size_t line = 0;
     for (size_t i = 0; i < n; i++) {
@@ -128,14 +152,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     /* Cuts: a few places the input picks. Past the version line, a cut
      * that lost a rule must say so. */
-    const char *version = strstr(out, "version = 2\n");
+    /* One bit flipped, where the input says: the checksum sees it. */
+    for (size_t k = 0; k < 4 && n > 0; k++) {
+        size_t at = (size_t)(size > k + 8 ? data[k + 8] * 257u + data[k] : k * 7919u) % n;
+        out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
+        memset(&cut_conf, 0, sizeof cut_conf);
+        size_t flipped = firewall_parse(out, n, &cut_conf, &info);
+        CHECK(flipped > 0 && info.rule_problems > 0);
+        out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
+    }
+    const char *version = strstr(out, "version = 4\n");
     CHECK(version != NULL);
     size_t version_end = (size_t)(version - out) + 12;
     for (size_t k = 0; k < 8 && n > 0; k++) {
         size_t cut = (size_t)(size > k ? data[k] * 131u + k * 977u : k * 4099u) % (n + 1);
         memset(&cut_conf, 0, sizeof cut_conf);
         cut_conf.enabled = true;
-        firewall_parse(out, cut, &cut_conf, &info);
+        size_t cut_problems = firewall_parse(out, cut, &cut_conf, &info);
         CHECK(cut_conf.enabled || !conf.enabled);
         CHECK(!cut_conf.ping || conf.ping);
         CHECK(cut_conf.strict || !conf.strict || info.rule_problems > 0);
@@ -143,8 +176,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             CHECK(rule_known(&cut_conf.rules[i], &conf));
         for (size_t i = 0; i < cut_conf.network_count; i++)
             CHECK(network_known(&cut_conf.networks[i], &conf));
+        for (size_t i = 0; i < cut_conf.cap_count; i++)
+            CHECK(cap_known(&cut_conf.caps[i], &conf));
         if (cut >= version_end && cut_conf.count < conf.count)
             CHECK(info.rule_problems > 0);
+        if (cut >= version_end && cut_conf.cap_count < conf.cap_count)
+            CHECK(cut_problems > 0);
     }
 
     /* Each line as a rule typed at the firewall program. */

@@ -495,9 +495,10 @@ interrupt vectors, the driver list, the block layer's device list (which
 keeps SATA disks before NVMe ones, so the system disk and the `/diskN`
 names don't depend on which controller answered first), the network
 adapter list and the Wi-Fi attach. Each disk driver names its own disks
-in its own worker (`sata0`, `nvme0`), as before; network adapters are
-named in the order they register, so two adapters of one kind can swap
-`eth0`/`eth1` between boots.
+in its own worker (`sata0`, `nvme0`), as before; a network adapter's
+number is its place by PCI address among the cards of its kind that a
+driver claims (K447), so `eth0`/`eth1` don't depend on which start
+finished first, and a card that failed to start leaves its number free.
 
 A **hung** stage - any other, still running at its deadline plus 15 s -
 is acted on in a release build (a development build only reports it, so

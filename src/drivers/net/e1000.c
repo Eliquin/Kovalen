@@ -671,14 +671,26 @@ const char *e1000_test_start(volatile uint8_t *regs, bool e1000e)
     return problem;
 }
 
-int e1000_probe(const struct pci_device *pci)
+/* The model for `pci`'s IDs, or NULL: not one of ours. */
+static const struct model *model_for(const struct pci_device *pci)
 {
     if (pci->vendor_id != 0x8086)
-        return 0;
-    const struct model *model = NULL;
+        return NULL;
     for (size_t i = 0; i < sizeof models / sizeof models[0]; i++)
         if (models[i].device_id == pci->device_id)
-            model = &models[i];
+            return &models[i];
+    return NULL;
+}
+
+/* Ours by the IDs alone (netdev.h: the names, K447). */
+bool e1000_claims(const struct pci_device *pci)
+{
+    return model_for(pci) != NULL;
+}
+
+int e1000_probe(const struct pci_device *pci)
+{
+    const struct model *model = model_for(pci);
     if (model == NULL)
         return 0;
 

@@ -39,7 +39,13 @@
  *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile. The
  *     rules in memory, the ones that filter, never depend on a save.
  *   - A G7 file is read (its allow rules become Home-only) and saved again
- *     in version 2 at once; a damaged one fails safe (firewall_conf.c).
+ *     in today's version at once, as is a version 2 or 3 one (version 4
+ *     carries a checksum, K404); a damaged one fails safe
+ *     (firewall_conf.c).
+ *   - EACH APP'S NETWORK CAP (netlog.h) is kept in the same file (K412):
+ *     NET_APP_CAP goes through firewall_app_cap, the load hands the file's
+ *     caps to netlog_caps_replace, the save asks netlog_caps_get. Lock
+ *     order: fw_lock, then netlog's apps_lock.
  *
  * THE NETWORK (firewall.h, PROFILES): firewall_tick, on the net thread,
  * looks at every adapter with an address - its gateway, the gateway's MAC
@@ -1092,6 +1098,17 @@ static void wake_thread(void)
     spin_unlock_irqrestore(&fw_lock, flags);
 }
 
+int firewall_app_cap(const char *app, uint64_t bytes)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int err = netlog_app_cap(app, bytes);
+    if (err == 0)
+        changed_locked(true);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    wake_thread();
+    return err;
+}
+
 /* A rule just added blocks something: end the TCP connections it would
  * have stopped (as the network-off switch does, netaccess.c), so that
  * "block" means now, not from the next connection. Only rules for any
@@ -1938,7 +1955,7 @@ static int store_load(void)
 
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    size_t dropped = 0;
+    size_t dropped = 0, caps_refused = 0;
     if (had_file && !fw.changed_before_load) {
         /* The file wins; what is never saved (temporary, timed) stays. */
         size_t kept = 0;
@@ -1964,8 +1981,13 @@ static int store_load(void)
         fw.ping = file->conf.ping;
         fw.strict = file->conf.strict;
         fw.forced = file->forced;
-        fw.unsaved = file->migrated;            /* write it again as version 2 */
-        fw.kick |= file->migrated;
+        /* Each app's cap, as the file says (K412; lock order: fw_lock,
+         * then apps_lock). */
+        caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
+        /* A G7 or an older version 2 file: written again in today's
+         * version. */
+        fw.unsaved = file->migrated || file->outdated;
+        fw.kick |= fw.unsaved;
         fw.generation++;
         rebuild_locked();
         settle_profile_locked(now);
@@ -1991,6 +2013,10 @@ static int store_load(void)
     if (dropped > 0)
         klog_warn("Firewall: %lu saved rule(s) did not fit next to the kernel's own",
                   (unsigned long)dropped);
+    if (caps_refused > 0)
+        klog_warn("Firewall: %lu saved app network cap(s) could not be set (no room for "
+                  "another app); `net apps` shows the caps in force",
+                  (unsigned long)caps_refused);
     if (had_file && file->problems > 0) {
         struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
         audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s",
@@ -2025,6 +2051,10 @@ static int store_save(void)
     conf->strict = fw.strict;
     uint64_t generation = fw.generation;
     spin_unlock_irqrestore(&fw_lock, flags);
+    /* The caps after the generation was read: a cap set from here on
+     * changes the generation (firewall_app_cap), so the file is written
+     * again rather than marked saved without it. */
+    conf->cap_count = netlog_caps_get(conf->caps, NETLOG_CAPS_MAX);
 
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
@@ -2072,6 +2102,15 @@ void firewall_test_settle(uint32_t timeout_ms)
             return;
         thread_sleep_ms(10);
     }
+}
+
+void firewall_test_reload(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.loaded = false;
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
 }
 
 void firewall_test_thread(uint64_t *wakes, bool *idle)

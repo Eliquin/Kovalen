@@ -1,6 +1,8 @@
 /*
- * firewall_conf.c - firewall.conf: the rules, the options and the Home
- * networks as text, and the file on the disk (G7; version 2 in G7b).
+ * firewall_conf.c - firewall.conf: the rules, the options, the Home
+ * networks and each app's network cap as text, and the file on the disk
+ * (G7; version 2 in G7b; version 3, the caps, K412; version 4, the
+ * checksum, K404).
  * firewall.c keeps the rules in memory and decides; this file only turns
  * them into text and back and reads and writes the file. No locks here.
  *
@@ -8,19 +10,30 @@
  * [firewall] section counts, other sections and unknown keys are ignored):
  *
  *   [firewall]
- *   version = 2
+ *   version = 4
  *   enabled = true
  *   ping = false
  *   strict = false
+ *   caps = 1
  *   rules = 2
  *   rule = ["allow in tcp 22 from 192.168.1.0/24 profile home", ...]
  *   network = ["home 525400123456 4b6f76616c656e"]
+ *   cap = ["mail 50000000"]
+ *   checksum = sha256 3f1c...(64 hex digits)
  *
  * `rule` entries are the rule text of abi/net.h (net_fw_rule2_parse); a
  * `network` entry is "home", the gateway's MAC as 12 hex digits and, on
  * Wi-Fi, the network's name as hex (a name may hold any byte, quotes and
  * newlines included). `rules` is how many rules follow: a check that none
- * was lost (FAILING SAFE). Several `rule` and `network` lines add up: the
+ * was lost (FAILING SAFE). A `cap` entry is an app's name (or "(system)",
+ * NET_APP_SYSTEM_NAME) and its cap in bytes per hour (netlog.h; names are
+ * only what the installer gives: no blank, quote or comma in them), and
+ * `caps` how many there are. `caps` comes before `rules` on purpose: a
+ * file cut before it has lost its rule lines too, so the cut shows; one
+ * cut after it shows by the count. `checksum` is the last line: the
+ * SHA-256 of every byte before it (K404), so that bit rot which still
+ * reads as a valid rule - "allow in tcp 22" turned "allow in tcp 23" - is
+ * told from what the kernel wrote. Several `rule` and `network` lines add up: the
  * kernel writes at most FIREWALL_RULES_PER_LINE rules and
  * FIREWALL_NETWORKS_PER_LINE networks on each, so that every line stays
  * within the settings format's SETTINGS_LINE_MAX (1,024 bytes; a G7 build
@@ -30,8 +43,11 @@
  * A G7 FILE (no version line, `allow = ["tcp 80", ...]`) is read too: each
  * of its rules becomes "allow in ... profile home" - Home only, because
  * an unknown network gets nothing in (G7b), and a rule written before
- * there were profiles was meant for the network the machine was on. The
- * caller saves the file again as version 2.
+ * there were profiles was meant for the network the machine was on. A
+ * VERSION 2 FILE (G7b) is today's without the caps and the checksum, a
+ * VERSION 3 FILE (K412) without the checksum: both are read as they are
+ * (a checksum is never asked of a file written before there was one),
+ * and the caller saves any of them again in today's version.
  *
  * FAILING SAFE (G7, extended in G7b). Whatever happens to the file, the
  * firewall that comes out of reading it is never more open than its valid
@@ -52,11 +68,24 @@
  *   - a file that is neither G7's (it always has an `allow` line) nor
  *     version 2 (a version line, `rules`) was cut before its shape shows,
  *     or damaged: a rule problem (an empty file too);
- *   - a version 2 file holds only the keys firewall_format writes, and
- *     says how many rules it holds: an unknown key (a `rule` key with a
- *     damaged letter would be one) or a count that doesn't match is
+ *   - a version 2 or 3 file holds only the keys firewall_format writes,
+ *     and says how many rules it holds: an unknown key (a `rule` key with
+ *     a damaged letter would be one) or a count that doesn't match is
  *     damage to the rules. A G7 file keeps G7's leniency (unknown keys
- *     ignored): it has only allow-in rules, whose loss closes ports.
+ *     ignored): it has only allow-in rules, whose loss closes ports;
+ *   - a version 3 file says how many caps it holds: a damaged `cap`
+ *     entry, or a count that doesn't match, is a problem (the firewall
+ *     forced on, no pings) but not a rule's: an app that lost its cap
+ *     only uses more of the network, it reaches nothing new;
+ *   - a version 4 file ends with its checksum. One that is missing (a cut
+ *     file), wrong (bit rot, or a hand edit), damaged, there twice or
+ *     followed by more text is damage that may have cost a rule - failing
+ *     safe exactly as a damaged rule entry does: the valid-looking rules
+ *     kept, on, no pings, strict. A checksum line in an older file is
+ *     checked too. What it cannot do is say WHICH line rotted: a rule
+ *     changed into another valid one is kept with the rest, and the log
+ *     and NET_FW_FORCED say the file is not what the kernel wrote; root's
+ *     next change with the `firewall` program writes it whole again.
  * What failing safe cannot do: give back a BLOCK rule that was in a
  * damaged entry. The log and the record say the file was damaged
  * (NET_FW_FORCED), so root can look. vfs_save_atomic makes such damage a
@@ -65,6 +94,7 @@
  */
 #include "net/firewall.h"
 #include "fs/vfs.h"
+#include "lib/sha256.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -76,8 +106,14 @@
 /* Networks per line: "home" + 12 + 64 hex digits and two blanks (82),
  * quoted: 86 each, 8 make 698. */
 #define FIREWALL_NETWORKS_PER_LINE  8
-#define FIREWALL_CONF_VERSION       2
+/* Caps per line: a name of 32 and 20 digits, a blank, quoted and a ", "
+ * (57); 16 make 912 bytes with the key. */
+#define FIREWALL_CAPS_PER_LINE      16
+#define FIREWALL_CONF_VERSION       4
+/* "checksum = sha256 " and 64 hex digits (K404). */
+#define CHECKSUM_KEY                "checksum = sha256 "
 #define NETWORK_TEXT_MAX            96
+#define CAP_TEXT_MAX                (NET_APP_NAME_MAX + 24)
 
 /* Append to out[*n..size), always '\0'-terminated; *n counts what was
  * wanted, so *n >= size means it was cut off. */
@@ -122,11 +158,13 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
         "# changes it with the `firewall` program (or Settings > Network);\n"
         "# read at boot. Rules: abi/net.h; this file: net/firewall_conf.c.\n"
         "[firewall]\n"
-        "version = 2\n");
+        "version = 4\n");
     put(out, size, &n, conf->enabled ? "enabled = true\n" : "enabled = false\n");
     put(out, size, &n, conf->ping ? "ping = true\n" : "ping = false\n");
     put(out, size, &n, conf->strict ? "strict = true\n" : "strict = false\n");
     char count[32];
+    ksnprintf(count, sizeof count, "caps = %lu\n", (unsigned long)conf->cap_count);
+    put(out, size, &n, count);
     ksnprintf(count, sizeof count, "rules = %lu\n", (unsigned long)conf->count);
     put(out, size, &n, count);
     /* "rule = []" when there are none: the file says so, rather than
@@ -156,6 +194,37 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
         }
         put(out, size, &n, "]\n");
     } while (i < conf->network_count);
+    i = 0;
+    do {
+        put(out, size, &n, "cap = [");
+        for (size_t k = 0; k < FIREWALL_CAPS_PER_LINE && i < conf->cap_count; k++, i++) {
+            char text[CAP_TEXT_MAX];
+            ksnprintf(text, sizeof text, "%s %lu", conf->caps[i].app,
+                      (unsigned long)conf->caps[i].bytes);
+            put(out, size, &n, k > 0 ? ", \"" : "\"");
+            put(out, size, &n, text);
+            put(out, size, &n, "\"");
+        }
+        put(out, size, &n, "]\n");
+    } while (i < conf->cap_count);
+    /* The checksum of everything above, as the last line (K404). Only of
+     * a whole text: one cut off (n >= size) is never written anyway. */
+    if (n < size) {
+        uint8_t digest[SHA256_SIZE];
+        sha256(out, n, digest);
+        char line[sizeof CHECKSUM_KEY + 2 * SHA256_SIZE + 1];
+        size_t k = sizeof CHECKSUM_KEY - 1;
+        memcpy(line, CHECKSUM_KEY, k);
+        for (size_t b = 0; b < SHA256_SIZE; b++) {
+            line[k++] = hex_digits[digest[b] >> 4];
+            line[k++] = hex_digits[digest[b] & 15];
+        }
+        line[k++] = '\n';
+        line[k] = '\0';
+        put(out, size, &n, line);
+    } else {
+        put(out, size, &n, CHECKSUM_KEY "(cut off)\n");
+    }
     return n;
 }
 
@@ -236,11 +305,50 @@ static bool same_network(const struct net_fw_network *a, const struct net_fw_net
            memcmp(a->ssid, b->ssid, a->ssid_len <= sizeof a->ssid ? a->ssid_len : 0) == 0;
 }
 
-enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK };
+enum list_kind { LIST_ALLOW, LIST_RULE, LIST_NETWORK, LIST_CAP };
+
+/* "NAME BYTES": an app's name as NET_APP_CAP takes it and a decimal cap of
+ * at least NET_APP_CAP_MIN (no sign, no leading zero, no overflow). */
+static bool cap_parse(const char *text, struct netlog_cap *out)
+{
+    const char *blank_at = strchr(text, ' ');
+    if (blank_at == NULL || (size_t)(blank_at - text) >= sizeof out->app)
+        return false;
+    memset(out, 0, sizeof *out);
+    memcpy(out->app, text, (size_t)(blank_at - text));
+    if (!netlog_cap_name_ok(out->app))
+        return false;
+    const char *p = blank_at + 1;
+    if (*p < '1' || *p > '9')
+        return false;
+    uint64_t value = 0;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (value > (UINT64_MAX - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+    }
+    out->bytes = value;
+    return value >= NET_APP_CAP_MIN;
+}
 
 /* One entry of a list, as text: add it. False if it makes no sense. */
 static bool take_entry(enum list_kind kind, const char *text, struct firewall_conf *conf)
 {
+    if (kind == LIST_CAP) {
+        struct netlog_cap cap;
+        if (!cap_parse(text, &cap) || conf->cap_count >= NETLOG_CAPS_MAX)
+            return false;
+        /* An app twice: which cap did root mean? A problem; the first
+         * stays (the caller then fails safe). */
+        for (size_t i = 0; i < conf->cap_count; i++)
+            if (strcmp(conf->caps[i].app, cap.app) == 0)
+                return false;
+        conf->caps[conf->cap_count++] = cap;
+        return true;
+    }
     if (kind == LIST_NETWORK) {
         struct net_fw_network nw;
         if (!network_parse(text, &nw))
@@ -307,18 +415,39 @@ static size_t parse_list(enum list_kind kind, const char *p, const char *end,
     }
 }
 
-/* A version number: 1 or 2 (a later one is a file this kernel can't
- * fully understand: damage, as far as it can tell). */
+/* A checksum's value: "sha256 " and 64 lowercase hex digits, the SHA-256
+ * of text[0..covered). */
+static bool checksum_matches(const char *p, const char *end, const char *text, size_t covered)
+{
+    static const char prefix[] = "sha256 ";
+    if ((size_t)(end - p) != sizeof prefix - 1 + 2 * SHA256_SIZE ||
+        memcmp(p, prefix, sizeof prefix - 1) != 0)
+        return false;
+    p += sizeof prefix - 1;
+    uint8_t want[SHA256_SIZE];
+    for (size_t b = 0; b < SHA256_SIZE; b++) {
+        int hi = hex_value(p[2 * b]), lo = hex_value(p[2 * b + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        want[b] = (uint8_t)(hi << 4 | lo);
+    }
+    uint8_t got[SHA256_SIZE];
+    sha256(text, covered, got);
+    return memcmp(want, got, SHA256_SIZE) == 0;
+}
+
+/* A version number: 1 to FIREWALL_CONF_VERSION (a later one is a file
+ * this kernel can't fully understand: damage, as far as it can tell). */
 static bool parse_version(const char *p, const char *end, unsigned *out)
 {
-    if (end - p != 1 || (*p != '1' && *p != '2'))
+    if (end - p != 1 || *p < '1' || *p > '0' + FIREWALL_CONF_VERSION)
         return false;
     *out = (unsigned)(*p - '0');
     return true;
 }
 
-/* The count of rules: a decimal number, at most NET_FW_RULES2_MAX. */
-static bool parse_count(const char *p, const char *end, uint32_t *out)
+/* A count (of rules, of caps): a decimal number, at most `max` (< 1000). */
+static bool parse_count(const char *p, const char *end, uint32_t max, uint32_t *out)
 {
     uint32_t value = 0;
     if (p >= end || end - p > 3)
@@ -328,7 +457,7 @@ static bool parse_count(const char *p, const char *end, uint32_t *out)
             return false;
         value = value * 10 + (uint32_t)(*p - '0');
     }
-    if (value > NET_FW_RULES2_MAX)
+    if (value > max)
         return false;
     *out = value;
     return true;
@@ -340,10 +469,12 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
     size_t problems = 0, rule_damage = 0, unknown = 0;
     bool in_section = false, seen_enabled = false, seen_ping = false, seen_strict = false;
     bool seen_version = false, saw_allow = false, seen_rules = false, saw_rule = false;
+    bool seen_caps = false, saw_cap = false, seen_checksum = false, after_checksum = false;
     unsigned version = 1;
-    uint32_t rules_said = 0;
+    uint32_t rules_said = 0, caps_said = 0;
     conf->count = 0;
     conf->network_count = 0;
+    conf->cap_count = 0;
     /* Lines may be as long as the file (bounded by the caller:
      * FIREWALL_STORE_MAX on disk); a G7 build's "allow" line may be
      * longer than SETTINGS_LINE_MAX. */
@@ -370,6 +501,10 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
             line_end--;
         if (q == line_end)
             continue;
+        /* Text after the checksum is not covered by it: damage (the kernel
+         * writes the checksum last). Comments and blank lines aside. */
+        if (seen_checksum)
+            after_checksum = true;
         if (*q == '[') {
             in_section = line_end - q == 10 && memcmp(q, "[firewall]", 10) == 0;
             continue;
@@ -404,10 +539,24 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
             rule_damage += !ok;             /* a v2 file read as v1 loses its checks */
             seen_version = true;
         } else if (KEY("rules")) {
-            bool ok = !seen_rules && parse_count(q, line_end, &rules_said);
+            bool ok = !seen_rules && parse_count(q, line_end, NET_FW_RULES2_MAX, &rules_said);
             problems += !ok;
             rule_damage += !ok;
             seen_rules = true;
+        } else if (KEY("checksum")) {
+            /* Of every byte before this line (K404). Twice, or wrong:
+             * damage that may have cost a rule. */
+            bool ok = !seen_checksum &&
+                      checksum_matches(q, line_end, text, (size_t)(line - text));
+            problems += !ok;
+            rule_damage += !ok;
+            seen_checksum = true;
+        } else if (KEY("caps")) {
+            problems += seen_caps || !parse_count(q, line_end, NETLOG_CAPS_MAX, &caps_said);
+            seen_caps = true;
+        } else if (KEY("cap")) {
+            saw_cap = true;
+            problems += parse_list(LIST_CAP, q, line_end, conf);
         } else if (KEY("allow")) {
             saw_allow = true;
             problems += parse_list(LIST_ALLOW, q, line_end, conf);
@@ -429,7 +578,7 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
      * must be there and right, or a rule was lost on the way. A file
      * with `rule` lines or a count is one, whatever its version line (that
      * line may be the damaged one). */
-    if (version == FIREWALL_CONF_VERSION || seen_rules || saw_rule) {
+    if (version >= 2 || seen_rules || saw_rule) {
         problems += unknown;
         rule_damage += unknown;
         if (!seen_rules || rules_said != conf->count) {
@@ -437,15 +586,29 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
             rule_damage++;
         }
     }
+    /* Version 4 ends with its checksum: none (a cut file) is damage; so is
+     * anything after it. */
+    if ((version >= 4 && !seen_checksum) || after_checksum) {
+        problems++;
+        rule_damage++;
+    }
+    /* Version 3 always says how many caps it holds (a version 2 file has
+     * none); a `cap` line or a count in any file must agree with it. */
+    if ((version >= 3 || seen_caps || saw_cap) && (!seen_caps || caps_said != conf->cap_count))
+        problems++;
     /* Neither a G7 file (G7 always wrote an `allow` line, "[]" when
-     * empty) nor a version 2 one: cut short before either shape shows,
-     * or damaged - its strict line may be the part that is gone. */
-    if (version != FIREWALL_CONF_VERSION && !seen_rules && !saw_rule && !saw_allow) {
+     * empty) nor a version 2 or 3 one: cut short before either shape
+     * shows, or damaged - its strict line may be the part that is gone. */
+    if (version < 2 && !seen_rules && !saw_rule && !saw_allow) {
         problems++;
         rule_damage++;
     }
     if (info != NULL) {
         info->migrated = saw_allow;
+        /* A whole version 2 or 3 file: written again as today's. (A damaged
+         * one is not: its forced state must not replace what root wrote.) */
+        info->outdated = seen_version && version >= 2 && version < FIREWALL_CONF_VERSION &&
+                         problems == 0;
         info->rule_problems = rule_damage;
     }
     return problems;
@@ -496,6 +659,7 @@ int firewall_store_read(const char *path, struct firewall_saved *out)
     struct firewall_parse_info info;
     out->problems = firewall_parse(data, size, &out->conf, &info);
     out->migrated = info.migrated;
+    out->outdated = info.outdated;
     size_t in_rules = info.rule_problems;
     kfree(data);
     if (out->problems > 0) {

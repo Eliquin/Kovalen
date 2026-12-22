@@ -6,6 +6,13 @@
  * the "card" is a page of plain RAM: a chip that reads all ones (gone from
  * the bus) or never leaves its reset. The start must give up within its
  * time limits, and give back all the memory it took.
+ *
+ * netdev_names_follow_the_pci_address_not_the_start_order (K447): the
+ * name rule alone - two cards of a kind registering in either order get
+ * the same names, a failed card keeps its number free, a radio and a
+ * cable are counted apart, a number taken (a test) or an adapter that is
+ * no claimed card gets the first free one past the claimed cards - and
+ * QEMU's e1000 claimed and named eth0.
  */
 #include "test/ktest.h"
 #include "drivers/net/netdev.h"
@@ -16,6 +23,7 @@
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "sched/thread.h"
+#include "drivers/pci.h"
 
 const char *rtl8168_family_name(uint32_t xid);
 uint32_t rtl8168_link_speed(uint8_t phy_status);
@@ -295,4 +303,72 @@ KTEST(netdev_card_without_interrupts_is_polled_slowly_without_a_link)
     dev->event_driven = true;
     KCHECK_EQ(netdev_test_adapter_deadline(dev, now), UINT64_MAX);
     kfree(dev);
+}
+
+/* ----------------------------------------------- the names (K447) -- */
+
+/* Registers the cards `order` names (indexes into `cards`), as
+ * netdev_register does, and writes the numbers they get to `out`. */
+static void register_in_order(const struct netdev_place *cards, size_t count,
+                              const size_t *order, size_t n, uint32_t *out)
+{
+    uint32_t taken[2][8];
+    size_t taken_count[2] = { 0, 0 };
+    for (size_t k = 0; k < n; k++) {
+        const struct netdev_place *self = &cards[order[k]];
+        int w = self->wireless;
+        out[order[k]] = netdev_pick_number(cards, count, self, self->wireless, taken[w],
+                                           taken_count[w]);
+        taken[w][taken_count[w]++] = out[order[k]];
+    }
+}
+
+KTEST(netdev_names_follow_the_pci_address_not_the_start_order)
+{
+    /* Two cables (04:00.0 and 03:00.0, listed out of order), a radio at
+     * 00:14.3 between them in the bus order, and a third cable 05:00.1. */
+    const struct netdev_place cards[] = {
+        { 0x04, 0x00, 0, false }, { 0x00, 0x14, 3, true },
+        { 0x03, 0x00, 0, false }, { 0x05, 0x00, 1, false },
+    };
+    const size_t forward[] = { 0, 1, 2, 3 }, backward[] = { 3, 2, 1, 0 };
+    uint32_t a[4], b[4];
+    register_in_order(cards, 4, forward, 4, a);
+    register_in_order(cards, 4, backward, 4, b);
+    /* By PCI address, in either order of the starts. */
+    KCHECK_EQ(a[2], 0);                 /* 03:00.0  eth0 */
+    KCHECK_EQ(a[0], 1);                 /* 04:00.0  eth1 */
+    KCHECK_EQ(a[3], 2);                 /* 05:00.1  eth2 */
+    KCHECK_EQ(a[1], 0);                 /* the radio: wlan0 */
+    for (size_t i = 0; i < 4; i++)
+        KCHECK_EQ(a[i], b[i]);
+    /* 03:00.0 failed to start: 04:00.0 stays eth1, eth0 is left free. */
+    const size_t without_first[] = { 3, 0 };
+    uint32_t c[4] = { 99, 99, 99, 99 };
+    register_in_order(cards, 4, without_first, 2, c);
+    KCHECK_EQ(c[0], 1);
+    KCHECK_EQ(c[3], 2);
+    /* An adapter that is no claimed card: past the claimed cables. */
+    uint32_t taken[] = { 1 };
+    KCHECK_EQ(netdev_pick_number(cards, 4, NULL, false, taken, 1), 3);
+    KCHECK_EQ(netdev_pick_number(cards, 4, NULL, true, NULL, 0), 1);
+    KCHECK_EQ(netdev_pick_number(NULL, 0, NULL, false, NULL, 0), 0);
+    /* Its number taken already (only a test can): the first free past. */
+    uint32_t taken2[] = { 0, 3 };
+    KCHECK_EQ(netdev_pick_number(cards, 4, &cards[2], false, taken2, 2), 4);
+
+    /* QEMU's card: claimed (a cable), and its adapter is eth0. */
+    size_t claimed = 0;
+    for (size_t i = 0; i < pci_device_count(); i++)
+        if (netdev_claims(pci_device_at(i)) == 1)
+            claimed++;
+    KCHECK(claimed >= 1);
+    bool eth0 = false;
+    for (size_t i = 0; i < netdev_count(); i++) {
+        struct netdev *dev = netdev_at(i);
+        if (dev != NULL && !dev->wireless && dev->number == 0 &&
+            strcmp(dev->ifname, "eth0") == 0)
+            eth0 = true;
+    }
+    KCHECK(eth0);
 }
