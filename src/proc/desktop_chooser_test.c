@@ -16,6 +16,12 @@
  *                       behind), Cancel (Esc), and a Save whose portal
  *                       is killed while the program writes (the program
  *                       hears -EPIPE at once).
+ *   wmtest choose-gone  K485: a program killed while its Save chooser
+ *                       asks - before the person did anything, and just
+ *                       as they pressed Save (swept over a few delays, so
+ *                       both orders of "Save pressed" and "the program
+ *                       went" reach the desktop). The portal ends by
+ *                       itself and no temporary file is left behind.
  *   notepad, paint      Save as and Open in real apps (TK5d), with keys.
  *
  * The chooser's own rules are `portalk --selftest` (portalk_test.c).
@@ -214,6 +220,83 @@ KTEST(desktop_file_chooser_opens_saves_and_cancels)
     KCHECK(portals_gone(5000));
     stop_desktop(desktop);
     forget_steps();
+}
+
+/* -------------------------------- the program goes mid-choice (K485) -- */
+
+#define GONE_DIR   "/tmp/wmtest-gone"
+#define GONE_STEP  "/tmp/wmtest-gone.step"
+
+/* Entries in GONE_DIR (-1 if it can't be read); each one is removed, so
+ * the next round starts empty. */
+static int gone_leftovers(void)
+{
+    struct vfs_file *dir;
+    if (vfs_open(GONE_DIR, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return -1;
+    static char names[8][FILE_NAME_MAX];
+    struct file_entry entry;
+    int count = 0;
+    while (vfs_readdir(dir, &entry) == 1) {
+        if (strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0)
+            continue;
+        kprintf("chooser test: left behind: %s\n", entry.name);
+        if (count < 8)
+            strlcpy(names[count], entry.name, sizeof names[count]);
+        count++;
+    }
+    vfs_close(dir);
+    for (int i = 0; i < count && i < 8; i++) {
+        char path[FILE_PATH_MAX];
+        ksnprintf(path, sizeof path, GONE_DIR "/%s", names[i]);
+        vfs_unlink(path);
+    }
+    return count;
+}
+
+/* One round: wmtest asks for a Save; with `press`, Enter goes down (the
+ * chooser saves on it), `delay_ms` later wmtest is killed. */
+static bool gone_round(bool press, uint64_t delay_ms)
+{
+    vfs_unlink(GONE_STEP);
+    struct process *test = start("wmtest", "choose-gone");
+    if (test == NULL || !wait_file(GONE_STEP, 30000)) {
+        finish(test, 0);
+        return false;
+    }
+    thread_sleep_ms(2500);              /* portalk starts, draws, focuses */
+    if (press)
+        input_report_key(KEY_ENTER, true);
+    if (delay_ms > 0)
+        thread_sleep_ms(delay_ms);
+    process_kill(test);
+    if (press) {
+        thread_sleep_ms(20);
+        input_report_key(KEY_ENTER, false);
+    }
+    finish(test, 5000);
+    /* The portal ends by itself (asked to close, or told to drop): well
+     * within the desktop's stop for a stuck one (DONE_GRACE_MS, 10 s). */
+    bool ended = portals_gone(8000);
+    int left = gone_leftovers();
+    kprintf("chooser test: gone round (press %d, %llu ms): portal ended %d, %d left\n",
+            press, (unsigned long long)delay_ms, ended, left);
+    return ended && left == 0;
+}
+
+KTEST(desktop_file_chooser_leaves_no_temporary_file_when_the_program_goes)
+{
+    if (screen_width() == 0)
+        return;
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    (void)gone_leftovers();             /* (a run before this one) */
+    KCHECK(gone_round(false, 0));
+    static const uint64_t delays[] = { 0, 1, 3, 6, 10, 20, 40 };
+    for (size_t i = 0; i < sizeof delays / sizeof delays[0]; i++)
+        KCHECK(gone_round(true, delays[i]));
+    stop_desktop(desktop);
+    vfs_unlink(GONE_STEP);
 }
 
 /* ------------------------------------------- Notepad on the chooser -- */

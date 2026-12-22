@@ -34,6 +34,12 @@
  *           only then is the file synced and put in its place. A program
  *           that goes away mid-save leaves the old file as it was.
  *
+ * A Save's port goes to the desktop before the chooser's window (K485),
+ * so the desktop never has to stop a Save's portal to end it: if the
+ * program goes while the chooser is up, the desktop sends "drop" to the
+ * port and closes the window. A temporary file the person's Save made
+ * just then is removed here, by finish_save, like any dropped save.
+ *
  * Where the person last chose, for each asking program, is kept in the
  * settings domain "portalk" ([last] PROGRAM = folder), so the next
  * chooser for that program opens there.
@@ -259,6 +265,22 @@ static int choose(int argc, char **argv)
         .resizable = true, .state = &c, .view = chooser_view, .update = chooser_update,
         .keys_msg = MSG_KEYS, .close_msg = MSG_CANCEL, .setup = setup,
     };
+    /* A Save's port first, before the window can exist (K485): the
+     * desktop then always has the port to say "drop" on, and never stops
+     * this program while a temporary file may exist. */
+    int port = -1;
+    if (mode == WM_CHOOSE_SAVE) {
+        port = port_create();
+        int err = port < 0 ? port : wm_portal_port(ticket, port);
+        if (err < 0) {
+            program_log(LOG_PROBLEM, "portalk: can't set up the save: %s", error_name(err));
+            if (port >= 0)
+                handle_close(port);
+            chooser_free(&c);
+            (void)wm_portal_answer(ticket, -EPIPE, NULL, -1, 0);
+            return 1;
+        }
+    }
     int r = kui_run_app(&def);
     if (r < 0)
         program_log(LOG_PROBLEM, "portalk: can't open the chooser: %s", error_name(r));
@@ -281,21 +303,9 @@ static int choose(int argc, char **argv)
                 handle_close(o.handle);
         }
         int err = wm_portal_answer(ticket, r < 0 ? -EPIPE : -ECANCELED, NULL, -1, 0);
+        if (port >= 0)
+            handle_close(port);
         return err < 0 ? 1 : 0;
-    }
-    int port = -1;
-    if (o.saving) {
-        /* Our own port: the desktop gets a SEND to it for the finish. */
-        port = port_create();
-        int err = port < 0 ? port : wm_portal_port(ticket, port);
-        if (err < 0) {
-            program_log(LOG_PROBLEM, "portalk: can't set up the save: %s", error_name(err));
-            file_save_abort(&o.save);
-            if (port >= 0)
-                handle_close(port);
-            (void)wm_portal_answer(ticket, -EPIPE, NULL, -1, 0);
-            return 1;
-        }
     }
     /* TRANSFER so the desktop may pass it on; the program then gets
      * READ (or WRITE) alone, not TRANSFER (desktop/portal.c). */
