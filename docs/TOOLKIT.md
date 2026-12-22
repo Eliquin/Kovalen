@@ -707,6 +707,32 @@ so C#, Rust and Lua can call it without glue code in C:
    Something removed or changed gets a new name. Version 1.0 is frozen
    in TK8; before that, breaking changes are allowed and listed.
 
+### 7a. Lifetimes and ownership (TK8a)
+
+Who owns each thing kui hands out or takes, and when it stops being
+valid. Bindings (Lua, C#, Rust) follow these rules; a designer relies on
+them.
+
+| Thing | Owner | Valid |
+|---|---|---|
+| `kui_ui` (`kui_create`) | the program | until `kui_destroy`; one thread uses it at a time (the UI thread) |
+| `kui_app` (`kui_app_create`, `kui_run`) | the program; `kui_run` makes and ends its own | until `kui_app_destroy` (or `kui_run` returns); `kui_post` from any thread only while it runs |
+| The app's state (`def.state`) | the program | the app keeps the pointer: it must live as long as the app; undo keeps its own copies |
+| Text given to an element (labels, names, tooltips, a text box's text, class lists) | the program | only during the call: kui copies it into the frame |
+| Setters (`.setters`), a class's setters, a template | the program | only during the call (`kui_class_add`, `kui_template_add` and a frame copy them) |
+| A theme (`kui_set_theme`) | the program | only during the call (copied) |
+| An image (`.image`) and a painter's `user` (`.painter`) | the program | from the frame that names them until a later frame stops naming them and has been painted: painting reads them; change `.image_version` / the painter's `version` when the pixels change |
+| The clipboard callbacks (`kui_set_clipboard`) | the program | the struct is copied; its `user` must live as long as the ui |
+| A layout file (`kui_layout_load`) | the program | until `kui_layout_free`; installed into one ui (`kui_layout_install`), whose classes and templates are then the ui's own; free it only after the last frame that describes it |
+| An element's id (`kui_id`) | nobody: a number | stable as long as the key path is the same; refers to an element only while a frame describes it (`-ENOENT` otherwise) |
+| A message's `.text` | kui | until the next event, tick or `kui_end`: copy it |
+| `kui_meaning`'s text, `kui_undo_states` | the caller's buffer | the caller's |
+| A task's `data` (`kui_task_start`) | the program | until the task's message arrives (or the app is destroyed: kui waits for the worker) |
+| A template's id, a class's name | the ui | until `kui_destroy` (there is no removal) |
+
+A layout file can be installed into only one ui today: a designer that
+shows one file in several previews needs it in any number (K528).
+
 ## 8. Languages
 
 - **C** - first, from TK1; with TCC on Kovalen, people can write apps on
