@@ -677,6 +677,52 @@ KTEST(security_verify_anchor_survives_a_dead_writer_busy_and_lost_ends)
     with_test_store(ktest_ctx, anchor_review_checks);
 }
 
+/* The record belongs to the store's volume, not its path (found by the
+ * full test run, 22 December 2026): the same mount attached again keeps
+ * it; a different volume mounted at the same place starts over, instead
+ * of being judged against the old volume's records ("changed"). */
+static void anchor_volume_checks(struct ktest_context *ktest_ctx)
+{
+    bool says;
+    KCHECK_EQ(append_lines(0, 5), 0);
+    const struct security_log_anchor *a = chain_anchor();
+    KCHECK(a != NULL && a->writes == 1);
+    /* The same mount again: the record goes on. */
+    security_store_detach();
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+    KCHECK_EQ(append_lines(5, 5), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && a->writes == 2 && !(a->flags & SECURITY_ANCHOR_CHANGED));
+    /* Another volume at the same place, holding another log of that name. */
+    security_store_detach();
+    int unmounted = vfs_unmount(CHAIN_MOUNT);
+    for (int i = 0; i < 50 && unmounted == -EBUSY; i++) {
+        thread_sleep_ms(100);
+        unmounted = vfs_unmount(CHAIN_MOUNT);
+    }
+    KCHECK_EQ(unmounted, 0);
+    chain_fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(chain_fs != NULL);
+    if (chain_fs == NULL || vfs_mount(CHAIN_MOUNT, chain_fs) != 0) {
+        chain_fs = NULL;
+        return;
+    }
+    vfs_mkdir(CHAIN_MOUNT "/Kovalen");
+    vfs_mkdir(CHAIN_STORE);
+    security_store_attach(chain_fs, CHAIN_MOUNT, "Kovalen/System");
+    KCHECK(chain_anchor() == NULL);             /* nothing known about it yet */
+    KCHECK_EQ(append_lines(0, 3), 0);
+    a = chain_anchor();
+    KCHECK(a != NULL && a->writes == 1 && !(a->flags & SECURITY_ANCHOR_CHANGED));
+    KCHECK_EQ(verify_says("intact", "match", &says), 0);
+    KCHECK(says);
+}
+
+KTEST(security_log_record_is_the_volumes_not_the_paths)
+{
+    with_test_store(ktest_ctx, anchor_volume_checks);
+}
+
 /* The record lives in the start; the checks run as the others do. */
 KTEST(security_verify_compares_the_logs_with_the_kernels_record)
 {

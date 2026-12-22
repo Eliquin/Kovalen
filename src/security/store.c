@@ -348,6 +348,8 @@ static bool trust_untracked_written;    /* a log past TRUST_LOGS was written */
 static bool last_stop_clean;            /* LOGS_CLOSED_FILE was there       */
 static bool logs_closed;                /* the shutdown closed them         */
 static char trust_store[FILE_PATH_MAX]; /* the store all this is about      */
+static uint64_t trust_mount_serial;     /* its file system's mount serial   */
+static uint32_t trust_volume;           /* its volume serial (0: none)      */
 
 /* trust_lock held: `name`'s entry (made if `make` and there is room). */
 static size_t trust_find_locked(const char *name, bool make)
@@ -398,11 +400,30 @@ bool security_store_logs_open(void)
  * (or the first) starts over; then "stopped cleanly" is read and taken
  * away, so a crash from now on is seen at the next start. Attaching the
  * same store again (a disk's guard taken off and put back) keeps what
- * this boot knows. */
-static void trust_attach(const char *store)
+ * this boot knows.
+ *
+ * "The same store" is the same path on the same volume: the same mount
+ * (its serial), or a volume that carries a serial of its own (FAT, exFAT)
+ * mounted again. A different disk mounted where the store was is not
+ * judged against the old disk's records - before, the path alone decided,
+ * so a new volume at the same place inherited them and its logs read as
+ * "changed" (found by the full test run: the log tests' RAM disks at one
+ * path, 22 December 2026). A volume without a serial of its own (ext4,
+ * the RAM file system) mounted again starts over too: the kernel can't
+ * tell it from another (PLAN.md K439). */
+static void trust_attach(const char *store, struct filesystem *fs)
 {
+    mutex_lock(&fs->lock);
+    uint64_t mount_serial = fs->serial;
+    mutex_unlock(&fs->lock);
+    uint32_t volume = fs->volume_serial;
     uint64_t flags = spin_lock_irqsave(&trust_lock);
-    bool same = strcmp(trust_store, store) == 0;
+    bool same_volume = trust_mount_serial == mount_serial ||
+                       (volume != 0 && volume == trust_volume);
+    bool same = strcmp(trust_store, store) == 0 && same_volume;
+    bool moved = !same && trust_store[0] != '\0' && strcmp(trust_store, store) == 0;
+    trust_mount_serial = mount_serial;
+    trust_volume = volume;
     if (!same) {
         strlcpy(trust_store, store, sizeof trust_store);
         trust_count = 0;
@@ -411,6 +432,9 @@ static void trust_attach(const char *store)
         last_stop_clean = false;
     }
     spin_unlock_irqrestore(&trust_lock, flags);
+    if (moved)
+        klog_info("Security: the store %s is on another volume than before: the kernel's "
+                  "record of its logs starts again", store);
     char path[FILE_PATH_MAX];
     if (path_join(path, sizeof path, "%s/%s", store, LOGS_CLOSED_FILE) < 0)
         return;
@@ -1307,7 +1331,7 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
     }
     char store[FILE_PATH_MAX];
     if (security_store_path(store))
-        trust_attach(store);            /* before any log is written (K440) */
+        trust_attach(store, fs);        /* before any log is written (K440) */
     store_tidy();
     klog_ok("Security: the security store is %s/%s", mount, folder);
     exec_policy_load_store();
