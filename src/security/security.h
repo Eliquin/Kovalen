@@ -145,9 +145,23 @@ int  security_store_replace(const char *name, const void *data, size_t size);
  * for the marker, and the log when there is no service. */
 int  security_store_write_kernel(uint32_t kind, const char *name, const void *data, size_t size);
 /* For load functions: read a whole store file (as the kernel). NAME.new
- * is read when NAME is missing (what a cut save can leave; normally made
- * NAME at the attach, store.c "what a power cut left"). */
+ * is read when NAME is missing (what a first save cut before its rename
+ * leaves: it may be short; store.c "what a power cut left"), and the
+ * reader then settles it (below). */
 int  security_store_read(const char *name, size_t max, void **data_out, size_t *size_out);
+
+/*
+ * K426: a reader's verdict on what it read. If NAME is missing and
+ * NAME.new is there (an unfinished first save, read in NAME's place):
+ * `whole` - it becomes NAME; not whole (it doesn't parse: cut short) -
+ * it is kept aside as NAME.unfinished-N (never read, never deleted) and
+ * the file is as before that save, none. Then 1 (*number_out: N when
+ * kept aside). 0: nothing unfinished (NAME is the file, or neither is
+ * there, or no store) - a damaged NAME is the reader's to handle as
+ * before. An error: it stays where it is. Only the file's own writer may
+ * call it (its saves and this one at a time).
+ */
+int  security_store_settle(const char *name, bool whole, unsigned *number_out);
 
 /*
  * A store file found damaged is KEPT ASIDE, never written over (G8, the
@@ -165,9 +179,12 @@ bool security_store_has_aside(const char *name);
  * `err` (a disk that can't be read); NULL or count 0 ends it. */
 void security_store_test_fail_reads(const char *name, int err, uint32_t count);
 /* For tests, on any folder (no store attached): what an attach does with
- * leftover NAME.new files (0, or the first error; how many were made
- * NAME and how many deleted), and the kernel's own whole-file write. */
-int  security_store_test_tidy(const char *folder, unsigned *promoted, unsigned *removed);
+ * leftover NAME.new files (0, or the first error; how many were left for
+ * their reader - no NAME - and how many deleted), and the kernel's own
+ * whole-file write. */
+int  security_store_test_tidy(const char *folder, unsigned *left, unsigned *removed);
+/* For tests: security_store_settle on any absolute path (no store). */
+int  security_store_test_settle(const char *path, bool whole, unsigned *number_out);
 int  security_store_test_write(const char *path, const void *data, size_t size);
 
 #define SECURITY_STORE_MARKER ".kovalen-security-store"

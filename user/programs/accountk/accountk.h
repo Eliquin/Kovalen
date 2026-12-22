@@ -34,6 +34,11 @@ struct accountk_io {
     int      (*store_replace)(const void *data, size_t size);
     /* The damaged file to accounts.damaged-N: N (> 0), or an error. */
     int      (*store_set_aside)(void);
+    /* K426: the verdict on what store_read gave, if that was an
+     * unfinished first save (accounts.new without accounts): whole - it
+     * becomes the file; not - kept aside, as before the save. 1 if so, 0
+     * if accounts itself was read, or an error. */
+    int      (*store_settle)(bool whole);
     /* Wait a moment (a read error that may pass is tried again). */
     void     (*pause_ms)(uint64_t ms);
     int      (*publish)(const struct account_svc_entry *list, size_t count);
@@ -85,6 +90,9 @@ int    accounts_parse(const char *text, size_t size, struct accountk_account *ou
  * `out` holds ACCOUNT_LIST_MAX; returns how many. */
 size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out);
 size_t accounts_format(const struct accountk_account *list, char *out, size_t size);
+/* Does `text` end with the file's end line, which only a whole file has
+ * (K426: a first save cut short is a prefix)? */
+bool   accounts_complete(const char *text, size_t size);
 
 #define ACCOUNTK_DEFAULT_ROOT_PASSWORD  "toor"
 #define ACCOUNTK_ITERATIONS             30000u  /* PBKDF2 rounds for new ones  */

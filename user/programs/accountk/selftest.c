@@ -96,6 +96,28 @@ static int t_store_set_aside(void)
     return ++asides;
 }
 
+/* K426: what the store holds is accounts.new without accounts (a first
+ * save cut before its rename) while `store_unfinished`; settled, it
+ * becomes the file (whole) or is kept aside (not: unfinished_asides). */
+static bool     store_unfinished;
+static int      unfinished_asides;
+static int      settles;
+
+static int t_store_settle(bool whole)
+{
+    settles++;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (!store_unfinished)
+        return 0;
+    store_unfinished = false;
+    if (!whole) {
+        store_size = -ENOENT;
+        unfinished_asides++;
+    }
+    return 1;
+}
+
 static void t_pause_ms(uint64_t ms)
 {
     paused_ms += ms;
@@ -171,6 +193,7 @@ static const struct accountk_io test_io = {
     .store_read = t_store_read,
     .store_replace = t_store_replace,
     .store_set_aside = t_store_set_aside,
+    .store_settle = t_store_settle,
     .pause_ms = t_pause_ms,
     .publish = t_publish,
     .event = t_event,
@@ -235,6 +258,8 @@ static void start(uint32_t extra)
     aside_answer = 0;
     read_errors = 0;
     kept_len = 0;                       /* a new boot: nothing kept */
+    store_unfinished = false;
+    unfinished_asides = 0;
     keeps = 0;
     throttle_reset();
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | extra);
@@ -466,6 +491,16 @@ static void test_the_file_is_read_strictly(void)
     static char again[ACCOUNT_SVC_FILE_MAX];
     size_t n = accounts_format(list, again, sizeof again);
     CHECK(n == (size_t)store_size && memcmp(again, store, n) == 0, "format(parse(file)) = file");
+    /* K426: only a whole file ends with the end line; a prefix that ends
+     * between two lines still parses. */
+    CHECK(accounts_complete(store, (size_t)store_size), "a written file is complete");
+    const char *bob = strstr(store, "ktbob:");
+    if (bob != NULL) {
+        size_t prefix = (size_t)(bob - store);
+        CHECK_EQ(accounts_parse(store, prefix, list), 0);
+        CHECK(!accounts_complete(store, prefix), "a prefix between two lines is not complete");
+    }
+    CHECK(!accounts_complete(store, (size_t)store_size - 1), "nor one byte short");
     static const char crlf[] = "# comment\r\n\r\nroot:0:0:default::\r\n";
     CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list), 0);
 
@@ -859,6 +894,97 @@ static void test_fail_closed(void)
     CHECK(store_writes == writes, "memory only after it");
 }
 
+/*
+ * K426: the first save of the accounts cut before its rename leaves only
+ * accounts.new, which may be short (a prefix of the file). The store reads
+ * it in the file's place; accountk judges it. Short: kept aside, never
+ * "damaged" - root is not locked, the store is as before that save (none:
+ * a new system disk, and what is in memory is saved again). Whole: it
+ * becomes the file. And a damaged accounts file itself stays damaged.
+ */
+static uint32_t account_flags_of_root(void)
+{
+    const struct account_svc_entry *root = listed("root");
+    return root != NULL ? root->flags : 0xffffffffu;
+}
+
+static void test_an_unfinished_first_save(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
+    char whole[ACCOUNT_SVC_FILE_MAX];
+    int64_t whole_size = store_size;
+    memcpy(whole, store, (size_t)whole_size);
+
+    /* Short: cut in the middle of carol's line. */
+    const char *carol = strstr(store, "ktcarol:");
+    CHECK(carol != NULL, "carol is in the file");
+    int64_t cut = carol != NULL ? (int64_t)(carol - store) + 12 : 10;
+    store_size = cut;
+    store_unfinished = true;
+    size_t writes = store_writes;
+    asides = 0;
+    settles = 0;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(settles, 1);
+    CHECK_EQ(unfinished_asides, 1);
+    CHECK_EQ(asides, 0);                /* not kept aside as damaged */
+    const struct account_svc_entry *root = root_entry();
+    CHECK(root != NULL && !(root->flags & (ACCOUNT_ENTRY_STORE_DAMAGED |
+                                           ACCOUNT_ENTRY_STORE_UNREADABLE)),
+          "root is not locked (flags %x)", root != NULL ? root->flags : 0);
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
+          "as on a new system disk: root has the built-in password");
+    CHECK_EQ(check("root", "toor"), 0);
+    CHECK(store_writes == writes + 1 && store_size > 0, "what is in memory was saved again");
+    CHECK(listed("ktcarol") == NULL, "the cut save's account is not taken from it");
+
+    /* The same, with a damaged file kept aside earlier: still locked. */
+    start(0);
+    asides = 1;                         /* accounts.damaged-1 is there */
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = cut;
+    store_unfinished = true;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(unfinished_asides, 1);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "unfinished save after a damaged one");
+
+    /* Short, cut between two lines: it parses, as a shorter list - and is
+     * still kept aside (no end line). */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = carol != NULL ? (int64_t)(carol - store) : 10;
+    store_unfinished = true;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(unfinished_asides, 1);
+    CHECK((account_flags_of_root() & (ACCOUNT_ENTRY_DEFAULT_PASSWORD |
+                                      ACCOUNT_ENTRY_STORE_DAMAGED)) ==
+          ACCOUNT_ENTRY_DEFAULT_PASSWORD, "not locked, as a new disk (%x)",
+          account_flags_of_root());
+
+    /* Whole (cut after its sync, before its rename): it is the file. */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = whole_size;
+    store_unfinished = true;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK(!store_unfinished, "settled");
+    CHECK_EQ(unfinished_asides, 0);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+
+    /* The file itself (not unfinished) damaged: damaged, as before. */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = cut;
+    asides = 0;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(asides, 1);
+    CHECK_EQ(unfinished_asides, 0);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "a short accounts file");
+}
+
 static void test_unreadable(void)
 {
     /* A read error that passes: tried again, nothing locked. */
@@ -929,6 +1055,7 @@ int accountk_selftest(void)
     test_fail_closed();
     test_unreadable();
     test_salvage();
+    test_an_unfinished_first_save();
     test_not_ready_is_not_yet();
     test_waits_grow_up_to_30_s();
     test_the_check_keeps_the_wait();

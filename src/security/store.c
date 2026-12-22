@@ -439,11 +439,11 @@ int security_store_read(const char *name, size_t max, void **data_out, size_t *s
     struct cred saved = cred_begin_system_work();
     int err = vfs_read_whole(path, max, data_out, size_out);
     if (err == -ENOENT) {
-        /* NAME.new without NAME: what an older build's save could leave
-         * (it deleted NAME before the rename), or the first save of a
-         * file cut before its rename. store_tidy_locked makes it NAME at
-         * the attach; on a volume that took no writes then, it is read
-         * here as it is. */
+        /* NAME.new without NAME: the first save of a file cut before its
+         * rename (it may be short), or what an older build's save could
+         * leave (it deleted NAME before the rename). Read as it is; its
+         * reader judges it and settles it (security_store_settle, K426):
+         * the attach no longer makes it NAME unseen. */
         char temporary[FILE_PATH_MAX];
         if ((size_t)ksnprintf(temporary, sizeof temporary, "%s.new", path) < sizeof temporary)
             err = vfs_read_whole(temporary, max, data_out, size_out);
@@ -531,6 +531,104 @@ bool security_store_has_aside(const char *name)
     return found;
 }
 
+/* ------------------------------ an unfinished first save (K426) -- */
+
+/* `path` + ".unfinished-N" (FILE_PATH_MAX): false if it doesn't fit. */
+static bool unfinished_name(char *out, const char *path, unsigned n)
+{
+    return (size_t)ksnprintf(out, FILE_PATH_MAX, "%s.unfinished-%u", path, n) < FILE_PATH_MAX;
+}
+
+struct settle_order {
+    const char *path;
+    bool whole;
+    unsigned number;
+    bool lone;                          /* NAME.new without NAME was there */
+};
+
+static int settle_now(void *arg)
+{
+    struct settle_order *o = arg;
+    char fresh[FILE_PATH_MAX], to[FILE_PATH_MAX];
+    if ((size_t)ksnprintf(fresh, sizeof fresh, "%s.new", o->path) >= sizeof fresh)
+        return 0;                       /* (no such name can exist) */
+    struct file_info info;
+    int err = vfs_stat(o->path, &info);
+    if (err == 0)
+        return 0;                       /* NAME is the file: nothing unfinished */
+    if (err != -ENOENT)
+        return err;
+    err = vfs_stat(fresh, &info);
+    if (err == -ENOENT)
+        return 0;                       /* neither: nothing unfinished either */
+    if (err < 0)
+        return err;
+    if (info.type != FILE_TYPE_FILE)
+        return -EISDIR;
+    o->lone = true;
+    if (o->whole) {
+        err = vfs_rename(fresh, o->path);
+        return err == 0 ? vfs_sync_path(o->path) : err;
+    }
+    for (unsigned n = 1; n <= SECURITY_STORE_ASIDE_MAX; n++) {
+        if (!unfinished_name(to, o->path, n))
+            return -ENAMETOOLONG;
+        if (exists(to))
+            continue;
+        err = vfs_rename(fresh, to);
+        if (err == 0)
+            err = vfs_sync_path(to);
+        if (err == 0)
+            o->number = n;
+        return err;
+    }
+    return -ENOSPC;                     /* every place taken: left where it is */
+}
+
+static int settle_path(const char *path, const char *name, bool whole, unsigned *number_out)
+{
+    struct settle_order o = { path, whole, 0, false };
+    int err = as_writer(settle_now, &o);
+    if (err < 0) {
+        klog_fail("Security: can't settle %s.new, left by an unfinished save (%s): it stays "
+                  "where it is", path, error_name(err));
+        return err;
+    }
+    if (!o.lone)
+        return 0;
+    if (whole) {
+        klog_warn("Security: %s was missing; %s.new (left by a save a power cut or crash "
+                  "stopped) was found whole by its reader and takes its place", path, name);
+    } else {
+        if (number_out != NULL)
+            *number_out = o.number;
+        klog_warn("Security: %s.new, left by a first save a power cut or crash stopped, is "
+                  "not whole: kept aside as %s.unfinished-%u, never read; %s stays as it was "
+                  "before that save (none)", path, name, o.number, name);
+    }
+    return 1;
+}
+
+int security_store_settle(const char *name, bool whole, unsigned *number_out)
+{
+    if (number_out != NULL)
+        *number_out = 0;
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return 0;                       /* no store: nothing to settle */
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
+        return -ENAMETOOLONG;
+    return settle_path(path, name, whole, number_out);
+}
+
+int security_store_test_settle(const char *path, bool whole, unsigned *number_out)
+{
+    if (number_out != NULL)
+        *number_out = 0;
+    const char *name = strrchr(path, '/');
+    return settle_path(path, name != NULL ? name + 1 : path, whole, number_out);
+}
+
 /* -------------------------------------- what a power cut left (G8) -- */
 
 /*
@@ -538,14 +636,18 @@ bool security_store_has_aside(const char *name)
  * section 1: a temporary file is the only thing a cut may leave).
  *   NAME there too: the save never reached its replace, and NAME is
  *     whole (old or new): NAME.new is deleted.
- *   NAME missing: NAME.new is all there is - what an older build's save
- *     left between deleting NAME and the rename (then it is whole), or a
- *     first save cut before its rename (then it may be short). It becomes
- *     NAME, and the file's reader judges it as any file: a short one is
- *     damaged, and each reader's rule for damage applies (the accounts:
- *     kept aside, nobody in; the policy and the apps list: refused whole).
- *     Deleting it instead would throw away the only copy of what may be
- *     a whole file.
+ *   NAME missing: NAME.new is all there is - a first save cut before its
+ *     rename (then it may be short: a prefix of the new bytes, the power
+ *     cut tests show), or what an older build's save left between
+ *     deleting NAME and the rename (then it is whole). It is LEFT for its
+ *     reader (K426): only the reader knows the file's format, and so
+ *     whether it is whole. Until G8d it was made NAME here unseen, and a
+ *     short accounts file then locked root out until a recovery. The
+ *     reader reads it (security_store_read takes NAME.new when NAME is
+ *     missing) and settles it (security_store_settle): whole, it becomes
+ *     NAME; not whole, it is kept aside as NAME.unfinished-N - never read,
+ *     never deleted - and the file is as it was before that save: none.
+ *     Deleting a whole one would throw away the only copy of it.
  * On a volume that takes no writes nothing here succeeds, and nothing
  * needs to: the readers still take NAME.new when NAME is missing.
  */
@@ -553,7 +655,7 @@ bool security_store_has_aside(const char *name)
 
 struct tidy_order {
     const char *folder;
-    unsigned promoted, removed, failed;
+    unsigned left, removed, failed;
 };
 
 static bool ends_with_new(const char *name, size_t *base_length)
@@ -599,16 +701,14 @@ static int tidy_now(void *arg)
                 o->removed++;
             else
                 o->failed++;
-        } else if (vfs_rename(fresh, target) == 0) {
-            o->promoted++;
-            klog_warn("Security: %s was missing; %s (left by a save a power cut or crash "
-                      "stopped) takes its place", target, names[i]);
         } else {
-            o->failed++;
+            o->left++;                  /* for its reader to settle (above) */
+            klog_info("Security: %s is missing; %s (left by a first save a power cut or "
+                      "crash stopped) waits for its reader to judge it", target, names[i]);
         }
     }
     memset(names, 0, sizeof names);
-    return o->promoted + o->removed > 0 ? vfs_sync_path(o->folder) : 0;
+    return o->removed > 0 ? vfs_sync_path(o->folder) : 0;
 }
 
 static void store_tidy(void)
@@ -626,11 +726,11 @@ static void store_tidy(void)
                   o.failed);
 }
 
-int security_store_test_tidy(const char *folder, unsigned *promoted, unsigned *removed)
+int security_store_test_tidy(const char *folder, unsigned *left, unsigned *removed)
 {
     struct tidy_order o = { folder, 0, 0, 0 };
     int err = as_writer(tidy_now, &o);
-    *promoted = o.promoted;
+    *left = o.left;
     *removed = o.removed;
     return err < 0 ? err : o.failed > 0 ? -EIO : 0;
 }

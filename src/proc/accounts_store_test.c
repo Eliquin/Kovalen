@@ -17,7 +17,10 @@
  *     touched; unlocked once it reads; an error that passes is retried;
  *   - A POWER CUT after every write request of an account change: after
  *     the "reboot" and the volume's own repair, the accounts are never
- *     locked and hold the change or not.
+ *     locked and hold the change or not;
+ *   - the same for the accounts' first save on a new disk (K426): a short
+ *     accounts.new is kept aside as accounts.unfinished-N, never made the
+ *     file.
  * At the end the store, the accounts file and the accounts in memory are
  * as they were.
  */
@@ -285,6 +288,92 @@ KTEST(accounts_fail_closed_when_the_file_is_damaged_or_unreadable)
         kfree(good);
     } else {
         leave_volume(&v);
+    }
+    ktest_volume_drop(&v);
+    vfs_rmdir(TOP);
+    restore(&saved);
+    KCHECK_EQ(account_store_locked(), 0u);
+    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+}
+
+/*
+ * K426: a power cut after every write request of the accounts' FIRST save
+ * (a new system disk: what is in memory goes onto it). Before, a cut
+ * before its rename left a short accounts.new that the attach made the
+ * file: damaged, root locked until a recovery. Now, after the "reboot"
+ * and the volume's own repair: never locked; the accounts are whole
+ * (promoted, or saved again from memory), and a short leftover is kept
+ * aside as accounts.unfinished-N, never in the file's place.
+ */
+KTEST(accounts_survive_a_power_cut_in_their_first_save)
+{
+    struct saved saved;
+    security_store_test_get(&saved.fs, saved.mount, saved.folder);
+    saved.persistent = accounts_persistent();
+    accounts_test_mode(true);
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, KTEST_FS_FAT32, "ktacct1", FAT_SECTORS, TOP);
+    KCHECK_EQ(err, 0);
+    if (err < 0)
+        return;
+    bool ready = ktest_volume_mount(&v) == 0 && vfs_mkdir(TOP "/Kovalen") == 0 &&
+                 vfs_mkdir(FOLDER) == 0 && vfs_chmod(FOLDER, 0700) == 0 &&
+                 ktest_volume_unmount(&v) == 0;
+    KCHECK(ready);
+    unsigned whole = 0, kept_aside = 0;
+    uint64_t cut = 0;
+    if (ready) {
+        powercut_mark();
+        for (; cut < MAX_CUTS; cut++) {
+            powercut_arm_writes(cut, POWERCUT_DROP);
+            int used = use_volume(&v);          /* the first save, cut */
+            bool lost = powercut_dropped();
+            leave_volume(&v);
+            lost |= powercut_dropped();
+            KCHECK(lost || used == 0);
+            KCHECK_EQ(ktest_volume_reboot(&v), 0);
+            struct ktest_fsck check;
+            KCHECK_EQ(ktest_volume_fsck(&v, true, &check), 0);
+            KCHECK_EQ(check.left, 0);
+            bool short_left = false;
+            if (ktest_volume_mount(&v) == 0) {
+                void *data = NULL;
+                size_t size = 0;
+                /* What the cut left, before anyone judged it. */
+                if (!exists(FILE_) &&
+                    vfs_read_whole(FILE_ ".new", 1u << 20, &data, &size) == 0) {
+                    static const char end[] = "# end of the accounts\n";
+                    short_left = size < sizeof end - 1 ||
+                                 memcmp((char *)data + size - (sizeof end - 1), end,
+                                        sizeof end - 1) != 0;
+                    kfree(data);
+                }
+                ktest_volume_unmount(&v);
+            }
+            KCHECK_EQ(use_volume(&v), 0);
+            uint32_t locked = account_store_locked();
+            if (locked != 0)
+                kprintf("\n      cut after write %lu: the accounts are locked (%u)",
+                        (unsigned long)cut, locked);
+            KCHECK_EQ(locked, 0u);
+            KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+            KCHECK(exists(FILE_));
+            KCHECK(!exists(FILE_ ".new"));
+            KCHECK(!exists(FILE_ ".damaged-1"));
+            bool aside = exists(FILE_ ".unfinished-1");
+            if (short_left)
+                KCHECK(aside);
+            kept_aside += aside;
+            whole += !aside;
+            leave_volume(&v);
+            KCHECK_EQ(ktest_volume_rewind(&v), 0);
+            if (!lost || ktest_ctx->failed)
+                break;
+        }
+        KCHECK(cut < MAX_CUTS);
+        kprintf("\n      %lu cuts: whole %u, a short one kept aside %u", (unsigned long)cut + 1,
+                whole, kept_aside);
+        powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
     }
     ktest_volume_drop(&v);
     vfs_rmdir(TOP);

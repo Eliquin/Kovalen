@@ -165,7 +165,7 @@ Every program that saves a file now goes through this path:
 | The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
-| The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there, and becomes `NAME` when it is not (the only copy: an older build's save cut between its two steps, or a first save cut before its rename - then it may be short, and the file's reader judges it: the accounts FAIL CLOSED, PLAN.md G8) |
+| The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there. When it is not, it is left for the file's reader (K426): a first save cut before its rename (it may be short: a prefix) or an older build's save cut between its two steps. The reader reads it in `NAME`'s place and settles it (`security_store_settle`): whole by the file's format, it becomes `NAME`; not, it is kept aside as `NAME.unfinished-N` (never read, never deleted) and the file is as before that save - none. The accounts judge by parsing and by their end line (`# end of the accounts`, which a prefix never has); the execution policy and the apps list by parsing (a prefix between two lines reads as fewer entries: never more than the save nobody was told had worked). Before K426 the attach made it `NAME` unseen, and a short accounts file locked root out until a recovery |
 | The firewall's rules (`net/firewall_conf.c`) | `vfs_save_atomic` (0600) |
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
@@ -228,10 +228,14 @@ old file or the whole new one.
   and as the first save; after each, the volume's repair and the attach's
   tidy, the file is the old one or the new one - or, for a first save,
   none, or a prefix of the new bytes (a `NAME.new` cut before its rename,
-  made `NAME`). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
+  left for its reader and settled: whole it becomes `NAME`, short it is
+  kept aside as `NAME.unfinished-1`; K426). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
   (`src/proc/accounts_store_test.c`) cuts an account change after every
   write and checks the real accountk afterwards: the accounts are never
-  locked, and the change is there whole or not at all.
+  locked, and the change is there whole or not at all;
+  `accounts_survive_a_power_cut_in_their_first_save` does the same for the
+  accounts' first save on a new disk: never locked, a short leftover kept
+  aside, never made the file (K426).
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

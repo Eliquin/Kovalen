@@ -44,6 +44,11 @@ static int k_store_set_aside(void)
     return (int)syscall1(SYS_SECURITY, ACCOUNT_SVC_STORE_SET_ASIDE);
 }
 
+static int k_store_settle(bool whole)
+{
+    return (int)syscall2(SYS_SECURITY, ACCOUNT_SVC_STORE_SETTLE, whole ? 1 : 0);
+}
+
 static void k_pause_ms(uint64_t ms)
 {
     sleep_ms(ms);
@@ -116,6 +121,7 @@ static const struct accountk_io kernel_io = {
     .store_read = k_store_read,
     .store_replace = k_store_replace,
     .store_set_aside = k_store_set_aside,
+    .store_settle = k_store_settle,
     .pause_ms = k_pause_ms,
     .publish = k_publish,
     .event = k_event,
