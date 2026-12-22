@@ -1249,6 +1249,19 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
 8. [ ] **A Kovalen IDE**: a development app for building Kovalen apps
        (designer, editor, build, packaging), on top of the toolkit's
        catalogue, layout files and preview (TOOLKIT.md section 6c)
+       **Languages (owner, 22 December 2026):** C and Lua first (TinyCC
+       and the Lua runner already run on Kovalen), then **C#** and
+       **Rust** written, built and run in the IDE. So the IDE is
+       language-neutral: every language reaches kui through its binding
+       over the one C interface and uses the same layout files and
+       catalogue; a language is a part of the IDE with one contract
+       (edit, check, build, run, debug). Building on Kovalen itself
+       needs each compiler there: Rust needs rustc and LLVM ported after
+       Rust's standard library runs; C# needs the .NET compilers, which
+       themselves run on a JIT (writable and executable memory, refused
+       by W^X), so they would come as ahead-of-time compiled programs or
+       the C# build would run on a PC at first. Each is its own step,
+       decided with the owner
 
 **Groundwork for video playback** (target: 1080p, decoded on the
 processor), laid during the musl port:
