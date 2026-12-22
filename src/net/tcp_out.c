@@ -21,6 +21,12 @@
  * then every window after the SYNs is shifted by it. Our shift is chosen
  * so the receive buffer fits.
  *
+ * TIMESTAMPS (RFC 7323; K401, tcp.c says the receiving half). Our SYN
+ * offers the option, a SYN-ACK only when the peer's SYN did, and on a
+ * connection both agreed to every segment carries it: TSval =
+ * tcp_ts_value (TCP's ms clock plus a keyed offset per connection),
+ * TSecr = TS.Recent. Its 12 bytes come out of each segment's data.
+ *
  * ZERO WINDOWS. When the peer's window is closed and nothing is in
  * flight, nothing would ever tell us it opened again if its update got
  * lost: the persist timer sends a probe (an old sequence number, so the
@@ -156,6 +162,33 @@ void tcp_set_isn_for_tests(bool on, uint32_t isn)
     spin_unlock_irqrestore(&inet_lock, flags);
 }
 
+/* The ISN and (K401) the timestamp offset from one keyed hash of the
+ * connection's numbers: the ISN as RFC 6528 says (below, tcp_isn), the
+ * offset from the hash's next 32 bits (RFC 7323 5.4: a TSval that is
+ * uptime would tell anyone how long the machine has run, and let a
+ * watcher link connections from behind one address; the same four
+ * numbers get the same offset, so a new connection's TSvals still
+ * follow the last one's, as PAWS between them wants). `ts_offset` may
+ * be NULL. inet_lock. */
+static int isn_and_ts_offset(uint32_t local, uint16_t local_port, uint32_t remote,
+                             uint16_t remote_port, uint32_t *isn, uint32_t *ts_offset)
+{
+    if (!have_isn_secret)
+        return -EAGAIN;
+    uint8_t tuple[12], hash[SHA256_SIZE];
+    put_be32(tuple, local);
+    put_be16(tuple + 4, local_port);
+    put_be32(tuple + 6, remote);
+    put_be16(tuple + 10, remote_port);
+    hmac_sha256(isn_secret, sizeof isn_secret, tuple, sizeof tuple, hash);
+    *isn = (uint32_t)(tcp_now() * 250) + be32(hash);
+    if (isn_override_set)                       /* the tests: sequence wrap */
+        *isn = isn_override;
+    if (ts_offset != NULL)
+        *ts_offset = be32(hash + 4);
+    return 0;
+}
+
 /* RFC 6528: ISN = a clock ticking every 4 us + a keyed hash of the
  * connection's addresses and ports. The clock keeps successive
  * connections between the same ends apart; the secret key makes the
@@ -165,20 +198,12 @@ void tcp_set_isn_for_tests(bool on, uint32_t isn)
 int tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port,
             uint32_t *isn)
 {
-    if (!have_isn_secret)
-        return -EAGAIN;
-    if (isn_override_set) {                     /* the tests: sequence wrap */
-        *isn = isn_override;
-        return 0;
-    }
-    uint8_t tuple[12], hash[SHA256_SIZE];
-    put_be32(tuple, local);
-    put_be16(tuple + 4, local_port);
-    put_be32(tuple + 6, remote);
-    put_be16(tuple + 10, remote_port);
-    hmac_sha256(isn_secret, sizeof isn_secret, tuple, sizeof tuple, hash);
-    *isn = (uint32_t)(tcp_now() * 250) + be32(hash);
-    return 0;
+    return isn_and_ts_offset(local, local_port, remote, remote_port, isn, NULL);
+}
+
+uint32_t tcp_ts_value(const struct tcp_conn *c)
+{
+    return (uint32_t)tcp_now() + c->ts_offset;
 }
 
 /* ------------------------------------------------------------ windows -- */
@@ -248,7 +273,11 @@ static void send_segment(struct sock *s, uint32_t seq, uint8_t flags, uint32_t l
 {
     struct tcp_conn *c = &s->tcp;
     bool syn = flags & TCP_SYN;
-    size_t header = TCP_HEADER + (syn ? 8 : 0);
+    /* K401, RFC 7323 3.2: our SYN always offers timestamps; a SYN-ACK
+     * only if the peer's SYN did; after that every segment of a
+     * connection that agreed carries them (an RST too: "SHOULD"). */
+    bool ts = syn ? c->state == SOCKET_STATE_SYN_SENT || c->syn_ts : c->ts_ok;
+    size_t header = TCP_HEADER + (syn ? 8 : 0) + (ts ? TCP_TS_OPTION : 0);
     uint8_t *t = segment;
     put_be16(t, s->local_port);
     put_be16(t + 2, s->remote_port);
@@ -269,6 +298,16 @@ static void send_segment(struct sock *s, uint32_t seq, uint8_t flags, uint32_t l
         t[26] = scale ? 3 : 1;
         t[27] = scale ? c->rcv_wscale : 1;
     }
+    if (ts) {
+        uint8_t *o = t + TCP_HEADER + (syn ? 8 : 0);
+        o[0] = 1;                               /* NOP, NOP: TSval on 4 bytes */
+        o[1] = 1;
+        o[2] = 8;
+        o[3] = 10;
+        put_be32(o + 4, tcp_ts_value(c));
+        /* TSecr: TS.Recent, valid only with ACK (a first SYN: 0). */
+        put_be32(o + 8, (flags & TCP_ACK) ? c->ts_recent : 0);
+    }
     if (length > 0)
         copy_send_data(c, t + header, seq, length);
     put_be16(t + 16, inet_checksum(s->local_address, s->remote_address, IP_PROTO_TCP, t,
@@ -277,6 +316,7 @@ static void send_segment(struct sock *s, uint32_t seq, uint8_t flags, uint32_t l
     tcp_stats.segments_out++;
     c->last_send_ms = tcp_now();
     if (flags & TCP_ACK) {
+        c->last_ack_sent = c->rcv_nxt;          /* K401: Last.ACK.sent */
         c->t_delack = 0;
         c->delack_segments = 0;
         c->ack_now = false;
@@ -564,8 +604,8 @@ void tcp_init_conn(struct sock *s)
 int tcp_prepare(struct sock *s)
 {
     struct tcp_conn *c = &s->tcp;
-    int err = tcp_isn(s->local_address, s->local_port, s->remote_address, s->remote_port,
-                      &c->iss);
+    int err = isn_and_ts_offset(s->local_address, s->local_port, s->remote_address,
+                                s->remote_port, &c->iss, &c->ts_offset);
     if (err < 0)
         return err;
     c->snd_una = c->snd_nxt = c->snd_max = c->iss;
@@ -578,6 +618,9 @@ int tcp_prepare(struct sock *s)
     c->rto = TCP_RTO_INITIAL;
     c->backoff = 0;
     c->ssthresh = UINT32_MAX / 2;
+    c->ts_ok = c->syn_ts = false;               /* (until the SYNs say) */
+    c->ts_recent = c->last_ack_sent = 0;
+    c->ts_recent_at = 0;
     return 0;
 }
 
@@ -599,6 +642,10 @@ void tcp_established(struct sock *s)
     struct tcp_conn *c = &s->tcp;
     c->state = SOCKET_STATE_ESTABLISHED;
     c->mss = (uint16_t)min32(c->peer_mss, c->path_mss);
+    /* K401: the MSS options leave TCP options out (RFC 6691), so every
+     * segment's 12 bytes of timestamp come out of the data. */
+    if (c->ts_ok)
+        c->mss = (uint16_t)(c->mss > 64 + TCP_TS_OPTION ? c->mss - TCP_TS_OPTION : 64);
     if (c->mss < 64)
         c->mss = 64;
     c->cwnd = initial_window(c);

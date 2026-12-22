@@ -33,17 +33,33 @@
  *      hole fills; an immediate ACK for anything out of order;
  *   6. FIN: the stream from the other side ends.
  *
- * NO TIMESTAMPS (RFC 7323 3-5). The stack never offers the timestamp
- * option, so no connection uses it (RFC 7323 3.2: only when both SYNs
- * carry it) and PAWS does not apply: a peer's timestamp options are
- * skipped by parse_options, as RFC 7323 3.2 asks of a host that did not
- * agree to them. What PAWS would add is protection against an old
- * duplicate from the previous turn of the 2^32 sequence space, which
- * needs a connection to send 2 GiB within the time a segment can linger
- * in the network (its MSL): from about 70 MB/s with our 30 s MSL, a
- * gigabit link. Below that the window checks keep old duplicates out;
- * above it the risk is a segment held in the network for tens of
- * seconds landing in the window. Not done; written down as debt (G7).
+ * TIMESTAMPS (RFC 7323; K401). Our SYN always offers the option; a
+ * SYN-ACK offers it back only when the peer's SYN carried it (a SYN
+ * cookie's never: it can't be remembered), and a connection whose two
+ * SYNs both carried it (ts_ok) sends it in every segment after: TSval
+ * our millisecond clock plus a keyed per-connection offset (tcp_out.c),
+ * TSecr the peer's last TSval we took (TS.Recent). Received:
+ *   - every option is hostile: only kind 8 with length exactly 10 is a
+ *     timestamp; another length, or one running past the header, is
+ *     ignored as parse_options ignores any malformed option (a host that
+ *     agreed to nothing skips them, as RFC 7323 3.2 asks);
+ *   - on a ts_ok connection a segment without one, except an RST, is
+ *     dropped without a word (RFC 7323 3.2's SHOULD; counted);
+ *   - PAWS (5.3 R1): a TSval older than TS.Recent (in 32-bit sequence
+ *     arithmetic), not an RST, is an old duplicate from a previous turn
+ *     of the sequence space: dropped, answered with an ACK (rate limited,
+ *     as out-of-window ones are). TS.Recent untouched for 24 days (5.5)
+ *     no longer counts: our 1 ms clock could have wrapped half-way;
+ *   - TS.Recent takes the TSval of an acceptable segment that is not
+ *     older and starts at or before the ACK we last sent (4.3, R3);
+ *   - RTT (4.1): every ACK of new data with a TSecr of ours that is not
+ *     in the future and under TCP_RTO_MAX old gives a sample, weighted
+ *     down by the samples a window gives (Appendix G, so rttvar doesn't
+ *     shrink only because there are many); without timestamps, one timed
+ *     segment a window as before (RFC 6298, Karn).
+ * So an old duplicate from the previous turn of the 2^32 space - which
+ * needs 2 GiB within the time a segment lingers, about 70 MB/s with our
+ * 30 s MSL - is refused on a connection that agreed to timestamps.
  *
  * TIMERS (about every 10 ms, on the inet thread): retransmission (RFC
  * 6298: RTO from the smoothed RTT, doubling on every expiry; Karn: no
@@ -103,6 +119,8 @@ struct segment {
     uint32_t length;                    /* data bytes                      */
     uint16_t mss;                       /* option; 0 = none                */
     int      wscale;                    /* option; -1 = none               */
+    bool     ts;                        /* RFC 7323 option seen (K401)     */
+    uint32_t tsval, tsecr;
     const uint8_t *raw;
     size_t   raw_length;
 };
@@ -116,6 +134,8 @@ static void parse_options(struct segment *seg, const uint8_t *o, size_t length)
 {
     seg->mss = 0;
     seg->wscale = -1;
+    seg->ts = false;
+    seg->tsval = seg->tsecr = 0;
     for (size_t i = 0; i < length;) {
         uint8_t kind = o[i];
         if (kind == 0)
@@ -131,6 +151,11 @@ static void parse_options(struct segment *seg, const uint8_t *o, size_t length)
             seg->mss = be16(o + i + 2);
         else if (kind == 3 && size == 3)
             seg->wscale = o[i + 2] > 14 ? 14 : o[i + 2];   /* RFC 7323 2.3 */
+        else if (kind == 8 && size == 10 && !seg->ts) {      /* RFC 7323 3.2 (the first) */
+            seg->ts = true;
+            seg->tsval = be32(o + i + 2);
+            seg->tsecr = be32(o + i + 6);
+        }
         i += size;
     }
 }
@@ -527,6 +552,7 @@ static bool cookie_ack(struct sock *l, const struct segment *seg)
     c->rcv_adv = c->rcv_nxt + min32(l->rcvbuf_size, TCP_UNACCEPTED_BUFFER);
     c->peer_mss = mss;
     c->ws_ok = c->syn_ws = false;               /* not in the cookie: see above */
+    c->ts_ok = c->syn_ts = false;               /* (K401: neither) */
     c->snd_wscale = c->rcv_wscale = 0;
     c->snd_wnd = c->max_snd_wnd = seg->window;
     c->snd_wl1 = seg->seq - 1;
@@ -602,6 +628,10 @@ static void listen_input(struct sock *l, const struct segment *seg)
     c->snd_wscale = c->ws_ok ? (uint8_t)seg->wscale : 0;
     if (!c->ws_ok)
         c->rcv_wscale = 0;
+    /* K401: its SYN offered timestamps - our SYN-ACK agrees. */
+    c->syn_ts = c->ts_ok = seg->ts;
+    c->ts_recent = seg->tsval;
+    c->ts_recent_at = tcp_now();
     c->snd_wnd = seg->window;
     c->max_snd_wnd = seg->window;
     c->snd_wl1 = seg->seq;
@@ -641,6 +671,10 @@ static void syn_sent_input(struct sock *s, const struct segment *seg)
     c->peer_mss = seg->mss != 0 ? seg->mss : TCP_DEFAULT_MSS;
     c->ws_ok = seg->wscale >= 0;
     c->snd_wscale = c->ws_ok ? (uint8_t)seg->wscale : 0;
+    /* K401: our SYN offered timestamps; the peer's SYN answers. */
+    c->ts_ok = seg->ts;
+    c->ts_recent = seg->tsval;
+    c->ts_recent_at = tcp_now();
     c->snd_wnd = seg->window;                   /* a SYN's window is never scaled */
     c->max_snd_wnd = seg->window;
     c->snd_wl1 = seg->seq;
@@ -663,6 +697,7 @@ static void syn_sent_input(struct sock *s, const struct segment *seg)
         /* Simultaneous open: both sent a SYN. Answer with SYN-ACK. */
         c->state = SOCKET_STATE_SYN_RECEIVED;
         c->syn_ws = c->ws_ok;
+        c->syn_ts = c->ts_ok;
         c->snd_nxt = c->iss;
         c->backoff = 0;
     }
@@ -671,19 +706,25 @@ static void syn_sent_input(struct sock *s, const struct segment *seg)
 
 /* ------------------------------------------------------- acknowledging -- */
 
-static void rtt_sample(struct tcp_conn *c, uint32_t r)
+/* One RTT sample `r` (ms), one of `weight` this window (RFC 7323
+ * Appendix G: with timestamps a window gives many samples; each counts
+ * 1/weight, so the averages move as fast as with one a window). */
+static void rtt_sample(struct tcp_conn *c, uint32_t r, uint32_t weight)
 {
     if (r == 0)
         r = 1;
+    if (weight == 0)
+        weight = 1;
     if (!c->have_rtt) {
         c->srtt8 = r << 3;
         c->rttvar4 = r << 1;
         c->have_rtt = true;
     } else {
         int32_t delta = (int32_t)r - (int32_t)(c->srtt8 >> 3);
-        c->srtt8 = (uint32_t)((int32_t)c->srtt8 + delta);
+        c->srtt8 = (uint32_t)((int32_t)c->srtt8 + delta / (int32_t)weight);
         int32_t magnitude = delta < 0 ? -delta : delta;
-        c->rttvar4 = (uint32_t)((int32_t)c->rttvar4 + magnitude - (int32_t)(c->rttvar4 >> 2));
+        c->rttvar4 = (uint32_t)((int32_t)c->rttvar4 +
+                                (magnitude - (int32_t)(c->rttvar4 >> 2)) / (int32_t)weight);
     }
     uint32_t rto = (c->srtt8 >> 3) + max32(c->rttvar4, 1);
     c->rto = rto < TCP_RTO_MIN ? TCP_RTO_MIN : rto > TCP_RTO_MAX ? TCP_RTO_MAX : rto;
@@ -802,8 +843,17 @@ static bool process_ack(struct sock *s, const struct segment *seg)
     bool fin_acked = false;
     if (SEQ_GT(ack, c->snd_una)) {
         uint32_t acked = ack - c->snd_una;
-        if (c->timing && SEQ_GT(ack, c->timed_seq)) {
-            rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at));
+        /* K401, RFC 7323 4.1: the TSecr of an ACK of new data is when we
+         * sent what it answers - a sample per ACK, retransmissions too
+         * (the peer echoes the segment that moved its ACK on, 4.3). A
+         * TSecr in the future, or older than RTO_MAX, is no sample. */
+        uint32_t r = c->ts_ok && seg->ts ? tcp_ts_value(c) - seg->tsecr : UINT32_MAX;
+        if (r <= TCP_RTO_MAX) {
+            uint32_t flight = c->snd_max - c->snd_una;
+            rtt_sample(c, r, flight / (2u * c->mss));
+            c->timing = false;
+        } else if (c->timing && SEQ_GT(ack, c->timed_seq)) {
+            rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at), 1);
             c->timing = false;
         }
         if (SEQ_GT(ack, c->sbuf_seq)) {
@@ -1024,6 +1074,25 @@ static bool acceptable(const struct tcp_conn *c, const struct segment *seg, uint
 #undef IN_WINDOW
 }
 
+/* RFC 7323 5.3 R1 (K401): is `seg`'s TSval older than TS.Recent - an old
+ * duplicate? TS.Recent unrefreshed for TCP_PAWS_IDLE_MS (5.5: 24 days, a
+ * 1 ms clock's half turn) is no longer valid: then the segment is not
+ * refused, and its TSval is TS.Recent from now on. */
+#define TCP_PAWS_IDLE_MS (24ull * 24 * 3600 * 1000)
+
+static bool paws_rejects(struct tcp_conn *c, const struct segment *seg)
+{
+    if ((int32_t)(seg->tsval - c->ts_recent) >= 0)
+        return false;
+    uint64_t now = tcp_now();
+    if (now - c->ts_recent_at > TCP_PAWS_IDLE_MS) {
+        c->ts_recent = seg->tsval;
+        c->ts_recent_at = now;
+        return false;
+    }
+    return true;
+}
+
 /* SYN_RECEIVED: the handshake's last ACK. False if it was refused. */
 static bool complete_handshake(struct sock *s, const struct segment *seg)
 {
@@ -1042,7 +1111,7 @@ static bool complete_handshake(struct sock *s, const struct segment *seg)
         return false;
     }
     if (c->timing && SEQ_GT(seg->ack, c->timed_seq))
-        rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at));
+        rtt_sample(c, (uint32_t)(tcp_now() - c->timed_at), 1);
     c->timing = false;
     c->snd_una = seg->ack;
     c->snd_wnd = (uint32_t)seg->window << (c->ws_ok ? c->snd_wscale : 0);
@@ -1084,6 +1153,18 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
         challenge_ack(s);
         return;
     }
+    /* K401, RFC 7323: timestamps before the window (TIMESTAMPS above). */
+    if (c->ts_ok && !(seg->flags & TCP_RST)) {
+        if (!seg->ts) {
+            tcp_stats.ts_missing_dropped++;     /* 3.2: dropped, no answer */
+            return;
+        }
+        if (paws_rejects(c, seg)) {
+            tcp_stats.paws_dropped++;           /* 5.3 R1: an ACK, then dropped */
+            out_of_window_ack(s);
+            return;
+        }
+    }
     uint32_t window = SEQ_GT(c->rcv_adv, c->rcv_nxt) ? c->rcv_adv - c->rcv_nxt : 0;
     struct segment trimmed = *seg;
     if (!acceptable(c, seg, window)) {
@@ -1098,6 +1179,14 @@ static void synchronized_input(struct sock *s, const struct segment *seg)
             }
             return;
         }
+    }
+    /* K401, RFC 7323 4.3 (R3): an acceptable segment's TSval becomes
+     * TS.Recent when it is not older and starts at or before what we
+     * last acknowledged. */
+    if (c->ts_ok && seg->ts && (int32_t)(seg->tsval - c->ts_recent) >= 0 &&
+        SEQ_LEQ(seg->seq, c->last_ack_sent)) {
+        c->ts_recent = seg->tsval;
+        c->ts_recent_at = tcp_now();
     }
     seg = &trimmed;
     if (seg->flags & TCP_RST) {
@@ -1222,8 +1311,10 @@ void tcp_icmp_error(uint32_t source, uint32_t destination, uint16_t source_port,
     if (error == -EMSGSIZE && mtu >= 68 + IP_HEADER) {
         /* Path MTU discovery: a router can't pass segments this big. */
         uint32_t mss = mtu - IP_HEADER - TCP_HEADER;
-        if (mss < c->mss && mss >= 88) {
-            c->mss = (uint16_t)mss;
+        /* (K401: the timestamps' 12 bytes come out of the data.) */
+        uint32_t data = c->ts_ok ? mss - TCP_TS_OPTION : mss;
+        if (data < c->mss && mss >= 88) {
+            c->mss = (uint16_t)data;
             c->path_mss = (uint16_t)mss;
             c->snd_nxt = c->snd_una;
             tcp_output(s);
@@ -1417,6 +1508,13 @@ void tcp_test_clock_stop(void)
         for (size_t i = 0; i < sizeof timers / sizeof timers[0]; i++)
             if (*timers[i] != 0)
                 *timers[i] = now + (*timers[i] > was ? *timers[i] - was : 1);
+        /* K401: TSvals must never go back (the peer's PAWS would drop
+         * them): the offset takes up the jump, and TS.Recent's age stays. */
+        c->ts_offset += (uint32_t)was - (uint32_t)now;
+        if (c->ts_recent_at != 0) {
+            uint64_t age = was > c->ts_recent_at ? was - c->ts_recent_at : 0;
+            c->ts_recent_at = age < now ? now - age : 1;
+        }
     }
     __atomic_store_n(&test_now, 0, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&inet_lock, flags);

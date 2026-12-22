@@ -135,6 +135,8 @@ struct seen {
     uint32_t length;
     uint16_t mss;
     int wscale;
+    bool ts;                            /* K401: a timestamp option */
+    uint32_t tsval, tsecr;
     uint8_t data[64];                   /* the first bytes only */
 };
 
@@ -170,6 +172,11 @@ static bool decode(const struct captured *c, struct seen *out)
             out->mss = be16(t + i + 2);
         if (t[i] == 3)
             out->wscale = t[i + 2];
+        if (t[i] == 8 && t[i + 1] == 10 && i + 10 <= header) {
+            out->ts = true;
+            out->tsval = be32(t + i + 2);
+            out->tsecr = be32(t + i + 6);
+        }
         i += t[i + 1] ? t[i + 1] : 1;
     }
     size_t copy = out->length < sizeof out->data ? out->length : sizeof out->data;
@@ -2642,5 +2649,222 @@ KTEST(firewall_a_block_rule_about_an_agent_ends_its_connections)
     if (have)
         account_delete(AGENT_OWNER);
     tap_clear();
+    harness_stop();
+}
+
+/*
+ * K401: RFC 7323 timestamps. An active open offers them; a SYN-ACK
+ * that carries them makes every later segment carry them (TSecr echoing
+ * TS.Recent), the data per segment 12 bytes smaller. PAWS drops an old
+ * TSval (with an ACK) and a segment without the option; malformed
+ * options count as none; an RST needs none. RTT comes from TSecr, and
+ * a TSecr from the future gives no sample. A passive open agrees only
+ * when the client's SYN offered them; the 24-day rule; the test clock's
+ * stop never takes TSval back.
+ */
+static void ts_option(uint8_t out[12], uint32_t tsval, uint32_t tsecr)
+{
+    out[0] = 1;
+    out[1] = 1;
+    out[2] = 8;
+    out[3] = 10;
+    put_be32(out + 4, tsval);
+    put_be32(out + 8, tsecr);
+}
+
+/* The peer sends `length` bytes with TSval `tsval` (TSecr `tsecr`). */
+static void ts_data(struct conn *k, uint32_t seq, uint32_t tsval, uint32_t tsecr,
+                    const void *data, size_t length)
+{
+    uint8_t o[12];
+    ts_option(o, tsval, tsecr);
+    inject(80, k->port, seq, k->our_seq, F_ACK | F_PSH, 65535, o, sizeof o, data, length);
+}
+
+static void tcp_send_ack_now(struct conn *k);
+
+static void ts_active_body(struct ktest_context *ktest_ctx, struct conn *k)
+{
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &k->s), 0);
+    if (k->s == NULL)
+        return;
+    sock_setopt(k->s, SOCKET_OPT_NONBLOCK, 1);
+    KCHECK_EQ(sock_connect(k->s, PEER, 80), -EINPROGRESS);
+    struct seen syn;
+    KCHECK(take(&syn, WAIT_MS));
+    KCHECK_EQ(syn.flags, F_SYN);
+    KCHECK(syn.ts);                             /* offered */
+    KCHECK_EQ(syn.tsecr, 0u);
+    KCHECK_EQ(syn.mss, 1460);
+    k->port = syn.source_port;
+    k->our_seq = syn.seq + 1;
+    k->peer_seq = 50000;
+    /* Our TSval is no uptime: a keyed offset (two such numbers are equal
+     * once in 2^32). */
+    KCHECK(syn.tsval != (uint32_t)tcp_now());
+    uint8_t o[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 0 };
+    ts_option(o + 8, 1000, syn.tsval);
+    inject(80, k->port, k->peer_seq, k->our_seq, F_SYN | F_ACK, 65535, o, 20, NULL, 0);
+    k->peer_seq++;
+    struct seen a;
+    KCHECK(take(&a, WAIT_MS));
+    KCHECK_EQ(a.flags, F_ACK);
+    KCHECK(a.ts);
+    KCHECK_EQ(a.tsecr, 1000u);                  /* TS.Recent: the SYN-ACK's */
+    KCHECK(k->s->tcp.ts_ok);
+    KCHECK_EQ(k->s->tcp.mss, 1460 - 12);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_ESTABLISHED);
+
+    /* In order, a newer TSval: taken, and echoed. */
+    char buf[64];
+    ts_data(k, k->peer_seq, 1001, a.tsval, "hello", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 1001u);
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts && a.tsecr == 1001);
+
+    /* PAWS: an older TSval, in the window - an old duplicate: dropped,
+     * answered with an ACK. */
+    uint64_t paws = tcp_stats.paws_dropped, missing = tcp_stats.ts_missing_dropped;
+    ts_data(k, k->peer_seq, 999, a.tsval, "OLD!!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(k->s->tcp.rcv_nxt, k->peer_seq);
+    KCHECK_EQ(tcp_stats.paws_dropped, paws + 1);
+    KCHECK(take(&a, WAIT_MS) && a.flags == F_ACK && a.ack == k->peer_seq);
+    /* Without the option: dropped, without a word. */
+    inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, NULL, 0, "bare!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.ts_missing_dropped, missing + 1);
+    /* Malformed timestamp options are none: length 9, 11, cut short. */
+    static const uint8_t bad[3][12] = {
+        { 1, 1, 8, 9, 0, 0, 4, 0, 0, 0, 0, 1 },
+        { 1, 8, 11, 0, 0, 4, 0, 0, 0, 0, 0, 0 },
+        { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 8, 10 },
+    };
+    for (int i = 0; i < 3; i++)
+        inject(80, k->port, k->peer_seq, k->our_seq, F_ACK | F_PSH, 65535, bad[i], 12, "bad!!", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.ts_missing_dropped, missing + 4);
+    tap_clear();
+    /* A TSval far ahead in 32-bit order (past 2^31 up is "older"; just
+     * under is newer): wraps as sequence numbers do. */
+    ts_data(k, k->peer_seq, 1001u + 0x7FFFFFF0u, 0, "wrap1", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 1001u + 0x7FFFFFF0u);
+    uint32_t recent = k->s->tcp.ts_recent;
+    ts_data(k, k->peer_seq, recent + 0x80000000u, 0, "older", 5);
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), -EAGAIN);
+    KCHECK_EQ(tcp_stats.paws_dropped, paws + 2);
+    tap_clear();
+
+    /* RTT from TSecr: our data, ACKed 120 ms later echoing its TSval. */
+    KCHECK_EQ(sock_send(k->s, "ping", 4), 4);
+    struct seen d;
+    KCHECK(take(&d, WAIT_MS));
+    while (d.length == 0 && take(&d, WAIT_MS))
+        ;
+    KCHECK_EQ(d.length, 4u);
+    KCHECK(d.ts);
+    k->s->tcp.have_rtt = false;                 /* (this sample is the first) */
+    tcp_test_clock_advance(120);
+    uint8_t to[12];
+    ts_option(to, recent + 1, d.tsval);
+    inject(80, k->port, k->peer_seq, k->our_seq + 4, F_ACK, 65535, to, 12, NULL, 0);
+    k->our_seq += 4;
+    KCHECK(k->s->tcp.have_rtt);
+    KCHECK_EQ(k->s->tcp.srtt8 >> 3, 120u);
+    /* A TSecr from the future (hostile): no sample. */
+    KCHECK_EQ(sock_send(k->s, "pong", 4), 4);
+    KCHECK(take(&d, WAIT_MS));
+    while (d.length == 0 && take(&d, WAIT_MS))
+        ;
+    uint32_t srtt = k->s->tcp.srtt8;
+    k->s->tcp.timing = false;                   /* (only the timestamp could sample) */
+    ts_option(to, recent + 2, d.tsval + 1000000u);
+    inject(80, k->port, k->peer_seq, k->our_seq + 4, F_ACK, 65535, to, 12, NULL, 0);
+    k->our_seq += 4;
+    KCHECK_EQ(k->s->tcp.snd_una, k->our_seq);   /* (the ACK itself counts) */
+    KCHECK_EQ(k->s->tcp.srtt8, srtt);
+
+    /* TS.Recent untouched for over 24 days: an older TSval is taken. */
+    tcp_test_clock_advance(25ull * 24 * 3600 * 1000);
+    ts_data(k, k->peer_seq, 5, 0, "late!", 5);
+    k->peer_seq += 5;
+    KCHECK_EQ(sock_recv(k->s, buf, sizeof buf), 5);
+    KCHECK_EQ(k->s->tcp.ts_recent, 5u);
+    tap_clear();
+
+    /* The test clock's stop sends uptime back by 25 days: our TSval
+     * must still not go back. */
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts);
+    uint32_t before = a.tsval;
+    tcp_test_clock_stop();
+    tcp_send_ack_now(k);
+    KCHECK(take(&a, WAIT_MS) && a.ts);
+    KCHECK((int32_t)(a.tsval - before) >= 0);
+
+    /* An RST needs no timestamp. */
+    inject(80, k->port, k->peer_seq, 0, F_RST, 0, NULL, 0, NULL, 0);
+    KCHECK_EQ(state_of(k->s), SOCKET_STATE_CLOSED);
+}
+
+/* The test's ACK, now (no delayed ACK to wait for). */
+static void tcp_send_ack_now(struct conn *k)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    tcp_send_ack(k->s);
+    spin_unlock_irqrestore(&inet_lock, flags);
+}
+
+static void ts_passive_body(struct ktest_context *ktest_ctx, struct sock *l)
+{
+    /* A SYN that offers timestamps: the SYN-ACK agrees, echoing it. */
+    uint8_t o[20] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    ts_option(o + 8, 777, 0);
+    inject_from(PEER, 30001, 18080, 9000, 0, F_SYN, 8192, o, 20, NULL, 0);
+    struct seen sa;
+    KCHECK(take_to(PEER, 30001, &sa, WAIT_MS));
+    KCHECK_EQ(sa.flags, F_SYN | F_ACK);
+    KCHECK(sa.ts);
+    KCHECK_EQ(sa.tsecr, 777u);
+    /* The last ACK must carry one too: without, dropped (not accepted). */
+    inject_from(PEER, 30001, 18080, 9001, sa.seq + 1, F_ACK, 8192, NULL, 0, NULL, 0);
+    KCHECK(first_ready(l) == NULL);
+    uint8_t t[12];
+    ts_option(t, 778, sa.tsval);
+    inject_from(PEER, 30001, 18080, 9001, sa.seq + 1, F_ACK, 8192, t, 12, NULL, 0);
+    struct sock *child = first_ready(l);
+    KCHECK(child != NULL);
+    if (child != NULL) {
+        KCHECK(child->tcp.ts_ok);
+        KCHECK_EQ(child->tcp.mss, 1460 - 12);
+    }
+    /* A SYN without: none in the SYN-ACK, none after. */
+    static const uint8_t plain[8] = { 2, 4, 0x05, 0xB4, 1, 3, 3, 7 };
+    inject_from(PEER, 30002, 18080, 19000, 0, F_SYN, 8192, plain, 8, NULL, 0);
+    KCHECK(take_to(PEER, 30002, &sa, WAIT_MS));
+    KCHECK_EQ(sa.flags, F_SYN | F_ACK);
+    KCHECK(!sa.ts);
+}
+
+KTEST(tcp_timestamps_and_paws_rfc7323)
+{
+    harness_start(1500);
+    tcp_test_clock_start();
+    struct conn k = { 0 };
+    ts_active_body(ktest_ctx, &k);
+    tcp_test_clock_stop();
+    conn_drop(&k);
+    tap_clear();
+    struct sock *l = listener(4);
+    KCHECK(l != NULL);
+    if (l != NULL) {
+        ts_passive_body(ktest_ctx, l);
+        sock_close(l);
+    }
+    abort_leftovers();
     harness_stop();
 }

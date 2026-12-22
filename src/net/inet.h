@@ -39,6 +39,9 @@
 #define IP_HEADER           20
 #define UDP_HEADER          8
 #define TCP_HEADER          20
+/* RFC 7323 timestamps (K401): NOP, NOP, kind 8, length 10, TSval, TSecr -
+ * 12 bytes in every segment of a connection that agreed to them. */
+#define TCP_TS_OPTION       12
 #define INET_LOOPBACK       NET_IPV4(127, 0, 0, 1)
 #define ETHERNET_MTU        1500
 #define LOOPBACK_MTU        16384       /* bigger packets: faster to ourselves */
@@ -161,6 +164,16 @@ struct tcp_conn {
     uint16_t mss;                       /* the most data we put in a segment */
     uint16_t peer_mss;                  /* what the peer's SYN allowed       */
     uint16_t path_mss;                  /* what our route allows             */
+    /* RFC 7323 timestamps (K401; tcp.c TIMESTAMPS). ts_ok: both SYNs
+     * carried the option, so every segment does; syn_ts: the peer's SYN
+     * did (our SYN-ACK offers it back). Our TSval is tcp_now() +
+     * ts_offset (a keyed hash of the four numbers, RFC 7323 5.4: no
+     * uptime given away). ts_recent: the peer's TSval we echo (TS.Recent),
+     * set at ts_recent_at (tcp_now); last_ack_sent: the ACK number we last
+     * sent (Last.ACK.sent). */
+    bool     ts_ok, syn_ts;
+    uint32_t ts_offset, ts_recent, last_ack_sent;
+    uint64_t ts_recent_at;
 
     /* Send buffer: a ring of sbuf_len bytes from sequence number sbuf_seq;
      * a FIN follows them when fin_queued. */
@@ -397,6 +410,8 @@ void tcp_set_timer(struct sock *s, uint64_t *timer, uint64_t delay_ms);
 uint32_t tcp_receive_window(struct sock *s);
 int  tcp_isn(uint32_t local, uint16_t local_port, uint32_t remote, uint16_t remote_port,
              uint32_t *isn);
+/* RFC 7323 (K401): our TSval for connection `c` now. */
+uint32_t tcp_ts_value(const struct tcp_conn *c);
 
 /* TCP's secrets (tcp_out.c, SECRETS): only from a READY generator.
  * tcp_secrets_prepare makes the ISN key if it isn't made yet, waiting up
@@ -458,7 +473,8 @@ struct tcp_stats {
              syn_dropped, active_opens, passive_opens, ooo_segments,
              resets_limited, acks_limited, orphans_given_up, cookies_sent,
              cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
-             random_not_ready, cookies_unready;
+             random_not_ready, cookies_unready,
+             paws_dropped, ts_missing_dropped;  /* K401: RFC 7323 5.3 R1, 3.2 */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;
