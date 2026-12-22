@@ -119,13 +119,33 @@ void asking_update(kui_app *app, void *state, const struct kui_msg *m, void *use
             a->duration = i;
         return;
     }
-    /* The answer is the person's alone (agentask.h); the timer is ours. */
-    if (m->msg != ASK_MSG_ARM && m->source != KUI_SOURCE_PERSON)
+    /* The window in front, and the timer: ours alone (source PROGRAM,
+     * which no element and no agent action sends). K486: the delay runs
+     * from the moment the person can see the window and act in it; away
+     * from the front, Allow is dead again. */
+    if (m->msg == ASK_MSG_SHOWN || m->msg == ASK_MSG_ARM) {
+        if (m->source != KUI_SOURCE_PROGRAM)
+            return;
+        if (m->msg == ASK_MSG_SHOWN && m->value == 1) {
+            if (!a->armed && a->arm_timer == 0) {
+                int id = kui_timer_start(app, ASK_MSG_ARM, ASKING_ARM_MS, false);
+                a->arm_timer = id > 0 ? id : 0;     /* (none: never live - fails closed) */
+            }
+        } else if (m->msg == ASK_MSG_SHOWN) {
+            a->armed = false;
+            if (a->arm_timer != 0)
+                (void)kui_timer_stop(app, a->arm_timer);
+            a->arm_timer = 0;
+        } else if (a->arm_timer != 0 && m->value == a->arm_timer) {
+            a->arm_timer = 0;                       /* (a stopped timer's: ignored) */
+            a->armed = true;
+        }
+        return;
+    }
+    /* The answer is the person's alone (agentask.h). */
+    if (m->source != KUI_SOURCE_PERSON)
         return;
     switch (m->msg) {
-    case ASK_MSG_ARM:
-        a->armed = true;
-        break;
     case ASK_MSG_ALLOW:
         if (a->armed)
             give(app, a, AGENT_ANSWER_ALLOW);

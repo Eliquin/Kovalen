@@ -48,6 +48,11 @@ struct runner {
     /* The file chooser's open requests (kui_choose): their messages. */
     struct { uint32_t request, msg; bool saving; } choosing[WM_CHOOSE_OPEN_MAX];
     uint32_t next_request;
+    /* K486 (kui_app_def.shown_msg): in front of the person = the desktop
+     * composed a frame after our first present (a frame callback asked
+     * for once, right after it), the window is shown and it is active. */
+    uint32_t shown_msg;
+    bool frame_asked, on_screen, visible, active, in_front;
 };
 
 /* The one kui_run of this program (kui_choose needs its window). */
@@ -447,11 +452,25 @@ static void chosen(struct runner *r, const struct wm_event *ev)
 
 /* ------------------------------------------------------------- the loop -- */
 
+/* K486: tell the app when the window comes in front of the person, or
+ * stops being there (kui_app_def.shown_msg). kui_post: in order with the
+ * rest, on the UI thread; source PROGRAM, which no element and no agent
+ * action can send. If the queue is full, the next change tries again. */
+static void in_front_changed(struct runner *r)
+{
+    bool now = r->on_screen && r->visible && r->active;
+    if (r->shown_msg == 0 || now == r->in_front)
+        return;
+    if (kui_post(r->app, r->shown_msg, now ? 1 : 0) == 0)
+        r->in_front = now;
+}
+
 int kui_run_app(const struct kui_app_def *def)
 {
     if (def == NULL || def->size < sizeof *def)
         return -EINVAL;
-    struct runner r = { .wake_pipe = { -1, -1 }, .cursor = WM_CURSOR_ARROW };
+    struct runner r = { .wake_pipe = { -1, -1 }, .cursor = WM_CURSOR_ARROW,
+                        .shown_msg = def->shown_msg, .visible = true };
     int e = kui_app_create(def, &r.app);
     if (e < 0)
         return e;
@@ -487,6 +506,9 @@ int kui_run_app(const struct kui_app_def *def)
     bool all = true;                    /* the first frame, a resize: all of it */
     int code = 0;
     for (;;) {
+        /* Each round, before the app's messages are handled: a change the
+         * last event made (or a post the full queue refused) goes now. */
+        in_front_changed(&r);
         uint32_t wait = kui_app_tick(r.app, uptime_ms());
         if (kui_app_done(r.app, &code))
             break;
@@ -499,6 +521,11 @@ int kui_run_app(const struct kui_app_def *def)
         if (paint(&r, all) == -EPIPE)
             break;                      /* the desktop is gone */
         all = false;
+        /* K486: our first frame is presented; the next frame the desktop
+         * composes holds it. One callback says when (only if asked for). */
+        if (r.shown_msg != 0 && !r.on_screen && !r.frame_asked &&
+            wm_window_request_frame(r.window) == 0)
+            r.frame_asked = true;
         set_cursor(&r);
         uint64_t timeout = wait == UINT32_MAX ? TIMEOUT_FOREVER : wait;
         if (wm_standalone() && timeout > STANDALONE_NAP_MS)
@@ -524,10 +551,20 @@ int kui_run_app(const struct kui_app_def *def)
             pointer_event(&r, &ev.input);
             break;
         case WM_EVENT_FOCUS:
+            r.active = ev.on;
             if (!ev.on) {
                 struct kui_event f = { .size = sizeof f, .kind = KUI_EV_FOCUS_LOST,
                                        .time_ms = uptime_ms() };
                 kui_app_event(r.app, &f);
+            }
+            break;
+        case WM_EVENT_VISIBLE:
+            r.visible = ev.on;
+            break;
+        case WM_EVENT_FRAME:
+            if (r.frame_asked) {
+                r.frame_asked = false;
+                r.on_screen = true;
             }
             break;
         case WM_EVENT_RESIZE:

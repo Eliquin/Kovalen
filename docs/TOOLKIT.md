@@ -815,7 +815,13 @@ carries this into apps:
   window stays full screen or may go full screen, every activation goes
   to the dialog, every key reaches it (Alt+F4 closes it), and presses
   outside it do nothing; only the person's own input counts in it (kui
-  KUI_SOURCE_PERSON), and Esc or the X cancel. A running root job can't
+  KUI_SOURCE_PERSON), and Esc or the X cancel. Nothing can be typed in
+  it, and an agent's question can't be allowed, until the window has
+  been in front of the person for a moment (ROOTASK_ARM_MS,
+  ASKING_ARM_MS), counted from the runner's `kui_app_def.shown_msg`
+  (K486): its first frame composed by the desktop (a frame callback),
+  shown and the active window - not from the program's start, which on
+  a loaded machine can be long before. A running root job can't
   be cancelled half way: the window stays until it ends. Settings uses
   it for Install, Uninstall, Add Account and Remove Account when not
   root; a person changes their own password with `SYS_LOGIN
