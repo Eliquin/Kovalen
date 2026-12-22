@@ -140,6 +140,17 @@ kit"). The kernel side is `src/drivers/power/`.
   the copies' own interval, and `power` says how old its counts are. The kernel's
   own `power report` reads the counts directly and stays exact; the
   `power report` program says when its counts are coarse.
+- **The idle states follow the firmware (K258).** On a charger change a
+  laptop's firmware sends Notify 0x81 ("C-states changed") to every
+  processor object; Kovalen then reads the processor's `_CST` again
+  (once for the whole burst), keeps what the processor can do and puts a
+  different table in force from each processor's next sleep (the counts
+  above start again with it). A `_CST` that can't be read, or lists
+  nothing usable, keeps the table in force. Notify 0x80 ("performance
+  capabilities changed") makes Kovalen read `_PPC`, the firmware's limit
+  on the P-states, and log it when it changes: it is not followed, as
+  Kovalen leaves the clock to the processor (HWP, above) and tells the
+  firmware nothing about P-states (PLAN.md K258).
 - **Device activity** (`HWINFO_ENERGY.activity[]`;
   `src/drivers/power/power_activity.h`). Each driver adds one line where
   the work completes:

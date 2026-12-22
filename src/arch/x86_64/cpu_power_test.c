@@ -566,32 +566,180 @@ KTEST(cpupm_boot_options_are_taken_by_a_release_build)
     }
 }
 
-/* The idle tables are read without a lock from two slots: at most two
- * installs a boot (cpu_idle.c), a third is refused and changes nothing. */
-KTEST(cpupm_idle_tables_are_installed_at_most_twice)
+/* The idle tables are read without a lock; an install waits until no
+ * processor is reading (cpu_idle.c, `struct installed`), so tables can be
+ * installed any number of times (K258; the old limit was two). Here
+ * hundreds of installs, two tables in turn, while the other processors
+ * sleep and wake on them all the time: each install is taken, nothing
+ * is refused, and the last table is the one in force. */
+KTEST(cpupm_idle_tables_can_be_installed_again_and_again)
 {
-    uint32_t left = cpu_idle_installs_left();
-    KCHECK(left <= 1);                  /* CPUID's table took one at boot */
     struct idle_table now;
     cpu_idle_table(&now);
+    uint32_t done0, refused0, done1, refused1;
+    cpu_idle_install_counts(&done0, &refused0);
+    KCHECK(done0 >= 1);                 /* CPUID's table at boot */
     if (now.count == 0 || cpu_idle_halt_only()) {
-        /* Nothing can be installed here at all: refused, nothing used. */
         KCHECK(!cpu_idle_install(&now));
-        KCHECK_EQ(cpu_idle_installs_left(), left);
+        cpu_idle_install_counts(&done1, &refused1);
+        KCHECK_EQ(done1, done0);
         return;
     }
-    if (left == 1) {
-        /* No _CST was installed (QEMU): the same table again takes the
-         * second slot - harmless, the counts start over. */
-        KCHECK(cpu_idle_install(&now));
-        KCHECK_EQ(cpu_idle_installs_left(), 0u);
-    }
-    /* Now both slots are used: refused, and the table in force stays. */
     struct idle_table other = now;
     other.count = 1;
-    KCHECK(!cpu_idle_install(&other));
-    KCHECK_EQ(cpu_idle_installs_left(), 0u);
+    struct idle_table empty;
+    memset(&empty, 0, sizeof empty);
+    KCHECK(!cpu_idle_install(&empty));  /* refused: nothing to sleep with */
+    struct idle_table too_long = now;
+    too_long.count = IDLE_STATES_MAX + 1;
+    KCHECK(!cpu_idle_install(&too_long));
+    enum { ROUNDS = 400 };
+    uint32_t taken = 0;
+    for (uint32_t i = 0; i < ROUNDS; i++) {
+        taken += cpu_idle_install(i % 2 == 0 ? &other : &now) ? 1 : 0;
+        if (i % 50 == 0)
+            thread_sleep_ms(1);         /* let the others sleep on it */
+    }
+    KCHECK_EQ(taken, (uint32_t)ROUNDS);
+    cpu_idle_install_counts(&done1, &refused1);
+    KCHECK_EQ(done1 - done0, (uint32_t)ROUNDS);
+    KCHECK_EQ(refused1, refused0);
     struct idle_table after;
     cpu_idle_table(&after);
     KCHECK_EQ(after.count, now.count);
+    KCHECK_EQ(after.states[0].hint, now.states[0].hint);
+    /* And the processors still sleep on it, counted. */
+    struct hwinfo_cpu_power p0, p1;
+    memset(&p0, 0, sizeof p0);
+    cpu_idle_report(&p0);
+    thread_sleep_ms(20);
+    memset(&p1, 0, sizeof p1);
+    cpu_idle_report(&p1);
+    KCHECK(p1.idle_entries > p0.idle_entries);
+}
+
+/* K258: the firmware's Notify 0x81 to a processor makes Kovalen read its
+ * _CST again and put a different one in force; 0x80 reads _PPC. The test
+ * SSDT's \_SB.KCPU stands in for the processor (SETM/SETP change its
+ * _CST/_PPC and notify, as a laptop's firmware does on a charger change).
+ * A broken _CST and one with nothing usable keep the table in force. */
+static bool wait_counts(struct acpi_cstate_counts *c, uint64_t rereads, uint64_t ppc_notices)
+{
+    for (int waited = 0; waited < 3000; waited += 10) {
+        acpi_cstate_counts(c);
+        if (c->rereads >= rereads && c->ppc_notices >= ppc_notices)
+            return true;
+        thread_sleep_ms(10);
+    }
+    acpi_cstate_counts(c);
+    return false;
+}
+
+static bool set_mode(const char *method, uint64_t mode)
+{
+    struct aml_result r;
+    return acpi_aml_evaluate(method, &mode, 1, &r) == 0;
+}
+
+/* KCPU's _CST as Kovalen would use it here. */
+static int expected_table(struct idle_table *t)
+{
+    int n = acpi_cstate_read("\\_SB.KCPU", t, NULL);
+    if (n < 0)
+        return n;
+    struct idle_features f;
+    cpu_idle_features_now(&f);
+    cpu_idle_filter(&f, t);
+    return (int)t->count;
+}
+
+static bool table_is(const struct idle_table *want)
+{
+    struct idle_table now;
+    cpu_idle_table(&now);
+    if (now.count != want->count || now.source != want->source)
+        return false;
+    for (uint32_t i = 0; i < now.count; i++)
+        if (now.states[i].hint != want->states[i].hint ||
+            now.states[i].latency_us != want->states[i].latency_us)
+            return false;
+    return true;
+}
+
+KTEST(cpupm_cst_is_read_again_when_the_firmware_says_so)
+{
+    if (!aml_here()) {
+        KCHECK_EQ(acpi_cstate_test_source("\\_SB.KCPU"), -ENODEV);
+        return;
+    }
+    if (cpu_idle_halt_only())
+        return;                         /* no table is installed then */
+    KCHECK_EQ(acpi_cstate_test_source("\\_SB.NONE"), -ENOENT);
+    struct idle_table before;
+    cpu_idle_table(&before);
+    KCHECK_EQ(acpi_cstate_test_source("\\_SB.KCPU"), 0);
+    struct acpi_cstate_counts c0, c;
+    acpi_cstate_counts(&c0);
+
+    /* On the battery: C1 and C6 (or what of them this processor has). */
+    KCHECK(set_mode("\\_SB.KCPU.SETM", 1));
+    KCHECK(wait_counts(&c, c0.rereads + 1, 0));
+    KCHECK_EQ(c.notices, c0.notices + 1);
+    struct idle_table battery;
+    KCHECK(expected_table(&battery) >= 1);
+    KCHECK(battery.count <= 2);
+    KCHECK(table_is(&battery));
+    KCHECK_EQ(c.installed + c.unchanged, c0.installed + c0.unchanged + 1);
+
+    /* Broken, then nothing usable: counted as failed, the table stays. */
+    KCHECK(set_mode("\\_SB.KCPU.SETM", 2));
+    KCHECK(wait_counts(&c, c0.rereads + 2, 0));
+    KCHECK_EQ(c.failed, c0.failed + 1);
+    KCHECK(table_is(&battery));
+    KCHECK(set_mode("\\_SB.KCPU.SETM", 3));
+    KCHECK(wait_counts(&c, c0.rereads + 3, 0));
+    KCHECK_EQ(c.failed, c0.failed + 2);
+    KCHECK(table_is(&battery));
+
+    /* Back on the charger: the full table again. */
+    KCHECK(set_mode("\\_SB.KCPU.SETM", 0));
+    KCHECK(wait_counts(&c, c0.rereads + 4, 0));
+    struct idle_table charger;
+    KCHECK(expected_table(&charger) >= 1);
+    KCHECK(table_is(&charger));
+
+    /* A burst, as the firmware notifies every processor: each notice is
+     * heard, read at most once each, and the table is right after. */
+    struct acpi_cstate_counts b0;
+    acpi_cstate_counts(&b0);
+    for (int i = 0; i < 6; i++)
+        KCHECK(set_mode("\\_SB.KCPU.SETM", i % 2 == 0 ? 1 : 0));
+    for (int waited = 0; waited < 3000; waited += 10) {
+        acpi_cstate_counts(&c);
+        if (c.notices >= b0.notices + 6 && c.rereads > b0.rereads)
+            break;
+        thread_sleep_ms(10);
+    }
+    thread_sleep_ms(100);               /* the last re-read, if one is queued */
+    acpi_cstate_counts(&c);
+    KCHECK_EQ(c.notices, b0.notices + 6);
+    KCHECK(c.rereads > b0.rereads && c.rereads <= b0.rereads + 6);
+    KCHECK(table_is(&charger));         /* the last mode was 0 */
+
+    /* 0x80: _PPC read and kept, not followed. */
+    KCHECK(set_mode("\\_SB.KCPU.SETP", 2));
+    KCHECK(wait_counts(&c, 0, c0.ppc_notices + 1));
+    KCHECK_EQ(c.ppc, 2);
+    KCHECK(set_mode("\\_SB.KCPU.SETP", 0));
+    KCHECK(wait_counts(&c, 0, c0.ppc_notices + 2));
+    KCHECK_EQ(c.ppc, 0);
+
+    /* Another notice value, or another object: not ours. */
+    KCHECK(!acpi_cstate_notify(NULL, 0x81));
+
+    /* As it was. */
+    KCHECK_EQ(acpi_cstate_test_source(NULL), 0);
+    if (before.count > 0)
+        KCHECK(cpu_idle_install(&before));
+    KCHECK(table_is(&before));
 }
