@@ -349,7 +349,8 @@ void power_meter_read(struct hwinfo_energy *out, bool root)
 
 /* ------------------------------------------------------------ wake-ups -- */
 
-#define COARSE_WAKEUPS(n) ((n) & ~(uint64_t)15)
+_Static_assert(HWINFO_INTERRUPTS_COARSE == 16, "one step for every coarse count");
+#define COARSE_WAKEUPS(n) ((n) & ~(uint64_t)(HWINFO_INTERRUPTS_COARSE - 1))
 
 void power_wakeups_read(struct hwinfo_wakeups *out, uint32_t uid, bool root)
 {
@@ -371,8 +372,21 @@ void power_wakeups_read(struct hwinfo_wakeups *out, uint32_t uid, bool root)
         w->shootdowns = __atomic_load_n(&c->shootdowns, __ATOMIC_RELAXED);
         w->lazy_tlb_flushes = __atomic_load_n(&c->tlb_lazy_flushes, __ATOMIC_RELAXED);
         cpu_idle_cpu_totals(i, &w->idle_sleeps, &slept_ns);
+        /* Anyone but root: rounded down, as HWINFO_INTERRUPTS' counts
+         * (K473, K494; abi/hwinfo.h "WHO MAY"). Exact, an idle processor's
+         * timer interrupts and sleeps step at each key press. */
+        if (!root) {
+            w->timer_interrupts = COARSE_WAKEUPS(w->timer_interrupts);
+            w->resched_ipis = COARSE_WAKEUPS(w->resched_ipis);
+            w->tlb_ipis = COARSE_WAKEUPS(w->tlb_ipis);
+            w->shootdowns = COARSE_WAKEUPS(w->shootdowns);
+            w->lazy_tlb_flushes = COARSE_WAKEUPS(w->lazy_tlb_flushes);
+            w->idle_sleeps = COARSE_WAKEUPS(w->idle_sleeps);
+        }
     }
     out->cpu_count = n;
+    if (!root)
+        out->h.flags |= HWINFO_FLAG_COARSE;
 
     /* The kernel's threads first (names public; counts coarse unless
      * root, as SYS_STATS's CPU times), then the programs'. */

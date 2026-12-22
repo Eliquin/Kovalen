@@ -126,8 +126,15 @@ kit"). The kernel side is `src/drivers/power/`.
   of 16) for anyone but root, as their CPU times are in SYS_STATS. Other
   accounts' threads are only summed. `HWINFO_INTERRUPTS` is coarse the
   same way for anyone but root (K473): every count in steps of 16, so the
-  keyboard's line can't time someone's typing. `power report` reads the
-  kernel's counts directly and stays exact.
+  keyboard's line can't time someone's typing. So are
+  `HWINFO_WAKEUPS.cpus[]`' counts (K494). Each processor's idle part
+  (`HWINFO_INTERRUPTS.cpu_idle[]`: its sleeps, their length, the time its
+  tick was stopped) is a copy read at most once a second for anyone but
+  root, with `idle_sampled_us` saying when (version 4): an idle
+  processor's sleep time grows by the whole sleep at the moment a key
+  press wakes it, so rounding could not hide that moment. The kernel's
+  own `power report` reads the counts directly and stays exact; the
+  `power report` program says when its counts are coarse.
 - **Device activity** (`HWINFO_ENERGY.activity[]`;
   `src/drivers/power/power_activity.h`). Each driver adds one line where
   the work completes:

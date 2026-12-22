@@ -523,7 +523,7 @@ static bool has_finding(const struct snapshot *s, uint8_t severity, const char *
 
 static void test_watchdog(void)
 {
-    /* The layout versions: interrupts may be 1, 2 or 3, nothing else. */
+    /* The layout versions: interrupts may be 1 to 4, nothing else. */
     static struct hwinfo_interrupts irq;
     char why[96];
     memset(&irq, 0, sizeof irq);
@@ -534,19 +534,28 @@ static void test_watchdog(void)
     CHECK(!answer_ok((long)sizeof irq, &irq, sizeof irq, why, sizeof why) &&
           strstr(why, "2") != NULL, "version 2 where only 1 is known: %s", why);
     irq.h.version = 3;
-    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
+    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 4, why, sizeof why),
           "interrupts version 3: %s", why);
     irq.h.version = 4;
-    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
-          "version 4 refused");
+    CHECK(answer_ok_version((long)sizeof irq, &irq, sizeof irq, 4, why, sizeof why),
+          "interrupts version 4: %s", why);
+    irq.h.version = 5;
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 4, why, sizeof why),
+          "version 5 refused");
     irq.h.version = 0;
-    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 3, why, sizeof why),
+    CHECK(!answer_ok_version((long)sizeof irq, &irq, sizeof irq, 4, why, sizeof why),
           "version 0 refused");
+    /* A version 3 kernel: no moment for cpu_idle[]; it reads 0. */
+    memset(&irq, 0xAB, sizeof irq);
+    irq.h.size = HWINFO_INTERRUPTS_V3_SIZE;
+    irq.h.version = 3;
+    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V3_SIZE, &irq, sizeof irq, 4, why, sizeof why) &&
+          irq.idle_sampled_us == 0, "a version 3 answer: %s", why);
     /* An older kernel: version 1, only the first part; the sources read 0. */
     memset(&irq, 0xAB, sizeof irq);
     irq.h.size = HWINFO_INTERRUPTS_V1_SIZE;
     irq.h.version = 1;
-    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V1_SIZE, &irq, sizeof irq, 3, why, sizeof why) &&
+    CHECK(answer_ok_version(HWINFO_INTERRUPTS_V1_SIZE, &irq, sizeof irq, 4, why, sizeof why) &&
           irq.source_count == 0 && irq.source_total == 0, "a version 1 answer: %s", why);
 
     /* Nothing noticed: one OK finding, still healthy. */

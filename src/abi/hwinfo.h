@@ -21,7 +21,9 @@
  *                                                           version 2: per source (every
  *                                                           vector: MSI, MSI-X, legacy);
  *                                                           version 3: each CPU's ticks
- *                                                           and idle sleeps (tickless)
+ *                                                           and idle sleeps (tickless);
+ *                                                           version 4: when those were
+ *                                                           read
  *   HWINFO_SYSTEM       struct hwinfo_system       0        kernel name, clock, TSC sync,
  *                                                           IOMMU, framebuffer, firmware;
  *                                                           version 2: Secure Boot and the
@@ -120,11 +122,13 @@
  * 1 keeps working), and one that asks with the whole structure gets the
  * newest. A program accepts any version from 1 up to the one it knows
  * (and treats fields beyond header.size as absent). So far:
- *   HWINFO_INTERRUPTS  3  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
+ *   HWINFO_INTERRUPTS  4  sources[] appended (HWINFO_INTERRUPTS_V1_SIZE
  *                         bytes or more but less than HWINFO_INTERRUPTS_V2_SIZE:
  *                         1); then cpu_idle[] (tickless idle: each CPU's
- *                         ticks, sleeps and whether its tick is stopped; the
- *                         whole structure: 3)
+ *                         ticks, sleeps and whether its tick is stopped;
+ *                         HWINFO_INTERRUPTS_V3_SIZE: 3); then
+ *                         idle_sampled_us, when cpu_idle[] was read (the
+ *                         whole structure: 4)
  *   HWINFO_SYSTEM      4  version 2: Secure Boot and the boot files' hash
  *                         check appended (HWINFO_SYSTEM_V1_SIZE bytes or
  *                         more: 2 needs HWINFO_SYSTEM_V2_SIZE); version 3:
@@ -181,10 +185,23 @@
  * another account could time someone's typing. Rounded, it steps only
  * at every 16th interrupt, so no two key presses in a row can be timed;
  * rates per second still read right to within 16/s, which is what
- * System Monitor shows. The idle durations (sleep_us,
- * tickless_us) stay exact (PLAN.md K494). Root's answer is exact; the
- * kernel's own `power report` reads the counts directly, at the start and
- * the end of a run.
+ * System Monitor shows. cpu_idle[] (K494) is KEPT for anyone but root:
+ * read at most once every HWINFO_IDLE_KEPT_MS, and the same copy given
+ * until then, with idle_sampled_us saying when it was read. Rounding
+ * would not hide a key press there: an idle processor's sleep_us grows
+ * by the whole sleep at the moment a key press ends it, and its STOPPED
+ * flag clears, so a fast reader saw each press however coarse the step.
+ * A copy a second old tells only how much each processor slept in each
+ * second. Its counts are still rounded as above; its durations (sleep_us,
+ * tickless_us) are exact, as they were when read. Root's answer is exact
+ * and read now; the kernel's own `power report` reads the counts
+ * directly, at the start and the end of a run.
+ *
+ * HWINFO_WAKEUPS' per-processor counts (cpus[]: timer interrupts, IPIs,
+ * shootdowns, lazy flushes, idle sleeps; K494) are rounded down to
+ * HWINFO_INTERRUPTS_COARSE for anyone but root, for the same reason as
+ * HWINFO_INTERRUPTS', and header.flags has HWINFO_FLAG_COARSE (each
+ * thread's counts already carried HWINFO_WAKE_COARSE).
  *
  * Errors: -EINVAL unknown op, size below the header, a non-zero unused
  * argument or index; -EFAULT a bad pointer; -ENODEV no such NVMe disk;
@@ -237,7 +254,8 @@ _Static_assert(sizeof(struct hwinfo_header) == 16, "struct hwinfo_header is ABI"
 #define HWINFO_FLAG_MASKED      (1u << 0)   /* serials/UUIDs left out: not root  */
 #define HWINFO_FLAG_TRUNCATED   (1u << 1)   /* more entries than fit             */
 #define HWINFO_FLAG_COARSE      (1u << 2)   /* counts rounded down (not root):
-                                               HWINFO_INTERRUPTS, "WHO MAY"     */
+                                               HWINFO_INTERRUPTS and
+                                               HWINFO_WAKEUPS, "WHO MAY"       */
 
 #define HWINFO_TEXT             64          /* most strings, with their '\0'     */
 #define HWINFO_CPUS_MAX         64          /* = the kernel's MAX_CPUS           */
@@ -696,15 +714,24 @@ struct hwinfo_interrupts {
     struct hwinfo_irq_source sources[HWINFO_IRQ_SOURCES_MAX];
     /* ---- version 3 ---- */
     struct hwinfo_cpu_idle cpu_idle[HWINFO_CPUS_MAX];
+    /* ---- version 4 ---- */
+    uint64_t idle_sampled_us;               /* uptime cpu_idle[] was read at:
+                                               now for root, up to
+                                               HWINFO_IDLE_KEPT_MS ago for
+                                               anyone else ("WHO MAY")    */
 };
 #define HWINFO_INTERRUPTS_V1_SIZE (16u + 128u + 8u + 8u + 24u * HWINFO_CPUS_MAX)
 #define HWINFO_INTERRUPTS_V2_SIZE (HWINFO_INTERRUPTS_V1_SIZE + 8 + 48 * HWINFO_IRQ_SOURCES_MAX)
+#define HWINFO_INTERRUPTS_V3_SIZE (HWINFO_INTERRUPTS_V2_SIZE + 40 * HWINFO_CPUS_MAX)
+/* Not root: cpu_idle[] is read again at most this often ("WHO MAY"). */
+#define HWINFO_IDLE_KEPT_MS     1000u
 _Static_assert(__builtin_offsetof(struct hwinfo_interrupts, source_count) ==
                HWINFO_INTERRUPTS_V1_SIZE, "struct hwinfo_interrupts version 1 is ABI");
 _Static_assert(__builtin_offsetof(struct hwinfo_interrupts, cpu_idle) ==
                HWINFO_INTERRUPTS_V2_SIZE, "struct hwinfo_interrupts version 2 is ABI");
-_Static_assert(sizeof(struct hwinfo_interrupts) ==
-               HWINFO_INTERRUPTS_V2_SIZE + 40 * HWINFO_CPUS_MAX,
+_Static_assert(__builtin_offsetof(struct hwinfo_interrupts, idle_sampled_us) ==
+               HWINFO_INTERRUPTS_V3_SIZE, "struct hwinfo_interrupts version 3 is ABI");
+_Static_assert(sizeof(struct hwinfo_interrupts) == HWINFO_INTERRUPTS_V3_SIZE + 8,
                "struct hwinfo_interrupts is ABI");
 
 /* ------------------------------------------------------------- watchdog -- */

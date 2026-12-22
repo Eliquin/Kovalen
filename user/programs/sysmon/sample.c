@@ -203,6 +203,14 @@ static bool wd_valid;
 static struct hwinfo_drivers drivers_now;   /* the kernel's drivers       */
 static bool drivers_valid;
 static uint64_t irq_ms, irq_prev_ms;
+/* The cpu_idle[] of the last sample before irq_now's own (K494): for
+ * anyone but root the kernel gives one kept copy for up to a second
+ * (HWINFO_IDLE_KEPT_MS, its moment in idle_sampled_us), so two samples
+ * in a row may carry the same; the average sleep is taken between two
+ * different ones instead of reading "no sleeps" every other time. */
+static struct hwinfo_cpu_idle idle_older[HWINFO_CPUS_MAX];
+static uint32_t idle_older_count;
+static bool idle_older_valid;
 static struct hwinfo_nvme nvme[NVME_MAX];
 static char nvme_why[NVME_MAX][96];
 static uint32_t nvme_count;
@@ -337,9 +345,17 @@ static void read_raw(uint64_t now)
     irq_prev_ms = irq_ms;
     char why[96];
     rc = hwinfo(HWINFO_INTERRUPTS, &irq_now, sizeof irq_now, 0);
-    irq_valid = answer_ok_version(rc, &irq_now, sizeof irq_now, 3, why, sizeof why);
+    irq_valid = answer_ok_version(rc, &irq_now, sizeof irq_now, 4, why, sizeof why);
     if (irq_valid && irq_now.cpu_count > HWINFO_CPUS_MAX)
         irq_now.cpu_count = HWINFO_CPUS_MAX;
+    /* A new kept cpu_idle[] (or a kernel without the moment: every
+     * sample is new): the one before becomes the base. */
+    if (!(irq_valid && irq_prev_valid && irq_now.h.version >= 4 && irq_prev.h.version >= 4 &&
+          irq_now.idle_sampled_us == irq_prev.idle_sampled_us)) {
+        memcpy(idle_older, irq_prev.cpu_idle, sizeof idle_older);
+        idle_older_count = irq_prev.cpu_count;
+        idle_older_valid = irq_prev_valid && irq_prev.h.version >= 3;
+    }
     if (irq_valid && irq_now.h.version < 2)
         irq_now.source_count = irq_now.source_total = 0;   /* an older kernel */
     if (irq_valid && irq_now.source_count > HWINFO_IRQ_SOURCES_MAX)
@@ -1149,7 +1165,8 @@ static void build_watchdog(struct snapshot *s)
 /* Tickless idle (HWINFO_INTERRUPTS version 3): each processor's timer
  * interrupts per second - 1000 and more while it is busy or ticks, a
  * handful while it idles with its tick stopped - and the average idle
- * sleep over all of them since the last sample. */
+ * sleep over all of them since the last different cpu_idle[] (for anyone
+ * but root a kept copy, up to a second old: version 4, K494). */
 static void build_tickless(struct snapshot *s, int g)
 {
     bool have = irq_valid && irq_now.h.version >= 3;
@@ -1163,17 +1180,24 @@ static void build_tickless(struct snapshot *s, int g)
         snprintf(name, sizeof name, "Timer interrupts, CPU %u%s", n->index,
                  (n->flags & HWINFO_CPU_IDLE_TICKLESS) ? "" : " (always ticks)");
         struct sensor *sen = sensor_add(s, g, key, name, UNIT_PER_SECOND);
-        const struct hwinfo_cpu_idle *o = NULL;
+        /* The timer's rate from the live counts (irq_prev's cpus[] line
+         * up with its cpu_idle[]); the sleeps from the last different
+         * cpu_idle[] (idle_older above). */
+        int prev = -1;
         for (uint32_t k = 0; two && k < irq_prev.cpu_count && k < HWINFO_CPUS_MAX; k++)
             if (irq_prev.cpu_idle[k].index == n->index)
-                o = &irq_prev.cpu_idle[k];
-        if (o == NULL) {
+                prev = (int)k;
+        if (prev < 0) {
             sensor_na(sen, "needs two samples");
             continue;
         }
-        sensor_set(sen, rate_per_second(irq_prev.cpus[o - irq_prev.cpu_idle].timer_ticks,
+        sensor_set(sen, rate_per_second(irq_prev.cpus[prev].timer_ticks,
                                         irq_now.cpus[i].timer_ticks, ms));
-        if (n->sleeps >= o->sleeps && n->sleep_us >= o->sleep_us) {
+        const struct hwinfo_cpu_idle *o = NULL;
+        for (uint32_t k = 0; idle_older_valid && k < idle_older_count && k < HWINFO_CPUS_MAX; k++)
+            if (idle_older[k].index == n->index)
+                o = &idle_older[k];
+        if (o != NULL && n->sleeps >= o->sleeps && n->sleep_us >= o->sleep_us) {
             sleeps0 += o->sleeps;
             sleeps1 += n->sleeps;
             us0 += o->sleep_us;
