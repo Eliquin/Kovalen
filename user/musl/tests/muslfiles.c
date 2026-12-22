@@ -4,7 +4,9 @@
  * calls of the file and socket families as a ported Unix program uses
  * them, each checked against what POSIX says. Run with "child" it is the
  * program posix_spawn starts (it reports its environment and standard
- * descriptors and exits 7); with "rename FOLDER" it checks only rename
+ * descriptors and exits 7), with "shellexec" it execle's the shell (K242:
+ * "/bin/sh" is kosh, checked with system, popen, execle and
+ * posix_spawnp); with "rename FOLDER" it checks only rename
  * over existing names, in FOLDER (made and removed; the kernel test runs
  * it on the RAM file system, FAT32 and exFAT). Exits 0 only if everything
  * holds.
@@ -519,6 +521,96 @@ static void check_spawn(const char *self)
 	CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
 }
 
+/* K242: the shell for ported programs - "/bin/sh" is kosh (the layer,
+ * src/kovalen/process.c). system, popen both ways, execle with an
+ * environment, posix_spawnp of "sh" and of a command in /bin. */
+static int read_all(int fd, char *buf, size_t size)
+{
+	size_t got = 0;
+	ssize_t n;
+	while (got < size - 1 && (n = read(fd, buf + got, size - 1 - got)) > 0)
+		got += (size_t)n;
+	buf[got] = 0;
+	return (int)got;
+}
+
+/* Run as "muslfiles shellexec": what execle hands over is the shell's
+ * exit status and output; this process is only its stand-in. */
+static int shell_exec(void)
+{
+	char *env[] = { "VAR=abc", "PATH=/bin", NULL };
+	execle("/bin/sh", "sh", "-c", "echo \"var=$VAR\"; exit 5", (char *)0, env);
+	return 99;                  /* execle failed */
+}
+
+static void check_shell(const char *self)
+{
+	int status = system("exit 3");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+	CHECK(system("echo shell-said-this > " DIR_ "-sh.out") == 0);
+	CHECK(holds(DIR_ "-sh.out", "shell-said-this\n"));
+	unlink(DIR_ "-sh.out");
+	status = system("no-such-program-here");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 127);
+	CHECK(system("echo a && no-such-program-here || exit 6") == (6 << 8));
+
+	char line[64] = { 0 };
+	FILE *f = popen("echo hello", "r");
+	CHECK(f != NULL);
+	if (f) {
+		CHECK(fgets(line, sizeof line, f) != NULL && strcmp(line, "hello\n") == 0);
+		CHECK(pclose(f) == 0);
+	}
+	f = popen("cat > " DIR_ "-sh.cat", "w");
+	CHECK(f != NULL);
+	if (f) {
+		CHECK(fputs("piped in\n", f) >= 0);
+		CHECK(pclose(f) == 0);
+		CHECK(holds(DIR_ "-sh.cat", "piped in\n"));
+		unlink(DIR_ "-sh.cat");
+	}
+
+	/* execle("/bin/sh") with an environment of its own, in a child. */
+	int p[2];
+	CHECK(pipe(p) == 0);
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	posix_spawn_file_actions_addclose(&fa, p[0]);
+	char *argv[] = { (char *)self, "shellexec", NULL };
+	char *envp[] = { "PATH=/bin", NULL };
+	pid_t pid = -1;
+	CHECK(posix_spawn(&pid, self, &fa, NULL, argv, envp) == 0);
+	close(p[1]);
+	char buf[128];
+	read_all(p[0], buf, sizeof buf);
+	close(p[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 5);
+	CHECK(strcmp(buf, "var=abc\n") == 0);
+
+	/* posix_spawnp: "echo" from /bin (libc-test functional/spawn), and
+	 * "sh" along PATH. */
+	CHECK(pipe(p) == 0);
+	posix_spawn_file_actions_t fb;
+	posix_spawn_file_actions_init(&fb);
+	posix_spawn_file_actions_addclose(&fb, p[0]);
+	posix_spawn_file_actions_adddup2(&fb, p[1], 1);
+	posix_spawn_file_actions_addclose(&fb, p[1]);
+	char *echo[] = { "echo", "hello", NULL };
+	CHECK(posix_spawnp(&pid, "echo", &fb, NULL, echo, envp) == 0);
+	close(p[1]);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	read_all(p[0], buf, sizeof buf);
+	close(p[0]);
+	CHECK(strcmp(buf, "hello\n") == 0);
+	posix_spawn_file_actions_destroy(&fb);
+	char *sh[] = { "sh", "-c", "exit 4", NULL };
+	CHECK(posix_spawnp(&pid, "sh", NULL, NULL, sh, envp) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 4);
+	posix_spawn_file_actions_destroy(&fa);
+}
+
 static int child(void)
 {
 	const char *g = getenv("MUSLFILES_GREETING");
@@ -552,6 +644,8 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "child") == 0)
 		return child();
+	if (argc > 1 && strcmp(argv[1], "shellexec") == 0)
+		return shell_exec();
 	if (argc > 2 && strcmp(argv[1], "rename") == 0) {
 		check_rename_over(argv[2]);
 		if (failures == 0)
@@ -564,6 +658,7 @@ int main(int argc, char **argv)
 	check_tcp();
 	check_udp();
 	check_spawn(argv[0]);
+	check_shell(argv[0]);
 	check_misc();
 	if (failures == 0)
 		printf("muslfiles: all checks passed\n");

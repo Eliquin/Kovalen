@@ -142,9 +142,33 @@ static int std_handle(int fd)
 	return PIPE_SPAWN_INHERIT;  /* the console; a socket can't be one */
 }
 
+/*
+ * THE SHELL (K242). musl's system() and popen(), and every ported program
+ * that runs a command line, start "/bin/sh" (execl, posix_spawn,
+ * posix_spawnp("sh"), execvp("sh") along PATH). Kovalen's shell is kosh
+ * (/bin/kosh, G8d): that exact path is started as /bin/kosh instead, with
+ * the arguments as given ("sh -c LINE" is kosh's -c). Nothing else is
+ * renamed, and kosh is started like any program - the same account, the
+ * same spawn checks and permissions: it can do only what the caller can.
+ * kosh's syntax is its own, small one (user/programs/kosh/parse.h): pipes,
+ * redirections, ; && || &, quotes and $NAME - no `[`, `{ }`, loops or
+ * functions (docs/MUSL.md section 4.6).
+ */
+static const char *shell_path(const char *path)
+{
+	static const char sh[] = "/bin/sh";
+	for (int i = 0; i < (int)sizeof sh; i++)
+		if (path[i] != sh[i])
+			return path;
+	return "/bin/kosh";
+}
+
 hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
                        const int *std_fds, const char *cwd, int new_group)
 {
+	if (!path)
+		return -KE_FAULT;
+	path = shell_path(path);
 	long argc = 0;
 	while (argv && argv[argc])
 		argc++;

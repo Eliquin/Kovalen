@@ -736,6 +736,33 @@ and `process/posix_spawn{,p}.c`.
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
 
+### 5.6b The shell: `/bin/sh` is kosh (K242)
+
+musl's `system()` and `popen()` start `/bin/sh -c LINE`, and ported
+programs run command lines the same way (`execl("/bin/sh", ...)`,
+`posix_spawnp("sh")`, `execvp("sh")`). Kovalen's shell is kosh
+(`/bin/kosh`, G8d), and its commands are programs in `/bin` (`echo`,
+`cat`, `ls`, ...). The layer's spawn (`src/kovalen/process.c`,
+`shell_path`) starts the exact path `/bin/sh` as `/bin/kosh`, with the
+arguments as given (kosh takes `-c LINE`); nothing else is renamed, and
+no `/bin/sh` file exists. kosh is started like any other program: the
+same account, the same spawn checks, the same permissions - a ported
+program gets no more through it than it has itself.
+
+What a command line may hold is kosh's own small syntax
+(`user/programs/kosh/parse.h`, owner's decision of 21 December 2026):
+pipes, `<` `>` `>>`, `;` `&&` `||` `&`, quotes, `$NAME` and `$?`, `exit N`.
+There is no `[`/`test`, no `{ ...; }` groups, no `read`, loops, functions
+or globbing: a line written for a POSIX sh that uses them fails (kosh
+says which word it could not run, exit code 127). libc-test's
+`functional/spawn` now passes; `functional/popen` (`read a ; test ... &&
+kill -USR1`) and `regression/execle-env` (`[ ... ] || { ...; }`) still
+fail for that reason (`user/musl/libc-test/expected-failures.txt`).
+`muslfiles` checks `system` (exit codes, redirection, a missing program:
+127), `popen` both ways, `execle("/bin/sh")` with its own environment,
+and `posix_spawnp` of `echo` and of `sh` (KTEST
+`musl_files_pipes_sockets_and_spawn_work`).
+
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
 Kovalen's errors carry Linux's numbers (section 5.1), but not every
@@ -1147,7 +1174,7 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
 * Crash resilience: a musl program that faults takes down only itself
   (section 8).
 * Decided won't-dos (owner, Phase 2 review): `fork`/`vfork` (K240) and
-  System V IPC (K243). The shell stays a later plan item (K242).
+  System V IPC (K243). The shell: `/bin/sh` is kosh (K242, section 5.6b).
 
 ## 8. Tests
 
@@ -1717,7 +1744,8 @@ and `pwrite` are positional now); signals: `sigqueue`'s value, `sigtimedwait`, `
 the console seen in slices by `poll` when mixed with handles (K239); no fork, process groups or sessions,
 `execve` changes the pid, no affinity (K240); timers follow the monotonic
 clock, so a step of the wall clock is not followed, and CPU-time timers are
-EINVAL (K241; overruns are counted now); no shell or Unix tools (K242); no
+EINVAL (K241; overruns are counted now); `/bin/sh` is kosh with its own
+small syntax, no POSIX sh grammar (K242, section 5.6b); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
 Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 

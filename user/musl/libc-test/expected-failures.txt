@@ -12,10 +12,10 @@ regression/fflush-exit           fork: ENOSYS
 regression/pthread_exit-dtor     fork: ENOSYS
 regression/raise-race            fork: ENOSYS (it retries until the 10 s timeout)
 
-# No shell or Unix tools on the system yet: /bin/sh, echo (K242).
-functional/popen                 popen runs /bin/sh -c
-functional/spawn                 posix_spawnp("echo"): no echo program
-regression/execle-env            execle("/bin/sh"): no /bin/sh
+# /bin/sh is kosh (K242, docs/MUSL.md 5.6b), whose small syntax has no
+# `read`, `test`, `[` or `{ ...; }` groups: these lines need a POSIX sh.
+functional/popen                 "read a ; test ... && kill -USR1": no read, test
+regression/execle-env            "[ ... ] || { ...; }": no [ or { } in kosh
 
 # No System V IPC: a decided won't-do (K243).
 functional/ipc_msg               msgget: ENOSYS
