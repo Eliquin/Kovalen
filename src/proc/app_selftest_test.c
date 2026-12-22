@@ -37,6 +37,7 @@
 #include "lib/kprintf.h"
 #include "lib/format.h"
 #include "lib/string.h"
+#include "lib/path_join.h"
 #include "test/ktest.h"
 #include "test/app_install.h"
 #include "net/netaccess.h"
@@ -379,37 +380,151 @@ static bool test_package(const char *path)
     return ok;
 }
 
-/* Every package on the test disk through test_package: how many failed,
- * -1 when there are none (TEST_KAPPS). */
-static int test_every_package(void)
+/* At most this many packages are tested in one run. Kovalen-apps has about
+ * a dozen today; 64 leaves room and keeps the path list at 16 KiB (heap,
+ * one run at a time). A disk with more fails the test, loudly - never a
+ * package passed over without a word (it once stopped at 8 and said
+ * nothing about the rest). Raise it when the apps outgrow it. */
+#define PACKAGES_MAX    64
+
+/* What test_every_package found and did. */
+struct package_run {
+    bool listed;            /* the packages folder was there and read whole */
+    int  count;             /* packages tested                               */
+    int  failed;            /* of those, failed                              */
+    int  untested;          /* packages found but NOT tested: beyond
+                             * PACKAGES_MAX, or a path too long to build     */
+};
+
+/* The packages (*.kapp, not folders) in `folder` into paths (room for
+ * `max`): how many were put there, or a negative error when the folder
+ * cannot be opened. The whole folder is read, so every package is counted:
+ * those beyond `max`, or whose path does not fit, go into *untested with
+ * a line in the log each. A folder that cannot be read to its end is an
+ * error, as is one that cannot be opened. */
+static int list_packages(const char *folder, char (*paths)[FILE_PATH_MAX], int max,
+                         int *untested)
 {
+    *untested = 0;
     struct vfs_file *dir;
-    if (vfs_open(KTEST_APPS_DIR, FILE_READ | FILE_DIRECTORY, &dir) < 0) {
-        kprintf("app selftest: no packages (TEST_KAPPS): nothing to test\n");
-        return -1;
-    }
-    static char paths[8][FILE_PATH_MAX];
-    size_t count = 0;
+    int err = vfs_open(folder, FILE_READ | FILE_DIRECTORY, &dir);
+    if (err < 0)
+        return err;
+    int count = 0, more;
     struct file_entry entry;
-    while (count < 8 && vfs_readdir(dir, &entry) == 1) {
+    while ((more = vfs_readdir(dir, &entry)) == 1) {
         size_t n = strlen(entry.name);
-        if (entry.type != FILE_TYPE_DIR && n > 5 && strcmp(entry.name + n - 5, ".kapp") == 0)
-            ksnprintf(paths[count++], FILE_PATH_MAX, KTEST_APPS_DIR "/%s", entry.name);
+        if (entry.type == FILE_TYPE_DIR || n <= 5 || strcmp(entry.name + n - 5, ".kapp") != 0)
+            continue;
+        if (count >= max) {
+            kprintf("app selftest: NOT TESTED: %s (more than %d packages; raise "
+                    "PACKAGES_MAX)\n", entry.name, max);
+            (*untested)++;
+        } else if (path_join(paths[count], FILE_PATH_MAX, "%s/%s", folder, entry.name) != 0) {
+            kprintf("app selftest: NOT TESTED: %s (its path is too long)\n", entry.name);
+            (*untested)++;
+        } else {
+            count++;
+        }
     }
     vfs_close(dir);
-    int failed = 0;
-    for (size_t i = 0; i < count; i++)
+    return more < 0 ? more : count;
+}
+
+/* Every package on the test disk through test_package. run->listed is
+ * false when there are none (TEST_KAPPS) - nothing to do, not a failure.
+ * A folder that cannot be read to its end, or memory for the list that
+ * cannot be had, counts as a failed run (failed > 0). */
+static void test_every_package(struct package_run *run)
+{
+    *run = (struct package_run){ 0 };
+    struct file_info info;
+    if (vfs_stat(KTEST_APPS_DIR, &info) != 0) {
+        kprintf("app selftest: no packages (TEST_KAPPS): nothing to test\n");
+        return;
+    }
+    run->listed = true;
+    char (*paths)[FILE_PATH_MAX] = kmalloc(PACKAGES_MAX * sizeof *paths);
+    if (!paths) {
+        kprintf("app selftest: FAILED: no memory for the list of packages\n");
+        run->failed = 1;
+        return;
+    }
+    int count = list_packages(KTEST_APPS_DIR, paths, PACKAGES_MAX, &run->untested);
+    if (count < 0) {
+        kprintf("app selftest: FAILED: reading " KTEST_APPS_DIR ": error %d\n", count);
+        kfree(paths);
+        run->failed = 1;
+        return;
+    }
+    for (int i = 0; i < count; i++)
         if (!test_package(paths[i]))
-            failed++;
-    kprintf("app selftest: %d of %d package%s passed\n", (int)count - failed, (int)count,
+            run->failed++;
+    kfree(paths);
+    run->count = count;
+    kprintf("app selftest: %d of %d package%s passed", count - run->failed, count,
             count == 1 ? "" : "s");
-    return failed;
+    if (run->untested > 0)
+        kprintf("; %d MORE NOT TESTED", run->untested);
+    kprintf("\n");
+}
+
+/* The run's verdict as a test: every package found was tested and passed. */
+static void check_package_run(struct ktest_context *ktest_ctx, const struct package_run *run)
+{
+    if (run->untested > 0) {
+        ktest_fail(ktest_ctx, __FILE__, __LINE__,
+                   "%d package(s) in " KTEST_APPS_DIR " not tested (limit %d, or a path "
+                   "too long): raise PACKAGES_MAX in app_selftest_test.c",
+                   run->untested, PACKAGES_MAX);
+        return;
+    }
+    KCHECK_EQ(run->failed, 0);
 }
 
 KTEST(app_packages_install_selftest_and_uninstall)
 {
-    int failed = test_every_package();
-    KCHECK(failed <= 0);
+    struct package_run run;
+    test_every_package(&run);
+    check_package_run(ktest_ctx, &run);
+}
+
+/* The runner's own listing: packages past the limit are counted as not
+ * tested, never passed over (it once stopped at 8 without a word); folders
+ * and other files are not packages. A folder of its own in /tmp, with a
+ * limit of 2 and three packages. */
+#define LIST_DIR "/tmp/app-selftest-list"
+KTEST(app_runner_counts_the_packages_it_cannot_test)
+{
+    static const char *const files[] = { "a.kapp", "b.kapp", "c.kapp", "notes.txt", ".kapp" };
+    char path[FILE_PATH_MAX];
+    KCHECK_EQ(vfs_mkdir(LIST_DIR), 0);
+    KCHECK_EQ(vfs_mkdir(LIST_DIR "/folder.kapp"), 0);
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        struct vfs_file *f;
+        KCHECK_EQ(path_join(path, sizeof path, LIST_DIR "/%s", files[i]), 0);
+        KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &f), 0);
+        vfs_close(f);
+    }
+    char paths[3][FILE_PATH_MAX];          /* 768 bytes: on the test's stack */
+    int untested = -1;
+    int count = list_packages(LIST_DIR, paths, 2, &untested);
+    int all_untested = -1;
+    int all = list_packages(LIST_DIR, paths, 2 + 1, &all_untested);
+    int none_untested = -1;
+    int missing = list_packages(LIST_DIR "/none", paths, 2, &none_untested);
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        KCHECK_EQ(path_join(path, sizeof path, LIST_DIR "/%s", files[i]), 0);
+        KCHECK_EQ(vfs_unlink(path), 0);
+    }
+    KCHECK_EQ(vfs_rmdir(LIST_DIR "/folder.kapp"), 0);
+    KCHECK_EQ(vfs_rmdir(LIST_DIR), 0);
+    KCHECK_EQ(count, 2);
+    KCHECK_EQ(untested, 1);                 /* the third package: counted   */
+    KCHECK_EQ(all, 3);                      /* room for all: all listed     */
+    KCHECK_EQ(all_untested, 0);
+    KCHECK(missing < 0);                    /* no folder: an error          */
+    KCHECK(strncmp(paths[0], LIST_DIR "/", sizeof LIST_DIR) == 0);
 }
 
 /* Offline first (docs/AI.md P5; G7): with the network switched off
@@ -418,7 +533,8 @@ KTEST(app_packages_install_selftest_and_uninstall)
 KTEST(app_packages_and_the_desktop_work_with_the_network_off)
 {
     KCHECK_EQ(netaccess_set_off(true), 0);
-    int failed = test_every_package();
+    struct package_run run;
+    test_every_package(&run);
     KCHECK_EQ(netaccess_set_off(false), 0);
-    KCHECK(failed <= 0);
+    check_package_run(ktest_ctx, &run);
 }
