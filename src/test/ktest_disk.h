@@ -2,10 +2,12 @@
  * ktest_disk.h - disks for the kernel tests: exFAT volumes made by hand,
  * and power cuts.
  *
- * EXFAT. Kovalen doesn't format exFAT, so the tests make their volumes
- * themselves, on RAM disks: a boot region with its checksum, a FAT, the
- * allocation bitmap, an upcase table and a root directory - what
- * mkfs.exfat writes, small (fs/exfat_test.c, proc/safe_save_test.c).
+ * EXFAT. The tests make their volumes themselves, on RAM disks: a boot
+ * region with its checksum, a FAT, the allocation bitmap, an upcase table
+ * and a root directory - what mkfs.exfat writes, small, with a layout the
+ * tests know (fs/exfat_test.c, proc/safe_save_test.c). It is kept apart
+ * from Kovalen's own formatter (fs/exfat_format.c, K492) on purpose: a
+ * mistake in that one can't hide in volumes made by itself.
  *
  * POWER CUTS. powercut_attach wraps a disk's driver so that its writes
  * can be made to stop, silently, after a budget of sectors - the power

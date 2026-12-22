@@ -1032,6 +1032,19 @@ int page_cache_sync(struct page_cache *pc)
     return result;
 }
 
+/* For the tests (K451): called by page_cache_sync_all with the number of
+ * caches of sync_hook_fs it holds, after it took them and before it syncs
+ * any. Set while no sync runs the hook (the test's syncer is its own). */
+static page_cache_sync_hook sync_all_hook;
+static const struct filesystem *sync_hook_fs;
+
+void page_cache_set_sync_all_hook_for_tests(page_cache_sync_hook hook,
+                                            const struct filesystem *fs)
+{
+    __atomic_store_n(&sync_hook_fs, fs, __ATOMIC_RELEASE);
+    __atomic_store_n(&sync_all_hook, hook, __ATOMIC_RELEASE);
+}
+
 int page_cache_sync_all(void)
 {
     /* Hold a reference to every cache (under the registry lock), then
@@ -1058,6 +1071,16 @@ int page_cache_sync_all(void)
     mutex_unlock(&registry_lock);
     if (count > 0 && all == NULL)
         return -ENOMEM;
+    /* (A test may hold us here: every cache taken stays busy until we go
+     * on - the window an unmount must answer -EBUSY in.) */
+    page_cache_sync_hook hook = __atomic_load_n(&sync_all_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL) {
+        const struct filesystem *watched = __atomic_load_n(&sync_hook_fs, __ATOMIC_ACQUIRE);
+        size_t of_fs = 0;
+        for (size_t i = 0; i < taken; i++)
+            of_fs += all[i]->fs == watched;
+        hook(of_fs);
+    }
     int result = 0;
     for (size_t i = 0; i < taken; i++) {
         if (page_cache_sync(all[i]) < 0)

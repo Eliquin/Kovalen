@@ -13,7 +13,10 @@
  *      ("30 ms should do") is a guess that fails on a busy machine.
  *      Instead we wait until the number of thread descriptors is back to
  *      where it was (sched_thread_descriptors): then every thread the work
- *      caused is completely gone, stack and all.
+ *      caused is completely gone, stack and all. Background work that
+ *      outlives the test that started it is waited for in each snapshot
+ *      too: the firewall saving a rule, and the sound of a program that
+ *      has ended fading out before its stream is freed (K510).
  *   2. Caches that keep free memory on purpose. The kernel heap keeps one
  *      empty slab per size class for quick reuse; whether one is cached at
  *      the moment of measuring depends on the order of the last frees.

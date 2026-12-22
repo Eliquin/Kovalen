@@ -9,8 +9,8 @@
  *                                    a partition in the first free space
  *                                    that fits (formatted FAT32 unless raw)
  *   disk delete PART                 delete a partition ("usb0p2")
- *   disk format PART [fat32|ext4] [LABEL]
- *                                    erase it, a new FAT32 (or ext4) volume
+ *   disk format PART [fat32|exfat|ext4] [LABEL]
+ *                                    erase it, a new FAT32 (or exFAT, ext4) volume
  *   disk merge PART NEXT             NEXT is deleted, PART grows into it
  *   disk resize PART SIZE            grow or shrink a FAT32 partition, grow
  *                                    an ext4 one
@@ -54,7 +54,7 @@
 static struct command c = {
     .name = "disk",
     .usage = "disk list | show DISK | jobs | cancel [JOB] | new-table DISK gpt|mbr | "
-             "create DISK SIZE|all [fat32|raw] [LABEL] | delete PART | format PART [fat32|ext4] [LABEL] | "
+             "create DISK SIZE|all [fat32|raw] [LABEL] | delete PART | format PART [fat32|exfat|ext4] [LABEL] | "
              "merge PART NEXT | resize PART SIZE | grow PART | label|name|type PART TEXT | "
              "check PART [repair] | repair DISK | retry DISK | discard DISK",
     .about = "Lists the disks and changes their partitions, as the Disks app does. Changes\n"
@@ -929,16 +929,20 @@ static void do_delete(const char *word)
  * after PART names one; else that word is the label (FAT32). */
 static void do_format(const char *word, const char *kind, const char *label)
 {
-    bool ext4 = false;
-    if (kind != NULL && same_word(kind, "exfat")) {
-        fail("Kovalen can't make exFAT volumes; format it fat32 or ext4");
-        return;
-    }
-    if (kind != NULL && (same_word(kind, "ext4") || same_word(kind, "fat32"))) {
-        ext4 = same_word(kind, "ext4");
+    uint32_t flags = 0;
+    const char *kind_name = "FAT32";
+    if (kind != NULL && (same_word(kind, "ext4") || same_word(kind, "fat32") ||
+                         same_word(kind, "exfat"))) {
+        if (same_word(kind, "ext4")) {
+            flags = DISK_REQ_EXT4;
+            kind_name = "ext4";
+        } else if (same_word(kind, "exfat")) {
+            flags = DISK_REQ_EXFAT;
+            kind_name = "exFAT";
+        }
     } else if (kind != NULL) {
         if (label != NULL) {
-            fail("'%s' isn't a kind of volume; say fat32 or ext4", kind);
+            fail("'%s' isn't a kind of volume; say fat32, exfat or ext4", kind);
             return;
         }
         label = kind;                       /* 'disk format usb0p1 PHOTOS' */
@@ -957,11 +961,11 @@ static void do_format(const char *word, const char *kind, const char *label)
         return;
     }
     strlcpy(r.label, chosen, sizeof r.label);
-    r.flags |= DISK_REQ_MOUNT | (ext4 ? DISK_REQ_EXT4 : 0);
+    r.flags |= DISK_REQ_MOUNT | flags;
     char what[160];
     part_words(p, what, sizeof what);
     say("Everything on %s will be erased; it becomes an empty %s volume \"%s\".\n",
-            what, ext4 ? "ext4" : "FAT32", r.label);
+            what, kind_name, r.label);
     unmount_first(l, p, &r);
     if (confirmed(l, p, &r))
         start(&r);

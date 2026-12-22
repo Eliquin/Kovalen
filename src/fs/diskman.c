@@ -635,7 +635,8 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
         return refuse(reply, reply_size, -EPERM, "Only root can change disks.");
     const uint32_t known = DISK_REQ_FORMAT | DISK_REQ_MOUNT | DISK_REQ_REPAIR |
                            DISK_REQ_UNMOUNT_FIRST | DISK_REQ_SET_NAME | DISK_REQ_SET_TYPE |
-                           DISK_REQ_SET_LABEL | DISK_REQ_UNMOUNT_BOOT_ONLY | DISK_REQ_EXT4;
+                           DISK_REQ_SET_LABEL | DISK_REQ_UNMOUNT_BOOT_ONLY | DISK_REQ_EXT4 |
+                           DISK_REQ_EXFAT;
     if (req->op < DISK_OP_NEW_TABLE || req->op > DISK_OP_DISCARD_WRITES ||
         (req->flags & ~known))
         return refuse(reply, reply_size, -EINVAL, "Unknown operation.");
@@ -658,6 +659,10 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
         return refuse(reply, reply_size, -EINVAL, "Merging needs two different partitions.");
     if ((req->flags & DISK_REQ_EXT4) && req->op != DISK_OP_FORMAT)
         return refuse(reply, reply_size, -EINVAL, "Only a format makes an ext4 volume.");
+    if ((req->flags & DISK_REQ_EXFAT) && req->op != DISK_OP_FORMAT)
+        return refuse(reply, reply_size, -EINVAL, "Only a format makes an exFAT volume.");
+    if ((req->flags & DISK_REQ_EXT4) && (req->flags & DISK_REQ_EXFAT))
+        return refuse(reply, reply_size, -EINVAL, "A format makes ext4 or exFAT, not both.");
     if (req->op == DISK_OP_DISCARD_WRITES && strcmp(req->confirm, req->disk) != 0)
         return refuse(reply, reply_size, -EINVAL,
                       "Discarding unwritten data needs the disk's name typed to confirm.");
@@ -1298,16 +1303,21 @@ static int op_format(struct run *r)
     if (err == 0)
         err = check_expected(r, e, dev);
     bool ext4 = r->rq->flags & DISK_REQ_EXT4;
+    bool exfat = r->rq->flags & DISK_REQ_EXFAT;
     if (err == 0 && !label_ok(r->rq->label)) {
         say(r, "A %s label has up to 11 letters, digits, spaces or $%%'-_@~`!(){}^#&.",
-            ext4 ? "volume" : "FAT32");
+            ext4 || exfat ? "volume" : "FAT32");
         err = -EINVAL;
     }
     if (err == 0 && ext4 && dev->sectors < 4u * 2048u) {
         say(r, "%s is too small for ext4 (it needs at least 4 MiB).", dev->name);
         err = -ENOSPC;
     }
-    if (err == 0 && !ext4 && fat_format_fits(dev->sectors) < 0) {
+    if (err == 0 && exfat && exfat_format_fits(dev->sectors) < 0) {
+        say(r, "%s is too small for exFAT (it needs at least 1 MiB).", dev->name);
+        err = -ENOSPC;
+    }
+    if (err == 0 && !ext4 && !exfat && fat_format_fits(dev->sectors) < 0) {
         say(r, "%s is too small for FAT32 (it needs at least 33 MiB).", dev->name);
         err = -ENOSPC;
     }
@@ -1349,6 +1359,20 @@ static int op_format(struct run *r)
         return 0;
     }
     struct fat_progress progress = { fat_report, NULL, r };
+    if (exfat) {
+        err = exfat_format(dev, r->rq->label, &progress);
+        if (err < 0) {
+            say(r, "Formatting %s failed: %s. What was on it may be partly erased; format it "
+                "again.", name, error_name(err));
+            return err;
+        }
+        say(r, "%s was formatted exFAT%s%s%s.", name, r->rq->label[0] ? " as \"" : "",
+            r->rq->label, r->rq->label[0] ? "\"" : "");
+        if (e != NULL && r->t->kind == PT_MBR && e->mbr_type != DISK_MBR_NTFS_EXFAT)
+            say(r, "%s was formatted exFAT. Its partition type still says something else; "
+                "change the type to exfat for other systems to see it.", name);
+        return 0;
+    }
     err = fat_format_ex(dev, r->rq->label, grow_limit, &progress);
     if (err < 0) {
         say(r, "Formatting %s failed: %s. What was on it may be partly erased; format it "
