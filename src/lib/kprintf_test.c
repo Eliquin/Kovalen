@@ -1,10 +1,12 @@
 /*
  * kprintf_test.c - tests for the formatting engine (via ksnprintf, which
- * uses exactly the same code as kprintf).
+ * uses exactly the same code as kprintf), and for kprintf_capture (K443).
  */
 #include <stdint.h>
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
 #include "test/ktest.h"
 
 /*
@@ -150,4 +152,175 @@ KTEST(format_widths_are_capped)
     KCHECK_EQ(n, 4096);
     n = ksnprintf(buf, sizeof buf, "%.99999999999d", 1);
     KCHECK_EQ(n, 4096);
+}
+
+/* ------------------------------------------------ kprintf_capture (K443) -- */
+
+/*
+ * Before K443 the capture was plain shared variables: a second thread
+ * starting (or stopping) a capture took over the first one's buffer and
+ * count while it was printing. Here helper threads, spread over the CPUs,
+ * start, print into and stop captures as fast as they can, and try to
+ * stop captures that aren't theirs, while this thread does the same with
+ * text it checks to the byte. Each capture must hold exactly its owner's
+ * text, NUL-terminated, never past its buffer (a canary after it), and
+ * the state must end free.
+ */
+#define CAPTURE_HELPERS     4
+#define CAPTURE_ROUNDS      3000
+#define CAPTURE_MAIN_ROUNDS 200
+#define CAPTURE_CANARY      0x5A
+
+struct capture_helper {
+    unsigned index;
+    char     text[32];
+    char     canary[16];            /* must stay CAPTURE_CANARY */
+    uint64_t won, refused, bad;
+};
+
+static bool canary_intact(const char *canary, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        if ((uint8_t)canary[i] != CAPTURE_CANARY)
+            return false;
+    return true;
+}
+
+static int capture_helper(void *argument)
+{
+    struct capture_helper *h = argument;
+    char expected[32];
+    ksnprintf(expected, sizeof expected, "k443 helper %u\n", h->index);
+    for (int round = 0; round < CAPTURE_ROUNDS; round++) {
+        if (round % 16 == 0)
+            thread_yield();             /* interleave on one CPU too */
+        if (!kprintf_capture(h->text, sizeof h->text)) {
+            h->refused++;
+            /* Refused: our buffer is empty, and the owner's capture may
+             * not be stopped by us. */
+            if (h->text[0] != '\0' || kprintf_capture(NULL, 0))
+                h->bad++;
+            continue;
+        }
+        h->won++;
+        bool print = h->won % 64 == 1;  /* keep the serial log short */
+        if (print)
+            kprintf("k443 helper %u\n", h->index);
+        if (!kprintf_capture(NULL, 0))
+            h->bad++;
+        if (strcmp(h->text, print ? expected : "") != 0)
+            h->bad++;
+        if (!canary_intact(h->canary, sizeof h->canary))
+            h->bad++;
+    }
+    return 0;
+}
+
+/* Starts a capture and ends without stopping it. */
+static char left_behind[32];
+static int capture_and_end(void *argument)
+{
+    (void)argument;
+    return kprintf_capture(left_behind, sizeof left_behind) ? 0 : 1;
+}
+
+KTEST(kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it)
+{
+    static struct capture_helper helpers[CAPTURE_HELPERS];
+    struct thread *threads[CAPTURE_HELPERS];
+    for (unsigned i = 0; i < CAPTURE_HELPERS; i++) {
+        memset(&helpers[i], 0, sizeof helpers[i]);
+        helpers[i].index = i;
+        memset(helpers[i].canary, CAPTURE_CANARY, sizeof helpers[i].canary);
+        threads[i] = thread_create("k443 capture", capture_helper, &helpers[i]);
+    }
+
+    /* This thread: its own text, exactly, every time it wins. */
+    static char text[48];
+    char expected[48];
+    uint64_t main_bad = 0, main_starved = 0, main_won = 0;
+    for (int round = 0; round < CAPTURE_MAIN_ROUNDS; round++) {
+        uint64_t give_up = timer_uptime_ms() + 5000;
+        bool mine;
+        while (!(mine = kprintf_capture(text, sizeof text)) && timer_uptime_ms() < give_up) {
+            if (text[0] != '\0')
+                main_bad++;
+            thread_yield();
+        }
+        if (!mine) {
+            main_starved++;
+            continue;
+        }
+        main_won++;
+        kprintf("k443 main %d\n", round);
+        if (!kprintf_capture(NULL, 0))
+            main_bad++;
+        ksnprintf(expected, sizeof expected, "k443 main %d\n", round);
+        if (strcmp(text, expected) != 0)
+            main_bad++;
+    }
+
+    uint64_t won = 0, refused = 0, bad = 0;
+    bool all_started = true;
+    for (unsigned i = 0; i < CAPTURE_HELPERS; i++) {
+        if (threads[i] == NULL) {
+            all_started = false;
+            continue;
+        }
+        thread_join(threads[i]);
+        won += helpers[i].won;
+        refused += helpers[i].refused;
+        bad += helpers[i].bad;
+    }
+    kprintf("  kprintf_capture race: helpers won %lu, refused %lu; main won %lu\n",
+            won, refused, main_won);
+    KCHECK(all_started);
+    KCHECK_EQ(main_bad, 0);
+    KCHECK_EQ(main_starved, 0);
+    KCHECK_EQ(bad, 0);
+    KCHECK_EQ(won + refused, (uint64_t)CAPTURE_HELPERS * CAPTURE_ROUNDS);
+    KCHECK(won > 0);
+
+    /* The state ends free: nobody's capture to stop, and a new one works. */
+    KCHECK(!kprintf_capture(NULL, 0));
+    KCHECK(kprintf_capture(text, sizeof text));
+    KCHECK(kprintf_capture(NULL, 0));
+}
+
+KTEST(kprintf_capture_stays_inside_its_buffer_and_ends_with_its_thread)
+{
+    /* What doesn't fit is left out; the text stays NUL-terminated and the
+     * bytes after the buffer are untouched. */
+    static struct {
+        char text[8];
+        char canary[16];
+    } small;
+    memset(small.canary, CAPTURE_CANARY, sizeof small.canary);
+    KCHECK(kprintf_capture(small.text, sizeof small.text));
+    kprintf("0123456789abcdef\n");
+    KCHECK(kprintf_capture(NULL, 0));
+    KCHECK_STR_EQ(small.text, "0123456");
+    KCHECK(canary_intact(small.canary, sizeof small.canary));
+
+    /* Starting again moves the owner's capture to the new buffer. */
+    static char first[32], second[32];
+    KCHECK(kprintf_capture(first, sizeof first));
+    kprintf("one\n");
+    KCHECK(kprintf_capture(second, sizeof second));
+    kprintf("two\n");
+    KCHECK(kprintf_capture(NULL, 0));
+    KCHECK_STR_EQ(first, "one\n");
+    KCHECK_STR_EQ(second, "two\n");
+
+    /* A thread that ends while capturing frees the capture: its buffer is
+     * not written again, and the next start is not refused. */
+    struct thread *t = thread_create("k443 leaver", capture_and_end, NULL);
+    KCHECK(t != NULL);
+    KCHECK_EQ(thread_join(t), 0);
+    static char after[32];
+    KCHECK(kprintf_capture(after, sizeof after));
+    kprintf("after\n");
+    KCHECK(kprintf_capture(NULL, 0));
+    KCHECK_STR_EQ(after, "after\n");
+    KCHECK_STR_EQ(left_behind, "");
 }

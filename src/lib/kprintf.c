@@ -255,47 +255,138 @@ static struct terminal *redirected(void)
 
 /* ---------------------------------------- capture (kprintf_capture) -- */
 
+/*
+ * K443 (G8c): the capture used to be four plain variables that any thread
+ * could overwrite while kprintf, on every CPU, read them. A second capture
+ * started meanwhile took the first one's place (its buffer, its count),
+ * and the first thread then wrote at the second one's offsets.
+ *
+ * Now ONE word decides who captures: capture_owner, the capturing
+ * thread's id (thread ids are never reused, so a thread that ended can
+ * never be mistaken for a new one; 0 means free; idle threads, whose id
+ * is 0, cannot capture). It is claimed with a compare-and-swap, so of two
+ * threads starting at once exactly one wins and the other is refused.
+ * Everything else (`capture`) is read and written ONLY by the owner thread
+ * itself, in its own kprintf calls: other CPUs look at capture_owner and,
+ * finding it is not them, never touch the rest. That is why no lock is
+ * needed, and why kprintf on other CPUs, in interrupt handlers (which
+ * never capture) and in an NMI pays one relaxed load and nothing else.
+ * Claiming with acquire and freeing with release orders the owner's own
+ * writes to `capture` against the next owner's, on whatever CPU it runs.
+ */
+static uint64_t capture_owner;      /* atomic: the owner's thread id; 0: free */
 static struct {
-    struct thread *thread;      /* whose text is kept; NULL: nobody's */
-    char          *text;
-    size_t         size, used;
-} capture;
+    char   *text;
+    size_t  size, used;
+    bool    writing;                /* re-entry guard, see capture_vformat */
+} capture;                          /* the owner's alone */
 
-void kprintf_capture(char *text, size_t size)
+static uint64_t current_thread_id(void)
 {
-    capture.thread = NULL;
+    struct thread *self = thread_current();
+    return self != NULL ? self->id : 0;
+}
+
+bool kprintf_capture(char *text, size_t size)
+{
+    KASSERT(!in_interrupt());
+    uint64_t me = current_thread_id();
+    bool start = text != NULL && size > 0;
+    if (start)
+        text[0] = '\0';         /* a refused start leaves it empty, too */
+    if (me == 0)
+        return false;           /* an idle thread or before the scheduler */
+
+    if (!start) {
+        /* Stop: only the owner may; anyone else's capture is left alone. */
+        if (__atomic_load_n(&capture_owner, __ATOMIC_RELAXED) != me)
+            return false;
+        capture.text = NULL;
+        capture.size = capture.used = 0;
+        __atomic_store_n(&capture_owner, 0, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&capture_owner, &expected, me, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) &&
+        expected != me)
+        return false;           /* another thread is capturing */
+    /* Ours (newly, or again: a new buffer replaces the old one). */
     capture.text = text;
     capture.size = size;
     capture.used = 0;
-    if (text != NULL && size > 0) {
-        text[0] = '\0';
-        capture.thread = thread_current();
-    }
+    capture.writing = false;
+    return true;
 }
 
+void kprintf_capture_thread_exit(uint64_t thread_id)
+{
+    if (thread_id == 0)
+        return;
+    uint64_t expected = thread_id;
+    /* Its buffer is probably on the stack that is about to go: forget it,
+     * so the capture is free for the next thread. */
+    __atomic_compare_exchange_n(&capture_owner, &expected, 0, false,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+/* Does this text go to the capture? True only in the owner thread. */
 static bool capturing(void)
 {
-    return capture.thread != NULL && !in_interrupt() && !panic_in_progress() &&
-           capture.thread == thread_current();
+    if (__atomic_load_n(&capture_owner, __ATOMIC_RELAXED) == 0)
+        return false;           /* the common case: one load */
+    return !in_interrupt() && !panic_in_progress() &&
+           __atomic_load_n(&capture_owner, __ATOMIC_ACQUIRE) == current_thread_id();
 }
 
 static void emit_to_capture(char c, void *context)
 {
     (void)context;
+    /* The bounds: at least one byte is always left for the NUL. */
     if (capture.used + 1 < capture.size) {
         capture.text[capture.used++] = c;
         capture.text[capture.used] = '\0';
     }
 }
 
+/*
+ * Capture one piece of output. `writing` guards against the owner being
+ * entered again while it is in here: an exception or NMI on its CPU does
+ * not count as an interrupt (in_interrupt) and runs as the same thread,
+ * so its print would otherwise write into the buffer half-way through
+ * this one. Its text is then left out of the capture (it is still printed).
+ */
+static void capture_vformat(const char *format, va_list args)
+{
+    if (capture.writing)
+        return;
+    capture.writing = true;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    va_list copy;
+    va_copy(copy, args);
+    kvformat(emit_to_capture, NULL, format, copy);
+    va_end(copy);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    capture.writing = false;
+}
+
+static void capture_write(const char *text, size_t length)
+{
+    if (capture.writing)
+        return;
+    capture.writing = true;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    for (size_t i = 0; i < length; i++)
+        emit_to_capture(text[i], NULL);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    capture.writing = false;
+}
+
 void kvprintf(const char *format, va_list args)
 {
-    if (capturing()) {
-        va_list copy;
-        va_copy(copy, args);
-        kvformat(emit_to_capture, NULL, format, copy);
-        va_end(copy);
-    }
+    if (capturing())
+        capture_vformat(format, args);
     struct terminal *t = redirected();
     if (t != NULL) {
         terminal_vprintf(t, format, args);
@@ -398,8 +489,7 @@ void console_write(const char *text, size_t length)
 {
     KASSERT(!in_interrupt());
     if (capturing())
-        for (size_t i = 0; i < length; i++)
-            emit_to_capture(text[i], NULL);
+        capture_write(text, length);
     struct terminal *t = redirected();
     if (t != NULL) {
         terminal_write(t, text, length, false);

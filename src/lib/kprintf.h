@@ -90,9 +90,22 @@ void kprintf_unlocked(const char *format, ...) KPRINTF_FORMAT(1, 2);
  * For tests that check what a command says: from now on, what the
  * CALLING thread prints with kprintf or console_write is also kept in
  * `text` (always NUL-terminated; what doesn't fit is left out). It is
- * still printed as usual. kprintf_capture(NULL, 0) stops. One capture at
- * a time.
+ * still printed as usual. kprintf_capture(NULL, 0) stops.
+ *
+ * Only the capturing thread's own output is kept: other threads, other
+ * CPUs, interrupt handlers and a panic never write into `text`. One
+ * capture at a time, system-wide (K443): while another thread captures,
+ * a start is refused (false, `text` left empty, the other capture
+ * untouched); the owner starting again moves its capture to the new
+ * buffer. A stop by a thread that is not capturing is refused (false) and
+ * changes nothing. A thread that ends while capturing frees the capture
+ * (kprintf_capture_thread_exit), so its buffer is never written again.
+ * Not in interrupt handlers. Returns true when it started or stopped.
  */
-void kprintf_capture(char *text, size_t size);
+bool kprintf_capture(char *text, size_t size);
+
+/* Called by thread_exit with the ending thread's id: if it was
+ * capturing, the capture is freed. Safe with interrupts off. */
+void kprintf_capture_thread_exit(uint64_t thread_id);
 
 #endif
