@@ -283,6 +283,11 @@ bool netdev_offline(void) { return false; }
  * on, nothing logged. */
 int netaccess_check(const char *what) { (void)what; return 0; }
 bool netaccess_is_off(void) { return false; }
+/* The switch's saved state (K409): the fuzzer has no store - nothing to
+ * read, never anything waiting to be written. */
+int netaccess_store_load(void) { return 0; }
+bool netaccess_store_unsaved(void) { return false; }
+int netaccess_store_save(void) { return 0; }
 int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
 { (void)op; (void)a1; (void)a2; (void)a3; return -EINVAL; }
 /* Agents (security/agents.c, G8): the fuzzer's threads are no agent, so
