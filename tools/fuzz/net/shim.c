@@ -485,6 +485,36 @@ bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
     return false;
 }
 int fwguard_unblock(uint32_t address) { (void)address; return -ENOENT; }
+/* K497: no connection is remembered as ended here, so no segment is a
+ * straggler - each reaches the stack's code as before. */
+void fwguard_tcp_ended(uint32_t local, uint16_t local_port, uint32_t peer, uint16_t peer_port)
+{
+    (void)local; (void)local_port; (void)peer; (void)peer_port;
+}
+bool fwguard_tcp_after_end(uint32_t source, uint16_t source_port, uint32_t destination,
+                           uint16_t port)
+{
+    (void)source; (void)source_port; (void)destination; (void)port;
+    return false;
+}
+/* K413: root's settings as a machine starts - on, no allow-list; a
+ * change is refused (the fuzzers make none). */
+void fwguard_config_get(struct fwguard_config *out)
+{
+    memset(out, 0, sizeof *out);
+    out->on = true;
+}
+size_t fwguard_config_replace(const struct fwguard_config *config)
+{
+    (void)config;
+    return 0;
+}
+int fwguard_change(const struct net_guard_change *change, size_t *lifted)
+{
+    (void)change;
+    *lifted = 0;
+    return -EINVAL;
+}
 int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
 {
     (void)op; (void)a1; (void)a2;
