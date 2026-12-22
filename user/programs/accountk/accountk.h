@@ -39,7 +39,10 @@ struct accountk_io {
     int      (*publish)(const struct account_svc_entry *list, size_t count);
     /* A line for the security log, about request `request` (0: none). */
     void     (*event)(uint64_t request, uint32_t type, const char *who, const char *text);
-    void     (*random)(void *out, size_t size);
+    /* Fresh random bytes: 0, or -ENOTREADY while the kernel's generator
+     * is not ready (K470: the request is answered "not yet", nothing is
+     * changed). */
+    int      (*random)(void *out, size_t size);
     uint64_t (*now_ms)(void);
     /* Bytes held by the kernel for the next accountk of this boot. */
     int      (*keep)(const void *data, size_t size);
@@ -96,6 +99,11 @@ size_t accounts_format(const struct accountk_account *list, char *out, size_t si
 #define THROTTLE_MAX_MS     30000
 #define THROTTLE_FORGET_MS  (15 * 60 * 1000)
 
+/* The waits' key, made once: 0, or -ENOTREADY (the random generator is
+ * not ready; asked again at the next request). Every request that
+ * looks up a name's wait calls it first (accounts_handle): the
+ * functions below need the key and must not be reached without it. */
+int      throttle_prepare(void);
 uint64_t throttle_wait_ms(const char *name);
 uint64_t throttle_failed(const char *name);     /* the wait it now has */
 void     throttle_succeeded(const char *name);

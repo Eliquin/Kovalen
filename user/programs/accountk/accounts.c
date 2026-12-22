@@ -299,13 +299,23 @@ static void make_root(struct accountk_account *a)
     strlcpy(a->name, "root", sizeof a->name);
 }
 
-static void set_password(struct accountk_account *a, const char *password)
+/* A new password: a fresh salt first - not ready (K470: -ENOTREADY),
+ * and `a` is left as it was. */
+static int set_password(struct accountk_account *a, const char *password)
 {
+    uint8_t salt[ACCOUNTK_SALT];
+    int err = accountk_io->random(salt, sizeof salt);
+    if (err < 0) {
+        secure_zero(salt, sizeof salt);
+        return err;
+    }
     a->default_password = false;
     a->iterations = iterations_for_new;
-    accountk_io->random(a->salt, sizeof a->salt);
+    memcpy(a->salt, salt, sizeof a->salt);
+    secure_zero(salt, sizeof salt);
     pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
                   a->hash, sizeof a->hash);
+    return 0;
 }
 
 static struct accountk_account *find(struct accountk_account *list, const char *name)
@@ -682,8 +692,9 @@ static int set(const struct account_svc_request *r, const char *password)
     struct accountk_account *a = find(copy, r->name);
     int err = -ENOENT;
     if (a != NULL) {
-        set_password(a, password);
-        err = commit(copy);
+        err = set_password(a, password);
+        if (err == 0)
+            err = commit(copy);
     }
     secure_zero(copy, sizeof copy);
     if (err == 0)
@@ -728,8 +739,9 @@ static int create(const struct account_svc_request *r, struct account_svc_answer
         slot->used = true;
         slot->uid = slot->gid = uid;
         strlcpy(slot->name, r->name, sizeof slot->name);
-        set_password(slot, r->secret);
-        err = commit(copy);
+        err = set_password(slot, r->secret);
+        if (err == 0)
+            err = commit(copy);
     }
     secure_zero(copy, sizeof copy);
     if (err == 0) {
@@ -773,16 +785,22 @@ static int recover(const struct account_svc_request *r)
     if (strcmp(r->name, "root") != 0 || !accounts_new_password_acceptable(r->secret) ||
         (r->flags != ACCOUNT_REQ_BY_RECOVERY_KEY && r->flags != ACCOUNT_REQ_BY_RESCUE))
         return -EINVAL;
+    /* Root's new password first: without random bytes (K470) nothing
+     * else may change - not even the damaged file moved aside. */
+    struct accountk_account fresh[ACCOUNT_LIST_MAX];
+    memset(fresh, 0, sizeof fresh);
+    make_root(&fresh[0]);
+    int salted = set_password(&fresh[0], r->secret);
+    if (salted < 0) {
+        secure_zero(fresh, sizeof fresh);
+        return salted;
+    }
     if (persistent && !kept_aside) {
         int aside = accountk_io->store_set_aside();
         kept_aside = aside > 0 || aside == -ENOENT;    /* (gone meanwhile: out of the way) */
         if (aside == -ENODEV)
             persistent = false;
     }
-    struct accountk_account fresh[ACCOUNT_LIST_MAX];
-    memset(fresh, 0, sizeof fresh);
-    make_root(&fresh[0]);
-    set_password(&fresh[0], r->secret);
     size_t n = 1;
     for (size_t i = 0; i < salvaged_count && n < ACCOUNT_LIST_MAX; i++)
         fresh[n++] = salvaged[i];
@@ -834,6 +852,19 @@ void accounts_handle(const struct account_svc_request *r, struct account_svc_ans
         memchr(r->secret2, '\0', sizeof r->secret2) == NULL) {
         out->result = -EINVAL;
         return;
+    }
+    /* The waits' key before anything that looks up a name's wait (every
+     * check, change, set and recovery says whether a name is waiting, or
+     * clears its wait). Not ready (K470): "not yet" - the login screen
+     * and the console say so, and the same request a moment later passes;
+     * nothing was looked at or changed. A delete and a reload need no
+     * key. */
+    if (r->kind != ACCOUNT_REQ_DELETE && r->kind != ACCOUNT_REQ_RELOAD) {
+        int err = throttle_prepare();
+        if (err < 0) {
+            out->result = err;
+            return;
+        }
     }
     switch (r->kind) {
     case ACCOUNT_REQ_CHECK:

@@ -435,6 +435,12 @@ static bool console_forced_change(const char *name, const char *old_password)
                         : " (kept in memory only: no system disk)");
                 return true;
             }
+            if (err == -ENOTREADY) {
+                /* K470: no salt yet - nothing changed; try again. */
+                kprintf("Not yet: the random generator isn't ready. Type a little and "
+                        "choose it again.\n");
+                continue;
+            }
             kprintf("Can't save the new password: %s\n", error_name(err));
             if (unsaved_change(err)) {
                 kprintf("Logged in with the built-in password this time.\n");
@@ -654,6 +660,9 @@ static bool login_console(void)
         else if (err == -ENOKEY)
             kprintf("Your account has no key to the encrypted homes yet. Ask root to set "
                     "your password\nagain ('passwd %s').\n\n", name);
+        else if (err == -ENOTREADY)     /* K470: nothing was checked */
+            kprintf("Not yet: the random generator isn't ready. Type a little, then try "
+                    "again.\n\n");
         else
             kprintf("Wrong name or password.\n\n");
     }

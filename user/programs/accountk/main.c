@@ -69,26 +69,37 @@ static void k_event(uint64_t request, uint32_t type, const char *who, const char
  * computer whose random generator is not ready yet (no processor source
  * Kovalen counts on: the login screen asks the person to move the mouse
  * and type) the kernel says -EAGAIN after a second: ask again, for up to
- * RANDOM_PATIENCE_MS - within the kernel's 10 s limit for an answer
- * (security/service.c), so a short wait no longer stops the service. A
- * longer one still does (PLAN.md debt: answer "not yet" instead). */
-#define RANDOM_PATIENCE_MS 8000
-static void k_random(void *out, size_t size)
+ * RANDOM_PATIENCE_MS - well within the kernel's 10 s limit for an answer
+ * (security/service.c). Longer: -ENOTREADY, and the request is answered
+ * "not yet" (K470) - the login screen and the console say so, and the
+ * person tries again a moment later; the service keeps running. Bytes
+ * already read are wiped. Any other error is the kernel's broken
+ * promise: the service stops (initk starts it again). */
+#define RANDOM_PATIENCE_MS 4000
+static int k_random(void *out, size_t size)
 {
     uint8_t *p = out;
+    size_t left = size;
     uint64_t give_up = uptime_ms() + RANDOM_PATIENCE_MS;
-    while (size > 0) {
-        size_t n = size < SOCKET_RANDOM_MAX ? size : SOCKET_RANDOM_MAX;
+    while (left > 0) {
+        size_t n = left < SOCKET_RANDOM_MAX ? left : SOCKET_RANDOM_MAX;
         int err = socket_random(p, n);
         if (err == -EAGAIN && uptime_ms() < give_up)
             continue;                   /* (each try waits up to a second) */
+        if (err == -EAGAIN) {
+            secure_zero(out, size);
+            printf("the random generator is not ready yet: this request is answered "
+                   "\"not yet\"\n");
+            return -ENOTREADY;
+        }
         if (err < 0) {
             printf("no random bytes from the kernel (%s): stopping\n", error_name(-err));
             exit(1);
         }
         p += n;
-        size -= n;
+        left -= n;
     }
+    return 0;
 }
 
 static int k_keep(const void *data, size_t size)

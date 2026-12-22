@@ -121,8 +121,14 @@ static void t_event(uint64_t request, uint32_t type, const char *who, const char
     events++;
 }
 
-static void t_random(void *out, size_t size)
+static bool random_not_ready;           /* K470: the generator not ready */
+static int  random_calls;
+
+static int t_random(void *out, size_t size)
 {
+    random_calls++;
+    if (random_not_ready)
+        return -ENOTREADY;
     uint8_t *p = out;
     for (size_t i = 0; i < size; i++) {
         random_state ^= random_state << 13;
@@ -130,6 +136,7 @@ static void t_random(void *out, size_t size)
         random_state ^= random_state << 17;
         p[i] = (uint8_t)random_state;
     }
+    return 0;
 }
 
 static uint64_t t_now_ms(void)
@@ -492,6 +499,51 @@ static void test_requests_from_a_broken_kernel(void)
     CHECK_EQ(ask(ACCOUNT_REQ_CHECK, "", "", NULL), -EACCES);
 }
 
+/* K470: the kernel's random generator not ready (no processor source
+ * Kovalen counts on, early in a boot). Every request that needs fresh
+ * bytes - the waits' key for a check, a new password's salt - answers
+ * -ENOTREADY ("not yet") and changes nothing; once it is ready, the same
+ * requests pass. accountk itself keeps running. */
+static void test_not_ready_is_not_yet(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktready", "first one", NULL), 0);
+    size_t before = directory_count;
+    int writes = store_writes;
+    throttle_reset();                   /* a new accountk: no waits' key yet */
+    random_not_ready = true;
+    random_calls = 0;
+    CHECK_EQ(check("ktready", "first one"), -ENOTREADY);
+    CHECK_EQ(check("root", "toor"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_WAIT_MS, "ktready", NULL, NULL), -ENOTREADY);
+    CHECK_EQ(answer.wait_ms, 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), -ENOTREADY);
+    CHECK(random_calls > 0, "the generator was asked");
+    /* The key comes; a salt still can't: the password stays as it was. */
+    random_not_ready = false;
+    CHECK_EQ(throttle_prepare(), 0);
+    random_not_ready = true;
+    CHECK_EQ(check("ktready", "first one"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktready", "new one", NULL), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktready", "first one", "new one"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret"), -ENOTREADY);
+    CHECK(listed("ktlater") == NULL, "nothing made");
+    CHECK_EQ(directory_count, before);
+    CHECK_EQ(store_writes, writes);
+    CHECK_EQ(check("ktready", "first one"), 0);
+    CHECK_EQ(check("ktready", "new one"), -EACCES);
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
+          "root keeps the built-in password");
+    /* A delete needs no random bytes. */
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktready", NULL, NULL), 0);
+    /* Ready: the same requests pass. */
+    random_not_ready = false;
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), 0);
+    CHECK_EQ(check("ktlater", "second one"), 0);
+}
+
 /* ---------------------------------------------------------- throttle -- */
 
 static void throttle_on(uint64_t now)
@@ -499,6 +551,7 @@ static void throttle_on(uint64_t now)
     start(0);
     throttle_enable(true);
     throttle_reset();
+    CHECK_EQ(throttle_prepare(), 0);    /* the waits' key, as a request makes it */
     clock_ms = now;
 }
 
@@ -589,6 +642,7 @@ static void test_a_restart_keeps_the_waits(void)
     kept_len = 1000;
     throttle_reset();
     accounts_start(0);
+    CHECK_EQ(throttle_prepare(), 0);    /* (a new key: none was taken back) */
     CHECK_EQ(throttle_wait_ms("root"), 0);
     CHECK(!throttle_restore(kept_buf, kept_len), "a foreign copy is refused");
     throttle_enable(false);
@@ -875,6 +929,7 @@ int accountk_selftest(void)
     test_fail_closed();
     test_unreadable();
     test_salvage();
+    test_not_ready_is_not_yet();
     test_waits_grow_up_to_30_s();
     test_the_check_keeps_the_wait();
     test_names_in_one_bucket_keep_separate_waits();

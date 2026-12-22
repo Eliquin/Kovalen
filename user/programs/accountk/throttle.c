@@ -87,12 +87,26 @@ struct saved {
 };
 _Static_assert(sizeof(struct saved) <= ACCOUNT_SVC_KEEP_MAX, "fits KEEP");
 
+int throttle_prepare(void)
+{
+    if (have_key)
+        return 0;
+    int err = accountk_io->random(key, sizeof key);
+    if (err < 0) {
+        secure_zero(key, sizeof key);
+        return err;
+    }
+    have_key = true;
+    return 0;
+}
+
 static void identify(const char *name, struct who *w)
 {
-    if (!have_key) {
-        accountk_io->random(key, sizeof key);
-        have_key = true;
-    }
+    /* Never a guessable key (a fallback would let names be steered into
+     * one bucket): the callers made it first (throttle_prepare). An
+     * internal assumption, so it fails loudly. */
+    if (!have_key)
+        abort_with("accountk: a wait looked up before the waits' key was made");
     hmac_sha256(key, sizeof key, name, strlen(name), w->id);
     uint64_t h;
     memcpy(&h, w->id, sizeof h);
@@ -251,12 +265,9 @@ bool throttle_changed(void)
 
 size_t throttle_save(void *out, size_t size)
 {
-    if (size < sizeof(struct saved))
+    /* No key: no name was ever looked up, so there is nothing to keep. */
+    if (size < sizeof(struct saved) || !have_key)
         return 0;
-    if (!have_key) {
-        accountk_io->random(key, sizeof key);
-        have_key = true;
-    }
     struct saved *s = out;
     memset(s, 0, sizeof *s);
     s->magic = SAVED_MAGIC;
