@@ -9,7 +9,9 @@ version with the encoders below; nothing binary is committed):
                         two different tones; 5.1 for the cinema codecs),
                         some with subtitle tracks - one per container and
                         codec Kovalen's FFmpeg decodes, as far as the
-                        build machine's ffmpeg can encode them
+                        build machine's ffmpeg can encode them; the
+                        picture ones (PGS, DVD) from a PGS stream this
+                        script builds by hand (pgs_sup)
   clips/NAME.ref        what HOST_AVTEST - avtest built for this machine
                         against the SAME FFmpeg and dav1d versions, not
                         the system's - prints for it: every frame's MD5.
@@ -64,13 +66,57 @@ Hello from Kovalen.
 <i>Second</i> line, with ünïcödé.
 """
 
+
+def pgs_sup():
+    """A PGS subtitle stream (.sup: each segment behind "PG", its PTS and
+    DTS at 90 kHz) built by hand, as no ffmpeg makes picture subtitles
+    from text (K340): on a 320 x 240 canvas, from 0.2 s to 0.9 s, a
+    96 x 24 white box at (112, 190) with a 2-pixel black frame and 8
+    half-transparent columns. The Video Player's self-test looks for it;
+    the same box is built in its own code to test without clips."""
+    def seg(pts, kind, payload):
+        return (b'PG' + (pts * 90).to_bytes(4, 'big') + bytes(4) + bytes([kind])
+                + len(payload).to_bytes(2, 'big') + payload)
+
+    def be16(v):
+        return v.to_bytes(2, 'big')
+
+    def display_set(ms, objects):
+        pcs = be16(320) + be16(240) + bytes([0x10]) + be16(1 if objects else 2)
+        pcs += bytes([0x80 if objects else 0x00, 0, 0, objects])
+        if objects:
+            pcs += be16(0) + bytes([0, 0]) + be16(112) + be16(190)
+        out = seg(ms, 0x16, pcs)
+        out += seg(ms, 0x17, bytes([1, 0]) + be16(112) + be16(190) + be16(96) + be16(24))
+        if objects:
+            out += seg(ms, 0x14, bytes([0, 0, 1, 235, 128, 128, 255, 2, 16, 128, 128, 255,
+                                        3, 235, 128, 128, 128]))
+            rle = b''
+            for y in range(24):
+                if y < 2 or y >= 22:
+                    rle += bytes([0, 0xC0, 96, 2])
+                else:
+                    rle += bytes([2, 2, 0, 0xC0, 84, 1, 0, 0x88, 3, 2, 2])
+                rle += bytes([0, 0])
+            data = be16(96) + be16(24) + rle
+            out += seg(ms, 0x15, be16(0) + bytes([0, 0xC0]) + len(data).to_bytes(3, 'big') + data)
+        return out + seg(ms, 0x80, b'')
+
+    return display_set(200, 1) + display_set(900, 0)
+
+
 # name, inputs, encoding options. Inputs: 'v' video, 'a' stereo, '5' 5.1,
-# 's' the SRT file, 'S' the ASS file (made from it). Every input is mapped.
+# 's' the SRT file, 'S' the ASS file (made from it), 'P' the PGS stream
+# (pgs_sup). Every input is mapped.
 CLIPS = [
     ('h264-aac-movtext.mp4', 'vas', ['-c:v', 'libx264', '-preset', 'fast', '-c:a', 'aac',
                                      '-c:s', 'mov_text']),
     ('h264-ac3-srt-ass.mkv', 'vasS', ['-c:v', 'libx264', '-c:a', 'ac3', '-c:s:0', 'srt',
                                       '-c:s:1', 'ass']),
+    # -copyts: the subtitles keep their times (0.2 s, 0.9 s), not moved to 0.
+    ('h264-aac-pgs.mkv', 'vaP', ['-copyts', '-c:v', 'libx264', '-c:a', 'aac', '-c:s', 'copy']),
+    ('h264-aac-dvdsub.mkv', 'vaP', ['-copyts', '-c:v', 'libx264', '-c:a', 'aac',
+                                    '-c:s', 'dvdsub']),
     ('h264-aac.flv', 'va', ['-c:v', 'libx264', '-c:a', 'aac']),
     ('h264-aaclatm.ts', 'va', ['-c:v', 'libx264', '-c:a', 'aac', '-mpegts_flags', 'latm']),
     ('h264-high10.mkv', 'va', ['-c:v', 'libx264', '-pix_fmt', 'yuv420p10le', '-c:a', 'flac']),
@@ -127,7 +173,10 @@ def run(cmd, **kw):
 def make_clip(out, name, inputs, options, subs):
     args = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-y', '-bitexact']
     sources = {'v': VIDEO, 'a': STEREO, '5': SURROUND, 's': ['-i', subs['srt']],
-               'S': ['-i', subs['ass']]}
+               'S': ['-i', subs['ass']],
+               # Each subtitle ends where the next begins (the DVD encoder
+               # needs an end; PGS has none).
+               'P': ['-fix_sub_duration', '-i', subs['pgs']]}
     for kind in inputs:
         args += sources[kind]
     for i in range(len(inputs)):
@@ -203,9 +252,12 @@ def main():
         os.makedirs(d)
     report = []
     subs = {'srt': os.path.join(out, 'subs-source.srt'),
-            'ass': os.path.join(out, 'subs-source.ass')}
+            'ass': os.path.join(out, 'subs-source.ass'),
+            'pgs': os.path.join(out, 'subs-source.sup')}
     with open(subs['srt'], 'w', encoding='utf-8') as f:
         f.write(SRT)
+    with open(subs['pgs'], 'wb') as f:
+        f.write(pgs_sup())
     r = run([FFMPEG, '-hide_banner', '-loglevel', 'error', '-y', '-i', subs['srt'], subs['ass']])
     if r.returncode != 0:
         raise SystemExit('make-video-clips: ffmpeg could not make the ASS file')
