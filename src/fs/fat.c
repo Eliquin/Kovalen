@@ -2730,7 +2730,11 @@ static int fat_rename(struct filesystem *fs, const char *from, const char *to)
 
     /* New entry first, old one removed after: a crash in between leaves two
      * names for the file, which the check takes back to one (the second it
-     * finds goes: repair_entry) - the rename then didn't happen, or did.
+     * finds goes: repair_entry, when the first is a file whose clusters
+     * start at the same one) - the rename then didn't happen, or did. An
+     * empty file has no clusters to tell its names by, so a cut rename of
+     * one leaves two empty files (nothing is lost; the check can't tell
+     * them from two files made empty on purpose).
      * Barriers make that order the disk's too, as the cache writes sectors
      * back in its own order (found by agent_log_rotation_survives_power_
      * cuts, K430):
@@ -3458,6 +3462,9 @@ struct check_state {
     struct fat_volume       *v;
     bool                     repair;
     uint8_t                 *seen;      /* one bit per cluster                */
+    uint8_t                 *starts;    /* a file's first cluster (repair only;
+                                         * NULL: none kept, every cross is
+                                         * repaired by emptying)              */
     struct fat_check_report *report;
     const struct fat_progress *progress;
     uint32_t                 expected_used;  /* for the progress estimate  */
@@ -3544,12 +3551,18 @@ static int repair_entry(struct check_state *c, struct fat_entry *e, enum chain_p
             *keep_entry = false;            /* a directory with no clusters */
             return entry_delete(v, e);
         }
-        if (problem == CHAIN_CROSS) {
-            /* A second name for clusters another entry already has, from
-             * their first one: what a rename cut between its two steps
-             * leaves (fat_rename). Taking the name away puts the volume
-             * back as it was before the rename or after it; emptying it
-             * would leave an empty file that never existed. */
+        uint32_t first = entry_cluster(&e->de);
+        if (problem == CHAIN_CROSS && c->starts != NULL && valid_cluster(v, first) &&
+            (c->starts[first / 8] & (1u << (first % 8)))) {
+            /* A second name for a file another FILE entry already has,
+             * from the same first cluster: what a rename cut between its
+             * two steps leaves (fat_rename). Taking the name away puts the
+             * volume back as it was before the rename or after it;
+             * emptying it would leave an empty file that never existed.
+             * A cross into the middle of a chain, or into a directory's
+             * (a damaged chain run into this file's clusters), is not
+             * that: the name stays, emptied, as before (the clusters are
+             * the other owner's now). */
             *keep_entry = false;
             return entry_delete(v, e);
         }
@@ -3625,6 +3638,8 @@ static int check_directory_tree(struct check_state *c)
             err = check_chain(c, first, is_dir, e.de.size, &problem, &kept, &last);
             if (err < 0)
                 break;
+            if (!is_dir && kept > 0 && c->starts != NULL)
+                c->starts[first / 8] |= (uint8_t)(1u << (first % 8));  /* its own */
             if (problem == CHAIN_BAD)
                 c->report->bad_chains++;
             else if (problem == CHAIN_CROSS)
@@ -3730,6 +3745,16 @@ int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *ou
     c.seen = kzalloc(v->max_cluster / 8 + 1);
     if (c.seen == NULL)
         return -ENOMEM;
+    /* Which clusters begin a file, for telling a cut rename's second name
+     * from a damaged chain (repair_entry): only a repair needs it, one
+     * more bit per cluster. Without the memory a cross is emptied, never
+     * deleted - the safe repair. */
+    if (repair) {
+        c.starts = kzalloc(v->max_cluster / 8 + 1);
+        if (c.starts == NULL)
+            kprintf("[warn] fsck: no memory to tell interrupted renames apart; their "
+                    "second names are emptied, not removed\n");
+    }
     int err = check_directory_tree(&c);
 
     /* Every used cluster in the FAT that no file owns is lost. */
@@ -3758,6 +3783,7 @@ int fat_check_ex(struct filesystem *fs, bool repair, struct fat_check_report *ou
         }
     }
     kfree(c.seen);
+    kfree(c.starts);
     if (err == 0)
         err = check_fat_copies(v, repair, out, progress);
     if (err < 0)

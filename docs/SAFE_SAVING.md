@@ -32,9 +32,12 @@ marked used that no file owns ("lost": the volume is marked dirty and
 - If `to` is not there, it is an ordinary rename. On FAT a rename is two
   directory writes (the new entry, then the old one taken away), synced
   in that order (K430): a power cut between them leaves two names for the
-  file, and the volume's check takes the second back (`repair_entry`), so
-  the rename either happened or didn't - never an empty file, never no
-  file.
+  file, and the volume's check takes the second back (`repair_entry`:
+  a second file entry whose chain starts where an earlier file's does),
+  so the rename either happened or didn't - never an empty file, never no
+  file. An empty file has no clusters to tell its names by: a cut rename
+  of one leaves two empty files. A name whose first cluster a damaged
+  chain of something else ran into is kept, emptied.
 - If `to` is a file, it is replaced in one step. A folder: -EISDIR.
   Never across volumes (-EXDEV). A file open anywhere: -EBUSY (the VFS
   first drops cached pages that nobody holds, then tries once more). A
@@ -315,7 +318,7 @@ the old state, a prefix of what was written, or all of it - never bytes
 that were not written; a delete leaves the file whole or gone; a rename
 leaves the file whole under one of its two names (on FAT, a cut between
 the new entry and the old one's deletion leaves two names for one chain,
-which the repair turns into one name and an empty file); a folder is
+which the repair turns back into one name, K430); a folder is
 there and empty, or not there. A file nobody touched stays whole. The
 helpers (`ktest_volume_*`, `powercut_arm_writes`, `test/ktest_disk.h`)
 serve other tests too.
