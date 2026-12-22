@@ -10,6 +10,7 @@
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "net/firewall.h"
+#include "drivers/audio/audio.h"
 
 /* How long a snapshot waits for ended threads to be cleaned up. */
 #define DEAD_THREADS_WAIT_MS 3000
@@ -22,6 +23,11 @@ void mem_snapshot_now(struct mem_snapshot *out)
      * test that added it has returned (G7b; it moved the system-wide
      * counts of the memory tests, 16 December 2026). Waited for first. */
     firewall_test_settle(5000);
+    /* A program's sound fades out after it has ended, and its stream is
+     * freed only then (audio.c, audio_test_settle): the ABI probe's
+     * AUDIO_PLAY stream, 2 heap objects, went during the next test's
+     * count now and then (K510). */
+    audio_test_settle(2000);
     /* Ended threads still being cleaned up hold their stacks, FPU areas
      * and descriptors, and their programs' memory: a count taken then
      * includes memory that is about to come back, and a later count can

@@ -1316,6 +1316,36 @@ void audio_hold_mixer_ms(unsigned ms)
     mutex_unlock(&audio.lock);
 }
 
+/*
+ * A program's sound outlives it on purpose: its AUDIO_PLAY stream is
+ * closed when the thread next looks for ended programs (FORGET_CHECK_MS)
+ * and then fades out, and a closed stream handle fades out too; only the
+ * pass after the fade frees the stream (sweep). So up to ~250 ms after a
+ * program that played has ended, its stream (the 120 KiB ring and the
+ * record) is still there - a leak test measuring the whole system then
+ * counted it as "2 heap objects fewer after" (K510: the ABI probe's
+ * AUDIO_PLAY before many_processes_and_threads_give_back_all_kernel_memory).
+ * This looks for ended programs now and waits until no stream is
+ * closing any more.
+ */
+void audio_test_settle(uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0;; waited += 5) {
+        mutex_lock(&audio.lock);
+        forget_ended_programs();
+        bool closing = false;
+        list_for_each(node, &audio.mixer.streams) {
+            if (list_entry(node, struct mixer_stream, node)->closing)
+                closing = true;
+        }
+        mutex_unlock(&audio.lock);
+        if (!closing || waited >= timeout_ms)
+            return;
+        audio_refill_now();             /* the thread fades and sweeps them */
+        thread_sleep_ms(5);
+    }
+}
+
 /* ------------------------------------------------------ for benchmarks -- */
 
 /*
