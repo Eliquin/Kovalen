@@ -1329,6 +1329,16 @@ test-stress:
 	$(MAKE) test-one KTEST=foundation_stress STRESS_DISK_MB=1200 TEST_TIMEOUT=3600
 .PHONY: test-stress
 
+# src/lib together for a long time (K469, src/lib/lib_soak_test.c):
+# formatting, the log, strings, crypto, random and the heap from three
+# threads, checked for rounds getting slower and the heap growing. `make
+# test` runs it for 4 s; this runs it SOAK_SECONDS (default an hour).
+SOAK_SECONDS ?= 3600
+test-soak:
+	$(MAKE) test-one KTEST=lib_soak KTEST_CMDLINE=ktest.soak=$(SOAK_SECONDS) \
+	  TEST_TIMEOUT=$$(( $(SOAK_SECONDS) + 900 ))
+.PHONY: test-soak
+
 # One kernel test (or every test whose name contains KTEST; KTEST=a,b: a or b), REPEAT times
 # over, to chase a failure that comes once in many runs:
 #   make test-one KTEST=futex_in_shared_memory REPEAT=50

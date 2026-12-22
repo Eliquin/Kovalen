@@ -1999,6 +1999,11 @@ a 16 MB file; `make test-stress` with a 1 GB file on a 1.2 GB disk, bigger
 than the test machine's RAM (slow: most of an hour on an emulated
 processor). On a real machine, run `stress` from a Terminal (it puts its
 file on `/disk`; `stress --mb 256` for a smaller one).
+`make test-soak` (K469) runs src/lib together - formatting, the log,
+strings, crypto, random and the heap from three threads - for
+`SOAK_SECONDS` (default an hour) and checks that rounds don't get slower
+(against a fixed yardstick, so a busy host doesn't count) and that the
+heap doesn't grow; `make test` runs the same test for 4 seconds.
 `make test-service-kill` boots the stick, logs in, opens a Terminal with
 Win+R and kills the services one by one (`kill netk`, `kill diskk`, `kill
 sessionk`): each must come back, the desktop must keep working, and the
