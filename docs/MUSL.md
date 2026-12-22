@@ -1737,8 +1737,8 @@ avtest is on the test ISO only (K332, done); `dvdsub` and `pgssub`
 have no test clip, and float sound is checked within rounding (K333).
 
 K340-K346 (the Video Player, section 3.1): bitmap subtitles are not
-shown (K340); "Open..." takes a typed path, there is no file picker
-(K341); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
+shown (K340); "Open..." uses the system file chooser now and opens the
+chosen path (K341, done); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
 `mpegvideo` demuxer (K342); the pointer is not hidden in full screen
 (K343); its speed is known
 only under QEMU (K345); seeking in `.ts`/`.mpg` lands late when key
