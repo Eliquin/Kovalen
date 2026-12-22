@@ -422,19 +422,37 @@ static void talk_with_the_host(struct ktest_context *ktest_ctx, struct e2e_run *
     KCHECK_EQ(sock_bind(run->listener, 0, CONTROL_PORT), 0);
     KCHECK_EQ(sock_listen(run->listener, 1), 0);
     uint64_t end = timer_uptime_ms() + WAIT_FOR_HOST;
-    while (sock_accept(run->listener, &run->control) != 0 && timer_uptime_ms() < end)
-        thread_sleep_ms(20);
+    char line[200];
+    struct plan plan;
+    bool accepted = false, planned = false;
+    /* The host helper keeps connecting until our READY comes (net-host.py
+     * connect_to_guest). QEMU's user network may still hand our listener
+     * one of its earlier tries that the helper has already given up on:
+     * accepted, then closed at once - seen as the first round's only
+     * failure in one REPEAT=2 run. Such a connection is let go and the
+     * next one taken; one that stays open without a plan still fails. */
+    while (!planned && timer_uptime_ms() < end) {
+        if (sock_accept(run->listener, &run->control) != 0) {
+            thread_sleep_ms(20);
+            continue;
+        }
+        accepted = true;
+        sock_setopt(run->control, SOCKET_OPT_NONBLOCK, 1);
+        say(run->control, "KOVALEN-E2E READY\n");
+        planned = read_line(run->control, line, sizeof line, 10000) && parse_plan(line, &plan);
+        if (!planned) {
+            kprintf("\n      a control connection gave no plan; waiting for the next");
+            sock_close(run->control);
+            run->control = NULL;
+        }
+    }
     sock_close(run->listener);
     run->listener = NULL;
-    if (run->control == NULL) {
+    if (!accepted) {
         run->skipped = true;
         return;
     }
-    sock_setopt(run->control, SOCKET_OPT_NONBLOCK, 1);
-    say(run->control, "KOVALEN-E2E READY\n");
-    char line[200];
-    struct plan plan;
-    KCHECK(read_line(run->control, line, sizeof line, 10000) && parse_plan(line, &plan));
+    KCHECK(planned);
     run->tls = kmalloc(sizeof *run->tls);
     KCHECK(run->tls != NULL);
     KCHECK(read_line(run->control, line, sizeof line, 10000) && parse_tls(line, run->tls));
@@ -459,14 +477,10 @@ KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
         kprintf("(skipped - no network address) ");
         return;
     }
-    /* The guard counted the host as a scanner in a second round (REPEAT=2:
-     * "port scan (30 ports)", its 15-minute window): most likely the host
-     * servers' last segments to connections this test's programs ended
-     * with a reset, which then find no socket and count as probes (K497).
-     * One round stays under the threshold. Each round starts with the
-     * host's count forgotten - the only state of an earlier round this
-     * test lets go of. */
-    (void)fwguard_unblock(NET_IPV4(10, 0, 2, 2));
+    /* No reset of the guard's count of the host between rounds: the
+     * host's late segments to connections our programs ended with a reset
+     * are stragglers, not probes (K497, fwguard.h), so REPEAT=2 runs as
+     * any client talking a lot to one server would. */
     size_t rules_before = firewall_get_rules2(NULL, 0);
     /* The host is "the network" for the firewall: our two servers need
      * rules (temporary ones, never saved). */
@@ -490,4 +504,13 @@ KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
     KCHECK_EQ(control_removed, 0);
     KCHECK_EQ(httpd_removed, 0);
     KCHECK_EQ(firewall_get_rules2(NULL, 0), rules_before);
+    /* K497: a round - and the next one, with REPEAT=2 - never gets the
+     * host blocked as a scanner; what the guard let pass as stragglers is
+     * shown, for the record. */
+    struct net_guard_status gs;
+    fwguard_get_status(&gs);
+    if (!run.skipped)
+        kprintf("(the guard: %lu straggler(s), %lu scan(s)) ", (unsigned long)gs.stragglers,
+                (unsigned long)gs.scans);
+    KCHECK(!fwguard_blocked(NET_IPV4(10, 0, 2, 2), NULL, NULL));
 }

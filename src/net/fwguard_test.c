@@ -411,7 +411,15 @@ static void inject_udp(uint32_t from, uint16_t port)
     ip_input_packet(p, sizeof p);
 }
 
+static void inject_tcp(uint32_t from, uint16_t source_port, uint16_t port, uint8_t flags);
+
 static void inject_syn(uint32_t from, uint16_t source_port, uint16_t port)
+{
+    inject_tcp(from, source_port, port, 0x02);
+}
+
+/* A TCP segment with `flags` (no options, no data) from `from`. */
+static void inject_tcp(uint32_t from, uint16_t source_port, uint16_t port, uint8_t flags)
 {
     uint8_t p[40];
     memset(p, 0, sizeof p);
@@ -426,8 +434,9 @@ static void inject_syn(uint32_t from, uint16_t source_port, uint16_t port)
     put_be16(t, source_port);
     put_be16(t + 2, port);
     put_be32(t + 4, 1000);
+    put_be32(t + 8, (flags & 0x10) ? 5000 : 0);
     t[12] = 5 << 4;
-    t[13] = 0x02;
+    t[13] = flags;
     put_be16(t + 14, 8192);
     put_be16(t + 16, inet_checksum(from, ME, IP_PROTO_TCP, t, 20));
     ip_input_packet(p, sizeof p);
@@ -509,6 +518,89 @@ KTEST(fwguard_drops_a_blocked_source_on_the_udp_and_tcp_paths)
     thread_sleep_ms(5);
     firewall_remove_temporary(FIREWALL_UDP, OPEN_UDP, OPEN_UDP);
     firewall_remove_temporary(FIREWALL_TCP, OPEN_TCP, OPEN_TCP);
+    end();
+}
+
+/* --------------------------------------------- stragglers (K497) -- */
+
+#define ENDED_PORT  7810                        /* ENDED_PORT .. + SLOW_PORTS */
+
+/* What a connection this machine ended with a reset still gets from its
+ * peer is no probe. Thirty listeners in turn on thirty ports, each with
+ * one half-open connection from the same client; closing the listener
+ * resets the child (tcp_user_close), and the client's FIN, already on
+ * its way, finds no socket. Before K497 the thirty were thirty closed
+ * ports probed - a block as a scan (seen with REPEAT=2 of the network
+ * test against the host). Now: no block, thirty stragglers counted.
+ * The same client from another port (no connection of ours ended) is
+ * still a scanner, and a straggler after FWGUARD_ENDED_MS counts again. */
+static void straggler_checks(struct ktest_context *ktest_ctx)
+{
+    const uint32_t client = NET_IPV4(198, 51, 100, 81);
+    const uint32_t other = NET_IPV4(198, 51, 100, 82);
+    const uint16_t ports = FWGUARD_SLOW_PORTS;
+    for (uint16_t p = 0; p < ports; p++) {
+        struct sock *l = NULL;
+        bool ready = sock_create(SOCKET_STREAM, &l) == 0;
+        if (ready) {
+            sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
+            ready = sock_bind(l, 0, (uint16_t)(ENDED_PORT + p)) == 0 && sock_listen(l, 4) == 0;
+        }
+        KCHECK(ready);
+        if (ready) {
+            inject_syn(client, 43000, (uint16_t)(ENDED_PORT + p));
+            KCHECK_EQ(l->tcp.half_open_count, 1u);
+        }
+        if (l != NULL)
+            sock_close(l);                      /* resets the half-open child */
+        /* Its FIN|ACK, sent before our reset reached it. */
+        inject_tcp(client, 43000, (uint16_t)(ENDED_PORT + p), 0x11);
+    }
+    KCHECK(!fwguard_blocked(client, NULL, NULL));
+    struct net_guard_status st;
+    fwguard_get_status(&st);
+    KCHECK_EQ(st.version, 2u);
+    KCHECK_EQ(st.stragglers, (uint64_t)ports);
+    KCHECK_EQ(st.scans, 0u);
+
+    /* Another source port: no connection of ours with it - probes. */
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        inject_tcp(client, 43001, (uint16_t)(ENDED_PORT + p), 0x11);
+    KCHECK(fwguard_blocked(client, NULL, NULL));
+    KCHECK_EQ(fwguard_unblock(client), 0);
+
+    /* Only the exact connection: the same ports from another address
+     * are probes as well. */
+    for (uint16_t p = 0; p < FWGUARD_SCAN_PORTS; p++)
+        inject_tcp(other, 43000, (uint16_t)(ENDED_PORT + p), 0x11);
+    KCHECK(fwguard_blocked(other, NULL, NULL));
+
+    /* Remembered FWGUARD_ENDED_MS, then forgotten: the straggler counts. */
+    clock_step(FWGUARD_ENDED_MS);
+    KCHECK(!fwguard_tcp_after_end(client, 43000, ME, ENDED_PORT));
+
+    /* The ring: FWGUARD_ENDED_SLOTS ends; one more forgets the oldest. */
+    for (uint16_t i = 0; i <= FWGUARD_ENDED_SLOTS; i++)
+        fwguard_tcp_ended(ME, (uint16_t)(20000 + i), client, 44000);
+    KCHECK(!fwguard_tcp_after_end(client, 44000, ME, 20000));
+    KCHECK(fwguard_tcp_after_end(client, 44000, ME, 20001));
+    KCHECK(fwguard_tcp_after_end(client, 44000, ME, (uint16_t)(20000 + FWGUARD_ENDED_SLOTS)));
+    KCHECK(!fwguard_tcp_after_end(client, 44001, ME, 20001));
+    /* Loopback and our own address are never remembered (never probes). */
+    fwguard_tcp_ended(ME, 30000, NET_IPV4(127, 0, 0, 1), 44000);
+    KCHECK(!fwguard_tcp_after_end(NET_IPV4(127, 0, 0, 1), 44000, ME, 30000));
+}
+
+KTEST(fwguard_does_not_count_stragglers_of_connections_we_reset_as_probes)
+{
+    begin();
+    firewall_allow_temporary(FIREWALL_TCP, ENDED_PORT, ENDED_PORT + FWGUARD_SLOW_PORTS);
+    ip_set_test_tap(count_tap, 1500);
+    straggler_checks(ktest_ctx);
+    ip_set_test_tap(NULL, 0);
+    thread_sleep_ms(5);
+    firewall_remove_temporary(FIREWALL_TCP, ENDED_PORT, ENDED_PORT + FWGUARD_SLOW_PORTS);
+    fwguard_flush_audit();
     end();
 }
 

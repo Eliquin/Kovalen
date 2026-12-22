@@ -96,6 +96,16 @@ static struct {
     uint64_t blocks, scans, floods, dropped_blocked, dropped_limited, untracked;
     uint64_t audit_suppressed;
 } stats;
+/* Connections this machine ended (K497; fwguard.h, STRAGGLERS): a ring,
+ * the oldest overwritten. at_ms 0: a free slot. */
+struct ended_conn {
+    uint32_t local, peer;
+    uint16_t local_port, peer_port;
+    uint64_t at_ms;
+};
+static struct ended_conn ended[FWGUARD_ENDED_SLOTS];
+static size_t ended_next;
+static uint64_t stragglers;             /* segments not counted as probes     */
 static struct audit_record audit[AUDIT_QUEUE];
 static size_t audit_head, audit_count;
 static uint64_t audit_minute;           /* the minute (uptime / 60 s) counted */
@@ -472,6 +482,42 @@ bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open
     return inbound(source, port, BUCKET_UDP, open);
 }
 
+void fwguard_tcp_ended(uint32_t local, uint16_t local_port, uint32_t peer, uint16_t peer_port)
+{
+    if (peer == 0 || (peer >> 24) == 127 || ip_is_local(peer))
+        return;                                 /* loopback never meets the guard */
+    uint64_t now = now_ms();
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    struct ended_conn *slot = &ended[ended_next];
+    ended_next = (ended_next + 1) % FWGUARD_ENDED_SLOTS;
+    slot->local = local;
+    slot->peer = peer;
+    slot->local_port = local_port;
+    slot->peer_port = peer_port;
+    slot->at_ms = now != 0 ? now : 1;           /* 0 marks a free slot */
+    spin_unlock_irqrestore(&guard_lock, flags);
+}
+
+bool fwguard_tcp_after_end(uint32_t source, uint16_t source_port, uint32_t destination,
+                           uint16_t port)
+{
+    uint64_t now = now_ms();
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&guard_lock);
+    /* 64 slots of 16 bytes: a few cache lines, read only for a segment
+     * that found no socket - never on an established flow's path. */
+    for (size_t i = 0; i < FWGUARD_ENDED_SLOTS && !found; i++) {
+        const struct ended_conn *c = &ended[i];
+        found = c->at_ms != 0 && c->peer == source && c->peer_port == source_port &&
+                c->local_port == port && (c->local == 0 || c->local == destination) &&
+                now - c->at_ms < FWGUARD_ENDED_MS;
+    }
+    if (found)
+        stragglers++;
+    spin_unlock_irqrestore(&guard_lock, flags);
+    return found;
+}
+
 /* ------------------------------------------------------------ the audit -- */
 
 static void address_text(uint32_t a, char *out, size_t size)
@@ -600,6 +646,7 @@ void fwguard_get_status(struct net_guard_status *out)
     out->dropped_limited = stats.dropped_limited;
     out->untracked = stats.untracked;
     out->audit_suppressed = stats.audit_suppressed;
+    out->stragglers = stragglers;
     spin_unlock_irqrestore(&guard_lock, flags);
     out->table_size = FWGUARD_SETS * FWGUARD_WAYS;
     out->scan_ports = FWGUARD_SCAN_PORTS;
@@ -720,6 +767,9 @@ void fwguard_test_reset(void)
             }
     memset(buckets, 0, sizeof buckets);
     memset(&stats, 0, sizeof stats);
+    memset(ended, 0, sizeof ended);
+    ended_next = 0;
+    stragglers = 0;
     audit_head = audit_count = 0;
     audit_in_minute = 0;
     audit_lost = 0;

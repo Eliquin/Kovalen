@@ -1402,7 +1402,8 @@ struct net_guard_entry {
 };
 _Static_assert(sizeof(struct net_guard_entry) == 48, "struct net_guard_entry is ABI");
 
-#define NET_GUARD_STATUS_VERSION 1u
+#define NET_GUARD_STATUS_VERSION 2u  /* 2: stragglers (K497), in what was
+                                        reserved2 - the size is unchanged */
 struct net_guard_status {
     uint32_t version;           /* NET_GUARD_STATUS_VERSION of what was written */
     uint32_t size;              /* bytes written                              */
@@ -1422,7 +1423,10 @@ struct net_guard_status {
     uint32_t tcp_per_s, tcp_burst;
     uint32_t udp_per_s, udp_burst;
     uint64_t uptime_ms;         /* when this was taken                        */
-    uint8_t  reserved2[8];      /* 0                                          */
+    /* Version 2 (K497; 0 from version 1): segments that found no socket
+     * but belonged to a connection this machine had just ended (a reset,
+     * a connect given up) - stragglers, not counted as probes. */
+    uint64_t stragglers;
 };
 #define NET_GUARD_STATUS_SIZE_V1 128u
 _Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V1,

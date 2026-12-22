@@ -339,6 +339,10 @@ static int show_guard(void)
            "remembered.\n", (unsigned long)st.blocks_started, (unsigned long)st.scans,
            (unsigned long)st.floods, (unsigned long)st.dropped_blocked,
            (unsigned long)st.dropped_limited, st.tracked, st.table_size);
+    /* Version 2 (K497): late segments of connections this machine ended. */
+    if (st.version >= 2 && st.stragglers > 0)
+        printf("%lu late segment(s) of connections this machine ended were not counted as "
+               "probes.\n", (unsigned long)st.stragglers);
     free(list);
     return 0;
 }

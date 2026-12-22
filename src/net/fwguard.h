@@ -23,6 +23,23 @@
  * socket sent to (udp.c) - never meet the guard: it can't break what this
  * machine asked for, and an established flow pays nothing for it.
  *
+ * STRAGGLERS (K497). When this machine ENDS a connection itself - a reset
+ * (a program closed with unread data, a listener closed with children
+ * waiting, a time-out) or a connect it gave up on - the peer does not
+ * know at once: what it had in flight, its FIN, a late SYN-ACK, still
+ * arrive, and find no socket. Those are not probes, and a client that
+ * talks a lot to one server (a package manager on one mirror, the network
+ * test's rounds) would otherwise get that server blocked as a scanner -
+ * each ended connection used another local port. So tcp.c tells the
+ * guard each connection it ends (fwguard_tcp_ended), and a segment that
+ * arrives for exactly that connection (both addresses, both ports) within
+ * FWGUARD_ENDED_MS is not counted (fwguard_tcp_after_end). The memory is
+ * a fixed ring of FWGUARD_ENDED_SLOTS: more ends than that in the time
+ * forget the oldest, whose stragglers then count as before. Only this
+ * machine's own ends fill it - nothing a sender on the network does can
+ * make the guard overlook a probe, except to the exact four-tuple of a
+ * connection we just ended with it.
+ *
  * SCANS (the thresholds, from what real scanners do; nmap's timing
  * templates: -T5/-T4/-T3 probe as fast as answers come, hundreds to
  * thousands of ports a second; -T2 "polite" waits 0.4 s between probes;
@@ -135,6 +152,11 @@
 #define FWGUARD_TCP_BURST           50u
 #define FWGUARD_UDP_PER_S           500u
 #define FWGUARD_UDP_BURST           1000u
+/* Stragglers (K497): connections this machine ended, remembered this
+ * long (a peer's retransmissions of a SYN-ACK last about a minute) in a
+ * ring this big. */
+#define FWGUARD_ENDED_SLOTS         64
+#define FWGUARD_ENDED_MS            120000u
 /* The table. */
 #define FWGUARD_SETS                64
 #define FWGUARD_WAYS                8
@@ -155,6 +177,16 @@ bool fwguard_refuses(uint32_t source);
  * firewalled port. `flags`: its TCP flags. True: drop it silently - a SYN
  * over its source's rate, or a probe that has just got its source blocked. */
 bool fwguard_tcp(uint32_t source, uint16_t port, uint8_t flags, bool open);
+/* K497: tcp.c ended the connection local:local_port <-> peer:peer_port
+ * itself (a reset, or a connect given up); the peer's stragglers are not
+ * probes (STRAGGLERS above). Only for a peer on the network. */
+void fwguard_tcp_ended(uint32_t local, uint16_t local_port, uint32_t peer, uint16_t peer_port);
+/* Is a segment from source:source_port to destination:port, which found
+ * no socket, a straggler of a connection we ended in the last
+ * FWGUARD_ENDED_MS? Then tcp.c does not show it to fwguard_tcp (counted
+ * in net_guard_status.stragglers). The firewall still decides it. */
+bool fwguard_tcp_after_end(uint32_t source, uint16_t source_port, uint32_t destination,
+                           uint16_t port);
 /* The same for a UDP datagram that is not a reply. `destination` tells a
  * broadcast (never a probe, never limited) from one to us. */
 bool fwguard_udp(uint32_t source, uint32_t destination, uint16_t port, bool open);

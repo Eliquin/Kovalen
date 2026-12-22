@@ -233,8 +233,14 @@ static bool synchronized(uint32_t state)
 
 void tcp_abort(struct sock *s, int error)
 {
-    if (synchronized(s->tcp.state) && s->tcp.state != SOCKET_STATE_TIME_WAIT)
+    bool reset = synchronized(s->tcp.state) && s->tcp.state != SOCKET_STATE_TIME_WAIT;
+    if (reset)
         tcp_send_rst_for(s);
+    /* K497: what the peer still had in flight (or a late SYN-ACK, for a
+     * connect given up) will find no socket; the guard must not count it
+     * as a probe (fwguard.h, STRAGGLERS). */
+    if (reset || s->tcp.state == SOCKET_STATE_SYN_SENT)
+        fwguard_tcp_ended(s->local_address, s->local_port, s->remote_address, s->remote_port);
     tcp_enter_closed(s, error);
 }
 
@@ -1160,7 +1166,12 @@ void tcp_input(uint32_t source, uint32_t destination, const uint8_t *tcp, size_t
                    (new_one ? firewall_allows_in(FIREWALL_TCP, source, seg.destination_port,
                                                  s != NULL ? s->log.app : NULL)
                             : !firewall_peer_blocked(source));
-    if (fresh && fwguard_tcp(source, seg.destination_port, seg.flags, allowed && s != NULL)) {
+    /* K497: a straggler of a connection we just ended is no probe. */
+    bool straggler = fresh && s == NULL &&
+                     fwguard_tcp_after_end(source, seg.source_port, destination,
+                                           seg.destination_port);
+    if (fresh && !straggler &&
+        fwguard_tcp(source, seg.destination_port, seg.flags, allowed && s != NULL)) {
         spin_unlock_irqrestore(&inet_lock, flags);
         return;
     }
