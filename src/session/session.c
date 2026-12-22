@@ -92,15 +92,30 @@ static struct wait_queue console_done = WAIT_QUEUE_INIT(console_done, "console d
 static struct mutex session_mutex = MUTEX_INIT(session_mutex, "session");
 
 /*
- * The login gate (K496): a login commits (logged_in set) and an account
- * is deleted (with its home) under it, one at a time - so a delete never
- * runs between a login's "the account exists" and its home, and "not
- * logged in" stays true until the home is gone. Lock order: session_mutex
- * (login_result_op), then this, then whatever account_delete and
- * homes_retire take (the accounts store, the vault, homes_lock, file
- * systems); none of those ever take this or session_mutex.
+ * The login gate (K496, shortened by K501): a login commits (logged_in
+ * set) under it, and a delete checks "not logged in" and names the
+ * account it deletes (`deleting`) under it - then lets it go for the slow
+ * part (accountk's answer, the whole home tree) and takes it once more to
+ * clear the name. A login of the account being deleted is refused at
+ * once, never kept waiting: the gate is held only for a few checks, so a
+ * login result (which holds session_mutex) never waits for a delete, and
+ * no SYS_SESSION call stalls behind one. The guarantees stay: a delete
+ * never runs between a login's "the account exists" and its home (the
+ * commit sees `deleting` or the account gone), "not logged in" stays true
+ * until the home is gone (the name is cleared only after), and a login
+ * checked against a deleted account never commits as one made again with
+ * its name (the uid check, K499).
+ *
+ * Deletes run one at a time (delete_mutex, taken before the gate; it is
+ * held across the slow part, but only another delete waits for it).
+ * Lock order: delete_mutex, session_mutex (login_result_op; never both),
+ * then the gate, then whatever account_delete and homes_retire take (the
+ * accounts store, the vault, homes_lock, file systems); none of those
+ * ever take the gate, delete_mutex or session_mutex.
  */
 static struct mutex login_gate = MUTEX_INIT(login_gate, "session logins");
+static struct mutex delete_mutex = MUTEX_INIT(delete_mutex, "session account delete");
+static char deleting[ACCOUNT_NAME_MAX];     /* under login_gate: "" when none */
 
 static bool unsaved_change(int err);        /* the forced change, below */
 
@@ -471,8 +486,11 @@ static bool login_commit(const char *name, struct cred who)
 {
     mutex_lock(&login_gate);
     struct account_entry a;
-    bool exists = strcmp(name, "root") == 0 ||
-                  (account_by_name(name, &a) && a.uid == who.uid && a.uid != UID_NOBODY);
+    /* Being deleted right now (K501): refused at once, as if gone. */
+    bool being_deleted = deleting[0] != '\0' && strcmp(deleting, name) == 0;
+    bool exists = !being_deleted &&
+                  (strcmp(name, "root") == 0 ||
+                   (account_by_name(name, &a) && a.uid == who.uid && a.uid != UID_NOBODY));
     if (exists) {
         uint64_t flags = spin_lock_irqsave(&state_lock);
         logged_in = true;
@@ -484,7 +502,11 @@ static bool login_commit(const char *name, struct cred who)
         spin_unlock_irqrestore(&state_lock, flags);
     }
     mutex_unlock(&login_gate);
-    if (!exists) {
+    if (!exists && being_deleted) {
+        klog_fail("Session: refused a login as '%s': the account is being deleted", name);
+        security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
+                       "refused: the account was being deleted when its login would commit");
+    } else if (!exists) {
         klog_fail("Session: refused a login as '%s': the account was deleted (or made again) "
                   "meanwhile", name);
         security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
@@ -494,7 +516,8 @@ static bool login_commit(const char *name, struct cred who)
 }
 
 /* Tests: called inside a delete, between its check and account_delete,
- * with the login gate held (K496's race made deterministic). */
+ * with the account named as being deleted and the login gate NOT held
+ * (K496's race made deterministic; K501: logins go on meanwhile). */
 static void (*delete_test_hook)(const char *name);
 
 void session_test_delete_hook(void (*hook)(const char *name))
@@ -508,22 +531,34 @@ int session_delete_account(const char *name, bool delete_home, char *kept, size_
     if (size > 0)
         kept[0] = '\0';
     *home_error = 0;
+    if (strlen(name) >= sizeof deleting)
+        return account_delete(name);    /* no account has such a name: its
+                                         * own answer (-EPERM, -ENOENT) */
+    mutex_lock(&delete_mutex);
+    /* Under the gate, briefly: "not logged in", and the name marked, so
+     * a login of it from now on is refused (K501). */
     mutex_lock(&login_gate);
     char current[ACCOUNT_NAME_MAX];
-    int err = 0;
-    if (session_user(current, sizeof current, NULL) && strcmp(current, name) == 0) {
-        err = -EBUSY;
-    } else {
+    bool busy = session_user(current, sizeof current, NULL) && strcmp(current, name) == 0;
+    if (!busy)
+        strlcpy(deleting, name, sizeof deleting);
+    mutex_unlock(&login_gate);
+    int err = -EBUSY;
+    if (!busy) {
+        /* The slow part, without the gate: accountk's answer, the home. */
         void (*hook)(const char *) = __atomic_load_n(&delete_test_hook, __ATOMIC_ACQUIRE);
         if (hook != NULL)
             hook(name);
         err = account_delete(name);
+        if (err == 0) {
+            int home = homes_retire(name, delete_home, kept, size);
+            *home_error = home > 0 ? 0 : home;
+        }
+        mutex_lock(&login_gate);
+        deleting[0] = '\0';
+        mutex_unlock(&login_gate);
     }
-    if (err == 0) {
-        int home = homes_retire(name, delete_home, kept, size);
-        *home_error = home > 0 ? 0 : home;
-    }
-    mutex_unlock(&login_gate);
+    mutex_unlock(&delete_mutex);
     return err;
 }
 

@@ -157,8 +157,8 @@ void session_test_login(const char *name, struct cred who);
  * it was committed. */
 bool session_test_login_commit(const char *name, struct cred who);
 /* Tests only: `hook` runs inside session_delete_account, after its "not
- * logged in" check and before the delete, with the login gate held
- * (NULL: none). */
+ * logged in" check and before the delete, with the account marked as
+ * being deleted and the login gate free (K501; NULL: none). */
 void session_test_delete_hook(void (*hook)(const char *name));
 void session_test_forget(void);
 /* Tests only: the logout counts process `pid` as one of the person's
