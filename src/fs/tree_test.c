@@ -23,6 +23,7 @@
  *   path_join_never_gives_a_cut_path
  */
 #include "test/ktest.h"
+#include "lib/kprintf.h"
 #include "test/ktest_disk.h"
 #include "fs/tree.h"
 #include "fs/vfs.h"
@@ -110,6 +111,9 @@ static void linear_on(struct ktest_context *ktest_ctx, const char *top, const ch
     KCHECK(passes_1000 <= 1000 / TREE_BATCH + 3);
     /* Linear: five times the files, at most twice five times the time
      * (QEMU's noise). Quadratic was 10-20 times (session.tree). */
+    kprintf("      %s: 1,000 files %lu us, 5,000 files %lu us (%lu.%lu times)\n", what,
+            t1000 / 1000, t5000 / 1000, t1000 ? t5000 / t1000 : 0,
+            t1000 ? (t5000 * 10 / t1000) % 10 : 0);
     if (timed && t5000 > 10 * t1000)
         ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s: 1,000 files %lu us, 5,000 files %lu us",
                    what, t1000 / 1000, t5000 / 1000);

@@ -276,6 +276,15 @@ struct fat_volume {
         bool     valid;
         uint32_t dir;
         uint32_t slot;                  /* an entry's first slot               */
+        /* Where the scan that found it was in the folder's cluster chain
+         * (chain_get's cursor), so the next lookup starts there instead
+         * of walking the chain from its first cluster - else each lookup
+         * still cost the folder's length / 128 (the tree test measured
+         * 8-15 times for 5 times the files). Every FAT change but an
+         * append forgets all hints (fat_set: a cluster freed, a link cut
+         * or relinked), so the cursor names the chain as it is; chain_get
+         * starts over from the first cluster if it is past the place. */
+        struct chain_pos pos;
     } hints[LOOKUP_HINTS];
     uint32_t hint_next;                 /* the one replaced next (round robin) */
     bool     was_dirty;                 /* not unmounted cleanly last time    */
@@ -1213,14 +1222,15 @@ static struct lookup_hint *hint_for(struct fat_volume *v, uint32_t dir)
     return NULL;
 }
 
-static void hint_set(struct fat_volume *v, uint32_t dir, uint32_t slot)
+static void hint_set(struct fat_volume *v, uint32_t dir, uint32_t slot,
+                     const struct chain_pos *pos)
 {
     struct lookup_hint *h = hint_for(v, dir);
     if (h == NULL) {
         h = &v->hints[v->hint_next];
         v->hint_next = (v->hint_next + 1) % LOOKUP_HINTS;
     }
-    *h = (struct lookup_hint){ true, dir, slot };
+    *h = (struct lookup_hint){ true, dir, slot, *pos };
 }
 
 /* Does the entry the scan found have `name`, by its own name or (if it
@@ -1260,6 +1270,8 @@ static int dir_lookup_named(struct fat_volume *v, uint32_t dir, const char *name
     uint32_t from = h != NULL ? h->slot : 0;
     if (from > 0) {
         scan_start(&s, v, dir, from);
+        if (valid_cluster(v, h->pos.cluster))
+            s.pos = h->pos;             /* (else from the first cluster) */
         for (;;) {
             int r = scan_entry(&s, e, found);
             if (r < 0)
@@ -1267,7 +1279,7 @@ static int dir_lookup_named(struct fat_volume *v, uint32_t dir, const char *name
             if (r == 0)
                 break;
             if (entry_named(e, found, name, length)) {
-                hint_set(v, dir, e->first_slot);
+                hint_set(v, dir, e->first_slot, &s.pos);
                 return 0;
             }
         }
@@ -1280,7 +1292,7 @@ static int dir_lookup_named(struct fat_volume *v, uint32_t dir, const char *name
         if (r == 0 || (from > 0 && e->first_slot >= from))
             return -ENOENT;
         if (entry_named(e, found, name, length)) {
-            hint_set(v, dir, e->first_slot);
+            hint_set(v, dir, e->first_slot, &s.pos);
             return 0;
         }
     }
