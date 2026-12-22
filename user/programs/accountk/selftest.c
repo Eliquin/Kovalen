@@ -103,9 +103,13 @@ static bool     store_unfinished;
 static int      unfinished_asides;
 static int      settles;
 
+static int settle_error;                /* 0, or what settle fails with */
+
 static int t_store_settle(bool whole)
 {
     settles++;
+    if (settle_error != 0)
+        return settle_error;
     if (store_size == -ENODEV)
         return -ENODEV;
     if (!store_unfinished)
@@ -962,6 +966,24 @@ static void test_an_unfinished_first_save(void)
                                       ACCOUNT_ENTRY_STORE_DAMAGED)) ==
           ACCOUNT_ENTRY_DEFAULT_PASSWORD, "not locked, as a new disk (%x)",
           account_flags_of_root());
+
+    /* Cut between two lines, and the settle fails (a read-only volume,
+     * every .unfinished-N taken): never taken as the list - root locked as
+     * for an unreadable file, nothing saved, carol not lost for good
+     * (review of K426). */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = carol != NULL ? (int64_t)(carol - store) : 10;
+    store_unfinished = true;
+    settle_error = -EROFS;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    settle_error = 0;
+    CHECK(store_writes == writes, "nothing saved over the cut file");
+    CHECK(account_flags_of_root() & ACCOUNT_ENTRY_STORE_UNREADABLE,
+          "root locked while it can't be settled (%x)", account_flags_of_root());
+    CHECK(check("root", "toor") != 0, "no built-in password");
+    store_unfinished = false;
 
     /* Whole (cut after its sync, before its rename): it is the file. */
     start(0);

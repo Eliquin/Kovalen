@@ -580,9 +580,24 @@ void accounts_reload(bool keep)
              * nobody was told had worked. */
             int settled = accountk_io->store_settle(err == 0 &&
                                                     accounts_complete(text, (size_t)size));
-            if (settled < 0 && settled != -ENODEV)
+            if (settled < 0 && settled != -ENODEV) {
                 accountk_log("can't settle an unfinished save of the accounts (%s)",
                              error_name(-settled));
+                /* What was read may be a cut accounts.new that parses (cut
+                 * between two lines): taking it would drop the accounts at
+                 * the end of the list, and the next save would make that
+                 * permanent (review of K426). Without the end line, do as
+                 * for a file that can't be read: root locked, nothing
+                 * touched, read again at the next login. */
+                if (!(err == 0 && accounts_complete(text, (size_t)size))) {
+                    if (state == STORE_WHOLE)
+                        lock(STORE_UNREADABLE);
+                    secure_zero(parsed, sizeof parsed);
+                    accountk_log("the accounts file may be an unfinished save: root is locked, "
+                                 "it is read again at the next login");
+                    break;
+                }
+            }
             if (settled == 1 && !accounts_complete(text, (size_t)size))
                 err = -EINVAL;              /* (kept aside: never the file) */
             if (err != 0 && settled == 1 && pass == 0) {

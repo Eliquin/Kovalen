@@ -464,17 +464,20 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
     case SYS_FS_SYNC: case SYS_FS_INFO: case SYS_CHDIR: case SYS_GETCWD:
     case SYS_CHMOD: case SYS_CHOWN: case SYS_LINK: case SYS_LOCK:
     case SYS_FILE_SYNC: case SYS_FILE_REPLACE: case SYS_FILE_PREAD: case SYS_FILE_PWRITE:
-    /* Sockets: the network grants decide (netaccess.c, firewall.c). */
-    case SYS_SOCKET:
-        /* But not the list of every program's sockets (netstat): other
-         * programs' connections, like NET_CONN_LOG below (K410). */
-        return op != SOCKET_LIST;
     /* Signals and priorities: only its own programs (agent_may_touch). */
     case SYS_SIGNAL: case SYS_SCHED:
     /* Who it is; read-only facts about the machine programs need to run
      * (the processors, the memory). */
     case SYS_IDENTITY: case SYS_SYSTEM_INFO: case SYS_CPU_STATS: case SYS_HWINFO:
         return true;
+    /* Sockets: the network grants decide (netaccess.c, firewall.c) - but
+     * not the list of every program's sockets (netstat): other programs'
+     * connections, like NET_CONN_LOG below (K410). A case of its own: `op`
+     * is only SYS_SOCKET's operation; for the calls above it is a handle,
+     * a length or an exit code, and must not be compared with SOCKET_LIST
+     * (a review found every call above refused for the value 14). */
+    case SYS_SOCKET:
+        return op != SOCKET_LIST;
     case SYS_CLOCK:
         return op == CLOCK_OP_GET || op == CLOCK_OP_RESOLUTION || op == CLOCK_OP_SLEEP ||
                op == CLOCK_OP_ZONE;

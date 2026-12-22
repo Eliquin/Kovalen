@@ -179,6 +179,21 @@ static struct block_device *found_get(void)
         block_put(dev);
         return NULL;                    /* claimed now: not used, still known */
     }
+    if (dev != NULL) {
+        /* A read that fails is not "the disk changed": crypt_probe answers
+         * false for both, so read the header's first sector first. On an
+         * error the volume stays known and isn't used now, and a login
+         * then waits instead of going on without the homes (review of
+         * K495). */
+        uint8_t sector[512];
+        int err = block_read(dev, 0, 1, sector);
+        secure_zero(sector, sizeof sector);
+        if (err < 0) {
+            block_put(dev);
+            klog_warn("Homes: %s can't be read now (%d): not used, still known", name, err);
+            return NULL;
+        }
+    }
     bool ready = false;
     uint8_t this_id[16];
     uint64_t generation = block_generation();
@@ -477,10 +492,28 @@ int vault_before_password_check(const char *name, const char *password)
     struct block_device *dev = closed ? found_get() : NULL;
     mutex_lock(&state_lock);
     bool wait = dev != NULL && wait_ms_locked(name, timer_uptime_ms()) > 0;
+    bool still_known = found_known;
     mutex_unlock(&state_lock);
+    if (dev == NULL && closed) {
+        /* The homes are closed and their disk can't be used right now. Go on
+         * without them only when there really are none. A disk claimed for
+         * a moment or one whose read failed stays known (found_get): refuse,
+         * as a failed crypt_open did when a reference was kept (before
+         * K495). Otherwise one I/O error would let the login go on to
+         * accountk without the accounts inside the homes (review of K495).
+         * A disk that went, or now holds something else, was forgotten: the
+         * same as none at boot, unless another disk holds the homes now. */
+        mutex_unlock(&work_lock);
+        if (still_known || vault_scan()) {
+            security_event(SECURITY_EVENT_LOGIN_DELAYED, UID_NOBODY, 0, name,
+                           "the encrypted homes can't be read right now");
+            return -EAGAIN;
+        }
+        return 0;                       /* the disk went: no homes here now */
+    }
     if (dev == NULL) {
         mutex_unlock(&work_lock);
-        return 0;                       /* open already, or the disk went */
+        return 0;                       /* open already */
     }
     if (wait) {
         block_put(dev);

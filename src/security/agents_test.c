@@ -461,6 +461,14 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     /* Every program's sockets (netstat) are other programs' business,
      * as the connection log is (K410). */
     KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, SOCKET_LIST), -EACCES);
+    /* SOCKET_LIST's number means nothing to other calls: handle 14, a
+     * 14-byte read, exit code 14 (a review found these refused). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HANDLE_CLOSE, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_FILE_READ, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SLEEP, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_EXIT, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_SEND, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HWINFO, SOCKET_LIST), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_GET, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);

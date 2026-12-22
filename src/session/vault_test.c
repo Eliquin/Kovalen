@@ -789,6 +789,44 @@ KTEST(vault_never_keeps_a_reference_to_a_found_disk)
     homes_refresh();
 }
 
+static const struct block_ops *unread_real;
+static int never_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    (void)dev; (void)lba; (void)count; (void)buffer;
+    return -EIO;
+}
+
+/*
+ * Review of K495: with no reference kept, a found vault whose disk can't
+ * be read for a moment must refuse a login (-EAGAIN), not let it go on to
+ * accountk without the accounts inside the homes; and stays known.
+ */
+KTEST(vault_a_read_error_refuses_the_login_instead_of_skipping_the_homes)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    struct block_device *disk = ready_disk("ktvunread");
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK(vault_scan());
+    unread_real = disk->ops;
+    struct block_ops failing = *unread_real;
+    failing.read = never_read;
+    block_cache_forget_disk(disk);
+    disk->ops = &failing;
+    KCHECK_EQ(vault_before_password_check("ktuser", "wrong"), -EAGAIN);
+    KCHECK(vault_present());            /* still known: not forgotten */
+    disk->ops = unread_real;
+    /* Readable again: the password is checked (and is wrong). */
+    KCHECK(vault_before_password_check("ktuser", "wrong") != -EAGAIN);
+    KCHECK(vault_present());
+    drop_disk(&disk);
+    KCHECK(disk == NULL);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
 KTEST(vault_logout_locks_the_volume)
 {
     char recovery[CRYPT_RECOVERY_TEXT], where[FILE_PATH_MAX];
