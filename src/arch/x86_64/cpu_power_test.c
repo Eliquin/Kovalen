@@ -499,7 +499,7 @@ KTEST(cpupm_profile_system_call_takes_only_profiles)
     KCHECK(p != NULL);
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, p), 0);
     uint32_t before = p->cpu.profile_chosen, saver_before = p->cpu.saver_on_battery;
-    KCHECK_EQ(p->h.version, 2);
+    KCHECK_EQ(p->h.version, 3);              /* K508: the idle counts' moment */
     KCHECK_EQ(sys_power_policy(POWER_POLICY_CPU_PROFILE, HWINFO_PROFILE_PERFORMANCE, 0, 0, 0), 0);
     KCHECK_EQ(sys_power_policy(POWER_POLICY_SAVER_ON_BATTERY, 0, 0, 0, 0), 0);
     KCHECK_EQ(hwinfo_fill(HWINFO_POWER, 0, true, p), 0);
