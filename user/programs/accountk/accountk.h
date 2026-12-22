@@ -39,6 +39,10 @@ struct accountk_io {
      * becomes the file; not - kept aside, as before the save. 1 if so, 0
      * if accounts itself was read, or an error. */
     int      (*store_settle)(bool whole);
+    /* K427: the newest damaged file kept aside (accounts.damaged-N), for
+     * a recovery after a restart: its size, -ENOENT, -ENODEV, -EFBIG, or
+     * the disk's error. Hostile input: only salvaged. */
+    int64_t  (*store_read_aside)(void *out, size_t size);
     /* Wait a moment (a read error that may pass is tried again). */
     void     (*pause_ms)(uint64_t ms);
     int      (*publish)(const struct account_svc_entry *list, size_t count);
@@ -84,12 +88,28 @@ struct accountk_account {
     uint8_t  salt[ACCOUNTK_SALT];
     uint8_t  hash[ACCOUNTK_HASH];
 };
-int    accounts_parse(const char *text, size_t size, struct accountk_account *out);
+/* The file into `out` (ACCOUNT_LIST_MAX): 0, or -EINVAL (refused whole).
+ * *next_uid_out (may be NULL): the uid the next account gets - the
+ * file's next-uid line or one past its highest uid, whichever is higher
+ * (K499: never a uid given before). */
+int    accounts_parse(const char *text, size_t size, struct accountk_account *out,
+                      uint32_t *next_uid_out);
 /* A damaged file's whole lines (G8): every line that keeps the rules on
  * its own, root's left out, a name or number twice left out both times.
- * `out` holds ACCOUNT_LIST_MAX; returns how many. */
-size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out);
-size_t accounts_format(const struct accountk_account *list, char *out, size_t size);
+ * `out` holds ACCOUNT_LIST_MAX; returns how many. *report (may be NULL):
+ * how many account lines were not kept (broken, twice, past the most),
+ * and the next uid the file remembered, if its next-uid line was whole
+ * (K427, K499: a recovery never gives a uid twice either; 0 if none). */
+struct accounts_salvage_report {
+    size_t   refused;
+    uint32_t next_uid;
+};
+size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out,
+                        struct accounts_salvage_report *report);
+/* The file's text: the next-uid line says `next` (or one past the
+ * highest uid in `list`, if that is higher). */
+size_t accounts_format(const struct accountk_account *list, uint32_t next, char *out,
+                       size_t size);
 /* Does `text` end with the file's end line, which only a whole file has
  * (K426: a first save cut short is a prefix)? */
 bool   accounts_complete(const char *text, size_t size);

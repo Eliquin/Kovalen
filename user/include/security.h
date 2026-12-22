@@ -110,6 +110,10 @@ static inline int64_t login_wait(const char *name)
  * kernel's list as root -> its pid (wait_child for its exit code). */
 static inline int64_t login_root_run(struct login_root_run *request)
 { return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
+/* The desktop names the portalk it started for a root dialog (K488):
+ * only that one may call login_root_run (0: none). */
+static inline int login_root_dialog(int64_t pid)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_ROOT_DIALOG, 0, 0, pid); }
 /* The caller's own password (the logged-in person, not an agent). */
 static inline int login_password(const char *old_password, const char *new_password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_PASSWORD, 0, old_password, new_password); }

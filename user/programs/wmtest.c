@@ -48,6 +48,7 @@
 #include "wm/wm.h"
 #include "gfx/gfx.h"
 #include "system_prefs.h"
+#include "security.h"
 
 #define READY_FILE   "/tmp/wmtest.ready"
 #define ANSWER_MS    3000       /* the desktop answers within this     */
@@ -2021,6 +2022,10 @@ static int root_mode(const char *action_text, const char *argument, bool option)
         action_text[1] != '\0')
         return 2;
     unsigned action = (unsigned)(action_text[0] - '0');
+    /* K488: only the session's desktop names the root dialog's portalk;
+     * a program of the person's can't name itself (or anyone). */
+    CHECK(login_root_dialog(getpid()) == -EPERM);
+    CHECK(login_root_dialog(0) == -EPERM);
     struct wm_window *w = plain_window("wmtest root", 320, 200);
     if (w == NULL)
         return 1;

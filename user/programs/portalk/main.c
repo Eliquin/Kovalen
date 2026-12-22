@@ -332,13 +332,6 @@ static int64_t give_answer(uint32_t question, uint32_t how, uint32_t duration_s)
     return agent_answer(question, how, duration_s);
 }
 
-static int asking_setup(kui_app *app, void *user)
-{
-    (void)user;
-    /* Allow goes live a moment after the window shows (agentask.h). */
-    return kui_timer_start(app, ASK_MSG_ARM, ASKING_ARM_MS, false);
-}
-
 static int agent_question(int argc, char **argv)
 {
     uint32_t id;
@@ -369,7 +362,10 @@ static int agent_question(int argc, char **argv)
         .size = sizeof def, .title = title, .icon = "info", .width = ASKING_WIDTH,
         .height = ASKING_HEIGHT + (strlen(a.what) > ASKING_LONG_TEXT ? ASKING_LONG_EXTRA : 0),
         .state = &a, .view = asking_view, .update = asking_update,
-        .close_msg = ASK_MSG_DENY, .setup = asking_setup,
+        .close_msg = ASK_MSG_DENY,
+        /* Allow goes live ASKING_ARM_MS after the window is in front
+         * (agentask.h, K486): the runner tells us when. */
+        .shown_msg = ASK_MSG_SHOWN,
     };
     int r = kui_run_app(&def);
     if (r < 0) {
@@ -491,12 +487,6 @@ static int root_poll(struct rootask *r, int *exit_code)
     return got < 0 ? (int)got : 1;
 }
 
-static int root_setup(kui_app *app, void *user)
-{
-    (void)user;
-    return kui_timer_start(app, ROOT_MSG_ARM, ROOTASK_ARM_MS, false) < 0 ? -EIO : 0;
-}
-
 static int root_work(int argc, char **argv)
 {
     uint32_t ticket, action, option;
@@ -521,7 +511,10 @@ static int root_work(int argc, char **argv)
         .height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
                   (strlen(r.what) > 56 ? 38 : 0),
         .state = &r, .view = rootask_view, .update = rootask_update,
-        .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL, .setup = root_setup,
+        .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL,
+        /* Typing is allowed ROOTASK_ARM_MS after the dialog is in front
+         * (rootask.h, K486): the runner tells us when. */
+        .shown_msg = ROOT_MSG_SHOWN,
     };
     int result = kui_run_app(&def);
     rootask_wipe(&r);

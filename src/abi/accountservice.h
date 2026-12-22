@@ -63,6 +63,13 @@
  *       there was nothing unfinished (accounts itself was read: damaged
  *       is damaged), -ENODEV without a system disk, or an error (it stays
  *       where it is).
+ *   ACCOUNT_SVC_STORE_READ_ASIDE (void *out, size)
+ *       K427: the newest damaged file kept aside (accounts.damaged-N, the
+ *       highest N): its size, -ENOENT if none, -ENODEV without a system
+ *       disk, -EFBIG if it doesn't fit in `size` (at most
+ *       ACCOUNT_SVC_FILE_MAX is read), or the disk's error. A damaged
+ *       file is hostile input: accountk keeps only lines that keep every
+ *       rule on their own (accounts_salvage), for the next RECOVER.
  */
 #ifndef ABI_ACCOUNTSERVICE_H
 #define ABI_ACCOUNTSERVICE_H
@@ -83,8 +90,9 @@
                                              * kept; returns its size (0: none) */
 #define ACCOUNT_SVC_STORE_SET_ASIDE 41u     /* (): accounts -> accounts.damaged-N */
 #define ACCOUNT_SVC_STORE_SETTLE    42u     /* (whole): an unfinished first save */
+#define ACCOUNT_SVC_STORE_READ_ASIDE 43u    /* (buffer, size): accounts.damaged-N back */
 #define ACCOUNT_SVC_FIRST           ACCOUNT_SVC_ATTACH
-#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_STORE_SETTLE
+#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_STORE_READ_ASIDE
 #define ACCOUNT_SVC_KEEP_MAX        16384   /* KEEP's most bytes                */
 
 #define ACCOUNT_SVC_SECRET_MAX      136     /* a password (128) and its '\0' */

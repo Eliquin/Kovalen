@@ -64,6 +64,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             abort();
         size_t n = apps_list_format(out, room, entries, count);
         CHECK(n > 0 && n < room);
+        /* K500: what it writes is complete; no shorter prefix is. */
+        CHECK(apps_list_complete(out, n));
+        for (size_t cut = 0; cut < n; cut++)
+            CHECK(!apps_list_complete(out, cut));
         size_t count2 = 0;
         CHECK(apps_list_parse(out, n, again, &count2) == 0);
         CHECK(count2 == count);

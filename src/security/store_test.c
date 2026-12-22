@@ -346,6 +346,85 @@ KTEST(security_store_attach_finishes_or_undoes_a_cut_save)
     ram_store_gone();
 }
 
+/* K500: the execution policy's own verdict on a lone exec-policy.new.
+ * A prefix cut between two lines parses, so "it parses" is not "whole":
+ * only a file ending with the end line is promoted; a cut one is kept
+ * aside and trusts nothing. A file saved before K500 (no end line) is
+ * still read when it is `exec-policy` itself. Every result is taken
+ * first and checked after the real store and policy are back. */
+KTEST(security_policy_promotes_only_a_whole_first_save)
+{
+    KCHECK(ram_store());
+    struct saved_store saved;
+    save_store(&saved);
+    struct filesystem *fs = vfs_mounted_at(RAM_TOP);
+    KCHECK(fs != NULL);
+    if (fs == NULL) {
+        ram_store_gone();
+        return;
+    }
+    static const char head[] = "# Kovalen execution control\n";
+    static const char one[] = "allow\t-\t0\t/tmp/ktpolicy-a\n";
+    static const char two[] = "allow\t-\t0\t/tmp/ktpolicy-b\n";
+    static const char end[] = "# end of the execution policy\n";
+    static char text[512];
+    exec_policy_test_reset();
+    security_store_attach(fs, RAM_TOP, "Kovalen/System");
+
+    /* Cut between its two lines: it parses, but has no end line. */
+    ksnprintf(text, sizeof text, "%s%s", head, one);
+    int wrote_cut = security_store_test_write(RAM_FOLDER "/exec-policy.new", text, strlen(text));
+    exec_policy_load_store();
+    size_t cut_places = exec_policy_places(NULL, 0);
+    bool cut_aside = holds(RAM_FOLDER "/exec-policy.unfinished-1", text, strlen(text));
+    bool cut_gone = !exists(RAM_FOLDER "/exec-policy") && !exists(RAM_FOLDER "/exec-policy.new");
+
+    /* Whole, with its end line: it becomes the file. */
+    ksnprintf(text, sizeof text, "%s%s%s%s", head, one, two, end);
+    int wrote_whole = security_store_test_write(RAM_FOLDER "/exec-policy.new", text,
+                                                strlen(text));
+    exec_policy_load_store();
+    size_t whole_places = exec_policy_places(NULL, 0);
+    bool whole_kept = holds(RAM_FOLDER "/exec-policy", text, strlen(text)) &&
+                      !exists(RAM_FOLDER "/exec-policy.new") &&
+                      !exists(RAM_FOLDER "/exec-policy.unfinished-2");
+
+    /* The file itself saved before K500 (no end line): read as before. */
+    exec_policy_test_reset();
+    ksnprintf(text, sizeof text, "%s%s", head, one);
+    int wrote_old = security_store_test_write(RAM_FOLDER "/exec-policy", text, strlen(text));
+    exec_policy_load_store();
+    size_t old_places = exec_policy_places(NULL, 0);
+
+    /* A save writes the end line last. */
+    exec_policy_test_reset();
+    int allowed = exec_policy_allow(RAM_TOP "/Kovalen", 0);
+    void *data = NULL;
+    size_t size = 0;
+    int read = security_store_read("exec-policy", 8192, &data, &size);
+    bool saved_end = read == 0 && size >= sizeof end - 1 &&
+                     memcmp((char *)data + size - (sizeof end - 1), end, sizeof end - 1) == 0;
+    kfree(data);
+    int disallowed = exec_policy_disallow(RAM_TOP "/Kovalen");
+
+    exec_policy_test_reset();           /* (the real store's policy is read again) */
+    restore_store(&saved);
+    ram_store_gone();
+    KCHECK_EQ(wrote_cut, 0);
+    KCHECK_EQ(cut_places, 0u);
+    KCHECK(cut_aside);
+    KCHECK(cut_gone);
+    KCHECK_EQ(wrote_whole, 0);
+    KCHECK_EQ(whole_places, 2u);
+    KCHECK(whole_kept);
+    KCHECK_EQ(wrote_old, 0);
+    KCHECK_EQ(old_places, 1u);
+    KCHECK_EQ(allowed, 0);
+    KCHECK_EQ(read, 0);
+    KCHECK(saved_end);
+    KCHECK_EQ(disallowed, 0);
+}
+
 /* K432: every store path through path_join - a name or a store folder
  * too long for FILE_PATH_MAX is refused (-ENAMETOOLONG, or no store at
  * all), never cut short into the path of another file. The results are

@@ -531,6 +531,38 @@ bool security_store_has_aside(const char *name)
     return found;
 }
 
+/* K427: the newest damaged copy, NAME.damaged-N with the highest N -
+ * the newest, because set_aside takes the first free N and nothing but
+ * the kernel itself writes or removes in the store (the guard). Read as
+ * the kernel, at most `max` bytes (-EFBIG past it), into a kmalloc'd
+ * buffer the caller wipes and frees. -ENOENT: none kept aside. */
+int security_store_read_aside(const char *name, size_t max, void **data_out, size_t *size_out,
+                              unsigned *number_out)
+{
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX], aside[FILE_PATH_MAX];
+    if (!security_store_path(folder))
+        return -ENOENT;
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
+        return -ENAMETOOLONG;
+    struct cred saved = cred_begin_system_work();
+    int err = -ENOENT;
+    for (unsigned n = SECURITY_STORE_ASIDE_MAX; n >= 1 && err == -ENOENT; n--) {
+        if (!aside_name(aside, path, n))
+            continue;
+        struct file_info info;
+        int found = vfs_stat(aside, &info);
+        if (found == -ENOENT)
+            continue;
+        if (found == 0 && info.type != FILE_TYPE_FILE)
+            found = -EISDIR;
+        err = found < 0 ? found : vfs_read_whole(aside, max, data_out, size_out);
+        if (err == 0 && number_out != NULL)
+            *number_out = n;
+    }
+    cred_end_system_work(saved);
+    return err;
+}
+
 /* ------------------------------ an unfinished first save (K426) -- */
 
 /* `path` + ".unfinished-N" (FILE_PATH_MAX): false if it doesn't fit. */

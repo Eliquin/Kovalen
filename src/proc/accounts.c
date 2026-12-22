@@ -1090,6 +1090,38 @@ static int64_t store_settle(uint64_t whole)
     return err;
 }
 
+/* ACCOUNT_SVC_STORE_READ_ASIDE (K427): the newest accounts.damaged-N,
+ * so a recovery after a restart of accountk still keeps the whole lines
+ * of the damaged file (accountk salvages them: every line checked as on
+ * a read, abi/accountservice.h). Bounded like STORE_READ; wiped. */
+static int64_t store_read_aside(uint64_t user_out, uint64_t size)
+{
+    if (!accounts_persistent())
+        return -ENODEV;
+    if (!user_range_ok(user_out, size))
+        return -EFAULT;
+    void *data = NULL;
+    size_t length = 0;
+    unsigned number = 0;
+    int err = security_store_read_aside(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &data, &length,
+                                        &number);
+    if (err == -ENOENT && !accounts_persistent())
+        return -ENODEV;
+    if (err < 0)
+        return err;
+    int64_t result = (int64_t)length;
+    if (length > size)
+        result = -EFBIG;
+    else if (copy_to_user((void *)user_out, data, length) < 0)
+        result = -EFAULT;
+    secure_zero(data, length);
+    kfree(data);
+    if (result >= 0)
+        klog_info("Accounts: the account service read %s.damaged-%u back (%lu bytes) for "
+                  "a recovery", ACCOUNTS_FILE, number, (uint64_t)length);
+    return result;
+}
+
 static int64_t event(struct process *me, uint64_t user_in)
 {
     struct account_svc_event e;
@@ -1190,6 +1222,7 @@ int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t
     case ACCOUNT_SVC_RECALL:        return recall(a1, a2);
     case ACCOUNT_SVC_STORE_SET_ASIDE: return store_set_aside();
     case ACCOUNT_SVC_STORE_SETTLE:  return store_settle(a1);
+    case ACCOUNT_SVC_STORE_READ_ASIDE: return store_read_aside(a1, a2);
     default:                        return -EINVAL;
     }
 }

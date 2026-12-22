@@ -41,6 +41,18 @@ KTEST(root_dialog_call_is_only_for_the_desktops_portalk)
     KCHECK_EQ(rootrun_caller_allowed(true, "/bin/portalk", 40, 40, &other, true, 1000), -EPERM);
     KCHECK_EQ(rootrun_caller_allowed(true, "/bin/portalk", 40, 40, &person, false, 1000),
               -EPERM);
+    /* K488: only the portalk the desktop named for this dialog, named by
+     * the desktop of now - not another portalk of the same desktop (a
+     * chooser's), none named, nor one a desktop that is gone named. */
+    KCHECK_EQ(rootrun_dialog_named(52, 52, 40, 40), 0);
+    KCHECK_EQ(rootrun_dialog_named(53, 52, 40, 40), -EPERM);
+    KCHECK_EQ(rootrun_dialog_named(52, 0, 0, 40), -EPERM);
+    KCHECK_EQ(rootrun_dialog_named(0, 0, 40, 40), -EPERM);
+    KCHECK_EQ(rootrun_dialog_named(52, 52, 39, 40), -EPERM);
+    KCHECK_EQ(rootrun_dialog_named(52, 52, 40, 0), -EPERM);
+    /* Naming is the desktop's alone (a kernel thread is no desktop). */
+    KCHECK_EQ(rootrun_sys_dialog(NULL, 52), -EPERM);
+    KCHECK_EQ(rootrun_sys_dialog(NULL, 0), -EPERM);
     /* And the system call itself from a kernel thread (no process). */
     struct login_root_run r;
     memset(&r, 0, sizeof r);

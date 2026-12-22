@@ -208,7 +208,10 @@ waits in the kernel, one per agent, until:
   wants in plain words, its reason marked as its own (unchecked) words,
   and for how long: what it asked, 10 minutes, 1 hour, 1 day, or until
   taken back (that last only if the person picks it). Allow is not live
-  for its first second; closing the window denies; input that is not the
+  until the window has been in front of the person - on the screen,
+  shown and active - for a second (K486: counted from its first frame,
+  not from the program's start; dead again while another window is
+  active, and the second starts over); closing the window denies; input that is not the
   person's (kui's agent actions) is ignored. **Allow** makes the grant
   exactly as `agents grant` would, the folder resolved with the
   answering person's rights - and only if the path the agent wrote,

@@ -237,10 +237,30 @@ void rootask_update(kui_app *app, void *state, const struct kui_msg *m, void *us
         follow(app, r);
         return;
     }
+    if (m->msg == ROOT_MSG_SHOWN || m->msg == ROOT_MSG_ARM) {
+        if (m->source != KUI_SOURCE_PROGRAM)
+            return;                     /* ours alone */
+    }
+    if (m->msg == ROOT_MSG_SHOWN) {
+        /* K486: the delay starts when the person can see the dialog. If
+         * it leaves the front before it is armed, it starts over then. */
+        if (m->value == 1 && !r->armed && r->arm_timer == 0) {
+            int id = kui_timer_start(app, ROOT_MSG_ARM, ROOTASK_ARM_MS, false);
+            r->arm_timer = id > 0 ? id : 0;     /* none: never armed - fails closed */
+        } else if (m->value == 0 && !r->armed && r->arm_timer != 0) {
+            (void)kui_timer_stop(app, r->arm_timer);
+            r->arm_timer = 0;
+        }
+        return;
+    }
     if (m->msg == ROOT_MSG_ARM) {
         /* Typing meant for another window when the dialog popped up never
          * reaches a field (they were disabled): only now may it be typed
-         * into, and the keys go to the first field (TK5c review). */
+         * into, and the keys go to the first field (TK5c review). Only
+         * the timer started when it was shown counts (K486). */
+        if (r->arm_timer == 0 || m->value != r->arm_timer)
+            return;
+        r->arm_timer = 0;
         if (!r->armed && r->phase == ROOTASK_ASKING) {
             r->armed = true;
             rootask_wipe(r);

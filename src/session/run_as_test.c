@@ -302,6 +302,16 @@ KTEST(account_delete_and_a_login_of_it_never_overlap)
     KCHECK(!account_by_name(MADE, &e));
     /* Deleted after its password was checked: no login either. */
     KCHECK(!session_test_login_commit(MADE, who));
+    /* K499: made again with the same name (inside such a login's window),
+     * it gets another uid - never the old one - so the login checked
+     * against the old account's password is still refused. */
+    KCHECK_EQ(RUN(&root, false, "account", "create", MADE, "made pw 2"), 0);
+    struct account_entry again;
+    KCHECK(account_by_name(MADE, &again));
+    KCHECK(again.uid != e.uid && again.uid > e.uid);
+    KCHECK(!session_test_login_commit(MADE, who));
+    KCHECK(!session_user(NULL, 0, NULL));
+    KCHECK_EQ(RUN(&root, false, "account", "delete", MADE, "home"), 0);
     session_test_forget();
 }
 

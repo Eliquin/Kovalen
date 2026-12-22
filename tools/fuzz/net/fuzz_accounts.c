@@ -13,8 +13,9 @@
  *         - what it accepts has root (uid 0, gid 0), people with valid
  *           names, numbers 1000-65533 and gid = uid, no name or number
  *           twice;
- *         - format then parse gives back exactly the same accounts, and
- *           formatting again gives the same bytes;
+ *         - format then parse gives back exactly the same accounts and
+ *           next uid (K499: past every uid in the file), and formatting
+ *           again gives the same bytes;
  *         - accounts_salvage keeps only lines that keep every rule,
  *           never root's, never a name or number twice;
  *         - read through accountk's start, a refused file FAILS CLOSED
@@ -65,6 +66,17 @@ static int f_store_set_aside(void)
     if (store_data == NULL)
         return -ENOENT;
     return ++f_asides;
+}
+
+/* K427: the damaged file kept aside, read back: the same bytes. */
+static int64_t f_store_read_aside(void *out, size_t size)
+{
+    if (store_data == NULL || f_asides == 0)
+        return -ENOENT;
+    if (store_size > size)
+        return -EFBIG;
+    memcpy(out, store_data, store_size);
+    return (int64_t)store_size;
 }
 
 static void f_pause_ms(uint64_t ms)
@@ -130,7 +142,8 @@ static int f_store_settle(bool whole)
 
 static const struct accountk_io fuzz_io = {
     .store_read = f_store_read, .store_replace = f_store_replace,
-    .store_set_aside = f_store_set_aside, .store_settle = f_store_settle, .pause_ms = f_pause_ms, .publish = f_publish,
+    .store_set_aside = f_store_set_aside, .store_settle = f_store_settle,
+    .store_read_aside = f_store_read_aside, .pause_ms = f_pause_ms, .publish = f_publish,
     .event = f_event, .random = f_random, .now_ms = f_now_ms,
     .keep = f_keep, .recall = f_recall,
 };
@@ -185,22 +198,31 @@ static int check_root_password(const char *password)
 static void fuzz_file(const uint8_t *data, size_t size)
 {
     static struct accountk_account list[ACCOUNT_LIST_MAX], again[ACCOUNT_LIST_MAX];
-    int err = accounts_parse((const char *)data, size, list);
+    uint32_t next = 0, next2 = 0;
+    int err = accounts_parse((const char *)data, size, list, &next);
     CHECK(err == 0 || err == -EINVAL);
     if (err == 0) {
         check_accepted(list);
+        /* K499: the next uid is past every uid in the file. */
+        CHECK(next >= ACCOUNT_SVC_PEOPLE_FIRST && next <= ACCOUNT_SVC_PEOPLE_LAST + 1);
+        for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++)
+            CHECK(!list[i].used || list[i].uid < next);
         static char text[ACCOUNT_SVC_FILE_MAX * 2], text2[ACCOUNT_SVC_FILE_MAX * 2];
-        size_t n = accounts_format(list, text, sizeof text);
+        size_t n = accounts_format(list, next, text, sizeof text);
         CHECK(n < sizeof text);
-        CHECK(accounts_parse(text, n, again) == 0);
+        CHECK(accounts_parse(text, n, again, &next2) == 0);
         CHECK(memcmp(list, again, sizeof list) == 0);
-        size_t n2 = accounts_format(again, text2, sizeof text2);
+        CHECK(next2 == next);
+        size_t n2 = accounts_format(again, next2, text2, sizeof text2);
         CHECK(n2 == n && memcmp(text, text2, n) == 0);
     }
 
     /* Its whole lines, as a recovery would keep them. */
-    size_t kept = accounts_salvage((const char *)data, size, list);
+    struct accounts_salvage_report report;
+    size_t kept = accounts_salvage((const char *)data, size, list, &report);
     CHECK(kept <= ACCOUNT_LIST_MAX);
+    CHECK(report.next_uid == 0 || (report.next_uid >= ACCOUNT_SVC_PEOPLE_FIRST &&
+                                   report.next_uid <= ACCOUNT_SVC_PEOPLE_LAST + 1));
     for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
         CHECK(list[i].used == (i < kept));
         if (i >= kept)

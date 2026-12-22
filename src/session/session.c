@@ -274,6 +274,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
         return rootrun_sys_run(me, (struct login_root_run *)(void *)info);
+    if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
+        return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */
         return rootrun_sys_password(me, password, (const char *)(void *)info);
     if (op != LOGIN_TRY && op != LOGIN_CHANGE)
@@ -458,7 +460,10 @@ static bool console_forced_change(const char *name, const char *old_password)
  * for the console and the login screen. Under the login gate (K496), and
  * only while the account still exists with the uid its password check
  * gave: a delete that ran after that check (the account gone, or a new
- * one made with its name) wins, and the login is refused (false). Root
+ * one made with its name) wins, and the login is refused (false). The
+ * uid is enough to tell a new account of the same name from the old
+ * one because accountk never gives a uid twice (K499: the accounts
+ * file keeps the next uid; it only grows). Root
  * can't be deleted, and in the rescue console's recovery it may not be
  * in the directory yet: not looked up.
  */

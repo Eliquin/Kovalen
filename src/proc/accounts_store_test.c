@@ -12,7 +12,7 @@
  *     accounts.damaged-N, never written over; root locked (not even
  *     "toor" opens it), nobody else in, no change; still so after a
  *     restart of accountk; recovered (RECOVER) with the people whose
- *     lines were whole;
+ *     lines were whole, after a restart of accountk too (K427);
  *   - UNREADABLE (security_store_test_fail_reads): locked, the file not
  *     touched; unlocked once it reads; an error that passes is retried;
  *   - A POWER CUT after every write request of an account change: after
@@ -174,6 +174,11 @@ static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *
         KCHECK_EQ(accounts_reload(), 0);
         check_locked(ktest_ctx, ACCOUNT_ENTRY_STORE_DAMAGED);
         KCHECK(holds(FILE_ ".damaged-2", broken, good_size));
+        /* K427: accountk restarted before the recovery - the whole lines
+         * are read back from the newest file aside (damaged-2, not the
+         * garbage of damaged-1), so the people still come back. */
+        KCHECK(restart_accountk());
+        check_locked(ktest_ctx, ACCOUNT_ENTRY_STORE_DAMAGED);
         KCHECK_EQ(account_recover_root("kt recovered 2", ACCOUNT_REQ_BY_RECOVERY_KEY), 0);
         KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
         KCHECK_EQ(account_check_password("root", "kt recovered 2", NULL), 0);
