@@ -379,6 +379,44 @@ KTEST(agent_revocation_closes_open_files)
     teardown();
 }
 
+/* K430: a file the agent mapped (its handle closed: the mapping alone
+ * holds it) stays mapped while a grant left covers it - here when another
+ * grant on the same volume is taken back - and is unmapped, with a
+ * record, when the one covering it goes. */
+KTEST(agent_revocation_ends_mapped_files)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    struct cred saved = cred_set_current(f.owner);
+    struct vfs_file *file = NULL;
+    KCHECK_EQ(vfs_open(IN "/m", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file), 0);
+    if (file != NULL) {
+        KCHECK_EQ(vfs_write(file, "mapped", 6), 6);
+        vfs_close(file);
+    }
+    cred_set_current(saved);
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-map", f.uid, UID_ROOT, &id), 0);
+    int64_t in = grant_text(id, "read " IN), out = grant_text(id, "read " OUT);
+    KCHECK(in > 0 && out > 0);
+    const char *argv[] = { "agenttest", "map", IN "/m" };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 3, NULL, IN, 0, &f.owner, NULL, NULL, NULL,
+                                  id, &p), 0);
+    thread_sleep_ms(500);                       /* mapped and read by now */
+    KCHECK_EQ(agent_revoke(id, (uint32_t)out, UID_ROOT), 0);
+    int code = -1;
+    /* Still covered by IN's grant: still mapped, still waiting. */
+    KCHECK(p != NULL && process_wait(p, &code, false, timer_deadline_ms(300)) != 0);
+    KCHECK(!has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_revoke(id, (uint32_t)in, UID_ROOT), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), 0);         /* 0: its mapping was ended */
+    KCHECK(has_record(id, AGENT_RECORD_CLOSED, 0));
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
 KTEST(agent_timed_grant_ends_by_itself)
 {
     struct fixture f;

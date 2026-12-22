@@ -3,6 +3,7 @@
  */
 #include "fs/logkeep.h"
 #include "security/random_seed.h"
+#include "security/security.h"
 #include "fs/storage.h"
 #include "drivers/driver_list.h"
 #include "fs/vfs.h"
@@ -759,6 +760,7 @@ int storage_forget(struct block_device *disk)
 
 int storage_shutdown(void)
 {
+    security_logs_close();              /* no more log lines; "stopped cleanly" (K440) */
     random_seed_shutdown();             /* a fresh seed for the next start */
     logkeep_flush();                    /* the log's last lines, then the rest */
     vfs_sync_all();

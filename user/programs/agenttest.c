@@ -13,6 +13,15 @@
  *                                         again until the handle is taken
  *                                         away (a revocation): 0, or 1
  *                                         after 20 s
+ *   agenttest map FILE                    map FILE (private, read-only),
+ *                                         close its handle, read the
+ *                                         mapping once, then wait until
+ *                                         it is gone (a revocation, K430;
+ *                                         looked at with MEMORY_SYNC,
+ *                                         which says -ENOMEM for an
+ *                                         address nothing maps, so the
+ *                                         wait itself never faults): 0,
+ *                                         or 1 after 20 s
  */
 #include "kovalen.h"
 #include "security.h"
@@ -72,6 +81,12 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     EXPECT(try_open(other, FILE_READ), -EACCES);
     EXPECT(file_stat(other, &info), -EACCES);
     EXPECT(try_open(outside, FILE_READ | FILE_DIRECTORY), -EACCES);
+    /* A volume's free space: through its grant (and the system's
+     * programs), not elsewhere - even on the same volume (K430). */
+    struct fs_info space;
+    EXPECT(fs_info(folder, &space), 0);
+    EXPECT(fs_info("/bin", &space), 0);
+    EXPECT(fs_info(outside, &space), -EACCES);
     /* FOLDER/../NAME/x, NAME being OUTSIDE's last part (the two are
      * side by side in the test). */
     const char *last = strrchr(outside, '/');
@@ -184,6 +199,32 @@ static int hold(const char *file)
     return 1;
 }
 
+static int map(const char *file)
+{
+    int h = file_open(file, FILE_READ);
+    if (h < 0) {
+        printf("agenttest map: %s: %s\n", file, error_name(h));
+        return 2;
+    }
+    int err;
+    volatile const char *m = memory_map_ex(NULL, 4096, MEMORY_READ, MEMORY_PRIVATE, h, 0, &err);
+    handle_close(h);                    /* the mapping alone stays */
+    if (m == NULL) {
+        printf("agenttest map: can't map %s: %s\n", file, error_name(err));
+        return 2;
+    }
+    if (m[0] != 'm') {
+        printf("agenttest map: the mapping doesn't show the file\n");
+        return 3;
+    }
+    for (int i = 0; i < 2000; i++) {
+        if (memory_sync((void *)m, 4096, MEMORY_SYNC_NOW) == -ENOMEM)
+            return 0;                   /* ended */
+        sleep_ms(10);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 5 && strcmp(argv[1], "check") == 0)
@@ -197,6 +238,8 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && strcmp(argv[1], "hold") == 0)
         return hold(argv[2]);
-    printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE\n");
+    if (argc == 3 && strcmp(argv[1], "map") == 0)
+        return map(argv[2]);
+    printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE\n");
     return 2;
 }

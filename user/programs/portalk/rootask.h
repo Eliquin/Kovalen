@@ -23,6 +23,14 @@
  * the dialog pops up never lands in it and submits. Arming is once: the
  * desktop keeps the dialog in front, so it isn't taken back.
  *
+ * AN INSTALL (K487): the dialog reads the package itself, as the person,
+ * whole into memory (apppackage.h, kapp_image_load), and shows the app's
+ * name, title and version from those bytes; the request it makes carries
+ * the app's name and the bytes' SHA-256 (--expect=, --sha256=), and
+ * `settings --install-app` and the installer, as root, refuse any other
+ * package. A package that can't be read or would be refused is said so,
+ * and only Close is left.
+ *
  * Like the other portal windows, the model knows nothing about the
  * kernel call or the window protocol: the job goes through
  * rootask.start/poll, so `portalk --selftest` runs it headless.
@@ -32,6 +40,7 @@
 
 #include "kovalen.h"
 #include "security.h"
+#include "appconf.h"
 #include "kui/kui.h"
 #include "wm/protocol.h"
 
@@ -69,6 +78,10 @@ struct rootask {
     char     argument[FILE_PATH_MAX];   /* the file or the name             */
     char     what[FILE_PATH_MAX + 64];  /* the job in plain words           */
     const char *ok_label;               /* "Install", "Remove", ...         */
+    /* An install (K487): the app read from the package, and its SHA-256
+     * as 64 hex digits; both go into the request. */
+    char     app_name[APPCONF_NAME_MAX + 1];
+    char     sha256[65];
     char     password[ROOTASK_SECRET];  /* root's; wiped after each try     */
     char     fresh[ROOTASK_SECRET];     /* create: the new account's        */
     char     again[ROOTASK_SECRET];
@@ -95,6 +108,14 @@ struct rootask {
 /* Ready the dialog. False for arguments the desktop never sends. */
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,
                   const char *argument);
+/* The job's line's height in the window (a long one wraps whole; at
+ * least the 60 points a long path always had). */
+int32_t rootask_what_height(const struct rootask *r);
+/* An install: the package the dialog read (rootask_package) - its app.conf
+ * and SHA-256 (hex) are shown and asked for - or why it can't be
+ * installed (rootask_package_refused: said, Close only, -EIO). */
+void rootask_package(struct rootask *r, const struct appconf *conf, const char *sha256_hex);
+void rootask_package_refused(struct rootask *r, const char *why);
 /* The job printed `length` bytes: kept, the oldest dropped past
  * ROOTASK_OUTPUT. */
 void rootask_output(struct rootask *r, const char *bytes, size_t length);

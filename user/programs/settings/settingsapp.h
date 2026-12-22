@@ -312,12 +312,14 @@ const char *uninstall_result_text(enum uninstall_result r);
 
 /* The shell command that installs the package whose path is in the file
  * `path_file` (`install --path-file`, so the package's own path never
- * goes into a shell line): "install --path-file F --expect NAME
- * --progress --yes", "sudo " in front when not root. False (and "") if
- * `path_file` is not absolute or holds anything but A-Z a-z 0-9 / . _ -,
- * or `name` is not an app's name, or it doesn't fit. */
-bool install_command(const char *path_file, const char *name, bool root, char *out,
-                     size_t size);
+ * goes into a shell line): "install --path-file F --expect NAME --sha256
+ * HEX --progress --yes", "sudo " in front when not root. HEX is the
+ * SHA-256 of the package as the window read it (K487: the installer
+ * refuses other bytes). False (and "") if `path_file` is not absolute or
+ * holds anything but A-Z a-z 0-9 / . _ -, or `name` is not an app's
+ * name, or `sha256` is not 64 lowercase hex digits, or it doesn't fit. */
+bool install_command(const char *path_file, const char *name, const char *sha256, bool root,
+                     char *out, size_t size);
 /* The last whole "Progress: STAGE [N%]" line the installer printed:
  * true, its stage ("checking", "unpacking", "installing") and percent
  * (-1 when none is given). False if there is none yet. */
@@ -478,6 +480,10 @@ void root_work_answer(const struct wm_choose_info *c);
 const char *root_work_text(int status);
 
 typedef void (*shell_done_fn)(bool finished, const char *answer);
+/* The longest command shell_run types, with its NUL (-ENAMETOOLONG past
+ * it: half a command is another command). An install with --expect and
+ * --sha256 (K487) is about 200 bytes; the terminal takes 1024. */
+#define SHELL_COMMAND_MAX 256
 int  shell_run(const char *command, const char *current, const char *admin, const char *fresh,
                shell_done_fn done);
 bool shell_busy(void);

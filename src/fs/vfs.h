@@ -421,6 +421,9 @@ int  vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t m
  * can't store them: -ENOSYS. FAT32 keeps only "read-only" (fat.c). */
 int  vfs_chmod(const char *path, uint32_t mode);
 int  vfs_chown(const char *path, uint32_t uid, uint32_t gid);
+/* The volume `path` is on: its size and free space. For an agent only
+ * through a place its folder grants cover (K430: -EACCES otherwise, and
+ * a record), as for its files. */
 int  vfs_statfs(const char *path, struct fs_info *out);
 /* The serial number of the volume `path` is on (struct filesystem's
  * volume_serial; 0 = none). 0 or the errors of finding it. */

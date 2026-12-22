@@ -414,16 +414,21 @@ bool clock_effective_milli(uint64_t aperf0, uint64_t aperf1, uint64_t tsc0, uint
     return true;
 }
 
-bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_ms,
+bool cstate_share_milli(uint64_t residency0_us, uint64_t residency1_us, uint64_t interval_us,
                         uint32_t cpus, int64_t *out)
 {
-    if (residency1_us < residency0_us || interval_ms == 0 || cpus == 0)
+    if (residency1_us < residency0_us || interval_us == 0 || cpus == 0)
         return false;
     uint64_t d = residency1_us - residency0_us;
-    uint64_t whole = interval_ms * 1000ull * cpus;      /* us of processor time */
+    uint64_t whole = interval_us * cpus;                /* us of processor time */
     uint64_t milli = d >= whole ? 100000 : d * 100000 / whole;
     *out = (int64_t)milli;
     return true;
+}
+
+uint64_t power_idle_moment_us(uint32_t version, uint64_t sampled_us, uint64_t own_ms)
+{
+    return version >= 3 ? sampled_us : own_ms * 1000;
 }
 
 const char *cpu_profile_name(uint32_t profile)

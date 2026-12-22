@@ -149,31 +149,57 @@ static bool shown_path_ok(const char *s)
     return true;
 }
 
+/* "PREFIX" then the rest, which `ok` accepts: the rest, or NULL. */
+static const char *value_of(const char *arg, const char *prefix, bool (*ok)(const char *))
+{
+    size_t n = strlen(prefix);
+    return strncmp(arg, prefix, n) == 0 && ok(arg + n) ? arg + n : NULL;
+}
+
+/* 64 lowercase hex digits: a SHA-256 as the dialog writes it. */
+static bool sha256_hex_ok(const char *s)
+{
+    size_t n = 0;
+    for (; s[n] != '\0'; n++)
+        if (!((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f')))
+            return false;
+    return n == 64;
+}
+
 int rootrun_request_argv(const struct login_root_run *r, const char *argv[ROOTRUN_ARGV_MAX],
                          size_t *argc)
 {
     if (r->version != LOGIN_ROOT_RUN_VERSION || r->reserved != 0)
         return -EINVAL;
-    if (r->argc < 2 || r->argc > 3)
-        return -EPERM;                  /* every entry: action, argument, maybe option */
+    if (r->argc < 2 || r->argc > 4)
+        return -EPERM;                  /* action, argument, then an option or two */
     for (size_t i = r->argc; i < LOGIN_ROOT_ARGS_MAX; i++)
         if (r->args[i][0] != '\0')
             return -EINVAL;             /* the ABI's rule: unused means empty */
     if (strcmp(r->program, ROOTRUN_PROGRAM) != 0)
         return -EPERM;
     const char *action = r->args[0], *what = r->args[1];
-    const char *option = r->argc == 3 ? r->args[2] : NULL;
+    const char *option = r->argc >= 3 ? r->args[2] : NULL;
     argv[0] = ROOTRUN_PROGRAM;
     argv[1] = action;
     argv[2] = what;
     *argc = 3;
     if (strcmp(action, "--install-app") == 0) {
-        if (option != NULL || !shown_path_ok(what))
+        /* K487: the package the dialog read and showed, by its app's name
+         * and its bytes' SHA-256; settings and the installer refuse any
+         * other. Without both it is not on the list. */
+        if (r->argc != 4 || !shown_path_ok(what) ||
+            value_of(r->args[2], "--expect=", net_fw_app_name_ok) == NULL ||
+            value_of(r->args[3], "--sha256=", sha256_hex_ok) == NULL)
             return -EPERM;
         argv[3] = "--no-window";        /* the dialog shows the answer */
-        *argc = 4;
+        argv[4] = r->args[2];
+        argv[5] = r->args[3];
+        *argc = 6;
         return 0;
     }
+    if (r->argc == 4)
+        return -EPERM;                  /* only an install has two options */
     if (strcmp(action, "--uninstall-app") == 0) {
         if (!net_fw_app_name_ok(what))
             return -EPERM;
@@ -283,8 +309,9 @@ int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
         named_pid = named_desktop = 0;
     spin_unlock_irqrestore(&named_lock, flags);
     security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), argv[2],
-                   "started as root (process %ld): %s %s%s%s", (long)result, argv[1], argv[2],
-                   argc > 3 ? " " : "", argc > 3 ? argv[3] : "");
+                   "started as root (process %ld): %s %s%s%s%s%s", (long)result, argv[1],
+                   argv[2], argc > 3 ? " " : "", argc > 3 ? argv[3] : "",
+                   argc > 4 ? " " : "", argc > 4 ? argv[4] : "");
 out:
     secure_zero(r, sizeof *r);
     kfree(r);

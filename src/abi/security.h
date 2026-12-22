@@ -272,11 +272,17 @@ _Static_assert(sizeof(struct security_event) == 160, "struct security_event is A
  * G8c: the writer gives every appended line its link in the log's
  * SHA-256 chain (" chain=" and 64 hex digits at its end, lib/
  * log_chain.h), continuing from where the file - or its newest old copy
- * - ends, and attests what an interrupted write left there first.
+ * - ends, and attests what an interrupted write left there first when
+ * the kernel says one can have been cut (SECURITY_REQUEST_ATTEST).
  * `security verify` checks the chains.
  */
 #define SECURITY_REQUEST_REPLACE   1u
 #define SECURITY_REQUEST_APPEND    2u
+/* Or'd into an APPEND's kind (K440): the bytes after the log's last
+ * linked line may be what an interrupted write left (the computer did not
+ * stop cleanly, or a write to it failed): attest them. Without it they
+ * are left as they are - lines added by hand then break the chain. */
+#define SECURITY_REQUEST_ATTEST    0x10000u
 #define SECURITY_REQUEST_DATA_MAX  16384   /* the largest store file: the apps
                                            * list of APPS_MAX apps (G8) */
 #define SECURITY_LOG_ROTATE        (256u * 1024u)

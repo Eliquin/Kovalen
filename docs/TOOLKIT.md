@@ -807,10 +807,18 @@ carries this into apps:
   question's), running as the logged-in person and not as an agent, checks root's password
   through accountk (with its waits after wrong tries; root with the
   built-in password is refused, -ENOKEY), checks the request against its
-  own short list (`settings --install-app FILE --no-window`,
-  `--uninstall-app NAME [--delete-data]`, `--create-account NAME`,
-  `--delete-account NAME [--delete-home]`) and starts it as root, each
-  try in the security log ("root dialog"). While the dialog is up the
+  own short list (`settings --install-app FILE --no-window
+  --expect=NAME --sha256=HEX`, `--uninstall-app NAME [--delete-data]`,
+  `--create-account NAME`, `--delete-account NAME [--delete-home]`) and
+  starts it as root, each try in the security log ("root dialog"). An
+  install is of the bytes the person saw (K487): the dialog reads the
+  package itself, as the person, whole into memory, and shows the app's
+  name, title and version from it (a package it can't read or would
+  refuse is said, with only Close left); its request names that app and
+  the SHA-256 of those bytes, and Settings' install window and the
+  installer (`kondensar install --expect NAME --sha256 HEX`), as root,
+  each read the file once into memory and refuse it if either differs -
+  so a package swapped after the person looked is never installed. While the dialog is up the
   desktop holds the screen for it (K484): one at a time (-EBUSY), no
   window stays full screen or may go full screen, every activation goes
   to the dialog, every key reaches it (Alt+F4 closes it), and presses

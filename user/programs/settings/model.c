@@ -1008,18 +1008,22 @@ static bool path_file_char(char c)
            c == '/' || c == '.' || c == '_' || c == '-';
 }
 
-bool install_command(const char *path_file, const char *name, bool root, char *out,
-                     size_t size)
+bool install_command(const char *path_file, const char *name, const char *sha256, bool root,
+                     char *out, size_t size)
 {
     if (size > 0)
         out[0] = '\0';
-    if (path_file == NULL || path_file[0] != '/' || name == NULL || !appconf_name_ok(name))
+    if (path_file == NULL || path_file[0] != '/' || name == NULL || !appconf_name_ok(name) ||
+        sha256 == NULL || strlen(sha256) != 64)
         return false;
     for (const char *p = path_file; *p != '\0'; p++)
         if (!path_file_char(*p))
             return false;
-    int n = snprintf(out, size, "%sinstall --path-file %s --expect %s --progress --yes",
-                     root ? "" : "sudo ", path_file, name);
+    for (const char *p = sha256; *p != '\0'; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
+            return false;
+    int n = snprintf(out, size, "%sinstall --path-file %s --expect %s --sha256 %s --progress --yes",
+                     root ? "" : "sudo ", path_file, name, sha256);
     if (n < 0 || (size_t)n >= size) {
         if (size > 0)
             out[0] = '\0';
