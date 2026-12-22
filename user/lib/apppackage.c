@@ -8,6 +8,7 @@
 #include "security.h"
 #include "apppackage.h"
 #include "abi/program.h"
+#include "lib/sha256.h"
 
 static int interface_check(kz_archive *archive, size_t program, const struct appconf *conf,
                            char *why, size_t why_size);
@@ -264,6 +265,118 @@ int kapp_open(const char *path, kz_archive **archive_out, struct appconf *conf,
     }
     *archive_out = archive;
     return 0;
+}
+
+/* ------------------------------------------- a package in memory (K487) -- */
+
+int kapp_image_load(const char *path, struct kapp_image *image, char *why, size_t why_size,
+                    bool *not_found)
+{
+    memset(image, 0, sizeof *image);
+    *not_found = false;
+    int h = file_open(path, FILE_READ);
+    if (h < 0) {
+        snprintf(why, why_size, "%s", error_name(h));
+        *not_found = true;
+        return -1;
+    }
+    struct file_info info;
+    int err = file_fstat(h, &info);
+    if (err < 0 || info.type != FILE_TYPE_FILE) {
+        snprintf(why, why_size, "%s", err < 0 ? error_name(err) : "not a plain file");
+        *not_found = err < 0;
+        handle_close(h);
+        return -1;
+    }
+    if (info.size == 0 || info.size > KAPP_PACKAGE_MAX) {
+        snprintf(why, why_size, "%s", info.size == 0 ? "the file is empty"
+                                                     : "the file is bigger than any package can be");
+        handle_close(h);
+        return -1;
+    }
+    size_t size = (size_t)info.size;
+    /* One byte more than it said: a file that grows while it is read is
+     * seen, never taken cut. */
+    uint8_t *data = memory_map(size + 1, &err);
+    if (data == NULL) {
+        snprintf(why, why_size, "no memory for it (%s)", error_name(err));
+        handle_close(h);
+        return -1;
+    }
+    size_t got = 0;
+    long n = 0;
+    while (got < size + 1 && (n = file_read(h, data + got, size + 1 - got)) > 0)
+        got += (size_t)n;
+    handle_close(h);
+    if (n < 0 || got != size) {
+        snprintf(why, why_size, "%s",
+                 n < 0 ? error_name((int)n) : "the file changed while it was read");
+        *not_found = n < 0;
+        memory_unmap(data);
+        return -1;
+    }
+    image->data = data;
+    image->size = size;
+    sha256(data, size, image->sha256);
+    return 0;
+}
+
+int kapp_image_open(const struct kapp_image *image, const char *name, kz_archive **archive_out,
+                    struct appconf *conf, uint64_t *bytes_out, size_t *files_out, char *why,
+                    size_t why_size)
+{
+    *archive_out = NULL;
+    struct kz_open_options open_options;
+    kz_open_options_default(&open_options);
+    kapp_limits(&open_options.limits);
+    kz_archive *archive;
+    struct kz_result r;
+    if (image->data == NULL ||
+        kz_open_memory(image->data, image->size, name, &open_options, &archive, &r) != KZ_OK) {
+        snprintf(why, why_size, "%s", image->data == NULL ? "nothing was read" : r.message);
+        return -1;
+    }
+    if (kapp_check(archive, conf, bytes_out, files_out, why, why_size) < 0) {
+        kz_close(archive);
+        return -1;
+    }
+    *archive_out = archive;
+    return 0;
+}
+
+void kapp_image_free(struct kapp_image *image)
+{
+    if (image->data != NULL)
+        memory_unmap(image->data);
+    memset(image, 0, sizeof *image);
+}
+
+void kapp_sha256_hex(const uint8_t sha256[32], char out[KAPP_SHA256_HEX + 1])
+{
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[2 * i] = digits[sha256[i] >> 4];
+        out[2 * i + 1] = digits[sha256[i] & 15];
+    }
+    out[KAPP_SHA256_HEX] = '\0';
+}
+
+static int lower_hex(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+bool kapp_sha256_parse(const char *hex, uint8_t out[32])
+{
+    if (hex == NULL || strlen(hex) != KAPP_SHA256_HEX)
+        return false;
+    for (int i = 0; i < 32; i++) {
+        int high = lower_hex(hex[2 * i]), low = lower_hex(hex[2 * i + 1]);
+        if (high < 0 || low < 0)
+            return false;
+        out[i] = (uint8_t)(high << 4 | low);
+    }
+    return true;
 }
 
 int kapp_read_conf(const char *path, struct appconf *conf, char *why, size_t why_size)

@@ -46,6 +46,16 @@
  * WITHOUT A WINDOW (--no-window): the same steps, printing the window's
  * message, root only (nobody to ask a password of) - for the root
  * dialog's job and the kernel tests (src/proc/kapp_test.c).
+ *
+ * THE SAME BYTES (K487): the package is read once, whole, into memory
+ * (apppackage.h, kapp_image_load) and what is shown comes from those
+ * bytes; their SHA-256 goes to the installer (--sha256), which reads the
+ * file again as root and refuses other bytes. The root dialog reads the
+ * package itself, as the person, and shows its name and version; the
+ * kernel then runs `settings --install-app PATH --no-window
+ * --expect=NAME --sha256=HEX` with what the dialog showed, and this file
+ * refuses a package that is not that one before the installer is even
+ * started (which checks again on its own read).
  */
 #include "settingsapp.h"
 #include "security.h"
@@ -76,6 +86,9 @@ static struct {
     uint64_t   bytes;
     size_t     files;
     char       old[APPCONF_VERSION_MAX + 1];
+    char       sha256[KAPP_SHA256_HEX + 1];     /* of the bytes shown (K487) */
+    const char *expect_name;                    /* --expect=: the dialog's  */
+    const char *expect_sha256;                  /* --sha256=: ditto          */
     enum state state;
     uint32_t   root_request;                /* root's dialog asked, or 0    */
     char       message[400];
@@ -134,15 +147,36 @@ static void load(void)
     kz_archive *archive;
     char why[KZ_MESSAGE_MAX];
     bool not_found;
-    if (kapp_open(w.path, &archive, &w.conf, &w.bytes, &w.files, why, sizeof why,
-                  &not_found) < 0) {
+    static struct kapp_image image;
+    if (kapp_image_load(w.path, &image, why, sizeof why, &not_found) < 0) {
         w.state = STATE_CANT;
         w.exit_code = not_found ? 1 : 5;
         say(true, not_found ? "The package can't be read: %s." :
                               "This package can't be installed: %s.", why);
         return;
     }
-    kz_close(archive);
+    kapp_sha256_hex(image.sha256, w.sha256);
+    int opened = kapp_image_open(&image, w.path, &archive, &w.conf, &w.bytes, &w.files, why,
+                                 sizeof why);
+    if (opened == 0)
+        kz_close(archive);
+    kapp_image_free(&image);
+    if (opened < 0) {
+        w.state = STATE_CANT;
+        w.exit_code = 5;
+        say(true, "This package can't be installed: %s.", why);
+        return;
+    }
+    /* What the root dialog showed (K487): the very same package, or
+     * nothing is done. */
+    if ((w.expect_sha256 != NULL && strcmp(w.expect_sha256, w.sha256) != 0) ||
+        (w.expect_name != NULL && strcmp(w.expect_name, w.conf.name) != 0)) {
+        w.state = STATE_CANT;
+        w.exit_code = 5;
+        say(true, "The package is not the one that was shown (it changed since): nothing "
+                  "was installed.");
+        return;
+    }
     w.loaded = true;
     kapp_installed_version(w.conf.name, w.old, sizeof w.old);
     w.state = STATE_READY;
@@ -309,8 +343,8 @@ static void start(void)
         say(true, "The package's path couldn't be handed over (/tmp: %s).", error_name(err));
         return;
     }
-    char command[160];
-    if (!install_command(w.path_file, w.conf.name, w.root, command, sizeof command)) {
+    char command[SHELL_COMMAND_MAX];
+    if (!install_command(w.path_file, w.conf.name, w.sha256, w.root, command, sizeof command)) {
         drop_path_file();
         say(true, "\"%s\" is not an app's name.", w.conf.name);
         return;
@@ -630,20 +664,31 @@ static int no_window(void)
 int install_app_main(int argc, char **argv)
 {
     bool window = true;
-    const char *file = NULL;
+    const char *file = NULL, *expect_name = NULL, *expect_sha256 = NULL;
+    bool bad = false;
+    uint8_t parsed[32];
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--no-window") == 0)
             window = false;
-        else if (file == NULL)
+        else if (strncmp(argv[i], "--expect=", 9) == 0 && expect_name == NULL)
+            expect_name = argv[i] + 9;
+        else if (strncmp(argv[i], "--sha256=", 9) == 0 && expect_sha256 == NULL)
+            expect_sha256 = argv[i] + 9;
+        else if (file == NULL && argv[i][0] != '-')
             file = argv[i];
         else
-            file = NULL, argc = 0;
+            bad = true;
     }
-    if (file == NULL || file[0] == '\0' || strlen(file) >= sizeof w.path) {
-        printf("usage: settings --install-app FILE.kapp [--no-window]\n");
+    if (bad || file == NULL || file[0] == '\0' || strlen(file) >= sizeof w.path ||
+        (expect_name != NULL && !appconf_name_ok(expect_name)) ||
+        (expect_sha256 != NULL && !kapp_sha256_parse(expect_sha256, parsed))) {
+        printf("usage: settings --install-app FILE.kapp [--no-window] [--expect=NAME "
+               "--sha256=HEX]\n");
         return 2;
     }
     memset(&w, 0, sizeof w);
+    w.expect_name = expect_name;
+    w.expect_sha256 = expect_sha256;
     w.exit_code = 1;                    /* not installed (until it is) */
     w.cli = !window;
     struct account_entry me;

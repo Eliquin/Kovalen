@@ -20,6 +20,8 @@
 #include "chooser.h"
 #include "agentask.h"
 #include "rootask.h"
+#include "apppackage.h"
+#include "lib/sha256.h"
 #include "golden.h"
 #include "gfx/system.h"
 
@@ -764,6 +766,56 @@ static void root_key(kui_app *app, uint32_t key)
     (void)kui_app_frame(app, ROOTASK_WIDTH, ROOTASK_HEIGHT);
 }
 
+/* K487: the package read once into memory, its SHA-256 from those bytes;
+ * a missing file, an empty one, one that is no package. */
+static void test_package_image(void)
+{
+    uint8_t h[32], back[32];
+    for (int i = 0; i < 32; i++)
+        h[i] = (uint8_t)(i * 17);
+    char hex[KAPP_SHA256_HEX + 1];
+    kapp_sha256_hex(h, hex);
+    CHECK_STR(hex, "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f");
+    CHECK(kapp_sha256_parse(hex, back) && memcmp(back, h, 32) == 0);
+    CHECK(!kapp_sha256_parse("00ff", back));
+    CHECK(!kapp_sha256_parse("00112233445566778899AABBCCDDEEFF102132435465768798a9bacbdcedfe0f",
+                             back));
+    CHECK(!kapp_sha256_parse(NULL, back));
+    struct kapp_image image;
+    char why[KZ_MESSAGE_MAX];
+    bool not_found = false;
+    CHECK(kapp_image_load(DIR "/no such.kapp", &image, why, sizeof why, &not_found) < 0);
+    CHECK(not_found && image.data == NULL);
+    static const char text[] = "not a zip at all";
+    int f = file_open(DIR "/text.kapp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(f >= 0);
+    if (f >= 0) {
+        CHECK_EQ(file_write(f, text, sizeof text - 1), (long)(sizeof text - 1));
+        handle_close(f);
+    }
+    CHECK_EQ(kapp_image_load(DIR "/text.kapp", &image, why, sizeof why, &not_found), 0);
+    CHECK_EQ(image.size, sizeof text - 1);
+    uint8_t want[32];
+    sha256(text, sizeof text - 1, want);
+    CHECK(memcmp(image.sha256, want, 32) == 0);
+    kz_archive *archive = NULL;
+    struct appconf conf;
+    uint64_t bytes;
+    size_t files;
+    CHECK(kapp_image_open(&image, "text.kapp", &archive, &conf, &bytes, &files, why,
+                          sizeof why) < 0);
+    CHECK(archive == NULL);
+    kapp_image_free(&image);
+    CHECK(image.data == NULL);
+    f = file_open(DIR "/empty.kapp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (f >= 0)
+        handle_close(f);
+    CHECK(kapp_image_load(DIR "/empty.kapp", &image, why, sizeof why, &not_found) < 0);
+    CHECK(!not_found && strstr(why, "empty") != NULL);
+    file_delete(DIR "/text.kapp");
+    file_delete(DIR "/empty.kapp");
+}
+
 static void test_root_typing(void)
 {
     static struct rootask r;
@@ -847,6 +899,42 @@ static void test_root(void)
     /* The job in plain words. */
     root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
     CHECK_STR(r.what, "Install the app in /home/person/hello.kapp");
+    /* K487: an install is never asked for bytes the dialog didn't read
+     * and show: without its package, OK does nothing ... */
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 0);
+    CHECK(strstr(r.info, "wasn't read") != NULL);
+    /* ... with it, the name, title and version are what is shown, and the
+     * name and SHA-256 are what is asked for ... */
+    struct appconf conf;
+    memset(&conf, 0, sizeof conf);
+    strlcpy(conf.name, "hello-window", sizeof conf.name);
+    strlcpy(conf.title, "Hello Window", sizeof conf.title);
+    strlcpy(conf.version, "1.0", sizeof conf.version);
+    static const char sha[] = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    rootask_package(&r, &conf, sha);
+    CHECK_STR(r.what, "Install the app \"hello-window\" (Hello Window), version 1.0, from "
+                      "/home/person/hello.kapp");
+    CHECK_STR(r.app_name, "hello-window");
+    CHECK_STR(r.sha256, sha);
+    CHECK_EQ(rootask_what_height(&r), 60);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 1);
+    CHECK_EQ(r.phase, ROOTASK_WORKING);
+    /* ... and one that can't be read or would be refused: said, Close
+     * only, -EIO. */
+    if (r.poll_timer > 0)
+        (void)kui_timer_stop(root_app, r.poll_timer);
+    root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
+    rootask_package_refused(&r, "not a .kapp");
+    CHECK_EQ(r.phase, ROOTASK_DONE);
+    CHECK_EQ(r.status, -EIO);
+    CHECK_STR(r.info, "This package can't be installed: not a .kapp.");
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "right", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 0);
+    CHECK_EQ(rootask_what_height(&r), 22);              /* a short line: one line */
+    test_package_image();
     root_ready(&r, WM_ROOT_UNINSTALL_APP, WM_ROOT_OPTION_DELETE, "paint");
     CHECK_STR(r.what, "Remove the app \"paint\", and delete its data");
     root_ready(&r, WM_ROOT_DELETE_ACCOUNT, 0, "sam");

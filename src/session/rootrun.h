@@ -34,8 +34,9 @@ struct process;
 #define ROOTRUN_PROGRAM_PATH "/bin/settings"
 /* The root dialog's own program: only it may call LOGIN_ROOT_RUN. */
 #define ROOTRUN_DIALOG  "/bin/portalk"
-/* The most argv a list entry has (program, action, argument, option). */
-#define ROOTRUN_ARGV_MAX 4
+/* The most argv a list entry has (program, action, argument, options:
+ * an install's --no-window, --expect=NAME and --sha256=HEX, K487). */
+#define ROOTRUN_ARGV_MAX 6
 
 /* Who may call LOGIN_ROOT_RUN, from the facts about the caller (kept
  * apart so a test can try each one): /bin/portalk from the boot image,

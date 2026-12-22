@@ -4,8 +4,8 @@
  * src/security/apps.h).
  *
  *   kondensar install FILE.kapp [--yes]       (the shell: install FILE.kapp)
- *   kondensar install --path-file LIST [--expect NAME] [--progress] [--yes]
- *                                             the same, for a window (below)
+ *   kondensar install --path-file LIST [--expect NAME] [--sha256 HEX]
+ *                    [--progress] [--yes]     the same, for a window (below)
  *   kondensar uninstall NAME [--delete-data] [--yes]   (uninstall NAME)
  *   kondensar apps                            the installed apps  (apps)
  *   kondensar apps check NAME                 every file of NAME that is not
@@ -46,6 +46,15 @@
  *                     file that only its owner can write.
  *   --expect NAME     refuse a package that is not the app NAME (the
  *                     window showed NAME; the file may have changed since)
+ *   --sha256 HEX      refuse a package whose bytes are not the ones the
+ *                     window (or the root dialog) read and showed: their
+ *                     SHA-256, 64 lowercase hex digits (K487)
+ *
+ * THE PACKAGE IS READ ONCE (K487): whole, into memory (apppackage.h,
+ * kapp_image_load), and everything - the SHA-256, the checks, what is
+ * shown, the CRCs, the unpacking - is done on those bytes. A program
+ * that can write the file can't swap it between the check and the
+ * unpacking any more.
  *   --progress        lines "Progress: checking|unpacking N%" and
  *                     "Progress: installing" while it works
  *
@@ -205,8 +214,8 @@ static int cmd_install(int argc, char **argv)
 {
     static const char usage[] =
         "Usage: install FILE.kapp [--yes]   (an app packed as one file)\n"
-        "       install --path-file LIST [--expect NAME] [--progress] [--yes]\n";
-    const char *file = NULL, *list = NULL, *expect = NULL;
+        "       install --path-file LIST [--expect NAME] [--sha256 HEX] [--progress] [--yes]\n";
+    const char *file = NULL, *list = NULL, *expect = NULL, *sha = NULL;
     bool yes = false, progress = false;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--yes") == 0 || strcmp(argv[i], "-y") == 0) {
@@ -217,6 +226,8 @@ static int cmd_install(int argc, char **argv)
             list = argv[++i];
         } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc && expect == NULL) {
             expect = argv[++i];
+        } else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc && sha == NULL) {
+            sha = argv[++i];
         } else if (argv[i][0] == '-' || file != NULL) {
             printf("%s", usage);
             return EXIT_BAD_USAGE;
@@ -224,7 +235,8 @@ static int cmd_install(int argc, char **argv)
             file = argv[i];
         }
     }
-    if ((file == NULL) == (list == NULL)) {
+    uint8_t want[32];
+    if ((file == NULL) == (list == NULL) || (sha != NULL && !kapp_sha256_parse(sha, want))) {
         printf("%s", usage);
         return EXIT_BAD_USAGE;
     }
@@ -252,17 +264,30 @@ static int cmd_install(int argc, char **argv)
     size_t files = 0;
     char why[KZ_MESSAGE_MAX];
     bool not_found;
-    if (kapp_open(file, &archive, &conf, &bytes, &files, why, sizeof why, &not_found) < 0) {
+    static struct kapp_image image;     /* freed at every end below */
+    if (kapp_image_load(file, &image, why, sizeof why, &not_found) < 0) {
         if (not_found)
-            printf("install: %s\n", why);
+            printf("install: %s: %s\n", shown(file), why);
         else
             printf("install: %s is refused: %s\n", shown(file), why);
         return not_found ? EXIT_FAILED : EXIT_REFUSED;
+    }
+    if (sha != NULL && memcmp(image.sha256, want, sizeof want) != 0) {
+        printf("install: %s is refused: it is not the package that was shown (it changed "
+               "since)\n", shown(file));
+        kapp_image_free(&image);
+        return EXIT_REFUSED;
+    }
+    if (kapp_image_open(&image, file, &archive, &conf, &bytes, &files, why, sizeof why) < 0) {
+        printf("install: %s is refused: %s\n", shown(file), why);
+        kapp_image_free(&image);
+        return EXIT_REFUSED;
     }
     if (expect != NULL && strcmp(conf.name, expect) != 0) {
         printf("install: %s is refused: it is the app %s now, not %s\n", shown(file), conf.name,
                shown(expect));
         kz_close(archive);
+        kapp_image_free(&image);
         return EXIT_REFUSED;
     }
     struct kz_limits l;
@@ -273,6 +298,7 @@ static int cmd_install(int argc, char **argv)
     if (kz_test(archive, NULL, 0, &l, &callbacks, &r) != KZ_OK) {
         printf("install: %s is refused: %s\n", shown(file), r.message);
         kz_close(archive);
+        kapp_image_free(&image);
         return EXIT_REFUSED;
     }
     if (progress_said != 100)
@@ -294,6 +320,7 @@ static int cmd_install(int argc, char **argv)
     if (!yes && !ask(old[0] ? "Update it?" : "Install it?")) {
         printf("Not installed.\n");
         kz_close(archive);
+        kapp_image_free(&image);
         return EXIT_NOT_DONE;
     }
 
@@ -308,6 +335,7 @@ static int cmd_install(int argc, char **argv)
         else
             printf("install: can't start: %s\n", error_name(err));
         kz_close(archive);
+        kapp_image_free(&image);
         return err == -ENODEV ? EXIT_NO_PARTITION : err == -EEXIST ? EXIT_REFUSED : EXIT_FAILED;
     }
     struct kz_extract_options o;
@@ -323,6 +351,7 @@ static int cmd_install(int argc, char **argv)
     progress_line("unpacking", 0);
     int status = kz_extract(archive, staging, NULL, 0, &o, &r);
     kz_close(archive);
+    kapp_image_free(&image);
     if (status != KZ_OK || interrupted) {
         security_app_abort(staging);
         printf("install: %s - nothing was installed\n",

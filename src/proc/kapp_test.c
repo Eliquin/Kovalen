@@ -20,6 +20,7 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/kprintf.h"
+#include "lib/sha256.h"
 #include "test/ktest.h"
 
 #define KAPPS "/disk/Kovalen/kapp"
@@ -508,6 +509,29 @@ static bool copy_package(const char *from, const char *to)
 }
 
 /* Files left in /tmp by the install window (its path files). */
+/* "--sha256=" and the SHA-256 of `path`'s bytes as 64 hex digits (K487:
+ * what the root dialog puts in its request); false if it can't be read. */
+static bool sha_option(const char *path, char out[9 + 64 + 1])
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(path, 64u << 20, &data, &size) != 0 || data == NULL) {
+        kfree(data);
+        return false;
+    }
+    uint8_t h[SHA256_SIZE];
+    sha256(data, size, h);
+    kfree(data);
+    static const char digits[] = "0123456789abcdef";
+    memcpy(out, "--sha256=", 9);
+    for (int i = 0; i < SHA256_SIZE; i++) {
+        out[9 + 2 * i] = digits[h[i] >> 4];
+        out[9 + 2 * i + 1] = digits[h[i] & 15];
+    }
+    out[9 + 64] = '\0';
+    return true;
+}
+
 static int path_files_left(void)
 {
     struct vfs_file *dir;
@@ -587,6 +611,28 @@ KTEST(apps_install_window_takes_any_file_name)
     KCHECK_EQ(path_files_left(), left);
     KCHECK_RUN(RUN(CRED_USER, "hello-window", "--selftest"), 0);
 
+    /* K487: as the root dialog's job, with the name and the SHA-256 of
+     * the bytes it showed. Other bytes (here: another package's hash) or
+     * another name are refused before anything is installed; malformed
+     * ones are no request; the right ones install. */
+    static char sha_odd[9 + 64 + 1], sha_odd2[9 + 64 + 1];
+    KCHECK(sha_option(odd, sha_odd) && sha_option(odd2, sha_odd2));
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window",
+                   "--expect=hello-window", sha_odd2), 5);
+    KCHECK(said("not the one that was shown"));
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window", "--expect=other",
+                   sha_odd), 5);
+    KCHECK(said("not the one that was shown"));
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window",
+                   "--expect=hello-window", "--sha256=00ff"), 2);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "apps"), 0);
+    KCHECK(said("1.0"));
+    KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd, "--no-window",
+                   "--expect=hello-window", sha_odd), 0);
+    KCHECK(said("Hello Window 1.0 was updated"));
+    KCHECK_EQ(entries(), 1);
+    KCHECK_EQ(path_files_left(), left);
+
     /* An update, from another quoted name. */
     KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", odd2, "--no-window"), 0);
     KCHECK(said("replaces: 1.0") && said("Hello Window 2.0 was updated"));
@@ -620,6 +666,12 @@ KTEST(apps_install_window_takes_any_file_name)
     KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
                    "--expect", "other", "--yes"), 5);
     KCHECK(said("it is the app hello-window now, not other"));
+    /* K487: the installer's own check of the bytes it read as root. */
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
+                   "--expect", "hello-window", "--sha256", sha_odd2 + 9, "--yes"), 5);
+    KCHECK(said("not the package that was shown"));
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
+                   "--sha256", "XYZ", "--yes"), 2);
     KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", "--path-file", "/tmp/ktkapp.path",
                    "--progress", "--yes"), 0);
     KCHECK(said("Progress: checking") && said("Progress: unpacking 100%") &&

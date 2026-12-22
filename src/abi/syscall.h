@@ -367,7 +367,11 @@ struct login_info {
 
 /* LOGIN_ROOT_RUN's request. `program` and `args[0..argc)` must be one
  * of the kernel's list (docs/TOOLKIT.md section 9; session/rootrun.c):
- *   settings --install-app FILE        (an absolute path to a .kapp)
+ *   settings --install-app FILE --expect=NAME --sha256=HEX
+ *                                      (an absolute path to a .kapp; NAME
+ *                                      the app and HEX the SHA-256 of the
+ *                                      bytes the dialog read and showed,
+ *                                      64 lowercase hex digits: K487)
  *   settings --uninstall-app NAME [--delete-data]
  *   settings --create-account NAME     (the new password on its input)
  *   settings --delete-account NAME [--delete-home]

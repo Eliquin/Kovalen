@@ -47,6 +47,7 @@
 #include "chooser.h"
 #include "agentask.h"
 #include "rootask.h"
+#include "apppackage.h"
 #include "settings.h"
 #include "golden.h"
 #include "wm/wm.h"
@@ -412,6 +413,12 @@ static int root_start(struct rootask *r)
     strlcpy(run.args[0], actions[r->action], sizeof run.args[0]);
     strlcpy(run.args[1], r->argument, sizeof run.args[1]);
     run.argc = 2;
+    if (r->action == WM_ROOT_INSTALL_APP) {
+        /* K487: the package we read and showed, by name and SHA-256. */
+        snprintf(run.args[2], sizeof run.args[2], "--expect=%s", r->app_name);
+        snprintf(run.args[3], sizeof run.args[3], "--sha256=%s", r->sha256);
+        run.argc = 4;
+    }
     if (deleting) {
         strlcpy(run.args[2], r->action == WM_ROOT_UNINSTALL_APP ? "--delete-data"
                                                                 : "--delete-home",
@@ -505,11 +512,35 @@ static int root_work(int argc, char **argv)
         return 2;
     }
     (void)argv[6];                      /* the program's name: in WHO already */
+    if (action == WM_ROOT_INSTALL_APP) {
+        /* K487: read the package ourselves, as the person, and show what
+         * is in it; the request names exactly these bytes. */
+        static struct kapp_image image;
+        char why[KZ_MESSAGE_MAX], sha[KAPP_SHA256_HEX + 1];
+        bool not_found;
+        if (kapp_image_load(r.argument, &image, why, sizeof why, &not_found) < 0) {
+            rootask_package_refused(&r, why);
+        } else {
+            kz_archive *archive;
+            struct appconf conf;
+            uint64_t bytes;
+            size_t files;
+            kapp_sha256_hex(image.sha256, sha);
+            if (kapp_image_open(&image, r.argument, &archive, &conf, &bytes, &files, why,
+                                sizeof why) < 0) {
+                rootask_package_refused(&r, why);
+            } else {
+                kz_close(archive);
+                rootask_package(&r, &conf, sha);
+            }
+            kapp_image_free(&image);
+        }
+    }
     struct kui_app_def def = {
         .size = sizeof def, .title = "Administrator", .icon = "user",
         .width = ROOTASK_WIDTH,
         .height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
-                  (strlen(r.what) > 56 ? 38 : 0),
+                  (rootask_what_height(&r) - 22),
         .state = &r, .view = rootask_view, .update = rootask_update,
         .keys_msg = ROOT_MSG_KEYS, .close_msg = ROOT_MSG_CANCEL,
         /* Typing is allowed ROOTASK_ARM_MS after the dialog is in front
