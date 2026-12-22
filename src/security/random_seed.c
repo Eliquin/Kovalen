@@ -172,14 +172,68 @@ static void derive(const char *domain, size_t domain_size, const uint8_t *seed,
 
 /* ---------------------------------------------------------- loading -- */
 
+/* Errors that may pass if the read is tried again a moment later
+ * (accountk's rule for the accounts file, user/programs/accountk/
+ * accounts.c "passes"): tried READ_TRIES times, a pause apart that
+ * doubles. Any other error is the file's or the volume's. */
+#define READ_TRIES              4
+#define READ_FIRST_PAUSE_MS     100
+
+static bool may_pass(int err)
+{
+    return err == -EAGAIN || err == -EBUSY || err == -ETIMEDOUT || err == -EINTR ||
+           err == -ENOMEM;
+}
+
 /* Read store file `name` of exactly `size` bytes into *data (kmalloc'd):
  * 0, -ENOENT, or another error; a file of another size is read (and then
- * refused by its parser) up to a little more than `size`. */
+ * refused by its parser) up to a little more than `size` (a bigger one
+ * is -EFBIG: one the volume "won't read" for us, kept aside below). */
 static int read_file(const char *name, size_t size, void **data, size_t *got)
 {
-    *data = NULL;
-    *got = 0;
-    return security_store_read(name, size + 1, data, got);
+    uint64_t pause = READ_FIRST_PAUSE_MS;
+    int err = 0;
+    for (int i = 0; i < READ_TRIES; i++, pause *= 2) {
+        if (i > 0)
+            thread_sleep_ms(pause);
+        *data = NULL;
+        *got = 0;
+        err = security_store_read(name, size + 1, data, got);
+        if (!may_pass(err))
+            break;
+    }
+    return err;
+}
+
+/*
+ * A file that is there but can't be read (K476): before, it stayed where
+ * it was and every start went without a seed, for good. Now it is KEPT
+ * ASIDE as NAME.damaged-N (security_store_set_aside, the accounts' rule:
+ * renamed, never written over, never deleted; its owner and mode are
+ * kept) and a fresh file is written in its place. An error that may pass
+ * (no memory now) is not the file's fault: it stays, read again at the
+ * next start. Its bytes are never read here, so never logged. True if
+ * the place is free for a new file.
+ */
+static bool keep_aside(const char *name, const char *what, int err)
+{
+    if (may_pass(err)) {
+        klog_warn("Random: the saved %s can't be read now (%s): no seed this start",
+                  what, error_name(err));
+        return false;
+    }
+    unsigned number = 0;
+    int aside = security_store_set_aside(name, &number);
+    if (aside == 0) {
+        klog_warn("Random: the saved %s can't be read (%s): kept aside as %s.damaged-%u; "
+                  "a fresh one is written", what, error_name(err), name, number);
+        return true;
+    }
+    if (aside == -ENOENT)
+        return true;                    /* (gone meanwhile: out of the way) */
+    klog_warn("Random: the saved %s can't be read (%s) nor kept aside (%s): it stays; "
+              "no seed this start", what, error_name(err), error_name(aside));
+    return false;
 }
 
 static uint32_t state_of(enum random_seed_verdict v)
@@ -221,15 +275,16 @@ static uint32_t load_locked(void)
         ledger_damaged = !have_ledger;
         kfree(data);
     } else if (err != -ENOENT) {
-        klog_warn("Random: the saved seed's ledger can't be read (%s): no seed this start",
-                  error_name(err));
-        set_state(HWINFO_RANDOM_SEED_UNREADABLE, false, false);
-        return HWINFO_RANDOM_SEED_UNREADABLE;
+        /* Kept aside: as good as none - the seed is mixed in, not counted. */
+        if (!keep_aside(RANDOM_SEED_LEDGER_NAME, "seed's ledger", err)) {
+            set_state(HWINFO_RANDOM_SEED_UNREADABLE, false, false);
+            return HWINFO_RANDOM_SEED_UNREADABLE;
+        }
     }
 
     /* The seed. */
     struct random_seed_record old;
-    bool have_seed = false;
+    bool have_seed = false, unreadable = false;
     enum random_seed_parse parsed = RANDOM_SEED_BAD_SIZE;
     err = read_file(RANDOM_SEED_FILE_NAME, RANDOM_SEED_FILE_SIZE, &data, &size);
     if (err == 0) {
@@ -238,10 +293,12 @@ static uint32_t load_locked(void)
         secure_zero(data, size);
         kfree(data);
     } else if (err != -ENOENT) {
-        klog_warn("Random: the saved seed can't be read (%s): no seed this start",
-                  error_name(err));
-        set_state(HWINFO_RANDOM_SEED_UNREADABLE, false, false);
-        return HWINFO_RANDOM_SEED_UNREADABLE;
+        /* Kept aside: none this start, and a fresh one for the next. */
+        if (!keep_aside(RANDOM_SEED_FILE_NAME, "seed", err)) {
+            set_state(HWINFO_RANDOM_SEED_UNREADABLE, false, false);
+            return HWINFO_RANDOM_SEED_UNREADABLE;
+        }
+        unreadable = true;
     }
     bool damaged = err == 0 && !have_seed;
 
@@ -295,7 +352,9 @@ static uint32_t load_locked(void)
         secure_zero(material, sizeof material);
         secure_zero(&old, sizeof old);
     } else {
-        result = damaged ? HWINFO_RANDOM_SEED_DAMAGED : HWINFO_RANDOM_SEED_NONE;
+        result = unreadable ? HWINFO_RANDOM_SEED_UNREADABLE
+               : damaged    ? HWINFO_RANDOM_SEED_DAMAGED
+                            : HWINFO_RANDOM_SEED_NONE;
     }
     set_state(result, have_seed, count);
 
@@ -312,7 +371,7 @@ static uint32_t load_locked(void)
         klog_ok("Random: the saved seed was mixed in%s%s",
                 count ? " and counted" : ", not counted: ",
                 count ? "" : random_seed_verdict_name(verdict));
-    else if (!damaged)
+    else if (!damaged && !unreadable)
         klog_info("Random: no saved seed yet on this volume; one is kept from now on");
     return result;
 }

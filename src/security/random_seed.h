@@ -31,7 +31,11 @@
  * COUNTED toward READY (256 bits) only by lib/random_seed_file.h's rules
  * AND only if both files were replaced before it was used; otherwise it
  * is mixed in (more input never hurts) and HWINFO_RANDOM says why not.
- * A damaged file is refused and replaced, never half used.
+ * A damaged file is refused and replaced, never half used. One the
+ * volume won't read (a disk error, too big) is kept aside as
+ * NAME.damaged-N (security_store_set_aside, never written over) and a
+ * fresh one written (K476); an error that may pass (no memory) leaves it
+ * where it is, and there is no seed this start.
  *
  * Normal starts only (random_seed_start, as the log keeper): the test
  * kernel's disks come and go under the tests, which call the parts below
