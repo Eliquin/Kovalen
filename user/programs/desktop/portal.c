@@ -63,6 +63,15 @@
  * ran out, the agent was stopped) closes the window. A question is shown
  * once: one whose window went away unanswered (a crash) is not shown
  * again, and runs out by itself (AGENT_ASK_WAIT_MS).
+ *
+ * THE STOP KEY (K434; abi/agent.h AGENT_STOP_KEY). Ctrl+Alt+Pause never
+ * reaches a program: the kernel pauses every agent itself. Every REAP_MS
+ * the desktop reads how many presses the kernel has handled; when the
+ * count moves it shows a notice of what the last one did, so the person
+ * sees the key worked (and how to resume) without reading a log. The
+ * count at the desktop's start is the baseline: presses before this
+ * session are not announced. A notice is at most REAP_MS late; several
+ * presses inside one look are one notice (they did the same thing).
  */
 #include "desktop.h"
 #include "wm/choose.h"
@@ -857,6 +866,40 @@ void portal_agents(void)
         askings[slot].question = q->id;
         askings[slot].pid = pid;
     }
+}
+
+void portal_stop_key(void)
+{
+    static bool known, told;
+    static uint64_t seen;
+    struct agent_stop_key status;
+    int err = agent_stop_key(&status);
+    if (err < 0) {
+        /* Not fatal: the key still works, only the notice is missing
+         * (the kernel and security logs keep it). Said once. */
+        if (!told)
+            program_log(LOG_PROBLEM, "desktop: can't watch Ctrl+Alt+Pause: %s",
+                        error_name(err));
+        told = true;
+        return;
+    }
+    if (!known) {
+        known = true;
+        seen = status.rounds;           /* the baseline: earlier presses */
+        return;
+    }
+    if (status.rounds == seen)
+        return;
+    seen = status.rounds;
+    char body[160];
+    if (status.last_paused == 0)
+        snprintf(body, sizeof body, "Ctrl+Alt+Pause: no agent was running, so none was "
+                                    "paused.");
+    else
+        snprintf(body, sizeof body, "Ctrl+Alt+Pause paused %u agent%s. Resume each one in "
+                                    "Settings > AI and agents.", status.last_paused,
+                 status.last_paused == 1 ? "" : "s");
+    notify("Agents paused", body, "info");
 }
 
 void portal_init(void)

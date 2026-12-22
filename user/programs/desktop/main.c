@@ -1270,6 +1270,7 @@ int main(int argc, char **argv)
             apps_reap();
             portal_reap();
             portal_agents();
+            portal_stop_key();
             next_reap = desktop.now + REAP_MS;
         }
         /* The root dialog holds the screen while it is up (K484): each

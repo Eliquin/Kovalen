@@ -64,6 +64,12 @@
  *   AGENT_SELF    (struct agent_info *out) -> 0; -ENOENT: the caller is
  *                 not an agent. How a program learns whether, and as
  *                 which agent, it runs.
+ *   AGENT_STOP_KEY (struct agent_stop_key *out) -> 0     root, the person
+ *                 What Ctrl+Alt+Pause did (K434): how many presses were
+ *                 handled since boot, when the last one was and how many
+ *                 agents it paused. The desktop shows a notice when the
+ *                 count moves. For root and the person logged in (who
+ *                 pressed it); -EPERM for anyone else and for an agent.
  *
  * ASKING THE PERSON (TK5b, docs/AGENTS.md section 2.4). An agent that
  * needs a right it lacks asks for it; the person answers in a system
@@ -137,8 +143,9 @@
 #define AGENT_ASK       76u
 #define AGENT_QUESTIONS 77u
 #define AGENT_ANSWER    78u
+#define AGENT_STOP_KEY  79u             /* K434 */
 #define AGENT_FIRST     AGENT_CREATE
-#define AGENT_LAST      79u             /* 79: kept for the next one */
+#define AGENT_LAST      79u
 
 #define AGENT_REASON_MAX     200        /* with the '\0'                          */
 #define AGENT_ASK_WAIT_MS    120000u    /* a question ends unanswered after this  */
@@ -291,6 +298,25 @@ struct agent_record {
     char     detail[64];        /* which rule decided, in words                 */
 };
 _Static_assert(sizeof(struct agent_record) == 256, "struct agent_record is ABI");
+
+/* ---- the stop key (G8b, K434) --------------------------------------------- */
+
+/* AGENT_STOP_KEY's answer. A press is handled by the kernel thread
+ * `agents-stop` a moment after the key (docs/AGENTS.md section 5);
+ * `rounds` moves when it has paused the agents, so a watcher that sees
+ * it move can say at once what happened. Over every person's agents:
+ * only the count, never another person's agent names. */
+#define AGENT_STOP_KEY_VERSION 1u
+struct agent_stop_key {
+    uint32_t version;           /* AGENT_STOP_KEY_VERSION                       */
+    uint32_t size;              /* sizeof(struct agent_stop_key) the kernel knows */
+    uint64_t rounds;            /* presses handled since boot                   */
+    uint64_t last_ms;           /* uptime when the last was handled; 0 none     */
+    uint32_t last_paused;       /* agents the last one paused (0: none ran)     */
+    uint32_t last_by;           /* the uid it was counted for (the person
+                                   logged in, or root at the console)         */
+};
+_Static_assert(sizeof(struct agent_stop_key) == 32, "struct agent_stop_key is ABI");
 
 /* ---- questions to the person (TK5b) --------------------------------------- */
 

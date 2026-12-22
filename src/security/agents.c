@@ -1150,6 +1150,11 @@ static struct spinlock   stop_lock = SPINLOCK_INIT("agents stop key");
 static struct wait_queue stop_queue = WAIT_QUEUE_INIT(stop_queue, "agents stop key");
 static uint64_t          stop_presses;          /* stop_lock               */
 static uint64_t          stop_rounds;           /* atomic: presses handled */
+/* The last round, for AGENT_STOP_KEY (K434): written with stop_rounds,
+ * all under stop_lock, so a reader sees one round's whole answer. */
+static uint64_t          stop_last_ms;          /* stop_lock               */
+static uint32_t          stop_last_paused;      /* stop_lock               */
+static uint32_t          stop_last_by;          /* stop_lock               */
 static bool              stop_started;          /* atomic                  */
 
 /* Ctrl+Alt+Pause, from the keyboard's interrupt (input.h): count it and
@@ -1216,7 +1221,14 @@ __attribute__((noreturn)) static int stop_thread(void *argument)
                        paused > 0 ? ": " : "", names);
         security_service_kick();        /* the records to their files */
         handled = presses;
+        /* The answer AGENT_STOP_KEY gives (the desktop's notice, K434):
+         * the round and what it did, together. */
+        flags = spin_lock_irqsave(&stop_lock);
+        stop_last_ms = timer_uptime_ms();
+        stop_last_paused = paused > UINT32_MAX ? UINT32_MAX : (uint32_t)paused;
+        stop_last_by = by;
         __atomic_store_n(&stop_rounds, handled, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&stop_lock, flags);
     }
 }
 
@@ -1239,6 +1251,33 @@ int agents_stop_key_start(void)
 uint64_t agents_stop_key_rounds(void)
 {
     return __atomic_load_n(&stop_rounds, __ATOMIC_ACQUIRE);
+}
+
+int agents_stop_key_may_read(const struct cred *me)
+{
+    if (me->agent != 0)
+        return -EPERM;                  /* an agent watches no stop key */
+    if (cred_is_root(me))
+        return 0;
+    /* The person at the keyboard: the one logged in. Anyone else would
+     * learn when that person pressed a key. */
+    struct cred person;
+    if (session_user(NULL, 0, &person) && person.uid == me->uid)
+        return 0;
+    return -EPERM;
+}
+
+void agents_stop_key_status(struct agent_stop_key *out)
+{
+    memset(out, 0, sizeof *out);
+    out->version = AGENT_STOP_KEY_VERSION;
+    out->size = sizeof *out;
+    uint64_t flags = spin_lock_irqsave(&stop_lock);
+    out->rounds = __atomic_load_n(&stop_rounds, __ATOMIC_RELAXED);
+    out->last_ms = stop_last_ms;
+    out->last_paused = stop_last_paused;
+    out->last_by = stop_last_by;
+    spin_unlock_irqrestore(&stop_lock, flags);
 }
 
 uint64_t agents_stop_key_presses(void)
@@ -1895,7 +1934,7 @@ int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     uint32_t id = (uint32_t)a;
     int err;
     if (op != AGENT_CREATE && op != AGENT_LIST && op != AGENT_SELF && op != AGENT_ASK &&
-        op != AGENT_QUESTIONS && a > UINT32_MAX)
+        op != AGENT_QUESTIONS && op != AGENT_STOP_KEY && a > UINT32_MAX)
         return -ESRCH;
     switch (op) {
     case AGENT_CREATE: {
@@ -2006,6 +2045,14 @@ int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
         if (b > UINT32_MAX || c > UINT32_MAX)
             return -EINVAL;
         return agent_answer(&me, id, (uint32_t)b, (uint32_t)c);
+    case AGENT_STOP_KEY: {
+        /* What Ctrl+Alt+Pause did (K434): the desktop's notice. */
+        if ((err = agents_stop_key_may_read(&me)) < 0)
+            return err;
+        struct agent_stop_key status;
+        agents_stop_key_status(&status);
+        return copy_to_user((void *)a, &status, sizeof status) < 0 ? -EFAULT : 0;
+    }
     case AGENT_SELF: {
         if (me.agent == 0)
             return -ENOENT;

@@ -106,6 +106,9 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     /* It changes no agent, itself included. */
     EXPECT(agent_create("agenttest-x", AGENT_OWNER_SELF), -EPERM);
     EXPECT(agent_stop(me.id), -EPERM);
+    /* Nor does it watch the stop key (K434). */
+    struct agent_stop_key stop_key;
+    EXPECT(agent_stop_key(&stop_key), -EPERM);
     struct agent_grant g;
     EXPECT(agent_grant_parse("read /", &g), true);
     EXPECT(agent_grant(me.id, &g), -EPERM);

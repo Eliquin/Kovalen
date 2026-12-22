@@ -387,8 +387,11 @@ repeats or its release, and a full or stuck queue changes nothing), and
 wakes the kernel thread `agents-stop`, which pauses each active agent as
 `agents pause` would (each with a record: "paused by Ctrl+Alt+Pause (the
 person at the keyboard)"), then writes one kernel log line and one
-security event naming them. Resuming is the person's choice, agent by
-agent (`agents resume NAME`). On a laptop without a Pause key the
+security event naming them. The desktop shows a notice of it ("Agents
+paused", with how many; K434): it reads `AGENT_STOP_KEY` (root and the
+person logged in) every second and announces each new round. Resuming is
+the person's choice, agent by agent (`agents resume NAME`, Settings > AI
+and agents). On a laptop without a Pause key the
 keyboard's own Fn combination for Pause (or Break: Ctrl+Pause) is the
 same key code (which one the Legion 5 uses is a check on the machine). **Stop**
 ends them all at once (SIGKILL: no cooperation asked); the agent stays,
@@ -420,8 +423,6 @@ entry has the numbers.
 
 ## 8. Not yet (PLAN.md debt rows)
 
-- **The stop key on the screen**: Ctrl+Alt+Pause is in the kernel log
-  and the security log; the desktop shows no notice of it yet.
 - **Who has the keyboard, for an agent**: `INPUT_CONFIG_GET_OWNER` is
   outside an agent's lot like the rest of the input calls (it names the
   foreground program: another program's details).

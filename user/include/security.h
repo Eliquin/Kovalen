@@ -89,6 +89,9 @@ static inline long agent_records(uint32_t id, struct agent_record *out, size_t m
 { return (long)syscall5(SYS_SECURITY, AGENT_RECORDS, id, (uint64_t)(uintptr_t)out, max, after); }
 static inline int agent_self(struct agent_info *out)
 { return (int)syscall2(SYS_SECURITY, AGENT_SELF, out); }
+/* What Ctrl+Alt+Pause did (K434): root and the person logged in. */
+static inline int agent_stop_key(struct agent_stop_key *out)
+{ return (int)syscall2(SYS_SECURITY, AGENT_STOP_KEY, out); }
 /* Asking the person (TK5b): an agent asks; the person (their desktop's
  * dialog, or `agents answer`) answers. */
 static inline int64_t agent_ask(const struct agent_ask *ask)
