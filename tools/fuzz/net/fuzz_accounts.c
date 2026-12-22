@@ -86,9 +86,12 @@ static void f_event(uint64_t request, uint32_t type, const char *who, const char
     CHECK(strlen(text) < ACCOUNT_SVC_TEXT_MAX);
 }
 
-static void f_random(void *out, size_t size)
+/* Always ready (K470's "not yet" is accountk.h's contract; the fuzzer's
+ * generator never refuses). */
+static int f_random(void *out, size_t size)
 {
     memset(out, 0x5a, size);
+    return 0;
 }
 
 static uint64_t f_now_ms(void)
@@ -117,9 +120,17 @@ static int64_t f_recall(void *out, size_t size)
     return (int64_t)f_kept_len;
 }
 
+/* K426's verdict on an unfinished first save: the fuzzer's store has no
+ * accounts.new, so what was read is always the file itself. */
+static int f_store_settle(bool whole)
+{
+    (void)whole;
+    return 0;
+}
+
 static const struct accountk_io fuzz_io = {
     .store_read = f_store_read, .store_replace = f_store_replace,
-    .store_set_aside = f_store_set_aside, .pause_ms = f_pause_ms, .publish = f_publish,
+    .store_set_aside = f_store_set_aside, .store_settle = f_store_settle, .pause_ms = f_pause_ms, .publish = f_publish,
     .event = f_event, .random = f_random, .now_ms = f_now_ms,
     .keep = f_keep, .recall = f_recall,
 };
