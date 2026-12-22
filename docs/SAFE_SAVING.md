@@ -225,8 +225,19 @@ old file or the whole new one.
   and saved again as version 2, and a damaged file that may have lost a
   rule (a damaged entry or key, a wrong count of rules, a file cut before
   its shape shows) also turns "strict" on, so that no app is let out by
-  the loss of its outgoing rules. A damaged block rule can't be given
-  back: the record says the file was damaged (`NET_FW_FORCED`).
+  the loss of its outgoing rules. The record says the file was damaged
+  (`NET_FW_FORCED`). A damaged block rule comes back from the LAST GOOD
+  COPY (K419): `firewall.conf.last-good`, the same text written with
+  `vfs_save_atomic` right after every save of the file and only ever
+  from the rules in memory. When firewall.conf is damaged its block
+  rules the damage cost are added back from a whole copy (never an
+  allow rule, an option or a network: those could open what root closed
+  since), the firewall stays in its safe mode and says so
+  (`NET_FW_RESTORED`, the log, the audit record) until root's next
+  change writes both whole. A copy damaged too gives nothing back. A
+  power cut between the two writes leaves the copy one save older: at
+  worst a block rule root just removed comes back after damage - more
+  closed, never more open.
   Version 3 (K412) also keeps each app's network cap (`net cap`), with
   its count before the rules: a damaged cap entry or a wrong count is a
   problem (on, no pings) but not a rule's. Version 4 (K404) ends with

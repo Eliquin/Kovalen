@@ -204,10 +204,15 @@ static int status(void)
            : (r->flags & NET_FW_PING) ? "answered" : "not answered");
     if (r->flags & NET_FW_STRICT)
         printf("Strict: every app needs an outgoing allow rule.\n");
-    if (r->flags & NET_FW_FORCED)
-        printf("NOTE: firewall.conf was damaged; the firewall failed safe (on, no pings, "
-               "strict as needed). Check the rules: a damaged block rule can't be given "
-               "back.\n");
+    if ((r->flags & NET_FW_FORCED) && (r->flags & NET_FW_RESTORED))
+        printf("NOTE: firewall.conf was damaged (or edited by hand); the firewall failed safe "
+               "(on, no pings, strict as needed) and gave back the block rules it had lost "
+               "from its last good copy. Check the rules; your next `firewall` change writes "
+               "the file whole again.\n");
+    else if (r->flags & NET_FW_FORCED)
+        printf("NOTE: firewall.conf was damaged (or edited by hand); the firewall failed safe "
+               "(on, no pings, strict as needed). Check the rules: no last good copy could "
+               "give back a block rule the damage cost.\n");
     rules();
     printf("Dropped: %lu TCP, %lu UDP, %lu ping(s); let in by a rule: %lu; stopped by block "
            "rules: %lu in, %lu out; apps refused: %lu\n",
@@ -507,6 +512,7 @@ static int report(void)
            !!(r->flags & NET_FW_STRICT), !!(r->flags & NET_FW_FORCED),
            !!(r->flags & NET_FW_LOADED), !!(r->flags & NET_FW_UNSAVED),
            !!(r->flags & NET_FW_REPORT_REDACTED));
+    printf("restored=%d\n", !!(r->flags & NET_FW_RESTORED));     /* K419 */
     printf("profile=%s\nprofile_since_ms=%lu\nprofile_changes=%lu\n",
            r->profile == NET_FW_PROFILE_HOME ? "home" : "public",
            (unsigned long)r->profile_since_ms, (unsigned long)r->profile_changes);

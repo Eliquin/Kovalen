@@ -744,6 +744,11 @@ static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, si
                                                isn't known yet: Public       */
 #define NET_FW_REPORT_REDACTED  (1u << 7)   /* NET_FW_REPORT: parts left out
                                                for this caller               */
+#define NET_FW_RESTORED         (1u << 8)   /* K419: with NET_FW_FORCED -
+                                               block rules the damaged file
+                                               lost were given back from its
+                                               last good copy; until root's
+                                               next change                   */
 /* NET_FW_SET: 1 makes every installed app need an outgoing allow rule
  * (apps without one get nothing out); 0, the default, lets an app without
  * outgoing rules use the network as its `network` line says (G7). */

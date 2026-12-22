@@ -45,7 +45,8 @@
  *   - A G7 file is read (its allow rules become Home-only) and saved again
  *     in today's version at once, as is a version 2, 3 or 4 one (version
  *     4 carries a checksum, K404; version 5 the guard's settings, K413);
- *     a damaged one fails safe (firewall_conf.c).
+ *     a damaged one fails safe (firewall_conf.c), and its block rules
+ *     come back from the last good copy (K419, firewall_conf.c).
  *   - THE GUARD'S SETTINGS (fwguard.h ROOT'S SETTINGS) are kept in the
  *     same file (K413): NET_GUARD_SET goes through firewall_guard_set,
  *     the load hands them to fwguard_config_replace, the save asks
@@ -156,6 +157,7 @@ static char test_app[NET_FW_SUBJECT_MAX];
 /* Everything below: fw_lock. */
 static struct {
     bool enabled, ping, strict, forced;
+    bool restored;                      /* K419: blocks given back on load   */
     struct fw_rule rules[NET_FW_RULES2_MAX];
     size_t count;
     uint32_t next_id;
@@ -1220,6 +1222,7 @@ static void changed_locked(bool persist)
         return;
     fw.unsaved = true;
     fw.forced = false;                  /* root looked: what is saved is root's */
+    fw.restored = false;
     if (!fw.loaded)
         fw.changed_before_load = true;
     fw.kick = true;
@@ -1581,6 +1584,7 @@ static uint32_t status_flags_locked(void)
     return (fw.enabled ? NET_FW_ENABLED : 0) | (fw.ping ? NET_FW_PING : 0) |
            (fw.loaded ? NET_FW_LOADED : 0) | (fw.unsaved ? NET_FW_UNSAVED : 0) |
            (fw.strict ? NET_FW_STRICT : 0) | (fw.forced ? NET_FW_FORCED : 0) |
+           (fw.restored ? NET_FW_RESTORED : 0) |
            (fw.pending ? NET_FW_NETWORK_PENDING : 0);
 }
 
@@ -2193,6 +2197,31 @@ static int store_load(void)
     int err = firewall_store_read(FIREWALL_STORE_PATH, file);
     cred_end_system_work(saved);
     bool had_file = err == 0;
+    /* K419: a damaged file may have lost block rules; its last good copy
+     * gives them back (firewall_conf.c FAILING SAFE) - read as root, with
+     * no lock held, only then. A whole file: is there a copy yet? (Not
+     * after an upgrade from before K419: the save below writes one.) */
+    size_t restored = 0, no_room = 0;
+    int good_err = 0;
+    bool good_damaged = false, need_good = false;
+    if (had_file && file->problems > 0) {
+        struct firewall_saved *good = kmalloc(sizeof *good);
+        if (good == NULL) {
+            good_err = -ENOMEM;
+        } else {
+            saved = cred_begin_system_work();
+            good_err = firewall_store_read(FIREWALL_GOOD_PATH, good);
+            cred_end_system_work(saved);
+            good_damaged = good_err == 0 && good->problems > 0;
+            if (good_err == 0 && !good_damaged)
+                restored = firewall_restore_blocks(&file->conf, &good->conf, &no_room);
+            kfree(good);
+        }
+    } else if (had_file) {
+        saved = cred_begin_system_work();
+        need_good = !exists(FIREWALL_GOOD_PATH);
+        cred_end_system_work(saved);
+    }
     if (err == -ENOENT && exists("/home/root/Settings")) {
         err = 0;                                /* no file yet: nothing saved */
     } else if (err < 0) {
@@ -2229,6 +2258,7 @@ static int store_load(void)
         fw.ping = file->conf.ping;
         fw.strict = file->conf.strict;
         fw.forced = file->forced;
+        fw.restored = restored > 0;
         /* Each app's cap, as the file says (K412; lock order: fw_lock,
          * then apps_lock). */
         caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
@@ -2241,13 +2271,15 @@ static int store_load(void)
         guard_off = !guard.on;
         /* A G7 or an older version 2 file: written again in today's
          * version. */
-        fw.unsaved = file->migrated || file->outdated;
+        fw.unsaved = file->migrated || file->outdated || need_good;
         fw.kick |= fw.unsaved;
         fw.generation++;
         rebuild_locked();
         settle_profile_locked(now);
     } else if (fw.changed_before_load) {
         fw.unsaved = true;                      /* root's newer changes go in */
+        restored = 0;                           /* (the file's rules, and so its
+                                                   copy's, are not used) */
     }
     fw.changed_before_load = false;
     fw.loaded = true;
@@ -2260,7 +2292,7 @@ static int store_load(void)
                   "them%s", FIREWALL_STORE_PATH, (unsigned long)file->problems,
                   file->forced ? " - and kept the firewall on, pings blocked and apps "
                                  "strict as needed, whatever the damaged file says (check "
-                                 "`firewall`: a damaged block rule can't be given back)" : "");
+                                 "`firewall`)" : "");
     if (had_file && file->migrated)
         klog_info("Firewall: %s was a G7 file: its allow rules hold on Home networks now "
                   "(\"allow in ... profile home\"); saved again as version 2",
@@ -2279,9 +2311,26 @@ static int store_load(void)
         klog_warn("Firewall: the scan and flood guard is OFF (as saved): no machine is "
                   "blocked for scanning or flooding (`firewall guard on`)");
     if (had_file && file->problems > 0) {
+        if (restored > 0)
+            klog_warn("Firewall: gave back %lu block rule(s) the damaged %s had lost, from its "
+                      "last good copy; the firewall stays in its safe mode until root's next "
+                      "`firewall` change writes the file whole", (unsigned long)restored,
+                      FIREWALL_STORE_PATH);
+        else if (good_damaged)
+            klog_warn("Firewall: the last good copy (%s) is damaged too: a block rule the "
+                      "damage cost can't be given back", FIREWALL_GOOD_PATH);
+        else if (good_err < 0)
+            klog_warn("Firewall: no last good copy to give back block rules from (%s): one "
+                      "the damage cost can't be given back", error_name(good_err));
+        if (no_room > 0)
+            klog_warn("Firewall: %lu block rule(s) of the last good copy did not fit",
+                      (unsigned long)no_room);
         struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
-        audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s",
-                     (unsigned long)file->problems, file->forced ? " (forced)" : "");
+        audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s; %lu "
+                     "block rule(s) given back from the last good copy%s",
+                     (unsigned long)file->problems, file->forced ? " (forced)" : "",
+                     (unsigned long)restored,
+                     good_damaged ? " (it is damaged too)" : good_err < 0 ? " (none)" : "");
     }
     kfree(file);
     if (!now_enabled)
@@ -2328,6 +2377,11 @@ static int store_save(void)
     int err = store_folder_ready() ? 0 : -ENOENT;
     if (err == 0)
         err = firewall_store_write(FIREWALL_STORE_PATH, conf);
+    /* K419: then the last good copy, the same text and as safely - only
+     * ever from the rules in memory (root's), never from a damaged file.
+     * If it can't be written, the save is tried again whole. */
+    if (err == 0)
+        err = firewall_store_write(FIREWALL_GOOD_PATH, conf);
     cred_end_system_work(saved);
     kfree(conf);
     if (err == 0) {

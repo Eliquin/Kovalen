@@ -146,6 +146,10 @@
 
 /* Where the rules are kept, and the settings "domain" they belong to. */
 #define FIREWALL_STORE_PATH "/home/root/Settings/firewall.conf"
+/* The last good copy (K419): the same text, written after every save of
+ * the file; read only when the file is damaged, to give back its block
+ * rules (firewall.c, FAILING SAFE). */
+#define FIREWALL_GOOD_PATH  "/home/root/Settings/firewall.conf.last-good"
 #define FIREWALL_RETRY_MS   5000        /* a failed load or save, tried again */
 #define FIREWALL_STORE_MAX  (64u * 1024)    /* firewall.conf is never bigger  */
 /* Audit records driven by packets (the header, AUDIT). */
@@ -357,6 +361,14 @@ struct firewall_saved {
     bool outdated;                      /* a version 2, 3 or 4 file          */
     size_t problems;                    /* lines not understood              */
 };
+/* K419: add to `conf` every block rule of `good` (a whole, undamaged
+ * copy) that `conf` does not hold, while there is room; how many were
+ * added (*no_room: how many did not fit; may be NULL). Only BLOCK rules:
+ * the damaged file's allow rules, options and lists stay as failing safe
+ * left them - a block rule given back only closes more. */
+size_t firewall_restore_blocks(struct firewall_conf *conf, const struct firewall_conf *good,
+                               size_t *no_room);
+
 /* Read the rules from firewall.conf at `path` - what the firewall thread
  * loads at boot, and what the fault-injection tests check after every
  * cut (firewall_test.c): a save a crash left half done is finished or

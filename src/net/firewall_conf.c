@@ -97,10 +97,21 @@
  *     lost only makes the guard count more. A version 5 file without a
  *     `guard` line, or with a damaged `guard_allow` entry, is a problem
  *     (failing safe as above), not a rule's.
- * What failing safe cannot do: give back a BLOCK rule that was in a
- * damaged entry. The log and the record say the file was damaged
- * (NET_FW_FORCED), so root can look. vfs_save_atomic makes such damage a
- * matter of a broken disk or a bad hand edit, never of a power cut
+ * What failing safe cannot do alone: give back a BLOCK rule that was in
+ * a damaged entry. So (K419) the firewall thread keeps a LAST GOOD COPY,
+ * firewall.conf.last-good (FIREWALL_GOOD_PATH): the same text, written
+ * with vfs_save_atomic after every save of the file, and only ever from
+ * the rules in memory - never from a damaged file. When the file is
+ * damaged, the copy is read too; if it is whole, every block rule of it
+ * the damaged file lost is given back (firewall_restore_blocks) - and
+ * the firewall still stays in the safe mode above (forced, strict), says
+ * how many it restored, and waits for root. Only block rules: an allow
+ * rule, an option or a Home network from an older copy could open what
+ * root closed since. A hand edit counts as damage (the owner, K404), so
+ * a block rule removed by hand comes back until root removes it with
+ * `firewall remove`. A missing file is not damage: no rules, and the
+ * copy is replaced at the next save. vfs_save_atomic makes damage a
+ * matter of a broken disk or a hand edit, never of a power cut
  * (firewall_test.c proves the latter on FAT32, exFAT and ext4).
  */
 #include "net/firewall.h"
@@ -678,6 +689,31 @@ size_t firewall_parse(const char *text, size_t length, struct firewall_conf *con
         info->rule_problems = rule_damage;
     }
     return problems;
+}
+
+size_t firewall_restore_blocks(struct firewall_conf *conf, const struct firewall_conf *good,
+                               size_t *no_room)
+{
+    size_t added = 0, left = 0;
+    for (size_t i = 0; i < good->count; i++) {
+        const struct net_fw_rule2 *r = &good->rules[i];
+        if (r->action != NET_FW_BLOCK)
+            continue;
+        bool there = false;
+        for (size_t k = 0; k < conf->count && !there; k++)
+            there = net_fw_rule2_same(&conf->rules[k], r);
+        if (there)
+            continue;
+        if (conf->count >= NET_FW_RULES2_MAX) {
+            left++;
+            continue;
+        }
+        conf->rules[conf->count++] = *r;
+        added++;
+    }
+    if (no_room != NULL)
+        *no_room = left;
+    return added;
 }
 
 /* --------------------------------------------------- the file, on disk -- */

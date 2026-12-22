@@ -1,7 +1,8 @@
 /*
  * firewall_test.c - firewall.conf (G7, version 2 in G7b, version 3 with
  * each app's network cap in K412, version 4 with its checksum in K404,
- * version 5 with the guard's switch and allow-list in K413):
+ * version 5 with the guard's switch and allow-list in K413; the last
+ * good copy in K419):
  * its text, and the file on disk under faults. (The rule model itself, profiles,
  * outgoing rules, timed rules, explain and the record: firewall_rules_test.c.)
  *
@@ -60,6 +61,15 @@
  *      firewall_store_read must give the old rules or the new ones,
  *      exactly. Over an old file, and as the first save (no file before:
  *      none, or the new one). The rules are of every kind.
+ *  firewall_restore_blocks_gives_back_only_block_rules
+ *      K419: the last good copy's block rules the damaged text lost are
+ *      added, nothing else (no allow rule, none twice, the limit kept)
+ *  firewall_damaged_conf_gets_its_block_rules_back_from_the_last_good_copy
+ *      K419: the thread writes firewall.conf.last-good with every save;
+ *      a damaged firewall.conf (a block rule's entry damaged; a hand edit
+ *      that deletes one) gets the block rule back from it, and stays in
+ *      the safe mode (forced, strict, NET_FW_RESTORED) until root's next
+ *      change; a damaged copy gives nothing back
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -978,3 +988,192 @@ KTEST(firewall_thread_sleeps_until_there_is_work)
     KCHECK(settled - after <= 2);       /* the kick, and perhaps another change's */
 }
 
+/* ---------------------------------------- the last good copy (K419) -- */
+
+KTEST(firewall_restore_blocks_gives_back_only_block_rules)
+{
+    static const char *const good_rules[] = {
+        "block both with 10.123.4.5 profile all", "allow in tcp 22 profile all",
+        "block out tcp 25 app mail profile all", "block in udp 5000-5010 profile public",
+    };
+    memset(&conf_a, 0, sizeof conf_a);
+    memset(&conf_b, 0, sizeof conf_b);
+    for (size_t i = 0; i < 4; i++)
+        KCHECK(net_fw_rule2_parse(good_rules[i], &conf_a.rules[conf_a.count++]));
+    /* What a damaged file kept: one of the blocks, and an allow of its own. */
+    KCHECK(net_fw_rule2_parse("block in udp 5000-5010 profile public", &conf_b.rules[0]));
+    KCHECK(net_fw_rule2_parse("allow in tcp 80 profile all", &conf_b.rules[1]));
+    conf_b.count = 2;
+    size_t no_room = 99;
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, &no_room), 2u);
+    KCHECK_EQ(no_room, 0u);
+    KCHECK_EQ(conf_b.count, 4u);
+    KCHECK(rule_in(&conf_a.rules[0], conf_b.rules, conf_b.count));
+    KCHECK(rule_in(&conf_a.rules[2], conf_b.rules, conf_b.count));
+    KCHECK(!rule_in(&conf_a.rules[1], conf_b.rules, conf_b.count));    /* allow: never */
+    /* Again: nothing twice. */
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, NULL), 0u);
+    /* A full table: what does not fit is counted, never written past. */
+    conf_b.count = make_rules(conf_b.rules, NET_FW_RULES2_MAX, 1);
+    KCHECK_EQ(conf_b.count, (size_t)NET_FW_RULES2_MAX);
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, &no_room), 0u);
+    KCHECK_EQ(no_room, 3u);
+    KCHECK_EQ(conf_b.count, (size_t)NET_FW_RULES2_MAX);
+}
+
+#define GOOD_BLOCK "block both with 10.123.4.5 profile all"
+#define HAND_RULE  "allow in tcp 9 profile home"     /* what a hand edit put there */
+
+/* Is GOOD_BLOCK among the rules in force? */
+static bool good_block_in_force(void)
+{
+    struct net_fw_rule2 want;
+    if (!net_fw_rule2_parse(GOOD_BLOCK, &want))
+        return false;
+    static struct net_fw_rule2 now[NET_FW_RULES2_MAX];
+    size_t n = firewall_get_rules2(now, NET_FW_RULES2_MAX);
+    for (size_t i = 0; i < n && i < NET_FW_RULES2_MAX; i++)
+        if (net_fw_rule2_same(&now[i], &want))
+            return true;
+    return false;
+}
+
+/* The id of the rule in force that `text` says, or 0. */
+static uint32_t rule_id_of(const char *text)
+{
+    struct net_fw_rule2 want;
+    if (!net_fw_rule2_parse(text, &want))
+        return 0;
+    static struct net_fw_rule2 now[NET_FW_RULES2_MAX];
+    size_t n = firewall_get_rules2(now, NET_FW_RULES2_MAX);
+    for (size_t i = 0; i < n && i < NET_FW_RULES2_MAX; i++)
+        if (net_fw_rule2_same(&now[i], &want))
+            return now[i].id;
+    return 0;
+}
+
+/* Replace `from` with `to` in the file at `path` (first place), and save
+ * it whole - a hand edit, or damage on the disk. */
+static bool edit_file(const char *path, const char *from, const char *to)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(path, FIREWALL_STORE_MAX, &data, &size) < 0)
+        return false;
+    char *text = kmalloc(size + 1 + strlen(to));
+    bool ok = text != NULL;
+    if (ok) {
+        memcpy(text, data, size);
+        text[size] = '\0';
+        char *at = strstr(text, from);
+        ok = at != NULL;
+        if (ok) {
+            size_t tail = strlen(at + strlen(from));
+            memmove(at + strlen(to), at + strlen(from), tail + 1);
+            memcpy(at, to, strlen(to));
+            ok = vfs_save_atomic(path, text, strlen(text),
+                                 FILE_MODE_OWNER_R | FILE_MODE_OWNER_W) == 0;
+        }
+    }
+    kfree(text);
+    kfree(data);
+    return ok;
+}
+
+/* Read the file again as at boot and wait for the thread to finish. */
+static void reload(void)
+{
+    firewall_test_reload();
+    for (uint32_t waited = 0; waited < 5000; waited += 10) {
+        struct net_fw_status st;
+        firewall_get_status(&st);
+        if (st.flags & NET_FW_LOADED)
+            break;
+        thread_sleep_ms(10);
+    }
+    firewall_test_settle(5000);
+}
+
+static uint32_t fw_flags(void)
+{
+    struct net_fw_status st;
+    firewall_get_status(&st);
+    return st.flags;
+}
+
+static void restore_body(struct ktest_context *ktest_ctx)
+{
+    /* Saved: firewall.conf and its last good copy, both with the rule. */
+    struct net_fw_rule2 r;
+    KCHECK(net_fw_rule2_parse(GOOD_BLOCK, &r));
+    KCHECK(firewall_rule_add(&r, true) > 0);
+    firewall_test_settle(5000);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+
+    /* 1. The block rule's entry damaged on the disk: dropped by failing
+     * safe - and given back from the copy; still the safe mode. */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    reload();
+    KCHECK(good_block_in_force());
+    uint32_t flags = fw_flags();
+    KCHECK(flags & NET_FW_FORCED);
+    KCHECK(flags & NET_FW_RESTORED);
+    KCHECK(flags & NET_FW_STRICT);
+    /* The damaged file stays as it is until root changes something, and
+     * the copy is never written from it. */
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+
+    /* 2. A hand edit deleting the rule (the owner, K404: damage too). */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "\"block both with 10.123.4.5.9 profile all\"",
+                     "\"" HAND_RULE "\""));
+    reload();
+    KCHECK(good_block_in_force());
+    KCHECK(fw_flags() & NET_FW_RESTORED);
+
+    /* 3. The copy damaged too: nothing to give back from; failing safe as
+     * before (the rule lost, forced, strict). */
+    KCHECK(edit_file(FIREWALL_GOOD_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    reload();
+    KCHECK(!good_block_in_force());
+    flags = fw_flags();
+    KCHECK(flags & NET_FW_FORCED);
+    KCHECK(!(flags & NET_FW_RESTORED));
+    KCHECK(flags & NET_FW_STRICT);
+
+    /* Root's next change writes both whole again and ends the safe mode. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    flags = fw_flags();
+    KCHECK(!(flags & (NET_FW_FORCED | NET_FW_RESTORED | NET_FW_STRICT)));
+    KCHECK_EQ(firewall_store_read(FIREWALL_STORE_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    kfree(got);
+}
+
+KTEST(firewall_damaged_conf_gets_its_block_rules_back_from_the_last_good_copy)
+{
+    firewall_test_settle(5000);
+    uint32_t before = fw_flags();
+    restore_body(ktest_ctx);
+    /* Put back: the test's rule gone, strict as it was. */
+    static const char *const added[] = { GOOD_BLOCK, HAND_RULE };
+    for (size_t i = 0; i < 2; i++) {
+        uint32_t id;
+        while ((id = rule_id_of(added[i])) != 0)
+            if (firewall_rule_remove(id) != 0)
+                break;
+    }
+    firewall_set(NET_FW_OPT_STRICT, (before & NET_FW_STRICT) != 0, true);
+    firewall_test_settle(5000);
+    KCHECK(!good_block_in_force());
+    KCHECK(!(fw_flags() & NET_FW_FORCED));
+}
