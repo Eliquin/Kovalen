@@ -41,6 +41,7 @@
 #include "fs/vfs.h"
 #include "net/firewall.h"
 #include "net/netaccess.h"
+#include "abi/socket.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
@@ -457,6 +458,9 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_FILE_OPEN, 0), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SPAWN, 0), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, 0), 0);       /* decided at the socket */
+    /* Every program's sockets (netstat) are other programs' business,
+     * as the connection log is (K410). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, SOCKET_LIST), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_GET, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);

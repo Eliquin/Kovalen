@@ -410,10 +410,17 @@ static void test_list_and_dns(void)
     struct socket_info *list = calloc((size_t)count + 8, sizeof *list);
     long n = socket_list(list, (size_t)count + 8);
     bool found = false;
-    for (long i = 0; i < n && i < count + 8; i++)
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    for (long i = 0; i < n && i < count + 8; i++) {
         if (list[i].local.port == where.port && list[i].state == SOCKET_STATE_LISTEN &&
             list[i].pid == getpid())
             found = true;
+        /* K410: an ordinary account sees only its own account's sockets
+         * (the kernel's own, root's DHCP or DNS ones, are not listed). */
+        if (me.uid != 0)
+            EXPECT(list[i].uid, me.uid);
+    }
     CHECK(found);
     free(list);
     handle_close(l);

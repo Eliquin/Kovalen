@@ -273,6 +273,10 @@ int  sock_setopt(struct sock *s, uint32_t option, uint64_t value);
 int64_t sock_getopt(struct sock *s, uint32_t option);
 uint32_t sock_poll(struct sock *s);
 void sock_info(struct sock *s, struct socket_info *out);
+/* SOCKET_LIST: the sockets the caller may see (root: all; others: their
+ * own account's), into `out` (kernel memory, up to `max`); returns how
+ * many there are to see. Takes inet_lock. */
+size_t sock_list_visible(struct socket_info *out, size_t max);
 
 /* The system call (proc/syscall.c's table points here). */
 int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);

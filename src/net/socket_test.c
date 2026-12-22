@@ -128,3 +128,57 @@ KTEST(socket_cleanup_when_a_program_dies_mid_connection)
     /* ...and every socket of the dead program is freed. */
     KCHECK(WAIT_UNTIL(sock_count() == sockets, 2000));
 }
+
+/* How many of the visible sockets are bound to `port` (SOCKET_LIST). */
+static size_t listed_on(struct socket_info *list, size_t max, uint16_t port)
+{
+    size_t n = sock_list_visible(list, max), found = 0;
+    for (size_t i = 0; i < n && i < max; i++)
+        if (list[i].local.port == port)
+            found++;
+    return found;
+}
+
+/* K410: SOCKET_LIST (netstat) follows the connection log's rule - root
+ * sees every account's sockets, anyone else only its own account's. */
+KTEST(socket_list_shows_others_only_their_own_accounts_sockets)
+{
+    struct sock *mine = NULL, *roots = NULL;
+    struct socket_info *list = kmalloc(SOCKETS_MAX * sizeof *list);
+    KCHECK(list != NULL);
+    struct cred old = cred_set_current(CRED_USER);
+    int made = sock_create(SOCKET_DATAGRAM, &mine);
+    cred_set_current(old);
+    if (made == 0 && sock_bind(mine, 0, 0) == 0 && sock_create(SOCKET_DATAGRAM, &roots) == 0 &&
+        sock_bind(roots, 0, 0) == 0) {
+        uint16_t user_port = mine->local_port, root_port = roots->local_port;
+        size_t root_sees_user = listed_on(list, SOCKETS_MAX, user_port);
+        size_t root_sees_root = listed_on(list, SOCKETS_MAX, root_port);
+        size_t total_for_root = sock_list_visible(NULL, 0);
+        old = cred_set_current(CRED_USER);
+        size_t user_sees_user = listed_on(list, SOCKETS_MAX, user_port);
+        size_t user_sees_root = listed_on(list, SOCKETS_MAX, root_port);
+        size_t total_for_user = sock_list_visible(NULL, 0);
+        cred_set_current((struct cred){ UID_USER + 1, GID_USERS, 0 });
+        size_t other_sees_user = listed_on(list, SOCKETS_MAX, user_port);
+        size_t other_sees_root = listed_on(list, SOCKETS_MAX, root_port);
+        cred_set_current(old);
+        sock_close(mine);
+        sock_close(roots);
+        kfree(list);
+        KCHECK_EQ(root_sees_user, 1u);
+        KCHECK_EQ(root_sees_root, 1u);
+        KCHECK_EQ(user_sees_user, 1u);
+        KCHECK_EQ(user_sees_root, 0u);
+        KCHECK(total_for_user < total_for_root);
+        KCHECK_EQ(other_sees_user, 0u);
+        KCHECK_EQ(other_sees_root, 0u);
+        return;
+    }
+    if (mine != NULL)
+        sock_close(mine);
+    if (roots != NULL)
+        sock_close(roots);
+    kfree(list);
+    KCHECK(!"could not make and bind the two test sockets");
+}

@@ -1000,6 +1000,28 @@ kondensar-host-test: build/host/kondensar_test build/kondensar-archives/.made
 	@rm -f build/host/kondensar-work/big.zip build/host/kondensar-work/big.tar
 host-tests: kondensar-host-test
 
+# The SYS_NET operation numbers (K410): pinned, unique, each in its part's
+# band of net.c's net_syscall. build/host/net_ops.h lists every operation
+# the headers' operation blocks define, so a new one must be pinned in
+# tests/host/net_ops_test.c, where it is judged.
+build/host/net_ops.h: src/abi/net.h src/abi/netservice.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@{ awk '/SYS_NET operations\./,/define NET_CONN_LOG /' src/abi/net.h; \
+	   awk '/define NET_GUARD_LIST /,/define NET_APP_LAST /' src/abi/net.h; \
+	   awk '/define NET_SVC_ATTACH /,/define NET_SVC_LAST /' src/abi/netservice.h; } | \
+	  sed -n 's/^#define \(NET_[A-Z0-9_]*\) .*/X(\1)/p' | grep -v '_FIRST)\|_LAST)' > $@.new
+	@mv $@.new $@
+build/host/net_ops_test: tests/host/net_ops_test.c build/host/net_ops.h src/abi/net.h \
+                         src/abi/netservice.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/net_ops_test.c -o $@
+.PHONY: net-ops-host-test
+net-ops-host-test: build/host/net_ops_test
+	@printf '==> host check: '; build/host/net_ops_test
+host-tests: net-ops-host-test
+
 # The build's check of a stick's required files (tools/secureboot/
 # check_required.sh, run by make_iso): made-up sticks that lack a required
 # file or a service file in each way must fail, naming it.

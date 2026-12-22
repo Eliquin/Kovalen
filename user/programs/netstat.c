@@ -1,7 +1,9 @@
 /*
- * netstat - every socket in the system: who talks to whom, in what state.
+ * netstat - the sockets: who talks to whom, in what state. Root sees
+ * every socket in the system; any other account only its own account's
+ * (K410, the connection log's rule).
  *
- *   netstat          all sockets
+ *   netstat          all sockets you may see
  *   netstat -l       only those listening (servers)
  *   netstat -t / -u  only TCP / only UDP
  *   netstat -v       also bytes, retransmissions, round-trip time, window
@@ -87,6 +89,11 @@ int main(int argc, char **argv)
     }
     if (printed == 0)
         printf("(no sockets)\n");
+    /* Say what the list is: another account's sockets are left out, not
+     * missing (K410). */
+    struct account_entry me;
+    if (identity(&me) == 0 && me.uid != 0)
+        printf("(your account's sockets only: root sees every account's)\n");
     free(list);
     return 0;
 }

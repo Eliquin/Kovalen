@@ -86,7 +86,9 @@ is the person's").
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
 debt): the screen, the keyboard and mouse, the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
-clock, the list of programs and their details, the services (a port
+clock, the list of programs and their details, the list of every
+program's sockets and the connection log (`SOCKET_LIST`, netstat;
+`NET_CONN_LOG`: other programs' connections, K410), the services (a port
 looked up or published by name), the network's settings, and folding
 the person's randomness into a new key (`SECURITY_RANDOM_FOLD`: the
 person's own act in Settings, never a loop's; what the generator is built

@@ -81,6 +81,7 @@
 #include "abi/log.h"
 #include "abi/accountservice.h"
 #include "abi/pipe.h"
+#include "abi/socket.h"
 #include "input/input.h"
 #include "session/session.h"
 
@@ -465,6 +466,9 @@ static bool call_allowed(uint64_t number, uint64_t op, bool *network)
     case SYS_FILE_SYNC: case SYS_FILE_REPLACE: case SYS_FILE_PREAD: case SYS_FILE_PWRITE:
     /* Sockets: the network grants decide (netaccess.c, firewall.c). */
     case SYS_SOCKET:
+        /* But not the list of every program's sockets (netstat): other
+         * programs' connections, like NET_CONN_LOG below (K410). */
+        return op != SOCKET_LIST;
     /* Signals and priorities: only its own programs (agent_may_touch). */
     case SYS_SIGNAL: case SYS_SCHED:
     /* Who it is; read-only facts about the machine programs need to run
@@ -524,6 +528,7 @@ static const char *call_name(uint64_t number)
     case SYS_TERMINAL_OPEN:   return "a new terminal";
     case SYS_INIT:            return "the services";
     case SYS_NET:             return "the network's settings";
+    case SYS_SOCKET:          return "other programs' connections";  /* SOCKET_LIST */
     case SYS_SECURITY:        return "the security settings";
     case SYS_CLOCK:           return "setting the clock";
     case SYS_LOG:             return "the program log";

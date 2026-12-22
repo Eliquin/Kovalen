@@ -55,7 +55,11 @@
  *   SOCKET_GETOPT    (h, SOCKET_OPT_*)                   -> value (>= 0)
  *   SOCKET_POLL      (h)                                 -> HANDLE_* bits now
  *   SOCKET_LIST      (struct socket_info *out, max)      -> sockets in all
- *                    every socket in the system (netstat); max 0 counts.
+ *                    the sockets the caller may see (netstat); max 0
+ *                    counts. Root sees every socket in the system,
+ *                    another account only its own account's (as
+ *                    NET_CONN_LOG, abi/net.h); an agent may not ask
+ *                    (-EACCES, docs/AGENTS.md).
  *   SOCKET_RANDOM    (void *out, size)                   -> 0
  *                    up to SOCKET_RANDOM_MAX unpredictable bytes from the
  *                    kernel's generator: network protocols need numbers

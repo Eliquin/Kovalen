@@ -1282,6 +1282,29 @@ static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size,
     return result;
 }
 
+/* SOCKET_LIST's rule (K410), the connection log's (netlog_collect): root
+ * sees every account's sockets, anyone else only those its own account
+ * made - which other programs talk to whom is not another account's
+ * business. (An agent never gets here: SOCKET_LIST is outside an agent's
+ * calls, as NET_CONN_LOG is; security/agents.c.) */
+size_t sock_list_visible(struct socket_info *out, size_t max)
+{
+    struct cred me = cred_current();
+    bool root = cred_is_root(&me);
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (!root && s->uid != me.uid)
+            continue;
+        if (count < max)
+            sock_info(s, &out[count]);
+        count++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return count;
+}
+
 static int64_t sys_list(uint64_t out, uint64_t max)
 {
     if (max > SOCKETS_MAX)
@@ -1291,14 +1314,7 @@ static int64_t sys_list(uint64_t out, uint64_t max)
     struct socket_info *infos = max > 0 ? kmalloc(max * sizeof *infos) : NULL;
     if (max > 0 && infos == NULL)
         return -ENOMEM;
-    size_t count = 0;
-    uint64_t flags = spin_lock_irqsave(&inet_lock);
-    list_for_each(node, &sock_table) {
-        if (count < max)
-            sock_info(list_entry(node, struct sock, node), &infos[count]);
-        count++;
-    }
-    spin_unlock_irqrestore(&inet_lock, flags);
+    size_t count = sock_list_visible(infos, (size_t)max);
     int64_t result = (int64_t)count;
     size_t written = count < max ? count : (size_t)max;
     if (written > 0 && copy_to_user((void *)out, infos, written * sizeof *infos) < 0)
