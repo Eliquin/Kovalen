@@ -38,6 +38,8 @@
 #include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "lib/panic.h"
+#include "test/ktest.h"
 #include <stdarg.h>
 
 #define MAX_DEVICES   64
@@ -126,10 +128,20 @@ static void scan_devices(struct block_device **ready_out, uint8_t ready_id[16],
 
 /* ---------------------------------------------------------- finding -- */
 
+static bool test_ignoring;               /* vault_test_ignore_volumes      */
+
+void vault_test_ignore_volumes(bool on)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&state_lock);
+    test_ignoring = on;
+    mutex_unlock(&state_lock);
+}
+
 bool vault_scan(void)
 {
     mutex_lock(&state_lock);
-    bool known = volume != NULL || found != NULL, hide = hidden;
+    bool known = volume != NULL || found != NULL, hide = hidden || test_ignoring;
     mutex_unlock(&state_lock);
     if (hide)
         return false;
