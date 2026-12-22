@@ -94,12 +94,19 @@ void boot_log_bootloader(void)
     klog_detail("Command line: %s", boot->cmdline[0] ? boot->cmdline : "(empty)");
     klog_detail("%lu memory map entries, %lu file(s) loaded with the kernel",
                 (uint64_t)boot->memory_count, (uint64_t)boot->module_count);
+    /* The limit every entry, file and runtime region was checked against
+     * (K467): the processor's width, or 52 bits if CPUID didn't say. */
+    uint32_t bits = cpu_info()->physical_address_bits;
+    klog_detail("Physical address limit: %u bits (%s)",
+                (unsigned)__builtin_ctzll(boot->physical_limit),
+                bits >= 32 && bits <= 52 ? "the processor's own"
+                                         : "x86-64's most: the processor did not say");
     if (boot->memory_dropped > 0)
         klog_warn("%lu memory map entries ignored (more than %d)", boot->memory_dropped,
                   BOOT_MAX_MEMORY_REGIONS);
     if (boot->memory_invalid > 0)
-        klog_warn("%lu memory map entries with no length or past the physical address space: "
-                  "dropped or cut short", boot->memory_invalid);
+        klog_warn("%lu memory map entries with no length or past the processor's physical "
+                  "addresses: dropped or cut short", boot->memory_invalid);
 }
 
 void boot_log_screen(void)

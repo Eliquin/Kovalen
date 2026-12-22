@@ -26,7 +26,7 @@
  * Besides the sanitizers (any read past the input, any overflow the
  * compiler can see), each target checks the functions' promises and traps
  * when one is broken: a kept path has no "..", "." or empty part; a kept
- * region ends at or below 2^52; a list that reads as valid finds every
+ * region ends at or below the limit in force (2^32..2^52, K467); a list that reads as valid finds every
  * one of its own paths.
  */
 #include <stdint.h>
@@ -172,22 +172,28 @@ static void fuzz_path(const uint8_t *data, size_t size)
     data += 32;
     size -= 32;
 
+    /* The processor's limit (K467), from the direct map's low six bits as
+     * a CPUID answer: every width 0-63, the impossible ones included,
+     * which must fall back to 52 bits. */
+    uint64_t cpu_limit = boot_physical_limit_of((uint32_t)(hhdm & 63));
+    if (cpu_limit < (1ull << 32) || cpu_limit > BOOT_PHYSICAL_LIMIT ||
+        (cpu_limit & (cpu_limit - 1)) != 0)
+        __builtin_trap();
+
     uint64_t physical;
-    const char *why = boot_module_location(address, file_size, hhdm, &physical);
-    if (why == NULL && (physical >= BOOT_PHYSICAL_LIMIT ||
-                        file_size > BOOT_PHYSICAL_LIMIT - physical ||
+    const char *why = boot_module_location(address, file_size, hhdm, cpu_limit, &physical);
+    if (why == NULL && (physical >= cpu_limit || file_size > cpu_limit - physical ||
                         physical != address - hhdm))
         __builtin_trap();
 
     uint64_t length = file_size;
-    enum boot_region_fix fix = boot_memory_region_fix(base, &length);
+    enum boot_region_fix fix = boot_memory_region_fix(base, &length, cpu_limit);
     if (fix != BOOT_REGION_DROPPED &&
-        (length == 0 || base >= BOOT_PHYSICAL_LIMIT || length > BOOT_PHYSICAL_LIMIT - base ||
+        (length == 0 || base >= cpu_limit || length > cpu_limit - base ||
          (fix == BOOT_REGION_KEPT && length != file_size)))
         __builtin_trap();
-    if (boot_efi_region_problem(base, file_size) == NULL &&
-        (file_size == 0 || base % 4096 != 0 ||
-         file_size > (BOOT_PHYSICAL_LIMIT - base) / 4096))
+    if (boot_efi_region_problem(base, file_size, cpu_limit) == NULL &&
+        (file_size == 0 || base % 4096 != 0 || file_size > (cpu_limit - base) / 4096))
         __builtin_trap();
     /* The EFI map's own place (G3c), against a limit made of `hhdm`: a
      * map passed is non-empty and ends at or below the limit in force. */

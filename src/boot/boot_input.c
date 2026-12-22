@@ -30,6 +30,24 @@
 _Static_assert(6 + (BOOT_MODULE_FOLDER_MAX - 1) + 1 + (BOOT_MODULE_NAME_MAX - 1) <= 128,
                "a module's full path would not fit BOOT_PATH_MAX");
 
+/* ---------------------------------------------- the physical limit -- */
+
+uint64_t boot_physical_limit_of(uint32_t bits)
+{
+    /* Below 32 bits no x86-64 processor exists (the first had 36); above
+     * 52 the architecture has no room (SDM vol. 3, 4.1.4). Either is a
+     * broken CPUID (or a hypervisor's), so the architectural ceiling. */
+    return bits >= 32 && bits <= 52 ? 1ull << bits : BOOT_PHYSICAL_LIMIT;
+}
+
+/* The `limit` every check takes, made safe: 0 (not given) or above the
+ * architecture's ceiling counts as the ceiling, so a caller's mistake
+ * can only widen a check to what x86-64 allows, never open it past. */
+static uint64_t limit_in_force(uint64_t limit)
+{
+    return limit == 0 || limit > BOOT_PHYSICAL_LIMIT ? BOOT_PHYSICAL_LIMIT : limit;
+}
+
 /* ------------------------------------------------------------ modules -- */
 
 const char *boot_module_path_problem(const char *path)
@@ -109,31 +127,34 @@ bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropp
 }
 
 const char *boot_module_location(uint64_t address, uint64_t size, uint64_t hhdm_offset,
-                                 uint64_t *physical)
+                                 uint64_t limit, uint64_t *physical)
 {
     *physical = 0;
+    limit = limit_in_force(limit);
     /* Limine gives a file's address in the direct map: below it, the
      * subtraction would wrap to a huge "physical" address. */
     if (address < hhdm_offset)
         return "its address is outside the direct map";
     uint64_t p = address - hhdm_offset;
-    if (p >= BOOT_PHYSICAL_LIMIT || size > BOOT_PHYSICAL_LIMIT - p)
-        return "it lies (partly) beyond physical memory";
+    if (p >= limit || size > limit - p)
+        return "it lies (partly) beyond the processor's physical addresses";
     *physical = p;
     return NULL;
 }
 
 /* -------------------------------------------------------- memory map -- */
 
-enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length)
+enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length, uint64_t limit)
 {
-    if (*length == 0 || base >= BOOT_PHYSICAL_LIMIT)
+    limit = limit_in_force(limit);
+    if (*length == 0 || base >= limit)
         return BOOT_REGION_DROPPED;
-    /* Ends past the 52-bit physical space (or past 2^64, wrapping): kept up
-     * to the limit, so every later base + length is a real address and
-     * never overflows (reserve_range, pmm_setup, the log). */
-    if (*length > BOOT_PHYSICAL_LIMIT - base) {
-        *length = BOOT_PHYSICAL_LIMIT - base;
+    /* Ends past the processor's physical space (or past 2^64, wrapping):
+     * kept up to the limit, so every later base + length is a real
+     * address and never overflows (reserve_range, pmm_setup, the log).
+     * What is cut off is memory this processor can't address anyway. */
+    if (*length > limit - base) {
+        *length = limit - base;
         return BOOT_REGION_CLAMPED;
     }
     return BOOT_REGION_KEPT;
@@ -141,24 +162,23 @@ enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length)
 
 /* ---------------------------------------------------------- EFI map -- */
 
-const char *boot_efi_region_problem(uint64_t physical, uint64_t pages)
+const char *boot_efi_region_problem(uint64_t physical, uint64_t pages, uint64_t limit)
 {
+    limit = limit_in_force(limit);
     if (pages == 0)
         return "a runtime region of no pages";
     if (physical % BOOT_EFI_PAGE != 0)
         return "a runtime region not page aligned";
     /* Both checks by division and subtraction: pages * 4096 and
      * physical + length are never computed before they are known to fit. */
-    if (physical >= BOOT_PHYSICAL_LIMIT ||
-        pages > (BOOT_PHYSICAL_LIMIT - physical) / BOOT_EFI_PAGE)
+    if (physical >= limit || pages > (limit - physical) / BOOT_EFI_PAGE)
         return "a runtime region beyond physical memory";
     return NULL;
 }
 
 const char *boot_efi_map_problem(uint64_t physical, uint64_t size, uint64_t limit)
 {
-    if (limit == 0 || limit > BOOT_PHYSICAL_LIMIT)
-        limit = BOOT_PHYSICAL_LIMIT;
+    limit = limit_in_force(limit);
     if (size == 0)
         return "an empty map";
     if (physical >= limit)

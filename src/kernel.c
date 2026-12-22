@@ -913,7 +913,11 @@ void kmain(void)
     serial_init();
     serial_write("\n[early boot] Kovalen kernel started\n");
 
-    /* 2. Copy the bootloader's answers before anything can overwrite them. */
+    /* 2. The processor first, by CPUID alone (no memory, no lock, no
+     *    fault): its physical address width is the limit every check of
+     *    the bootloader's answers below uses (K467). Logged at step 5.
+     *    Then copy those answers before anything can overwrite them. */
+    cpu_info_collect();
     const char *problem = boot_info_collect();
     if (problem != NULL)
         early_fatal(problem);
@@ -967,8 +971,7 @@ void kmain(void)
                   boot->framebuffer_problem);
 
     STEP(5, "Identifying the processor");
-    cpu_info_collect();
-    boot_log_cpu();
+    boot_log_cpu();                     /* collected at step 2 (K467) */
 
     /* 4. CPU tables: segments, emergency stacks and interrupts. */
     STEP(8, "Loading the CPU tables");
