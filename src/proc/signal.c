@@ -1240,8 +1240,18 @@ void signal_handle_wait_end(bool interrupted)
     }
     /* A process-wide signal now blocked here, or one that was watched
      * here: another thread that does not block it may take it. */
-    bool retarget = (p->signals.pending & ((t->signals.blocked & ~before) | watched)) != 0;
     recompute_locked(p, t);
+    /* Interrupted, but the signal that woke it was taken meanwhile by
+     * another thread of the program: nothing is left to deliver, so
+     * signal_deliver (which restores the saved mask) won't run on the way
+     * out. Restore the mask here, or the program would go on with the
+     * wait's mask (review of K239). The call still answers -EINTR. */
+    if (interrupted && t->signals.has_saved_blocked && !t->signal_pending) {
+        t->signals.blocked = t->signals.saved_blocked;
+        t->signals.has_saved_blocked = false;
+        recompute_locked(p, t);
+    }
+    bool retarget = (p->signals.pending & ((t->signals.blocked & ~before) | watched)) != 0;
     spin_unlock_irqrestore(&p->signals.lock, flags);
     if (retarget)
         process_with_lock(p, retarget_locked, NULL);

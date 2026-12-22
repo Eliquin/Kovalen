@@ -858,6 +858,31 @@ KTEST(exfat_fsck_repair_frees_lost_clusters)
     teardown();
 }
 
+/* Review of K320: the check's table of sets met grows with the sets
+ * really in a folder (starting at 64), not from the folder's size. A
+ * folder of 300 files makes it grow several times; nothing is taken for a
+ * twin, and the volume checks clean. */
+KTEST(exfat_fsck_set_table_grows_with_the_folder)
+{
+    KCHECK_EQ(setup(16 * 2048, 12), 0);
+    char path[64];
+    uint8_t one = 1;
+    bool made = true;
+    for (int i = 0; i < 300 && made; i++) {
+        ksnprintf(path, sizeof path, MOUNT "/f%03d", i);
+        made = put_file(path, &one, 1) == 0;
+    }
+    KCHECK(made);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.duplicate_sets, 0);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK_CLEAN();
+    teardown();
+}
+
 /* Two files sharing clusters: the one met later is cut to the part
  * before them; the other keeps all its data; no file is deleted. And a
  * chain that runs past its file's size is ended there. */

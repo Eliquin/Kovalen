@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/epoll.h>
@@ -236,6 +237,61 @@ static void check_eintr_and_restart(void)
  * ppoll with a mask that unblocks it must end at once with EINTR (the
  * handler run), never sleep through it; afterwards the old mask is back.
  * The same for pselect and epoll_pwait. */
+/*
+ * Review of K239: a program-wide signal wakes a thread in ppoll, and
+ * another thread (which doesn't block it) takes it first. The waiter gets
+ * -EINTR with nothing to deliver; its own mask must still be back as it
+ * was, not the wait's. Many rounds, to hit both orders.
+ */
+static volatile int race_taken, race_stop;
+static void on_race(int sig)
+{
+	(void)sig;
+	race_taken++;
+}
+static void *race_taker(void *arg)
+{
+	(void)arg;
+	sigset_t none;
+	sigemptyset(&none);
+	pthread_sigmask(SIG_SETMASK, &none, NULL);
+	while (!race_stop)
+		sched_yield();
+	return NULL;
+}
+static void check_ppoll_mask_when_another_thread_takes_it(void)
+{
+	struct sigaction sa = { .sa_handler = on_race };
+	sigaction(SIGUSR2, &sa, NULL);
+	sigset_t usr2, before, empty, now;
+	sigemptyset(&usr2);
+	sigaddset(&usr2, SIGUSR2);
+	sigemptyset(&empty);
+	CHECK(pthread_sigmask(SIG_BLOCK, &usr2, &before) == 0);
+	race_stop = 0;
+	pthread_t taker;
+	CHECK(pthread_create(&taker, NULL, race_taker, NULL) == 0);
+	int ends[2];
+	CHECK(pipe(ends) == 0);
+	struct timespec short_wait = { 0, 20 * 1000000 };
+	int wrong = 0;
+	for (int round = 0; round < 200; round++) {
+		CHECK(kill(getpid(), SIGUSR2) == 0);
+		struct pollfd p = { ends[0], POLLIN, 0 };
+		(void)ppoll(&p, 1, &short_wait, &empty);
+		CHECK(pthread_sigmask(SIG_BLOCK, NULL, &now) == 0);
+		if (!sigismember(&now, SIGUSR2))
+			wrong++;
+	}
+	CHECK(wrong == 0);
+	race_stop = 1;
+	pthread_join(taker, NULL);
+	close(ends[0]);
+	close(ends[1]);
+	CHECK(pthread_sigmask(SIG_SETMASK, &before, NULL) == 0);
+	signal(SIGUSR2, SIG_DFL);
+}
+
 static void check_ppoll_mask(void)
 {
 	struct sigaction sa = { .sa_handler = on_alarm };
@@ -844,6 +900,7 @@ int main(int argc, char **argv)
 	check_context_change();
 	check_eintr_and_restart();
 	check_ppoll_mask();
+	check_ppoll_mask_when_another_thread_takes_it();
 	check_alarm();
 	check_posix_timers();
 	check_timer_thread();
