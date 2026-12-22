@@ -100,8 +100,7 @@ struct kui_layout {
     uint32_t name_count;
     uint32_t anchor_count;
     bool     has_slots, has_bindings;
-    kui_ui  *installed;
-    uint32_t *template_ids;             /* kui_template_add's, once installed */
+    uint64_t serial;                    /* which file, in a ui's install list */
 };
 
 /* --------------------------------------------------------- the words -- */
@@ -1264,7 +1263,6 @@ void kui_layout_free(kui_layout *l)
     free(l->setters);
     free(l->templates);
     free(l->classes);
-    free(l->template_ids);
     free(l);
 }
 
@@ -1282,6 +1280,9 @@ int kui_layout_load(const char *text, size_t length, kui_layout **out,
     }
     struct loader ld = { .x = &x, .err = err };
     struct kui_layout *l = calloc(1, sizeof *l);
+    static uint64_t serials;
+    if (l != NULL)
+        l->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
     if (l == NULL) {
         kui__xml_free(&x);
         return -ENOMEM;
@@ -1850,37 +1851,49 @@ int kui_template_save(const struct kui_template *t, char **out, size_t *length)
 
 /* ---------------------------------------------- installing, describing -- */
 
+/* Where this file's templates start in ui, or 0 if it isn't installed. */
+static uint32_t installed_at(const kui_ui *ui, const kui_layout *l)
+{
+    for (uint32_t i = 0; i < ui->layout_count; i++)
+        if (ui->layouts[i].serial == l->serial)
+            return ui->layouts[i].first_template;
+    return 0;
+}
+
 int kui_layout_install(kui_ui *ui, kui_layout *l)
 {
-    if (ui == NULL || l == NULL || l->installed != NULL)
+    if (ui == NULL || l == NULL)
         return -EINVAL;
+    for (uint32_t i = 0; i < ui->layout_count; i++)
+        if (ui->layouts[i].serial == l->serial)
+            return -EEXIST;
     /* All or nothing (K523): the room is checked first, then everything is
      * added; if anything is refused on the way (a name taken, memory),
      * what this call added is given up again and the ui is as it was. */
-    if (l->class_count > KUI_MAX_CLASSES - ui->class_count ||
+    if (ui->layout_count == KUI_MAX_LAYOUTS ||
+        l->class_count > KUI_MAX_CLASSES - ui->class_count ||
         l->template_count > KUI_MAX_TEMPLATES - ui->template_count)
         return -E2BIG;
-    uint32_t *ids = NULL;
-    if (l->template_count > 0) {
-        ids = calloc(l->template_count, sizeof *ids);
-        if (ids == NULL)
-            return -ENOMEM;
-    }
     uint32_t classes = ui->class_count, templates = ui->template_count;
     int r = 0;
     for (uint32_t c = 0; c < l->class_count && r == 0; c++) {
         const struct lclass *lc = &l->classes[c];
         r = kui_class_add(ui, l->pool + lc->name, &l->setters[lc->first], lc->count);
     }
-    for (uint32_t t = 0; t < l->template_count && r == 0; t++)
-        r = kui_template_add(ui, &l->templates[t].t, &ids[t]);
+    for (uint32_t t = 0; t < l->template_count && r == 0; t++) {
+        uint32_t id;
+        r = kui_template_add(ui, &l->templates[t].t, &id);
+        if (r == 0 && id != templates + 1 + t)
+            r = -EIO;                   /* ids not one after the other: never */
+    }
     if (r < 0) {
         kui__style_truncate(ui, classes, templates);
-        free(ids);
         return r;
     }
-    l->template_ids = ids;
-    l->installed = ui;
+    /* ids are 1-based: the first is templates + 1 (0 marks "not here") */
+    ui->layouts[ui->layout_count].serial = l->serial;
+    ui->layouts[ui->layout_count].first_template = templates + 1;
+    ui->layout_count++;
     return 0;
 }
 
@@ -1971,8 +1984,9 @@ static void props_for(struct viewer *v, const struct lnode *given, struct lnode 
     if (n->msg_name != 0)
         p->msg = v->msgs[n->msg_name - 1];
     if (n->template_index >= 0) {
-        if (l->installed == v->ui)
-            p->template_id = l->template_ids[n->template_index];
+        uint32_t first = installed_at(v->ui, l);
+        if (first != 0)
+            p->template_id = first + (uint32_t)n->template_index;
         else
             note(v, -ENOENT);           /* kui_layout_install wasn't called */
     }

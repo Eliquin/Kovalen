@@ -154,6 +154,12 @@ struct kui_ui {
     uint32_t class_count;
     struct kui_template *templates[KUI_MAX_TEMPLATES];
     uint32_t template_count;
+    /* layout files installed here (K528): each file's serial (unique for
+     * the program's life, so a freed file's address reused by a new one
+     * can't be mistaken for it) and its first template's id - a file's
+     * templates are added one after the other */
+    struct { uint64_t serial; uint32_t first_template; } layouts[KUI_MAX_LAYOUTS];
+    uint32_t layout_count;
 
     /* drawing */
     struct gfx_damage damage;

@@ -662,6 +662,7 @@ struct kui_template {
 #define KUI_TEMPLATE_SETTERS  32        /* per part                           */
 #define KUI_MAX_TEMPLATES     256
 #define KUI_MAX_CLASSES       256
+#define KUI_MAX_LAYOUTS       32        /* layout files installed in one ui    */
 #define KUI_CLASS_SETTERS     64
 #define KUI_ELEMENT_CLASSES   4         /* classes one element can list        */
 #define KUI_CLASS_NAME        32        /* bytes, with the NUL                 */
@@ -1651,10 +1652,12 @@ struct kui_layout_binding {
 };
 
 /* Give ui the file's classes and templates (once per ui, before the first
- * view). 0, or kui_class_add's or kui_template_add's error (-EEXIST: a
- * class of that name is there already); after an error the ui keeps the
- * classes added before it (kui removes none) and the layout stays not
- * installed. A layout is installed in one ui. */
+ * view; one file can be installed in any number of uis - a designer's
+ * previews, a window opened twice). All or nothing: 0, or -EEXIST (a
+ * class of that name is there already, or this file is installed in
+ * this ui already), -E2BIG (no room for its classes or templates, or
+ * KUI_MAX_LAYOUTS files installed), -ENOMEM, kui_template_add's error;
+ * after an error the ui is as it was. */
 int  kui_layout_install(kui_ui *ui, kui_layout *layout);
 /* Describe the file's view into the frame being built (between kui_begin
  * and kui_end), where the program calls it. 0, or -ENOENT when a message,

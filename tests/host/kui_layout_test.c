@@ -791,7 +791,7 @@ static void test_every(const struct kui_theme *dark)
     kui_ui *ui = new_ui();
     kui_set_theme(ui, dark);
     CHECK(kui_layout_install(ui, l) == 0, "install");
-    CHECK(kui_layout_install(ui, l) == -EINVAL, "install twice");
+    CHECK(kui_layout_install(ui, l) == -EEXIST, "install twice");
     bool open = true;
     struct kui_layout_binding b = { .size = sizeof b, .msgs = every_msgs, .msg_count = 4,
                                     .user = &open, .text = every_text, .number = every_number,
@@ -911,12 +911,7 @@ static void test_install_all_or_nothing(void)
           "installed %u classes, %u templates", ui->class_count - classes,
           ui->template_count - templates);
     kui_destroy(ui);
-    /* no room: refused before anything is added (a layout is installed
-     * once: a fresh copy of the file) */
-    kui_layout_free(l);
-    l = NULL;
-    if (kui_layout_load(body, strlen(body), &l, &e) != 0)
-        return;
+    /* no room: refused before anything is added */
     ui = new_ui();
     char name[16];
     for (uint32_t i = ui->class_count; i < KUI_MAX_CLASSES - 1; i++) {
@@ -929,6 +924,68 @@ static void test_install_all_or_nothing(void)
           "one class's room for two: refused (%d), nothing added (%u, was %u)", r,
           ui->class_count, classes);
     kui_destroy(ui);
+    kui_layout_free(l);
+}
+
+/* K528: one file in several uis at once, each using its own template ids
+ * (the uis have different templates before it); twice in one ui refused;
+ * a ui destroyed and a new file loaded (perhaps at the same address) is
+ * still told apart. */
+static void test_install_many(void)
+{
+    static const char body[] =
+        "<kui-layout version=\"1\">\n"
+        "  <class name=\"loud\"><set font=\"strong\"/></class>\n"
+        "  <template name=\"t\"><stack><text source=\"label\"/></stack></template>\n"
+        "  <button text=\"Go\" template=\"t\" classes=\"loud\"/>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    CHECK(kui_layout_load(body, strlen(body), &l, &e) == 0, "load: %s", e.message);
+    if (l == NULL)
+        return;
+    const struct kui_template *t = kui_layout_template(l, "t");
+    kui_ui *a = new_ui(), *b = new_ui();
+    uint32_t spare;
+    CHECK(kui_template_add(b, t, &spare) == 0 && kui_template_add(b, t, &spare) == 0,
+          "b has two templates first");
+    CHECK(kui_layout_install(a, l) == 0 && kui_layout_install(b, l) == 0, "installed in both");
+    CHECK(kui_layout_install(a, l) == -EEXIST, "twice in one ui refused");
+    kui_ui *uis[2] = { a, b };
+    uint32_t want[2] = { a->template_count, b->template_count };
+    for (int i = 0; i < 2; i++) {
+        kui_begin(uis[i], 200, 60);
+        CHECK(kui_layout_view(uis[i], l, NULL) == 0, "view %d", i);
+        kui_end(uis[i]);
+        uint32_t got = 0;
+        for (uint32_t n = 0; n < uis[i]->node_count; n++)
+            if (uis[i]->nodes[n].kind == KUI_BUTTON)
+                got = uis[i]->nodes[n].p.template_id;
+        CHECK(got == want[i], "ui %d: the button's template %u, want %u", i, got, want[i]);
+    }
+    kui_destroy(a);
+    kui_layout_free(l);
+    /* a new file is a new file, wherever it lands */
+    l = NULL;
+    CHECK(kui_layout_load(body, strlen(body), &l, &e) == 0, "reload");
+    kui_begin(b, 200, 60);
+    CHECK(kui_layout_view(b, l, NULL) == -ENOENT, "a new file isn't installed in b");
+    kui_end(b);
+    kui_destroy(b);
+    /* the limit */
+    kui_ui *c = new_ui();
+    kui_layout *files[KUI_MAX_LAYOUTS + 1];
+    static const char empty[] = "<kui-layout version=\"1\"><row/></kui-layout>";
+    int r = 0;
+    for (int i = 0; i <= KUI_MAX_LAYOUTS; i++) {
+        files[i] = NULL;
+        CHECK(kui_layout_load(empty, strlen(empty), &files[i], &e) == 0, "load %d", i);
+        r = files[i] == NULL ? -1 : kui_layout_install(c, files[i]);
+        CHECK(r == (i < KUI_MAX_LAYOUTS ? 0 : -E2BIG), "file %d: %d", i, r);
+    }
+    for (int i = 0; i <= KUI_MAX_LAYOUTS; i++)
+        kui_layout_free(files[i]);
+    kui_destroy(c);
     kui_layout_free(l);
 }
 
@@ -1257,6 +1314,7 @@ int main(int argc, char **argv)
     test_every(&dark);
     test_refusals();
     test_install_all_or_nothing();
+    test_install_many();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);
         return 1;
