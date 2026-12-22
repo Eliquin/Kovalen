@@ -60,7 +60,9 @@ void ps2_start(void);
 bool ps2_send_async(int port, uint8_t byte);
 
 /* Tests and benchmarks: the controller delivers `byte` as if the device
- * on `port` had sent it (its interrupt included). false: busy/absent. */
+ * on `port` had sent it (its interrupt included), once the byte before it
+ * was read (bytes in a row arrive whole and in order, K435). false:
+ * busy/absent. Not with ps2's lock held. */
 bool ps2_inject(int port, uint8_t byte);
 
 /* Tests (ps2.c, A STUCK CONTROLLER): replace the I/O port accesses (NULL,
