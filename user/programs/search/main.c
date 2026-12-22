@@ -31,6 +31,7 @@
  */
 #include "app.h"
 #include "clipboard.h"
+#include "fileops/fileops.h"
 #include "gfx/system.h"
 
 #define TOP_H        46
@@ -544,8 +545,11 @@ static void open_selected(void)
         return;
     static const char *const images[] = { "png", "jpg", "jpeg", "bmp", "gif", NULL };
     static const char *const audio[] = { "mp3", "flac", "wav", NULL };
-    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts",
+    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm",
                                           "m2ts", "mts", "mpg", "mpeg", "ogv", "flv", NULL };
+    /* ".ts": a transport stream or a TypeScript source; its bytes say
+     * which (K346, the same test as Files). */
+    static const char *const ts[] = { "ts", NULL };
     uint32_t i = selected_entry();
     const char *name = index_name(app.cur, i);
     if (entry_is_dir(&app.cur->entries[i]))
@@ -554,7 +558,7 @@ static void open_selected(void)
         launch("imgview", path, NULL);
     else if (has_extension(name, audio))
         launch("music", path, NULL);
-    else if (has_extension(name, video))
+    else if (has_extension(name, video) || (has_extension(name, ts) && mpeg_ts_file(path)))
         launch("video", path, NULL);
     else if (is_program(path))
         launch(path, NULL, NULL);

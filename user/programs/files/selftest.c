@@ -321,6 +321,42 @@ static void test_listing(void)
     CHECK(strcmp(text, "WEBM video") == 0, "type text of a.webm: %s", text);
     open_program_for("/tmp/Film.mkv", KIND_VIDEO, program_for_kind);
     CHECK(strcmp(program_for_kind, "video") == 0, "a film opens in: %s", program_for_kind);
+    /* ".ts" by its bytes (K346): an MPEG transport stream (188-byte
+     * packets, or the Blu-ray kind's 192) is a film; a TypeScript source
+     * is text, even one with 'G' where the sync bytes would be. */
+    static uint8_t ts[3 * 192];
+    memset(ts, 0xFF, sizeof ts);
+    for (int k = 0; k < 3; k++) {
+        ts[k * 188] = 0x47;
+        ts[k * 188 + 1] = 0x40;
+        ts[k * 188 + 2] = 0x00;             /* the PAT's PID 0 */
+    }
+    CHECK(mpeg_ts_bytes(ts, 3 * 188), "188-byte packets are a transport stream");
+    CHECK(!mpeg_ts_bytes(ts, 2 * 188), "two packets are too few to tell");
+    static char script[3 * 192];
+    memset(script, ' ', sizeof script);
+    memcpy(script, "Greeting = 'hi';\n", 17);
+    script[188] = script[376] = 'G';
+    CHECK(!mpeg_ts_bytes((const uint8_t *)script, sizeof script), "text with 'G' at the stride");
+    static uint8_t m2ts[3 * 192];
+    memset(m2ts, 0x11, sizeof m2ts);
+    for (int k = 0; k < 3; k++) {
+        m2ts[k * 192] = 0x00;               /* the 4-byte arrival time */
+        m2ts[k * 192 + 4] = 0x47;
+    }
+    CHECK(mpeg_ts_bytes(m2ts, sizeof m2ts), "192-byte packets (Blu-ray) too");
+    m2ts[192 + 4] = 0x48;
+    CHECK(!mpeg_ts_bytes(m2ts, sizeof m2ts), "a broken stride is not one");
+    CHECK(write_file(at("clip.TS"), ts, 3 * 188) == 0 &&
+          write_file(at("app.ts"), script, sizeof script) == 0 &&
+          write_file(at("empty.ts"), "", 0) == 0, "wrote the .ts files");
+    CHECK(kind_for(root, "clip.TS", FILE_TYPE_FILE) == KIND_VIDEO, "a transport stream .ts");
+    CHECK(kind_for(root, "app.ts", FILE_TYPE_FILE) == KIND_TEXT, "a TypeScript .ts");
+    CHECK(kind_for(root, "empty.ts", FILE_TYPE_FILE) == KIND_TEXT, "an empty .ts");
+    CHECK(kind_for(root, "missing.ts", FILE_TYPE_FILE) == KIND_TEXT, "a .ts not there");
+    CHECK(kind_for(root, "film.m2ts", FILE_TYPE_FILE) == KIND_VIDEO, ".m2ts by its name");
+    CHECK(file_delete(at("clip.TS")) == 0 && file_delete(at("app.ts")) == 0 &&
+          file_delete(at("empty.ts")) == 0, "removed the .ts files");
     listing_free(&l);
 
     CHECK(listing_load(&l, at("nothing-here")) == -ENOENT, "a missing folder");

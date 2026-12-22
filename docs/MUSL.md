@@ -1741,5 +1741,6 @@ shown (K340); "Open..." takes a typed path, there is no file picker
 (K341); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
 `mpegvideo` demuxer (K342); the pointer is not hidden in full screen
 (K343); its speed is known
-only under QEMU (K345); seeking in `.ts`/`.mpg`, resume by path and
-`.ts` taken for video (K346).
+only under QEMU (K345); seeking in `.ts`/`.mpg` lands late when key
+frames are over 16 s apart (K346; a `.ts` is a film only when its bytes
+say so, and a film's place is kept by its size and ends, not its path).
