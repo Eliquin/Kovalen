@@ -96,6 +96,26 @@ static int t_store_set_aside(void)
     return ++asides;
 }
 
+/* K427: the damaged file kept aside, read back (aside_read_error < 0:
+ * that read fails). */
+static int64_t aside_read_error;
+static int     aside_reads;
+
+static int64_t t_store_read_aside(void *out, size_t size)
+{
+    aside_reads++;
+    if (aside_read_error < 0)
+        return aside_read_error;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (asides == 0)
+        return -ENOENT;
+    if ((size_t)aside_size > size)
+        return -EFBIG;
+    memcpy(out, aside, (size_t)aside_size);
+    return aside_size;
+}
+
 /* K426: what the store holds is accounts.new without accounts (a first
  * save cut before its rename) while `store_unfinished`; settled, it
  * becomes the file (whole) or is kept aside (not: unfinished_asides). */
@@ -198,6 +218,7 @@ static const struct accountk_io test_io = {
     .store_replace = t_store_replace,
     .store_set_aside = t_store_set_aside,
     .store_settle = t_store_settle,
+    .store_read_aside = t_store_read_aside,
     .pause_ms = t_pause_ms,
     .publish = t_publish,
     .event = t_event,
@@ -264,6 +285,8 @@ static void start(uint32_t extra)
     kept_len = 0;                       /* a new boot: nothing kept */
     store_unfinished = false;
     unfinished_asides = 0;
+    aside_read_error = 0;
+    aside_reads = 0;
     keeps = 0;
     throttle_reset();
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | extra);
@@ -904,11 +927,22 @@ static void test_fail_closed(void)
     /* Recovery: only RECOVER, only with an acceptable password. */
     CHECK_EQ(recover_as("toor", ACCOUNT_REQ_BY_RESCUE), -EINVAL);
     CHECK_EQ(recover_as("new root", 0), -EINVAL);
+    /* K427: after those restarts the whole lines were read back from the
+     * file aside: carol (whole) comes back with her password; dan (twice)
+     * and the broken root line are not kept (3 lines); the next uid stays
+     * past them. */
+    CHECK(aside_reads > 0, "the file aside was read back after the restart");
     CHECK_EQ(recover_as("new root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK(strstr(last_event_text, "1 kept, 3 not") != NULL,
+          "the recovery says what was kept and what not: %s", last_event_text);
     CHECK_EQ(check("root", "new root"), 0);
     CHECK(store_has("root:0:0:"), "a new file is written");
-    /* After a restart (salvage lost: its lines are in the file aside),
-     * root only. */
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
+    CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "carol kept, dan not");
+    const struct account_svc_entry *carol = listed("ktcarol");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "x", NULL), 0);
+    CHECK(carol != NULL && answer.uid > carol->uid + 1, "no uid given twice: %u", answer.uid);
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK_EQ(check("root", "new root"), 0);
     CHECK_EQ(recover_as("again", ACCOUNT_REQ_BY_RESCUE), -EALREADY);
@@ -935,6 +969,26 @@ static void test_fail_closed(void)
     CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
     CHECK(listed("ktdan") == NULL, "a line twice is kept neither time");
     CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "the new file has carol, not dan");
+
+    /* K427: the file aside can't be read back after a restart: a
+     * recovery keeps root alone (and says so), never anything half-read. */
+    memcpy(store, good, (size_t)good_size);
+    store_size = good_size;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    root_line = strstr(store, "root:0:0:");
+    if (root_line != NULL)
+        root_line[5] = 'X';
+    asides = 0;
+    accounts_reload(true);              /* damaged: kept aside */
+    CHECK_EQ(asides, 1);
+    aside_read_error = -EIO;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);   /* -ESTALE */
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, store_writes, "aside unreadable");
+    CHECK_EQ(recover_as("only root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK(strstr(last_event_text, "0 kept") != NULL, "says none kept: %s", last_event_text);
+    CHECK_EQ(check("root", "only root"), 0);
+    CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
+    aside_read_error = 0;
 
     /* Too big, or not a file: damaged too. */
     start(0);
@@ -1121,9 +1175,12 @@ static void test_salvage(void)
         "0000000000000000000000000000000000000000000000000000000000000000\n"
         "carl:1001:1001:1:00000000000000000000000000000000:"
         "0000000000000000000000000000000000000000000000000000000000000000\n";
-    CHECK_EQ(accounts_salvage(text, sizeof text - 1, list), 1);
+    struct accounts_salvage_report report;
+    CHECK_EQ(accounts_salvage(text, sizeof text - 1, list, &report), 1);
+    CHECK_EQ(report.refused, 4u);       /* root's broken line, "bad line", bob, carl */
+    CHECK_EQ(report.next_uid, 0u);
     CHECK(strcmp(list[0].name, "alice") == 0, "alice kept; bob and carl share 1001");
-    CHECK_EQ(accounts_salvage("", 0, list), 0);
+    CHECK_EQ(accounts_salvage("", 0, list, NULL), 0);
 }
 
 int accountk_selftest(void)

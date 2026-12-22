@@ -679,6 +679,7 @@ for the rescue console). `-EPERM` for everyone else, root included.
 | `ACCOUNT_SVC_STORE_READ` / `_REPLACE` | the accounts file's bytes (`-ESTALE`: none, but a damaged one kept aside), and a new whole file (through `securityk`, as today) |
 | `ACCOUNT_SVC_STORE_SET_ASIDE` | G8: the damaged accounts file renamed to `accounts.damaged-N` in the store (N 1-16), never written over |
 | `ACCOUNT_SVC_STORE_SETTLE` | K426: accountk's verdict on what `STORE_READ` gave, if that was `accounts.new` without `accounts` (a first save cut before its rename): whole (it parses and ends with `# end of the accounts`) it becomes `accounts`; short, it is kept aside as `accounts.unfinished-N`, never read, and accountk reads again - the store as before that save (none: a new disk; or a damaged one kept aside: still locked). 1 if it settled one, 0 if `accounts` itself was read |
+| `ACCOUNT_SVC_STORE_READ_ASIDE` | K427: the newest damaged file kept aside (`accounts.damaged-N`, the highest N) back, at most `ACCOUNT_SVC_FILE_MAX` bytes: after a restart of accountk or of the computer, accountk keeps its whole lines (each checked as on a read; a name or number twice: neither) for the next `RECOVER`, and says how many it keeps and how many it can't. -ENOENT if none |
 | `ACCOUNT_SVC_EVENT` | a line for the security log (login failed, account created ...), with the asking uid and pid of the request it is about |
 
 Requests: `CHECK` (name, password -> yes with uid and gid, no, or wait),

@@ -68,6 +68,7 @@ static enum store_state state = STORE_WHOLE;
 static bool     kept_aside;             /* the damaged file is out of the way */
 static struct accountk_account salvaged[ACCOUNT_LIST_MAX];  /* its whole lines */
 static size_t   salvaged_count;
+static struct accounts_salvage_report salvage_report;      /* what wasn't kept */
 static uint64_t last_read_try_ms;       /* unreadable: the last read tried */
 static bool     test_mode;
 static bool     keep_default;           /* test-keep-default-password     */
@@ -286,15 +287,36 @@ int accounts_parse(const char *text, size_t size, struct accountk_account *out,
     return 0;
 }
 
-size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out)
+size_t accounts_salvage(const char *text, size_t size, struct accountk_account *out,
+                        struct accounts_salvage_report *report)
 {
     memset(out, 0, sizeof(struct accountk_account) * ACCOUNT_LIST_MAX);
-    size_t count = 0, at = 0, length;
+    size_t count = 0, at = 0, length, refused = 0;
+    uint32_t next = 0;
     const char *line;
     struct accountk_account a;
-    while (count < ACCOUNT_LIST_MAX && next_line(text, size, &at, &line, &length)) {
-        if (length == 0 || line[0] == '#' || parse_line(line, length, &a) < 0 || a.uid == 0)
+    while (next_line(text, size, &at, &line, &length)) {
+        size_t m = sizeof NEXT_UID_LINE - 1;
+        uint32_t value;
+        if (length >= m && memcmp(line, NEXT_UID_LINE, m) == 0) {
+            /* Kept only if whole and a people's number (or one past). */
+            if (number_read(line + m, length - m, &value) && value >= ACCOUNT_SVC_PEOPLE_FIRST &&
+                value <= ACCOUNT_SVC_PEOPLE_LAST + 1 && value > next)
+                next = value;
             continue;
+        }
+        if (length == 0 || line[0] == '#')
+            continue;
+        if (parse_line(line, length, &a) < 0) {
+            refused++;
+            continue;
+        }
+        if (a.uid == 0)
+            continue;                   /* root: it gets a new password */
+        if (count == ACCOUNT_LIST_MAX) {
+            refused++;                  /* (a file can't have had more) */
+            continue;
+        }
         out[count++] = a;
     }
     /* A name or number twice: which line is the real one can't be told,
@@ -308,9 +330,15 @@ size_t accounts_salvage(const char *text, size_t size, struct accountk_account *
     for (size_t i = 0; i < count; i++)
         if (!twice[i])
             out[kept++] = out[i];
+        else
+            refused++;
     for (size_t i = kept; i < ACCOUNT_LIST_MAX; i++)
-        memset(&out[i], 0, sizeof out[i]);
+        secure_zero(&out[i], sizeof out[i]);
     secure_zero(&a, sizeof a);
+    if (report != NULL) {
+        report->refused = refused;
+        report->next_uid = next;
+    }
     return kept;
 }
 
@@ -500,7 +528,11 @@ static void reset_root(uint64_t request)
  *
  *   - DAMAGED (it doesn't parse; too big; not a file): the kernel keeps
  *     it aside (accounts.damaged-N, STORE_SET_ASIDE) and it is never
- *     written over; its whole lines are remembered (accounts_salvage).
+ *     written over; its whole lines are remembered (accounts_salvage) -
+ *     and after a restart of accountk or of the computer read back from
+ *     the newest accounts.damaged-N (STORE_READ_ASIDE, K427), so a
+ *     recovery keeps them either way. The log says how many a recovery
+ *     keeps and how many lines it can't.
  *   - UNREADABLE (the disk's error, after a few tries a short wait apart
  *     for errors that may pass): not touched at all; read again at the
  *     next RELOAD, and at a login try at most every UNREADABLE_RETRY_MS.
@@ -545,10 +577,48 @@ static void lock(enum store_state why)
     make_root(&table[0]);               /* (its password is never looked at) */
 }
 
+/* The damaged file's whole lines, for the next recovery, and a line in
+ * the log about what a recovery would keep and what not. */
+static void salvage(const char *text, size_t size, const char *from)
+{
+    memset(&salvage_report, 0, sizeof salvage_report);
+    salvaged_count = accounts_salvage(text, size, salvaged, &salvage_report);
+    accountk_log("%s: a recovery keeps %lu account(s) with their own passwords; %lu line(s) "
+                 "can't be kept (broken, or a name or number twice); root gets a new password",
+                 from, (unsigned long)salvaged_count, (unsigned long)salvage_report.refused);
+}
+
+/* -ESTALE: the damaged file was kept aside before this accountk started
+ * (a restart, or a reboot, before any recovery). Its whole lines are read
+ * back (K427): a recovery then keeps them as it would have before the
+ * restart. Bounded (ACCOUNT_SVC_FILE_MAX) and checked line by line like
+ * any read; if it can't be read, a recovery keeps root alone and says so. */
+static void salvage_from_aside(void)
+{
+    static char text[ACCOUNT_SVC_FILE_MAX];
+    secure_zero(salvaged, sizeof salvaged);
+    salvaged_count = 0;
+    memset(&salvage_report, 0, sizeof salvage_report);
+    int64_t got = accountk_io->store_read_aside(text, sizeof text);
+    if (got >= 0)
+        salvage(text, (size_t)got, "the damaged accounts file kept aside earlier was read back");
+    else
+        accountk_log("the damaged accounts file kept aside earlier can't be read back (%s): a "
+                     "recovery keeps only root; the file stays aside, untouched",
+                     error_name((int)-got));
+    secure_zero(text, sizeof text);
+}
+
 static void damaged(const char *text, size_t size, const char *what)
 {
     bool news = state != STORE_DAMAGED;
-    salvaged_count = text != NULL ? accounts_salvage(text, size, salvaged) : 0;
+    if (text != NULL) {
+        salvage(text, size, "the damaged accounts file");
+    } else {
+        secure_zero(salvaged, sizeof salvaged);
+        salvaged_count = 0;
+        memset(&salvage_report, 0, sizeof salvage_report);
+    }
     int aside = accountk_io->store_set_aside();
     kept_aside = aside > 0;
     lock(STORE_DAMAGED);
@@ -598,9 +668,9 @@ void accounts_reload(bool keep)
             accountk_log("the system disk has no accounts file; the accounts stay locked");
         } else if (size == -ESTALE) {
             if (state != STORE_DAMAGED) {
-                salvaged_count = 0;         /* (its lines are in the file aside) */
                 kept_aside = true;
                 lock(STORE_DAMAGED);
+                salvage_from_aside();       /* its whole lines, for the recovery */
                 accountk_log("the accounts file was found damaged and kept aside earlier, and "
                              "no recovery has been made since: root is locked");
             }
@@ -726,6 +796,7 @@ void accounts_start(uint32_t boot)
     kept_aside = false;
     secure_zero(salvaged, sizeof salvaged);
     salvaged_count = 0;
+    memset(&salvage_report, 0, sizeof salvage_report);
     memset(table, 0, sizeof table);
     make_root(&table[0]);
     next_uid = ACCOUNT_SVC_PEOPLE_FIRST;
@@ -898,7 +969,9 @@ static int delete(const struct account_svc_request *r)
  * RECOVER (only the kernel sends it, once it knows who asks; see
  * accounts_reload). Root gets `secret`; the people whose lines in the
  * damaged file were whole come back with their own passwords (a name or
- * number twice: neither); a new file is written - never over the damaged
+ * number twice: neither; also after a restart, K427), and the log and
+ * the security event say how many came back and how many lines didn't;
+ * a new file is written - never over the damaged
  * one: an unreadable file is first kept aside too, and if it can't be,
  * or the new file can't be written, the recovery holds in memory only
  * (root can log in to repair the disk; the next start is locked again).
@@ -929,13 +1002,17 @@ static int recover(const struct account_svc_request *r)
     size_t n = 1;
     for (size_t i = 0; i < salvaged_count && n < ACCOUNT_LIST_MAX; i++)
         fresh[n++] = salvaged[i];
+    /* Never a uid given before (K499): the damaged file's next uid, if
+     * its line was whole, or past every uid kept. */
+    uint32_t next = salvage_report.next_uid > next_uid ? salvage_report.next_uid : next_uid;
+    size_t refused = salvage_report.refused;
     const char *how = r->flags == ACCOUNT_REQ_BY_RESCUE ? "at the rescue console"
                                                          : "with the recovery key";
     enum store_state was = state;
     state = STORE_WHOLE;                /* (commit writes only when whole) */
     bool saved = false;
     if (persistent && kept_aside) {
-        int err = commit(fresh, next_uid);
+        int err = commit(fresh, next);
         saved = err == 0 && persistent;
         if (err < 0)
             accountk_log("recovered %s, but the new accounts file can't be written (%s): "
@@ -947,21 +1024,23 @@ static int recover(const struct account_svc_request *r)
                          "it is not written over; in memory only until the restart", how);
         persistent = false;
         memcpy(table, fresh, sizeof table);
+        next_uid = next_uid_of(table, next);
         publish();
     }
     secure_zero(fresh, sizeof fresh);
     size_t people = salvaged_count;
     secure_zero(salvaged, sizeof salvaged);
     salvaged_count = 0;
+    memset(&salvage_report, 0, sizeof salvage_report);
     kept_aside = false;
     throttle_succeeded("root");
     accountk_log("recovered %s (the file was %s): root has a new password, %lu account(s) "
-                 "kept from the damaged file%s", how,
+                 "kept from the damaged file, %lu line(s) of it not (broken or twice)%s", how,
                  was == STORE_DAMAGED ? "damaged" : "unreadable", (unsigned long)people,
-                 saved ? "" : " - in memory only");
+                 (unsigned long)refused, saved ? "" : " - in memory only");
     event(r, SECURITY_EVENT_RECOVERY, "root",
-          "accounts recovered %s: root has a new password, %lu kept%s", how,
-          (unsigned long)people, saved ? "" : ", in memory only");
+          "accounts recovered %s: root has a new password, %lu kept, %lu not%s", how,
+          (unsigned long)people, (unsigned long)refused, saved ? "" : ", in memory only");
     return 0;
 }
 

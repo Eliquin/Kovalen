@@ -178,6 +178,12 @@ int  security_store_settle(const char *name, bool whole, unsigned *number_out);
 #define SECURITY_STORE_ASIDE_MAX 16
 int  security_store_set_aside(const char *name, unsigned *number_out);
 bool security_store_has_aside(const char *name);
+/* K427: read the newest damaged copy back (NAME.damaged-N, the highest N
+ * there): 0 with a kmalloc'd *data_out (the caller wipes and frees it),
+ * its size and N; -ENOENT (none), -EFBIG (more than `max`), -EISDIR, or
+ * the disk's error. What is in it is hostile input to whoever reads it. */
+int  security_store_read_aside(const char *name, size_t max, void **data_out,
+                               size_t *size_out, unsigned *number_out);
 
 /* For tests: the next `count` security_store_read()s of `name` fail with
  * `err` (a disk that can't be read); NULL or count 0 ends it. */

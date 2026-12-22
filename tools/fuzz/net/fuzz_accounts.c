@@ -68,6 +68,17 @@ static int f_store_set_aside(void)
     return ++f_asides;
 }
 
+/* K427: the damaged file kept aside, read back: the same bytes. */
+static int64_t f_store_read_aside(void *out, size_t size)
+{
+    if (store_data == NULL || f_asides == 0)
+        return -ENOENT;
+    if (store_size > size)
+        return -EFBIG;
+    memcpy(out, store_data, store_size);
+    return (int64_t)store_size;
+}
+
 static void f_pause_ms(uint64_t ms)
 {
     fake_now += ms;
@@ -131,7 +142,8 @@ static int f_store_settle(bool whole)
 
 static const struct accountk_io fuzz_io = {
     .store_read = f_store_read, .store_replace = f_store_replace,
-    .store_set_aside = f_store_set_aside, .store_settle = f_store_settle, .pause_ms = f_pause_ms, .publish = f_publish,
+    .store_set_aside = f_store_set_aside, .store_settle = f_store_settle,
+    .store_read_aside = f_store_read_aside, .pause_ms = f_pause_ms, .publish = f_publish,
     .event = f_event, .random = f_random, .now_ms = f_now_ms,
     .keep = f_keep, .recall = f_recall,
 };
@@ -206,8 +218,11 @@ static void fuzz_file(const uint8_t *data, size_t size)
     }
 
     /* Its whole lines, as a recovery would keep them. */
-    size_t kept = accounts_salvage((const char *)data, size, list);
+    struct accounts_salvage_report report;
+    size_t kept = accounts_salvage((const char *)data, size, list, &report);
     CHECK(kept <= ACCOUNT_LIST_MAX);
+    CHECK(report.next_uid == 0 || (report.next_uid >= ACCOUNT_SVC_PEOPLE_FIRST &&
+                                   report.next_uid <= ACCOUNT_SVC_PEOPLE_LAST + 1));
     for (size_t i = 0; i < ACCOUNT_LIST_MAX; i++) {
         CHECK(list[i].used == (i < kept));
         if (i >= kept)
