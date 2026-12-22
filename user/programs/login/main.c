@@ -448,6 +448,12 @@ static void go_to(enum step to)
  * both, so the screen tells nobody which one was wrong. */
 #define CANNOT_LOG_IN "Can't log in. Check the user name and password."
 
+/* K470: the random generator isn't ready (accountk needs fresh bytes for
+ * the waits' key or a new password's salt): nothing was checked or
+ * changed, and the randomness line below says how far it is. */
+#define NOT_YET "Not yet: the computer's random generator isn't ready. Move the mouse " \
+                "and type a little, then try again."
+
 static void done(const char *welcome)
 {
     wipe_password();
@@ -480,6 +486,13 @@ static void try_change(void)
         step = STEP_NEW;
         say("Choose another one: at least 4 characters, no control characters, and not the "
             "built-in password.", true);
+        return;
+    }
+    if (err == -ENOTREADY) {
+        /* K470: no salt for the new password yet; nothing changed. The
+         * old one is still right: the new one again, in a moment. */
+        step = STEP_NEW;
+        say(NOT_YET, true);
         return;
     }
     /* The old password stopped being right (or a wait): start over. */
@@ -519,6 +532,8 @@ static void try_login(void)
         say(CANNOT_LOG_IN, true);
         shake_start = uptime_ms();
     }
+    else if (err == -ENOTREADY)         /* nothing was checked */
+        say(NOT_YET, true);
     else if (err == -ENOKEY)            /* only after a right password */
         say("Your account has no key to the encrypted homes yet. Ask root to set your "
             "password again ('passwd NAME').", true);

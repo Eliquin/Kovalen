@@ -112,6 +112,10 @@ int     agent_set_paused(uint32_t id, bool pause, uint32_t by);
 int      agents_stop_key_start(void);
 uint64_t agents_stop_key_presses(void);
 uint64_t agents_stop_key_rounds(void);
+/* AGENT_STOP_KEY (K434): may `me` read it (root, the person logged in;
+ * never an agent: 0 or -EPERM), and the answer. */
+int      agents_stop_key_may_read(const struct cred *me);
+void     agents_stop_key_status(struct agent_stop_key *out);
 long    agent_stop(uint32_t id, uint32_t by);
 /* Note a program started as it (AGENT_SPAWN's record). */
 void    agent_started(uint32_t id, int64_t pid, const char *path, uint32_t by);

@@ -215,6 +215,11 @@ struct chain_pos {
     uint32_t cluster;
 };
 
+/* Directories whose last found name a volume remembers (fat_volume.hints):
+ * a path's lookups touch one directory per component, and a few deep is
+ * enough for the folder being emptied and the folders above it. */
+#define LOOKUP_HINTS 8
+
 /* Who owns an entry, and its permission bits (see fill_info). */
 struct fat_owner {
     uint32_t uid;
@@ -261,6 +266,27 @@ struct fat_volume {
      * then point into clusters that are no longer this directory's. */
     uint32_t slot_dir;                  /* 0: nothing remembered             */
     struct chain_pos slot_pos;
+
+    /* Where the last name found in each of a few directories starts
+     * (dir_lookup_named, K431): the next lookup there reads on from it,
+     * then from the start up to it. Deleting a folder's names in their
+     * order (fs/tree.c, rm -r) finds each at once instead of reading
+     * every slot before it - n deletes cost n, not n^2. */
+    struct lookup_hint {
+        bool     valid;
+        uint32_t dir;
+        uint32_t slot;                  /* an entry's first slot               */
+        /* Where the scan that found it was in the folder's cluster chain
+         * (chain_get's cursor), so the next lookup starts there instead
+         * of walking the chain from its first cluster - else each lookup
+         * still cost the folder's length / 128 (the tree test measured
+         * 8-15 times for 5 times the files). Every FAT change but an
+         * append forgets all hints (fat_set: a cluster freed, a link cut
+         * or relinked), so the cursor names the chain as it is; chain_get
+         * starts over from the first cluster if it is past the place. */
+        struct chain_pos pos;
+    } hints[LOOKUP_HINTS];
+    uint32_t hint_next;                 /* the one replaced next (round robin) */
     bool     was_dirty;                 /* not unmounted cleanly last time    */
 
     /* Geometry, from the boot sector. */
@@ -606,8 +632,13 @@ static int fat_set(struct fat_volume *v, uint32_t cluster, uint32_t value)
      * relinked): a remembered chain position may now be stale. Plain
      * appends (end-of-chain -> link) and allocations keep it valid. */
     value &= FAT_MASK;
-    if (value == 0 || valid_cluster(v, old))
+    if (value == 0 || valid_cluster(v, old)) {
         v->slot_dir = 0;
+        /* The same for the lookup hints: a freed directory's cluster may
+         * become another directory's, where the slot is no entry's start. */
+        for (size_t i = 0; i < LOOKUP_HINTS; i++)
+            v->hints[i].valid = false;
+    }
     uint32_t mask = fat_mask(v);
     if (v->fat_bits == 32) {
         uint32_t raw;
@@ -931,8 +962,28 @@ static int slot_locate_cached(struct fat_volume *v, uint32_t dir, uint32_t slot,
     return err;
 }
 
+/*
+ * A lookup hint must stay an entry's first slot: then a scan that starts
+ * there sees every entry from it on whole (a long name with its short
+ * entry), as a scan from the directory's start does. Freeing slots keeps
+ * that (a free slot is no part of a run); a run written from the hint on
+ * starts at or after it. Only something written BEFORE it - a new run
+ * that may reach over it, an end marker, a changed entry - might not, so
+ * that forgets the hint (rare in the cases it is for: emptying a folder).
+ */
+static void hints_note_write(struct fat_volume *v, uint32_t dir, uint32_t slot,
+                             const void *entry)
+{
+    if (((const uint8_t *)entry)[0] == SLOT_FREE)
+        return;
+    for (size_t i = 0; i < LOOKUP_HINTS; i++)
+        if (v->hints[i].valid && v->hints[i].dir == dir && slot < v->hints[i].slot)
+            v->hints[i].valid = false;
+}
+
 static int slot_write(struct fat_volume *v, uint32_t dir, uint32_t slot, const void *entry)
 {
+    hints_note_write(v, dir, slot, entry);
     uint64_t sector;
     uint32_t offset;
     int err = slot_locate_cached(v, dir, slot, &sector, &offset);
@@ -1163,27 +1214,86 @@ static int scan_entry(struct dir_scan *s, struct fat_entry *e, char *name)
     }
 }
 
-/* Find `name` (length `length`) in directory `dir`, by long or short name.
+static struct lookup_hint *hint_for(struct fat_volume *v, uint32_t dir)
+{
+    for (size_t i = 0; i < LOOKUP_HINTS; i++)
+        if (v->hints[i].valid && v->hints[i].dir == dir)
+            return &v->hints[i];
+    return NULL;
+}
+
+static void hint_set(struct fat_volume *v, uint32_t dir, uint32_t slot,
+                     const struct chain_pos *pos)
+{
+    struct lookup_hint *h = hint_for(v, dir);
+    if (h == NULL) {
+        h = &v->hints[v->hint_next];
+        v->hint_next = (v->hint_next + 1) % LOOKUP_HINTS;
+    }
+    *h = (struct lookup_hint){ true, dir, slot, *pos };
+}
+
+/* Does the entry the scan found have `name`, by its own name or (if it
+ * has a long one) its short alias? */
+static bool entry_named(const struct fat_entry *e, const char *found, const char *name,
+                        size_t length)
+{
+    if (name_equal(found, name, length))
+        return true;
+    if (e->first_slot != e->slot) {     /* it had a long name: try the alias too */
+        char alias[13];
+        short_name_text(&e->de, alias);
+        return name_equal(alias, name, length);
+    }
+    return false;
+}
+
+/*
+ * Find `name` (length `length`) in directory `dir`, by long or short name.
  * `found` (FILE_NAME_MAX bytes, or NULL) gets the entry's own name - the
- * long one if it has one - however it was asked for. */
+ * long one if it has one - however it was asked for.
+ *
+ * With a hint for `dir` (K431), in two parts: from the hint to the end,
+ * then from the start up to the hint (every entry that starts before it).
+ * Together that is every entry once, each read whole (hints_note_write),
+ * so a name is found exactly when a scan from the start finds it. Only a
+ * damaged folder holding one name twice (Kovalen never writes that) may
+ * give the later one where a scan from the start gave the earlier.
+ */
 static int dir_lookup_named(struct fat_volume *v, uint32_t dir, const char *name, size_t length,
                             struct fat_entry *e, char *found_out)
 {
     struct dir_scan s;
     char buffer[FILE_NAME_MAX];
     char *found = found_out != NULL ? found_out : buffer;
+    const struct lookup_hint *h = hint_for(v, dir);
+    uint32_t from = h != NULL ? h->slot : 0;
+    if (from > 0) {
+        scan_start(&s, v, dir, from);
+        if (valid_cluster(v, h->pos.cluster))
+            s.pos = h->pos;             /* (else from the first cluster) */
+        for (;;) {
+            int r = scan_entry(&s, e, found);
+            if (r < 0)
+                return r;
+            if (r == 0)
+                break;
+            if (entry_named(e, found, name, length)) {
+                hint_set(v, dir, e->first_slot, &s.pos);
+                return 0;
+            }
+        }
+    }
     scan_start(&s, v, dir, 0);
     for (;;) {
         int r = scan_entry(&s, e, found);
-        if (r <= 0)
-            return r < 0 ? r : -ENOENT;
-        if (name_equal(found, name, length))
+        if (r < 0)
+            return r;
+        if (r == 0 || (from > 0 && e->first_slot >= from))
+            return -ENOENT;
+        if (entry_named(e, found, name, length)) {
+            hint_set(v, dir, e->first_slot, &s.pos);
             return 0;
-        if (e->first_slot != e->slot) {     /* it had a long name: try the alias too */
-            char alias[13];
-            short_name_text(&e->de, alias);
-            if (name_equal(alias, name, length))
-                return 0;
         }
     }
 }

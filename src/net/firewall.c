@@ -17,9 +17,13 @@
  * costs one load while there are no blocked addresses; with them, a
  * binary search per distinct prefix length in the sorted list of blocked
  * networks. An outgoing check (at connect, never per packet) is one load
- * for programs no rule is about; else a walk over the rules for what goes
- * out, under the lock. The index is rebuilt (n log n, n <= 256) at every
- * change of the rules - rare - under the lock that the checks take.
+ * for programs no rule is about; else, under the lock, the block rules
+ * about any program (those for any protocol with a peer by a binary
+ * search per prefix length, the rest in turn) and only the rules about
+ * the caller's own app or agent, found by a binary search of an index by
+ * subject (K421; before, a walk over every rule for what goes out). The
+ * indexes are rebuilt (n log n, n <= 256) at every change of the rules -
+ * rare - under the lock that the checks take.
  *
  * KEEPING THE RULES. Files can't be read or written with a spinlock held,
  * nor on the packet path, so a small kernel thread ("firewall") does it:
@@ -39,7 +43,18 @@
  *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile. The
  *     rules in memory, the ones that filter, never depend on a save.
  *   - A G7 file is read (its allow rules become Home-only) and saved again
- *     in version 2 at once; a damaged one fails safe (firewall_conf.c).
+ *     in today's version at once, as is a version 2, 3 or 4 one (version
+ *     4 carries a checksum, K404; version 5 the guard's settings, K413);
+ *     a damaged one fails safe (firewall_conf.c), and its block rules
+ *     come back from the last good copy (K419, firewall_conf.c).
+ *   - THE GUARD'S SETTINGS (fwguard.h ROOT'S SETTINGS) are kept in the
+ *     same file (K413): NET_GUARD_SET goes through firewall_guard_set,
+ *     the load hands them to fwguard_config_replace, the save asks
+ *     fwguard_config_get. Lock order: fw_lock, then the guard's lock.
+ *   - EACH APP'S NETWORK CAP (netlog.h) is kept in the same file (K412):
+ *     NET_APP_CAP goes through firewall_app_cap, the load hands the file's
+ *     caps to netlog_caps_replace, the save asks netlog_caps_get. Lock
+ *     order: fw_lock, then netlog's apps_lock.
  *
  * THE NETWORK (firewall.h, PROFILES): firewall_tick, on the net thread,
  * looks at every adapter with an address - its gateway, the gateway's MAC
@@ -55,6 +70,7 @@
 #include "drivers/net/netdev.h"
 #include "security/security.h"
 #include "fs/vfs.h"
+#include "block/block.h"
 #include "session/homes.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
@@ -70,6 +86,7 @@
 #include "lib/format.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/panic.h"
 #include "abi/security.h"
 #include <stdarg.h>
 #include "security/agents.h"
@@ -99,11 +116,28 @@ struct fw_span {
 };
 
 /* A blocked address (firewall.h): a block rule in/both, any protocol,
- * with a peer. Sorted by (prefix, peer); prefixes[] the distinct lengths. */
+ * with a peer. Sorted by (prefix, peer); prefixes[] the distinct lengths.
+ * The same shape indexes the block rules OUT/both, any protocol and any
+ * program, with a peer (K421: out_peer). */
 struct fw_blocked {
     uint32_t peer;
     uint8_t  prefix;
     uint16_t rule;
+};
+
+/* The index for what goes out by whom (K421): every out/both rule about
+ * an app or an agent, sorted by (kind, hash of the name, rule index), so
+ * a connect looks only at the rules about its own app or agent. */
+struct fw_subject {
+    uint32_t hash;                      /* name_hash(r.subject)              */
+    uint8_t  kind;                      /* NET_FW_SUBJECT_APP / _AGENT       */
+    uint16_t rule;
+};
+
+/* The distinct prefix lengths of a sorted fw_blocked table, longest first. */
+struct fw_prefixes {
+    uint8_t len[33];
+    size_t count;
 };
 
 static struct spinlock fw_lock = SPINLOCK_INIT("firewall");
@@ -111,18 +145,28 @@ static struct wait_queue fw_wake = WAIT_QUEUE_INIT(fw_wake, "firewall");
 
 /* Read without the lock on the hot paths (atomics; written under it). */
 uint32_t firewall_blocked_count;        /* fw.blocked entries (firewall.h)   */
-static uint32_t out_count;              /* fw.out entries                    */
+static uint32_t out_count;              /* rules out/both                    */
 static uint32_t out_block_count;        /* of them, block rules              */
 /* firewall.h's inline fast path: nonzero while anything out is decided
  * (FIREWALL_OUT_RULES, FIREWALL_OUT_STRICT). */
 uint32_t firewall_out_active;
 static int64_t test_offset;             /* the tests' clock, minus uptime    */
 /* The tests' app for the kernel's own threads (firewall_test_app). */
+/* For the tests: the last good copy's read fails with this (0: read it). */
+static int test_good_read_error;
 static char test_app[NET_FW_SUBJECT_MAX];
 
 /* Everything below: fw_lock. */
 static struct {
     bool enabled, ping, strict, forced;
+    bool restored;                      /* K419: blocks given back on load   */
+    /* K419 review: the file was damaged and its last good copy could not
+     * be read (an error, not "there is none"): the copy may still hold
+     * block rules the damage cost, so no save writes over it - for this
+     * boot, root's changes included (a later damage then gives back an
+     * older copy's blocks: only closes more). Cleared by a load that
+     * reads the copy. */
+    bool keep_good;
     struct fw_rule rules[NET_FW_RULES2_MAX];
     size_t count;
     uint32_t next_id;
@@ -136,7 +180,19 @@ static struct {
     struct fw_blocked blocked[NET_FW_RULES2_MAX];
     uint8_t blocked_prefixes[33];
     size_t blocked_prefix_count;
-    uint16_t out[NET_FW_RULES2_MAX];    /* out/both                          */
+    /* What goes out (K421; decide_out_locked). Block rules out/both about
+     * any program: those for any protocol with a peer by address
+     * (out_peer, as `blocked`), the rest in rule order (out_any). Rules
+     * about an app or an agent, block or allow: by subject. Allow rules
+     * about any program decide nothing out (firewall.h, "out") and are in
+     * none of them. */
+    struct fw_blocked out_peer[NET_FW_RULES2_MAX];
+    size_t out_peer_count;
+    struct fw_prefixes out_peer_prefixes;
+    uint16_t out_any[NET_FW_RULES2_MAX];
+    size_t out_any_count;
+    struct fw_subject out_subject[NET_FW_RULES2_MAX];
+    size_t out_subject_count;
     /* Networks. */
     struct net_fw_network homes[NET_FW_NETWORKS_MAX];
     size_t home_count;
@@ -219,40 +275,42 @@ static bool subject_fits(const struct fw_rule *f, const char *app)
 {
     if (f->r.subject_kind == NET_FW_SUBJECT_ANY)
         return true;
-    /* A rule about an agent is matched only by agent_fits (G8). */
+    /* A rule about an agent holds only for that agent's connections
+     * (decide_out_locked's second pass; G8). */
     return f->r.subject_kind == NET_FW_SUBJECT_APP && app != NULL && app[0] != '\0' &&
            strcmp(f->r.subject, app) == 0;
 }
 
-/* Does rule `f` hold for this, apart from its direction (the caller's
- * index chose that)? port 0: ICMP (only rules for any protocol). */
-static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
-                 const char *app, uint32_t profile, uint64_t now)
+/* The app a call of the current thread speaks for: its process's (G7b),
+ * or for the kernel's own threads the tests' (firewall_test_app). NULL:
+ * a system program, or no app. */
+static const char *calling_app(void)
 {
-    if (!(f->r.profiles & profile) || ended(f, now))
-        return false;
-    if (f->r.protocol != NET_FW_PROTO_ANY &&
-        (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
-        return false;
-    return (peer & f->mask) == f->r.peer && subject_fits(f, app);
+    struct process *p = process_current();
+    return p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
+                     : test_app[0] != '\0' ? test_app : NULL;
 }
 
-/* Does rule `f`, about an AGENT, hold for agent `agent`'s connection
- * (G8, docs/AGENTS.md)? As fits(), the subject being the agent's name -
- * the kernel's registry's, from the program's credentials, never a name
- * the program gives. */
-static bool agent_fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
-                       const char *agent, uint32_t profile, uint64_t now)
+/* Does rule `f` hold for this peer and port, now, in this profile - its
+ * subject and direction aside (the caller checked them, or its index
+ * chose them)? port 0: ICMP (only rules for any protocol). */
+static bool target_fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer,
+                        uint16_t port, uint32_t profile, uint64_t now)
 {
-    if (agent == NULL || f->r.subject_kind != NET_FW_SUBJECT_AGENT ||
-        strcmp(f->r.subject, agent) != 0)
-        return false;
     if (!(f->r.profiles & profile) || ended(f, now))
         return false;
     if (f->r.protocol != NET_FW_PROTO_ANY &&
         (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last))
         return false;
     return (peer & f->mask) == f->r.peer;
+}
+
+/* Does rule `f` hold for this, apart from its direction (the caller's
+ * index chose that)? */
+static bool fits(const struct fw_rule *f, uint8_t protocol, uint32_t peer, uint16_t port,
+                 const char *app, uint32_t profile, uint64_t now)
+{
+    return target_fits(f, protocol, peer, port, profile, now) && subject_fits(f, app);
 }
 
 /* The profile now (lock held): Public while the network changed and the
@@ -352,44 +410,117 @@ enum out_reason {
                                            its own grants decide (G8)     */
 };
 
+/* The lowest index of a block rule in out_peer that holds for
+ * `destination` now (lock held), or -1: a binary search per distinct
+ * prefix length, as blocked_locked. */
+static int out_peer_blocked_locked(uint32_t destination, uint32_t profile, uint64_t now)
+{
+    int found = -1;
+    for (size_t k = 0; k < fw.out_peer_prefixes.count; k++) {
+        uint8_t prefix = fw.out_peer_prefixes.len[k];
+        uint32_t key = destination & prefix_mask(prefix);
+        size_t lo = 0, hi = fw.out_peer_count;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            const struct fw_blocked *b = &fw.out_peer[mid];
+            if (b->prefix < prefix || (b->prefix == prefix && b->peer < key))
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (size_t i = lo; i < fw.out_peer_count && fw.out_peer[i].prefix == prefix &&
+                            fw.out_peer[i].peer == key; i++) {
+            const struct fw_rule *f = &fw.rules[fw.out_peer[i].rule];
+            if ((f->r.profiles & profile) && !ended(f, now) &&
+                (found < 0 || fw.out_peer[i].rule < found))
+                found = fw.out_peer[i].rule;
+        }
+    }
+    return found;
+}
+
+/* The first entry of out_subject about (kind, hash) (lock held); the
+ * group runs while kind and hash stay the same. */
+static size_t out_subject_first(uint8_t kind, uint32_t hash)
+{
+    size_t lo = 0, hi = fw.out_subject_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        const struct fw_subject *e = &fw.out_subject[mid];
+        if (e->kind < kind || (e->kind == kind && e->hash < hash))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 /* What goes out (lock held): the reason (firewall.h, "out") and in *rule
- * the deciding rule's index, or -1. */
+ * the deciding rule's index, or -1.
+ *
+ * K421: before, this walked every out/both rule for each connect (11.6 us
+ * at 256 rules under QEMU). Now it looks only at what can matter: the
+ * block rules about any program (by destination for those with a peer
+ * and any protocol - the common "block both with ADDRESS" - the others
+ * in turn), and the rules about the caller's own app or agent (one group
+ * of out_subject). The answer is the same as the walk's: a block wins and
+ * names the oldest matching block rule (the lowest index, as the walk in
+ * rule order found first); otherwise the oldest matching allow rule. */
 static enum out_reason decide_out_locked(uint8_t protocol, uint32_t destination, uint16_t port,
                                          const char *app, const char *agent, bool first,
                                          uint32_t profile, uint64_t now, int *rule)
 {
     *rule = -1;
-    bool listed = false;
-    int allow = -1;
     if (app != NULL && app[0] == '\0')
         app = NULL;
-    uint32_t app_hash = app != NULL ? name_hash(app) : 0;
-    for (size_t i = 0; i < out_count; i++) {
-        const struct fw_rule *f = &fw.rules[fw.out[i]];
-        if (f->r.action == NET_FW_BLOCK) {
-            if (fits(f, protocol, destination, port, app, profile, now) ||
-                agent_fits(f, protocol, destination, port, agent, profile, now)) {
-                *rule = fw.out[i];
-                return OUT_BLOCKED;
+    /* 1. Block rules, any program's (the lowest index wins). */
+    int block = out_peer_blocked_locked(destination, profile, now);
+    for (size_t i = 0; i < fw.out_any_count; i++) {
+        if (block >= 0 && fw.out_any[i] > block)
+            break;                              /* (in rule order: none older) */
+        if (fits(&fw.rules[fw.out_any[i]], protocol, destination, port, NULL, profile, now)) {
+            block = fw.out_any[i];
+            break;
+        }
+    }
+    /* 2. The rules about its app, and about its agent (block or allow). */
+    bool listed = false;
+    int allow = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        const char *name = pass == 0 ? app : agent;
+        uint8_t kind = pass == 0 ? NET_FW_SUBJECT_APP : NET_FW_SUBJECT_AGENT;
+        if (name == NULL)
+            continue;
+        uint32_t hash = name_hash(name);
+        for (size_t i = out_subject_first(kind, hash);
+             i < fw.out_subject_count && fw.out_subject[i].kind == kind &&
+             fw.out_subject[i].hash == hash; i++) {
+            int index = fw.out_subject[i].rule;
+            const struct fw_rule *f = &fw.rules[index];
+            if (strcmp(f->r.subject, name) != 0)
+                continue;                       /* (another name, same hash) */
+            /* The subject is checked (the kind by the index, the name
+             * here): only the target is left. */
+            bool holds = target_fits(f, protocol, destination, port, profile, now);
+            if (f->r.action == NET_FW_BLOCK) {
+                if (holds && (block < 0 || index < block))
+                    block = index;
+                continue;
             }
-            continue;
+            /* An agent (G8): only root's allow rules about it count; an
+             * app's list is not an agent's (it is stricter: nothing
+             * without a rule or a grant). */
+            if (!first || (pass == 0 && agent != NULL))
+                continue;
+            if (pass == 0 && !ended(f, now))
+                listed = true;                  /* in any profile: a list */
+            if (holds && (allow < 0 || index < allow))
+                allow = index;
         }
-        /* An agent (G8): only root's allow rules about it count here; an
-         * app's list is not an agent's (it is stricter: nothing without a
-         * rule or a grant). */
-        if (agent != NULL) {
-            if (first && agent_fits(f, protocol, destination, port, agent, profile, now) &&
-                (allow < 0 || fw.out[i] < allow))
-                allow = fw.out[i];
-            continue;
-        }
-        if (!first || app == NULL || f->r.subject_kind != NET_FW_SUBJECT_APP ||
-            f->subject_hash != app_hash || strcmp(f->r.subject, app) != 0 || ended(f, now))
-            continue;
-        listed = true;                          /* in any profile: a list */
-        if (fits(f, protocol, destination, port, app, profile, now) &&
-            (allow < 0 || fw.out[i] < allow))
-            allow = fw.out[i];
+    }
+    if (block >= 0) {
+        *rule = block;
+        return OUT_BLOCKED;
     }
     if (!first)
         return OUT_ALLOWED;
@@ -458,7 +589,8 @@ static int span_order(const struct fw_span *a, const struct fw_span *b)
 /* Rebuild the indexes after any change of fw.rules (lock held). */
 static void rebuild_locked(void)
 {
-    size_t in_n[2] = { 0, 0 }, any_n = 0, blocked_n = 0, out_n = 0;
+    size_t in_n[2] = { 0, 0 }, any_n = 0, blocked_n = 0, out_n = 0, out_blocks = 0;
+    size_t peer_n = 0, any_out_n = 0, subject_n = 0;
     uint64_t next_end = UINT64_MAX;
     for (size_t i = 0; i < fw.count; i++) {
         struct fw_rule *f = &fw.rules[i];
@@ -466,8 +598,39 @@ static void rebuild_locked(void)
         f->subject_hash = f->r.subject_kind != NET_FW_SUBJECT_ANY ? name_hash(f->r.subject) : 0;
         if (f->r.expires_ms != 0 && f->r.expires_ms < next_end)
             next_end = f->r.expires_ms;
-        if (f->r.direction == NET_FW_OUT || f->r.direction == NET_FW_BOTH)
-            fw.out[out_n++] = (uint16_t)i;
+        if (f->r.direction == NET_FW_OUT || f->r.direction == NET_FW_BOTH) {
+            out_n++;
+            out_blocks += f->r.action == NET_FW_BLOCK;
+            if (f->r.subject_kind != NET_FW_SUBJECT_ANY) {
+                /* Insertion sort by (kind, hash, index): n <= 256, at a
+                 * change of the rules; i grows, so equal keys stay in
+                 * rule order. */
+                struct fw_subject e = { .hash = f->subject_hash, .kind = f->r.subject_kind,
+                                        .rule = (uint16_t)i };
+                size_t at = subject_n++;
+                while (at > 0 && (fw.out_subject[at - 1].kind > e.kind ||
+                                  (fw.out_subject[at - 1].kind == e.kind &&
+                                   fw.out_subject[at - 1].hash > e.hash))) {
+                    fw.out_subject[at] = fw.out_subject[at - 1];
+                    at--;
+                }
+                fw.out_subject[at] = e;
+            } else if (f->r.action == NET_FW_BLOCK && f->r.protocol == NET_FW_PROTO_ANY &&
+                       f->r.prefix > 0) {
+                struct fw_blocked b = { .peer = f->r.peer, .prefix = f->r.prefix,
+                                        .rule = (uint16_t)i };
+                size_t at = peer_n++;
+                while (at > 0 && (fw.out_peer[at - 1].prefix > b.prefix ||
+                                  (fw.out_peer[at - 1].prefix == b.prefix &&
+                                   fw.out_peer[at - 1].peer > b.peer))) {
+                    fw.out_peer[at] = fw.out_peer[at - 1];
+                    at--;
+                }
+                fw.out_peer[at] = b;
+            } else if (f->r.action == NET_FW_BLOCK) {
+                fw.out_any[any_out_n++] = (uint16_t)i;
+            }
+        }
         if (f->r.direction == NET_FW_OUT)
             continue;
         for (int which = 0; which < 2; which++) {
@@ -521,11 +684,16 @@ static void rebuild_locked(void)
         if (fw.blocked_prefix_count == 0 ||
             fw.blocked_prefixes[fw.blocked_prefix_count - 1] != fw.blocked[i].prefix)
             fw.blocked_prefixes[fw.blocked_prefix_count++] = fw.blocked[i].prefix;
+    fw.out_peer_count = peer_n;
+    fw.out_peer_prefixes.count = 0;
+    for (size_t i = peer_n; i-- > 0;)
+        if (fw.out_peer_prefixes.count == 0 ||
+            fw.out_peer_prefixes.len[fw.out_peer_prefixes.count - 1] != fw.out_peer[i].prefix)
+            fw.out_peer_prefixes.len[fw.out_peer_prefixes.count++] = fw.out_peer[i].prefix;
+    fw.out_any_count = any_out_n;
+    fw.out_subject_count = subject_n;
     fw.next_end = next_end;
     __atomic_store_n(&firewall_blocked_count, (uint32_t)blocked_n, __ATOMIC_RELEASE);
-    size_t out_blocks = 0;
-    for (size_t i = 0; i < out_n; i++)
-        out_blocks += fw.rules[fw.out[i]].r.action == NET_FW_BLOCK;
     __atomic_store_n(&out_count, (uint32_t)out_n, __ATOMIC_RELEASE);
     __atomic_store_n(&out_block_count, (uint32_t)out_blocks, __ATOMIC_RELEASE);
     __atomic_store_n(&firewall_out_active, (out_n > 0 ? FIREWALL_OUT_RULES : 0u) |
@@ -707,6 +875,19 @@ bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t 
     return why == OUT_ALLOWED || why == OUT_SYSTEM || why == OUT_NO_RULES;
 }
 
+uint64_t firewall_generation(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    uint64_t generation = fw.generation;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return generation;
+}
+
+bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port)
+{
+    return firewall_outgoing_allowed(protocol, destination, port, calling_app());
+}
+
 bool firewall_agent_allowed(const char *agent, uint8_t protocol, uint32_t destination,
                             uint16_t port)
 {
@@ -741,9 +922,7 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     bool rules = (active & FIREWALL_OUT_RULES) != 0;
     if (!first && __atomic_load_n(&out_block_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
-    struct process *p = process_current();
-    const char *app = p != NULL ? (p->net_app[0] != '\0' ? p->net_app : NULL)
-                    : test_app[0] != '\0' ? test_app : NULL;
+    const char *app = calling_app();
     /* An agent's program (G8): its name from the kernel's registry. One
      * removed meanwhile has none, matches no rule and holds no grant. */
     uint32_t agent_id = agent_current();
@@ -811,39 +990,41 @@ int firewall_outgoing_check(uint8_t protocol, uint32_t destination, uint16_t por
     return -EACCES;
 }
 
-int firewall_check(uint8_t protocol, uint16_t port)
+int firewall_check_caller(uint8_t protocol, uint16_t port)
+{
+    return firewall_check(protocol, port, calling_app());
+}
+
+/* K423: judged for one app's socket - the rules decide_in_locked would
+ * look at for a packet to it. A rule about ANOTHER app never lets anyone
+ * in to this socket (or blocks anyone), so it doesn't count; one about
+ * this app counts as a rule for everyone does. Rules about an agent are
+ * never inbound rules (they are about what agents send). */
+int firewall_check(uint8_t protocol, uint16_t port, const char *app)
 {
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
     uint32_t profile = profile_locked();
     int answer = NET_FW_CHECK_BLOCKED;
-    bool everyone = !fw.enabled, some = false, any_block = false;
+    bool everyone = !fw.enabled, some = false, any_block = false, blocked_all = false;
     for (size_t i = 0; i < fw.count; i++) {
         const struct fw_rule *f = &fw.rules[i];
         if (f->r.direction == NET_FW_OUT || !(f->r.profiles & profile) || ended(f, now) ||
             (f->r.protocol != NET_FW_PROTO_ANY &&
-             (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last)))
+             (f->r.protocol != protocol || port < f->r.port_first || port > f->r.port_last)) ||
+            !subject_fits(f, app))
             continue;
         if (f->r.action == NET_FW_BLOCK) {
+            /* A block for every peer on this port wins; one that narrows
+             * it to some peers leaves "some" at best. */
             any_block = true;
+            blocked_all |= f->r.prefix == 0;
             continue;
         }
-        if (f->r.prefix == 0 && f->r.subject_kind == NET_FW_SUBJECT_ANY)
+        if (f->r.prefix == 0)
             everyone = true;
         else
             some = true;
-    }
-    /* A block for everyone on this port wins; else "everyone" only when
-     * no block narrows it. */
-    bool blocked_all = false;
-    for (size_t i = 0; i < fw.count && any_block; i++) {
-        const struct fw_rule *f = &fw.rules[i];
-        blocked_all |= f->r.action == NET_FW_BLOCK && f->r.direction != NET_FW_OUT &&
-                       (f->r.profiles & profile) && !ended(f, now) && f->r.prefix == 0 &&
-                       f->r.subject_kind == NET_FW_SUBJECT_ANY &&
-                       (f->r.protocol == NET_FW_PROTO_ANY ||
-                        (f->r.protocol == protocol && port >= f->r.port_first &&
-                         port <= f->r.port_last));
     }
     if (blocked_all)
         answer = NET_FW_CHECK_BLOCKED;
@@ -1063,6 +1244,7 @@ static void changed_locked(bool persist)
         return;
     fw.unsaved = true;
     fw.forced = false;                  /* root looked: what is saved is root's */
+    fw.restored = false;
     if (!fw.loaded)
         fw.changed_before_load = true;
     fw.kick = true;
@@ -1078,6 +1260,62 @@ static void wake_thread(void)
     if (fw.kick)
         wait_queue_wake_all(&fw_wake);
     spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+int firewall_app_cap(const char *app, uint64_t bytes)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int err = netlog_app_cap(app, bytes);
+    if (err == 0)
+        changed_locked(true);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    wake_thread();
+    return err;
+}
+
+static bool caller_is_root(void);
+static int64_t refuse_change(const char *what);
+
+int firewall_guard_set_allowed(void)
+{
+    /* An agent's program never, root or not (fwguard.h ROOT'S SETTINGS):
+     * what watches the network for attacks is the person's to change. */
+    if (agent_current() != 0) {
+        struct who w;
+        who_is_calling(&w);
+        audit_refusal(&w, "guard-set refused: an agent may never change the guard");
+        return -EPERM;
+    }
+    return caller_is_root() ? 0 : (int)refuse_change("guard-set");
+}
+
+int firewall_guard_set(const struct net_guard_change *change)
+{
+    size_t lifted = 0;
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    int err = fwguard_change(change, &lifted);
+    if (err == 0)
+        changed_locked(true);
+    spin_unlock_irqrestore(&fw_lock, flags);
+    struct who w;
+    who_is_calling(&w);
+    const struct net_guard_allow *a = &change->allow;
+    char what[48];
+    if (change->op == NET_GUARD_SET_ON || change->op == NET_GUARD_SET_OFF)
+        ksnprintf(what, sizeof what, "guard %s", change->op == NET_GUARD_SET_ON ? "on" : "off");
+    else
+        ksnprintf(what, sizeof what, "guard %s %u.%u.%u.%u/%u",
+                  change->op == NET_GUARD_SET_ALLOW_ADD ? "allow" : "remove",
+                  IPV4_ARGS(a->address), a->prefix);
+    if (err < 0) {
+        audit_change(&w, "%s failed (%s)", what, error_name(err));
+        return err;
+    }
+    wake_thread();
+    klog_info("Firewall: %s set %s%s", w.text, what,
+              lifted > 0 ? " (lifted the guard's blocks in it)" : "");
+    audit_change(&w, "%s ok, %lu block(s) lifted", what, (unsigned long)lifted);
+    return 0;
 }
 
 /* A rule just added blocks something: end the TCP connections it would
@@ -1120,6 +1358,54 @@ static size_t end_blocked_connections(const struct net_fw_rule2 *r)
     return n;
 }
 
+/* Is `r` part of an app's outgoing list (an allow rule out/both about
+ * an app)? Adding, removing or ending one changes the list (K420). */
+static bool in_app_list(const struct net_fw_rule2 *r)
+{
+    return r->action == NET_FW_ALLOW && r->subject_kind == NET_FW_SUBJECT_APP &&
+           (r->direction == NET_FW_OUT || r->direction == NET_FW_BOTH);
+}
+
+/* K420: app `app`'s outgoing list just changed - an allow rule about it
+ * added (its first makes a list where everything was allowed), removed
+ * or ended. End its TCP connections started here that the list as it is
+ * now refuses, as a new block rule ends what it blocks
+ * (end_blocked_connections): a list means now, not from the next
+ * connect. Judged as at connect (decide_out_locked, the profile now);
+ * loopback is left alone, and so are an agent's connections (its own
+ * rules and grants decide them, and the socket can't name the agent:
+ * as for block rules) and UDP (a connected UDP socket's datagrams are
+ * checked against block rules only: PLAN.md K420). Takes inet_lock, and
+ * fw_lock (a leaf) for each decision; fw_lock not held. */
+static size_t end_unlisted_connections(const char *app)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each_safe(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM || s->out_by != SOCK_OUT_PROGRAM ||
+            s->tcp.state == SOCKET_STATE_CLOSED || s->tcp.state == SOCKET_STATE_LISTEN ||
+            s->tcp.state == SOCKET_STATE_TIME_WAIT || s->remote_address == 0 ||
+            ip_is_local(s->remote_address) || strcmp(s->log.app, app) != 0)
+            continue;
+        uint64_t now = firewall_now();
+        uint64_t fw_flags = spin_lock_irqsave(&fw_lock);
+        int rule;
+        enum out_reason why = decide_out_locked(NET_FW_PROTO_TCP, s->remote_address,
+                                                s->remote_port, app, NULL, true,
+                                                profile_locked(), now, &rule);
+        spin_unlock_irqrestore(&fw_lock, fw_flags);
+        if (why == OUT_ALLOWED || why == OUT_NO_RULES || why == OUT_SYSTEM)
+            continue;
+        kobject_get(&s->object);
+        tcp_abort(s, -EACCES);
+        kobject_put(&s->object);
+        n++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return n;
+}
+
 int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
 {
     struct net_fw_rule2 r = *in;
@@ -1151,11 +1437,20 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
         rebuild_locked();
         changed_locked(saved);
         result = r.id;
+        /* A timed rule: its end is the net thread's deadline - or, with
+         * no adapter, the firewall thread's, which may be asleep with no
+         * deadline at all (K425): it looks again now. */
+        if (r.expires_ms != 0 && netdev_count() == 0) {
+            fw.kick = true;
+            wait_queue_wake_all(&fw_wake);
+        }
     }
     spin_unlock_irqrestore(&fw_lock, flags);
     if (result > 0 && r.expires_ms != 0)
         netdev_stack_timer(to_uptime(r.expires_ms));
     size_t ended_now = result > 0 ? end_blocked_connections(&r) : 0;
+    if (result > 0 && in_app_list(&r))
+        ended_now += end_unlisted_connections(r.subject);
     /* Temporary rules are the kernel tests' own: not worth the log. */
     if (persist) {
         struct who w;
@@ -1164,7 +1459,10 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
         net_fw_rule2_format(&r, text, sizeof text);
         if (result > 0) {
             klog_info("Firewall: %s added rule #%u: %s%s", w.text, r.id, text,
-                      ended_now > 0 ? " (connections it blocks were ended)" : "");
+                      ended_now > 0 ? (in_app_list(&r)
+                                       ? " (the app's connections its list now refuses were "
+                                         "ended)"
+                                       : " (connections it blocks were ended)") : "");
             audit_change(&w, "rule-add #%u ok: %s", r.id, text);
             if (saved)
                 wake_thread();
@@ -1200,12 +1498,16 @@ int firewall_rule_remove(uint32_t id)
         }
     }
     spin_unlock_irqrestore(&fw_lock, flags);
+    size_t ended_now = err == 0 && in_app_list(&gone) ? end_unlisted_connections(gone.subject)
+                                                      : 0;
     if (err == 0 && !(gone.flags & NET_FW_RULE_TEMPORARY)) {
         struct who w;
         who_is_calling(&w);
         char text[NET_FW_RULE2_TEXT_MAX];
         net_fw_rule2_format(&gone, text, sizeof text);
-        klog_info("Firewall: %s removed rule #%u: %s", w.text, id, text);
+        klog_info("Firewall: %s removed rule #%u: %s%s", w.text, id, text,
+                  ended_now > 0 ? " (the app's connections its list now refuses were ended)"
+                                : "");
         audit_change(&w, "rule-remove #%u ok: %s", id, text);
         wake_thread();
     }
@@ -1304,6 +1606,7 @@ static uint32_t status_flags_locked(void)
     return (fw.enabled ? NET_FW_ENABLED : 0) | (fw.ping ? NET_FW_PING : 0) |
            (fw.loaded ? NET_FW_LOADED : 0) | (fw.unsaved ? NET_FW_UNSAVED : 0) |
            (fw.strict ? NET_FW_STRICT : 0) | (fw.forced ? NET_FW_FORCED : 0) |
+           (fw.restored ? NET_FW_RESTORED : 0) |
            (fw.pending ? NET_FW_NETWORK_PENDING : 0);
 }
 
@@ -1765,6 +2068,12 @@ static uint64_t end_rules(uint64_t now)
             char text[NET_FW_RULE2_TEXT_MAX];
             net_fw_rule2_format(&gone[i], text, sizeof text);
             struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
+            /* K420: a timed allow rule of an app's list ended - so does
+             * what it alone allowed. */
+            size_t cut = in_app_list(&gone[i]) ? end_unlisted_connections(gone[i].subject) : 0;
+            if (cut > 0)
+                klog_info("Firewall: rule #%u's end ended %lu connection(s) of app %s",
+                          gone[i].id, (unsigned long)cut, gone[i].subject);
             if (!(gone[i].flags & NET_FW_RULE_TEMPORARY)) {
                 klog_info("Firewall: rule #%u ended: %s", gone[i].id, text);
                 audit_change(&w, "rule-end #%u: %s", gone[i].id, text);
@@ -1836,6 +2145,20 @@ uint64_t firewall_tick(uint64_t now_ms)
 
 /* The tests' clock: uptime plus an offset that only advancing moves; the
  * offset goes back to 0 at stop (a test's rules are gone by then). */
+bool firewall_test_network_seen(void)
+{
+    uint64_t generation = netdev_generation();
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    bool seen = fw.looked && !fw.pending && fw.net_generation == generation;
+    spin_unlock_irqrestore(&fw_lock, flags);
+    return seen;
+}
+
+void firewall_test_good_read_error(int err)
+{
+    __atomic_store_n(&test_good_read_error, err, __ATOMIC_RELEASE);
+}
+
 void firewall_test_app(const char *app)
 {
     strlcpy(test_app, app != NULL ? app : "", sizeof test_app);
@@ -1910,6 +2233,33 @@ static int store_load(void)
     int err = firewall_store_read(FIREWALL_STORE_PATH, file);
     cred_end_system_work(saved);
     bool had_file = err == 0;
+    /* K419: a damaged file may have lost block rules; its last good copy
+     * gives them back (firewall_conf.c FAILING SAFE) - read as root, with
+     * no lock held, only then. A whole file: is there a copy yet? (Not
+     * after an upgrade from before K419: the save below writes one.) */
+    size_t restored = 0, no_room = 0;
+    int good_err = 0;
+    bool good_damaged = false, need_good = false;
+    if (had_file && file->problems > 0) {
+        struct firewall_saved *good = kmalloc(sizeof *good);
+        if (good == NULL) {
+            good_err = -ENOMEM;
+        } else {
+            saved = cred_begin_system_work();
+            good_err = __atomic_load_n(&test_good_read_error, __ATOMIC_ACQUIRE) != 0
+                           ? __atomic_load_n(&test_good_read_error, __ATOMIC_ACQUIRE)
+                                                 : firewall_store_read(FIREWALL_GOOD_PATH, good);
+            cred_end_system_work(saved);
+            good_damaged = good_err == 0 && good->problems > 0;
+            if (good_err == 0 && !good_damaged)
+                restored = firewall_restore_blocks(&file->conf, &good->conf, &no_room);
+            kfree(good);
+        }
+    } else if (had_file) {
+        saved = cred_begin_system_work();
+        need_good = !exists(FIREWALL_GOOD_PATH);
+        cred_end_system_work(saved);
+    }
     if (err == -ENOENT && exists("/home/root/Settings")) {
         err = 0;                                /* no file yet: nothing saved */
     } else if (err < 0) {
@@ -1919,7 +2269,8 @@ static int store_load(void)
 
     uint64_t now = firewall_now();
     uint64_t flags = spin_lock_irqsave(&fw_lock);
-    size_t dropped = 0;
+    size_t dropped = 0, caps_refused = 0, guard_refused = 0;
+    bool guard_off = false;
     if (had_file && !fw.changed_before_load) {
         /* The file wins; what is never saved (temporary, timed) stays. */
         size_t kept = 0;
@@ -1945,13 +2296,32 @@ static int store_load(void)
         fw.ping = file->conf.ping;
         fw.strict = file->conf.strict;
         fw.forced = file->forced;
-        fw.unsaved = file->migrated;            /* write it again as version 2 */
-        fw.kick |= file->migrated;
+        fw.restored = restored > 0;
+        if (file->problems > 0 && good_err < 0 && good_err != -ENOENT)
+            fw.keep_good = true;            /* (an -ENOMEM too: not looked at) */
+        else if (file->problems > 0 && good_err == 0)
+            fw.keep_good = false;           /* read: what it held is in force */
+        /* Each app's cap, as the file says (K412; lock order: fw_lock,
+         * then apps_lock). */
+        caps_refused = netlog_caps_replace(file->conf.caps, file->conf.cap_count);
+        /* The guard's switch and allow-list (K413; order: fw_lock, then
+         * the guard's lock). A damaged file: on (firewall_store_read). */
+        struct fwguard_config guard = { .on = file->conf.guard,
+                                        .allow_count = file->conf.guard_allow_count };
+        memcpy(guard.allow, file->conf.guard_allow, sizeof guard.allow);
+        guard_refused = fwguard_config_replace(&guard);
+        guard_off = !guard.on;
+        /* A G7 or an older version 2 file: written again in today's
+         * version. */
+        fw.unsaved = file->migrated || file->outdated || need_good;
+        fw.kick |= fw.unsaved;
         fw.generation++;
         rebuild_locked();
         settle_profile_locked(now);
     } else if (fw.changed_before_load) {
         fw.unsaved = true;                      /* root's newer changes go in */
+        restored = 0;                           /* (the file's rules, and so its
+                                                   copy's, are not used) */
     }
     fw.changed_before_load = false;
     fw.loaded = true;
@@ -1964,7 +2334,7 @@ static int store_load(void)
                   "them%s", FIREWALL_STORE_PATH, (unsigned long)file->problems,
                   file->forced ? " - and kept the firewall on, pings blocked and apps "
                                  "strict as needed, whatever the damaged file says (check "
-                                 "`firewall`: a damaged block rule can't be given back)" : "");
+                                 "`firewall`)" : "");
     if (had_file && file->migrated)
         klog_info("Firewall: %s was a G7 file: its allow rules hold on Home networks now "
                   "(\"allow in ... profile home\"); saved again as version 2",
@@ -1972,10 +2342,41 @@ static int store_load(void)
     if (dropped > 0)
         klog_warn("Firewall: %lu saved rule(s) did not fit next to the kernel's own",
                   (unsigned long)dropped);
+    if (caps_refused > 0)
+        klog_warn("Firewall: %lu saved app network cap(s) could not be set (no room for "
+                  "another app); `net apps` shows the caps in force",
+                  (unsigned long)caps_refused);
+    if (guard_refused > 0)
+        klog_warn("Firewall: %lu saved guard allow-list entr(y/ies) left out (not valid); "
+                  "`firewall guard` shows the list in force", (unsigned long)guard_refused);
+    if (guard_off)
+        klog_warn("Firewall: the scan and flood guard is OFF (as saved): no machine is "
+                  "blocked for scanning or flooding (`firewall guard on`)");
     if (had_file && file->problems > 0) {
+        if (restored > 0)
+            klog_warn("Firewall: gave back %lu block rule(s) the damaged %s had lost, from its "
+                      "last good copy; the firewall stays in its safe mode until root's next "
+                      "`firewall` change writes the file whole", (unsigned long)restored,
+                      FIREWALL_STORE_PATH);
+        else if (good_damaged)
+            klog_warn("Firewall: the last good copy (%s) is damaged too: a block rule the "
+                      "damage cost can't be given back", FIREWALL_GOOD_PATH);
+        else if (good_err == -ENOENT)
+            klog_warn("Firewall: no last good copy to give back block rules from (%s): one "
+                      "the damage cost can't be given back", error_name(good_err));
+        else if (good_err < 0)
+            klog_warn("Firewall: the last good copy (%s) can't be read (%s): kept as it is, "
+                      "not written over until it can be, this boot", FIREWALL_GOOD_PATH,
+                      error_name(good_err));
+        if (no_room > 0)
+            klog_warn("Firewall: %lu block rule(s) of the last good copy did not fit",
+                      (unsigned long)no_room);
         struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
-        audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s",
-                     (unsigned long)file->problems, file->forced ? " (forced)" : "");
+        audit_change(&w, "load: firewall.conf damaged, %lu problem(s); failed safe%s; %lu "
+                     "block rule(s) given back from the last good copy%s",
+                     (unsigned long)file->problems, file->forced ? " (forced)" : "",
+                     (unsigned long)restored,
+                     good_damaged ? " (it is damaged too)" : good_err < 0 ? " (none)" : "");
     }
     kfree(file);
     if (!now_enabled)
@@ -2005,12 +2406,29 @@ static int store_save(void)
     conf->ping = fw.ping;
     conf->strict = fw.strict;
     uint64_t generation = fw.generation;
+    bool keep_good = fw.keep_good;
     spin_unlock_irqrestore(&fw_lock, flags);
+    /* The caps after the generation was read: a cap set from here on
+     * changes the generation (firewall_app_cap), so the file is written
+     * again rather than marked saved without it. */
+    conf->cap_count = netlog_caps_get(conf->caps, NETLOG_CAPS_MAX);
+    /* The guard's settings likewise (firewall_guard_set changes the
+     * generation in the same step). */
+    struct fwguard_config guard;
+    fwguard_config_get(&guard);
+    conf->guard = guard.on;
+    conf->guard_allow_count = guard.allow_count;
+    memcpy(conf->guard_allow, guard.allow, sizeof conf->guard_allow);
 
     struct cred saved = cred_begin_system_work();
     int err = store_folder_ready() ? 0 : -ENOENT;
     if (err == 0)
         err = firewall_store_write(FIREWALL_STORE_PATH, conf);
+    /* K419: then the last good copy, the same text and as safely - only
+     * ever from the rules in memory (root's), never from a damaged file.
+     * If it can't be written, the save is tried again whole. */
+    if (err == 0 && !keep_good)
+        err = firewall_store_write(FIREWALL_GOOD_PATH, conf);
     cred_end_system_work(saved);
     kfree(conf);
     if (err == 0) {
@@ -2022,10 +2440,26 @@ static int store_save(void)
     return err;
 }
 
-/* The firewall thread: loads the rules when /home is (newly) there,
- * saves them when they changed. Sleeps FIREWALL_RETRY_MS or until woken. */
+/*
+ * The firewall thread: loads the rules when /home is (newly) there, saves
+ * them when they changed. It sleeps until there is work (K425; before, it
+ * looked every FIREWALL_RETRY_MS, idle or not):
+ *   - a change to save, a file migrated: changed_locked kicks it;
+ *   - "/" mounted, /home moved (a disk mounted, unmounted, a folder bound
+ *     at /home): every such change calls block_changed, whose hook
+ *     (mounts_changed) kicks it;
+ *   - a load or save that failed (no root's home yet, a full or read-only
+ *     disk): it tries again after FIREWALL_RETRY_MS - work not done yet;
+ *   - a timed rule's end on a machine with no adapter (the net thread,
+ *     which ends them otherwise, has no tick then): its deadline.
+ * Otherwise it sleeps with no deadline at all.
+ */
 /* The thread is writing firewall.conf (firewall_test_settle). */
 static bool saving;
+/* The thread's wake-ups, and whether it sleeps now with no deadline
+ * (firewall_test_thread). Under fw_lock. */
+static uint64_t thread_wakes;
+static bool thread_idle;
 
 void firewall_test_settle(uint32_t timeout_ms)
 {
@@ -2039,12 +2473,40 @@ void firewall_test_settle(uint32_t timeout_ms)
     }
 }
 
+void firewall_test_reload(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.loaded = false;
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+void firewall_test_thread(uint64_t *wakes, bool *idle)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    *wakes = thread_wakes;
+    *idle = thread_idle;
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
+/* block_changed's hook: something was mounted, unmounted or bound - /home
+ * may have moved. Must not sleep (block.h); any context. */
+static void mounts_changed(void)
+{
+    uint64_t flags = spin_lock_irqsave(&fw_lock);
+    fw.kick = true;
+    wait_queue_wake_all(&fw_wake);
+    spin_unlock_irqrestore(&fw_lock, flags);
+}
+
 static int firewall_thread(void *unused)
 {
     (void)unused;
     char homes[FILE_PATH_MAX] = "", now_homes[FILE_PATH_MAX];
     bool warned = false;
     for (;;) {
+        bool retry = false;
         if (vfs_mounted_at("/") != NULL) {
             homes_where(now_homes, sizeof now_homes);
             uint64_t flags = spin_lock_irqsave(&fw_lock);
@@ -2080,15 +2542,28 @@ static int firewall_thread(void *unused)
                 if (!warned && err != -ENOENT)
                     klog_warn("Firewall: %s; will retry", why);
                 warned = true;
+                retry = true;
             }
         }
         /* Timed rules end on the net thread's deadline; this only catches
          * a machine without an adapter, where that thread has no tick. */
-        if (netdev_count() == 0)
-            (void)end_rules(firewall_now());
+        uint64_t deadline = retry ? timer_deadline_ms(FIREWALL_RETRY_MS) : WAIT_FOREVER;
+        if (netdev_count() == 0) {
+            uint64_t next_end = end_rules(firewall_now());
+            if (next_end != UINT64_MAX) {
+                uint64_t now = timer_uptime_ms(), at = to_uptime(next_end);
+                uint64_t until = timer_deadline_ms(at > now ? at - now : 0);
+                if (until < deadline)
+                    deadline = until;
+            }
+        }
         uint64_t flags = spin_lock_irqsave(&fw_lock);
-        if (!fw.kick)
-            wait_queue_wait(&fw_wake, &fw_lock, timer_deadline_ms(FIREWALL_RETRY_MS));
+        if (!fw.kick) {
+            thread_idle = deadline == WAIT_FOREVER;
+            wait_queue_wait_idle(&fw_wake, &fw_lock, deadline);
+            thread_idle = false;
+        }
+        thread_wakes++;
         fw.kick = false;
         spin_unlock_irqrestore(&fw_lock, flags);
     }
@@ -2097,6 +2572,10 @@ static int firewall_thread(void *unused)
 
 void firewall_init(void)
 {
+    /* Before the thread: a mount between the two would kick a thread not
+     * there yet - harmless, it looks once when it starts anyway. */
+    if (block_add_change_hook(mounts_changed) < 0)
+        panic("firewall_init: no room for its block change hook");
     struct thread *t = thread_create("firewall", firewall_thread, NULL);
     if (t == NULL) {
         /* Filtering still works (deny, no rules); they just can't be kept. */
@@ -2245,7 +2724,7 @@ int64_t firewall_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
     case NET_FW_CHECK:
         if ((a1 != FIREWALL_TCP && a1 != FIREWALL_UDP) || a2 == 0 || a2 > 65535)
             return -EINVAL;
-        return firewall_check((uint8_t)a1, (uint16_t)a2);
+        return firewall_check_caller((uint8_t)a1, (uint16_t)a2);   /* its own app's */
     case NET_FW_CLEAR: {
         if (!caller_is_root())
             return refuse_change("clear");

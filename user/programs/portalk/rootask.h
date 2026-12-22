@@ -16,9 +16,12 @@
  * full screen, and ignores presses outside it (desktop/portal.c, K484).
  * Only the person's own input counts here (KUI_SOURCE_PERSON; a password
  * field takes no agent's typing anyway): no program or agent presses OK.
- * Nothing can be typed in for ROOTASK_ARM_MS after it shows, so a root
- * password typed for another window (a Terminal's sudo) as the dialog
- * pops up never lands in it and submits.
+ * Nothing can be typed in for ROOTASK_ARM_MS after it is really in
+ * front of the person - its first frame on the screen, shown and the
+ * active window (kui_app_def.shown_msg, K486), however slow the machine -
+ * so a root password typed for another window (a Terminal's sudo) as
+ * the dialog pops up never lands in it and submits. Arming is once: the
+ * desktop keeps the dialog in front, so it isn't taken back.
  *
  * Like the other portal windows, the model knows nothing about the
  * kernel call or the window protocol: the job goes through
@@ -44,6 +47,7 @@ enum {
     ROOT_MSG_ARM,           /* the timer: ROOTASK_ARM_MS after it showed      */
     ROOT_MSG_KEYS,          /* keys no element took (kui_app_def.keys_msg):
                                Esc is Cancel, or Close when done            */
+    ROOT_MSG_SHOWN,         /* kui: the window is in front (1) or not (0)    */
 };
 
 #define ROOTASK_WIDTH      520      /* the window, in points                 */
@@ -75,6 +79,7 @@ struct rootask {
     char     output[ROOTASK_OUTPUT];    /* the job's output (its end)       */
     size_t   output_length;
     bool     armed;                     /* ROOT_MSG_ARM came: typing allowed */
+    int      arm_timer;                 /* its id while counting, else 0    */
     int      focus_tries;
     int      poll_timer;                /* its id while working, else 0     */
     /* The job (main.c's, or the selftest's). start: check root's password

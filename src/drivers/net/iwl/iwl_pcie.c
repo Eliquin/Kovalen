@@ -321,9 +321,15 @@ static void power_up(const struct pci_device *pci)
     }
 }
 
+/* Ours by the IDs alone (netdev.h: the names, K447). */
+bool iwl_claims(const struct pci_device *pci)
+{
+    return pci->vendor_id == 0x8086 && netdev_is_ax201(pci->device_id);
+}
+
 int iwl_probe(const struct pci_device *pci)
 {
-    if (pci->vendor_id != 0x8086 || !netdev_is_ax201(pci->device_id))
+    if (!iwl_claims(pci))
         return 0;
     const struct pci_bar *bar = &pci->bars[0];
     if (bar->is_io || bar->address == 0 || bar->size < IWL_BAR_MIN) {

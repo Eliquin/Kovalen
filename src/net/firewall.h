@@ -53,6 +53,13 @@
  *             root's allow rules about it ("agent NAME") and then its own
  *             network grants; nothing else - with rules or none, strict
  *             or not.
+ *             A change ends what it now refuses: a new block rule ends
+ *             the TCP connections it blocks; an app's list changing (an
+ *             allow rule about it added - its first makes a list -,
+ *             removed or ended) ends that app's TCP connections started
+ *             here that the list as it is now refuses (K420), judged as
+ *             at connect. Loopback, agents' connections and connected
+ *             UDP sockets are left to the next check.
  * "Matches" means: the rule holds in the profile now, has not ended, and
  * its protocol, ports, peer and subject fit (a rule about an app matches
  * only that app's socket - for what comes in, the listening socket's).
@@ -131,6 +138,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "abi/net.h"
+#include "net/netlog.h"
 
 #define FIREWALL_ICMP   NET_FW_PROTO_ICMP
 #define FIREWALL_TCP    NET_FW_PROTO_TCP
@@ -138,7 +146,11 @@
 
 /* Where the rules are kept, and the settings "domain" they belong to. */
 #define FIREWALL_STORE_PATH "/home/root/Settings/firewall.conf"
-#define FIREWALL_RETRY_MS   5000        /* how often the thread looks at /home */
+/* The last good copy (K419): the same text, written after every save of
+ * the file; read only when the file is damaged, to give back its block
+ * rules (firewall.c, FAILING SAFE). */
+#define FIREWALL_GOOD_PATH  "/home/root/Settings/firewall.conf.last-good"
+#define FIREWALL_RETRY_MS   5000        /* a failed load or save, tried again */
 #define FIREWALL_STORE_MAX  (64u * 1024)    /* firewall.conf is never bigger  */
 /* Audit records driven by packets (the header, AUDIT). */
 #define FIREWALL_AUDIT_MS     10000
@@ -203,11 +215,22 @@ bool firewall_agent_has_rules(const char *agent);
  * auditing - the outgoing check's core, for the tests and the benchmark. */
 bool firewall_outgoing_allowed(uint8_t protocol, uint32_t destination, uint16_t port,
                                const char *app);
+/* K420 review, for socket.c's connect: the rules' change count (any
+ * rule added, removed, ended or the profile changed bumps it), and the
+ * calling program's outgoing check made again without counting or
+ * auditing - a connect whose check raced a change of the rules judges
+ * itself again once the change scans can see it (sock_connect). */
+uint64_t firewall_generation(void);
+bool firewall_outgoing_still_allowed(uint8_t protocol, uint32_t destination, uint16_t port);
 /* Count a dropped packet and remember it in the drop list. */
 void firewall_dropped(uint8_t protocol, uint32_t source, uint16_t source_port,
                       uint32_t destination, uint16_t destination_port);
-/* NET_FW_CHECK: would anyone on the network reach `port`, now? */
-int  firewall_check(uint8_t protocol, uint16_t port);
+/* SOCKET_OPT_FIREWALL: would anyone on the network reach `port` of a
+ * socket of `app` (NULL or "": a system program's), now? Only the rules
+ * that hold for that app's socket count (K423). */
+int  firewall_check(uint8_t protocol, uint16_t port, const char *app);
+/* NET_FW_CHECK: the same for the calling program's own app. */
+int  firewall_check_caller(uint8_t protocol, uint16_t port);
 /* NET_FW_EXPLAIN: answer the question in `io` (abi/net.h). 0 or -EINVAL. */
 int  firewall_explain(struct net_fw_explain *io);
 
@@ -262,6 +285,12 @@ void firewall_test_network(const struct net_fw_network *n);
  * background, which a test measuring the whole system's memory must not
  * see half done. */
 void firewall_test_settle(uint32_t timeout_ms);
+/* Tests: read firewall.conf again, as at boot or when /home moves (the
+ * thread does it; firewall_test_settle waits for it). */
+void firewall_test_reload(void);
+/* Tests (K425): how often the firewall thread has woken since boot, and
+ * whether it sleeps now with no deadline (nothing to do until kicked). */
+void firewall_test_thread(uint64_t *wakes, bool *idle);
 /* Tests: are two sets of networks the same by identity (gateway MAC, and
  * the Wi-Fi name where both know it)? What "another network" means for
  * forgetting the guard's blocks. */
@@ -273,6 +302,27 @@ bool firewall_test_same_networks(const struct net_fw_network *a, size_t na,
  * An app's real identity is the one its process carries (apps_test.c
  * runs an installed app). */
 void firewall_test_app(const char *app);
+/* The last good copy's read at the next loads fails with `err` (K419
+ * review); 0: read as normal. */
+void firewall_test_good_read_error(int err);
+/* Tests: has the firewall looked at the adapters as they are now (nothing
+ * pending)? A test that blocks with the guard waits for it first: a
+ * network change seen later forgets the guard's blocks mid-test. */
+bool firewall_test_network_seen(void);
+
+/* NET_GUARD_SET (K413; fwguard.c's syscall asks): may the caller change
+ * the guard's settings? 0, or -EPERM - not root, or an agent's program
+ * (never, even as root) - audited. Then firewall_guard_set: the change
+ * (fwguard_change) and firewall.conf marked unsaved in one step under
+ * the firewall's lock, logged and audited; fwguard_change's results. */
+int firewall_guard_set_allowed(void);
+int firewall_guard_set(const struct net_guard_change *change);
+
+/* NET_APP_CAP (the caller checked root): netlog_app_cap, and firewall.conf
+ * marked unsaved in the same step under the firewall's lock, so the cap is
+ * kept across a restart (K412) and a load can't come between the two.
+ * netlog_app_cap's results. */
+int firewall_app_cap(const char *app, uint64_t bytes);
 
 /*
  * firewall.conf as text, and back (firewall_conf.c; exposed for the tests
@@ -280,10 +330,17 @@ void firewall_test_app(const char *app);
  */
 struct firewall_conf {
     bool enabled, ping, strict;
+    /* The scan and flood guard's switch and allow-list (version 5, K413;
+     * fwguard.h ROOT'S SETTINGS). An older file: on, none. */
+    bool guard;
+    size_t guard_allow_count;
+    struct net_guard_allow guard_allow[NET_GUARD_ALLOW_MAX];
     size_t count;                       /* rules                             */
     struct net_fw_rule2 rules[NET_FW_RULES2_MAX];
     size_t network_count;               /* Home networks                     */
     struct net_fw_network networks[NET_FW_NETWORKS_MAX];
+    size_t cap_count;                   /* each app's network cap (K412)     */
+    struct netlog_cap caps[NETLOG_CAPS_MAX];
 };
 /* format: the bytes wanted (>= size: cut off; always '\0'-terminated). Only
  * rules that may be saved (not timed, not temporary) - the caller's job. */
@@ -296,6 +353,8 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
  * (firewall_conf.c FAILING SAFE). */
 struct firewall_parse_info {
     bool migrated;
+    bool outdated;                      /* a whole version 2, 3 or 4 file:
+                                           written again in today's version */
     size_t rule_problems;
 };
 size_t firewall_parse(const char *text, size_t length, struct firewall_conf *conf,
@@ -313,8 +372,17 @@ struct firewall_saved {
                                            (fail safe)                       */
     bool forced;                        /* a damaged file said otherwise     */
     bool migrated;                      /* a G7 file                         */
+    bool outdated;                      /* a version 2, 3 or 4 file          */
     size_t problems;                    /* lines not understood              */
 };
+/* K419: add to `conf` every block rule of `good` (a whole, undamaged
+ * copy) that `conf` does not hold, while there is room; how many were
+ * added (*no_room: how many did not fit; may be NULL). Only BLOCK rules:
+ * the damaged file's allow rules, options and lists stay as failing safe
+ * left them - a block rule given back only closes more. */
+size_t firewall_restore_blocks(struct firewall_conf *conf, const struct firewall_conf *good,
+                               size_t *no_room);
+
 /* Read the rules from firewall.conf at `path` - what the firewall thread
  * loads at boot, and what the fault-injection tests check after every
  * cut (firewall_test.c): a save a crash left half done is finished or

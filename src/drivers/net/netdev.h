@@ -96,7 +96,8 @@ struct netdev {
     void    *driver_data;
 
     /* --- filled in by this layer --- */
-    uint32_t index;                     /* 0, 1, ...                          */
+    uint32_t index;                     /* 0, 1, ... (in the order registered) */
+    uint32_t number;                    /* N of ifname (NAMES, K447)          */
     char     ifname[8];                 /* "eth0"                             */
     bool     link_up, full_duplex;      /* netdev_set_link() changes these   */
     uint32_t speed_mbps;
@@ -136,10 +137,16 @@ void netdev_init(void);
  *                         some start was given up on and may register its
  *                         adapter later (netdev_register then starts the
  *                         thread)
- * NAMES: an adapter is named when it registers, in the order adapters
- * register ("eth0", then "eth1"). Started side by side, two adapters of
- * one kind (two cables, or two radios) are named in the order their
- * starts finish, which need not be their PCI order. */
+ * NAMES (K447): cables are "ethN", radios "wlanN", and N is the adapter's
+ * place, by PCI address (bus, slot, function), among the cards of its
+ * kind that a driver claims (netdev_claims: the driver's ID check, before
+ * any start) - not the order the starts finish, which changes from boot
+ * to boot now that adapters start side by side. So eth0 and eth1 keep
+ * their names across boots; a claimed card whose start failed keeps its
+ * number free rather than handing it to the next one (a failed card
+ * moving eth1 to eth0 would move its firewall profile and settings with
+ * it). An adapter that is not a claimed PCI card (none today; a test's)
+ * gets the first number past the claimed ones that is free. */
 bool netdev_is_adapter(const struct pci_device *pci);
 int  netdev_start_adapter(const struct pci_device *pci);
 void netdev_start_finish(bool all_finished);
@@ -254,11 +261,34 @@ const char *netdev_unsupported_name(size_t index);
 bool        netdev_wifi_present(void);
 
 /* Driver probes (e1000.c, rtl8168.c): 1 = an adapter of theirs, started;
- * 0 = not theirs; -1 = theirs, but it failed to start (logged). */
+ * 0 = not theirs; -1 = theirs, but it failed to start (logged). The
+ * claims functions are the probes' first step: is the card theirs, by
+ * its IDs alone (no register touched)? */
 struct pci_device;
 int e1000_probe(const struct pci_device *pci);
 int rtl8168_probe(const struct pci_device *pci);
 int iwl_probe(const struct pci_device *pci);       /* drivers/net/iwl/ (Wi-Fi) */
+bool e1000_claims(const struct pci_device *pci);
+bool rtl8168_claims(const struct pci_device *pci);
+bool iwl_claims(const struct pci_device *pci);
+
+/* NAMES (K447). A card some driver claims: its PCI address and its kind.
+ * netdev_claims: 0 not claimed, 1 a cable (eth), 2 a radio (wlan). */
+struct netdev_place {
+    uint8_t bus, slot, function;
+    bool    wireless;
+};
+int netdev_claims(const struct pci_device *pci);
+/* The N of ethN / wlanN for an adapter of kind `wireless` at `self`
+ * (NULL: not a claimed PCI card), given the claimed cards (any order) and
+ * the numbers adapters of that kind already have: `self`'s place by PCI
+ * address among the claimed cards of its kind - unless that number is
+ * taken (only a test can make it so), then, as for an adapter that is no
+ * claimed card, the first number from the count of claimed cards of its
+ * kind up that is free. Pure: netdev_register's rule, tested alone. */
+uint32_t netdev_pick_number(const struct netdev_place *claimed, size_t count,
+                            const struct netdev_place *self, bool wireless,
+                            const uint32_t *taken, size_t taken_count);
 
 /* Intel's Wi-Fi 6 AX201 family (CNVi): its PCI device ids. */
 bool netdev_is_ax201(uint16_t device_id);

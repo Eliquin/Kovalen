@@ -112,6 +112,24 @@ KTEST(an_unwritable_clear_id_word_still_wakes_its_joiner)
     KCHECK_EQ(log_lines_with(position, "threadtest", "clear-ID word"), 1);
 }
 
+/*
+ * K464: a clear-ID word in SHARED memory unmapped while the joiner sleeps
+ * on it. The joiner's futex is named by the memory object, not the
+ * address; the kernel remembers the object from THREAD_CREATE_EX and
+ * wakes it there too, so the joiner wakes at once instead of at its 5 s
+ * timeout (threadtest clearidshared checks the time). The word can't be
+ * written: one log line, as above.
+ */
+KTEST(a_clear_id_word_in_unmapped_shared_memory_still_wakes_its_joiner)
+{
+    uint64_t position = klog_stream_position();
+    const char *argv[] = { "threadtest", "clearidshared" };
+    struct cred user = CRED_USER;
+    KCHECK_EQ(run_as(argv, 2, &user), 0);
+    KCHECK_EQ(futex_waiters(), 0);
+    KCHECK_EQ(log_lines_with(position, "threadtest", "clear-ID word"), 1);
+}
+
 /* K363: more futexes at once than the futex table has buckets for
  * without sharing - every wake reaches only its own futex's sleepers and
  * returns how many it woke (threadtest futexmany has the details). */

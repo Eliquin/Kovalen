@@ -91,6 +91,17 @@ static struct wait_queue console_done = WAIT_QUEUE_INIT(console_done, "console d
 /* One SYS_SESSION operation at a time (they spawn and end programs). */
 static struct mutex session_mutex = MUTEX_INIT(session_mutex, "session");
 
+/*
+ * The login gate (K496): a login commits (logged_in set) and an account
+ * is deleted (with its home) under it, one at a time - so a delete never
+ * runs between a login's "the account exists" and its home, and "not
+ * logged in" stays true until the home is gone. Lock order: session_mutex
+ * (login_result_op), then this, then whatever account_delete and
+ * homes_retire take (the accounts store, the vault, homes_lock, file
+ * systems); none of those ever take this or session_mutex.
+ */
+static struct mutex login_gate = MUTEX_INIT(login_gate, "session logins");
+
 static bool unsaved_change(int err);        /* the forced change, below */
 
 struct cred session_cred(void)
@@ -263,6 +274,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
         return rootrun_sys_run(me, (struct login_root_run *)(void *)info);
+    if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
+        return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */
         return rootrun_sys_password(me, password, (const char *)(void *)info);
     if (op != LOGIN_TRY && op != LOGIN_CHANGE)
@@ -424,6 +437,12 @@ static bool console_forced_change(const char *name, const char *old_password)
                         : " (kept in memory only: no system disk)");
                 return true;
             }
+            if (err == -ENOTREADY) {
+                /* K470: no salt yet - nothing changed; try again. */
+                kprintf("Not yet: the random generator isn't ready. Type a little and "
+                        "choose it again.\n");
+                continue;
+            }
             kprintf("Can't save the new password: %s\n", error_name(err));
             if (unsaved_change(err)) {
                 kprintf("Logged in with the built-in password this time.\n");
@@ -436,17 +455,76 @@ static bool console_forced_change(const char *name, const char *old_password)
     return false;
 }
 
-/* Someone is logged in at the console now (state_lock not held). */
-static void console_logged_in(const char *name, struct cred who)
+/*
+ * Log `name` in (state_lock not held): the one place a login commits,
+ * for the console and the login screen. Under the login gate (K496), and
+ * only while the account still exists with the uid its password check
+ * gave: a delete that ran after that check (the account gone, or a new
+ * one made with its name) wins, and the login is refused (false). The
+ * uid is enough to tell a new account of the same name from the old
+ * one because accountk never gives a uid twice (K499: the accounts
+ * file keeps the next uid; it only grows). Root
+ * can't be deleted, and in the rescue console's recovery it may not be
+ * in the directory yet: not looked up.
+ */
+static bool login_commit(const char *name, struct cred who)
 {
-    uint64_t flags = spin_lock_irqsave(&state_lock);
-    logged_in = true;
-    logout_requested = false;
-    desktop_ready_once = false;
-    user_cred = who;
-    strlcpy(user_name, name, sizeof user_name);
-    strlcpy(last_name, name, sizeof last_name);
-    spin_unlock_irqrestore(&state_lock, flags);
+    mutex_lock(&login_gate);
+    struct account_entry a;
+    bool exists = strcmp(name, "root") == 0 ||
+                  (account_by_name(name, &a) && a.uid == who.uid && a.uid != UID_NOBODY);
+    if (exists) {
+        uint64_t flags = spin_lock_irqsave(&state_lock);
+        logged_in = true;
+        logout_requested = false;
+        desktop_ready_once = false;
+        user_cred = who;
+        strlcpy(user_name, name, sizeof user_name);
+        strlcpy(last_name, name, sizeof last_name);
+        spin_unlock_irqrestore(&state_lock, flags);
+    }
+    mutex_unlock(&login_gate);
+    if (!exists) {
+        klog_fail("Session: refused a login as '%s': the account was deleted (or made again) "
+                  "meanwhile", name);
+        security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
+                       "refused: the account was deleted after its password was checked");
+    }
+    return exists;
+}
+
+/* Tests: called inside a delete, between its check and account_delete,
+ * with the login gate held (K496's race made deterministic). */
+static void (*delete_test_hook)(const char *name);
+
+void session_test_delete_hook(void (*hook)(const char *name))
+{
+    __atomic_store_n(&delete_test_hook, hook, __ATOMIC_RELEASE);
+}
+
+int session_delete_account(const char *name, bool delete_home, char *kept, size_t size,
+                           int *home_error)
+{
+    if (size > 0)
+        kept[0] = '\0';
+    *home_error = 0;
+    mutex_lock(&login_gate);
+    char current[ACCOUNT_NAME_MAX];
+    int err = 0;
+    if (session_user(current, sizeof current, NULL) && strcmp(current, name) == 0) {
+        err = -EBUSY;
+    } else {
+        void (*hook)(const char *) = __atomic_load_n(&delete_test_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL)
+            hook(name);
+        err = account_delete(name);
+    }
+    if (err == 0) {
+        int home = homes_retire(name, delete_home, kept, size);
+        *home_error = home > 0 ? 0 : home;
+    }
+    mutex_unlock(&login_gate);
+    return err;
 }
 
 /*
@@ -563,8 +641,11 @@ static bool login_console(void)
             !console_forced_change(name, secret))
             err = -EACCES;
         secure_zero(secret, sizeof secret);
+        if (err == 0 && !login_commit(name, who)) {
+            kprintf("That account was deleted just now.\n\n");
+            continue;
+        }
         if (err == 0) {
-            console_logged_in(name, who);
             security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name,
                            "logged in at the console");
             return true;
@@ -584,6 +665,9 @@ static bool login_console(void)
         else if (err == -ENOKEY)
             kprintf("Your account has no key to the encrypted homes yet. Ask root to set "
                     "your password\nagain ('passwd %s').\n\n", name);
+        else if (err == -ENOTREADY)     /* K470: nothing was checked */
+            kprintf("Not yet: the random generator isn't ready. Type a little, then try "
+                    "again.\n\n");
         else
             kprintf("Wrong name or password.\n\n");
     }
@@ -1196,14 +1280,8 @@ static int64_t login_result_op(void)
         klog_info("Session: the login screen ended without a login");
         return 0;
     }
-    flags = spin_lock_irqsave(&state_lock);
-    logged_in = true;
-    logout_requested = false;
-    desktop_ready_once = false;
-    user_cred = who;
-    strlcpy(user_name, name, sizeof user_name);
-    strlcpy(last_name, name, sizeof last_name);
-    spin_unlock_irqrestore(&state_lock, flags);
+    if (!login_commit(name, who))
+        return 0;                       /* deleted meanwhile: no login (logged) */
     security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name, "logged in at the login screen");
     session_begin();
     return 1;
@@ -1359,6 +1437,11 @@ void session_test_login(const char *name, struct cred who)
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(user_home, "/", sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);
+}
+
+bool session_test_login_commit(const char *name, struct cred who)
+{
+    return login_commit(name, who);
 }
 
 void session_test_unstoppable(int64_t pid)

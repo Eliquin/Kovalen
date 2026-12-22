@@ -77,5 +77,11 @@
 /* Kovalen's own (no Linux equivalent): execution control (abi/security.h)
  * refused to start a program kept in a place not trusted to hold programs. */
 #define EUNTRUSTED 140  /* programs may not run from this place             */
+/* Kovalen's own: the kernel's random generator is not ready yet (a
+ * processor without a source Kovalen counts on, early in a boot: moving
+ * the mouse and typing make it ready). What needs fresh random bytes - a
+ * new password's salt, the waits' key - answers this instead of failing
+ * (K470); the same request a moment later can pass. */
+#define ENOTREADY 141   /* not yet: the random generator isn't ready        */
 
 #endif

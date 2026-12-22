@@ -113,6 +113,21 @@ bool session_rescue_active(void);
 /* Who is logged in: false if nobody is. `name` (may be NULL) gets the
  * name, `out` (may be NULL) the credentials. */
 bool session_user(char *name, size_t size, struct cred *out);
+/*
+ * Delete an account and retire its home (K496): root's `users delete`
+ * and SYS_ACCOUNT's ACCOUNT_DELETE. "Not the person logged in", the
+ * delete and the home's retirement happen under the session's login
+ * gate, which every login also takes to commit (and which then checks
+ * the account still exists with the uid the password check gave). So a
+ * login can't slip in between the check and the home's deletion, and a
+ * login whose password was checked before the delete can't commit
+ * after it. -EBUSY: the account is logged in now; otherwise
+ * account_delete's result. On 0, *home_error gets homes_retire's (0 or
+ * a negative error) and `kept` where the files were kept (or "").
+ */
+int session_delete_account(const char *name, bool delete_home, char *kept, size_t size,
+                           int *home_error);
+
 /* The session's desktop process, or 0. */
 int64_t session_desktop_pid(void);
 /* The credentials the session's programs get: the logged-in person's,
@@ -137,6 +152,14 @@ int64_t session_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_
  * forgotten again (session_test_forget). */
 void session_test_console_runner(int (*runner)(uint32_t mode, const char *message));
 void session_test_login(const char *name, struct cred who);
+/* Tests only: log `name` in through the real commit (the login gate and
+ * the account check, K496), without a password check or a home: true if
+ * it was committed. */
+bool session_test_login_commit(const char *name, struct cred who);
+/* Tests only: `hook` runs inside session_delete_account, after its "not
+ * logged in" check and before the delete, with the login gate held
+ * (NULL: none). */
+void session_test_delete_hook(void (*hook)(const char *name));
 void session_test_forget(void);
 /* Tests only: the logout counts process `pid` as one of the person's
  * programs still running but never tells it to end - a program that does

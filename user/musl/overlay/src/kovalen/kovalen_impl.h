@@ -187,6 +187,7 @@ hidden long __kv_pause(void);
 
 /* poll.c */
 hidden long __kv_poll(void *fds, long n, long timeout_ms);
+hidden long __kv_poll_mask(void *fds, long n, long timeout_ms, const uint64_t *mask);
 hidden long __kv_ppoll(void *fds, long n, const void *ts, const void *mask, long size);
 hidden long __kv_pselect(long n, void *r, void *w, void *e, const void *ts, long tv_us,
                          const void *mask_arg);
@@ -212,6 +213,13 @@ hidden long __kv_timer_create(long clock, void *sev, int *id);
 hidden long __kv_timer_settime(long id, long flags, const void *value, void *old);
 hidden long __kv_timer_gettime(long id, void *value);
 hidden long __kv_timer_getoverrun(long id);
+/* A timer's signal taken: fills siginfo's timer part (K241); -1 if
+ * `value` names no live timer. */
+hidden int __kv_timer_taken(int sig, unsigned long long value, void *siginfo);
+/* `sig` thrown away or taken without a timer's value: no timer waits on it. */
+hidden void __kv_timer_signal_dropped(int sig);
+/* signal.c: whether `sig` sent now would be thrown away (ignored). */
+hidden int __kv_signal_discarded(int sig);
 hidden long __kv_timer_delete(long id);
 
 /* time.c: nanoseconds on the monotonic clock. */
@@ -222,11 +230,25 @@ hidden void __kv_obj_ref(int obj);
 hidden void __kv_obj_unref(int obj);
 hidden long __kv_obj_read(int obj, void *buffer, unsigned long size, unsigned fd_flags);
 hidden long __kv_obj_write(int obj, const void *data, unsigned long size, unsigned fd_flags);
-/* For poll: what obj is ready for now (POLL* bits of `events`), and a
- * handle to wait on for more (*handle, *wanted: HANDLE_READABLE...; -1
- * none). *slices: it can become ready with nothing to wait on (signalfd,
- * an epoll inside poll): look again every few milliseconds. */
-hidden short __kv_obj_poll(int obj, short events, int *handle, unsigned *wanted, int *slices);
+/* What one SYS_HANDLE_WAIT of poll.c waits on, gathered from every
+ * descriptor (K245): the handles (items[k] reports for pollfd slot[k],
+ * or slot -1: only a wake-up - an object to be looked at again), the
+ * signals whose arrival ends the wait (a signalfd's set: struct
+ * handle_wait_signals' watch), and whether something can only be looked
+ * at in slices (the console inside an epoll, more handles than one wait
+ * takes). */
+struct kv_wait_build {
+	struct handle_wait items[HANDLE_WAIT_MAX];
+	short slot[HANDLE_WAIT_MAX];
+	int count;
+	uint64_t watch;
+	int slices;
+};
+/* Add a wake-up only handle (no room: b->slices). */
+hidden void __kv_wait_wake(struct kv_wait_build *b, int handle, unsigned wanted);
+/* For poll: what obj is ready for now (POLL* bits of `events`); when not,
+ * what would tell that it may have become ready goes into `b`. */
+hidden short __kv_obj_poll(int obj, short events, struct kv_wait_build *b);
 /* events.c: the system calls. */
 hidden long __kv_eventfd2(unsigned long initial, long flags);
 hidden long __kv_timerfd_create(long clock, long flags);

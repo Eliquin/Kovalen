@@ -7,8 +7,13 @@
  * the question: which agent, what it wants in plain words, its reason
  * (marked as its own words: the agent wrote it, so it may say anything),
  * and for how long. The person allows or denies. Allow is not live for
- * the first ASKING_ARM_MS, so a click or Enter meant for something else
- * can't give an agent a right; closing the window denies. Only the
+ * the first ASKING_ARM_MS after the window is really in front of the
+ * person - its first frame on the screen, shown and the active window
+ * (kui_app_def.shown_msg, K486), not merely after portalk started - so a
+ * click or Enter meant for something else can't give an agent a right,
+ * however slow the machine. When the window stops being in front
+ * (another window activated, minimized), Allow goes dead again and the
+ * delay starts over when it is back. Closing the window denies. Only the
  * person's own input counts here: an action from an agent (kui's
  * KUI_SOURCE_AGENT, the accessibility actions) or the program is ignored,
  * so no agent can answer its own question through the window.
@@ -29,6 +34,7 @@ enum {
     ASK_MSG_DENY,           /* also the window's X and Esc                  */
     ASK_MSG_ARM,            /* the timer: Allow goes live                   */
     ASK_MSG_CLOSE,          /* after an answer that couldn't be given       */
+    ASK_MSG_SHOWN,          /* kui: the window is in front (1) or not (0)   */
     ASK_MSG_DURATION = 16,  /* ... + its index: a time (a radio's message
                                carries no index of its own)                 */
 };
@@ -49,6 +55,7 @@ struct asking {
     int      duration_count;
     int      duration;                  /* the chosen index               */
     bool     armed;                     /* Allow is live                  */
+    int      arm_timer;                 /* its id while counting, else 0  */
     bool     over;                      /* answered, or it couldn't be    */
     int64_t  result;                    /* the answer's (a grant id, 0)   */
     char     info[160];                 /* why it couldn't be, or ""      */

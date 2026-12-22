@@ -137,8 +137,10 @@ bool input_revoke_grab(void);
 
 /*
  * THE BARRIER (G8b). Taking the input back must stick: the program it
- * was taken from (its owner_pid) is BARRED - it and its children may not
- * grab again (proc/syscall_input.c refuses them) until the person hands
+ * was taken from (its owner_pid) is BARRED - it and everything it started
+ * may not grab again (proc/syscall_input.c refuses them, by the input
+ * family SYS_INPUT_OPEN marked, which outlives re-parenting: K437,
+ * process_input_family_mark) until the person hands
  * the foreground to something else (input_foreground_handed_over, called
  * by process_set_foreground and terminal_set_foreground). Meanwhile the
  * console's Ctrl+C always interrupts, even in a raw mode the barred

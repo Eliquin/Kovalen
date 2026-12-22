@@ -36,6 +36,7 @@
 #include "net/netaccess.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "security/agents.h"
 #include "proc/object.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -684,17 +685,36 @@ static int connect_tcp_start(struct sock *s, uint32_t address, uint16_t port)
     return err;
 }
 
+/* For the tests only (sock_test_connect_hook): run between the connect's
+ * firewall check and the connection's start, where a change of the rules
+ * would otherwise race it. NULL: nothing. */
+static void (*connect_checked_hook)(void);
+
+void sock_test_connect_hook(void (*hook)(void))
+{
+    __atomic_store_n(&connect_checked_hook, hook, __ATOMIC_RELEASE);
+}
+
 int sock_connect(struct sock *s, uint32_t address, uint16_t port)
 {
     if (address == 0 || port == 0 || address == IPV4_BROADCAST || (address >> 28) >= 0xE)
         return -EINVAL;
     /* THE FIREWALL, what goes out (firewall.h; G7b): checked once per
      * connection, here, never per packet. -EACCES: a block rule, or the
-     * app's outgoing rules, refused it (audited). */
+     * app's outgoing rules, refused it (audited). The rules' change
+     * count first: a change between this check and the socket being
+     * seen by the change scans (out_by, below) is caught there. */
+    uint64_t rules_seen = firewall_generation();
     int refused = firewall_outgoing(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
                                     address, port, true);
     if (refused < 0)
         return refused;
+    void (*hook)(void) = __atomic_load_n(&connect_checked_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL)
+        hook();
+    /* Who the check was for (K420: an app's list changing later judges
+     * the connection again; an agent's is judged by its own rules). */
+    uint8_t out_by = agent_current() != 0 ? SOCK_OUT_AGENT : SOCK_OUT_PROGRAM;
     /* TCP: the ISN key, from a READY generator - up to a second's wait,
      * once, before the lock (tcp_out.c). Non-blocking sockets wait too:
      * the wait can only come in the first moments after boot, and
@@ -711,7 +731,20 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
     } else if (s->type == SOCKET_DATAGRAM) {
         err = connect_udp(s, address, port);
     } else if ((err = connect_tcp_start(s, address, port)) == 0) {
-        if (s->nonblock) {
+        s->out_by = out_by;
+        /* K420 review: the rules changed since the check above. A change
+         * from now on finds this socket (out_by is set, under inet_lock)
+         * and ends it if its list refuses it; one before now did not, so
+         * judge it again here, as the scan would (no second audit: the
+         * scan doesn't audit either). fw_lock is a leaf under inet_lock,
+         * as in the scans. An agent's is left to its own rules, as there. */
+        if (out_by == SOCK_OUT_PROGRAM && firewall_generation() != rules_seen &&
+            !ip_is_local(address) &&
+            !firewall_outgoing_still_allowed(FIREWALL_TCP, address, port)) {
+            tcp_abort(s, -EACCES);
+            take_error(s);
+            err = -EACCES;
+        } else if (s->nonblock) {
             err = -EINPROGRESS;
         } else {
             uint64_t deadline = deadline_for(s->send_timeout);
@@ -1021,7 +1054,7 @@ int64_t sock_getopt(struct sock *s, uint32_t option)
          * the network could reach it (firewall.h). */
         value = !s->bound ? -ENOTCONN
               : firewall_check(s->type == SOCKET_STREAM ? FIREWALL_TCP : FIREWALL_UDP,
-                               s->local_port);
+                               s->local_port, s->log.app);     /* this socket's app (K423) */
         break;
     case SOCKET_OPT_FIREWALL_DROPS: value = s->firewall_drops; break;
     default:                      value = -EINVAL; break;
@@ -1282,6 +1315,29 @@ static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size,
     return result;
 }
 
+/* SOCKET_LIST's rule (K410), the connection log's (netlog_collect): root
+ * sees every account's sockets, anyone else only those its own account
+ * made - which other programs talk to whom is not another account's
+ * business. (An agent never gets here: SOCKET_LIST is outside an agent's
+ * calls, as NET_CONN_LOG is; security/agents.c.) */
+size_t sock_list_visible(struct socket_info *out, size_t max)
+{
+    struct cred me = cred_current();
+    bool root = cred_is_root(&me);
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (!root && s->uid != me.uid)
+            continue;
+        if (count < max)
+            sock_info(s, &out[count]);
+        count++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return count;
+}
+
 static int64_t sys_list(uint64_t out, uint64_t max)
 {
     if (max > SOCKETS_MAX)
@@ -1291,14 +1347,7 @@ static int64_t sys_list(uint64_t out, uint64_t max)
     struct socket_info *infos = max > 0 ? kmalloc(max * sizeof *infos) : NULL;
     if (max > 0 && infos == NULL)
         return -ENOMEM;
-    size_t count = 0;
-    uint64_t flags = spin_lock_irqsave(&inet_lock);
-    list_for_each(node, &sock_table) {
-        if (count < max)
-            sock_info(list_entry(node, struct sock, node), &infos[count]);
-        count++;
-    }
-    spin_unlock_irqrestore(&inet_lock, flags);
+    size_t count = sock_list_visible(infos, (size_t)max);
     int64_t result = (int64_t)count;
     size_t written = count < max ? count : (size_t)max;
     if (written > 0 && copy_to_user((void *)out, infos, written * sizeof *infos) < 0)

@@ -22,6 +22,7 @@
 #include "net/inet.h"
 #include "drivers/net/netdev.h"
 #include "net/netaccess.h"
+#include "net/netlog.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/random.h"
@@ -249,6 +250,8 @@ int vfs_read_whole(const char *path, size_t max, void **data, size_t *size)
 }
 struct filesystem *vfs_mounted_at(const char *path) { (void)path; return NULL; }
 bool homes_where(char *out, size_t size) { if (size) out[0] = '\0'; return false; }
+/* The firewall's thread is never started here: nobody is told of mounts. */
+int block_add_change_hook(void (*hook)(void)) { (void)hook; return 0; }
 
 /* ------------------------------------------------------- the adapter -- */
 
@@ -292,6 +295,12 @@ void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, u
                        const char *why)
 { (void)agent; (void)protocol; (void)destination; (void)port; (void)why; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
+/* Each app's network cap (netlog.c, kept in firewall.conf by firewall.c,
+ * K412): the fuzzer has no apps; firewall.c's calls only link. */
+int netlog_app_cap(const char *app, uint64_t bytes) { (void)app; (void)bytes; return 0; }
+size_t netlog_caps_get(struct netlog_cap *out, size_t max) { (void)out; (void)max; return 0; }
+size_t netlog_caps_replace(const struct netlog_cap *caps, size_t count)
+{ (void)caps; (void)count; return 0; }
 void netlog_socket_gone(struct sock *s) { (void)s; }
 void fuzz_receive(const uint8_t *frame, size_t length)
 {
@@ -476,6 +485,36 @@ bool fwguard_blocked(uint32_t address, uint64_t *until_ms, uint32_t *reason)
     return false;
 }
 int fwguard_unblock(uint32_t address) { (void)address; return -ENOENT; }
+/* K497: no connection is remembered as ended here, so no segment is a
+ * straggler - each reaches the stack's code as before. */
+void fwguard_tcp_ended(uint32_t local, uint16_t local_port, uint32_t peer, uint16_t peer_port)
+{
+    (void)local; (void)local_port; (void)peer; (void)peer_port;
+}
+bool fwguard_tcp_after_end(uint32_t source, uint16_t source_port, uint32_t destination,
+                           uint16_t port)
+{
+    (void)source; (void)source_port; (void)destination; (void)port;
+    return false;
+}
+/* K413: root's settings as a machine starts - on, no allow-list; a
+ * change is refused (the fuzzers make none). */
+void fwguard_config_get(struct fwguard_config *out)
+{
+    memset(out, 0, sizeof *out);
+    out->on = true;
+}
+size_t fwguard_config_replace(const struct fwguard_config *config)
+{
+    (void)config;
+    return 0;
+}
+int fwguard_change(const struct net_guard_change *change, size_t *lifted)
+{
+    (void)change;
+    *lifted = 0;
+    return -EINVAL;
+}
 int64_t fwguard_syscall(uint64_t op, uint64_t a1, uint64_t a2)
 {
     (void)op; (void)a1; (void)a2;

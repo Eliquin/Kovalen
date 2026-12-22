@@ -81,7 +81,8 @@ enum syscall_number {
     /* INPUT_OPEN: -EBUSY if taken; -EPERM if not the foreground program,
      * or barred: the person took the input back from it (or a program it
      * descends from) with Ctrl+Alt+Backspace, until they hand the
-     * foreground over (INPUT_CONFIG_GET_OWNER's barred_pid says which). */
+     * foreground over (INPUT_CONFIG_GET_OWNER's barred_pid says which;
+     * INPUT_CONFIG_EXPLAIN says which rule refused, in words). */
     SYS_INPUT_OPEN    = 37, /* (unsigned flags = 0)                        -> handle (READ); -EBUSY if taken */
     SYS_INPUT_READ    = 38, /* (int handle, struct input_event *out, size_t max, uint64_t timeout_ms) -> count (0 = timeout) */
     SYS_INPUT_STATE   = 39, /* (struct input_state *out)                   -> 0 */
@@ -96,7 +97,8 @@ enum syscall_number {
      * event, the other end of a port going away... (struct handle_wait
      * below). A server like the desktop uses it to listen to the keyboard
      * and to all its programs at once. */
-    SYS_HANDLE_WAIT     = 43, /* (struct handle_wait *items, size_t count, uint64_t timeout_ms) -> ready items (0 = timeout) */
+    SYS_HANDLE_WAIT     = 43, /* (struct handle_wait *items, size_t count, uint64_t timeout_ms,
+                               *  struct handle_wait_signals *signals or 0) -> ready items (0 = timeout) */
     /* Switch the computer off or restart it, after stopping every program
      * and writing all data to the disks. Only the foreground program. */
     SYS_POWER           = 44, /* (unsigned action = POWER_*)               -> 0 (then everything stops) */
@@ -303,7 +305,8 @@ enum syscall_number {
 #define LOGIN_ROOT_RUN 9u              /* (NULL, NULL, struct login_root_run *)
                                          * the system's root dialog only
                                          * (/bin/portalk from the boot image,
-                                         * started by the session's desktop,
+                                         * started by the session's desktop
+                                         * and named by it, LOGIN_ROOT_DIALOG;
                                          * not an agent): with root's
                                          * password, start one program of
                                          * the kernel's short list as root
@@ -322,6 +325,16 @@ enum syscall_number {
                                          * is not acceptable (shorter than
                                          * LOGIN_NEW_PASSWORD_MIN, or the
                                          * built-in one)                  */
+#define LOGIN_ROOT_DIALOG 11u           /* (NULL, NULL, pid) the session's
+                                         * desktop only (K488): the
+                                         * /bin/portalk it just started for
+                                         * a root dialog is the one
+                                         * LOGIN_ROOT_RUN takes, until a
+                                         * job starts or another is named
+                                         * (0: none). -EPERM not the
+                                         * desktop, -ESRCH no such process,
+                                         * -EINVAL not its portalk as the
+                                         * person                          */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_READY_FIRST 1
@@ -583,6 +596,40 @@ struct handle_wait {
 #define HANDLE_INVALID      (1u << 2)   /* not an open handle */
 #define HANDLE_WRITABLE     (1u << 3)   /* sockets, pipes: writing won't wait */
 #define HANDLE_WAIT_MAX     128         /* entries per call */
+
+/*
+ * SYS_HANDLE_WAIT's 4th argument (K239, K245): 0, or signals for the
+ * wait - what a C library's ppoll, pselect, epoll_pwait and signalfd
+ * need. (Before, the 4th argument was not looked at; every wrapper of
+ * the call passes 0 there.)
+ *
+ *   HANDLE_WAIT_SET_MASK in `flags`: the thread's signal mask is `mask`
+ *       for the wait, set in the same step as the wait begins, so a
+ *       signal it unblocks can't slip in between (ppoll's atomic swap;
+ *       SIGKILL is never blocked). When the call returns, the old mask is
+ *       back - except on -EINTR: the signal that ended the wait is
+ *       delivered under `mask`, and the old mask is back once its
+ *       handler returns (as SIGNAL_SUSPEND).
+ *   `watch`: signals whose arrival ends the wait even while they are
+ *       blocked - a signal of the set pending for the thread or its
+ *       program counts as something ready. It is not taken (SIGNAL_WAIT
+ *       or a later unblock does that). On return, `pending` says which
+ *       watched signals are pending (it is written on every return but
+ *       an error); the call then returns the ready entries, possibly 0.
+ *
+ * With signals given, `count` may be 0 (`items` then unused): a wait for
+ * a watched signal, a delivered one or the timeout. -EINVAL: unknown
+ * flags or reserved not 0; -EFAULT: the struct can't be read or written.
+ */
+struct handle_wait_signals {
+    uint64_t mask;          /* the mask during the wait (HANDLE_WAIT_SET_MASK) */
+    uint64_t watch;         /* signals that end the wait, even blocked         */
+    uint64_t pending;       /* out: of `watch`, those pending at the return    */
+    uint32_t flags;         /* HANDLE_WAIT_SET_MASK                            */
+    uint32_t reserved;      /* must be 0                                       */
+};
+_Static_assert(sizeof(struct handle_wait_signals) == 32, "struct handle_wait_signals is ABI");
+#define HANDLE_WAIT_SET_MASK (1u << 0)
 
 /* SYS_POWER actions. */
 #define POWER_OFF           1

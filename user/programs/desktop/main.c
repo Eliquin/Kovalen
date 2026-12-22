@@ -1105,7 +1105,10 @@ static int start_up(void)
     desktop.input = input_open();
     if (desktop.input < 0) {
         gfx_display_close(&desktop.display);
-        printf("desktop: can't open the keyboard and mouse: %s\n", error_name(desktop.input));
+        struct input_explain why;
+        const char *text = input_refusal(INPUT_EXPLAIN_OPEN, desktop.input, &why);
+        printf("desktop: can't open the keyboard and mouse: %s%s%s\n",
+               error_name(desktop.input), text != NULL ? " - " : "", text != NULL ? text : "");
         return desktop.input;
     }
     desktop.width = desktop.display.frame.width;
@@ -1267,6 +1270,7 @@ int main(int argc, char **argv)
             apps_reap();
             portal_reap();
             portal_agents();
+            portal_stop_key();
             next_reap = desktop.now + REAP_MS;
         }
         /* The root dialog holds the screen while it is up (K484): each

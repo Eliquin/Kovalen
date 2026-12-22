@@ -10,7 +10,8 @@
  * the foreground - which a command typed at kosh is - and nobody while
  * the secure screen or a lock has the keyboard. Like the kernel shell's
  * `keymap`, it is not remembered at the next login: Settings > Keyboard
- * is (it also writes the desktop's settings).
+ * is (it also writes the desktop's settings). A refusal prints the
+ * kernel's reason (INPUT_CONFIG_EXPLAIN, K436).
  */
 #include "command.h"
 #include "keyboard_layouts.h"
@@ -79,13 +80,15 @@ static int choose(const char *name)
         return 0;
     }
     int err = input_set_layout(keyboard_layouts[i].name);
-    if (err == -EPERM) {
-        command_error(&c, err, "only root or the program in the foreground of the person "
-                               "logged in may switch the layout");
-        return 1;
-    }
-    if (err == -EBUSY) {
-        command_error(&c, err, "the secure screen or a locked session has the keyboard");
+    if (err == -EPERM || err == -EBUSY) {
+        /* The kernel's own words for the rule that refused (K436). */
+        struct input_explain why;
+        const char *text = input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why);
+        command_error(&c, err, "can't switch the layout: %s",
+                      text != NULL ? text : err == -EBUSY
+                          ? "the secure screen or a locked session has the keyboard"
+                          : "only root or the program in the foreground of the person "
+                            "logged in may switch the layout");
         return 1;
     }
     if (err < 0) {

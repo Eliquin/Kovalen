@@ -492,9 +492,9 @@ static int exfat_fsck_count(struct ktest_volume *v, bool repair, struct ktest_fs
     out->problems = out->left = exfat_fsck_problems(&r);
     ksnprintf(out->what, sizeof out->what,
               "%u bad checksums, %u bad sizes, %u bad chains, %u cross-links, %u lost, "
-              "%u used but free, %u stray, %u not understood%s%s",
+              "%u used but free, %u stray, %u twice, %u not understood%s%s",
               r.bad_checksums, r.bad_sizes, r.bad_chains, r.cross_links, r.lost_clusters,
-              r.used_but_free, r.stray_entries, r.not_understood,
+              r.used_but_free, r.stray_entries, r.duplicate_sets, r.not_understood,
               r.percent_wrong ? ", PercentInUse wrong" : "", r.marked_dirty ? ", dirty" : "");
     if (repair && (out->problems > 0 || r.marked_dirty)) {
         out->repaired = true;

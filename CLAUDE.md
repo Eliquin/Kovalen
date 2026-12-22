@@ -310,6 +310,21 @@ In short:
   Legion yet. Open: K491 (image/recover: the owner decides), K492, K494,
   K495, K496. Next: G8d stage 5 (the kernel shell cut down to the
   rescue console).
+- **Helium-836** (22 December 2026, merged to `Development` from
+  wip/debt-batch2): 35 debt items in three batches, each reviewed by a
+  fresh security agent and its findings fixed with tests: K403, K404
+  (owner: keep the safe mode), K405, K410, K412, K413, K417, K419-K421,
+  K423, K425-K427, K431, K434-K437, K444, K447, K458, K464, K468, K470,
+  K485, K486, K488, K494-K497, K499, K500, K509, K320; in part K239,
+  K241, K245, K246, K462. Tests on 09c1a02: plain kernel 1437/1437,
+  IOMMU 594/595 (the FAT32 tree-delete timing: fixed in d0d193a, 5/5
+  and the FAT tests 55/55), no-AML 228/228, host checks, Secure Boot,
+  boot policy 18/18, boot stages 13/13 after a stale K447 expectation
+  was fixed, every end-to-end test, all quick fuzzers; the owner asked
+  to rerun only what failed. Apps in Kovalen-apps need a rebuild
+  (kui_app_def grew, K486). Not on the Legion yet. Open: K498 (owner
+  decides), K501, K502, K508, K510, K511, K521; K491 and K465 wait for
+  the owner. Next: the batch on wip/debt-net5c, -sec5c, -kern5c.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

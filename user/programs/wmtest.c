@@ -32,6 +32,9 @@
  *                   (src/proc/desktop_chooser_test.c): Open, Save and
  *                   commit, Save and drop, Cancel, a portal that dies
  *                   mid-save
+ *   wmtest choose-gone   one Save, then nothing: the kernel test presses
+ *                   Save and kills this program at once (K485: no
+ *                   temporary file may be left behind)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -45,6 +48,7 @@
 #include "wm/wm.h"
 #include "gfx/gfx.h"
 #include "system_prefs.h"
+#include "security.h"
 
 #define READY_FILE   "/tmp/wmtest.ready"
 #define ANSWER_MS    3000       /* the desktop answers within this     */
@@ -2018,6 +2022,10 @@ static int root_mode(const char *action_text, const char *argument, bool option)
         action_text[1] != '\0')
         return 2;
     unsigned action = (unsigned)(action_text[0] - '0');
+    /* K488: only the session's desktop names the root dialog's portalk;
+     * a program of the person's can't name itself (or anyone). */
+    CHECK(login_root_dialog(getpid()) == -EPERM);
+    CHECK(login_root_dialog(0) == -EPERM);
     struct wm_window *w = plain_window("wmtest root", 320, 200);
     if (w == NULL)
         return 1;
@@ -2083,6 +2091,26 @@ static int root_mode(const char *action_text, const char *argument, bool option)
     if (failures > 0)
         return 1;
     return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 : 12;
+}
+
+/* `wmtest choose-gone` (K485): ask for one Save in CHOOSE_GONE_DIR, tell
+ * the kernel test, and wait to be killed - the program going while its
+ * chooser is still asking, maybe just as the person pressed Save. */
+#define CHOOSE_GONE_DIR   "/tmp/wmtest-gone"
+#define CHOOSE_GONE_STEP  "/tmp/wmtest-gone.step"
+
+static int choose_gone_mode(void)
+{
+    (void)dir_create(CHOOSE_GONE_DIR);
+    struct wm_window *w = plain_window("wmtest gone", 320, 200);
+    if (w == NULL)
+        return 1;
+    CHECK(wm_choose(w, 1, WM_CHOOSE_SAVE, CHOOSE_GONE_DIR, "g.txt", "txt") == 0);
+    write_file(CHOOSE_GONE_STEP, "");
+    struct wm_event e;
+    (void)wait_for(WM_EVENT_CHOSEN, &e, 60000);     /* killed long before */
+    wm_window_close(w);
+    return 3;
 }
 
 static int choose_mode(void)
@@ -2226,6 +2254,8 @@ int main(int argc, char **argv)
         r = choose_raw_mode();
     else if (argc == 2 && strcmp(argv[1], "choose") == 0)
         r = choose_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose-gone") == 0)
+        r = choose_gone_mode();
     else if ((argc == 4 || (argc == 5 && strcmp(argv[4], "delete") == 0)) &&
              strcmp(argv[1], "root") == 0)
         return root_mode(argv[2], argv[3], argc == 5);
@@ -2234,7 +2264,8 @@ int main(int argc, char **argv)
     else {
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
-               "              dnd-target | dnd-source | dnd-raw | choose-raw | choose]\n"
+               "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
+               "              choose-gone]\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;

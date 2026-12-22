@@ -2046,12 +2046,18 @@ static int write_barrier(struct volume *v)
  *      in ONE sector write when they lie in one sector - every set
  *      Kovalen makes does (dir_find_room) - then a barrier. That write is
  *      the moment the name changes; a torn set can't happen.
- *      A set made elsewhere may have them in two sectors: then a new set
- *      with the name and the new data goes elsewhere in the folder (in
- *      one sector: dir_find_room), barrier, and the old set is deleted,
- *      barrier. A cut between the two leaves the name twice in the
- *      folder, once with each file, both whole; the first one is what
- *      opens (PLAN.md K320);
+ *      A set made elsewhere may have them in two sectors (K320): then it
+ *      is first MOVED, unchanged, to where its head fits one sector -
+ *      an exact copy written elsewhere in the folder (dir_find_room),
+ *      barrier, the original deleted, barrier - and the copy's head is
+ *      rewritten as above. A cut between the copy and the delete leaves
+ *      the same set twice: the same name and the same old data, byte for
+ *      byte, so either opens the old file whole. The volume is marked
+ *      dirty (mounted read-only until checked), and `disk check`
+ *      (fsck_dir) drops the second copy without touching the clusters;
+ *      a cut anywhere else leaves one set, old or new. Before K320 the
+ *      new data went into the copy, and a cut left two DIFFERENT files
+ *      under one name, which no check could tell apart;
  *   3. the old file's clusters freed.
  */
 static int exfat_replace(struct filesystem *fs, const char *from, const char *to)
@@ -2111,17 +2117,35 @@ static int exfat_replace(struct filesystem *fs, const char *from, const char *to
     stream[1] = from_stream[1];             /* NoFatChain */
     memcpy(stream + 8, from_stream + 8, 8); /* ValidDataLength */
     memcpy(stream + 20, from_stream + 20, 12); /* first cluster, DataLength */
-    if (set_head_in_one_sector(target->index)) {
-        put16(set + 2, set_checksum(set, target->entries));
-        err = extent_write(v, &target->parent, target->index * ENTRY_SIZE, set,
-                           2 * ENTRY_SIZE);
-    } else {
+    if (!set_head_in_one_sector(target->index)) {
+        /* Moved first, unchanged (above): the copy is `target` from
+         * here on. Its clusters stay the old file's throughout. */
         exfat_replace_moves++;
-        err = set_insert(v, parent, set, target->entries, NULL);
+        struct node *moved = kmalloc(sizeof *moved);
+        uint8_t *same = kmalloc(SET_MAX * ENTRY_SIZE);
+        err = moved && same ? 0 : -ENOMEM;
+        if (err == 0) {
+            memcpy(same, target->set, (size_t)target->entries * ENTRY_SIZE);
+            err = set_insert(v, parent, same, target->entries, moved);
+        }
         if (err == 0)
             err = write_barrier(v);
         if (err == 0)
             err = set_delete(v, target);
+        if (err == 0)
+            err = write_barrier(v);
+        if (err == 0) {
+            KASSERT(set_head_in_one_sector(moved->index));
+            target->parent = moved->parent;
+            target->index = moved->index;
+        }
+        kfree(same);
+        kfree(moved);
+    }
+    if (err == 0) {
+        put16(set + 2, set_checksum(set, target->entries));
+        err = extent_write(v, &target->parent, target->index * ENTRY_SIZE, set,
+                           2 * ENTRY_SIZE);
     }
     if (err == 0)
         err = write_barrier(v);
@@ -2686,6 +2710,110 @@ static void fsck_child_path(struct fsck *f, size_t base, const uint16_t *name, s
         strlcpy(f->path + sizeof f->path - 4, "...", 4);
 }
 
+/*
+ * K320: the sets of one folder met so far, to find a set that is there
+ * twice, byte for byte - what a replace of a set split across two
+ * sectors leaves when the power goes between writing its copy and
+ * deleting the original (exfat_replace). Keyed by the set's name hash and
+ * checksum (equal for equal sets), so only true candidates are read back
+ * and compared; an open-addressed table that grows with the sets really
+ * met (not from the folder's size, which a hostile disk chooses).
+ *
+ * Bounded against a hostile disk (review of K320): at most
+ * SET_TABLE_MAX_SETS sets per folder are remembered (256 KiB of table;
+ * the walk then goes on without looking for twins, and says so), and at
+ * most SET_TABLE_MAX_PROBES earlier sets with the same key are read back
+ * for one set (the key is 32 bits a disk can choose; a real twin is the
+ * first candidate). Missing a twin costs only a repair not made.
+ */
+#define SET_TABLE_FIRST       64u
+#define SET_TABLE_MAX_SETS    16384u
+#define SET_TABLE_MAX_PROBES  8u
+
+struct set_table {
+    uint64_t *slots;                    /* key << 32 | entry index + 1; 0: free */
+    uint64_t  mask;
+    uint64_t  used;
+    bool      full;                     /* SET_TABLE_MAX_SETS reached         */
+};
+
+static uint64_t set_slot(const struct set_table *t, uint32_t key)
+{
+    return (key * 0x9E3779B1u) & t->mask;
+}
+
+static int set_table_make(struct set_table *t)
+{
+    t->slots = kzalloc(SET_TABLE_FIRST * sizeof *t->slots);
+    t->mask = SET_TABLE_FIRST - 1;
+    t->used = 0;
+    t->full = false;
+    return t->slots != NULL ? 0 : -ENOMEM;
+}
+
+/* Twice the size, at most half full after: 0 or -ENOMEM (then unchanged). */
+static int set_table_grow(struct set_table *t)
+{
+    uint64_t size = (t->mask + 1) * 2;
+    uint64_t *slots = kzalloc(size * sizeof *slots);
+    if (slots == NULL)
+        return -ENOMEM;
+    struct set_table bigger = { slots, size - 1, t->used, false };
+    for (uint64_t i = 0; i <= t->mask; i++) {
+        if (t->slots[i] == 0)
+            continue;
+        uint64_t j = set_slot(&bigger, (uint32_t)(t->slots[i] >> 32));
+        while (slots[j] != 0)
+            j = (j + 1) & bigger.mask;
+        slots[j] = t->slots[i];
+    }
+    kfree(t->slots);
+    *t = bigger;
+    return 0;
+}
+
+/*
+ * Is the set at entry `index` of `dir` (`set`, `entries` long) the same,
+ * byte for byte, as one met before in this folder? 1 yes, 0 no (then it
+ * is noted, while there is room), or an error. `other`: room for a set.
+ */
+static int set_table_seen(struct volume *v, struct set_table *t, struct node *dir,
+                          uint64_t index, const uint8_t *set, uint8_t entries, uint8_t *other)
+{
+    uint32_t key = (uint32_t)get16(set + ENTRY_SIZE + 4) << 16 | get16(set + 2);
+    uint64_t i = set_slot(t, key);
+    unsigned compared = 0;
+    for (; t->slots[i] != 0; i = (i + 1) & t->mask) {
+        if ((uint32_t)(t->slots[i] >> 32) != key || compared >= SET_TABLE_MAX_PROBES)
+            continue;
+        compared++;
+        uint64_t earlier = (t->slots[i] & 0xffffffffu) - 1;
+        uint64_t bytes = (uint64_t)entries * ENTRY_SIZE;
+        long got = node_read(v, dir, earlier * ENTRY_SIZE, other, bytes);
+        if (got < 0)
+            return (int)got;
+        if ((uint64_t)got == bytes && memcmp(other, set, bytes) == 0)
+            return 1;
+    }
+    if (t->full)
+        return 0;
+    if (t->used >= SET_TABLE_MAX_SETS) {
+        t->full = true;
+        return 0;
+    }
+    if (2 * (t->used + 1) > t->mask + 1) {
+        int err = set_table_grow(t);
+        if (err < 0)
+            return err;
+        for (i = set_slot(t, key); t->slots[i] != 0; i = (i + 1) & t->mask)
+            ;
+    }
+    /* (Never full: grown before it is half full.) */
+    t->slots[i] = (uint64_t)key << 32 | (index + 1);
+    t->used++;
+    return 0;
+}
+
 static int fsck_dir(struct fsck *f, struct node *dir, int depth)
 {
     struct volume *v = f->v;
@@ -2696,9 +2824,11 @@ static int fsck_dir(struct fsck *f, struct node *dir, int depth)
         return 0;
     }
     uint8_t *set = kmalloc(SET_MAX * ENTRY_SIZE);
+    uint8_t *other = kmalloc(SET_MAX * ENTRY_SIZE);
     struct node *child = kmalloc(sizeof *child);
     uint16_t *name = kmalloc(NAME_UNITS_MAX * sizeof *name);
-    int err = set && child && name ? 0 : -ENOMEM;
+    struct set_table seen = { NULL, 0, 0, false };
+    int err = set && other && child && name ? set_table_make(&seen) : -ENOMEM;
     size_t base = strlen(f->path);
     for (uint64_t at = 0; err == 0 && at < dir->size; at += ENTRY_SIZE) {
         f->path[base] = '\0';
@@ -2751,6 +2881,32 @@ static int fsck_dir(struct fsck *f, struct node *dir, int depth)
             continue;
         }
         fsck_child_path(f, base, name, units);
+        /* The same set again (K320): the second copy is dropped - its
+         * entries marked unused, its clusters left alone (they are the
+         * first copy's, walked with it). */
+        int twice = set_table_seen(v, &seen, dir, at / ENTRY_SIZE, set, (uint8_t)(1 + secondary),
+                                   other);
+        if (twice < 0) {
+            err = twice;
+            break;
+        }
+        if (twice) {
+            r->duplicate_sets++;
+            if (f->repair) {
+                for (uint8_t i = 0; i <= secondary; i++)
+                    set[i * ENTRY_SIZE] &= (uint8_t)~ENTRY_IN_USE;
+                err = extent_write(v, &dir->data, at, set, (1u + secondary) * ENTRY_SIZE);
+                if (err < 0)
+                    break;
+                r->repaired++;
+                fsck_say(f, "%s: was in the folder twice (the same file); one dropped", f->path);
+            } else {
+                fsck_say(f, "%s: is in the folder twice (the same file, a replace cut off)",
+                         f->path);
+            }
+            at += (uint64_t)secondary * ENTRY_SIZE;
+            continue;
+        }
         const uint8_t *stream = set + ENTRY_SIZE;
         bool bad_sum = set_checksum(set, 1u + secondary) != get16(set + 2);
         bool bad_size = get64(stream + 8) > get64(stream + 24);
@@ -2827,8 +2983,13 @@ static int fsck_dir(struct fsck *f, struct node *dir, int depth)
         at += (uint64_t)secondary * ENTRY_SIZE;
     }
     f->path[base] = '\0';
+    if (seen.full)
+        fsck_say(f, "%s: holds more than %u files; files there twice past that were not looked "
+                 "for", f->path[0] ? f->path : "/", SET_TABLE_MAX_SETS);
+    kfree(seen.slots);
     kfree(name);
     kfree(child);
+    kfree(other);
     kfree(set);
     return err;
 }
@@ -2952,7 +3113,7 @@ uint32_t exfat_fsck_problems(const struct exfat_fsck_report *r)
 {
     return r->bad_checksums + r->bad_sizes + r->bad_chains + r->cross_links +
            r->lost_clusters + r->used_but_free + r->stray_entries + r->not_understood +
-           (r->percent_wrong ? 1 : 0);
+           r->duplicate_sets + (r->percent_wrong ? 1 : 0);
 }
 
 int exfat_fsck(struct filesystem *fs, struct exfat_fsck_report *out, exfat_say_fn say,

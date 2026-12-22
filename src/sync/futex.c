@@ -69,6 +69,20 @@
  * bucket; a requeue counts its moves and those to another bucket. All on
  * the sleeping paths: a wake with nobody asleep pays nothing.
  *
+ * A COLLISION, EXACTLY (K458)
+ * G2c compared a newcomer with the bucket's first and last waiter only
+ * (a lower bound). Now each bucket also keeps a LEAD key - the key of
+ * some waiter in it - and how many of its waiters have it (lead_count),
+ * with the rule "lead_count > 0 whenever the bucket is not empty". Then a
+ * newcomer with key K lands beside another futex's waiter exactly when
+ * the bucket is not empty and either K is not the lead (a lead waiter is
+ * there) or more waiters are there than have the lead key: O(1), two
+ * compares. Leaving keeps the rule: when the lead's last waiter goes and
+ * others remain, the first remaining waiter's key becomes the lead and
+ * its waiters are counted (lead_elect, a walk of the bucket) - which
+ * happens only in a bucket that holds two futexes, the case the counter
+ * exists to find. A bucket of one futex (the usual) never walks.
+ *
  * BITSETS
  * Each sleeper has a 32-bit mask (all ones for FUTEX_WAIT); a wake with a
  * mask wakes only sleepers whose mask shares a bit with it (Linux's
@@ -112,6 +126,8 @@ struct futex_bucket {
     struct spinlock  lock;
     struct list_node waiters;
     uint32_t         length;    /* waiters in the list (lock): the counters */
+    uint32_t         lead_count;/* of them, with `lead` (see the top, K458) */
+    struct futex_key lead;      /* some waiter's key (lock); any when empty */
 } __attribute__((aligned(FUTEX_CACHE_LINE)));
 
 _Static_assert(sizeof(struct futex_bucket) == FUTEX_CACHE_LINE,
@@ -140,6 +156,7 @@ static struct futex_bucket *bucket_for(const struct futex_key *key)
                 buckets[i].lock = (struct spinlock)SPINLOCK_INIT("futex bucket");
                 list_init(&buckets[i].waiters);
                 buckets[i].length = 0;
+                buckets[i].lead_count = 0;
             }
             __atomic_store_n(&buckets_ready, true, __ATOMIC_RELEASE);
         }
@@ -187,23 +204,116 @@ static bool same_key(const struct futex_key *a, const struct futex_key *b)
 }
 
 /*
- * A waiter is about to join b (its lock held): count it, whether it lands
- * beside a waiter on another futex (a collision: they share the lock and
- * every wake's walk), and the bucket's length (sync_stats.h). Only the
- * first and the last waiter are compared - O(1) under the lock, so the
- * collisions are a lower bound.
+ * Does a waiter with `key` joining b (its lock held) land beside a waiter
+ * on another futex (a collision: they share the lock and every wake's
+ * walk)? Exact, in O(1) (see the top, K458).
  */
+static bool bucket_has_other(const struct futex_bucket *b, const struct futex_key *key)
+{
+    if (b->length == 0)
+        return false;
+    return !same_key(&b->lead, key) || b->length > b->lead_count;
+}
+
+/* w joins b's list (its lock held), keeping the lead's count. */
+static void bucket_add(struct futex_bucket *b, struct futex_waiter *w)
+{
+    if (b->length == 0) {
+        b->lead = w->key;
+        b->lead_count = 1;
+    } else if (same_key(&b->lead, &w->key)) {
+        b->lead_count++;
+    }
+    list_push_back(&b->waiters, &w->node);
+    b->length++;
+}
+
+/* The lead's last waiter went but others remain: the first one's key
+ * leads now, and its waiters are counted. Only in a bucket that holds
+ * more than one futex (the top). */
+static void lead_elect(struct futex_bucket *b)
+{
+    const struct futex_waiter *first =
+        list_entry(b->waiters.next, struct futex_waiter, node);
+    b->lead = first->key;
+    uint32_t n = 0;
+    for (struct list_node *node = b->waiters.next; node != &b->waiters; node = node->next)
+        if (same_key(&list_entry(node, struct futex_waiter, node)->key, &b->lead))
+            n++;
+    b->lead_count = n;
+}
+
+/* w leaves b's list (its lock held). */
+static void bucket_remove(struct futex_bucket *b, struct futex_waiter *w)
+{
+    list_remove(&w->node);
+    b->length--;
+    if (same_key(&b->lead, &w->key)) {
+        b->lead_count--;
+        if (b->lead_count == 0 && b->length > 0)
+            lead_elect(b);
+    }
+}
+
+/* The tests' look at the rule above (K458; futex.h): a private bucket
+ * driven by `ops`, checked against a full walk after every step. */
+int futex_collision_model(const int *ops, size_t n)
+{
+    enum { MODEL_WAITERS = 16 };
+    struct futex_bucket b;
+    struct futex_waiter w[MODEL_WAITERS];
+    size_t used = 0;
+    int collisions = 0;
+    list_init(&b.waiters);
+    b.length = 0;
+    b.lead_count = 0;
+    for (size_t i = 0; i < n; i++) {
+        int k = ops[i];
+        if (k > 0) {
+            if (used == MODEL_WAITERS)
+                return -1;
+            struct futex_waiter *x = &w[used++];
+            x->key = (struct futex_key){ .object = NULL, .offset = (uint64_t)k };
+            list_node_init(&x->node);
+            if (bucket_has_other(&b, &x->key))
+                collisions++;
+            bucket_add(&b, x);
+        } else if (k < 0) {
+            struct futex_key key = { .object = NULL, .offset = (uint64_t)-(int64_t)k };
+            struct futex_waiter *oldest = NULL;
+            for (struct list_node *node = b.waiters.next; node != &b.waiters && oldest == NULL;
+                 node = node->next) {
+                struct futex_waiter *x = list_entry(node, struct futex_waiter, node);
+                if (same_key(&x->key, &key))
+                    oldest = x;
+            }
+            if (oldest == NULL)
+                return -1;              /* the sequence is wrong */
+            bucket_remove(&b, oldest);
+        } else {
+            return -1;
+        }
+        /* The rule, against a walk: the length, the lead's count, and a
+         * lead whenever the bucket is not empty. */
+        uint32_t length = 0, lead = 0;
+        for (struct list_node *node = b.waiters.next; node != &b.waiters; node = node->next) {
+            length++;
+            if (same_key(&list_entry(node, struct futex_waiter, node)->key, &b.lead))
+                lead++;
+        }
+        if (length != b.length || (length > 0 && (lead != b.lead_count || lead == 0)))
+            return -2;
+    }
+    return collisions;
+}
+
+/* A waiter is about to join b (its lock held): count it, a collision,
+ * and the bucket's length (sync_stats.h). */
 static void count_queued(struct futex_bucket *b, const struct futex_key *key)
 {
     this_cpu_add_u64(sync.futex_waits, 1);
-    if (!list_empty(&b->waiters)) {
-        const struct futex_waiter *first =
-            list_entry(b->waiters.next, struct futex_waiter, node);
-        const struct futex_waiter *last =
-            list_entry(b->waiters.prev, struct futex_waiter, node);
-        if (!same_key(&first->key, key) || !same_key(&last->key, key))
-            this_cpu_add_u64(sync.futex_collisions, 1);
-    }
+    if (bucket_has_other(b, key))
+        this_cpu_add_u64(sync.futex_collisions, 1);
     this_cpu_max_u64(sync.futex_bucket_max, (uint64_t)b->length + 1);
 }
 
@@ -259,8 +369,7 @@ int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expec
         return -EAGAIN;
     }
     count_queued(b, &w.key);
-    list_push_back(&b->waiters, &w.node);
-    b->length++;
+    bucket_add(b, &w);
     __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED);
     result = 0;
     while (!w.woken) {
@@ -277,10 +386,8 @@ int futex_wait_ns(struct address_space *space, uintptr_t address, uint32_t expec
     }
     /* Timed out or interrupted: still in the list (a waker unlinks only
      * the waiters it wakes). Woken: already unlinked. */
-    if (!w.woken) {
-        list_remove(&w.node);
-        b->length--;
-    }
+    if (!w.woken)
+        bucket_remove(b, &w);
     __atomic_sub_fetch(&waiting, 1, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&b->lock, flags);
     key_release(&holder);
@@ -305,8 +412,7 @@ static int wake_locked(struct futex_bucket *b, const struct futex_key *key, uint
         struct list_node *next = node->next;
         struct futex_waiter *w = list_entry(node, struct futex_waiter, node);
         if (same_key(&w->key, key) && (w->mask & mask) != 0) {
-            list_remove(&w->node);
-            b->length--;
+            bucket_remove(b, w);
             w->woken = true;
             wait_queue_wake_all(&w->queue);
             woken++;
@@ -334,6 +440,36 @@ int futex_wake_mask(struct address_space *space, uintptr_t address, uint32_t cou
 int futex_wake(struct address_space *space, uintptr_t address, uint32_t count)
 {
     return futex_wake_mask(space, address, count, FUTEX_BITSET_ALL);
+}
+
+int futex_name_of(struct address_space *space, uintptr_t address, struct futex_name *out)
+{
+    out->object = NULL;
+    out->offset = 0;
+    out->shared = false;
+    if (!address_ok(address))
+        return -EINVAL;
+    struct key_holder holder;
+    key_find(space, address, &holder);
+    if (holder.kind != FUTEX_KEY_PRIVATE) {
+        out->object = holder.key.object;
+        out->offset = holder.key.offset;
+        out->shared = true;
+    }
+    key_release(&holder);               /* the name keeps no reference (futex.h) */
+    return 0;
+}
+
+int futex_wake_name(const struct futex_name *name, uint32_t count)
+{
+    if (!name->shared)
+        return 0;
+    struct futex_key key = { .object = name->object, .offset = name->offset };
+    struct futex_bucket *b = bucket_for(&key);
+    uint64_t flags = spin_lock_irqsave(&b->lock);
+    int woken = wake_locked(b, &key, count, FUTEX_BITSET_ALL);
+    spin_unlock_irqrestore(&b->lock, flags);
+    return woken;
 }
 
 int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
@@ -385,11 +521,9 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
             struct list_node *next = node->next;
             struct futex_waiter *w = list_entry(node, struct futex_waiter, node);
             if (same_key(&w->key, &a.key)) {
-                list_remove(&w->node);
-                ba->length--;
+                bucket_remove(ba, w);
                 w->key = z.key;
-                list_push_back(&bz->waiters, &w->node);
-                bz->length++;
+                bucket_add(bz, w);
                 __atomic_store_n(&w->bucket, bz, __ATOMIC_RELEASE);
                 moved++;
             }

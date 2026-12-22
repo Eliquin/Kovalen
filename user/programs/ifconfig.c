@@ -175,6 +175,17 @@ static int show_report(void)
            (unsigned long)r.firewall_dropped_icmp);
     printf("apps.sockets_refused=%lu\napps.undeclared=%lu\n", (unsigned long)r.sockets_refused,
            (unsigned long)r.apps_undeclared);
+    /* Version 2 (K417): the scan and flood guard. An older kernel writes
+     * version 1, and these lines are left out rather than shown as 0. */
+    if (r.version >= 2) {
+        printf("guard.blocked_now=%u\nguard.tracked=%u\n", r.guard_blocked_now, r.guard_tracked);
+        printf("guard.blocks=%lu\nguard.scans=%lu\nguard.floods=%lu\n",
+               (unsigned long)r.guard_blocks_started, (unsigned long)r.guard_scans,
+               (unsigned long)r.guard_floods);
+        printf("guard.dropped_blocked=%lu\nguard.dropped_limited=%lu\nguard.untracked=%lu\n",
+               (unsigned long)r.guard_dropped_blocked, (unsigned long)r.guard_dropped_limited,
+               (unsigned long)r.guard_untracked);
+    }
     return 0;
 }
 
@@ -309,6 +320,11 @@ static int show_guard(void)
            "first, twice as long each time after, at most %u min.\n", st.scan_ports,
            st.scan_window_ms / 1000, st.tcp_per_s, st.udp_per_s, st.block_first_ms / 1000,
            st.block_max_ms / 60000);
+    if (st.version >= 3 && (st.flags & NET_GUARD_STATUS_OFF))
+        printf("Root switched the guard OFF: nothing is counted or blocked (firewall guard on).\n");
+    else if (st.version >= 3 && st.allow_count > 0)
+        printf("%u network(s) on its allow-list are never counted (firewall guard).\n",
+               st.allow_count);
     if (n == 0)
         printf("Nobody is blocked now.\n");
     else
@@ -328,6 +344,10 @@ static int show_guard(void)
            "remembered.\n", (unsigned long)st.blocks_started, (unsigned long)st.scans,
            (unsigned long)st.floods, (unsigned long)st.dropped_blocked,
            (unsigned long)st.dropped_limited, st.tracked, st.table_size);
+    /* Version 2 (K497): late segments of connections this machine ended. */
+    if (st.version >= 2 && st.stragglers > 0)
+        printf("%lu late segment(s) of connections this machine ended were not counted as "
+               "probes.\n", (unsigned long)st.stragglers);
     free(list);
     return 0;
 }
@@ -452,7 +472,7 @@ static int set_cap(const char *app, const char *size)
         printf("%s may now send and receive ", app);
         print_bytes(bytes);
         printf(" an hour to and from other machines; over it, its sends fail until the "
-               "hour starts over. For this boot.\n");
+               "hour starts over. Kept across a restart.\n");
     }
     return 0;
 }

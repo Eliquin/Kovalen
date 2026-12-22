@@ -55,7 +55,11 @@
  *   SOCKET_GETOPT    (h, SOCKET_OPT_*)                   -> value (>= 0)
  *   SOCKET_POLL      (h)                                 -> HANDLE_* bits now
  *   SOCKET_LIST      (struct socket_info *out, max)      -> sockets in all
- *                    every socket in the system (netstat); max 0 counts.
+ *                    the sockets the caller may see (netstat); max 0
+ *                    counts. Root sees every socket in the system,
+ *                    another account only its own account's (as
+ *                    NET_CONN_LOG, abi/net.h); an agent may not ask
+ *                    (-EACCES, docs/AGENTS.md).
  *   SOCKET_RANDOM    (void *out, size)                   -> 0
  *                    up to SOCKET_RANDOM_MAX unpredictable bytes from the
  *                    kernel's generator: network protocols need numbers
@@ -140,7 +144,8 @@
 #define SOCKET_OPT_STATE         10u    /* get: SOCKET_STATE_*                 */
 #define SOCKET_OPT_KEEPALIVE     11u    /* 0/1: TCP, probe an idle connection  */
 #define SOCKET_OPT_FIREWALL      12u    /* get: may the network reach this bound
-                                         * socket's port? NET_FW_CHECK_* (abi/net.h) */
+                                         * socket's port? NET_FW_CHECK_* (abi/net.h),
+                                         * by the rules for this socket's app */
 #define SOCKET_OPT_FIREWALL_DROPS 13u   /* get: connections / datagrams from the
                                          * network the firewall kept from it  */
 

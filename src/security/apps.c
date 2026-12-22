@@ -749,12 +749,30 @@ void apps_load_store(void)
         size_t count = 0;
         struct app_entry *parsed = kmalloc(sizeof table);
         err = parsed == NULL ? -ENOMEM : apps_list_parse(data, size, parsed, &count);
+        /* Whole: it parses AND ends with the end line (K500). A prefix
+         * cut between two lines parses too - fewer apps - so parsing
+         * alone can't tell a whole save from a cut one. */
+        bool whole = err == 0 && apps_list_complete(data, size);
+        kfree(data);
+        /* An unfinished first save (K426): whole, it becomes the list;
+         * cut short, it is kept aside, and no app was installed yet, as
+         * before that save (the apps' folders are recovered below). When
+         * `installed-apps` itself was read (settle: 0), the end line
+         * doesn't matter: a list from before K500 has none. apps_mutex
+         * is held from the read to here: no save of the list (all under
+         * it) runs in between, so what is settled is what was read. */
+        unsigned number = 0;
+        if (err != -ENOMEM && security_store_settle(APPS_LIST_FILE, whole, &number) == 1 &&
+            !whole) {
+            klog_warn("Apps: an unfinished first save of the list was kept aside "
+                      "(%s.unfinished-%u)", APPS_LIST_FILE, number);
+            err = -ENOENT;
+        }
         if (err == 0) {
             memcpy(table, parsed, count * sizeof table[0]);
             table_count = count;
         }
         kfree(parsed);
-        kfree(data);
     }
     if (err == -ENOENT) {
         klog_info("Apps: no app installed yet (%s)", apps_dir);

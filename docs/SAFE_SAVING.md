@@ -122,12 +122,17 @@ entries may follow an "end" entry). So every set Kovalen made can be
 replaced in place.
 
 A set made by another system may start at that slot. Then the replace
-writes a **new set** with the name and the new data elsewhere in the
-folder (in one sector), barrier, deletes the old set, barrier. A cut
-between those two leaves the name in the folder twice, once with each
-file, both whole and both with good checksums; lookups find the first.
-No data is lost, but the folder has a duplicate name until someone
-deletes one (PLAN.md K320: `disk check` doesn't repair duplicates yet).
+first **moves the set unchanged**: an exact copy elsewhere in the folder
+(where its head fits one sector), barrier, the original deleted,
+barrier; then the copy's head is rewritten in one sector write as
+above (PLAN.md K320). A cut between the copy and the delete leaves the
+same set twice, byte for byte: the same name and the old file, either
+of which opens it whole. The volume is marked dirty, so it mounts
+read-only until `disk check`, which reports the second copy ("in the
+folder twice") and drops it without touching the clusters the two
+share. A cut anywhere else leaves one set, the old file or the new.
+`safe_save_exfat_split_set_cut_at_every_write` cuts after every write
+request of such a replace and runs the check after each.
 
 ### ext4 - `ext4_replace`
 
@@ -165,7 +170,7 @@ Every program that saves a file now goes through this path:
 | The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
 | The calendar library (`lib/calendar.c`) | the same |
 | securityk's store files | `NAME.new`, sync, `file_replace` |
-| The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there, and becomes `NAME` when it is not (the only copy: an older build's save cut between its two steps, or a first save cut before its rename - then it may be short, and the file's reader judges it: the accounts FAIL CLOSED, PLAN.md G8) |
+| The kernel's own store writes, when securityk is not running (`security/store.c`, G8) | `vfs_save_atomic`; until G8 it deleted `NAME` first and renamed `NAME.new` unsynced. At every attach a leftover `NAME.new` is deleted when `NAME` is there. When it is not, it is left for the file's reader (K426): a first save cut before its rename (it may be short: a prefix) or an older build's save cut between its two steps. The reader reads it in `NAME`'s place and settles it (`security_store_settle`): whole by the file's format, it becomes `NAME`; not, it is kept aside as `NAME.unfinished-N` (never read, never deleted) and the file is as before that save - none. Each judges by parsing and by its end line, which a prefix never has (K426, K500): `# end of the accounts`, `# end of the execution policy`, `# end of the installed apps`; a file without one (saved before them) is still read when it is `NAME` itself. The reader holds its own writer's lock from the read to the settle (the policy's change lock, the apps' lock, accountk's one request at a time), so a save can't slip in between. Before K426 the attach made it `NAME` unseen, and a short accounts file locked root out until a recovery |
 | The firewall's rules (`net/firewall_conf.c`) | `vfs_save_atomic` (0600) |
 | The time zone (`sched/clock.c`) | `vfs_save_atomic` |
 | The random generator's saved seed and its ledger (`security/random_seed.c`: `random-seed`, `random-seed.used` in the security store) | the kernel's own store write (`vfs_save_atomic`); at a start the ledger is written before the new seed, and both before the old seed is used, so a cut at any point never lets one seed be counted twice; one the volume won't read is kept aside as NAME.damaged-N and a fresh one written (K476); never on a read-only system volume |
@@ -220,18 +225,49 @@ old file or the whole new one.
   and saved again as version 2, and a damaged file that may have lost a
   rule (a damaged entry or key, a wrong count of rules, a file cut before
   its shape shows) also turns "strict" on, so that no app is let out by
-  the loss of its outgoing rules. A damaged block rule can't be given
-  back: the record says the file was damaged (`NET_FW_FORCED`).
+  the loss of its outgoing rules. The record says the file was damaged
+  (`NET_FW_FORCED`). A damaged block rule comes back from the LAST GOOD
+  COPY (K419): `firewall.conf.last-good`, the same text written with
+  `vfs_save_atomic` right after every save of the file and only ever
+  from the rules in memory. When firewall.conf is damaged its block
+  rules the damage cost are added back from a whole copy (never an
+  allow rule, an option or a network: those could open what root closed
+  since), the firewall stays in its safe mode and says so
+  (`NET_FW_RESTORED`, the log, the audit record) until root's next
+  change writes both whole. A copy damaged too gives nothing back. A
+  power cut between the two writes leaves the copy one save older: at
+  worst a block rule root just removed comes back after damage - more
+  closed, never more open.
+  Version 3 (K412) also keeps each app's network cap (`net cap`), with
+  its count before the rules: a damaged cap entry or a wrong count is a
+  problem (on, no pings) but not a rule's. Version 4 (K404) ends with
+  a SHA-256 of every byte before it: bit rot that still reads as a valid
+  rule ("tcp 22" turned "tcp 23"), a missing checksum (a cut file), a
+  damaged one or text after it fail safe as a damaged rule entry does
+  (on, no pings, strict); the test flips one bit at every byte of a
+  written file and each is seen. Files from before (G7, versions 2 and
+  3) have no checksum and are read as they are, then saved again as
+  version 4. A hand edit breaks the checksum too: the firewall then
+  fails safe until root's next change with `firewall` writes it whole.
+  Version 5 (K413) adds the scan and flood guard's switch and allow-list
+  (`firewall guard`): a damaged file keeps the guard ON whatever it says
+  and only the allow-list's valid entries; a version 5 file without its
+  `guard` line is damaged. Older files read as "on, no allow-list" and
+  are saved again as version 5.
 - `src/security/store_test.c` (G8) does the same for the kernel's own
   store write (`security_store_write_survives_power_cuts_{fat32,exfat,ext4}`):
   a cut after every write request, dropped and failing, over an old file
   and as the first save; after each, the volume's repair and the attach's
   tidy, the file is the old one or the new one - or, for a first save,
   none, or a prefix of the new bytes (a `NAME.new` cut before its rename,
-  made `NAME`). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
+  left for its reader and settled: whole it becomes `NAME`, short it is
+  kept aside as `NAME.unfinished-1`; K426). `accounts_fail_closed_when_the_file_is_damaged_or_unreadable`
   (`src/proc/accounts_store_test.c`) cuts an account change after every
   write and checks the real accountk afterwards: the accounts are never
-  locked, and the change is there whole or not at all.
+  locked, and the change is there whole or not at all;
+  `accounts_survive_a_power_cut_in_their_first_save` does the same for the
+  accounts' first save on a new disk: never locked, a short leftover kept
+  aside, never made the file (K426).
 - `safe_save_exfat_split_set_survives_power_cuts`: the relocation path,
   with sets placed at the end of a sector on purpose
   (`exfat_test_place_anywhere`).

@@ -134,8 +134,12 @@ static void format_one(void)
     static const char flags_set[] = "-0+ #";
     static const char *const sizes[] = { "", "hh", "h", "l", "ll", "z" };
     static const char letters[] = "diuxXocs";
-    char spec[32];
+    char spec[48];
     size_t n = 0;
+    /* Literal text around it sometimes (K468: a run up to the '%'). */
+    static const char *const around[] = { "", "", "x", "value is " };
+    const char *before = around[rnd() % 4];
+    n += (size_t)sprintf(spec + n, "%s", before);
     spec[n++] = '%';
     for (int f = 0; f < 3; f++)
         if (rnd() % 3 == 0)
@@ -146,13 +150,13 @@ static void format_one(void)
         n += (size_t)sprintf(spec + n, ".%u", (unsigned)(rnd() % 25));
     char letter = letters[rnd() % 8];
     const char *size = letter == 'c' || letter == 's' ? "" : sizes[rnd() % 6];
-    n += (size_t)sprintf(spec + n, "%s%c", size, letter);
+    n += (size_t)sprintf(spec + n, "%s%c%s", size, letter, around[rnd() % 4]);
     spec[n] = '\0';
     /* '#' with d/i/u/c/s and '0' with s/c are undefined in C (the host may
      * do anything): leave them out of the comparison. */
     if (strchr(spec, '#') != NULL && strchr("diucs", letter) != NULL)
         return;
-    if (strchr(spec, '0') == spec + 1 && strchr("cs", letter) != NULL)
+    if (strchr(spec, '0') == strchr(spec, '%') + 1 && strchr("cs", letter) != NULL)
         return;
     if ((strchr(spec, '+') != NULL || strchr(spec, ' ') != NULL) && strchr("di", letter) == NULL)
         return;                         /* '+'/' ' are for signed conversions only */
@@ -193,6 +197,56 @@ static void format_one(void)
     }
 }
 
+/* kvformat's character path against kvsnprintf's runs (K468): the same
+ * text and count for every format. */
+struct chars { char text[256]; size_t used; };
+static void collect_char(char c, void *context)
+{
+    struct chars *k = context;
+    if (k->used + 1 < sizeof k->text)
+        k->text[k->used++] = c;
+}
+static size_t by_chars(struct chars *k, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    k->used = 0;
+    size_t n = kvformat(collect_char, k, format, args);
+    k->text[k->used] = '\0';
+    va_end(args);
+    return n;
+}
+
+static void test_format_paths(void)
+{
+    struct chars k;
+    char runs[256];
+    size_t a = by_chars(&k, "[%5s|%-4d|%08x|%#o|%c|%%|%p] tail", "ab", -7, 0xbeefu, 8u, 'Z',
+                        (void *)0x1234);
+    size_t b = ksnprintf(runs, sizeof runs, "[%5s|%-4d|%08x|%#o|%c|%%|%p] tail", "ab", -7,
+                         0xbeefu, 8u, 'Z', (void *)0x1234);
+    CHECK(a == b && strcmp(k.text, runs) == 0);
+    CHECK(strcmp(runs, "[   ab|-7  |0000beef|010|Z|%|0x1234] tail") == 0);
+    /* Padding longer than the constant pieces (32), both kinds. */
+    a = by_chars(&k, "%70d|%-70s|%070u", 1, "s", 2u);
+    b = ksnprintf(runs, sizeof runs, "%70d|%-70s|%070u", 1, "s", 2u);
+    CHECK(a == b && a == 212 && strcmp(k.text, runs) == 0);
+    /* Cut runs: every buffer size from 0 to past the end. */
+    for (size_t size = 0; size < 48; size++) {
+        char cut[48];
+        memset(cut, 'q', sizeof cut);
+        size_t total = ksnprintf(cut, size, "head %s middle %d end", "string", 12345);
+        CHECK(total == 28);
+        if (size > 0) {
+            size_t want = size - 1 < total ? size - 1 : total;
+            CHECK(strlen(cut) == want);
+            CHECK(strncmp(cut, "head string middle 12345 end", want) == 0);
+        }
+        else
+            CHECK(cut[0] == 'q');       /* nothing written into 0 bytes */
+    }
+}
+
 /* kvsnprintf with no arguments, for formats the compiler would reject. */
 static size_t kvsnprintf_list(char *out, size_t size, const char *format, ...)
 {
@@ -207,6 +261,7 @@ static void test_format(void)
 {
     for (int i = 0; i < 200000 && failures < 20; i++)
         format_one();
+    test_format_paths();
     /* Width and precision are capped: a hostile "%*d" can't run away. */
     char out[16];
     size_t n = ksnprintf(out, sizeof out, "%*d", 1 << 30, 5);

@@ -126,8 +126,15 @@ kit"). The kernel side is `src/drivers/power/`.
   of 16) for anyone but root, as their CPU times are in SYS_STATS. Other
   accounts' threads are only summed. `HWINFO_INTERRUPTS` is coarse the
   same way for anyone but root (K473): every count in steps of 16, so the
-  keyboard's line can't time someone's typing. `power report` reads the
-  kernel's counts directly and stays exact.
+  keyboard's line can't time someone's typing. So are
+  `HWINFO_WAKEUPS.cpus[]`' counts (K494). Each processor's idle part
+  (`HWINFO_INTERRUPTS.cpu_idle[]`: its sleeps, their length, the time its
+  tick was stopped) is a copy read at most once a second for anyone but
+  root, with `idle_sampled_us` saying when (version 4): an idle
+  processor's sleep time grows by the whole sleep at the moment a key
+  press wakes it, so rounding could not hide that moment. The kernel's
+  own `power report` reads the counts directly and stays exact; the
+  `power report` program says when its counts are coarse.
 - **Device activity** (`HWINFO_ENERGY.activity[]`;
   `src/drivers/power/power_activity.h`). Each driver adds one line where
   the work completes:
@@ -183,7 +190,10 @@ confirmed by measuring on the Legion:
   with its link up and one every 5 s without, and the stack's timers (a
   DHCP lease's end, ARP's questions, a fragment's 30 s) set the deadline
   themselves. The `inet` thread (TCP's timers) no longer wakes once a
-  second with no timer running. On QEMU's e1000 (benchmark `net.power`,
+  second with no timer running, and the `firewall` thread (it keeps
+  firewall.conf) no longer looks at /home every 5 s: it sleeps until a
+  rule changes, a disk is mounted or /home moves, or a failed save is due
+  again (K425; KTEST `firewall_thread_sleeps_until_there_is_work`). On QEMU's e1000 (benchmark `net.power`,
   medians of 5 boots): 90 -> 1 a second idle, 55 -> 1 with an idle TCP
   connection, 10 -> 1 with a DHCP lease; `inet` 1 -> 0.
   **On the Legion, `power report` should show the `net` thread at about

@@ -94,6 +94,8 @@
  *   SYS_NET(NET_FW_CHECK, protocol, port)                        -> NET_FW_CHECK_*
  *       Would a connection to this port from the network get through?
  *       What a server asks after it starts listening, to warn its user.
+ *       Answered for a socket of the CALLER's app: rules about another
+ *       app don't count (SOCKET_OPT_FIREWALL answers for the socket's).
  *   SYS_NET(NET_FW_CLEAR)                                        -> 0
  *       Zero the counters and forget the drop list.
  *   ADD, REMOVE, SET and CLEAR are for root only (-EPERM). Every change is
@@ -158,10 +160,12 @@
  *       Everything about the network a program (System Monitor, an
  *       assistant) needs, in one record: each adapter's link and address,
  *       the gateway and DNS, Wi-Fi's network and signal, the firewall's
- *       drop counts, the network-off switch. `size` is the caller's
- *       sizeof(struct net_report): at least NET_REPORT_SIZE_V1 (else
- *       -EINVAL); the kernel writes min(size, its own) bytes, and
- *       `version`/`size` say what it wrote. Fields are only ever added at
+ *       drop counts and the guard's, the network-off switch. `size` is
+ *       the caller's sizeof(struct net_report): at least
+ *       NET_REPORT_SIZE_V1 (else -EINVAL); the kernel writes min(size,
+ *       its own) bytes, and `version`/`size` say what it wrote (version
+ *       2, with the scan and flood guard's counters, only when `size`
+ *       holds all of it; else version 1). Fields are only ever added at
  *       the end (a newer version), so an old program keeps working. MAC
  *       addresses are never in it; the Wi-Fi network's name only for root
  *       and the person logged in (NET_REPORT_SSID_HIDDEN otherwise).
@@ -740,6 +744,11 @@ static inline void net_fw_rule_format(const struct net_fw_rule *r, char *out, si
                                                isn't known yet: Public       */
 #define NET_FW_REPORT_REDACTED  (1u << 7)   /* NET_FW_REPORT: parts left out
                                                for this caller               */
+#define NET_FW_RESTORED         (1u << 8)   /* K419: with NET_FW_FORCED -
+                                               block rules the damaged file
+                                               lost were given back from its
+                                               last good copy; until root's
+                                               next change                   */
 /* NET_FW_SET: 1 makes every installed app need an outgoing allow rule
  * (apps without one get nothing out); 0, the default, lets an app without
  * outgoing rules use the network as its `network` line says (G7). */
@@ -1231,7 +1240,7 @@ static inline void net_fw_rule2_format(const struct net_fw_rule2 *r, char *out, 
 
 /* ---- the network as one record (NET_REPORT) ----------------------------- */
 
-#define NET_REPORT_VERSION      1u
+#define NET_REPORT_VERSION      2u  /* 1: up to reserved2; 2: + the guard */
 
 #define NET_REPORT_OFF          (1u << 0)   /* the network-off switch is on    */
 #define NET_REPORT_WIFI_PRESENT (1u << 1)   /* a Wi-Fi adapter (driven or not) */
@@ -1278,9 +1287,23 @@ struct net_report {
     uint64_t generation;        /* changes when an adapter changes            */
     uint64_t uptime_ms;         /* when this record was taken                 */
     uint8_t  reserved2[64];     /* 0                                          */
+    /* Version 2 (K417): the scan and flood guard's counters, the same
+     * numbers as NET_GUARD_STATUS's, so one record answers "is this
+     * machine being probed?" too. A caller built for version 1 passes
+     * NET_REPORT_SIZE_V1 and gets version 1 without them. */
+    uint32_t guard_blocked_now;     /* sources blocked at this moment         */
+    uint32_t guard_tracked;         /* sources the guard remembers now        */
+    uint64_t guard_blocks_started;  /* since boot, both kinds                 */
+    uint64_t guard_scans, guard_floods;     /* ...of which scans, floods      */
+    uint64_t guard_dropped_blocked; /* packets from blocked sources, dropped  */
+    uint64_t guard_dropped_limited; /* over a source's rate, dropped          */
+    uint64_t guard_untracked;       /* sources it had no room for             */
 };
 #define NET_REPORT_SIZE_V1      560u
-_Static_assert(sizeof(struct net_report) == NET_REPORT_SIZE_V1, "struct net_report is ABI");
+#define NET_REPORT_SIZE_V2      616u
+_Static_assert(sizeof(struct net_report) == NET_REPORT_SIZE_V2, "struct net_report is ABI");
+_Static_assert(__builtin_offsetof(struct net_report, guard_blocked_now) == NET_REPORT_SIZE_V1,
+               "version 2's fields start where version 1 ends");
 
 /* ---- the connection log (NET_CONN_LOG) ---------------------------------- */
 
@@ -1331,6 +1354,19 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
  *       Root: lift the block on `address` and forget its repeats (0: every
  *       source). -ENOENT it was not blocked; -EPERM not root. Logged, and
  *       a security event.
+ *   SYS_NET(NET_GUARD_SET, const struct net_guard_change *change)   -> 0
+ *       Root (K413): switch the guard off or on, or add or take away an
+ *       entry of its ALLOW-LIST - networks the guard never counts and
+ *       never blocks (a monitoring host that scans on purpose). Kept in
+ *       firewall.conf with the firewall's settings (its version and
+ *       checksum rules apply: a damaged file keeps the guard ON). Off
+ *       lifts every block; an entry added lifts the blocks of the
+ *       addresses in it. The firewall's rules are untouched either way.
+ *       -EPERM not root, or an agent's program (never, even as root:
+ *       what watches the network for attacks is the person's to change);
+ *       -EINVAL a bad op, a prefix of 0 (use off) or over 32, reserved
+ *       fields not 0; -EEXIST, -ENOENT, -ENOSPC (NET_GUARD_ALLOW_MAX) for
+ *       the list. Logged, audited. `firewall guard ...` drives it.
  *
  * EACH APP'S NETWORK USE (100-103; src/net/netlog.h, FR-13, P8). Every
  * byte a program sends or receives through its sockets is counted for its
@@ -1349,16 +1385,19 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
  *   SYS_NET(NET_APP_CAP, const char *app, size_t length, uint64_t bytes) -> 0
  *       Root: cap `app` (its name, as in app.conf; NET_APP_SYSTEM_NAME for
  *       the system's programs) at `bytes` per hour; 0 takes the cap away.
- *       For this boot (kept with the firewall's settings later: PLAN.md).
- *       -EINVAL a bad name or a cap below NET_APP_CAP_MIN, -ENOSPC no room
- *       for another app, -ENOENT no cap to take away, -EPERM not root,
+ *       Kept across a restart in firewall.conf with the firewall's
+ *       settings (K412). -EINVAL a bad name (an app's name is what the
+ *       installer takes: a-z, 0-9, '-', '_') or a cap below
+ *       NET_APP_CAP_MIN, -ENOSPC no room for another app, -ENOENT no cap
+ *       to take away, -EPERM not root,
  *       -EFAULT.
  */
 #define NET_GUARD_LIST          96u
 #define NET_GUARD_STATUS        97u
 #define NET_GUARD_UNBLOCK       98u
+#define NET_GUARD_SET           99u     /* K413: root's switch, allow-list */
 #define NET_GUARD_FIRST         NET_GUARD_LIST
-#define NET_GUARD_LAST          99u     /* 99: free, for the guard        */
+#define NET_GUARD_LAST          99u
 #define NET_APP_USAGE           100u
 #define NET_APP_CAP             101u
 #define NET_APP_FIRST           NET_APP_USAGE
@@ -1382,7 +1421,32 @@ struct net_guard_entry {
 };
 _Static_assert(sizeof(struct net_guard_entry) == 48, "struct net_guard_entry is ABI");
 
-#define NET_GUARD_STATUS_VERSION 1u
+#define NET_GUARD_STATUS_VERSION 3u  /* 2: stragglers (K497), in what was
+                                        reserved2 - the size is unchanged;
+                                        3: the switch and the allow-list
+                                        (K413), NET_GUARD_STATUS_SIZE_V3 */
+#define NET_GUARD_ALLOW_MAX     16      /* allow-list entries (K413)       */
+#define NET_GUARD_STATUS_OFF    (1u << 0)   /* root switched the guard off */
+
+/* An allow-list entry: a network the guard never counts (K413). */
+struct net_guard_allow {
+    uint32_t address;           /* the network (no bits past the prefix)      */
+    uint8_t  prefix;            /* 1-32                                       */
+    uint8_t  reserved[3];       /* 0                                          */
+};
+_Static_assert(sizeof(struct net_guard_allow) == 8, "struct net_guard_allow is ABI");
+
+/* NET_GUARD_SET (K413). */
+#define NET_GUARD_SET_ON            1u
+#define NET_GUARD_SET_OFF           2u
+#define NET_GUARD_SET_ALLOW_ADD     3u  /* `allow` added to the allow-list  */
+#define NET_GUARD_SET_ALLOW_REMOVE  4u  /* `allow` taken off it             */
+struct net_guard_change {
+    uint32_t op;                /* NET_GUARD_SET_*                            */
+    uint32_t reserved;          /* 0                                          */
+    struct net_guard_allow allow;   /* ALLOW_ADD / _REMOVE; else all 0        */
+};
+_Static_assert(sizeof(struct net_guard_change) == 16, "struct net_guard_change is ABI");
 struct net_guard_status {
     uint32_t version;           /* NET_GUARD_STATUS_VERSION of what was written */
     uint32_t size;              /* bytes written                              */
@@ -1402,11 +1466,36 @@ struct net_guard_status {
     uint32_t tcp_per_s, tcp_burst;
     uint32_t udp_per_s, udp_burst;
     uint64_t uptime_ms;         /* when this was taken                        */
-    uint8_t  reserved2[8];      /* 0                                          */
+    /* Version 2 (K497; 0 from version 1): segments that found no socket
+     * but belonged to a connection this machine had just ended (a reset,
+     * a connect given up) - stragglers, not counted as probes. */
+    uint64_t stragglers;
+    /* Version 3 (K413): root's settings, as firewall.conf keeps them. A
+     * caller whose size ends before here is told version 2. */
+    uint32_t flags;             /* NET_GUARD_STATUS_OFF                       */
+    uint32_t allow_count;       /* entries of allow[] in use                  */
+    struct net_guard_allow allow[NET_GUARD_ALLOW_MAX];
+    uint64_t allowed;           /* packets from allow-listed sources the
+                                   guard did not count, since boot           */
 };
 #define NET_GUARD_STATUS_SIZE_V1 128u
-_Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V1,
+#define NET_GUARD_STATUS_SIZE_V3 272u
+_Static_assert(__builtin_offsetof(struct net_guard_status, flags) == NET_GUARD_STATUS_SIZE_V1,
+               "struct net_guard_status: version 3 starts after version 1's");
+_Static_assert(sizeof(struct net_guard_status) == NET_GUARD_STATUS_SIZE_V3,
                "struct net_guard_status is ABI");
+
+/* An allow-list entry is valid as NET_GUARD_SET takes it (and as
+ * firewall.conf keeps it): a prefix of 1-32, no bits past it, reserved
+ * 0, not loopback (never counted anyway). */
+static inline bool net_guard_allow_valid(const struct net_guard_allow *a)
+{
+    if (a->prefix == 0 || a->prefix > 32 || a->reserved[0] || a->reserved[1] ||
+        a->reserved[2])
+        return false;
+    uint32_t mask = a->prefix == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> a->prefix);
+    return (a->address & ~mask) == 0 && (a->address >> 24) != 127 && a->address != 0;
+}
 
 #define NET_APP_NAME_MAX        40      /* with its '\0' (app names: 32)   */
 #define NET_APP_SYSTEM_NAME     "(system)"  /* NET_APP_CAP: the system's own */

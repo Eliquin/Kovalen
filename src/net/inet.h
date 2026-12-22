@@ -119,6 +119,7 @@ struct ip_stats {
              loopback, loopback_dropped;
     uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
     uint64_t reassembly_options;        /* first pieces with options refused */
+    uint64_t reassembly_refused_pieces; /* later pieces of those, dropped at once (K405) */
 };
 void ip_get_stats(struct ip_stats *out);
 
@@ -210,6 +211,9 @@ struct tcp_conn {
     struct list_node child_node;
 };
 
+#define SOCK_OUT_PROGRAM    1
+#define SOCK_OUT_AGENT      2
+
 struct sock {
     struct kobject   object;            /* first: a handle's object         */
     struct list_node node;              /* in the socket table              */
@@ -244,6 +248,13 @@ struct sock {
     /* Connections or datagrams from the network the firewall kept from
      * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
     uint32_t firewall_drops;
+    /* K420: a TCP connection this machine started (sock_connect), and for
+     * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
+     * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
+     * root's rules about it and its grants). 0: not started here (a
+     * listener's child). When an app's outgoing list changes, the
+     * firewall ends its connections the new list refuses. */
+    uint8_t  out_by;
     /* Whose it is, for the connection log (netlog.h; G7). */
     struct netlog_tag log;
     struct tcp_conn tcp;
@@ -260,6 +271,9 @@ int  sock_bind(struct sock *s, uint32_t address, uint16_t port);
 int  sock_listen(struct sock *s, uint32_t backlog);
 int  sock_accept(struct sock *s, struct sock **out);
 int  sock_connect(struct sock *s, uint32_t address, uint16_t port);
+/* For the tests only: `hook` runs inside each connect right after its
+ * firewall check (K420 review: a rules change racing the connect). */
+void sock_test_connect_hook(void (*hook)(void));
 long sock_send(struct sock *s, const void *data, size_t size);
 long sock_recv(struct sock *s, void *buffer, size_t size);
 long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port);
@@ -273,6 +287,10 @@ int  sock_setopt(struct sock *s, uint32_t option, uint64_t value);
 int64_t sock_getopt(struct sock *s, uint32_t option);
 uint32_t sock_poll(struct sock *s);
 void sock_info(struct sock *s, struct socket_info *out);
+/* SOCKET_LIST: the sockets the caller may see (root: all; others: their
+ * own account's), into `out` (kernel memory, up to `max`); returns how
+ * many there are to see. Takes inet_lock. */
+size_t sock_list_visible(struct socket_info *out, size_t max);
 
 /* The system call (proc/syscall.c's table points here). */
 int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);

@@ -11,6 +11,14 @@
  *   - the user library's printf sends them to a system call
  * One engine, many outputs, no duplicated code.
  *
+ * RUNS (K468)
+ * An output that can take several characters at once gets them as runs
+ * (kvformat_runs): the literal text up to the next '%' in one piece, a
+ * %s whole, a number's digits whole, padding from a constant string.
+ * ksnprintf is such an output (one memcpy a run). The console stays
+ * character by character (kprintf): the serial port and the screen take
+ * one character at a time, and their cost is the device, not the call.
+ *
  * VARIABLE ARGUMENTS
  * <stdarg.h> comes with the compiler (it needs no C library): va_start
  * begins reading the extra arguments, va_arg takes the next one, va_end
@@ -52,23 +60,44 @@ struct format_spec {
     size_t   precision;
 };
 
-/* Helper that counts what it emits. */
+/* Helper that counts what it emits: to `run` a piece at a time when the
+ * output takes runs, else to `emit` a character at a time. */
 struct emitter {
     format_emit_fn emit;
+    format_run_fn  run;
     void          *context;
     size_t         count;
 };
 
-static void out(struct emitter *e, char c)
+static void out_run(struct emitter *e, const char *text, size_t length)
 {
-    e->emit(c, e->context);
-    e->count++;
+    if (length == 0)
+        return;
+    if (e->run != NULL) {
+        e->run(text, length, e->context);
+    } else {
+        for (size_t i = 0; i < length; i++)
+            e->emit(text[i], e->context);
+    }
+    e->count += length;
 }
 
+static void out(struct emitter *e, char c)
+{
+    out_run(e, &c, 1);
+}
+
+/* Padding, from a constant string a piece at a time. */
 static void out_repeat(struct emitter *e, char c, size_t times)
 {
-    for (size_t i = 0; i < times; i++)
-        out(e, c);
+    static const char spaces[] = "                                ";
+    static const char zeros[]  = "00000000000000000000000000000000";
+    const char *from = c == '0' ? zeros : spaces;
+    while (times > 0) {
+        size_t n = times < sizeof spaces - 1 ? times : sizeof spaces - 1;
+        out_run(e, from, n);
+        times -= n;
+    }
 }
 
 /* Emit `text` (of length len) padded to the field width. */
@@ -78,16 +107,15 @@ static void out_padded(struct emitter *e, const struct format_spec *spec,
     size_t padding = spec->width > len ? spec->width - len : 0;
     if (!spec->left_align)
         out_repeat(e, ' ', padding);
-    for (size_t i = 0; i < len; i++)
-        out(e, text[i]);
+    out_run(e, text, len);
     if (spec->left_align)
         out_repeat(e, ' ', padding);
 }
 
 /*
  * Emit a number. `prefix` is "-" for negative numbers, "0x" for %p, or "".
- * We produce the digits backwards (lowest first, using % base) into a small
- * buffer, then emit them in the right order.
+ * We produce the digits lowest first (using % base), filling a small
+ * buffer from its end, so they are then in order: one run.
  */
 static void out_number(struct emitter *e, const struct format_spec *spec,
                        uint64_t value, unsigned base, bool uppercase,
@@ -95,15 +123,16 @@ static void out_number(struct emitter *e, const struct format_spec *spec,
 {
     const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char buffer[24];        /* 2^64 has 22 octal digits: enough room */
-    size_t len = 0;
+    size_t at = sizeof buffer;
 
     /* C rule: precision 0 and value 0 print no digits at all. */
     if (!(spec->has_precision && spec->precision == 0 && value == 0)) {
         do {
-            buffer[len++] = digits[value % base];
+            buffer[--at] = digits[value % base];
             value /= base;
         } while (value != 0);
     }
+    size_t len = sizeof buffer - at;
 
     /* Precision = minimum number of digits (leading zeros). */
     size_t zeros = spec->has_precision && spec->precision > len ? spec->precision - len : 0;
@@ -111,7 +140,7 @@ static void out_number(struct emitter *e, const struct format_spec *spec,
      * precision - not a "0" added in front of digits that already start
      * with one (G8c: "%#.8o" of 0125406 gave "000125406", one 0 too
      * many; the host test against the C library found it). */
-    if (octal_alternate && zeros == 0 && (len == 0 || buffer[len - 1] != '0'))
+    if (octal_alternate && zeros == 0 && (len == 0 || buffer[at] != '0'))
         zeros = 1;
     size_t prefix_len = strlen(prefix);
     size_t total = prefix_len + zeros + len;
@@ -121,21 +150,17 @@ static void out_number(struct emitter *e, const struct format_spec *spec,
 
     if (!spec->left_align && !zero_pad)
         out_repeat(e, ' ', padding);            /* "  -12"               */
-    for (size_t i = 0; i < prefix_len; i++)
-        out(e, prefix[i]);
+    out_run(e, prefix, prefix_len);
     if (zero_pad)
         out_repeat(e, '0', padding);            /* "-0012": after the sign */
     out_repeat(e, '0', zeros);
-    while (len > 0)
-        out(e, buffer[--len]);
+    out_run(e, buffer + at, len);
     if (spec->left_align)
         out_repeat(e, ' ', padding);            /* "-12   "              */
 }
 
-size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list args)
+static size_t format_engine(struct emitter e, const char *format, va_list args)
 {
-    struct emitter e = { .emit = emit, .context = context, .count = 0 };
-
     /*
      * va_list can't be passed around by value safely on all platforms, so we
      * work on our own copy (va_copy) and clean it up at the end.
@@ -146,7 +171,11 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
     const char *p = format;
     while (*p != '\0') {
         if (*p != '%') {
-            out(&e, *p++);
+            /* The literal text up to the next conversion, as one run. */
+            const char *start = p;
+            while (*p != '\0' && *p != '%')
+                p++;
+            out_run(&e, start, (size_t)(p - start));
             continue;
         }
         const char *conversion_start = p;   /* to print bad specs verbatim */
@@ -235,8 +264,7 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
         char letter = *p;
         if (letter == '\0') {
             /* Format ended in the middle of a %...: print what we saw. */
-            while (conversion_start < p)
-                out(&e, *conversion_start++);
+            out_run(&e, conversion_start, (size_t)(p - conversion_start));
             break;
         }
         p++;
@@ -296,14 +324,25 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
             break;
         default:
             /* Unknown conversion: print it unchanged so the bug is visible. */
-            while (conversion_start < p)
-                out(&e, *conversion_start++);
+            out_run(&e, conversion_start, (size_t)(p - conversion_start));
             break;
         }
     }
 
     va_end(ap);
     return e.count;
+}
+
+size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list args)
+{
+    struct emitter e = { .emit = emit, .run = NULL, .context = context, .count = 0 };
+    return format_engine(e, format, args);
+}
+
+size_t kvformat_runs(format_run_fn run, void *context, const char *format, va_list args)
+{
+    struct emitter e = { .emit = NULL, .run = run, .context = context, .count = 0 };
+    return format_engine(e, format, args);
 }
 
 /* ============================================= output to a text buffer === */
@@ -314,19 +353,23 @@ struct buffer_context {
     size_t used;        /* characters written so far (excluding '\0')   */
 };
 
-static void emit_to_buffer(char c, void *context)
+static void run_to_buffer(const char *text, size_t length, void *context)
 {
     struct buffer_context *b = context;
     /* Keep the last byte free for the terminating '\0'. Characters beyond
-     * the end are simply counted but not stored. */
-    if (b->used + 1 < b->size)
-        b->buffer[b->used++] = c;
+     * the end are simply counted (by the engine) but not stored. */
+    if (b->used + 1 >= b->size)
+        return;
+    size_t room = b->size - 1 - b->used;
+    size_t n = length < room ? length : room;
+    memcpy(b->buffer + b->used, text, n);
+    b->used += n;
 }
 
 size_t kvsnprintf(char *buffer, size_t size, const char *format, va_list args)
 {
     struct buffer_context b = { .buffer = buffer, .size = size, .used = 0 };
-    size_t total = kvformat(emit_to_buffer, &b, format, args);
+    size_t total = kvformat_runs(run_to_buffer, &b, format, args);
     if (size > 0)
         buffer[b.used] = '\0';
     return total;

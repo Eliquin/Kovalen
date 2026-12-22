@@ -1356,7 +1356,12 @@ kernel keeps the count, so it holds for the login screen, `su`, `sudo`
 and `passwd` alike, and a try that comes too early is not even looked at
 (the login screen shows "Try again in 8 s" and counts down). An unknown
 name waits and takes as long as a wrong password, and the screen answers
-both alike, so neither tells a guesser anything. Every wrong password is in the security log. FAT32 has no owners of its own: on the system disk the
+both alike, so neither tells a guesser anything. Every wrong password is in the security log.
+Early in a boot on a computer whose random generator is not ready yet, a
+login or a new password can be answered "Not yet": nothing was checked or
+changed; move the mouse and type a little, then try again. An account
+can't be deleted while it is logged in, and a login can't slip in while
+it is being deleted. FAT32 has no owners of its own: on the system disk the
 owner comes from where a file is (in `Kovalen/Home/alice`: alice's), on any
 other FAT32 disk - a USB stick - everything belongs to whoever is logged
 in. `chmod` there sets or clears the read-only attribute, which Windows

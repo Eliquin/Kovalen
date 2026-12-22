@@ -623,7 +623,8 @@ static void step_file_system(void)
     /* From now on the disk flusher also syncs the filesystems (FAT keeps
      * state of its own in memory; see block_set_sync_hook). */
     block_set_sync_hook(vfs_sync_all);
-    block_set_change_hook(disk_service_changed);
+    if (block_add_change_hook(disk_service_changed) < 0)
+        panic("step_file_system: no room for the disk service's change hook");
     klog_ok("File system: / and /tmp in RAM, programs in /bin");
     __atomic_store_n(&rescue_possible, true, __ATOMIC_RELEASE);  /* a hang may rescue now */
 }

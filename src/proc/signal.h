@@ -149,6 +149,15 @@ void signal_note_restart_deadline(uint64_t deadline);
 /* The signals pending for the calling thread (its own and its process's). */
 uint64_t signal_pending_current(void);
 
+/* SYS_HANDLE_WAIT with a struct handle_wait_signals (K239, K245): set
+ * the wait's mask (if set_mask) and watch set before the wait, ask which
+ * watched signals are pending, and end the watch (putting the mask back
+ * unless the call returns -EINTR: then delivery does, as for
+ * SIGNAL_SUSPEND). signal.c says more. */
+void signal_handle_wait_begin(bool set_mask, uint64_t mask, uint64_t watch);
+uint64_t signal_handle_wait_watched(uint64_t watch);
+void signal_handle_wait_end(bool interrupted);
+
 /* SYS_SIGNAL (abi/signal.h). */
 int64_t sys_signal(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 

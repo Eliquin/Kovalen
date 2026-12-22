@@ -304,27 +304,55 @@ int exec_policy_check(const char *path)
  * The file, in the security store:
  *   # comments
  *   allow<TAB>DEVICE<TAB>FLAGS<TAB>PATH       (DEVICE "-" for memory)
+ *   # end of the execution policy             the last line (K500)
  * The path is last, so it may hold spaces. A damaged file is ignored as
  * a whole: no place is trusted then but /bin - which can't lock anyone
  * out, because everything Kovalen needs is in /bin.
+ *
+ * THE END LINE (K500) is a comment, so older builds read a newer file,
+ * and a file without it (saved before K500) still reads. It decides only
+ * a lone `exec-policy.new` - a first save cut before its rename, read in
+ * the file's place (security_store_settle): a prefix cut between two
+ * lines, or inside a path ("/disk/apps/x" cut to "/disk/a", ANOTHER
+ * folder), can parse, but never ends with the end line, so it is kept
+ * aside and never trusted.
  */
+#define POLICY_END_LINE "# end of the execution policy\n"
+/* Every place at its longest ("allow", a 15-byte device, "@" and 8 hex
+ * digits, 10 digits of flags, a path, 4 separators) with the two comment
+ * lines and the end line fits the file: a full policy always saves. */
+_Static_assert(256 + SECURITY_PLACES_MAX * (5 + 15 + 9 + 10 + FILE_PATH_MAX + 4) +
+               sizeof POLICY_END_LINE <= POLICY_FILE_MAX, "a full policy must fit its file");
+
+/* The file's text into out[size]: its length, or 0 if it doesn't fit
+ * (never a cut file: the save refuses it, -EFBIG). */
 static size_t format_policy(char *out, size_t size)
 {
-    size_t n = ksnprintf(out, size, "# Kovalen execution control: the places programs may "
-                         "run from besides /bin.\n# Written by the security service; change "
-                         "it with 'security allow' / 'security disallow'.\n");
+    size_t at = ksnprintf(out, size, "# Kovalen execution control: the places programs may "
+                          "run from besides /bin.\n# Written by the security service; "
+                          "change it with 'security allow' / 'security disallow'.\n");
     uint64_t flags = spin_lock_irqsave(&policy_lock);
-    for (size_t i = 0; i < place_count && n < size; i++) {
+    for (size_t i = 0; i < place_count && at < size; i++) {
         const char *device = places[i].device[0] ? places[i].device : "-";
         if (places[i].volume != 0)      /* the device with its volume: usb0@1A2B3C4D */
-            n += ksnprintf(out + n, size - n, "allow\t%s@%08x\t%u\t%s\n", device,
-                           places[i].volume, places[i].flags, places[i].path);
+            at += ksnprintf(out + at, size - at, "allow\t%s@%08x\t%u\t%s\n", device,
+                            places[i].volume, places[i].flags, places[i].path);
         else
-            n += ksnprintf(out + n, size - n, "allow\t%s\t%u\t%s\n", device,
-                           places[i].flags, places[i].path);
+            at += ksnprintf(out + at, size - at, "allow\t%s\t%u\t%s\n", device,
+                            places[i].flags, places[i].path);
     }
     spin_unlock_irqrestore(&policy_lock, flags);
-    return n < size ? n : size;
+    if (at < size)
+        at += ksnprintf(out + at, size - at, "%s", POLICY_END_LINE);
+    return at < size ? at : 0;
+}
+
+/* Does `text` end with the end line, as a line of its own (K500)? */
+static bool policy_complete(const char *text, size_t size)
+{
+    size_t n = sizeof POLICY_END_LINE - 1;
+    return size >= n && memcmp(text + size - n, POLICY_END_LINE, n) == 0 &&
+           (size == n || text[size - n - 1] == '\n');
 }
 
 static int parse_policy(const char *text, size_t size, struct security_place *out,
@@ -403,14 +431,19 @@ static int parse_policy(const char *text, size_t size, struct security_place *ou
 
 void exec_policy_load_store(void)
 {
+    /* change_mutex from the read to the settle (K500): a save (all under
+     * it) can't put a newer NAME.new in place of the one judged here. */
+    mutex_lock(&change_mutex);
     void *data;
     size_t size;
     int err = security_store_read(EXEC_POLICY_FILE, POLICY_FILE_MAX, &data, &size);
     if (err == -ENOENT) {
+        mutex_unlock(&change_mutex);
         klog_info("Security: no execution policy saved: programs run from /bin only");
         return;
     }
     if (err < 0) {
+        mutex_unlock(&change_mutex);
         klog_fail("Security: can't read the execution policy (%s): programs run from "
                   "/bin only", error_name(err));
         return;
@@ -418,7 +451,25 @@ void exec_policy_load_store(void)
     struct security_place *parsed = kmalloc(sizeof places);
     size_t count = 0;
     err = parsed == NULL ? -ENOMEM : parse_policy(data, size, parsed, &count);
+    /* Whole: it parses and ends with the end line (above). */
+    bool whole = err == 0 && policy_complete(data, size);
     kfree(data);
+    /* What was read may be an unfinished first save (K426): whole, it
+     * becomes the file; cut short, it is kept aside and there is no
+     * policy, as before that save. When `exec-policy` itself was read
+     * (settle: 0) the end line doesn't matter: a file saved before K500
+     * has none. (Out of memory says nothing.) */
+    if (err != -ENOMEM) {
+        unsigned number = 0;
+        if (security_store_settle(EXEC_POLICY_FILE, whole, &number) == 1 && !whole) {
+            mutex_unlock(&change_mutex);
+            klog_warn("Security: an unfinished first save of the execution policy was "
+                      "kept aside (%s.unfinished-%u): programs run from /bin only",
+                      EXEC_POLICY_FILE, number);
+            kfree(parsed);
+            return;
+        }
+    }
     if (err == 0) {
         uint64_t flags = spin_lock_irqsave(&policy_lock);
         memcpy(places, parsed, sizeof places);
@@ -430,6 +481,7 @@ void exec_policy_load_store(void)
         klog_fail("Security: the execution policy file is damaged (%s): programs run "
                   "from /bin only", error_name(err));
     }
+    mutex_unlock(&change_mutex);
     kfree(parsed);
 }
 
@@ -440,7 +492,7 @@ static int save_locked(void)
     if (text == NULL)
         return -ENOMEM;
     size_t n = format_policy(text, POLICY_FILE_MAX);
-    int err = security_store_replace(EXEC_POLICY_FILE, text, n);
+    int err = n == 0 ? -EFBIG : security_store_replace(EXEC_POLICY_FILE, text, n);
     kfree(text);
     return err == -ENOENT ? 0 : err;     /* no store: kept in memory only */
 }

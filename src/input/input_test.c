@@ -710,7 +710,7 @@ KTEST(input_key_repeat_and_layout_are_configurable)
 KTEST(input_configuration_belongs_to_the_person_logged_in)
 {
     struct cred root = CRED_ROOT, user = CRED_USER;
-    const char *why;
+    uint32_t why;
     KCHECK_EQ(input_may_configure(&root, false, &why), 0);
     if (session_user(NULL, 0, NULL)) {
         /* Skipped: someone is logged in. */
@@ -718,11 +718,13 @@ KTEST(input_configuration_belongs_to_the_person_logged_in)
     }
     /* G8b: with nobody logged in, root only - and it says so. */
     KCHECK_EQ(input_may_configure(&user, true, &why), -EPERM);
-    KCHECK(strstr(why, "root") != NULL);
+    KCHECK_EQ(why, INPUT_REASON_NOBODY_LOGGED_IN);
+    KCHECK(strstr(input_reason_text(why), "root") != NULL);
     /* Nobody while the secure screen or a lock has the keyboard. */
     input_secure_hold(true);
     KCHECK_EQ(input_may_configure(&root, true, &why), -EBUSY);
-    KCHECK(strstr(why, "secure screen") != NULL);
+    KCHECK_EQ(why, INPUT_REASON_SECURE_OR_LOCKED);
+    KCHECK(strstr(input_reason_text(why), "secure screen") != NULL);
     input_secure_hold(false);
     KCHECK_EQ(input_may_configure(&root, true, &why), 0);
 }

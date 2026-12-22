@@ -96,6 +96,52 @@ static int t_store_set_aside(void)
     return ++asides;
 }
 
+/* K427: the damaged file kept aside, read back (aside_read_error < 0:
+ * that read fails). */
+static int64_t aside_read_error;
+static int     aside_reads;
+
+static int64_t t_store_read_aside(void *out, size_t size)
+{
+    aside_reads++;
+    if (aside_read_error < 0)
+        return aside_read_error;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (asides == 0)
+        return -ENOENT;
+    if ((size_t)aside_size > size)
+        return -EFBIG;
+    memcpy(out, aside, (size_t)aside_size);
+    return aside_size;
+}
+
+/* K426: what the store holds is accounts.new without accounts (a first
+ * save cut before its rename) while `store_unfinished`; settled, it
+ * becomes the file (whole) or is kept aside (not: unfinished_asides). */
+static bool     store_unfinished;
+static int      unfinished_asides;
+static int      settles;
+
+static int settle_error;                /* 0, or what settle fails with */
+
+static int t_store_settle(bool whole)
+{
+    settles++;
+    if (settle_error != 0)
+        return settle_error;
+    if (store_size == -ENODEV)
+        return -ENODEV;
+    if (!store_unfinished)
+        return 0;
+    store_unfinished = false;
+    if (!whole) {
+        store_size = -ENOENT;
+        unfinished_asides++;
+    }
+    return 1;
+}
+
 static void t_pause_ms(uint64_t ms)
 {
     paused_ms += ms;
@@ -121,8 +167,14 @@ static void t_event(uint64_t request, uint32_t type, const char *who, const char
     events++;
 }
 
-static void t_random(void *out, size_t size)
+static bool random_not_ready;           /* K470: the generator not ready */
+static int  random_calls;
+
+static int t_random(void *out, size_t size)
 {
+    random_calls++;
+    if (random_not_ready)
+        return -ENOTREADY;
     uint8_t *p = out;
     for (size_t i = 0; i < size; i++) {
         random_state ^= random_state << 13;
@@ -130,6 +182,7 @@ static void t_random(void *out, size_t size)
         random_state ^= random_state << 17;
         p[i] = (uint8_t)random_state;
     }
+    return 0;
 }
 
 static uint64_t t_now_ms(void)
@@ -164,6 +217,8 @@ static const struct accountk_io test_io = {
     .store_read = t_store_read,
     .store_replace = t_store_replace,
     .store_set_aside = t_store_set_aside,
+    .store_settle = t_store_settle,
+    .store_read_aside = t_store_read_aside,
     .pause_ms = t_pause_ms,
     .publish = t_publish,
     .event = t_event,
@@ -228,6 +283,10 @@ static void start(uint32_t extra)
     aside_answer = 0;
     read_errors = 0;
     kept_len = 0;                       /* a new boot: nothing kept */
+    store_unfinished = false;
+    unfinished_asides = 0;
+    aside_read_error = 0;
+    aside_reads = 0;
     keeps = 0;
     throttle_reset();
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE | extra);
@@ -421,6 +480,63 @@ static void test_reset_root(void)
     CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_MUST_CHANGE), "and must be changed");
 }
 
+/* K499: a uid is never given twice. Deleting the newest account and
+ * making one of its name gives another uid (so a login whose password
+ * was checked for the old one is refused at the kernel's commit), after
+ * a restart too; an older file without the next-uid line starts from
+ * its highest uid + 1; and when the numbers are used up, no account. */
+static void test_uids_are_never_given_twice(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuida", "one", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "two", NULL), 0);
+    uint32_t b = answer.uid;
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "again", NULL), 0);
+    uint32_t b2 = answer.uid;
+    CHECK(b2 > b, "made again, ktuidb gets a new uid (%u, was %u)", b2, b);
+    char line[32];
+    snprintf(line, sizeof line, "# next-uid %u\n", b2 + 1);
+    CHECK(store_has(line), "the file keeps the next uid");
+    /* A restart reads it: deleted again, then made again, still new. */
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "third", NULL), 0);
+    CHECK(answer.uid == b2 + 1, "after a restart, %u (not %u again)", answer.uid, b2);
+
+    /* An older file (no next-uid line) is read; the next is highest + 1. */
+    static const char old[] =
+        "root:0:0:default::\n"
+        "alice:1004:1004:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n";
+    start(0);
+    memcpy(store, old, sizeof old - 1);
+    store_size = (int64_t)(sizeof old - 1);
+    accounts_reload(true);
+    CHECK(listed("alice") != NULL, "an older file is read");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidc", "x", NULL), 0);
+    CHECK_EQ(answer.uid, 1005u);
+    CHECK(store_has("# next-uid 1006\n"), "and the line is written from then on");
+
+    /* The numbers used up: -ENOSPC, nothing written. */
+    static const char full[] = "# next-uid 65534\nroot:0:0:default::\n";
+    start(0);
+    memcpy(store, full, sizeof full - 1);
+    store_size = (int64_t)(sizeof full - 1);
+    accounts_reload(true);
+    size_t writes = store_writes;
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+    CHECK_EQ(store_writes, writes);
+    static const char last[] = "# next-uid 65533\nroot:0:0:default::\n";
+    memcpy(store, last, sizeof last - 1);
+    store_size = (int64_t)(sizeof last - 1);
+    accounts_reload(true);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), 0);
+    CHECK_EQ(answer.uid, 65533u);
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidd", NULL, NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+}
+
 static const char *const bad_files[] = {
     "",                                                 /* no root            */
     "root:0:0:default::\nroot:0:0:default::\n",         /* twice              */
@@ -441,26 +557,42 @@ static const char *const bad_files[] = {
     "root:0:0:default::x\n",                            /* seven fields       */
     "root:0:0:default:\n",                              /* five               */
     "root:0:0:default::\nbob:99999999999:1:1:x:y\n",    /* a number too big   */
+    "# next-uid 999\nroot:0:0:default::\n",             /* K499: not a person's */
+    "# next-uid 65535\nroot:0:0:default::\n",           /* past the last + 1  */
+    "# next-uid \nroot:0:0:default::\n",                /* no number          */
+    "# next-uid 1000x\nroot:0:0:default::\n",           /* not a number       */
+    "# next-uid 1000\n# next-uid 1001\nroot:0:0:default::\n",   /* twice    */
 };
 
 static void test_the_file_is_read_strictly(void)
 {
     static struct accountk_account list[ACCOUNT_LIST_MAX];
     for (size_t i = 0; i < sizeof bad_files / sizeof bad_files[0]; i++)
-        CHECK_EQ(accounts_parse(bad_files[i], strlen(bad_files[i]), list), -EINVAL);
+        CHECK_EQ(accounts_parse(bad_files[i], strlen(bad_files[i]), list, NULL), -EINVAL);
     static const char nul[] = "root:0:0:\0default::\n";
-    CHECK_EQ(accounts_parse(nul, sizeof nul - 1, list), -EINVAL);
+    CHECK_EQ(accounts_parse(nul, sizeof nul - 1, list, NULL), -EINVAL);
 
     /* What accountk writes it reads back, the same. */
     start(0);
     ask(ACCOUNT_REQ_CREATE, "ktalice", "one", NULL);
     ask(ACCOUNT_REQ_CREATE, "ktbob", "two", NULL);
-    CHECK_EQ(accounts_parse(store, (size_t)store_size, list), 0);
+    uint32_t next = 0;
+    CHECK_EQ(accounts_parse(store, (size_t)store_size, list, &next), 0);
     static char again[ACCOUNT_SVC_FILE_MAX];
-    size_t n = accounts_format(list, again, sizeof again);
+    size_t n = accounts_format(list, next, again, sizeof again);
     CHECK(n == (size_t)store_size && memcmp(again, store, n) == 0, "format(parse(file)) = file");
+    /* K426: only a whole file ends with the end line; a prefix that ends
+     * between two lines still parses. */
+    CHECK(accounts_complete(store, (size_t)store_size), "a written file is complete");
+    const char *bob = strstr(store, "ktbob:");
+    if (bob != NULL) {
+        size_t prefix = (size_t)(bob - store);
+        CHECK_EQ(accounts_parse(store, prefix, list, NULL), 0);
+        CHECK(!accounts_complete(store, prefix), "a prefix between two lines is not complete");
+    }
+    CHECK(!accounts_complete(store, (size_t)store_size - 1), "nor one byte short");
     static const char crlf[] = "# comment\r\n\r\nroot:0:0:default::\r\n";
-    CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list), 0);
+    CHECK_EQ(accounts_parse(crlf, sizeof crlf - 1, list, NULL), 0);
 
     /* A full table: no more. */
     start(0);
@@ -492,6 +624,51 @@ static void test_requests_from_a_broken_kernel(void)
     CHECK_EQ(ask(ACCOUNT_REQ_CHECK, "", "", NULL), -EACCES);
 }
 
+/* K470: the kernel's random generator not ready (no processor source
+ * Kovalen counts on, early in a boot). Every request that needs fresh
+ * bytes - the waits' key for a check, a new password's salt - answers
+ * -ENOTREADY ("not yet") and changes nothing; once it is ready, the same
+ * requests pass. accountk itself keeps running. */
+static void test_not_ready_is_not_yet(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktready", "first one", NULL), 0);
+    size_t before = directory_count;
+    int writes = store_writes;
+    throttle_reset();                   /* a new accountk: no waits' key yet */
+    random_not_ready = true;
+    random_calls = 0;
+    CHECK_EQ(check("ktready", "first one"), -ENOTREADY);
+    CHECK_EQ(check("root", "toor"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_WAIT_MS, "ktready", NULL, NULL), -ENOTREADY);
+    CHECK_EQ(answer.wait_ms, 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), -ENOTREADY);
+    CHECK(random_calls > 0, "the generator was asked");
+    /* The key comes; a salt still can't: the password stays as it was. */
+    random_not_ready = false;
+    CHECK_EQ(throttle_prepare(), 0);
+    random_not_ready = true;
+    CHECK_EQ(check("ktready", "first one"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktready", "new one", NULL), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktready", "first one", "new one"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret"), -ENOTREADY);
+    CHECK(listed("ktlater") == NULL, "nothing made");
+    CHECK_EQ(directory_count, before);
+    CHECK_EQ(store_writes, writes);
+    CHECK_EQ(check("ktready", "first one"), 0);
+    CHECK_EQ(check("ktready", "new one"), -EACCES);
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
+          "root keeps the built-in password");
+    /* A delete needs no random bytes. */
+    CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktready", NULL, NULL), 0);
+    /* Ready: the same requests pass. */
+    random_not_ready = false;
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), 0);
+    CHECK_EQ(check("ktlater", "second one"), 0);
+}
+
 /* ---------------------------------------------------------- throttle -- */
 
 static void throttle_on(uint64_t now)
@@ -499,6 +676,7 @@ static void throttle_on(uint64_t now)
     start(0);
     throttle_enable(true);
     throttle_reset();
+    CHECK_EQ(throttle_prepare(), 0);    /* the waits' key, as a request makes it */
     clock_ms = now;
 }
 
@@ -589,6 +767,7 @@ static void test_a_restart_keeps_the_waits(void)
     kept_len = 1000;
     throttle_reset();
     accounts_start(0);
+    CHECK_EQ(throttle_prepare(), 0);    /* (a new key: none was taken back) */
     CHECK_EQ(throttle_wait_ms("root"), 0);
     CHECK(!throttle_restore(kept_buf, kept_len), "a foreign copy is refused");
     throttle_enable(false);
@@ -748,11 +927,22 @@ static void test_fail_closed(void)
     /* Recovery: only RECOVER, only with an acceptable password. */
     CHECK_EQ(recover_as("toor", ACCOUNT_REQ_BY_RESCUE), -EINVAL);
     CHECK_EQ(recover_as("new root", 0), -EINVAL);
+    /* K427: after those restarts the whole lines were read back from the
+     * file aside: carol (whole) comes back with her password; dan (twice)
+     * and the broken root line are not kept (3 lines); the next uid stays
+     * past them. */
+    CHECK(aside_reads > 0, "the file aside was read back after the restart");
     CHECK_EQ(recover_as("new root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK(strstr(last_event_text, "1 kept, 3 not") != NULL,
+          "the recovery says what was kept and what not: %s", last_event_text);
     CHECK_EQ(check("root", "new root"), 0);
     CHECK(store_has("root:0:0:"), "a new file is written");
-    /* After a restart (salvage lost: its lines are in the file aside),
-     * root only. */
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+    CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
+    CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "carol kept, dan not");
+    const struct account_svc_entry *carol = listed("ktcarol");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "x", NULL), 0);
+    CHECK(carol != NULL && answer.uid > carol->uid + 1, "no uid given twice: %u", answer.uid);
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK_EQ(check("root", "new root"), 0);
     CHECK_EQ(recover_as("again", ACCOUNT_REQ_BY_RESCUE), -EALREADY);
@@ -780,6 +970,26 @@ static void test_fail_closed(void)
     CHECK(listed("ktdan") == NULL, "a line twice is kept neither time");
     CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "the new file has carol, not dan");
 
+    /* K427: the file aside can't be read back after a restart: a
+     * recovery keeps root alone (and says so), never anything half-read. */
+    memcpy(store, good, (size_t)good_size);
+    store_size = good_size;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    root_line = strstr(store, "root:0:0:");
+    if (root_line != NULL)
+        root_line[5] = 'X';
+    asides = 0;
+    accounts_reload(true);              /* damaged: kept aside */
+    CHECK_EQ(asides, 1);
+    aside_read_error = -EIO;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);   /* -ESTALE */
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, store_writes, "aside unreadable");
+    CHECK_EQ(recover_as("only root", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK(strstr(last_event_text, "0 kept") != NULL, "says none kept: %s", last_event_text);
+    CHECK_EQ(check("root", "only root"), 0);
+    CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
+    aside_read_error = 0;
+
     /* Too big, or not a file: damaged too. */
     start(0);
     store_size = 0;
@@ -803,6 +1013,115 @@ static void test_fail_closed(void)
           "the damaged file is not written over");
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);   /* memory only */
     CHECK(store_writes == writes, "memory only after it");
+}
+
+/*
+ * K426: the first save of the accounts cut before its rename leaves only
+ * accounts.new, which may be short (a prefix of the file). The store reads
+ * it in the file's place; accountk judges it. Short: kept aside, never
+ * "damaged" - root is not locked, the store is as before that save (none:
+ * a new system disk, and what is in memory is saved again). Whole: it
+ * becomes the file. And a damaged accounts file itself stays damaged.
+ */
+static uint32_t account_flags_of_root(void)
+{
+    const struct account_svc_entry *root = listed("root");
+    return root != NULL ? root->flags : 0xffffffffu;
+}
+
+static void test_an_unfinished_first_save(void)
+{
+    start(0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
+    char whole[ACCOUNT_SVC_FILE_MAX];
+    int64_t whole_size = store_size;
+    memcpy(whole, store, (size_t)whole_size);
+
+    /* Short: cut in the middle of carol's line. */
+    const char *carol = strstr(store, "ktcarol:");
+    CHECK(carol != NULL, "carol is in the file");
+    int64_t cut = carol != NULL ? (int64_t)(carol - store) + 12 : 10;
+    store_size = cut;
+    store_unfinished = true;
+    size_t writes = store_writes;
+    asides = 0;
+    settles = 0;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(settles, 1);
+    CHECK_EQ(unfinished_asides, 1);
+    CHECK_EQ(asides, 0);                /* not kept aside as damaged */
+    const struct account_svc_entry *root = root_entry();
+    CHECK(root != NULL && !(root->flags & (ACCOUNT_ENTRY_STORE_DAMAGED |
+                                           ACCOUNT_ENTRY_STORE_UNREADABLE)),
+          "root is not locked (flags %x)", root != NULL ? root->flags : 0);
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
+          "as on a new system disk: root has the built-in password");
+    CHECK_EQ(check("root", "toor"), 0);
+    CHECK(store_writes == writes + 1 && store_size > 0, "what is in memory was saved again");
+    CHECK(listed("ktcarol") == NULL, "the cut save's account is not taken from it");
+
+    /* The same, with a damaged file kept aside earlier: still locked. */
+    start(0);
+    asides = 1;                         /* accounts.damaged-1 is there */
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = cut;
+    store_unfinished = true;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(unfinished_asides, 1);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "unfinished save after a damaged one");
+
+    /* Short, cut between two lines: it parses, as a shorter list - and is
+     * still kept aside (no end line). */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = carol != NULL ? (int64_t)(carol - store) : 10;
+    store_unfinished = true;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(unfinished_asides, 1);
+    CHECK((account_flags_of_root() & (ACCOUNT_ENTRY_DEFAULT_PASSWORD |
+                                      ACCOUNT_ENTRY_STORE_DAMAGED)) ==
+          ACCOUNT_ENTRY_DEFAULT_PASSWORD, "not locked, as a new disk (%x)",
+          account_flags_of_root());
+
+    /* Cut between two lines, and the settle fails (a read-only volume,
+     * every .unfinished-N taken): never taken as the list - root locked as
+     * for an unreadable file, nothing saved, carol not lost for good
+     * (review of K426). */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = carol != NULL ? (int64_t)(carol - store) : 10;
+    store_unfinished = true;
+    settle_error = -EROFS;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    settle_error = 0;
+    CHECK(store_writes == writes, "nothing saved over the cut file");
+    CHECK(account_flags_of_root() & ACCOUNT_ENTRY_STORE_UNREADABLE,
+          "root locked while it can't be settled (%x)", account_flags_of_root());
+    CHECK(check("root", "toor") != 0, "no built-in password");
+    store_unfinished = false;
+
+    /* Whole (cut after its sync, before its rename): it is the file. */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = whole_size;
+    store_unfinished = true;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK(!store_unfinished, "settled");
+    CHECK_EQ(unfinished_asides, 0);
+    CHECK_EQ(check("ktcarol", "persist me"), 0);
+
+    /* The file itself (not unfinished) damaged: damaged, as before. */
+    start(0);
+    memcpy(store, whole, (size_t)whole_size);
+    store_size = cut;
+    asides = 0;
+    writes = store_writes;
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(asides, 1);
+    CHECK_EQ(unfinished_asides, 0);
+    check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "a short accounts file");
 }
 
 static void test_unreadable(void)
@@ -856,9 +1175,29 @@ static void test_salvage(void)
         "0000000000000000000000000000000000000000000000000000000000000000\n"
         "carl:1001:1001:1:00000000000000000000000000000000:"
         "0000000000000000000000000000000000000000000000000000000000000000\n";
-    CHECK_EQ(accounts_salvage(text, sizeof text - 1, list), 1);
+    struct accounts_salvage_report report;
+    CHECK_EQ(accounts_salvage(text, sizeof text - 1, list, &report), 1);
+    CHECK_EQ(report.refused, 4u);       /* root's broken line, "bad line", bob, carl */
+    /* bob and carl were refused, but 1001 was given: the next is past it. */
+    CHECK_EQ(report.next_uid, 1002u);
     CHECK(strcmp(list[0].name, "alice") == 0, "alice kept; bob and carl share 1001");
-    CHECK_EQ(accounts_salvage("", 0, list), 0);
+    CHECK_EQ(accounts_salvage("", 0, list, NULL), 0);
+    /* K499 review: the highest uid on a broken line, the next-uid line
+     * lost - the next uid after the recovery is still past it. */
+    static const char lost[] =
+        "root:0:0:default::\n"
+        "alice:1000:1000:1:00000000000000000000000000000000:"
+        "0000000000000000000000000000000000000000000000000000000000000000\n"
+        "dora:1007:1007:1:0000broken\n"
+        "# next-uid 10x8\n";
+    CHECK_EQ(accounts_salvage(lost, sizeof lost - 1, list, &report), 1);
+    CHECK_EQ(report.refused, 1u);
+    CHECK_EQ(report.next_uid, 1008u);
+    /* A number past the people's range on a broken line counts for
+     * nothing (it could never have been given). */
+    static const char odd[] = "eve:4294967295:0:x\n";
+    CHECK_EQ(accounts_salvage(odd, sizeof odd - 1, list, &report), 0);
+    CHECK_EQ(report.next_uid, 0u);
 }
 
 int accountk_selftest(void)
@@ -871,10 +1210,13 @@ int accountk_selftest(void)
     test_the_store();
     test_reset_root();
     test_the_file_is_read_strictly();
+    test_uids_are_never_given_twice();
     test_requests_from_a_broken_kernel();
     test_fail_closed();
     test_unreadable();
     test_salvage();
+    test_an_unfinished_first_save();
+    test_not_ready_is_not_yet();
     test_waits_grow_up_to_30_s();
     test_the_check_keeps_the_wait();
     test_names_in_one_bucket_keep_separate_waits();

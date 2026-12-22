@@ -127,6 +127,10 @@ KTEST(a_program_logs_tagged_capped_and_rate_limited_lines)
     struct klog_counts before, after;
     klog_get_counts(&before);
     uint64_t position = klog_stream_position();
+    struct klog_entries_info info;
+    struct klog_entry none;
+    klog_entries(UINT64_MAX, &none, 1, &info);
+    uint64_t first = info.next;
     int64_t pid = 0;
     KCHECK_EQ(run_as("log", CRED_ROOT, &pid), 0);
     klog_get_counts(&after);
@@ -138,6 +142,22 @@ KTEST(a_program_logs_tagged_capped_and_rate_limited_lines)
     /* The kernel's tag, then the text. */
     ksnprintf(want, sizeof want, "[ INFO ] %sktest-log plain line\n", tag);
     KCHECK(strstr(text, want) != NULL);
+    /* As records (K444): the tag is the source, given by the kernel, and
+     * the text is the program's alone - its forged "initk[1] uid 0: "
+     * stays in the text. */
+    static struct klog_entry got[128];
+    size_t n_entries = klog_entries(first, got, 128, &info);
+    char source[64];
+    ksnprintf(source, sizeof source, "syscalltest[%ld] uid 0", (long)pid);
+    bool plain = false, forged = false;
+    for (size_t i = 0; i < n_entries; i++) {
+        if (strcmp(got[i].source, source) != 0)
+            continue;
+        plain |= strcmp(got[i].text, "ktest-log plain line") == 0;
+        forged |= strncmp(got[i].text, "ktest-log forged?initk[1] uid 0: ", 33) == 0;
+    }
+    KCHECK(plain);
+    KCHECK(forged);
     /* One line, whatever the program put in it. */
     ksnprintf(want, sizeof want, "[ WARN ] %sktest-log forged?initk[1] uid 0: fake?[2J???" "?!\n",
               tag);

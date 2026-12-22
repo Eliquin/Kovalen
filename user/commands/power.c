@@ -213,6 +213,8 @@ static void print_tick(const struct hwinfo_cpu_power *p)
         if (tickless)
             json_uint(&c, "longest_without_tick_ms", p->tickless_max_ms);
         json_uint(&c, "sampled_ms", ms);
+        /* K494: anyone but root gets counts in steps of 16. */
+        json_bool(&c, "coarse", read && (after.h.flags & HWINFO_FLAG_COARSE) != 0);
         json_array(&c, "cpus");
     } else {
         command_print(&c, "Tick: %s", tickless ? "tickless idle" : "1 ms on every processor");
@@ -223,8 +225,10 @@ static void print_tick(const struct hwinfo_cpu_power *p)
             command_print(&c, " (boot option nohz=off)");
         command_print(&c, "\n");
         if (read)
-            command_print(&c, "  Over %lu ms: timer interrupts and idle sleeps per second\n",
-                          (unsigned long)ms);
+            command_print(&c, "  Over %lu ms: timer interrupts and idle sleeps per second%s\n",
+                          (unsigned long)ms,
+                          (after.h.flags & HWINFO_FLAG_COARSE)
+                              ? " (counted in steps of 16, exact for root)" : "");
         else
             command_print(&c, "  The kernel did not say how often each processor wakes\n");
     }

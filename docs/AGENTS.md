@@ -83,10 +83,20 @@ recorded with its reason ("refused: the console's typed input is the
 person's", "... mode (Ctrl+C, echo) is the person's", "a terminal window
 is the person's").
 
+**Who has the keyboard** (`INPUT_CONFIG_GET_OWNER`, K437): an agent may
+ask, and gets the state only - whether a program holds the input, the
+secure screen or a lock has it, a program is barred - with no other
+program's pid, agent or name and no console counts (another program's
+details are not its to see). Enough to tell the person why it can't act
+("the screen is locked").
+
 **Never allowed, whatever it holds** (no "tool" grant exists yet, PLAN.md
-debt): the screen, the keyboard and mouse, the clipboard, sound, disks
+debt): the screen, the keyboard and mouse (but for the owner record
+above), the clipboard, sound, disks
 and volumes, the session, accounts, logging in, the machine's power and
-clock, the list of programs and their details, the services (a port
+clock, the list of programs and their details, the list of every
+program's sockets and the connection log (`SOCKET_LIST`, netstat;
+`NET_CONN_LOG`: other programs' connections, K410), the services (a port
 looked up or published by name), the network's settings, and folding
 the person's randomness into a new key (`SECURITY_RANDOM_FOLD`: the
 person's own act in Settings, never a loop's; what the generator is built
@@ -206,7 +216,10 @@ waits in the kernel, one per agent, until:
   wants in plain words, its reason marked as its own (unchecked) words,
   and for how long: what it asked, 10 minutes, 1 hour, 1 day, or until
   taken back (that last only if the person picks it). Allow is not live
-  for its first second; closing the window denies; input that is not the
+  until the window has been in front of the person - on the screen,
+  shown and active - for a second (K486: counted from its first frame,
+  not from the program's start; dead again while another window is
+  active, and the second starts over); closing the window denies; input that is not the
   person's (kui's agent actions) is ignored. **Allow** makes the grant
   exactly as `agents grant` would, the folder resolved with the
   answering person's rights - and only if the path the agent wrote,
@@ -385,8 +398,11 @@ repeats or its release, and a full or stuck queue changes nothing), and
 wakes the kernel thread `agents-stop`, which pauses each active agent as
 `agents pause` would (each with a record: "paused by Ctrl+Alt+Pause (the
 person at the keyboard)"), then writes one kernel log line and one
-security event naming them. Resuming is the person's choice, agent by
-agent (`agents resume NAME`). On a laptop without a Pause key the
+security event naming them. The desktop shows a notice of it ("Agents
+paused", with how many; K434): it reads `AGENT_STOP_KEY` (root and the
+person logged in) every second and announces each new round. Resuming is
+the person's choice, agent by agent (`agents resume NAME`, Settings > AI
+and agents). On a laptop without a Pause key the
 keyboard's own Fn combination for Pause (or Break: Ctrl+Pause) is the
 same key code (which one the Legion 5 uses is a check on the machine). **Stop**
 ends them all at once (SIGKILL: no cooperation asked); the agent stays,
@@ -417,12 +433,6 @@ grants, an action record, an event and a report over budget; PLAN.md's G8
 entry has the numbers.
 
 ## 8. Not yet (PLAN.md debt rows)
-
-- **The stop key on the screen**: Ctrl+Alt+Pause is in the kernel log
-  and the security log; the desktop shows no notice of it yet.
-- **Who has the keyboard, for an agent**: `INPUT_CONFIG_GET_OWNER` is
-  outside an agent's lot like the rest of the input calls (it names the
-  foreground program: another program's details).
 
 - **Tools**: a named capability an agent may be granted (a service's port,
   the clipboard for a moment, a screenshot) - FR-07, FR-14. Until then

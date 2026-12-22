@@ -21,6 +21,7 @@
  *
  *   account_call_is_roots_and_never_an_agents
  *   account_call_creates_changes_and_deletes_an_account
+ *   account_delete_and_a_login_of_it_never_overlap   (K496)
  *   account_call_refuses_malformed_requests
  *
  * Each runs runastest as the test's account (or as root, which types no
@@ -40,6 +41,7 @@
 #include "fs/vfs.h"
 #include "mm/kheap.h"
 #include "lib/panic.h"
+#include "sched/thread.h"
 
 /* runastest's exit codes for refusals (user/programs/runastest.c). */
 #define CODE_EACCES    10
@@ -229,6 +231,88 @@ KTEST(account_call_creates_changes_and_deletes_an_account)
     KCHECK_EQ(RUN(&root, false, "account", "delete", MADE, "home"), 0);
     KCHECK(!account_by_name(MADE, &e));
     KCHECK_EQ(RUN(&root, false, "account", "delete", MADE), CODE_ENOENT);
+}
+
+/*
+ * K496: a login whose password was checked races a delete of its account.
+ * The delete's hook runs between its "not logged in" check and the
+ * delete, with the login gate held, and starts the login's commit on a
+ * thread of its own: the commit must wait for the gate (not log in while
+ * the delete is underway) and then be refused (the account is gone).
+ * Without the gate the commit would log the account in at once, and its
+ * home would be deleted under it.
+ */
+struct delete_race {
+    struct cred who;
+    volatile bool done;
+    volatile bool committed;
+    bool done_while_deleting;
+    struct thread *thread;
+};
+static struct delete_race delete_race;
+
+static int delete_race_login(void *argument)
+{
+    struct delete_race *race = argument;
+    race->committed = session_test_login_commit(MADE, race->who);
+    __atomic_store_n(&race->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void delete_race_hook(const char *name)
+{
+    if (strcmp(name, MADE) != 0)
+        return;
+    delete_race.thread = thread_create("kt-delete-race", delete_race_login, &delete_race);
+    if (delete_race.thread == NULL)
+        return;
+    thread_sleep_ms(200);               /* time enough to commit, if it could */
+    delete_race.done_while_deleting = __atomic_load_n(&delete_race.done, __ATOMIC_ACQUIRE);
+}
+
+KTEST(account_delete_and_a_login_of_it_never_overlap)
+{
+    struct cred root = CRED_ROOT;
+    session_test_forget();
+    account_delete(MADE);
+    KCHECK_EQ(RUN(&root, false, "account", "create", MADE, "made pw 1"), 0);
+    struct account_entry e;
+    KCHECK(account_by_name(MADE, &e));
+    struct cred who = { e.uid, e.gid, 0 };
+    /* The commit itself: a wrong uid (another account of the name) is
+     * refused; the right one logs in. */
+    KCHECK(!session_test_login_commit(MADE, (struct cred){ e.uid + 1, e.gid, 0 }));
+    KCHECK(!session_user(NULL, 0, NULL));
+    KCHECK(session_test_login_commit(MADE, who));
+    KCHECK(session_user(NULL, 0, NULL));
+    session_test_forget();
+
+    memset(&delete_race, 0, sizeof delete_race);
+    delete_race.who = who;
+    session_test_delete_hook(delete_race_hook);
+    int code = RUN(&root, false, "account", "delete", MADE, "home");
+    session_test_delete_hook(NULL);
+    KCHECK_EQ(code, 0);
+    KCHECK(delete_race.thread != NULL);
+    if (delete_race.thread != NULL)
+        thread_join(delete_race.thread);
+    KCHECK(!delete_race.done_while_deleting);
+    KCHECK(!delete_race.committed);
+    KCHECK(!session_user(NULL, 0, NULL));
+    KCHECK(!account_by_name(MADE, &e));
+    /* Deleted after its password was checked: no login either. */
+    KCHECK(!session_test_login_commit(MADE, who));
+    /* K499: made again with the same name (inside such a login's window),
+     * it gets another uid - never the old one - so the login checked
+     * against the old account's password is still refused. */
+    KCHECK_EQ(RUN(&root, false, "account", "create", MADE, "made pw 2"), 0);
+    struct account_entry again;
+    KCHECK(account_by_name(MADE, &again));
+    KCHECK(again.uid != e.uid && again.uid > e.uid);
+    KCHECK(!session_test_login_commit(MADE, who));
+    KCHECK(!session_user(NULL, 0, NULL));
+    KCHECK_EQ(RUN(&root, false, "account", "delete", MADE, "home"), 0);
+    session_test_forget();
 }
 
 KTEST(account_call_refuses_malformed_requests)

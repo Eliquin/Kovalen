@@ -198,13 +198,13 @@ static void wakeup_sources(struct text *t, const struct ends *a, const struct en
         consider(top, &n, "thread", name, w->wakeups > before ? w->wakeups - before : 0);
     }
     sort_top(top, n);
-    if (b->irq->h.flags & HWINFO_FLAG_COARSE)       /* K473: not root */
-        put(t, "\n# interrupt counts in steps of %u (exact for root)\n",
+    if (b->irq->h.flags & HWINFO_FLAG_COARSE)       /* K473, K494: not root */
+        put(t, "\n# interrupt and processor wake-up counts in steps of %u (exact for root)\n",
             (unsigned)HWINFO_INTERRUPTS_COARSE);
     put(t, "\n# Top wake-up sources (per second over the run). Interrupts and thread\n"
            "# wake-ups overlap: an interrupt often wakes a thread.\nkind,source,per_second\n");
     say("\nTop %u wake-up sources (per second%s):\n", n,
-        (b->irq->h.flags & HWINFO_FLAG_COARSE) ? "; interrupts in steps of 16, exact for root" : "");
+        (b->irq->h.flags & HWINFO_FLAG_COARSE) ? "; counts in steps of 16, exact for root" : "");
     for (uint32_t i = 0; i < n; i++) {
         uint64_t per_s_milli = ms ? top[i].count * 1000000 / ms : 0;
         char v[24];

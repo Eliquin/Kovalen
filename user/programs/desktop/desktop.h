@@ -880,6 +880,9 @@ void portal_reap(void);
 /* Agents' questions to the person (TK5b): show new ones, close ended
  * ones; every REAP_MS. */
 void portal_agents(void);
+/* Ctrl+Alt+Pause (K434): a notice when the kernel has paused every
+ * agent (AGENT_STOP_KEY's count moved); every REAP_MS. */
+void portal_stop_key(void);
 
 /* Ctrl+Space (summon.c): show Search, or start it (search_prefs.h). True
  * if the key was the shortcut and was used. */

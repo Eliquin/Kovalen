@@ -431,13 +431,16 @@ static void users_delete(const char *name, bool delete_home)
         kprintf("users: '%s' is logged in now\n", name);
         return;
     }
-    int err = account_delete(name);
+    /* The check again, the delete and the home, under the login gate
+     * (K496): the check above is only for the plain message. */
+    char kept[FILE_PATH_MAX];
+    int home_err = 0;
+    int err = session_delete_account(name, delete_home, kept, sizeof kept, &home_err);
     if (err < 0) {
         kprintf("users: can't delete '%s': %s\n", name, error_name(err));
         return;
     }
-    char kept[FILE_PATH_MAX];
-    err = homes_retire(name, delete_home, kept, sizeof kept);
+    err = home_err;
     if (err < 0)
         kprintf("Account '%s' deleted; its home could not be %s: %s\n", name,
                 delete_home ? "deleted" : "kept", error_name(err));

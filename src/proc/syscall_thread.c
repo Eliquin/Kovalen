@@ -145,6 +145,19 @@ static int64_t thread_create_op(struct process *p, uint64_t entry, uint64_t argu
     return handle;
 }
 
+/* Thread t's clear-ID word is now `address` (0: none): remember the
+ * futex it names, if in shared memory (K464; see clear_id_at_exit). The
+ * caller is t's own program, whose address space holds the word. */
+static void clear_id_set(struct process *p, struct thread *t, uint64_t address)
+{
+    struct futex_name name = { 0 };
+    if (address != 0)
+        futex_name_of(process_address_space(p), (uintptr_t)address, &name);
+    t->user_clear_id = address;
+    t->user_clear_object = name.shared ? name.object : NULL;
+    t->user_clear_offset = name.shared ? name.offset : 0;
+}
+
 /* THREAD_CREATE_EX (abi/thread.h): a thread without a handle. */
 static int64_t thread_create_ex_op(struct process *p, uint64_t request_user)
 {
@@ -164,7 +177,7 @@ static int64_t thread_create_ex_op(struct process *p, uint64_t request_user)
     int err = process_thread_add(p, r.entry, r.argument, r.stack_top - 8, r.tls, &t);
     if (err < 0)
         return err;
-    t->user_clear_id = r.clear_id;
+    clear_id_set(p, t, r.clear_id);
     uint32_t id = (uint32_t)thread_prepared_id(t);
     if (r.set_id != 0 && copy_to_user((void *)r.set_id, &id, sizeof id) != 0) {
         process_thread_abandon(p, t);   /* never ran */
@@ -192,14 +205,34 @@ static void clear_id_at_exit(struct process *p)
     uint64_t address = t->user_clear_id;
     if (address == 0)
         return;
+    struct futex_name then = { .object = t->user_clear_object, .offset = t->user_clear_offset,
+                               .shared = t->user_clear_object != NULL };
     t->user_clear_id = 0;
+    t->user_clear_object = NULL;
+    t->user_clear_offset = 0;
     uint32_t zero = 0;
     if (copy_to_user((void *)address, &zero, sizeof zero) != 0 &&
         !__atomic_exchange_n(&p->clear_id_logged, true, __ATOMIC_ACQ_REL))
         klog_warn("%s (pid %ld): thread %lu ended with its clear-ID word at %#lx not "
                   "writable; its sleeper woken, the word left as it was", p->name,
                   (long)process_pid(p), (unsigned long)t->id, (unsigned long)address);
-    futex_wake(process_address_space(p), (uintptr_t)address, 1);
+    /* The futex the word names NOW (its memory's, or the address alone
+     * if nothing is mapped there any more) ... */
+    struct address_space *space = process_address_space(p);
+    futex_wake(space, (uintptr_t)address, 1);
+    /* ... and, if the word was in shared memory when it was set and is
+     * no longer that same object's word, the object's futex too (K464):
+     * a joiner sleeping there was keyed by the object, and the wake by
+     * the address alone missed it - it slept until its timeout. (Both
+     * wakes may find someone only if the word moved to other shared
+     * memory and both had sleepers: a spare wake-up, which futex waiters
+     * expect.) */
+    if (then.shared) {
+        struct futex_name now;
+        futex_name_of(space, (uintptr_t)address, &now);
+        if (!now.shared || now.object != then.object || now.offset != then.offset)
+            futex_wake_name(&then, 1);
+    }
 }
 
 static int64_t thread_join_op(struct process *p, uint64_t handle, uint64_t code_out,
@@ -260,7 +293,7 @@ int64_t sys_thread(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case THREAD_SET_CLEAR_ID:
         if ((a & 3) != 0 || !user_address_ok(a))
             return -EINVAL;
-        thread_current()->user_clear_id = a;
+        clear_id_set(p, thread_current(), a);
         return (int64_t)thread_current()->id;
     case THREAD_JOIN:
         return thread_join_op(p, a, b, c);

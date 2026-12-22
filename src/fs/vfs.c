@@ -444,6 +444,15 @@ static int check_open(struct filesystem *fs, const char *relative, unsigned flag
     return want ? cred_check(c, &info, want) : 0;
 }
 
+/* Lock held. May `c` make a FILE_UNNAMED file in the folder `relative`?
+ * The agent rule for writing there, search on the way, and write and
+ * search on the folder itself (what a new name in it would need). */
+static int check_unnamed(struct filesystem *fs, const char *relative, const struct cred *c)
+{
+    int err = agent_check(fs, relative, c, true);
+    return err < 0 ? err : check_path(fs, relative, c, ACCESS_WRITE | ACCESS_EXEC);
+}
+
 /* --------------------------------------------------------------- links -- */
 
 /*
@@ -568,6 +577,7 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->data = data;
     fs->device = NULL;
     fs->read_only = false;
+    fs->unnamed_files = false;
     fs->ignore_case = false;
     fs->volume_serial = 0;
     fs->open_files = 0;
@@ -737,6 +747,11 @@ int vfs_bind(const char *path, const char *target)
             remove_mount_at(normal);
     }
     release(fs);
+    /* A folder shown elsewhere is a mount point too: the Disks app, and
+     * the firewall's thread, which keeps its rules in /home - /home
+     * moving onto a disk is a bind (K425). */
+    if (err == 0)
+        block_changed();
     return err;
 }
 
@@ -826,6 +841,8 @@ static int unmount(const char *path, const char *discard_reason)
             if (err == 0)
                 remove_mount(i);
             mutex_unlock(&mount_lock);
+            if (err == 0)
+                block_changed();        /* (as vfs_bind: K425) */
             return err;
         }
         err = mounts[i].fs->users > 0 ? -EBUSY : 0;
@@ -1137,6 +1154,11 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
         return -EINVAL;
     if ((flags & FILE_EXCLUSIVE) && !(flags & FILE_CREATE))
         return -EINVAL;
+    /* FILE_UNNAMED (K246): a new file in the folder `path`, opened for
+     * writing (and maybe reading), nothing else. */
+    if ((flags & FILE_UNNAMED) &&
+        (!(flags & FILE_WRITE) || (flags & ~(FILE_UNNAMED | FILE_READ | FILE_WRITE))))
+        return -EINVAL;
 
     char normal[FILE_PATH_MAX];
     struct filesystem *fs;
@@ -1195,8 +1217,17 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
     mutex_lock(&fs->lock);
     file->private_listing = fs->private_dir != NULL && strcmp(relative, fs->private_dir) == 0;
     err = b != NULL ? beneath_check_locked(fs, relative, b) : 0;
-    if (err == 0 && !cred_is_root(&cred))
+    if (err == 0 && (flags & FILE_UNNAMED)) {
+        /* Only a driver that makes such files (struct filesystem); the
+         * rest would open the folder itself. Adding a file to the folder
+         * needs what adding a name does: write and search on it. */
+        if (!fs->unnamed_files)
+            err = -EINVAL;      /* (Kovalen has no EOPNOTSUPP) */
+        else if (!cred_is_root(&cred))
+            err = check_unnamed(fs, relative, &cred);
+    } else if (err == 0 && !cred_is_root(&cred)) {
         err = check_open(fs, relative, flags, &cred);
+    }
     if (err == 0 && (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE)))
         err = security_store_guard(fs, relative);   /* root included (S4) */
     if (err == 0)
@@ -2578,7 +2609,8 @@ static int beneath_walk(struct vfs_file *base, const char *path, bool follow_las
 int vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
                      struct vfs_file **out)
 {
-    if (flags & ~FILE_OPEN_FLAGS)
+    /* (FILE_UNNAMED only by path: memfd_create has no folder handle.) */
+    if (flags & ~(FILE_OPEN_FLAGS & ~FILE_UNNAMED))
         return -EINVAL;
     bool follow = !(flags & FILE_NOFOLLOW) &&
                   !((flags & FILE_CREATE) && (flags & FILE_EXCLUSIVE));

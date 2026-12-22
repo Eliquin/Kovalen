@@ -99,13 +99,30 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     EXPECT(console_mode(CONSOLE_MODE_GET, &mode), 0);
     EXPECT(console_mode(CONSOLE_MODE_SET, &mode), -EACCES);
     EXPECT(console_mode(CONSOLE_MODE_SET_FLUSH, &mode), -EACCES);
-    /* Nor the keyboard itself, nor who has it. */
+    /* Nor the keyboard itself, nor the rest of SYS_INPUT_CONFIG. Who
+     * has it, only as its state (K437): no other program's pid, agent or
+     * name, nor the console's dropped count. */
     struct input_owner owner;
-    EXPECT(input_owner_get(&owner), -EACCES);
+    memset(&owner, 0xAB, sizeof owner);
+    EXPECT(input_owner_get(&owner), 0);
+    EXPECT(owner.version, INPUT_OWNER_VERSION);
+    EXPECT(owner.size, (uint32_t)sizeof owner);
+    EXPECT(owner.pid, 0);
+    EXPECT(owner.agent, 0u);
+    EXPECT(owner.barred_pid, 0);
+    EXPECT(owner.console_dropped, 0u);
+    EXPECT(owner.name[0], '\0');
+    EXPECT((owner.flags & ~(uint32_t)(INPUT_OWNER_GRAB | INPUT_OWNER_SECURE | INPUT_OWNER_HOLD |
+                                       INPUT_OWNER_BARRED)), 0u);
+    struct input_config config;
+    EXPECT(syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, &config), -EACCES);
     EXPECT(syscall1(SYS_INPUT_OPEN, 0), -EACCES);
     /* It changes no agent, itself included. */
     EXPECT(agent_create("agenttest-x", AGENT_OWNER_SELF), -EPERM);
     EXPECT(agent_stop(me.id), -EPERM);
+    /* Nor does it watch the stop key (K434). */
+    struct agent_stop_key stop_key;
+    EXPECT(agent_stop_key(&stop_key), -EPERM);
     struct agent_grant g;
     EXPECT(agent_grant_parse("read /", &g), true);
     EXPECT(agent_grant(me.id, &g), -EPERM);

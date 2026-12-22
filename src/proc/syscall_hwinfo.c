@@ -25,6 +25,7 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "drivers/timer.h"
 #include "drivers/acpi/battery.h"
 #include "arch/x86_64/cpu_power.h"
@@ -72,7 +73,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
 {
     /* abi/hwinfo.h, VERSIONS: the version the caller's size covers. */
     if (op == HWINFO_INTERRUPTS)
-        return written >= sizeof(struct hwinfo_interrupts) ? 3
+        return written >= sizeof(struct hwinfo_interrupts) ? 4
+             : written >= HWINFO_INTERRUPTS_V3_SIZE      ? 3
              : written >= HWINFO_INTERRUPTS_V2_SIZE      ? 2 : 1;
     if (op == HWINFO_ACPI)
         return written >= sizeof(struct hwinfo_acpi) ? 2 : 1;
@@ -376,6 +378,58 @@ static void interrupts_coarsen(struct hwinfo_interrupts *q)
     q->h.flags |= HWINFO_FLAG_COARSE;
 }
 
+/*
+ * cpu_idle[] for anyone but root (K494; abi/hwinfo.h, "WHO MAY"): a copy
+ * read at most once every HWINFO_IDLE_KEPT_MS, given to every such
+ * caller until then. Rounding would not do here: an idle processor's
+ * sleep_us grows by the whole sleep at the moment a key press ends it,
+ * and its STOPPED flag clears then, so a reader in a fast loop sees the
+ * press whatever the step. With a kept copy the reader learns only how
+ * each processor slept in each second; idle_sampled_us says when the copy
+ * was read, so a rate over it uses the right interval. The whole entry is
+ * kept, not only the durations, so sleeps and sleep_us stay one sample
+ * (System Monitor divides one by the other).
+ *
+ * The copy is read afresh, early, when the processors listed changed
+ * (one came online): then the kept entries no longer line up with
+ * cpus[]. That needs no key press, so it tells nothing.
+ */
+static struct mutex idle_kept_lock = MUTEX_INIT(idle_kept_lock, "hwinfo idle kept");
+static struct hwinfo_cpu_idle idle_kept[HWINFO_CPUS_MAX];      /* under idle_kept_lock */
+static uint32_t idle_kept_count;
+static uint64_t idle_kept_us;                                  /* its idle_sampled_us */
+static bool idle_kept_valid;
+
+static void interrupts_keep_idle(struct hwinfo_interrupts *q)
+{
+    mutex_lock(&idle_kept_lock);
+    /* q was read just now: its own idle_sampled_us is "now". */
+    /* A copy newer than q (another caller read and kept one between
+     * q's reading and this lock) is kept too: never step it back. */
+    bool fresh = idle_kept_valid && idle_kept_count == q->cpu_count &&
+                 (q->idle_sampled_us < idle_kept_us ||
+                  q->idle_sampled_us - idle_kept_us < (uint64_t)HWINFO_IDLE_KEPT_MS * 1000);
+    for (uint32_t i = 0; fresh && i < q->cpu_count && i < HWINFO_CPUS_MAX; i++)
+        fresh = idle_kept[i].index == q->cpu_idle[i].index;
+    if (fresh) {
+        memcpy(q->cpu_idle, idle_kept, sizeof q->cpu_idle);
+        q->idle_sampled_us = idle_kept_us;
+    } else {
+        memcpy(idle_kept, q->cpu_idle, sizeof idle_kept);
+        idle_kept_count = q->cpu_count;
+        idle_kept_us = q->idle_sampled_us;
+        idle_kept_valid = true;
+    }
+    mutex_unlock(&idle_kept_lock);
+}
+
+void hwinfo_idle_kept_forget(void)
+{
+    mutex_lock(&idle_kept_lock);
+    idle_kept_valid = false;
+    mutex_unlock(&idle_kept_lock);
+}
+
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 {
     size_t full = answer_size(op);
@@ -408,8 +462,10 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     }
     case HWINFO_INTERRUPTS:
         inventory_interrupts(answer);
-        if (!root)
+        if (!root) {
+            interrupts_keep_idle(answer);
             interrupts_coarsen(answer);
+        }
         break;
     case HWINFO_SYSTEM:     inventory_system(answer); break;
     case HWINFO_WATCHDOG:   watchdog_read(answer); break;

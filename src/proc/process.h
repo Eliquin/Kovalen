@@ -290,6 +290,18 @@ struct process {
     struct process    *parent;      /* NULL: started by the kernel          */
     struct list_node   children;
     uint32_t           child_count;     /* entries in `children`            */
+    /* THE INPUT BARRIER'S FAMILY (K437; proc/syscall_input.c): the pid of
+     * the program whose input grab this one counts under - set on a
+     * program and everything it started when it opens the input
+     * (process_input_family_mark), handed to each child at spawn, never
+     * changed by re-parenting. 0: none. */
+    int64_t            input_family;
+    /* The family an open in progress would give (K437 review): marked
+     * before the grab, made `input_family` only if the grab succeeds and
+     * cleared either way (process_input_family_settle), so a failed open
+     * never takes a program out of the family of the grab it is under.
+     * Handed to children at spawn like `input_family`. 0: none. */
+    int64_t            input_family_pending;
     bool               system_program;  /* loaded from /bin (boot image)    */
     /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
      * never changed - an enum net_access, from its installed app's
@@ -582,6 +594,34 @@ struct process *process_find(int64_t pid);
 
 /* Is `p` the process `pid`, or started by it (directly or not)? */
 bool process_descends_from(struct process *p, int64_t pid);
+
+/*
+ * The input barrier's family (K437; proc/syscall_input.c). Parent links
+ * alone lose a program's children once it ends (they go to process 1),
+ * so the barrier can't follow them: a barred program could hand the
+ * foreground to its child, end, and the child grab the input again.
+ *
+ * process_input_family_mark(p): p and every live program it started
+ * (directly or not, by the parent links now) are marked as p's family,
+ * pending: their children inherit the mark at spawn, wherever they are
+ * re-parented later. Called by SYS_INPUT_OPEN before the grab, so
+ * everything that can still be in front while p holds the input carries
+ * the mark. One pass over the process list (a parent always has a
+ * smaller pid than its child, and the list is sorted by pid).
+ *
+ * process_input_family_settle(p, grabbed): ends p's mark. grabbed: every
+ * program carrying it is p's family for good; not grabbed (the open
+ * failed): the mark is dropped and each keeps the family it had - a
+ * child's failed open must not take it out of its parent's (K437 review).
+ * SYS_INPUT_OPEN serialises mark ... settle, so one mark is out at once.
+ *
+ * process_in_input_family(p, pid): is `p` the program `pid`, started by
+ * it by the parent links, or marked (for good or pending) as its family?
+ * (pid 0: false.)
+ */
+void process_input_family_mark(struct process *p);
+void process_input_family_settle(struct process *p, bool grabbed);
+bool process_in_input_family(struct process *p, int64_t pid);
 void process_put(struct process *p);
 
 /* The calling thread's process (NULL for kernel threads). */

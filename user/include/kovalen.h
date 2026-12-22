@@ -676,6 +676,10 @@ static inline int net_guard_status(struct net_guard_status *out)
 { return (int)syscall3(SYS_NET, NET_GUARD_STATUS, out, sizeof *out); }
 static inline int net_guard_unblock(uint32_t address)
 { return (int)syscall2(SYS_NET, NET_GUARD_UNBLOCK, address); }
+/* K413, root: switch the guard on or off, or change its allow-list
+ * (abi/net.h NET_GUARD_SET); kept in firewall.conf. */
+static inline int net_guard_set(const struct net_guard_change *change)
+{ return (int)syscall2(SYS_NET, NET_GUARD_SET, change); }
 /* G7b, each app's network use (root and the person logged in), and root's
  * cap on an app in bytes per hour (0: none; NET_APP_SYSTEM_NAME for the
  * system's programs). Over its cap an app's sends fail with -EDQUOT. */
@@ -807,6 +811,27 @@ static inline int input_config_set(const struct input_config *config)
  * Ctrl+Alt+Backspace. Anyone may ask. */
 static inline int input_owner_get(struct input_owner *out)
 { return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER, out); }
+/* Which rule refuses THIS program an input call now (K436, abi/input.h):
+ * `question` INPUT_EXPLAIN_OPEN, _OPEN_SECURE or _CONFIGURE; fills in
+ * out->result (0 or the call's -EPERM / -EBUSY), out->reason
+ * (INPUT_REASON_*) and out->text (in words). Ask it after a refusal. */
+static inline int input_explain(uint32_t question, struct input_explain *out)
+{
+    memset(out, 0, sizeof *out);
+    out->question = question;
+    return (int)syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_EXPLAIN, out);
+}
+/* The words for a refusal `err` of the call `question` asks about: the
+ * kernel's reason when it still refuses for that error, else NULL (the
+ * error number is then the whole story: a bad value, or the rule changed
+ * in between). `out` holds the text. */
+static inline const char *input_refusal(uint32_t question, int err, struct input_explain *out)
+{
+    if (input_explain(question, out) < 0 || out->result != err || out->result == 0)
+        return NULL;
+    out->text[sizeof out->text - 1] = '\0';
+    return out->text;
+}
 /* Switch the keyboard layout ("us", "de"...), as `keymap` does: -ENOENT
  * for an unknown one; root and the logged-in person's foreground program
  * (-EPERM), not under the secure screen or a lock (-EBUSY). */
@@ -843,6 +868,12 @@ static inline int display_present(int handle, const struct display_frame *frame,
  * Returns how many entries have a non-zero `ready`, 0 on timeout. */
 static inline long handle_wait(struct handle_wait *items, size_t count, uint64_t timeout_ms)
 { return syscall3(SYS_HANDLE_WAIT, items, count, timeout_ms); }
+/* The same with signals for the wait (struct handle_wait_signals in
+ * abi/syscall.h; K239): a mask set atomically with the wait and/or
+ * blocked signals whose arrival ends it. `count` may be 0. */
+static inline long handle_wait_signals(struct handle_wait *items, size_t count,
+                                       uint64_t timeout_ms, struct handle_wait_signals *signals)
+{ return syscall4(SYS_HANDLE_WAIT, items, count, timeout_ms, signals); }
 /* Stop every service and program, save all data and switch off
  * (POWER_OFF) or restart (POWER_RESTART). The request goes to initk,
  * process 1, which decides (root, or the program in the foreground: the

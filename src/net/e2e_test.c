@@ -35,6 +35,7 @@
 #include "net/inet.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "net/fwguard.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "proc/process.h"
@@ -386,6 +387,86 @@ static void host_side(struct ktest_context *ktest_ctx, struct sock *control)
     KCHECK_EQ(code, 0);
 }
 
+/* One of our two servers' firewall rules: allow-in for TCP `port` on any
+ * network, never saved. Its id (> 0), or 0 when it couldn't be added -
+ * then there is nothing of ours to remove (K403: only what this run
+ * added is removed, never a rule of the same shape someone else made). */
+static uint32_t allow_for_the_test(uint16_t port)
+{
+    struct net_fw_rule v1 = { .protocol = FIREWALL_TCP, .port_first = port, .port_last = port };
+    struct net_fw_rule2 r;
+    net_fw_rule2_from_v1(&v1, &r);
+    r.profiles = NET_FW_PROFILE_ALL;
+    int64_t id = firewall_rule_add(&r, false);
+    if (id <= 0)
+        kprintf("\n      firewall rule for TCP %u not added: %ld", port, (long)id);
+    return id > 0 ? (uint32_t)id : 0;
+}
+
+/* What the conversation holds, so the test's body can always give it back
+ * - a failed KCHECK returns from the function it is in (K403). */
+struct e2e_run {
+    struct sock *listener, *control;
+    struct tls_cases *tls;
+    bool skipped;
+};
+
+static void talk_with_the_host(struct ktest_context *ktest_ctx, struct e2e_run *run)
+{
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &run->listener), 0);
+    sock_setopt(run->listener, SOCKET_OPT_NONBLOCK, 1);
+    /* As every server does (user/lib/sockets.c tcp_listen): the previous
+     * round's control connection may still be in TIME_WAIT on this port,
+     * which must not stop a second round in the same boot (K403). */
+    KCHECK_EQ(sock_setopt(run->listener, SOCKET_OPT_REUSEADDR, 1), 0);
+    KCHECK_EQ(sock_bind(run->listener, 0, CONTROL_PORT), 0);
+    KCHECK_EQ(sock_listen(run->listener, 1), 0);
+    uint64_t end = timer_uptime_ms() + WAIT_FOR_HOST;
+    char line[200];
+    struct plan plan;
+    bool accepted = false, planned = false;
+    /* The host helper keeps connecting until our READY comes (net-host.py
+     * connect_to_guest). QEMU's user network may still hand our listener
+     * one of its earlier tries that the helper has already given up on:
+     * accepted, then closed at once - seen as the first round's only
+     * failure in one REPEAT=2 run. Such a connection is let go and the
+     * next one taken; one that stays open without a plan still fails. */
+    while (!planned && timer_uptime_ms() < end) {
+        if (sock_accept(run->listener, &run->control) != 0) {
+            thread_sleep_ms(20);
+            continue;
+        }
+        accepted = true;
+        sock_setopt(run->control, SOCKET_OPT_NONBLOCK, 1);
+        say(run->control, "KOVALEN-E2E READY\n");
+        planned = read_line(run->control, line, sizeof line, 10000) && parse_plan(line, &plan);
+        if (!planned) {
+            kprintf("\n      a control connection gave no plan; waiting for the next");
+            sock_close(run->control);
+            run->control = NULL;
+        }
+    }
+    sock_close(run->listener);
+    run->listener = NULL;
+    if (!accepted) {
+        run->skipped = true;
+        return;
+    }
+    KCHECK(planned);
+    run->tls = kmalloc(sizeof *run->tls);
+    KCHECK(run->tls != NULL);
+    KCHECK(read_line(run->control, line, sizeof line, 10000) && parse_tls(line, run->tls));
+    if (run->tls->count == 0)
+        kprintf("\n      the helper serves no TLS (no certificates?) - REQUIRED");
+    KCHECK(run->tls->count > 0);
+    guest_side(ktest_ctx, run->control, &plan);
+    tls_side(ktest_ctx, run->control, &plan, run->tls);
+    host_side(ktest_ctx, run->control);
+}
+
+/* Repeatable in one boot (REPEAT=2: tests/net-host.py serves a round
+ * after another), and it leaves no firewall rule behind, passed or failed
+ * (K403). */
 KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
 {
     struct netdev *dev = NULL;
@@ -396,48 +477,40 @@ KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
         kprintf("(skipped - no network address) ");
         return;
     }
+    /* No reset of the guard's count of the host between rounds: the
+     * host's late segments to connections our programs ended with a reset
+     * are stragglers, not probes (K497, fwguard.h), so REPEAT=2 runs as
+     * any client talking a lot to one server would. */
+    size_t rules_before = firewall_get_rules2(NULL, 0);
     /* The host is "the network" for the firewall: our two servers need
      * rules (temporary ones, never saved). */
-    firewall_allow_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
-    firewall_allow_temporary(FIREWALL_TCP, 8080, 8080);
-    struct sock *l, *control = NULL;
-    KCHECK_EQ(sock_create(SOCKET_STREAM, &l), 0);
-    sock_setopt(l, SOCKET_OPT_NONBLOCK, 1);
-    KCHECK_EQ(sock_bind(l, 0, CONTROL_PORT), 0);
-    KCHECK_EQ(sock_listen(l, 1), 0);
-    end = timer_uptime_ms() + WAIT_FOR_HOST;
-    while (sock_accept(l, &control) != 0 && timer_uptime_ms() < end)
-        thread_sleep_ms(20);
-    sock_close(l);
-    if (control == NULL) {
-        firewall_remove_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
-        firewall_remove_temporary(FIREWALL_TCP, 8080, 8080);
+    uint32_t control_rule = allow_for_the_test(CONTROL_PORT);
+    uint32_t httpd_rule = allow_for_the_test(8080);
+    struct e2e_run run = { 0 };
+    if (control_rule != 0 && httpd_rule != 0)
+        talk_with_the_host(ktest_ctx, &run);
+    if (run.listener != NULL)
+        sock_close(run.listener);
+    if (run.control != NULL) {
+        say(run.control, "DONE\n");
+        sock_close(run.control);
+    }
+    kfree(run.tls);
+    int control_removed = control_rule ? firewall_rule_remove(control_rule) : 0;
+    int httpd_removed = httpd_rule ? firewall_rule_remove(httpd_rule) : 0;
+    if (run.skipped)
         kprintf("(skipped - no host helper connected) ");
-        return;
-    }
-    sock_setopt(control, SOCKET_OPT_NONBLOCK, 1);
-    say(control, "KOVALEN-E2E READY\n");
-    char line[200];
-    struct plan plan;
-    bool planned = read_line(control, line, sizeof line, 10000) && parse_plan(line, &plan);
-    KCHECK(planned);
-    struct tls_cases *tls = kmalloc(sizeof *tls);
-    KCHECK(tls != NULL);
-    bool tls_planned = planned && tls != NULL && read_line(control, line, sizeof line, 10000) &&
-                       parse_tls(line, tls);
-    KCHECK(tls_planned);
-    if (tls_planned && tls->count == 0)
-        kprintf("\n      the helper serves no TLS (no certificates?) - REQUIRED");
-    KCHECK(tls_planned && tls->count > 0);
-    if (planned) {
-        guest_side(ktest_ctx, control, &plan);
-        if (tls_planned && tls->count > 0)
-            tls_side(ktest_ctx, control, &plan, tls);
-        host_side(ktest_ctx, control);
-    }
-    kfree(tls);
-    say(control, "DONE\n");
-    sock_close(control);
-    firewall_remove_temporary(FIREWALL_TCP, CONTROL_PORT, CONTROL_PORT);
-    firewall_remove_temporary(FIREWALL_TCP, 8080, 8080);
+    KCHECK(control_rule != 0 && httpd_rule != 0);
+    KCHECK_EQ(control_removed, 0);
+    KCHECK_EQ(httpd_removed, 0);
+    KCHECK_EQ(firewall_get_rules2(NULL, 0), rules_before);
+    /* K497: a round - and the next one, with REPEAT=2 - never gets the
+     * host blocked as a scanner; what the guard let pass as stragglers is
+     * shown, for the record. */
+    struct net_guard_status gs;
+    fwguard_get_status(&gs);
+    if (!run.skipped)
+        kprintf("(the guard: %lu straggler(s), %lu scan(s)) ", (unsigned long)gs.stragglers,
+                (unsigned long)gs.scans);
+    KCHECK(!fwguard_blocked(NET_IPV4(10, 0, 2, 2), NULL, NULL));
 }

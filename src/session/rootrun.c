@@ -4,9 +4,14 @@
  *
  * LOGIN_ROOT_RUN, in order:
  *   1. The caller: /bin/portalk from the boot image, whose parent is the
- *      session's desktop, running as the logged-in person, not an agent.
- *      Anyone else gets -EPERM before the request is even read - so a
- *      program can't use the call to try root's password.
+ *      session's desktop, running as the logged-in person, not an agent -
+ *      and the very portalk the desktop named for this root dialog
+ *      (LOGIN_ROOT_DIALOG, K488): the desktop starts other portalks too
+ *      (file choosers, agents' questions), and one of those, hijacked,
+ *      must not be able to ask. Anyone else gets -EPERM before the
+ *      request is even read - so a program can't use the call to try
+ *      root's password. A started job uses the naming up (one job per
+ *      dialog); wrong passwords don't.
  *   2. The request, copied once and checked: every string ends inside
  *      its field, and it is an entry of the list (rootrun_request_argv).
  *   3. Root's password, as the login screen checks it: the waits after
@@ -35,6 +40,14 @@
 #include "lib/klog.h"
 #include "lib/sha256.h"           /* secure_zero */
 #include "lib/unicode.h"
+#include "sync/spinlock.h"
+
+/* K488: the one portalk the desktop named for the root dialog on the
+ * screen, and the desktop that named it (a desktop restarted after a
+ * crash names its own). 0: none. Pids are never reused (process.c), so a
+ * pid names one process for the whole boot. */
+static struct spinlock named_lock = SPINLOCK_INIT("root dialog named");
+static int64_t named_pid, named_desktop;
 
 int rootrun_caller_allowed(bool system_program, const char *path, int64_t parent_pid,
                            int64_t desktop_pid, const struct cred *cred, bool logged_in,
@@ -48,6 +61,51 @@ int rootrun_caller_allowed(bool system_program, const char *path, int64_t parent
         return -EPERM;                  /* an agent never types root's password */
     if (!logged_in || cred->uid != person_uid)
         return -EPERM;
+    return 0;
+}
+
+int rootrun_dialog_named(int64_t caller_pid, int64_t named, int64_t named_by,
+                         int64_t desktop_pid)
+{
+    if (caller_pid == 0 || named == 0 || caller_pid != named)
+        return -EPERM;                  /* not the portalk named for it */
+    if (desktop_pid == 0 || named_by != desktop_pid)
+        return -EPERM;                  /* named by a desktop that is gone */
+    return 0;
+}
+
+int64_t rootrun_sys_dialog(struct process *me, int64_t pid)
+{
+    int64_t desktop = session_desktop_pid();
+    if (me == NULL || desktop == 0 || process_pid(me) != desktop)
+        return -EPERM;                  /* the session's desktop only */
+    if (pid == 0) {
+        uint64_t flags = spin_lock_irqsave(&named_lock);
+        named_pid = named_desktop = 0;
+        spin_unlock_irqrestore(&named_lock, flags);
+        return 0;
+    }
+    if (pid < 0)
+        return -EINVAL;
+    struct process *child = process_find(pid);
+    if (child == NULL)
+        return -ESRCH;
+    /* The same facts LOGIN_ROOT_RUN asks of its caller, about the child:
+     * the desktop's own /bin/portalk, as the person, not an agent. */
+    char person[32];
+    struct cred person_cred;
+    bool logged_in = session_user(person, sizeof person, &person_cred);
+    struct cred c = process_cred(child);
+    int err = rootrun_caller_allowed(child->system_program, child->path,
+                                     process_parent_pid(child), desktop, &c, logged_in,
+                                     person_cred.uid);
+    process_put(child);
+    if (err < 0)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&named_lock);
+    named_pid = pid;
+    named_desktop = desktop;
+    spin_unlock_irqrestore(&named_lock, flags);
     return 0;
 }
 
@@ -145,11 +203,21 @@ int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
     char person[32];
     struct cred person_cred;
     bool logged_in = session_user(person, sizeof person, &person_cred);
+    int64_t desktop = session_desktop_pid();
     int err = rootrun_caller_allowed(me->system_program, me->path, process_parent_pid(me),
-                                     session_desktop_pid(), &caller, logged_in,
-                                     person_cred.uid);
+                                     desktop, &caller, logged_in, person_cred.uid);
     if (err < 0)
         return err;
+    uint64_t flags = spin_lock_irqsave(&named_lock);
+    err = rootrun_dialog_named(process_pid(me), named_pid, named_desktop, desktop);
+    spin_unlock_irqrestore(&named_lock, flags);
+    if (err < 0) {
+        /* The desktop's portalk, but not the one it started for the root
+         * dialog: a file chooser or a question gone wrong (K488). */
+        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "portalk",
+                       "refused: this portalk was not started for the root dialog");
+        return err;
+    }
 
     /* One copy, on the heap (it is about 1.2 KiB): what is checked is
      * what is used. */
@@ -208,6 +276,12 @@ int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
     }
     result = process_pid(child);
     process_put(child);
+    /* One job per dialog (K488): the naming is used up. Only if it is
+     * still ours: the desktop may have named another meanwhile. */
+    flags = spin_lock_irqsave(&named_lock);
+    if (named_pid == process_pid(me))
+        named_pid = named_desktop = 0;
+    spin_unlock_irqrestore(&named_lock, flags);
     security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), argv[2],
                    "started as root (process %ld): %s %s%s%s", (long)result, argv[1], argv[2],
                    argc > 3 ? " " : "", argc > 3 ? argv[3] : "");

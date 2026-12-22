@@ -24,6 +24,13 @@
  *   firewall drops               the last packets it dropped, newest first
  *   firewall check tcp|udp PORT  could another machine reach that port?
  *   firewall clear               zero the counters, forget the drops
+ *   firewall guard               the scan and flood guard: on or off, its
+ *                                allow-list (who it blocks now: net guard)
+ *   firewall guard on | off      switch it on or off (root; off lifts
+ *                                every block)
+ *   firewall guard allow ADDRESS[/BITS]   never count or block that
+ *                                network - a monitoring host (root)
+ *   firewall guard remove ADDRESS[/BITS]  take it off the list (root)
  *
  * Anyone may look and ask; changing it is root's. The kernel logs and
  * audits every change and keeps the rules in root's settings
@@ -197,10 +204,15 @@ static int status(void)
            : (r->flags & NET_FW_PING) ? "answered" : "not answered");
     if (r->flags & NET_FW_STRICT)
         printf("Strict: every app needs an outgoing allow rule.\n");
-    if (r->flags & NET_FW_FORCED)
-        printf("NOTE: firewall.conf was damaged; the firewall failed safe (on, no pings, "
-               "strict as needed). Check the rules: a damaged block rule can't be given "
-               "back.\n");
+    if ((r->flags & NET_FW_FORCED) && (r->flags & NET_FW_RESTORED))
+        printf("NOTE: firewall.conf was damaged (or edited by hand); the firewall failed safe "
+               "(on, no pings, strict as needed) and gave back the block rules it had lost "
+               "from its last good copy. Check the rules; your next `firewall` change writes "
+               "the file whole again.\n");
+    else if (r->flags & NET_FW_FORCED)
+        printf("NOTE: firewall.conf was damaged (or edited by hand); the firewall failed safe "
+               "(on, no pings, strict as needed). Check the rules: no last good copy could "
+               "give back a block rule the damage cost.\n");
     rules();
     printf("Dropped: %lu TCP, %lu UDP, %lu ping(s); let in by a rule: %lu; stopped by block "
            "rules: %lu in, %lu out; apps refused: %lu\n",
@@ -500,6 +512,7 @@ static int report(void)
            !!(r->flags & NET_FW_STRICT), !!(r->flags & NET_FW_FORCED),
            !!(r->flags & NET_FW_LOADED), !!(r->flags & NET_FW_UNSAVED),
            !!(r->flags & NET_FW_REPORT_REDACTED));
+    printf("restored=%d\n", !!(r->flags & NET_FW_RESTORED));     /* K419 */
     printf("profile=%s\nprofile_since_ms=%lu\nprofile_changes=%lu\n",
            r->profile == NET_FW_PROFILE_HOME ? "home" : "public",
            (unsigned long)r->profile_since_ms, (unsigned long)r->profile_changes);
@@ -541,12 +554,105 @@ static int report(void)
     return 0;
 }
 
+/* The scan and flood guard's settings (K413; src/net/fwguard.h). */
+static int guard(int argc, char **argv)
+{
+    if (argc == 2) {
+        struct net_guard_status st;
+        int err = net_guard_status(&st);
+        if (err < 0)
+            return complain(err, "guard");
+        if (st.version < 3) {
+            printf("firewall: this kernel's guard has no switch or allow-list\n");
+            return 1;
+        }
+        printf("The scan and flood guard is %s.\n", (st.flags & NET_GUARD_STATUS_OFF)
+               ? "OFF: no machine is blocked for scanning or flooding"
+               : "on: a machine that scans or floods this one is blocked for a while");
+        if (st.allow_count == 0) {
+            printf("Allow-list: empty (every machine is counted).\n");
+        } else {
+            printf("Allow-list (never counted, never blocked):\n");
+            for (uint32_t i = 0; i < st.allow_count && i < NET_GUARD_ALLOW_MAX; i++) {
+                printf("  ");
+                print_address(st.allow[i].address);
+                printf("/%u\n", st.allow[i].prefix);
+            }
+            printf("%lu packet(s) from them not counted since boot.\n",
+                   (unsigned long)st.allowed);
+        }
+        printf("Who is blocked now: net guard. Root changes this: firewall guard on|off, "
+               "firewall guard allow|remove ADDRESS[/BITS].\n");
+        return 0;
+    }
+    struct net_guard_change change;
+    memset(&change, 0, sizeof change);
+    const char *what = argv[2];
+    int on;
+    if (argc == 3 && on_off(what, &on) == 0) {
+        change.op = on ? NET_GUARD_SET_ON : NET_GUARD_SET_OFF;
+    } else if (argc == 4 && (strcmp(what, "allow") == 0 || strcmp(what, "remove") == 0)) {
+        change.op = what[0] == 'a' ? NET_GUARD_SET_ALLOW_ADD : NET_GUARD_SET_ALLOW_REMOVE;
+        const char *p = argv[3];
+        if (!net_fw_take_network(&p, &change.allow.address, &change.allow.prefix) ||
+            *p != '\0') {
+            printf("firewall: '%s' is not an address or a network (a.b.c.d or a.b.c.d/BITS)\n",
+                   argv[3]);
+            return 2;
+        }
+        if (!net_guard_allow_valid(&change.allow)) {
+            printf("firewall: '%s' can't be on the allow-list (no /0 - that is `firewall "
+                   "guard off` - no loopback)\n", argv[3]);
+            return 2;
+        }
+    } else {
+        printf("usage: firewall guard [on | off | allow ADDRESS[/BITS] | remove ADDRESS[/BITS]]\n");
+        return 1;
+    }
+    int err = net_guard_set(&change);
+    if (err == -EPERM) {
+        printf("firewall: only root may change the guard, and never an agent (try: sudo "
+               "firewall guard ...)\n");
+        return 1;
+    }
+    if (err == -EEXIST) {
+        printf("firewall: that network is on the allow-list already\n");
+        return 1;
+    }
+    if (err == -ENOENT) {
+        printf("firewall: that network is not on the allow-list (see: firewall guard)\n");
+        return 1;
+    }
+    if (err == -ENOSPC) {
+        printf("firewall: the allow-list is full (%d networks)\n", NET_GUARD_ALLOW_MAX);
+        return 1;
+    }
+    if (err < 0)
+        return complain(err, "guard");
+    if (change.op == NET_GUARD_SET_ON)
+        printf("The guard is on.\n");
+    else if (change.op == NET_GUARD_SET_OFF)
+        printf("The guard is OFF: every block is lifted, and nothing is counted until "
+               "`firewall guard on`.\n");
+    else {
+        /* The network as the kernel keeps it (bits past the prefix off). */
+        printf(change.op == NET_GUARD_SET_ALLOW_ADD ? "The guard never counts or blocks "
+                                                    : "The guard counts ");
+        print_address(change.allow.address);
+        printf(change.op == NET_GUARD_SET_ALLOW_ADD
+               ? "/%u now (its blocks there are lifted).\n" : "/%u again.\n",
+               change.allow.prefix);
+    }
+    return 0;
+}
+
 static int usage(void)
 {
     printf("usage: firewall [status | rules | allow RULE | block RULE | remove ID|RULE |\n"
            "                 explain PROTO ADDRESS[:PORT] [in|out] [app NAME] [reply] |\n"
            "                 network [home|public] | ping on|off | strict on|off | on | off |\n"
-           "                 report | drops | check tcp|udp PORT | clear]\n"
+           "                 report | drops | check tcp|udp PORT | clear |\n"
+           "                 guard [on|off | allow ADDRESS[/BITS] | remove ADDRESS[/BITS]]]\n"
            "  RULE: allow|block [in|out|both] [tcp|udp|any [PORT[-LAST]]]\n"
            "        [from|to|with ADDRESS[/BITS]] [app NAME] [profile home|public|all]\n"
            "        [for N(s|m|h|d)]\n");
@@ -574,6 +680,8 @@ int main(int argc, char **argv)
         return drops();
     if (strcmp(cmd, "check") == 0)
         return check(argc, argv);
+    if (strcmp(cmd, "guard") == 0)
+        return guard(argc, argv);
     if (strcmp(cmd, "clear") == 0) {
         int err = firewall_clear();
         if (err < 0)

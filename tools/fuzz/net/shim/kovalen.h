@@ -20,4 +20,13 @@
 #include <stdlib.h>
 #include "lib/errno.h"
 
+/* The user library's: print the message and stop (accountk's throttle.c
+ * guards an internal assumption with it). Here: stderr and abort(), which
+ * the fuzzer reports as a crash. */
+static inline __attribute__((noreturn)) void abort_with(const char *message)
+{
+    fprintf(stderr, "%s\n", message);
+    abort();
+}
+
 #endif

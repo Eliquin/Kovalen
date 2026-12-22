@@ -1,6 +1,9 @@
 /*
- * firewall_test.c - firewall.conf (G7, version 2 in G7b): its text, and
- * the file on disk under faults. (The rule model itself, profiles,
+ * firewall_test.c - firewall.conf (G7, version 2 in G7b, version 3 with
+ * each app's network cap in K412, version 4 with its checksum in K404,
+ * version 5 with the guard's switch and allow-list in K413; the last
+ * good copy in K419):
+ * its text, and the file on disk under faults. (The rule model itself, profiles,
  * outgoing rules, timed rules, explain and the record: firewall_rules_test.c.)
  *
  * The rules in memory filter; firewall.conf only carries them across a
@@ -20,6 +23,21 @@
  *      every rule and Home network that fits, each line within the
  *      settings format's 1,024 bytes (a G7 build once wrote one long line
  *      and lost every rule at the next boot)
+ *  firewall_conf_keeps_each_apps_cap
+ *      K412: caps written and read back exactly; a version 2 file (no
+ *      caps) read clean and marked for saving again; damaged cap entries,
+ *      a wrong or missing count, an app twice, too many: problems (forced
+ *      on, no pings) but not a rule's
+ *  firewall_app_caps_are_kept_across_a_reload
+ *      K412: a cap set as NET_APP_CAP sets it is written by the firewall
+ *      thread, comes back when the file is read again as at boot, and is
+ *      gone from the file when taken away
+ *  firewall_conf_checksum_tells_bit_rot_from_the_file_written
+ *      K404: one bit flipped anywhere in the text the kernel writes - in
+ *      a rule that still reads as a rule too - is damage that may have
+ *      cost a rule (strict); a version 4 file without its checksum, with a
+ *      damaged one, two, or text after it, likewise; an older file
+ *      without one reads clean, and one with a checksum is checked
  *  firewall_conf_reads_a_g7_file_as_home_rules
  *      migration: G7's "allow" lines (one of them 2,700 bytes long) become
  *      "allow in ... profile home", and are written back as version 2
@@ -43,11 +61,22 @@
  *      firewall_store_read must give the old rules or the new ones,
  *      exactly. Over an old file, and as the first save (no file before:
  *      none, or the new one). The rules are of every kind.
+ *  firewall_restore_blocks_gives_back_only_block_rules
+ *      K419: the last good copy's block rules the damaged text lost are
+ *      added, nothing else (no allow rule, none twice, the limit kept)
+ *  firewall_damaged_conf_gets_its_block_rules_back_from_the_last_good_copy
+ *      K419: the thread writes firewall.conf.last-good with every save;
+ *      a damaged firewall.conf (a block rule's entry damaged; a hand edit
+ *      that deletes one) gets the block rule back from it, and stays in
+ *      the safe mode (forced, strict, NET_FW_RESTORED) until root's next
+ *      change; a damaged copy gives nothing back
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
 #include "net/firewall.h"
 #include "fs/vfs.h"
+#include "block/block.h"
+#include "sched/thread.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
@@ -142,11 +171,17 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
     memset(&conf_a, 0, sizeof conf_a);
     conf_a.count = make_rules(conf_a.rules, 40, 1);
     conf_a.enabled = true;
+    /* Caps too (K412): a cut never makes one up, and one lost shows. */
+    conf_a.cap_count = 20;
+    for (size_t i = 0; i < conf_a.cap_count; i++) {
+        ksnprintf(conf_a.caps[i].app, sizeof conf_a.caps[i].app, "app-%lu", (unsigned long)i);
+        conf_a.caps[i].bytes = NET_APP_CAP_MIN + i * 1000;
+    }
     char *text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
     KCHECK(n < FIREWALL_STORE_MAX);
-    const char *version = strstr(text, "version = 2\n");
+    const char *version = strstr(text, "version = 5\n");
     KCHECK(version != NULL);
     size_t version_end = (size_t)(version - text) + 12;
     bool bad = false;
@@ -160,11 +195,16 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
         /* The text says "on, no pings": no prefix of it says otherwise,
          * every rule read is one of the rules written, and a prefix that
          * lost a rule knows it (a rule problem: strict when loaded). */
-        bad = !conf_b.enabled || conf_b.ping || conf_b.count > conf_a.count;
+        bad = !conf_b.enabled || conf_b.ping || conf_b.count > conf_a.count ||
+              conf_b.cap_count > conf_a.cap_count;
         for (size_t i = 0; i < conf_b.count && !bad; i++)
             bad = !rule_in(&conf_b.rules[i], conf_a.rules, conf_a.count);
+        for (size_t i = 0; i < conf_b.cap_count && !bad; i++)
+            bad = memcmp(&conf_b.caps[i], &conf_a.caps[i], sizeof conf_b.caps[i]) != 0;
         if (!bad && conf_b.count < conf_a.count && cut >= version_end &&
             info.rule_problems == 0)
+            bad = true;
+        if (!bad && conf_b.cap_count < conf_a.cap_count && cut >= version_end && problems == 0)
             bad = true;
         if (bad)
             kprintf("\n      cut at %lu: more open than the text (%lu rules, %lu problems)",
@@ -175,6 +215,7 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
     kfree(text);
     KCHECK(!bad);
     KCHECK_EQ(last, conf_a.count);              /* the whole text: every rule */
+    KCHECK_EQ(conf_b.cap_count, conf_a.cap_count);
     KCHECK_EQ(problems_at_end, 0);
 
     /* The same with "off, pings on" written: a prefix may say "on" (the
@@ -225,6 +266,16 @@ KTEST(firewall_conf_keeps_256_of_the_longest_rules)
         nw->flags = NET_FW_NETWORK_WIRELESS;
         nw->profile = NET_FW_PROFILE_HOME;
     }
+    /* Every app's cap, as long as they get: 32-letter names, the largest
+     * number (K412). */
+    conf_a.cap_count = NETLOG_CAPS_MAX;
+    for (size_t i = 0; i < NETLOG_CAPS_MAX; i++) {
+        struct netlog_cap *c = &conf_a.caps[i];
+        memset(c, 0, sizeof *c);
+        memset(c->app, 'c', 29);
+        ksnprintf(c->app + 29, 4, "%03lu", (unsigned long)i);
+        c->bytes = UINT64_MAX - i;
+    }
     char *text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
@@ -250,6 +301,8 @@ KTEST(firewall_conf_keeps_256_of_the_longest_rules)
     KCHECK(same_rules(conf_b.rules, conf_a.rules, NET_FW_RULES2_MAX));
     KCHECK_EQ(conf_b.network_count, NET_FW_NETWORKS_MAX);
     KCHECK_EQ(memcmp(conf_b.networks, conf_a.networks, sizeof conf_a.networks), 0);
+    KCHECK_EQ(conf_b.cap_count, NETLOG_CAPS_MAX);
+    KCHECK_EQ(memcmp(conf_b.caps, conf_a.caps, sizeof conf_a.caps), 0);
 }
 
 KTEST(firewall_conf_reads_a_g7_file_as_home_rules)
@@ -280,7 +333,8 @@ KTEST(firewall_conf_reads_a_g7_file_as_home_rules)
     KCHECK(net_fw_rule2_parse("allow in udp 65000-65535 from 192.168.200.0/24 profile home",
                               &want));
     KCHECK(net_fw_rule2_same(&conf_b.rules[0], &want));
-    /* Written again, it is a version 2 file that reads back the same. */
+    /* Written again, it is a file of today's version that reads back the
+     * same. */
     char *text = kmalloc(FIREWALL_STORE_MAX);
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_b);
@@ -290,6 +344,276 @@ KTEST(firewall_conf_reads_a_g7_file_as_home_rules)
     KCHECK(!info.migrated);
     KCHECK_EQ(conf_a.count, conf_b.count);
     KCHECK(same_rules(conf_a.rules, conf_b.rules, conf_b.count));
+}
+
+/* ------------------------------------------- each app's cap (K412) -- */
+
+static int read_text(const char *text, struct firewall_saved *out);
+
+/* `text` parsed into conf_b: its problems; *rule_problems, *outdated. */
+static size_t parse_caps(const char *text, size_t *rule_problems, bool *outdated)
+{
+    struct firewall_parse_info info;
+    memset(&conf_b, 0, sizeof conf_b);
+    size_t problems = firewall_parse(text, strlen(text), &conf_b, &info);
+    *rule_problems = info.rule_problems;
+    *outdated = info.outdated;
+    return problems;
+}
+
+KTEST(firewall_conf_keeps_each_apps_cap)
+{
+    /* Written and read back exactly: the system's cap, an app's, the
+     * largest number there is. */
+    memset(&conf_a, 0, sizeof conf_a);
+    conf_a.enabled = true;
+    conf_a.cap_count = 3;
+    strlcpy(conf_a.caps[0].app, NET_APP_SYSTEM_NAME, sizeof conf_a.caps[0].app);
+    conf_a.caps[0].bytes = NET_APP_CAP_MIN;
+    strlcpy(conf_a.caps[1].app, "mail", sizeof conf_a.caps[1].app);
+    conf_a.caps[1].bytes = 50000000;
+    strlcpy(conf_a.caps[2].app, "big_app-2", sizeof conf_a.caps[2].app);
+    conf_a.caps[2].bytes = UINT64_MAX;
+    char *text = kmalloc(FIREWALL_STORE_MAX);
+    KCHECK(text != NULL);
+    if (text == NULL)
+        return;
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
+    KCHECK(n < FIREWALL_STORE_MAX);
+    KCHECK(strstr(text, "caps = 3\n") != NULL);
+    KCHECK(strstr(text, "cap = [\"(system) 4096\", \"mail 50000000\", "
+                        "\"big_app-2 18446744073709551615\"]\n") != NULL);
+    size_t rule_problems = 9;
+    bool outdated = true;
+    KCHECK_EQ(parse_caps(text, &rule_problems, &outdated), 0);
+    KCHECK(!outdated);
+    KCHECK_EQ(conf_b.cap_count, 3);
+    KCHECK_EQ(memcmp(conf_b.caps, conf_a.caps, 3 * sizeof conf_a.caps[0]), 0);
+    kfree(text);
+
+    /* A version 2 file (G7b: no caps): clean, and to be written again. */
+    KCHECK_EQ(parse_caps("[firewall]\nversion = 2\nenabled = true\nrules = 0\nrule = []\n",
+                         &rule_problems, &outdated), 0);
+    KCHECK(outdated);
+    KCHECK_EQ(conf_b.cap_count, 0);
+    /* Version 3 must say how many caps it holds. */
+    KCHECK_EQ(parse_caps("[firewall]\nversion = 3\nrules = 0\n", &rule_problems, &outdated),
+              1);
+    KCHECK_EQ(rule_problems, 0);
+    KCHECK(!outdated);
+    /* Damaged entries: below the least cap, a name no app has, a leading
+     * zero, past 64 bits, no number, an app twice. Each a problem, the
+     * good ones kept - but no rule's problem (no strict for them). */
+    KCHECK_EQ(parse_caps("[firewall]\nversion = 3\ncaps = 7\nrules = 0\n"
+                         "cap = [\"a 4095\", \"Mail 5000\", \"b 05000\", "
+                         "\"c 18446744073709551616\", \"d\", \"e 5000\", \"e 6000\"]\n",
+                         &rule_problems, &outdated), 7);       /* six entries, the count */
+    KCHECK_EQ(rule_problems, 0);
+    KCHECK_EQ(conf_b.cap_count, 1);
+    KCHECK_EQ(strcmp(conf_b.caps[0].app, "e"), 0);
+    KCHECK_EQ(conf_b.caps[0].bytes, 5000u);
+    /* A line lost: the count says so. A count of more than there can be. */
+    KCHECK_EQ(parse_caps("[firewall]\nversion = 3\ncaps = 2\nrules = 0\ncap = [\"e 5000\"]\n",
+                         &rule_problems, &outdated), 1);
+    KCHECK_EQ(parse_caps("[firewall]\nversion = 3\ncaps = 66\nrules = 0\n",
+                         &rule_problems, &outdated), 1);
+    /* More entries than apps there can be: the rest are problems. */
+    char *many = kmalloc(8192);
+    KCHECK(many != NULL);
+    if (many == NULL)
+        return;
+    size_t m = (size_t)ksnprintf(many, 8192, "[firewall]\nversion = 3\ncaps = %u\nrules = 0\n",
+                                 (unsigned)NETLOG_CAPS_MAX);
+    for (size_t i = 0; i < NETLOG_CAPS_MAX + 2; i++)
+        m += (size_t)ksnprintf(many + m, 8192 - m, "cap = [\"app%lu 5000\"]\n",
+                               (unsigned long)i);
+    KCHECK(m < 8192);
+    KCHECK_EQ(parse_caps(many, &rule_problems, &outdated), 2);
+    KCHECK_EQ(conf_b.cap_count, NETLOG_CAPS_MAX);
+    kfree(many);
+
+    /* Read through the store: damaged caps fail safe as any damage does
+     * (on, no pings), without making apps strict. */
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    int err = read_text("[firewall]\nversion = 3\nenabled = false\nping = true\n"
+                        "strict = false\ncaps = 1\nrules = 0\nrule = []\n"
+                        "cap = [\"mail 12\"]\n", got);
+    KCHECK_EQ(err, 0);
+    KCHECK_EQ(got->problems, 2);
+    KCHECK(got->conf.enabled && !got->conf.ping && !got->conf.strict && got->forced);
+    KCHECK_EQ(got->conf.cap_count, 0);
+    kfree(got);
+    vfs_unlink(RAM_CONF);
+}
+
+/* ------------------------------------------------ the checksum (K404) -- */
+
+KTEST(firewall_conf_checksum_tells_bit_rot_from_the_file_written)
+{
+    memset(&conf_a, 0, sizeof conf_a);
+    conf_a.enabled = true;
+    conf_a.count = make_rules(conf_a.rules, 12, 1);
+    KCHECK(net_fw_rule2_parse("allow in tcp 22 profile home", &conf_a.rules[conf_a.count]));
+    conf_a.count++;
+    conf_a.cap_count = 1;
+    strlcpy(conf_a.caps[0].app, "mail", sizeof conf_a.caps[0].app);
+    conf_a.caps[0].bytes = 50000000;
+    char *text = kmalloc(FIREWALL_STORE_MAX);
+    char *copy = kmalloc(FIREWALL_STORE_MAX);
+    KCHECK(text != NULL && copy != NULL);
+    if (text == NULL || copy == NULL) {
+        kfree(text);
+        kfree(copy);
+        return;
+    }
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
+    KCHECK(n < FIREWALL_STORE_MAX);
+    const char *line = strstr(text, "\nchecksum = sha256 ");
+    KCHECK(line != NULL);
+    /* The last line, 64 hex digits; the whole reads clean. */
+    KCHECK(line != NULL && (size_t)(line - text) + 1 + 18 + 64 + 1 == n);
+    struct firewall_parse_info info;
+    KCHECK_EQ(firewall_parse(text, n, &conf_b, &info), 0);
+    KCHECK_EQ(info.rule_problems, 0);
+
+    /* One bit flipped, at every byte (bit i % 8 of byte i): always damage
+     * that may have cost a rule. */
+    size_t missed = 0;
+    for (size_t i = 0; i < n; i++) {
+        memcpy(copy, text, n);
+        copy[i] = (char)(copy[i] ^ (1u << (i % 8)));
+        size_t problems = firewall_parse(copy, n, &conf_b, &info);
+        if (problems == 0 || info.rule_problems == 0) {
+            if (missed++ < 4)
+                kprintf("\n      bit %lu of byte %lu flipped: not seen", (unsigned long)(i % 8),
+                        (unsigned long)i);
+        }
+    }
+    KCHECK_EQ(missed, 0);
+
+    /* Bit rot that still reads as a rule: "tcp 22" turned "tcp 23". The
+     * rule is there - but the file is known to be damaged, and read
+     * through the store it fails safe: on, no pings, strict. */
+    memcpy(copy, text, n + 1);
+    char *port = strstr(copy, "allow in tcp 22 profile home");
+    KCHECK(port != NULL);
+    if (port != NULL)
+        port[14] = '3';
+    KCHECK_EQ(firewall_parse(copy, n, &conf_b, &info), 1);
+    KCHECK_EQ(info.rule_problems, 1);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got != NULL) {
+        KCHECK_EQ(read_text(copy, got), 0);
+        KCHECK_EQ(got->problems, 1);
+        KCHECK(got->conf.enabled && !got->conf.ping && got->conf.strict && got->forced);
+    }
+
+    /* Version 4 without its checksum (the line gone: a cut file). */
+    memcpy(copy, text, n + 1);
+    copy[line - text + 1] = '\0';
+    KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);
+    KCHECK_EQ(info.rule_problems, 1);
+    /* Text after it, which it does not cover. */
+    memcpy(copy, text, n + 1);
+    strlcpy(copy + n, "rule = [\"allow in tcp 80 profile all\"]\n", FIREWALL_STORE_MAX - n);
+    KCHECK(firewall_parse(copy, strlen(copy), &conf_b, &info) >= 1);
+    KCHECK(info.rule_problems >= 1);
+    /* Twice. */
+    memcpy(copy, text, n + 1);
+    strlcpy(copy + n, line + 1, FIREWALL_STORE_MAX - n);
+    KCHECK(firewall_parse(copy, strlen(copy), &conf_b, &info) >= 1);
+    KCHECK(info.rule_problems >= 1);
+    /* Damaged values: too short, upper-case hex, another method. */
+    static const char *const bad[] = { "checksum = sha256 00\n",
+                                       "checksum = sha256 " "ABCDEF0123456789ABCDEF0123456789"
+                                       "ABCDEF0123456789ABCDEF0123456789\n",
+                                       "checksum = md5 0123456789abcdef0123456789abcdef\n" };
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        memcpy(copy, text, (size_t)(line - text) + 1);
+        strlcpy(copy + (line - text) + 1, bad[k], FIREWALL_STORE_MAX - (size_t)(line - text) - 1);
+        KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);
+        KCHECK_EQ(info.rule_problems, 1);
+    }
+
+    /* Older files have none and read clean (and are to be written
+     * again); a version 3 file with a checksum line has it checked. */
+    static const char v3[] = "[firewall]\nversion = 3\ncaps = 0\nrules = 0\nrule = []\n";
+    KCHECK_EQ(firewall_parse(v3, sizeof v3 - 1, &conf_b, &info), 0);
+    KCHECK(info.outdated);
+    memcpy(copy, v3, sizeof v3);
+    strlcpy(copy + sizeof v3 - 1, line + 1, FIREWALL_STORE_MAX - sizeof v3);
+    KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);    /* another file's */
+    KCHECK_EQ(info.rule_problems, 1);
+    kfree(got);
+    kfree(copy);
+    kfree(text);
+    vfs_unlink(RAM_CONF);
+}
+
+/* The app's cap in the file: none (0) or its bytes; -1 no file to read. */
+static int64_t cap_in_file(const char *app)
+{
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    if (got == NULL)
+        return -1;
+    int64_t result = -1;
+    if (firewall_store_read(FIREWALL_STORE_PATH, got) == 0) {
+        result = 0;
+        for (size_t i = 0; i < got->conf.cap_count; i++)
+            if (strcmp(got->conf.caps[i].app, app) == 0)
+                result = (int64_t)got->conf.caps[i].bytes;
+    }
+    kfree(got);
+    return result;
+}
+
+/* NET_APP_USAGE's cap for `app` now (0: none). */
+static uint64_t cap_in_memory(const char *app)
+{
+    struct net_app_usage *list = kcalloc(NETLOG_APPS + 2, sizeof *list);
+    if (list == NULL)
+        return 0;
+    size_t n = netlog_app_usage(list, NETLOG_APPS + 2);
+    uint64_t cap = 0;
+    for (size_t i = 0; i < n && i < NETLOG_APPS + 2; i++)
+        if (strcmp(list[i].app, app) == 0)
+            cap = list[i].cap_bytes;
+    kfree(list);
+    return cap;
+}
+
+KTEST(firewall_app_caps_are_kept_across_a_reload)
+{
+    /* As NET_APP_CAP: the cap in force, and written by the thread. */
+    KCHECK_EQ(firewall_app_cap("ktcapkeep", 123456), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(cap_in_memory("ktcapkeep"), 123456u);
+    KCHECK_EQ(cap_in_file("ktcapkeep"), 123456);
+    /* Gone from memory alone (as after a restart: netlog's table starts
+     * empty), then the file read again as at boot: it is back. */
+    KCHECK_EQ(netlog_app_cap("ktcapkeep", 0), 0);
+    KCHECK_EQ(cap_in_memory("ktcapkeep"), 0u);
+    firewall_test_reload();
+    bool back = false;
+    for (uint32_t waited = 0; waited < 5000 && !back; waited += 10) {
+        back = cap_in_memory("ktcapkeep") == 123456;
+        if (!back)
+            thread_sleep_ms(10);
+    }
+    KCHECK(back);
+    firewall_test_settle(5000);
+    /* Taken away: gone from the file too. A bad name or size changes
+     * nothing. */
+    KCHECK_EQ(firewall_app_cap("ktcapkeep", 0), 0);
+    KCHECK_EQ(firewall_app_cap("Bad Name", 123456), -EINVAL);
+    KCHECK_EQ(firewall_app_cap("ktcapkeep", NET_APP_CAP_MIN - 1), -EINVAL);
+    firewall_test_settle(5000);
+    KCHECK_EQ(cap_in_memory("ktcapkeep"), 0u);
+    KCHECK_EQ(cap_in_file("ktcapkeep"), 0);
 }
 
 KTEST(firewall_rule_text_reads_back_what_it_writes)
@@ -411,7 +735,7 @@ KTEST(firewall_store_read_fails_safe)
                     "rulf = [\"block both with 10.0.0.5 profile all\"]\n", got);
     bool key_ok = err == 0 && got->problems == 2 && got->conf.strict && got->conf.count == 0;
     /* A version from the future: damage, as far as this kernel can tell. */
-    err = read_text("[firewall]\nversion = 3\nrules = 0\n", got);
+    err = read_text("[firewall]\nversion = 9\nrules = 0\n", got);
     bool future_ok = err == 0 && got->problems == 1 && got->conf.strict;
     /* A timed rule is never written: in the file it is damage. */
     err = read_text("[firewall]\nversion = 2\nrules = 1\n"
@@ -611,3 +935,305 @@ static void power_cuts(struct ktest_context *ktest_ctx, enum ktest_fs kind)
 KTEST(firewall_save_survives_power_cuts_fat32) { power_cuts(ktest_ctx, KTEST_FS_FAT32); }
 KTEST(firewall_save_survives_power_cuts_exfat) { power_cuts(ktest_ctx, KTEST_FS_EXFAT); }
 KTEST(firewall_save_survives_power_cuts_ext4)  { power_cuts(ktest_ctx, KTEST_FS_EXT4); }
+
+/* ---------------------------------------------- the thread's sleep (K425) -- */
+
+/* Wait up to `ms` for the firewall thread to sleep with no deadline. */
+static bool thread_goes_idle(uint32_t ms, uint64_t *wakes)
+{
+    bool idle = false;
+    for (uint32_t waited = 0; waited <= ms; waited += 20) {
+        firewall_test_thread(wakes, &idle);
+        if (idle)
+            return true;
+        thread_sleep_ms(20);
+    }
+    return false;
+}
+
+/* With nothing to do the thread sleeps with no deadline (it woke every
+ * FIREWALL_RETRY_MS, 5 s, before K425), and a change of the mounts - /home
+ * may have moved - wakes it, once, after which it sleeps again. */
+KTEST(firewall_thread_sleeps_until_there_is_work)
+{
+    firewall_test_settle(5000);
+    uint64_t before = 0, after = 0, woken = 0;
+    bool idle = thread_goes_idle(10000, &before);
+    if (!idle) {
+        struct net_fw_status st;
+        firewall_get_status(&st);
+        kprintf("\n      the firewall thread keeps a deadline (store: %s)", st.store);
+    }
+    KCHECK(idle);
+    /* Longer than the old period: not a single wake-up. */
+    thread_sleep_ms(FIREWALL_RETRY_MS + 2000);
+    firewall_test_thread(&after, &idle);
+    if (after != before)
+        kprintf("\n      it woke %lu times while idle", (unsigned long)(after - before));
+    KCHECK_EQ(after - before, 0);
+    KCHECK(idle);
+    /* What block_changed's hook does (vfs_mount, vfs_bind, unmounts). */
+    block_changed();
+    bool idle_again = false;
+    for (uint32_t waited = 0; waited <= 2000; waited += 10) {
+        firewall_test_thread(&woken, &idle_again);
+        if (woken > after)
+            break;
+        thread_sleep_ms(10);
+    }
+    KCHECK(woken > after);
+    /* ...and goes back to its sleep with no deadline. */
+    uint64_t settled = 0;
+    KCHECK(thread_goes_idle(5000, &settled));
+    KCHECK(settled - after <= 2);       /* the kick, and perhaps another change's */
+}
+
+/* ---------------------------------------- the last good copy (K419) -- */
+
+KTEST(firewall_restore_blocks_gives_back_only_block_rules)
+{
+    static const char *const good_rules[] = {
+        "block both with 10.123.4.5 profile all", "allow in tcp 22 profile all",
+        "block out tcp 25 app mail profile all", "block in udp 5000-5010 profile public",
+    };
+    memset(&conf_a, 0, sizeof conf_a);
+    memset(&conf_b, 0, sizeof conf_b);
+    for (size_t i = 0; i < 4; i++)
+        KCHECK(net_fw_rule2_parse(good_rules[i], &conf_a.rules[conf_a.count++]));
+    /* What a damaged file kept: one of the blocks, and an allow of its own. */
+    KCHECK(net_fw_rule2_parse("block in udp 5000-5010 profile public", &conf_b.rules[0]));
+    KCHECK(net_fw_rule2_parse("allow in tcp 80 profile all", &conf_b.rules[1]));
+    conf_b.count = 2;
+    size_t no_room = 99;
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, &no_room), 2u);
+    KCHECK_EQ(no_room, 0u);
+    KCHECK_EQ(conf_b.count, 4u);
+    KCHECK(rule_in(&conf_a.rules[0], conf_b.rules, conf_b.count));
+    KCHECK(rule_in(&conf_a.rules[2], conf_b.rules, conf_b.count));
+    KCHECK(!rule_in(&conf_a.rules[1], conf_b.rules, conf_b.count));    /* allow: never */
+    /* Again: nothing twice. */
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, NULL), 0u);
+    /* A full table: what does not fit is counted, never written past. */
+    conf_b.count = make_rules(conf_b.rules, NET_FW_RULES2_MAX, 1);
+    KCHECK_EQ(conf_b.count, (size_t)NET_FW_RULES2_MAX);
+    KCHECK_EQ(firewall_restore_blocks(&conf_b, &conf_a, &no_room), 0u);
+    KCHECK_EQ(no_room, 3u);
+    KCHECK_EQ(conf_b.count, (size_t)NET_FW_RULES2_MAX);
+}
+
+#define GOOD_BLOCK "block both with 10.123.4.5 profile all"
+#define HAND_RULE  "allow in tcp 9 profile home"     /* what a hand edit put there */
+
+/* Is GOOD_BLOCK among the rules in force? */
+static bool good_block_in_force(void)
+{
+    struct net_fw_rule2 want;
+    if (!net_fw_rule2_parse(GOOD_BLOCK, &want))
+        return false;
+    static struct net_fw_rule2 now[NET_FW_RULES2_MAX];
+    size_t n = firewall_get_rules2(now, NET_FW_RULES2_MAX);
+    for (size_t i = 0; i < n && i < NET_FW_RULES2_MAX; i++)
+        if (net_fw_rule2_same(&now[i], &want))
+            return true;
+    return false;
+}
+
+/* The id of the rule in force that `text` says, or 0. */
+static uint32_t rule_id_of(const char *text)
+{
+    struct net_fw_rule2 want;
+    if (!net_fw_rule2_parse(text, &want))
+        return 0;
+    static struct net_fw_rule2 now[NET_FW_RULES2_MAX];
+    size_t n = firewall_get_rules2(now, NET_FW_RULES2_MAX);
+    for (size_t i = 0; i < n && i < NET_FW_RULES2_MAX; i++)
+        if (net_fw_rule2_same(&now[i], &want))
+            return now[i].id;
+    return 0;
+}
+
+/* Replace `from` with `to` in the file at `path` (first place), and save
+ * it whole - a hand edit, or damage on the disk. */
+static bool edit_file(const char *path, const char *from, const char *to)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(path, FIREWALL_STORE_MAX, &data, &size) < 0)
+        return false;
+    char *text = kmalloc(size + 1 + strlen(to));
+    bool ok = text != NULL;
+    if (ok) {
+        memcpy(text, data, size);
+        text[size] = '\0';
+        char *at = strstr(text, from);
+        ok = at != NULL;
+        if (ok) {
+            size_t tail = strlen(at + strlen(from));
+            memmove(at + strlen(to), at + strlen(from), tail + 1);
+            memcpy(at, to, strlen(to));
+            ok = vfs_save_atomic(path, text, strlen(text),
+                                 FILE_MODE_OWNER_R | FILE_MODE_OWNER_W) == 0;
+        }
+    }
+    kfree(text);
+    kfree(data);
+    return ok;
+}
+
+/* Read the file again as at boot and wait for the thread to finish. */
+static void reload(void)
+{
+    firewall_test_reload();
+    for (uint32_t waited = 0; waited < 5000; waited += 10) {
+        struct net_fw_status st;
+        firewall_get_status(&st);
+        if (st.flags & NET_FW_LOADED)
+            break;
+        thread_sleep_ms(10);
+    }
+    firewall_test_settle(5000);
+}
+
+static uint32_t fw_flags(void)
+{
+    struct net_fw_status st;
+    firewall_get_status(&st);
+    return st.flags;
+}
+
+static void restore_body(struct ktest_context *ktest_ctx)
+{
+    /* Saved: firewall.conf and its last good copy, both with the rule. */
+    struct net_fw_rule2 r;
+    KCHECK(net_fw_rule2_parse(GOOD_BLOCK, &r));
+    KCHECK(firewall_rule_add(&r, true) > 0);
+    firewall_test_settle(5000);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+
+    /* 1. The block rule's entry damaged on the disk: dropped by failing
+     * safe - and given back from the copy; still the safe mode. */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    reload();
+    KCHECK(good_block_in_force());
+    uint32_t flags = fw_flags();
+    KCHECK(flags & NET_FW_FORCED);
+    KCHECK(flags & NET_FW_RESTORED);
+    KCHECK(flags & NET_FW_STRICT);
+    /* The damaged file stays as it is until root changes something, and
+     * the copy is never written from it. */
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+
+    /* 2. A hand edit deleting the rule (the owner, K404: damage too). */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "\"block both with 10.123.4.5.9 profile all\"",
+                     "\"" HAND_RULE "\""));
+    reload();
+    KCHECK(good_block_in_force());
+    KCHECK(fw_flags() & NET_FW_RESTORED);
+
+    /* 3. The copy damaged too: nothing to give back from; failing safe as
+     * before (the rule lost, forced, strict). */
+    KCHECK(edit_file(FIREWALL_GOOD_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    reload();
+    KCHECK(!good_block_in_force());
+    flags = fw_flags();
+    KCHECK(flags & NET_FW_FORCED);
+    KCHECK(!(flags & NET_FW_RESTORED));
+    KCHECK(flags & NET_FW_STRICT);
+
+    /* Root's next change writes both whole again and ends the safe mode. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    flags = fw_flags();
+    KCHECK(!(flags & (NET_FW_FORCED | NET_FW_RESTORED | NET_FW_STRICT)));
+    KCHECK_EQ(firewall_store_read(FIREWALL_STORE_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    kfree(got);
+}
+
+/*
+ * K419 review: the file damaged and its last good copy unreadable (an
+ * error, not missing): the copy may still hold the block the damage cost,
+ * so no save this boot writes over it - not root's next change either.
+ * Before, that save rewrote the copy from the damaged rules and the block
+ * was gone for good.
+ */
+static void keep_good_body(struct ktest_context *ktest_ctx)
+{
+    struct net_fw_rule2 r;
+    KCHECK(net_fw_rule2_parse(GOOD_BLOCK, &r));
+    KCHECK(firewall_rule_add(&r, true) > 0);
+    firewall_test_settle(5000);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got == NULL)
+        return;
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "with 10.123.4.5", "with 10.123.4.5.9"));
+    firewall_test_good_read_error(-EIO);
+    reload();
+    firewall_test_good_read_error(0);
+    KCHECK(!good_block_in_force());             /* nothing given back */
+    KCHECK(!(fw_flags() & NET_FW_RESTORED));
+    /* Root changes something: firewall.conf is written whole, the copy is
+     * left as it was - with the block. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_store_read(FIREWALL_STORE_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(!rule_in(&r, got->conf.rules, got->conf.count));
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    KCHECK(rule_in(&r, got->conf.rules, got->conf.count));
+    /* A damage now gives the block back from it. */
+    KCHECK(edit_file(FIREWALL_STORE_PATH, "ping = false", "ping = maybe"));
+    reload();
+    KCHECK(good_block_in_force());
+    KCHECK(fw_flags() & NET_FW_RESTORED);
+    /* ... and that load read the copy: saves write it again. */
+    KCHECK_EQ(firewall_set(NET_FW_OPT_STRICT, false, true), 0);
+    firewall_test_settle(5000);
+    KCHECK_EQ(firewall_store_read(FIREWALL_GOOD_PATH, got), 0);
+    KCHECK_EQ(got->problems, 0u);
+    kfree(got);
+}
+
+KTEST(firewall_an_unreadable_last_good_copy_is_never_written_over)
+{
+    firewall_test_settle(5000);
+    uint32_t before = fw_flags();
+    keep_good_body(ktest_ctx);
+    firewall_test_good_read_error(0);
+    uint32_t id;
+    while ((id = rule_id_of(GOOD_BLOCK)) != 0)
+        if (firewall_rule_remove(id) != 0)
+            break;
+    firewall_set(NET_FW_OPT_STRICT, (before & NET_FW_STRICT) != 0, true);
+    firewall_test_settle(5000);
+}
+
+KTEST(firewall_damaged_conf_gets_its_block_rules_back_from_the_last_good_copy)
+{
+    firewall_test_settle(5000);
+    uint32_t before = fw_flags();
+    restore_body(ktest_ctx);
+    /* Put back: the test's rule gone, strict as it was. */
+    static const char *const added[] = { GOOD_BLOCK, HAND_RULE };
+    for (size_t i = 0; i < 2; i++) {
+        uint32_t id;
+        while ((id = rule_id_of(added[i])) != 0)
+            if (firewall_rule_remove(id) != 0)
+                break;
+    }
+    firewall_set(NET_FW_OPT_STRICT, (before & NET_FW_STRICT) != 0, true);
+    firewall_test_settle(5000);
+    KCHECK(!good_block_in_force());
+    KCHECK(!(fw_flags() & NET_FW_FORCED));
+}

@@ -147,7 +147,10 @@ int main(int argc, char **argv)
 
     int input = input_open();
     if (input < 0) {
-        printf("inputtest: can't take the input: %s\n", error_name(input));
+        struct input_explain why;
+        const char *text = input_refusal(INPUT_EXPLAIN_OPEN, input, &why);
+        printf("inputtest: can't take the input: %s%s%s\n", error_name(input),
+               text != NULL ? " - " : "", text != NULL ? text : "");
         return 1;
     }
     printf("Press keys, move the mouse, click, scroll. Esc stops.\n");

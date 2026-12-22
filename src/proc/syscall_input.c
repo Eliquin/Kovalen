@@ -23,6 +23,15 @@
  * simply open the input again a moment later - the desktop's own apps
  * too, once the desktop's grab was gone. The barred pid is in
  * owner record (INPUT_CONFIG_GET_OWNER: barred_pid), so a program can say why.
+ * "Every program it started" is its INPUT FAMILY (K437, proc/process.h):
+ * SYS_INPUT_OPEN marks the program and all it started before it grabs,
+ * and children inherit the mark at spawn. Parent links alone are not
+ * enough: a barred program could hand the foreground to its child and
+ * end, and the child, re-parented to process 1, would no longer descend
+ * from it while still in front. A program that left the family before
+ * the grab can't be in front while the grab is held (the foreground only
+ * moves on to the front program's own descendants, or back to whoever
+ * handed it over), so the mark misses nothing that matters.
  * Pids are never reused (process.c: next_pid only grows), so a pid
  * names one program for the life of the boot.
  *
@@ -34,6 +43,12 @@
  * keyboard (input_may_configure; abi/input.h). Anyone may read them.
  * The values are checked by the hub (input_config_valid), which also
  * limits how often the key repeat changes (-EAGAIN).
+ *
+ * WHY (K436)
+ * The calls return only an error number; INPUT_CONFIG_EXPLAIN answers
+ * which rule refused, as a stable number (INPUT_REASON_*) and in words,
+ * from the same two checks the calls make (input_open_check,
+ * input_may_configure), so the explanation can't drift from the rule.
  */
 #include "proc/syscall_input.h"
 #include "proc/process.h"
@@ -45,6 +60,7 @@
 #include "input/input.h"
 #include "drivers/timer.h"
 #include "sched/wait.h"
+#include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -94,31 +110,62 @@ static const struct kobject_ops input_handle_ops = {
     .poll_key = input_handle_poll_key,
 };
 
-int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, const char **why)
+/* The words for each INPUT_REASON_* (abi/input.h). One table, so the
+ * number a program switches on and the text a person reads can never
+ * disagree (K436). Each fits INPUT_EXPLAIN_TEXT_MAX with its '\0'. */
+static const char *const reason_texts[] = {
+    [INPUT_REASON_ALLOWED] =
+        "allowed: no rule refuses it now",
+    [INPUT_REASON_NOT_FOREGROUND] =
+        "not the foreground program: only the program the person is looking at "
+        "(or one it started) may take or change the keyboard and mouse",
+    [INPUT_REASON_BARRED] =
+        "the person took the keyboard back from this program (Ctrl+Alt+Backspace); "
+        "it may take it again once the foreground has been handed over",
+    [INPUT_REASON_NOT_SECURE_SCREEN] =
+        "only the kernel's secure screen may open the input on top",
+    [INPUT_REASON_TAKEN] =
+        "another program has the input already: one at a time",
+    [INPUT_REASON_SECURE_OR_LOCKED] =
+        "the secure screen or a locked session has the keyboard",
+    [INPUT_REASON_NOBODY_LOGGED_IN] =
+        "nobody is logged in: only root may change the keyboard and mouse",
+    [INPUT_REASON_OTHER_ACCOUNT] =
+        "only the person logged in, or root, may change the keyboard and mouse",
+};
+_Static_assert(sizeof reason_texts / sizeof reason_texts[0] == INPUT_REASON_OTHER_ACCOUNT + 1,
+               "a text for every INPUT_REASON_*");
+
+const char *input_reason_text(uint32_t reason)
 {
-    const char *unused;
-    if (why == NULL)
-        why = &unused;
-    *why = "";
+    if (reason >= sizeof reason_texts / sizeof reason_texts[0])
+        return "unknown reason";
+    return reason_texts[reason];
+}
+
+int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, uint32_t *reason)
+{
+    uint32_t unused;
+    if (reason == NULL)
+        reason = &unused;
+    *reason = INPUT_REASON_ALLOWED;
     int64_t pid = process_pid(p);
     int64_t barred = input_barrier(seen);
     /* The secure screen is not in the foreground (the desktop is, under
      * it): it is let in because the kernel started it as that. */
     if (secure_screen) {
         if (!session_is_secure_screen(pid)) {
-            *why = "only the kernel's secure screen may open the input on top";
+            *reason = INPUT_REASON_NOT_SECURE_SCREEN;
             return -EPERM;
         }
         return 0;
     }
     if (!process_in_foreground(p)) {
-        *why = "not the foreground program: only the program the person is looking at "
-               "may take the keyboard";
+        *reason = INPUT_REASON_NOT_FOREGROUND;
         return -EPERM;
     }
-    if (barred != 0 && (pid == barred || process_descends_from(p, barred))) {
-        *why = "the person took the keyboard back from this program (Ctrl+Alt+Backspace); "
-               "it may take it again once the foreground has been handed over";
+    if (barred != 0 && process_in_input_family(p, barred)) {
+        *reason = INPUT_REASON_BARRED;
         return -EPERM;
     }
     return 0;
@@ -131,7 +178,7 @@ void input_foreground_handed_over(int64_t pid)
         return;
     if (pid != 0) {
         struct process *p = process_find(pid);
-        bool keep = p != NULL && (pid == barred || process_descends_from(p, barred));
+        bool keep = p != NULL && process_in_input_family(p, barred);
         if (p != NULL)
             process_put(p);
         if (keep)
@@ -139,6 +186,9 @@ void input_foreground_handed_over(int64_t pid)
     }
     input_unbar(barred);
 }
+
+/* Serialises SYS_INPUT_OPEN's family mark ... settle (K437 review). */
+static struct mutex family_open_mutex = MUTEX_INIT(family_open_mutex, "input family open");
 
 INPUT_SYSCALL(sys_input_open)
 {
@@ -151,7 +201,6 @@ INPUT_SYSCALL(sys_input_open)
     int err = input_open_check(self, on_top, &seen, NULL);
     if (err < 0)
         return err;
-
     struct input_handle *handle = kzalloc(sizeof *handle);
     if (handle == NULL)
         return -ENOMEM;
@@ -164,10 +213,23 @@ INPUT_SYSCALL(sys_input_open)
     if (on_top) {
         err = input_grab_secure(&handle->client);
     } else {
+        /* Mark the program's family (K437, process.h) before the grab,
+         * then check again: whatever left the family between the first
+         * check and the mark (a child that ended, its own children
+         * re-parented) could not have been in front then, and anything
+         * that leaves it from now on carries the mark. The mark is only
+         * pending until the grab's outcome is known: a failed open (the
+         * input held by the program's parent, say) drops it, so it never
+         * takes anything out of the family it was in (K437 review). One
+         * open at a time does this, so one mark is out at once. */
+        mutex_lock(&family_open_mutex);
+        process_input_family_mark(self);
+        err = input_open_check(self, false, &seen, NULL);
         /* The check and the grab are two steps: if Ctrl+Alt+Backspace
          * barred someone in between, check again (a few times at most:
          * each round needs a person pressing the keys). */
-        err = input_grab_unbarred(&handle->client, seen);
+        if (err == 0)
+            err = input_grab_unbarred(&handle->client, seen);
         for (int round = 0; err == -EAGAIN && round < 4; round++) {
             err = input_open_check(self, false, &seen, NULL);
             if (err == 0)
@@ -175,6 +237,8 @@ INPUT_SYSCALL(sys_input_open)
         }
         if (err == -EAGAIN)
             err = -EBUSY;
+        process_input_family_settle(self, err == 0);
+        mutex_unlock(&family_open_mutex);
     }
     int result = err;
     if (err == 0) {
@@ -225,32 +289,110 @@ INPUT_SYSCALL(sys_input_state)
     return copy_to_user((void *)a1, &state, sizeof state);
 }
 
-int input_may_configure(const struct cred *who, bool foreground, const char **why)
+int input_may_configure(const struct cred *who, bool foreground, uint32_t *reason)
 {
-    const char *unused;
-    if (why == NULL)
-        why = &unused;
-    *why = "";
+    uint32_t unused;
+    if (reason == NULL)
+        reason = &unused;
+    *reason = INPUT_REASON_ALLOWED;
     if (input_secure_or_held()) {
-        *why = "the secure screen or a locked session has the keyboard";
+        *reason = INPUT_REASON_SECURE_OR_LOCKED;
         return -EBUSY;
     }
     if (cred_is_root(who))
         return 0;
     struct cred session;
     if (!session_user(NULL, 0, &session)) {
-        *why = "nobody is logged in: only root may change the keyboard and mouse";
+        *reason = INPUT_REASON_NOBODY_LOGGED_IN;
         return -EPERM;
     }
     if (session.uid != who->uid) {
-        *why = "only the person logged in, or root, may change the keyboard and mouse";
+        *reason = INPUT_REASON_OTHER_ACCOUNT;
         return -EPERM;
     }
     if (!foreground) {
-        *why = "only the foreground program may change the keyboard and mouse";
+        *reason = INPUT_REASON_NOT_FOREGROUND;
         return -EPERM;
     }
     return 0;
+}
+
+int input_explain_for(struct process *p, struct input_explain *io)
+{
+    if (io->reserved != 0)
+        return -EINVAL;
+    uint32_t reason = INPUT_REASON_ALLOWED;
+    int result;
+    switch (io->question) {
+    case INPUT_EXPLAIN_OPEN:
+    case INPUT_EXPLAIN_OPEN_SECURE: {
+        bool on_top = io->question == INPUT_EXPLAIN_OPEN_SECURE;
+        result = input_open_check(p, on_top, NULL, &reason);
+        if (result == 0) {
+            /* The rules let it in; the grab can still find the place
+             * taken, as sys_input_open's would (input_grab_unbarred /
+             * input_grab_secure: one grabber, one secure screen). */
+            struct input_owner owner;
+            input_get_owner(&owner, false);
+            uint32_t taken = on_top ? INPUT_OWNER_SECURE : INPUT_OWNER_GRAB;
+            if (owner.flags & taken) {
+                result = -EBUSY;
+                reason = INPUT_REASON_TAKEN;
+            }
+        }
+        break;
+    }
+    case INPUT_EXPLAIN_CONFIGURE: {
+        struct cred who = process_cred(p);
+        result = input_may_configure(&who, process_in_foreground(p), &reason);
+        break;
+    }
+    default:
+        return -EINVAL;
+    }
+    uint32_t question = io->question;
+    memset(io, 0, sizeof *io);
+    io->version = INPUT_EXPLAIN_VERSION;
+    io->size = sizeof *io;
+    io->question = question;
+    io->result = result;
+    io->reason = reason;
+    strlcpy(io->text, input_reason_text(reason), sizeof io->text);
+    return 0;
+}
+
+/*
+ * The owner record as an agent sees it (K437; abi/input.h): what state
+ * the input is in (the flags: grabbed, the secure screen, locked,
+ * barred), but another program only as "someone": its pid, its agent
+ * and the barred pid only when that program is one of this agent's own
+ * (it may see its own programs anyway, SYS_PROCESS_LIST's rule), never a
+ * name, and not the console's dropped count (it moves with the person's
+ * typing). Enough for an agent to tell the person why it can't act on
+ * the keyboard ("the screen is locked"), nothing about what else runs.
+ */
+static bool agent_owns_pid(int64_t pid, uint32_t agent)
+{
+    if (pid == 0)
+        return false;
+    struct process *p = process_find(pid);
+    if (p == NULL)
+        return false;
+    bool own = process_cred(p).agent == agent;
+    process_put(p);
+    return own;
+}
+
+static void owner_for_agent(struct input_owner *owner, uint32_t agent)
+{
+    if (owner->agent != agent) {
+        owner->pid = 0;
+        owner->agent = 0;
+    }
+    if (!agent_owns_pid(owner->barred_pid, agent))
+        owner->barred_pid = 0;
+    memset(owner->name, 0, sizeof owner->name);
+    owner->console_dropped = 0;
 }
 
 INPUT_SYSCALL(sys_input_config)
@@ -280,10 +422,24 @@ INPUT_SYSCALL(sys_input_config)
         struct input_owner owner;
         struct cred me = cred_current();
         struct cred session;
-        bool names = cred_is_root(&me) ||
-                     (session_user(NULL, 0, &session) && session.uid == me.uid);
+        bool names = me.agent == 0 &&
+                     (cred_is_root(&me) ||
+                      (session_user(NULL, 0, &session) && session.uid == me.uid));
         input_get_owner(&owner, names);
+        if (me.agent != 0)
+            owner_for_agent(&owner, me.agent);
         return copy_to_user((void *)a2, &owner, sizeof owner) < 0 ? -EFAULT : 0;
+    }
+    case INPUT_CONFIG_EXPLAIN: {
+        /* Which rule refuses this program (K436, abi/input.h): asked
+         * after a refusal, answered by the same checks the calls make. */
+        struct input_explain io;
+        if (copy_from_user(&io, (const void *)a2, sizeof io) < 0)
+            return -EFAULT;
+        int err = input_explain_for(process_current(), &io);
+        if (err < 0)
+            return err;
+        return copy_to_user((void *)a2, &io, sizeof io) < 0 ? -EFAULT : 0;
     }
     case INPUT_CONFIG_SET_LAYOUT: {
         char name[INPUT_LAYOUT_NAME_MAX];

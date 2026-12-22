@@ -186,6 +186,49 @@ KTEST(klog_entries_give_sequence_source_and_text)
     KCHECK_EQ(strlen(got[0].text), KLOG_TEXT_MAX - 1);
 }
 
+/* K444: klog_from's source is the record's as given - characters the
+ * "Name: " rule doesn't take, a message that looks like a source, a
+ * source longer than a record holds - and the line reads as before. */
+KTEST(klog_from_gives_the_record_its_source_exactly)
+{
+    struct klog_entries_info info;
+    struct klog_entry none;
+    klog_entries(UINT64_MAX, &none, 1, &info);
+    uint64_t first = info.next;
+    uint64_t position = klog_stream_position();
+    klog_from(KLOG_INFO, "odd (app)+[7] uid 5", "Timer: %s", "not the source");
+    klog_from(KLOG_DETAIL, "KtestDet", "its own");
+    klog_from(KLOG_WARN, "a source name longer than the thirty-one bytes kept", "short");
+    klog_detail("inherits the long one");
+    static struct klog_entry got[8];
+    size_t n = klog_entries(first, got, 8, &info);
+    KCHECK_EQ(n, 4);
+    if (n == 4) {
+        KCHECK_STR_EQ(got[0].source, "odd (app)+[7] uid 5");
+        KCHECK_STR_EQ(got[0].text, "Timer: not the source");
+        KCHECK_EQ(got[1].level, KLOG_DETAIL);
+        KCHECK_STR_EQ(got[1].source, "KtestDet");
+        KCHECK_STR_EQ(got[1].text, "its own");
+        KCHECK_EQ(strlen(got[2].source), KLOG_SOURCE_MAX - 1);
+        KCHECK(strncmp(got[2].source, "a source name longer", 20) == 0);
+        KCHECK_STR_EQ(got[2].text, "short");     /* the whole source left out */
+        KCHECK(strncmp(got[3].source, "a source name longer", 20) == 0);
+        KCHECK_STR_EQ(got[3].text, "inherits the long one");
+    }
+    /* On the serial port (the stream), as a klog line with a source. */
+    static char text[1024];
+    size_t length = klog_stream_read(&position, text, sizeof text - 1, NULL);
+    text[length] = '\0';
+    KCHECK(strstr(text, "odd (app)+[7] uid 5: Timer: not the source") != NULL);
+    /* klog's own rule is unchanged. */
+    klog_entries(UINT64_MAX, &none, 1, &info);
+    first = info.next;
+    klog_info("KtestRule: a line");
+    KCHECK_EQ(klog_entries(first, got, 8, &info), 1);
+    KCHECK_STR_EQ(got[0].source, "KtestRule");
+    KCHECK_STR_EQ(got[0].text, "a line");
+}
+
 /* SYS_HWINFO's HWINFO_LOG_ENTRIES: the same records in the ABI's form,
  * for root only. */
 KTEST(hwinfo_log_entries_answer_for_root_only)

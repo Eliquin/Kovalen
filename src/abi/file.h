@@ -20,7 +20,17 @@
 #define FILE_DIRECTORY  (1u << 6)   /* it must be a directory (to list it)   */
 #define FILE_NOFOLLOW   (1u << 7)   /* fail with -ELOOP if the last part of
                                      * the path is a symbolic link           */
-#define FILE_OPEN_FLAGS 0xFFu
+/* K246: a new file WITHOUT A NAME in the folder `path` names - Linux's
+ * O_TMPFILE, which musl's memfd_create needs. It is made and opened in
+ * one step under the file system's lock, so no other program can ever
+ * see or open it by a name; it is freed with its last open (a mapping
+ * holds one). Owned by the caller, mode 0600. Needs FILE_WRITE (FILE_READ
+ * may be added; nothing else): -EINVAL otherwise. Only where names of
+ * open files may go (/dev/shm): -EINVAL elsewhere too, -ENOTDIR if
+ * `path` is not a folder, -EACCES without write and search permission on
+ * it, -ENOSPC at the file system's limits. */
+#define FILE_UNNAMED    (1u << 8)
+#define FILE_OPEN_FLAGS 0x1FFu
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2

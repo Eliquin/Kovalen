@@ -20,6 +20,7 @@
 #include "net/net.h"
 #include "net/firewall.h"
 #include "net/fwguard.h"
+#include "net/netlog.h"
 #include "proc/cred.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
@@ -1176,6 +1177,132 @@ KTEST(firewall_blocked_address_stops_replies_and_its_connections)
     KCHECK_EQ(sock_recv(u, b, sizeof b), 4);
     sock_close(u);
     conn_drop(&k);
+    harness_stop();
+}
+
+/* K420: an app's outgoing list changing ends the app's connections the
+ * new list refuses - as a block rule ends what it blocks. Three moments
+ * change a list: an allow rule about the app added (its first one makes
+ * a list where everything was allowed), removed, or ended (a timed one).
+ * Another app's connection is never touched; nor is one the list still
+ * allows. */
+static int64_t add_rule_text(const char *text)
+{
+    struct net_fw_rule2 r;
+    return net_fw_rule2_parse(text, &r) ? firewall_rule_add(&r, false) : -EINVAL;
+}
+
+static bool open_as(struct conn *k, const char *app)
+{
+    firewall_test_app(app);                     /* the connect's check: as the app */
+    bool ok = open_active(k, 65535, 3, 1460);
+    firewall_test_app(NULL);
+    if (k->s != NULL)
+        netlog_test_tag(k->s, app);             /* the socket's app, as a program's */
+    tap_clear();
+    return ok;
+}
+
+static void list_change_body(struct ktest_context *ktest_ctx, struct conn *mine,
+                             struct conn *other, int64_t *ids)
+{
+    KCHECK(open_as(mine, "ktlist"));
+    KCHECK(open_as(other, "ktother"));
+    /* The first rule of ktlist's list allows what it is connected to:
+     * nothing ends. A second rule, for elsewhere, neither. */
+    ids[0] = add_rule_text("allow out tcp 80 to 192.0.2.0/24 app ktlist profile all");
+    ids[1] = add_rule_text("allow out tcp 443 app ktlist profile all");
+    KCHECK(ids[0] > 0 && ids[1] > 0);
+    KCHECK_EQ(state_of(mine->s), SOCKET_STATE_ESTABLISHED);
+    /* The rule that allowed it removed: the list refuses port 80 now -
+     * ended with -EACCES and a reset; ktother's is not ktlist's. */
+    KCHECK_EQ(firewall_rule_remove((uint32_t)ids[0]), 0);
+    ids[0] = 0;
+    KCHECK_EQ(state_of(mine->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(mine->s, SOCKET_OPT_ERROR), EACCES);
+    struct seen rst;
+    KCHECK(take(&rst, WAIT_MS) && (rst.flags & F_RST) && rst.source_port == mine->port);
+    KCHECK_EQ(state_of(other->s), SOCKET_STATE_ESTABLISHED);
+    /* ktother's first rule makes a list without port 80: ended. */
+    ids[2] = add_rule_text("allow out tcp 443 app ktother profile all");
+    KCHECK(ids[2] > 0);
+    KCHECK_EQ(state_of(other->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(other->s, SOCKET_OPT_ERROR), EACCES);
+    conn_drop(mine);
+    conn_drop(other);
+    tap_clear();
+    /* A timed rule that allowed it ends: so does the connection. */
+    ids[3] = add_rule_text("allow out tcp 80 app ktlist profile all for 1m");
+    KCHECK(ids[3] > 0);
+    KCHECK(open_as(mine, "ktlist"));
+    firewall_test_clock_advance(61000);
+    ids[3] = 0;                                 /* (ended: gone by itself) */
+    KCHECK_EQ(state_of(mine->s), SOCKET_STATE_CLOSED);
+    KCHECK_EQ(sock_getopt(mine->s, SOCKET_OPT_ERROR), EACCES);
+}
+
+KTEST(firewall_an_apps_new_list_ends_the_connections_it_refuses)
+{
+    harness_start(1500);
+    firewall_test_network(NULL);
+    firewall_test_clock_start();
+    struct conn mine = { 0 }, other = { 0 };
+    int64_t ids[4] = { 0, 0, 0, 0 };
+    list_change_body(ktest_ctx, &mine, &other, ids);
+    for (size_t i = 0; i < 4; i++)
+        if (ids[i] > 0)
+            firewall_rule_remove((uint32_t)ids[i]);
+    firewall_test_clock_stop();
+    firewall_test_app(NULL);
+    conn_drop(&mine);
+    conn_drop(&other);
+    harness_stop();
+}
+
+/*
+ * K420 review: an app's list made between a connect's firewall check and
+ * the connection's start. The change's scan can't see the socket yet, so
+ * the connect judges itself again: refused and reset. Before, it went
+ * through and kept going until it closed.
+ */
+static int64_t raced_rule;
+
+static void add_list_in_the_race(void)
+{
+    raced_rule = add_rule_text("allow out tcp 443 app ktrace profile all");
+}
+
+KTEST(firewall_a_list_made_while_connecting_still_refuses_the_connection)
+{
+    harness_start(1500);
+    firewall_test_network(NULL);
+    struct sock *s = NULL;
+    raced_rule = 0;
+    KCHECK_EQ(sock_create(SOCKET_STREAM, &s), 0);
+    if (s != NULL) {
+        sock_setopt(s, SOCKET_OPT_NONBLOCK, 1);
+        firewall_test_app("ktrace");
+        sock_test_connect_hook(add_list_in_the_race);
+        KCHECK_EQ(sock_connect(s, PEER, 80), -EACCES);
+        sock_test_connect_hook(NULL);
+        KCHECK(raced_rule > 0);
+        KCHECK_EQ(state_of(s), SOCKET_STATE_CLOSED);
+        /* Port 443 is on the list: allowed as before. */
+        struct sock *ok = NULL;
+        KCHECK_EQ(sock_create(SOCKET_STREAM, &ok), 0);
+        if (ok != NULL) {
+            sock_setopt(ok, SOCKET_OPT_NONBLOCK, 1);
+            KCHECK_EQ(sock_connect(ok, PEER, 443), -EINPROGRESS);
+            sock_close(ok);
+        }
+        firewall_test_app(NULL);
+        sock_close(s);
+    }
+    sock_test_connect_hook(NULL);
+    if (raced_rule > 0)
+        firewall_rule_remove((uint32_t)raced_rule);
+    firewall_test_app(NULL);
+    tap_clear();
     harness_stop();
 }
 

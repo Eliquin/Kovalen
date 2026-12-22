@@ -495,9 +495,10 @@ interrupt vectors, the driver list, the block layer's device list (which
 keeps SATA disks before NVMe ones, so the system disk and the `/diskN`
 names don't depend on which controller answered first), the network
 adapter list and the Wi-Fi attach. Each disk driver names its own disks
-in its own worker (`sata0`, `nvme0`), as before; network adapters are
-named in the order they register, so two adapters of one kind can swap
-`eth0`/`eth1` between boots.
+in its own worker (`sata0`, `nvme0`), as before; a network adapter's
+number is its place by PCI address among the cards of its kind that a
+driver claims (K447), so `eth0`/`eth1` don't depend on which start
+finished first, and a card that failed to start leaves its number free.
 
 A **hung** stage - any other, still running at its deadline plus 15 s -
 is acted on in a release build (a development build only reports it, so
@@ -677,6 +678,8 @@ for the rescue console). `-EPERM` for everyone else, root included.
 | `ACCOUNT_SVC_PUBLISH` | replaces the directory, after checking it as from any program: valid names, no repeats, `root` with uid 0, service accounts 100-999, people 1000-65533, gid = uid |
 | `ACCOUNT_SVC_STORE_READ` / `_REPLACE` | the accounts file's bytes (`-ESTALE`: none, but a damaged one kept aside), and a new whole file (through `securityk`, as today) |
 | `ACCOUNT_SVC_STORE_SET_ASIDE` | G8: the damaged accounts file renamed to `accounts.damaged-N` in the store (N 1-16), never written over |
+| `ACCOUNT_SVC_STORE_SETTLE` | K426: accountk's verdict on what `STORE_READ` gave, if that was `accounts.new` without `accounts` (a first save cut before its rename): whole (it parses and ends with `# end of the accounts`) it becomes `accounts`; short, it is kept aside as `accounts.unfinished-N`, never read, and accountk reads again - the store as before that save (none: a new disk; or a damaged one kept aside: still locked). 1 if it settled one, 0 if `accounts` itself was read |
+| `ACCOUNT_SVC_STORE_READ_ASIDE` | K427: the newest damaged file kept aside (`accounts.damaged-N`, the highest N) back, at most `ACCOUNT_SVC_FILE_MAX` bytes: after a restart of accountk or of the computer, accountk keeps its whole lines (each checked as on a read; a name or number twice: neither) for the next `RECOVER`, and says how many it keeps and how many it can't. -ENOENT if none |
 | `ACCOUNT_SVC_EVENT` | a line for the security log (login failed, account created ...), with the asking uid and pid of the request it is about |
 
 Requests: `CHECK` (name, password -> yes with uid and gid, no, or wait),
@@ -730,7 +733,9 @@ the console, the session's `SYS_LOGIN` and the shell's `su`, `sudo`,
 `SYS_LOGIN` operations use the same checks. `LOGIN_ROOT_RUN` (9) is
 the system's root dialog's (session/rootrun.c): only `/bin/portalk`
 whose parent is the session's desktop, running as the logged-in person,
-never an agent; root's password checked by `accountk` (its waits apply;
+never an agent, and named by that desktop for this dialog with
+`LOGIN_ROOT_DIALOG` (11) right after it started it (K488: a file
+chooser's or a question's portalk is refused); root's password checked by `accountk` (its waits apply;
 root's built-in password gives -ENOKEY); then one job from a fixed list
 started as root (`settings --install-app`, `--uninstall-app`,
 `--create-account`, `--delete-account`, each with its own argument
@@ -931,6 +936,15 @@ sees, and a screen only the kernel can call up.**
   the shell's third Ctrl+C can still end it. `INPUT_CONFIG_GET_OWNER`
   says who has the keyboard and who is barred (`inputtest state`, the
   shell's `input`).
+- **Why a call was refused (K436).** SYS_INPUT_OPEN and SYS_INPUT_CONFIG's
+  SET and SET_LAYOUT return only `-EPERM` or `-EBUSY`;
+  `INPUT_CONFIG_EXPLAIN` answers which rule refused the calling program,
+  as `firewall explain` does for the network: a stable number
+  (`INPUT_REASON_*`: not the foreground, barred, not the secure screen,
+  taken, secure screen or lock, nobody logged in, another account) and
+  the same in words. The answer comes from the very checks the calls
+  make. `keymap`, Settings > Keyboard, the desktop and `inputtest` print
+  the kernel's words on a refusal (abi/input.h).
 - **Ctrl+Alt+Pause** (G8b), like Ctrl+Alt+Del, is never delivered to any
   program, the secure screen included: it pauses every agent
   (docs/AGENTS.md section 5).

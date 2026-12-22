@@ -230,7 +230,8 @@ int  block_unregister(struct block_device *dev);
 
 /*
  * A counter that changes whenever a device appears or goes, partitions are
- * rescanned, or a file system is mounted or unmounted (block_changed). A
+ * rescanned, or a file system is mounted or unmounted - a folder shown
+ * elsewhere (vfs_bind: /home on a disk) too (block_changed). A
  * program that shows the disks (the Disks app) asks for it a few times a
  * second and only describes everything again when it moved.
  */
@@ -426,9 +427,11 @@ int  block_shutdown_all(void);
  * the block layer itself stays unaware of filesystems.
  */
 void block_set_sync_hook(int (*hook)(void));
-/* Called after every block_changed (the disk service waits on it:
- * fs/diskservice.c). Must not sleep. */
-void block_set_change_hook(void (*hook)(void));
+/* `hook` is called after every block_changed (the disk service waits on
+ * it: fs/diskservice.c; the firewall's thread looks where /home is now:
+ * net/firewall.c). Must not sleep. Hooks stay for the boot; 0, or
+ * -ENOSPC when every slot (4) is taken. */
+int  block_add_change_hook(void (*hook)(void));
 
 /* Mark a device as in use (e.g. mounted) / no longer in use. A device in
  * use can't be unregistered, repartitioned or formatted. */

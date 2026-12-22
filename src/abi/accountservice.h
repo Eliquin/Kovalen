@@ -54,6 +54,22 @@
  *       The accounts file is damaged: the kernel renames it to
  *       accounts.damaged-N in the store (never written over; G8 FAIL
  *       CLOSED). N (1..16), or an error (then it stays where it is).
+ *   ACCOUNT_SVC_STORE_SETTLE (whole)
+ *       What accountk found in what STORE_READ gave (K426): if that was
+ *       accounts.new without accounts (a first save cut before its
+ *       rename), whole (1) makes it accounts; not whole (0) keeps it aside
+ *       as accounts.unfinished-N - never read - and the store is as
+ *       before that save (read again: no file, or -ESTALE). 1 if so, 0 if
+ *       there was nothing unfinished (accounts itself was read: damaged
+ *       is damaged), -ENODEV without a system disk, or an error (it stays
+ *       where it is).
+ *   ACCOUNT_SVC_STORE_READ_ASIDE (void *out, size)
+ *       K427: the newest damaged file kept aside (accounts.damaged-N, the
+ *       highest N): its size, -ENOENT if none, -ENODEV without a system
+ *       disk, -EFBIG if it doesn't fit in `size` (at most
+ *       ACCOUNT_SVC_FILE_MAX is read), or the disk's error. A damaged
+ *       file is hostile input: accountk keeps only lines that keep every
+ *       rule on their own (accounts_salvage), for the next RECOVER.
  */
 #ifndef ABI_ACCOUNTSERVICE_H
 #define ABI_ACCOUNTSERVICE_H
@@ -73,8 +89,10 @@
 #define ACCOUNT_SVC_RECALL          40u     /* (buffer, size): what the last one
                                              * kept; returns its size (0: none) */
 #define ACCOUNT_SVC_STORE_SET_ASIDE 41u     /* (): accounts -> accounts.damaged-N */
+#define ACCOUNT_SVC_STORE_SETTLE    42u     /* (whole): an unfinished first save */
+#define ACCOUNT_SVC_STORE_READ_ASIDE 43u    /* (buffer, size): accounts.damaged-N back */
 #define ACCOUNT_SVC_FIRST           ACCOUNT_SVC_ATTACH
-#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_STORE_SET_ASIDE
+#define ACCOUNT_SVC_LAST            ACCOUNT_SVC_STORE_READ_ASIDE
 #define ACCOUNT_SVC_KEEP_MAX        16384   /* KEEP's most bytes                */
 
 #define ACCOUNT_SVC_SECRET_MAX      136     /* a password (128) and its '\0' */

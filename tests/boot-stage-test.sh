@@ -23,7 +23,9 @@
 #                        is recorded as finished late when it ends
 #   stall-net0           the same for network adapters: two e1000 cards, the
 #                        first one's worker stalled; the second registers
-#                        as eth0 during the stage, the first as eth1 late
+#                        during the stage, the first late - and each keeps
+#                        the name of its PCI place (K447): the second is
+#                        eth1, the first eth0, late or not
 #   stall-devices        not contained: the watchdog reports it while it
 #                        runs, the stage is logged as late, login screen
 #   hang-security        stalled past deadline + grace with
@@ -53,7 +55,7 @@ CASES=(
 "fail-memory      |dev    |crash:boot stage 'memory' failed: it was made to fail"
 "stall-network    |dev    |boot:Boot stage: network had a problem - did not finish within its deadline of 10000 ms|Boot stage: its worker stalls"
 "stall-ahci       |dev    |boot:Boot stage: storage: worker 'ahci' finished late|Boot stage: storage had a problem - did not finish within its deadline of 30000 ms (ahci) && SSD at && its worker 'ahci' did not finish within its deadline of 30000 ms"
-"stall-net0       |dev    |boot:Boot stage: network: worker 'net0|Boot stage: network had a problem - did not finish within its deadline of 10000 ms (net0 && eth0, MAC 52:54:00:12:34:57 && eth1, MAC 52:54:00:12:34:56"
+"stall-net0       |dev    |boot:Boot stage: network: worker 'net0|Boot stage: network had a problem - did not finish within its deadline of 10000 ms (net0 && eth1, MAC 52:54:00:12:34:57 && eth0, MAC 52:54:00:12:34:56"
 "stall-devices    |dev    |boot:Watchdog: boot stage 'devices' late|over its deadline of 10000 ms"
 "hang-security    |dev    |rescue:boot stage 'security' did not finish in|The rescue console opens; no services start"
 "hang-devices     |dev    |crash:boot stage 'devices' did not finish in"

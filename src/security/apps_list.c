@@ -189,13 +189,21 @@ static const char list_comment[] =
  * would fail at the save (G8: with 8192 bytes only 25 longest lines fit,
  * and APPS_MAX said 32; the request now holds 16384). */
 #define APPS_LIST_WORST (sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + \
-                         (size_t)APPS_MAX * APPS_LIST_LINE_MAX + 1)
+                         (size_t)APPS_MAX * APPS_LIST_LINE_MAX + sizeof APPS_LIST_END)
 _Static_assert(APPS_LIST_WORST <= SECURITY_REQUEST_DATA_MAX,
                "the longest list of APPS_MAX apps must fit one store write");
 
 size_t apps_list_size(size_t count)
 {
-    return sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + count * APPS_LIST_LINE_MAX + 1;
+    return sizeof list_comment - 1 + sizeof APPS_LIST_HEADER + count * APPS_LIST_LINE_MAX +
+           sizeof APPS_LIST_END;           /* (its '\0' is the one byte to spare) */
+}
+
+bool apps_list_complete(const char *text, size_t size)
+{
+    size_t n = sizeof APPS_LIST_END - 1;
+    return size >= n && memcmp(text + size - n, APPS_LIST_END, n) == 0 &&
+           (size == n || text[size - n - 1] == '\n');
 }
 
 static size_t put(char *out, size_t size, size_t at, const char *text)
@@ -232,6 +240,7 @@ size_t apps_list_format(char *out, size_t size, const struct app_entry *entries,
         at = put(out, size, at, hex);
         at = put(out, size, at, "\n");
     }
+    at = put(out, size, at, APPS_LIST_END);    /* last: a cut save never has it */
     return at >= size ? 0 : at;
 }
 

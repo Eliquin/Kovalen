@@ -28,13 +28,21 @@ then "TLS name=port ...", and at "HTTPD ..." downloads the file back from
 the guest's httpd through the forwarded HTTPD port, checking the SHA-256
 and the speed.
 
-Exit status 0 only if every step happened and every check passed. A
-summary goes to stdout (run-tests.sh shows it).
+After the guest's "DONE" it waits up to NEXT_ROUND_WAIT seconds for
+another round: `make test-one KTEST=net_tools_end_to_end REPEAT=2` runs
+the conversation twice in one boot (K403). When no round comes, or
+run-tests.sh ends it (SIGTERM) while it waits for one, the verdict is
+the rounds already finished.
+
+Exit status 0 only if at least one round happened and in every round
+every step happened and every check passed. A summary goes to stdout
+(run-tests.sh shows it).
 """
 import argparse
 import hashlib
 import http.server
 import os
+import signal
 import socket
 import socketserver
 import ssl
@@ -279,16 +287,21 @@ def read_line(conn):
 
 
 def connect_to_guest(port, deadline):
-    """Keep trying: QEMU accepts at once, but closes until the guest listens."""
+    """Keep trying: QEMU accepts at once, but closes until the guest listens.
+    Never waits past `deadline`: a guest whose firewall drops the SYN (no
+    test listening any more) leaves QEMU's side open and silent."""
     while time.time() < deadline:
+        conn = None
         try:
             conn = socket.create_connection(("127.0.0.1", port), timeout=5)
-            conn.settimeout(120)
+            conn.settimeout(max(0.5, min(5.0, deadline - time.time())))
             if read_line(conn) == "KOVALEN-E2E READY":
+                conn.settimeout(120)
                 return conn
-            conn.close()
         except OSError:
             pass
+        if conn is not None:
+            conn.close()
         time.sleep(0.5)
     return None
 
@@ -337,6 +350,44 @@ def main():
     if conn is None:
         print("net-host: the guest never answered on its control port")
         return 1
+    rounds, all_ok = 0, True
+    signal.signal(signal.SIGTERM, ended_while_waiting)
+    while conn is not None:
+        WAITING[0] = False
+        rounds += 1
+        good = one_round(conn, args, http_server, tls_ports, dns_port)
+        print("net-host: round %d %s" % (rounds, "passed" if good else "FAILED"))
+        all_ok = all_ok and good
+        VERDICT[0] = all_ok
+        WAITING[0] = True
+        conn = connect_to_guest(args.control, min(deadline, time.time() + NEXT_ROUND_WAIT))
+    print("net-host: %d round(s), %s" % (rounds, "all passed" if all_ok else "NOT all passed"))
+    return 0 if all_ok else 1
+
+
+# Seconds to wait after a round for the guest's next one (REPEAT=2); in a
+# full run the test runs once and the wait simply runs out.
+NEXT_ROUND_WAIT = 20
+WAITING = [False]       # between rounds: the verdict so far stands
+VERDICT = [False]
+
+
+class Ended(Exception):
+    pass
+
+
+def ended_while_waiting(signum, frame):
+    """run-tests.sh's SIGTERM after QEMU ended. Between rounds the rounds
+    done are the verdict; in the middle of one it is a failure."""
+    if WAITING[0]:
+        print("net-host: ended while waiting for another round")
+        sys.stdout.flush()
+        os._exit(0 if VERDICT[0] else 1)
+    raise Ended()
+
+
+def one_round(conn, args, http_server, tls_ports, dns_port):
+    """One conversation (e2e_test.c's steps 1-6); True if all passed."""
     print("net-host: a guest TCP server answered through the forwarded port")
     conn.sendall(("HTTP %d %d %s DNS %d\n" % (http_server.server_address[1], len(BLOB), SHA,
                                               dns_port)).encode())
@@ -366,7 +417,7 @@ def main():
     conn.close()
     if not fetched:
         print("net-host: the guest never reported its fetch")
-    return 0 if ok and fetched else 1
+    return ok and fetched
 
 
 if __name__ == "__main__":
@@ -374,4 +425,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except OSError as e:
         print("net-host: %s" % e)
+        sys.exit(1)
+    except Ended:
+        print("net-host: ended in the middle of a round")
         sys.exit(1)

@@ -491,10 +491,27 @@ static void sample_question(struct agent_question *q, uint32_t asked_s)
 
 static kui_app *asking_app;
 
+static void ask_send_value(struct asking *a, uint32_t msg, enum kui_source source,
+                           int64_t value)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source, .value = value };
+    asking_update(asking_app, a, &m, NULL);
+}
+
 static void ask_send(struct asking *a, uint32_t msg, enum kui_source source)
 {
-    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = source };
-    asking_update(asking_app, a, &m, NULL);
+    ask_send_value(a, msg, source, 0);
+}
+
+/* K486: the runner says the window is in front, and the arm timer it
+ * started fires (headless: stopped here, then its message sent). */
+static void ask_arm(struct asking *a)
+{
+    ask_send_value(a, ASK_MSG_SHOWN, KUI_SOURCE_PROGRAM, 1);
+    int id = a->arm_timer;
+    CHECK(id > 0);
+    (void)kui_timer_stop(asking_app, id);
+    ask_send_value(a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM, id);
 }
 
 static void test_asking(void)
@@ -544,7 +561,40 @@ static void test_asking(void)
     answered_how = 0;
     ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
     CHECK_EQ(answered_how, 0);
+    /* K486: the delay runs only from when the window is in front. An arm
+     * message with no timer of ours, one from anyone but the program, or
+     * a "shown" from anyone but the program counts for nothing. */
     ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    CHECK(!a.armed);
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_PERSON, 1);
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_AGENT, 1);
+    CHECK_EQ(a.arm_timer, 0);
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_PROGRAM, 1);
+    int first = a.arm_timer;
+    CHECK(first > 0);
+    CHECK(!a.armed);
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_PROGRAM, 1);   /* again: same timer */
+    CHECK_EQ(a.arm_timer, first);
+    ask_send_value(&a, ASK_MSG_ARM, KUI_SOURCE_AGENT, first);
+    ask_send_value(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM, first + 1000);
+    CHECK(!a.armed);
+    /* Away from the front before the delay is over: it starts again. */
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_PROGRAM, 0);
+    CHECK_EQ(a.arm_timer, 0);
+    ask_send_value(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM, first);  /* the stopped one */
+    CHECK(!a.armed);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, 0);
+    ask_arm(&a);
+    CHECK(a.armed);
+    CHECK_EQ(a.arm_timer, 0);
+    /* Armed, then another window is activated: dead again until back
+     * in front for the whole delay. */
+    ask_send_value(&a, ASK_MSG_SHOWN, KUI_SOURCE_PROGRAM, 0);
+    CHECK(!a.armed);
+    ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
+    CHECK_EQ(answered_how, 0);
+    ask_arm(&a);
     CHECK(a.armed);
     ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_AGENT);
     ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PROGRAM);
@@ -576,7 +626,7 @@ static void test_asking(void)
     CHECK(a.over);
     asking_init(&a, &q);
     answer_gives = -EALREADY;
-    ask_send(&a, ASK_MSG_ARM, KUI_SOURCE_PROGRAM);
+    ask_arm(&a);
     ask_send(&a, ASK_MSG_ALLOW, KUI_SOURCE_PERSON);
     CHECK(a.over);
     CHECK(strstr(a.info, "ended already") != NULL);
@@ -662,15 +712,24 @@ static void root_send(struct rootask *r, uint32_t msg, enum kui_source source, c
     rootask_update(root_app, r, &m, NULL);
 }
 
+/* K486: in front, and the arm timer the dialog started fires (headless:
+ * stopped here, then its message sent). */
+static void root_arm(struct rootask *r)
+{
+    root_send(r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    int id = r->arm_timer;
+    CHECK(id > 0);
+    (void)kui_timer_stop(root_app, id);
+    root_send(r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, id);
+}
+
 static void root_ready(struct rootask *r, uint32_t action, uint32_t option, const char *argument)
 {
     r->start = fake_start;
     r->poll = fake_poll;
     CHECK(rootask_init(r, action, option, "Settings (settings)", argument));
-    struct kui_msg arm = { .size = sizeof arm, .msg = ROOT_MSG_ARM,
-                           .source = KUI_SOURCE_PROGRAM };
     if (root_app != NULL)
-        rootask_update(root_app, r, &arm, NULL);
+        root_arm(r);
     else
         r->armed = true;
     start_calls = 0;
@@ -762,7 +821,24 @@ static void test_root(void)
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 0);
     CHECK(!r.armed);
+    /* K486: only the timer started once it is in front arms it; not one
+     * from anyone else, not "shown" from anyone but the program, not the
+     * timer of a showing that ended before the delay was over. */
     root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, 0);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PERSON, NULL, 1);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_AGENT, NULL, 1);
+    CHECK_EQ(r.arm_timer, 0);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    int early = r.arm_timer;
+    CHECK(early > 0);
+    root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_AGENT, NULL, early);
+    root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PERSON, NULL, early);
+    CHECK(!r.armed);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 0);
+    CHECK_EQ(r.arm_timer, 0);
+    root_send(&r, ROOT_MSG_ARM, KUI_SOURCE_PROGRAM, NULL, early);
+    CHECK(!r.armed);
+    root_arm(&r);
     CHECK(r.armed);
     CHECK(all_zero(r.password, sizeof r.password));
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);

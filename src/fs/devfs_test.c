@@ -5,7 +5,8 @@
  * account; their type, mode and size; that /dev is fixed (nothing made,
  * removed or renamed there); that the listing shows the three; that a
  * device can't be run or mapped; and that /dev/shm is a sticky folder
- * where anyone makes shared memory by name that only its owner removes.
+ * where anyone makes shared memory by name that only its owner removes,
+ * and files with no name at all (FILE_UNNAMED, memfd_create's; K246).
  */
 #include "test/ktest.h"
 #include "fs/vfs.h"
@@ -139,4 +140,82 @@ KTEST(dev_shm_holds_shared_memory_by_name_for_everyone)
     KCHECK_EQ(vfs_unlink("/tmp/kt-busy"), -EBUSY);
     vfs_close(f);
     KCHECK_EQ(vfs_unlink("/tmp/kt-busy"), 0);
+}
+
+/* Count the names in the folder `path` (for "nothing new appeared"). */
+static int names_in(const char *path)
+{
+    struct vfs_file *dir;
+    if (vfs_open(path, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return -1;
+    struct file_entry e;
+    int n = 0;
+    while (vfs_readdir(dir, &e) > 0)
+        n++;
+    vfs_close(dir);
+    return n;
+}
+
+/* K246: FILE_UNNAMED, what memfd_create is made of. A file with no name
+ * in /dev/shm: never listed, read, written, truncated and mapped through
+ * its open like any file there, owned by its maker with mode 0600; gone
+ * with its last open. Refused where names of open files can't go, for a
+ * file path, without write on the folder, and with other open flags. */
+KTEST(dev_shm_makes_files_without_a_name)
+{
+    int before = names_in("/dev/shm");
+    KCHECK(before >= 0);
+    struct vfs_file *f;
+    struct cred old = cred_set_current(CRED_USER);
+    KCHECK_EQ(vfs_open("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE, &f), 0);
+    cred_set_current(old);
+    KCHECK_EQ(names_in("/dev/shm"), before);        /* never in the folder */
+    struct file_info info;
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.type, (uint32_t)FILE_TYPE_FILE);
+    KCHECK_EQ(info.mode, 0600u);
+    KCHECK_EQ(info.uid, CRED_USER.uid);
+    KCHECK_EQ(info.links, 1u);      /* (vfs_fstat reports at least one) */
+    KCHECK_EQ(vfs_truncate(f, 3 * 4096), 0);
+    KCHECK_EQ(vfs_pwrite(f, 4096, "unnamed", 7), 7);
+    char back[8] = { 0 };
+    KCHECK_EQ(vfs_pread(f, 4096, back, 7), 7);
+    KCHECK(memcmp(back, "unnamed", 7) == 0);
+    KCHECK_EQ(vfs_fstat(f, &info), 0);
+    KCHECK_EQ(info.size, 3u * 4096);
+    /* Two are two files. */
+    struct vfs_file *g;
+    KCHECK_EQ(vfs_open("/dev/shm", FILE_UNNAMED | FILE_WRITE, &g), 0);
+    KCHECK_EQ(vfs_fstat(g, &info), 0);
+    KCHECK_EQ(info.size, 0u);
+    vfs_close(g);
+    /* Its inode and pages go with its last open. */
+    struct filesystem *shm = vfs_mounted_at("/dev/shm");
+    KCHECK(shm != NULL);
+    uint64_t pages_open, inodes_open, pages_closed, inodes_closed;
+    ramfs_usage(shm, &pages_open, &inodes_open);
+    KCHECK(pages_open >= 1);
+    vfs_close(f);
+    ramfs_usage(shm, &pages_closed, &inodes_closed);
+    KCHECK_EQ(inodes_closed, inodes_open - 1);
+    KCHECK(pages_closed < pages_open);
+    KCHECK_EQ(names_in("/dev/shm"), before);
+
+    /* Refused: other flags, no write, not a folder, not /dev/shm. */
+    KCHECK_EQ(vfs_open("/dev/shm", FILE_UNNAMED | FILE_READ, &f), -EINVAL);
+    KCHECK_EQ(vfs_open("/dev/shm", FILE_UNNAMED | FILE_WRITE | FILE_CREATE, &f), -EINVAL);
+    KCHECK_EQ(vfs_open("/dev/shm", FILE_UNNAMED | FILE_WRITE | FILE_TRUNCATE, &f), -EINVAL);
+    KCHECK_EQ(vfs_open("/tmp", FILE_UNNAMED | FILE_WRITE, &f), -EINVAL);
+    KCHECK_EQ(vfs_open("/dev/shm/kt-no-such", FILE_UNNAMED | FILE_WRITE, &f), -ENOENT);
+    KCHECK_EQ(vfs_open("/dev/shm/kt-plain", FILE_WRITE | FILE_CREATE, &f), 0);
+    vfs_close(f);
+    KCHECK_EQ(vfs_open("/dev/shm/kt-plain", FILE_UNNAMED | FILE_WRITE, &f), -ENOTDIR);
+    KCHECK_EQ(vfs_unlink("/dev/shm/kt-plain"), 0);
+    /* A folder of /dev/shm the caller may not write to. */
+    KCHECK_EQ(vfs_mkdir("/dev/shm/kt-closed"), 0);
+    KCHECK_EQ(vfs_chmod("/dev/shm/kt-closed", 0755), 0);
+    old = cred_set_current(CRED_OTHER);
+    KCHECK_EQ(vfs_open("/dev/shm/kt-closed", FILE_UNNAMED | FILE_WRITE, &f), -EACCES);
+    cred_set_current(old);
+    KCHECK_EQ(vfs_rmdir("/dev/shm/kt-closed"), 0);
 }

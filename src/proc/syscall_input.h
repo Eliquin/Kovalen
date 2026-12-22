@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "proc/cred.h"
+#include "abi/input.h"
 
 #define INPUT_SYSCALL(name) \
     int64_t name(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -22,17 +23,28 @@ struct process;
 /* May a program running as `who` change the pointer's configuration or
  * the layout? `foreground`: is it the foreground program (or started by
  * it; the shell's own `keymap`: true, the person typed it). 0, -EBUSY
- * (the secure screen or a lock has the keyboard), or -EPERM; *why (if
- * not NULL) says which rule decided, in words. (The rule is in
- * abi/input.h; here so the tests check exactly it.) */
-int input_may_configure(const struct cred *who, bool foreground, const char **why);
+ * (the secure screen or a lock has the keyboard), or -EPERM; *reason (if
+ * not NULL) says which rule decided (INPUT_REASON_*; input_reason_text
+ * has the words). (The rule is in abi/input.h; here so the tests check
+ * exactly it.) */
+int input_may_configure(const struct cred *who, bool foreground, uint32_t *reason);
 
 /* May program `p` take the input (SYS_INPUT_OPEN)? 0, or -EPERM with
- * *why: not in the foreground, not the secure screen, or barred (it, or
+ * *reason (if not NULL; INPUT_REASON_*): not in the foreground, not the
+ * secure screen, or barred (it, or
  * a program it descends from, had the input taken back by Ctrl+Alt+
  * Backspace; input.h, "THE BARRIER"). *seen: the barrier's change count
  * this answer was made with (for input_grab_unbarred). */
-int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, const char **why);
+int input_open_check(struct process *p, bool secure_screen, uint64_t *seen, uint32_t *reason);
+
+/* An INPUT_REASON_*'s words (abi/input.h); "unknown reason" for a
+ * number this kernel doesn't have. Never NULL. */
+const char *input_reason_text(uint32_t reason);
+
+/* INPUT_CONFIG_EXPLAIN for program `p` (K436): reads io->question and
+ * io->reserved, fills in the answer. 0, or -EINVAL for an unknown
+ * question or reserved not 0 (io is then untouched). */
+int input_explain_for(struct process *p, struct input_explain *io);
 
 /* The person handed the foreground to `pid` (0: the shell itself):
  * process_set_foreground, terminal_set_foreground and a SPAWN_FOREGROUND

@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* A sleeper's (or a wake's) bitset meaning "any" (FUTEX_WAIT, FUTEX_WAKE). */
 #define FUTEX_BITSET_ALL 0xffffffffu
@@ -49,6 +50,43 @@ int futex_requeue(struct address_space *space, uintptr_t from, uint32_t wake,
 /* Wake up to `count` threads sleeping on that futex. Returns how
  * many were woken, or -EINVAL (misaligned or not a user address). */
 int futex_wake(struct address_space *space, uintptr_t address, uint32_t count);
+
+/*
+ * A futex's NAME, kept to wake its sleepers later even if the word's
+ * memory is gone by then (K464: a thread's clear-ID word in shared memory
+ * unmapped before the thread ends). For a word in shared memory the name
+ * is the object and the offset; `shared` false: private memory (or
+ * nothing mapped), whose futex is named by the address alone.
+ *
+ * The name holds NO reference: the object's pointer is only compared,
+ * never followed. While a sleeper waits on the futex its own key holds
+ * the object, so the name is exact whenever there is someone to wake. If
+ * every user let go and the object was freed, another object could come
+ * to live at the same address, and futex_wake_name could wake one of its
+ * sleepers at the same offset once: a spurious wake-up, which a futex
+ * waiter must expect anyway (it checks its word and waits again).
+ */
+struct futex_name {
+    const void *object;
+    uint64_t    offset;
+    bool        shared;
+};
+/* The name of the futex at `address` in `space` now. Only for the
+ * calling program's own space (a shared word is known only there);
+ * otherwise, or for private memory, shared is false. -EINVAL as
+ * futex_wake. Takes the program's memory lock: not under a spinlock. */
+int futex_name_of(struct address_space *space, uintptr_t address, struct futex_name *out);
+/* Wake up to `count` sleepers on the shared futex `name` names (0 for a
+ * private one: use futex_wake). How many were woken. */
+int futex_wake_name(const struct futex_name *name, uint32_t count);
+
+/* For the tests (K458): the exact collision rule of futex.c on a private
+ * bucket. `ops`: k > 0 a waiter on futex k joins, k < 0 the oldest waiter
+ * on futex -k leaves. Returns the collisions counted (a waiter joining
+ * beside another futex's waiter), -1 for a wrong sequence (a leave with
+ * no such waiter, 0, more than 16 joins), -2 if the bucket's bookkeeping
+ * ever disagrees with a walk of it. */
+int futex_collision_model(const int *ops, size_t n);
 
 /* Threads sleeping in futex_wait right now, system-wide (tests). */
 uint32_t futex_waiters(void);

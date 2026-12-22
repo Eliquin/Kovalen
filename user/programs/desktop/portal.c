@@ -15,9 +15,15 @@
  *
  * A TICKET is one request, from WM_CHOOSE to its last answer:
  *
- *   ASKED      the portal runs; no answer yet. The program goes: the
- *              portal is stopped (kill). The portal ends without an
- *              answer: the program hears -EPIPE.
+ *   ASKED      the portal runs; no answer yet. A Save's portal sends its
+ *              own port first (WM_PORTAL_PORT, before its window). The
+ *              program goes: a Save's portal is told to drop the save
+ *              (WM_EV_PORTAL_FINISH, commit 0, waiting on its port) and
+ *              its window is asked to close, so a temporary file the
+ *              person's Save just made is removed by the portal itself
+ *              (K485); any other portal has made no file and is stopped
+ *              (kill). The portal ends without an answer: the program
+ *              hears -EPIPE.
  *   SAVING     a Save was answered with the temporary file; the program
  *              writes it. The program goes: the portal is told to throw
  *              it away (WM_EV_PORTAL_FINISH, commit 0).
@@ -34,9 +40,12 @@
  * ROOT WORK (TK5c; protocol.h "ROOT WORK"). WM_CHOOSE with mode
  * WM_CHOOSE_ROOT starts `portalk root ...`: the system's root dialog,
  * which asks for root's password and has the kernel start the job
- * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from a
- * portalk this desktop started). One at a time. While it is up it holds
- * the screen (portal_root_guard, K484): no full screen, on top, focused,
+ * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from the
+ * portalk this desktop started and named for it with LOGIN_ROOT_DIALOG,
+ * K488: not from a file chooser's or a question's portalk). A pid named
+ * once stays named until its job starts or another dialog is named; one
+ * that ended can do nothing with it (pids are never reused). One at a
+ * time. While it is up it holds the screen (portal_root_guard, K484): no full screen, on top, focused,
  * presses outside it and the desktop's own shortcuts ignored. For an
  * install the person must be able to read the file themselves.
  * A program whose root dialog ended without the work done (cancelled,
@@ -57,6 +66,15 @@
  * ran out, the agent was stopped) closes the window. A question is shown
  * once: one whose window went away unanswered (a crash) is not shown
  * again, and runs out by itself (AGENT_ASK_WAIT_MS).
+ *
+ * THE STOP KEY (K434; abi/agent.h AGENT_STOP_KEY). Ctrl+Alt+Pause never
+ * reaches a program: the kernel pauses every agent itself. Every REAP_MS
+ * the desktop reads how many presses the kernel has handled; when the
+ * count moves it shows a notice of what the last one did, so the person
+ * sees the key worked (and how to resume) without reading a log. The
+ * count at the desktop's start is the baseline: presses before this
+ * session are not announced. A notice is at most REAP_MS late; several
+ * presses inside one look are one notice (they did the same thing).
  */
 #include "desktop.h"
 #include "wm/choose.h"
@@ -80,6 +98,8 @@ struct ticket {
     bool     ended;                     /* the portal process has ended    */
     uint64_t ended_at;                  /* ... since (desktop.now)         */
     int      finish_port;               /* a Save's: SEND, or -1           */
+    bool     told;                      /* a finish (keep or drop) went to
+                                           the portal                      */
     char     path[FILE_PATH_MAX];       /* the answer's, in pieces         */
     uint32_t path_got;
     bool     placed;                    /* its window was put over the app's */
@@ -88,7 +108,10 @@ struct ticket {
 };
 
 /* A portal owes nothing more after T_DONE; one still running this long
- * after is stopped, so a stuck one can't hold a slot for ever. */
+ * after is stopped, so a stuck one can't hold a slot for ever. A Save's
+ * portal that was told to drop its save removes the temporary file and
+ * ends well before; only one that is stuck can leave it behind, named as
+ * a safe save's leftover (lib/safesave.c). */
 #define DONE_GRACE_MS   10000
 /* A portal that ended sent its last messages before it did, but they may
  * still wait in our queue behind other programs' (a pass reads
@@ -240,8 +263,10 @@ static bool send_finish(struct ticket *t, bool commit)
      * for long. One message, so a short retry is enough. */
     for (int tries = 0; tries < 50; tries++) {
         int err = port_send(t->finish_port, &m, sizeof m, NO_HANDLE, 0);
-        if (err == 0)
+        if (err == 0) {
+            t->told = true;
             return true;
+        }
         if (err != -EAGAIN)
             return false;
         sleep_ms(2);
@@ -396,6 +421,20 @@ void portal_choose(struct client *c, const void *data, size_t size)
         answer_app(c->pid, m->request, -EPIPE, m->mode, NULL, -1, 0);
         return;
     }
+    /* K488: tell the kernel which portalk is this root dialog, so no other
+     * portalk of ours (a chooser, a question) can call LOGIN_ROOT_RUN.
+     * Done before the person can type anything (the dialog is armed only
+     * ROOTASK_ARM_MS after it shows). The kernel can't be told: no dialog. */
+    if (root) {
+        int named = login_root_dialog(pid);
+        if (named < 0) {
+            program_log(LOG_PROBLEM, "desktop: the kernel won't take the root dialog's "
+                        "portal: %s", error_name(named));
+            (void)kill(pid);
+            answer_app(c->pid, m->request, -EPIPE, m->mode, NULL, -1, 0);
+            return;
+        }
+    }
     memset(t, 0, sizeof *t);
     t->state = T_ASKED;
     t->id = next_ticket++;
@@ -421,11 +460,22 @@ void portal_save_finish(struct client *c, const void *data, size_t size)
         return;
     }
     if (!send_finish(t, m->commit == 1)) {
+        /* The portal can't be told: the program hears -EPIPE, and a drop
+         * is tried again while the portal runs (portal_reap), so its
+         * temporary file still goes (K485). */
         answer_saved(c->pid, m->request, -EPIPE);
         ticket_done(t);
         return;
     }
     t->state = T_FINISHING;
+}
+
+/* Ask every window of a portal to close, as if the person clicked X. */
+static void close_portal_windows(int64_t portal_pid)
+{
+    for (int k = 0; k < stack_count; k++)
+        if (stack[k]->client != NULL && stack[k]->client->pid == portal_pid)
+            window_request_close(stack[k]);
 }
 
 /* The program went: nothing of its requests may be left behind. */
@@ -437,10 +487,24 @@ void portal_client_gone(int64_t pid)
             continue;
         if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
             root_quiet_note(t->program);    /* quitting doesn't skip the wait */
-        if (t->state == T_ASKED && !t->ended)
-            (void)kill(t->portal_pid);  /* no file was made yet */
-        else if (t->state == T_SAVING)
+        if (t->state == T_ASKED && !t->ended) {
+            if (t->finish_port >= 0) {
+                /* A Save's portal (K485): the person may have just
+                 * pressed Save, so a temporary file may exist. Killing
+                 * would leave it; the portal drops it itself instead -
+                 * the drop waits on its port for when the chooser ends,
+                 * and the chooser is asked to close. */
+                (void)send_finish(t, false);    /* else portal_reap retries */
+                close_portal_windows(t->portal_pid);
+            } else {
+                /* No file can exist: an Open or a Folder makes none, and
+                 * a Save's portal sends its port before its window, so
+                 * the person can't have pressed Save yet. */
+                (void)kill(t->portal_pid);
+            }
+        } else if (t->state == T_SAVING) {
             (void)send_finish(t, false);    /* its temporary file goes */
+        }
         t->app_pid = 0;
         ticket_done(t);
     }
@@ -525,8 +589,8 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle)
         uint32_t rights = t->mode == WM_CHOOSE_SAVE ? RIGHT_WRITE : RIGHT_READ;
         if (t->app_pid == 0 || client_of(t->app_pid) == NULL) {
             /* The program went meanwhile. */
-            if (status == 0 && t->mode == WM_CHOOSE_SAVE)
-                (void)send_finish(t, false);
+            if (status == 0 && t->mode == WM_CHOOSE_SAVE && !t->told)
+                (void)send_finish(t, false);    /* else portal_reap retries */
             ticket_done(t);
             break;
         }
@@ -605,6 +669,13 @@ void portal_reap(void)
             int code;
             int64_t got = wait_child_no_hang(t->portal_pid, &code);
             if (got == -EAGAIN) {
+                /* A Save whose program is done with it but whose portal
+                 * wasn't told so (a send that failed): tell it now, so it
+                 * removes the temporary file rather than being stopped
+                 * with it (K485). */
+                if (t->state == T_DONE && t->mode == WM_CHOOSE_SAVE && t->finish_port >= 0 &&
+                    !t->told)
+                    (void)send_finish(t, false);
                 if (t->state == T_DONE && desktop.now - t->done_at > DONE_GRACE_MS)
                     (void)kill(t->portal_pid);  /* reaped next time */
                 continue;               /* still running */
@@ -812,6 +883,40 @@ void portal_agents(void)
         askings[slot].question = q->id;
         askings[slot].pid = pid;
     }
+}
+
+void portal_stop_key(void)
+{
+    static bool known, told;
+    static uint64_t seen;
+    struct agent_stop_key status;
+    int err = agent_stop_key(&status);
+    if (err < 0) {
+        /* Not fatal: the key still works, only the notice is missing
+         * (the kernel and security logs keep it). Said once. */
+        if (!told)
+            program_log(LOG_PROBLEM, "desktop: can't watch Ctrl+Alt+Pause: %s",
+                        error_name(err));
+        told = true;
+        return;
+    }
+    if (!known) {
+        known = true;
+        seen = status.rounds;           /* the baseline: earlier presses */
+        return;
+    }
+    if (status.rounds == seen)
+        return;
+    seen = status.rounds;
+    char body[160];
+    if (status.last_paused == 0)
+        snprintf(body, sizeof body, "Ctrl+Alt+Pause: no agent was running, so none was "
+                                    "paused.");
+    else
+        snprintf(body, sizeof body, "Ctrl+Alt+Pause paused %u agent%s. Resume each one in "
+                                    "Settings > AI and agents.", status.last_paused,
+                 status.last_paused == 1 ? "" : "s");
+    notify("Agents paused", body, "info");
 }
 
 void portal_init(void)

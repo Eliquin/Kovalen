@@ -1319,6 +1319,15 @@ struct kui_app_def {
      * gets this message (source PROGRAM), to re-read kui_get_choices;
      * 0: none (the view is described again all the same) */
     uint32_t      choices_msg;
+    /* K486: when the window is really in front of the person - its first
+     * frame composed by the desktop, not minimized, and the active window
+     * - update gets this message (source PROGRAM) with value 1; when it
+     * stops being any of these, value 0. For a dialog that must not take
+     * a click or a key meant for something else before the person can
+     * see it (portalk's agent question and root dialog start their
+     * arming delay from here). 0: none. kui_run only: headless, nothing
+     * sends it. */
+    uint32_t      shown_msg;
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if

@@ -722,6 +722,9 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     p->pid = next_pid++;
     p->start_ms = timer_uptime_ms();
     p->parent = parent;
+    /* K437: its parent's input family (process.h), kept for good. */
+    p->input_family = parent != NULL ? parent->input_family : 0;
+    p->input_family_pending = parent != NULL ? parent->input_family_pending : 0;
     p->group = parent != NULL && !(flags_in & SPAWN_NEW_GROUP) ? parent->group : p->pid;
     p->session_manager = (flags_in & SPAWN_SESSION_MANAGER) != 0;
     p->net_service = (flags_in & SPAWN_NET_SERVICE) != 0;
@@ -1964,6 +1967,63 @@ bool process_descends_from(struct process *p, int64_t pid)
     bool found = false;
     for (const struct process *q = p; q != NULL && !found; q = q->parent)
         found = q->pid == pid;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return found;
+}
+
+void process_input_family_mark(struct process *p)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int64_t pid = p->pid;
+    /* all_processes is sorted by pid and a parent's pid is below its
+     * child's (pids only grow), so each parent is visited before its
+     * children and one pass marks the whole tree. An adopter started
+     * after the orphans it took (a process 1 started late, as the tests
+     * do) breaks that order: a pass that still marked something is
+     * repeated, until one marks nothing (marks only ever become `pid`,
+     * so it ends; normally after the second pass). */
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        list_for_each(node, &all_processes) {
+            struct process *q = list_entry(node, struct process, all_node);
+            if (q->input_family_pending != pid &&
+                (q->pid == pid || (q->parent != NULL && q->parent->input_family_pending == pid))) {
+                q->input_family_pending = pid;
+                changed = true;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+void process_input_family_settle(struct process *p, bool grabbed)
+{
+    check_process(p);
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    int64_t pid = p->pid;
+    /* Children spawned since the mark inherited it, and orphans keep it:
+     * the list holds every live program, wherever its parent link is. */
+    list_for_each(node, &all_processes) {
+        struct process *q = list_entry(node, struct process, all_node);
+        if (q->input_family_pending != pid)
+            continue;
+        if (grabbed)
+            q->input_family = pid;
+        q->input_family_pending = 0;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+}
+
+bool process_in_input_family(struct process *p, int64_t pid)
+{
+    if (pid == 0)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool found = false;
+    for (const struct process *q = p; q != NULL && !found; q = q->parent)
+        found = q->pid == pid || q->input_family == pid || q->input_family_pending == pid;
     spin_unlock_irqrestore(&process_lock, flags);
     return found;
 }

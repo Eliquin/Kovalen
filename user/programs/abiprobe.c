@@ -277,6 +277,16 @@ static void check_devices(void)
     struct input_config ic;
     CHECK(syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, &ic) == 0);
     CHECK(ic.pointer_speed >= INPUT_SPEED_MIN && ic.pointer_speed <= INPUT_SPEED_MAX);
+    /* Why a call would be refused (K436): this program is not the secure
+     * screen, so the rule, its number and its words come back; and the
+     * real call is refused by that very rule. */
+    struct input_explain ie;
+    CHECK(input_explain(INPUT_EXPLAIN_OPEN_SECURE, &ie) == 0);
+    CHECK(ie.version == INPUT_EXPLAIN_VERSION && ie.size == sizeof ie);
+    CHECK(ie.result == -EPERM && ie.reason == INPUT_REASON_NOT_SECURE_SCREEN);
+    CHECK(strstr(ie.text, "secure screen") != NULL);
+    CHECK(syscall1(SYS_INPUT_OPEN, INPUT_OPEN_SECURE) == -EPERM);
+    CHECK(input_explain(77, &ie) == -EINVAL);
     struct display_info di;
     int64_t r = syscall1(SYS_DISPLAY_INFO, &di);
     CHECK(r == 0 || r == -ENODEV);
@@ -441,7 +451,9 @@ static void check_signals_processes_memory(void)
 #define Z_VOLUME        (Z_TOKEN | 9)       /* the master volume now         */
 #define Z_MUTE          (Z_TOKEN | 10)      /* muted now (0/1)               */
 #define Z_PORT          (Z_TOKEN | 11)      /* a message port of our own     */
-#define Z_TOKENS        12
+#define Z_PAGE2         (Z_TOKEN | 12)      /* a spare page, for MEMORY_UNMAP's
+                                               control to unmap (K462)       */
+#define Z_TOKENS        13
 
 #define P(x)            ((uint64_t)(uintptr_t)(x))
 #define ZPATH           "/tmp/abiprobe-zero.txt"
@@ -452,6 +464,10 @@ static uint8_t z_out[16384] __attribute__((aligned(64)));   /* any answer */
 static struct handle_wait z_wait;
 static struct clipboard_item z_clip, z_clip_ok;
 static struct console_mode z_console;
+static struct display_frame z_frame;
+/* A handle number nobody has: SYS_DISPLAY_PRESENT checks the frame before
+ * the handle, so the row needs no display, and its control is -EBADF. */
+#define Z_NO_HANDLE     0x7fff
 static struct file_lock z_lock;
 static int32_t z_ends[2];
 static struct pipe_spawn z_pipe_spawn;
@@ -465,6 +481,7 @@ static struct memory_map_request z_map_ok, z_map_flags;
 static struct clock_zone z_zone;
 static struct audio_stream_config z_stream_ok, z_stream_reserved, z_stream_flags;
 static struct input_config z_input_reserved, z_input_flags;
+static struct input_explain z_input_explain;           /* K436 */
 static struct socket_address z_bind, z_to;
 static struct net_fw_explain z_explain_reserved, z_explain_flags;
 static struct net_fw_rule2 z_rule;
@@ -494,9 +511,10 @@ static uint64_t z_tokens[Z_TOKENS];
  * field at `field` (`width` bytes) is, and `good` is its valid value.
  * The mended call is made too (the CONTROL): it must NOT be -EINVAL, or
  * the row's -EINVAL proved nothing. Rows whose mended call would change
- * the system for good (the clock's zone, a trusted place, the console's
- * mode that waits for the foreground) or undo what later rows use go
- * without a control (`control` false).
+ * the system for good go without a control (`control` false), each
+ * saying why where it stands (K462). Those are the only ones: a row whose
+ * control was merely awkward got one, made harmless (a spare page to
+ * unmap, a network to forget that was never Home).
  */
 struct zero_case {
     const char *what;
@@ -530,10 +548,14 @@ static const struct zero_case zero_cases[] = {
     ZA("SYS_CONSOLE_READ flags", SYS_CONSOLE_READ, 2, CONSOLE_READ_TIMEOUT,
        P(z_out), 0, CONSOLE_READ_TIMEOUT | (1u << 5), 0),     /* 0 bytes: no wait */
     ZA("SYS_CONSOLE_MODE GET handle", SYS_CONSOLE_MODE, 2, 0, CONSOLE_MODE_GET, P(z_out), 3),
+    /* No control: mended, a program that isn't in its console's
+     * foreground (we run with none) waits until it is - for ever here. */
     ZF_NOCTL("SYS_CONSOLE_MODE SET reserved", SYS_CONSOLE_MODE, z_console.reserved, 0,
              CONSOLE_MODE_SET, P(&z_console), 0),
     ZA("SYS_INPUT_OPEN flags", SYS_INPUT_OPEN, 0, 0, 1u << 5),
     ZA("SYS_DISPLAY_OPEN flags", SYS_DISPLAY_OPEN, 0, 0, 1u << 5, P(z_out)),
+    ZF("SYS_DISPLAY_PRESENT frame reserved", SYS_DISPLAY_PRESENT, z_frame.reserved, 0,
+       Z_NO_HANDLE, P(&z_frame), 0, 0),                                         /* K462 */
     ZA("SYS_FILE_OPEN flags", SYS_FILE_OPEN, 1, FILE_READ, P(ZPATH), FILE_READ | (1u << 12)),
     ZA("LINK_SYMLINK c", SYS_LINK, 3, 0, LINK_SYMLINK, P("x"), P(ZLINK), 1),
     ZA("LINK_HARD c", SYS_LINK, 3, 0, LINK_HARD, P(ZPATH), P(ZLINK), 1),
@@ -578,7 +600,7 @@ static const struct zero_case zero_cases[] = {
     ZA("MEMORY_MAP c", SYS_MEMORY, 3, 0, MEMORY_MAP, P(&z_map_ok), 0, 1),
     ZF("MEMORY_MAP flags", SYS_MEMORY, z_map_flags.flags, MEMORY_PRIVATE | MEMORY_ANONYMOUS,
        MEMORY_MAP, P(&z_map_flags), 0, 0),
-    ZA_NOCTL("MEMORY_UNMAP c", SYS_MEMORY, 3, 0, MEMORY_UNMAP, Z_PAGE, 4096, 1),
+    ZA("MEMORY_UNMAP c", SYS_MEMORY, 3, 0, MEMORY_UNMAP, Z_PAGE2, 4096, 1),
     ZA("MEMORY_PROTECT protection", SYS_MEMORY, 3, MEMORY_READ | MEMORY_WRITE,
        MEMORY_PROTECT, Z_PAGE, 4096, MEMORY_READ | MEMORY_WRITE | (1u << 5)),
     ZA("MEMORY_SYNC flags", SYS_MEMORY, 3, 0, MEMORY_SYNC, Z_PAGE, 4096, 1u << 5),
@@ -587,6 +609,8 @@ static const struct zero_case zero_cases[] = {
     ZA("MEMORY_SHM_SIZE c", SYS_MEMORY, 3, 0, MEMORY_SHM_SIZE, Z_SHM, 0, 1),
     /* abi/clock.h */
     ZA("CLOCK_OP_SLEEP flags", SYS_CLOCK, 2, 0, CLOCK_OP_SLEEP, CLOCK_ID_MONOTONIC, 1u << 5, 0, 0),
+    /* No control: mended, the zone would be marked chosen by the person
+     * and written to disk (clock_set_zone), for good. */
     ZF_NOCTL("CLOCK_OP_SET_ZONE reserved", SYS_CLOCK, z_zone.reserved, 0,
              CLOCK_OP_SET_ZONE, P(&z_zone)),
     /* abi/audio.h: "an argument an op doesn't use must be 0" */
@@ -635,6 +659,9 @@ static const struct zero_case zero_cases[] = {
     ZA("DISK_REFRESH a", SYS_DISK, 1, 0, DISK_REFRESH, 1, 0),
     ZA("DISK_REFRESH b", SYS_DISK, 2, 0, DISK_REFRESH, 0, 1),
     ZA("DISK_CANCEL b", SYS_DISK, 2, 0, DISK_CANCEL, 999999, 1),
+    /* No controls: mended, the first answers "Keep files on this stick?"
+     * for this boot (later logins aren't asked); the second would start
+     * setting the stick up. */
     ZA_NOCTL("DISK_KEEP_CHOOSE b", SYS_DISK, 2, 0, DISK_KEEP_CHOOSE, DISK_KEEP_NOT_NOW, 1),
     ZF_NOCTL("DISK_KEEP_START reserved", SYS_DISK, z_keep.reserved, 0,
              DISK_KEEP_START, P(&z_keep)),
@@ -648,6 +675,8 @@ static const struct zero_case zero_cases[] = {
        INPUT_CONFIG_SET, P(&z_input_flags)),
     ZA("INPUT_CONFIG_GET a3", SYS_INPUT_CONFIG, 2, 0, INPUT_CONFIG_GET, P(z_out), 1), /* K461 */
     ZA("INPUT_CONFIG_GET a5", SYS_INPUT_CONFIG, 4, 0, INPUT_CONFIG_GET, P(z_out), 0, 0, 1),
+    ZF("INPUT_CONFIG_EXPLAIN reserved", SYS_INPUT_CONFIG, z_input_explain.reserved, 0,
+       INPUT_CONFIG_EXPLAIN, P(&z_input_explain)),                              /* K436 */
     /* abi/socket.h */
     ZA("SOCKET_CREATE flags", SYS_SOCKET, 2, 0, SOCKET_CREATE, SOCKET_DATAGRAM, 1u << 5),
     ZF("SOCKET_BIND reserved", SYS_SOCKET, z_bind.reserved, 0, SOCKET_BIND, Z_UDP, P(&z_bind)),
@@ -657,6 +686,8 @@ static const struct zero_case zero_cases[] = {
     /* abi/net.h */
     ZA("NET_WIFI_LOG flags", SYS_NET, 3, 0, NET_WIFI_LOG, P(z_out), sizeof z_out, 1u << 7),
     ZF("NET_WIFI_KNOWN_SET flags", SYS_NET, z_known.flags, 0, NET_WIFI_KNOWN_SET, P(&z_known)),
+    /* No controls: mended, Wi-Fi would leave the network it is on to look
+     * for one called "abiprobe-none". */
     ZF_NOCTL("NET_WIFI_CONNECT reserved", SYS_NET, z_connect_reserved.reserved[7], 0,
              NET_WIFI_CONNECT, P(&z_connect_reserved)),
     ZF_NOCTL("NET_WIFI_CONNECT flags", SYS_NET, z_connect_flags.flags, 0,
@@ -665,21 +696,22 @@ static const struct zero_case zero_cases[] = {
     ZF("NET_FW_ADD reserved2", SYS_NET, z_fw_reserved2.reserved2, 0,
        NET_FW_ADD, P(&z_fw_reserved2)),
     ZF("NET_FW_REMOVE reserved", SYS_NET, z_fw_remove.reserved, 0, NET_FW_REMOVE, P(&z_fw_remove)),
-    ZF_NOCTL("NET_FW_NETWORK_SET reserved", SYS_NET, z_network.reserved[7], 0,
-             NET_FW_NETWORK_SET, P(&z_network)),
+    ZF("NET_FW_NETWORK_SET reserved", SYS_NET, z_network.reserved[7], 0,
+       NET_FW_NETWORK_SET, P(&z_network)),
     ZF("NET_FW_EXPLAIN reserved", SYS_NET, z_explain_reserved.reserved, 0,
        NET_FW_EXPLAIN, P(&z_explain_reserved)),
     ZF("NET_FW_EXPLAIN flags", SYS_NET, z_explain_flags.flags, 0,
        NET_FW_EXPLAIN, P(&z_explain_flags)),
     ZF("NET_FW_RULE_ADD reserved", SYS_NET, z_rule.reserved[15], 0, NET_FW_RULE_ADD, P(&z_rule)),
     /* abi/syscall.h, SYS_POWER_POLICY: these two take no argument */
-    ZA_NOCTL("POWER_POLICY_BUTTON_SHOWN a", SYS_POWER_POLICY, 1, 0, POWER_POLICY_BUTTON_SHOWN, 1),
+    /* Mended: -EALREADY, no question is asked (-ENODEV without AML). */
+    ZA("POWER_POLICY_BUTTON_SHOWN a", SYS_POWER_POLICY, 1, 0, POWER_POLICY_BUTTON_SHOWN, 1),
     ZA("POWER_POLICY_BUTTON_CANCEL a", SYS_POWER_POLICY, 1, 0, POWER_POLICY_BUTTON_CANCEL, 1),
     ZA("POWER_POLICY_BUTTON_CANCEL d", SYS_POWER_POLICY, 4, 0,                 /* K461 */
        POWER_POLICY_BUTTON_CANCEL, 0, 0, 0, 1),
     /* abi/clock.h (K461): CLOCK_OP_ZONE takes only its pointer */
     ZA("CLOCK_OP_ZONE d", SYS_CLOCK, 4, 0, CLOCK_OP_ZONE, P(z_out), 0, 0, 1),
-    /* abi/security.h: the mended call would trust /tmp */
+    /* abi/security.h; no controls: the mended call would trust /tmp */
     ZA_NOCTL("SECURITY_ALLOW flags", SYS_SECURITY, 2, 0, SECURITY_ALLOW, P("/tmp"), 1u << 5),
     /* K461; the mended call would fold the person's randomness in */
     ZA_NOCTL("SECURITY_RANDOM_FOLD d", SYS_SECURITY, 4, 0, SECURITY_RANDOM_FOLD, 0, 0, 0, 1),
@@ -698,10 +730,20 @@ static bool reserved_prepare(void)
     int error = 0;
     void *page = memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
                                MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
-    if (fd < 0 || pipe_create(ends, 0) != 0 || page == NULL) {
-        printf("abiprobe reserved: can't set up (file %d, page %p)\n", fd, page);
+    void *page2 = memory_map_ex(NULL, 4096, MEMORY_READ | MEMORY_WRITE,
+                                MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &error);
+    if (fd < 0 || pipe_create(ends, 0) != 0 || page == NULL || page2 == NULL) {
+        printf("abiprobe reserved: can't set up (file %d, page %p, %p)\n", fd, page, page2);
         return false;
     }
+    z_tokens[Z_PAGE2 & 0xff] = P(page2);
+    /* The frame must be the screen's size, or it is -EINVAL for that. */
+    struct display_info screen;
+    memset(&screen, 0, sizeof screen);
+    syscall1(SYS_DISPLAY_INFO, &screen);
+    z_frame = (struct display_frame){ .pixels = (const uint32_t *)z_out, .width = screen.width,
+                                      .height = screen.height, .stride = screen.width,
+                                      .reserved = 1 };
     z_tokens[Z_SHM & 0xff] = (uint64_t)shm_create(4096);
     z_tokens[Z_PIPE_READ & 0xff] = (uint64_t)ends[0];
     z_tokens[Z_FILE & 0xff] = (uint64_t)fd;
@@ -762,6 +804,7 @@ static bool reserved_prepare(void)
     z_input_flags = z_input_reserved;
     z_input_reserved.reserved = 1;
     z_input_flags.flags |= 1u << 5;
+    z_input_explain = (struct input_explain){ .question = INPUT_EXPLAIN_CONFIGURE, .reserved = 1 };
     z_bind = (struct socket_address){ .address = NET_IPV4(127, 0, 0, 1), .reserved = 1 };
     z_to = (struct socket_address){ .address = NET_IPV4(127, 0, 0, 1), .port = 9, .reserved = 1 };
     z_explain_reserved = (struct net_fw_explain){ .direction = NET_FW_IN,
@@ -790,8 +833,10 @@ static bool reserved_prepare(void)
     z_fw_remove.port_first = z_fw_remove.port_last = 65003;   /* never added */
     z_fw_remove.reserved = 1;
     z_tokens[Z_PORT & 0xff] = (uint64_t)syscall0(SYS_PORT_CREATE);
+    /* Forget a network that was never Home: mended, -ENOENT, and nothing
+     * is written (K462: marking it Home would save it in firewall.conf). */
     z_network = (struct net_fw_network){ .gateway_mac = { 2, 0, 0, 0, 0, 1 },
-                                         .profile = NET_FW_PROFILE_HOME };
+                                         .profile = NET_FW_PROFILE_PUBLIC };
     z_network.reserved[7] = 1;
     z_keep = (struct disk_keep_request){ .reserved = 1 };      /* password "" */
     z_thread_flags = (struct thread_create){ .entry = P(z_thread_entry),

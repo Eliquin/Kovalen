@@ -11,6 +11,11 @@
  *  firewall_index_agrees_with_every_rule
  *      256 random rules over random ports: the indexed check against a
  *      plain walk over every rule, for 4,000 random packets
+ *  firewall_outgoing_index_agrees_with_every_rule
+ *      K421: 256 random rules out, in and both - block and allow, about
+ *      any program, five apps and three agents, peers and ports - and the
+ *      outgoing check by index against a plain walk over every rule, for
+ *      apps, agents and system programs, 6,000 random connects a profile
  *  firewall_profiles_follow_the_network
  *      unknown network: Public (nothing in, no pings); marked Home: Home
  *      rules and pings; a Wi-Fi network with the same name behind another
@@ -43,6 +48,7 @@
 #include "net/firewall.h"
 #include "net/inet.h"
 #include "net/net.h"
+#include "net/netlog.h"
 #include "drivers/net/netdev.h"
 #include "drivers/timer.h"
 #include "security/security.h"
@@ -251,6 +257,141 @@ KTEST(firewall_index_agrees_with_every_rule)
     kfree(rules);
     KCHECK(same);
     KCHECK_EQ(added, NET_FW_RULES2_MAX);
+}
+
+/* What goes out, by a plain walk over every rule (firewall.h, "out"):
+ * what the outgoing index must agree with (K421). `app` or `agent` or
+ * neither (a system program); strict off; no timed rules. */
+static bool reference_out(const struct net_fw_rule2 *rules, size_t n, uint8_t protocol,
+                          uint32_t destination, uint16_t port, const char *app,
+                          const char *agent, uint32_t profile)
+{
+    bool listed = false, allowed = false;
+    for (size_t i = 0; i < n; i++) {
+        const struct net_fw_rule2 *r = &rules[i];
+        if (r->direction == NET_FW_IN)
+            continue;
+        uint32_t mask = r->prefix == 0 ? 0 : r->prefix == 32 ? 0xFFFFFFFFu
+                                                             : ~(0xFFFFFFFFu >> r->prefix);
+        bool about_app = r->subject_kind == NET_FW_SUBJECT_APP && app != NULL &&
+                         strcmp(r->subject, app) == 0;
+        bool about_agent = r->subject_kind == NET_FW_SUBJECT_AGENT && agent != NULL &&
+                           strcmp(r->subject, agent) == 0;
+        bool holds = (r->profiles & profile) && (destination & mask) == r->peer &&
+                     (r->protocol == NET_FW_PROTO_ANY ||
+                      (r->protocol == protocol && port >= r->port_first &&
+                       port <= r->port_last));
+        if (r->action == NET_FW_BLOCK) {
+            if (holds && (r->subject_kind == NET_FW_SUBJECT_ANY || about_app || about_agent))
+                return false;
+            continue;
+        }
+        if (agent != NULL) {
+            allowed = allowed || (about_agent && holds);
+        } else if (about_app) {
+            listed = true;
+            allowed = allowed || holds;
+        }
+    }
+    if (agent != NULL)
+        return allowed;                 /* only root's rules about it */
+    if (app == NULL || !listed)
+        return true;                    /* a system program; no list (not strict) */
+    return allowed;
+}
+
+KTEST(firewall_outgoing_index_agrees_with_every_rule)
+{
+    static const char *const apps[] = { "ktix-a0", "ktix-a1", "ktix-a2", "ktix-a3", "ktix-a4" };
+    static const char *const agents[] = { "ktix-g0", "ktix-g1", "ktix-g2" };
+    firewall_test_network(NULL);
+    struct net_fw_rule2 *rules = kcalloc(NET_FW_RULES2_MAX, sizeof *rules);
+    KCHECK(rules != NULL);
+    if (rules == NULL)
+        return;
+    KCHECK_EQ(firewall_get_rules2(rules, NET_FW_RULES2_MAX), 0);    /* none to start */
+    uint64_t seed = 0xD1B54A32D192ED03ull;
+#define NEXT() (seed = seed * 6364136223846793005ull + 1442695040888963407ull, \
+                (uint32_t)(seed >> 33))
+    size_t added = 0, refused = 0;
+    while (added < NET_FW_RULES2_MAX && refused < 4 * NET_FW_RULES2_MAX) {
+        struct net_fw_rule2 r;
+        memset(&r, 0, sizeof r);
+        r.action = NEXT() % 3 == 0 ? NET_FW_BLOCK : NET_FW_ALLOW;
+        uint32_t who = NEXT() % 10;
+        if (who < 4) {
+            r.subject_kind = NET_FW_SUBJECT_ANY;
+            uint32_t d = NEXT() % 3;
+            r.direction = d == 0 ? NET_FW_IN : d == 1 ? NET_FW_OUT : NET_FW_BOTH;
+        } else {
+            r.subject_kind = who < 8 ? NET_FW_SUBJECT_APP : NET_FW_SUBJECT_AGENT;
+            const char *name = who < 8 ? apps[NEXT() % 5] : agents[NEXT() % 3];
+            memcpy(r.subject, name, strlen(name) + 1);
+            r.direction = NET_FW_OUT;
+        }
+        uint32_t kind = NEXT() % 6;
+        r.protocol = kind == 0 ? NET_FW_PROTO_ANY : kind % 2 ? NET_FW_PROTO_TCP
+                                                             : NET_FW_PROTO_UDP;
+        if (r.protocol != NET_FW_PROTO_ANY) {
+            r.port_first = (uint16_t)(1 + NEXT() % 600);
+            r.port_last = (uint16_t)(r.port_first + (NEXT() % 4 == 0 ? NEXT() % 100 : 0));
+        }
+        r.prefix = (uint8_t)(NEXT() % 3 == 0 ? 0 : 24 + NEXT() % 9);
+        r.peer = NET_IPV4(10, 67, NEXT() % 4, NEXT() % 256) &
+                 (r.prefix == 0 ? 0 : r.prefix == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> r.prefix));
+        r.profiles = (uint8_t)(1 + NEXT() % 3);
+        if (r.prefix == 0 && r.action == NET_FW_BLOCK && r.protocol == NET_FW_PROTO_ANY) {
+            refused++;
+            continue;                           /* would block everything */
+        }
+        if (firewall_rule_add(&r, false) > 0)
+            rules[added++] = r;
+        else
+            refused++;
+    }
+    bool same = true;
+    size_t asked = 0, denied = 0;
+    for (uint32_t profile = NET_FW_PROFILE_HOME; profile <= NET_FW_PROFILE_PUBLIC; profile++) {
+        struct net_fw_network n = network(0x11, NULL);
+        firewall_test_network(&n);
+        KCHECK_EQ(mark(&n, profile), profile == NET_FW_PROFILE_HOME ? 0 : -ENOENT);
+        KCHECK_EQ(firewall_profile(), profile);
+        for (int i = 0; i < 6000 && same; i++) {
+            uint8_t protocol = NEXT() % 2 ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
+            uint32_t destination = NET_IPV4(10, 67, NEXT() % 4, NEXT() % 256);
+            uint16_t port = (uint16_t)(1 + NEXT() % 720);
+            uint32_t who = NEXT() % 9;
+            const char *app = who < 5 ? apps[who] : NULL;
+            const char *agent = who >= 5 && who < 8 ? agents[who - 5] : NULL;
+            bool want = reference_out(rules, added, protocol, destination, port, app, agent,
+                                      profile);
+            bool got = agent != NULL
+                     ? firewall_agent_allowed(agent, protocol, destination, port)
+                     : firewall_outgoing_allowed(protocol, destination, port, app);
+            asked++;
+            denied += !got;
+            if (want != got) {
+                kprintf("\n      %s %u.%u.%u.%u port %u for %s (profile %u): index %d, walk %d",
+                        protocol == NET_FW_PROTO_TCP ? "tcp" : "udp", destination >> 24,
+                        (destination >> 16) & 255, (destination >> 8) & 255,
+                        destination & 255, port,
+                        app != NULL ? app : agent != NULL ? agent : "a system program",
+                        profile, got, want);
+                same = false;
+            }
+        }
+        KCHECK_EQ(mark(&n, NET_FW_PROFILE_PUBLIC), profile == NET_FW_PROFILE_HOME ? 0 : -ENOENT);
+    }
+#undef NEXT
+    firewall_test_network(NULL);
+    size_t n = firewall_get_rules2(rules, NET_FW_RULES2_MAX);
+    for (size_t i = 0; i < n && i < NET_FW_RULES2_MAX; i++)
+        firewall_rule_remove(rules[i].id);
+    kfree(rules);
+    KCHECK(same);
+    KCHECK_EQ(added, NET_FW_RULES2_MAX);
+    /* Both answers were asked for, often (not a table that allows all). */
+    KCHECK(denied > asked / 20 && denied < asked - asked / 20);
 }
 
 /* ---------------------------------------------------------- profiles -- */
@@ -482,6 +623,62 @@ KTEST(firewall_outgoing_rules_per_app)
     KCHECK_EQ(firewall_rule_remove((uint32_t)list), 0);
     /* No rules left: no lock, no cost, everything allowed again. */
     KCHECK_EQ(firewall_outgoing(FIREWALL_TCP, other_net, 80, true), 0);
+}
+
+/* K423: "may the network reach this port?" is answered for the asking
+ * socket's app (SOCKET_OPT_FIREWALL) or the calling program's
+ * (NET_FW_CHECK): a rule about another app lets nobody in to it. */
+KTEST(firewall_check_answers_for_the_asking_app)
+{
+    firewall_test_network(NULL);                /* Public */
+    const uint16_t port = 47123;
+    KCHECK_EQ(firewall_check(FIREWALL_TCP, port, "fwtest"), NET_FW_CHECK_BLOCKED);
+    int64_t mine = add("allow in tcp 47123 app fwtest profile all");
+    KCHECK(mine > 0);
+    int fw_mine = firewall_check(FIREWALL_TCP, port, "fwtest");
+    int fw_other = firewall_check(FIREWALL_TCP, port, "other");
+    int fw_system = firewall_check(FIREWALL_TCP, port, NULL);
+    int fw_empty = firewall_check(FIREWALL_TCP, port, "");
+    int64_t others = add("allow in tcp 47123 from 10.77.0.0/16 app other profile all");
+    int fw_other_some = others > 0 ? firewall_check(FIREWALL_TCP, port, "other") : -1;
+    int fw_mine_still = firewall_check(FIREWALL_TCP, port, "fwtest");
+    int64_t block = add("block in tcp 47123 app fwtest profile all");
+    int fw_mine_blocked = block > 0 ? firewall_check(FIREWALL_TCP, port, "fwtest") : -1;
+    int fw_other_after = firewall_check(FIREWALL_TCP, port, "other");
+    /* The system call: the caller's own app. */
+    as_app("other");
+    int call_other = firewall_check_caller(FIREWALL_TCP, port);
+    as_app(NULL);
+    as_app("fwtest");
+    int call_mine = firewall_check_caller(FIREWALL_TCP, port);
+    as_app(NULL);
+    /* The socket option: the socket's app, whoever asks. */
+    struct sock *s = NULL;
+    int64_t opt = -1;
+    if (sock_create(SOCKET_STREAM, &s) == 0) {
+        netlog_test_tag(s, "other");
+        if (sock_bind(s, 0, port) == 0)
+            opt = sock_getopt(s, SOCKET_OPT_FIREWALL);
+        sock_close(s);
+    }
+    if (block > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)block), 0);
+    if (others > 0)
+        KCHECK_EQ(firewall_rule_remove((uint32_t)others), 0);
+    KCHECK_EQ(firewall_rule_remove((uint32_t)mine), 0);
+    KCHECK_EQ(fw_mine, NET_FW_CHECK_ALLOWED);
+    KCHECK_EQ(fw_other, NET_FW_CHECK_BLOCKED);         /* was SOME before K423 */
+    KCHECK_EQ(fw_system, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(fw_empty, NET_FW_CHECK_BLOCKED);
+    KCHECK(others > 0 && block > 0);
+    KCHECK_EQ(fw_other_some, NET_FW_CHECK_SOME);
+    KCHECK_EQ(fw_mine_still, NET_FW_CHECK_ALLOWED);    /* other's rule isn't fwtest's */
+    KCHECK_EQ(fw_mine_blocked, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(fw_other_after, NET_FW_CHECK_SOME);      /* fwtest's block isn't other's */
+    KCHECK_EQ(call_other, NET_FW_CHECK_SOME);
+    KCHECK_EQ(call_mine, NET_FW_CHECK_BLOCKED);
+    KCHECK_EQ(opt, NET_FW_CHECK_SOME);
+    KCHECK_EQ(firewall_check(FIREWALL_TCP, port, "fwtest"), NET_FW_CHECK_BLOCKED);
 }
 
 /* ------------------------------------------------------------- timed -- */

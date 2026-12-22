@@ -746,8 +746,8 @@ KTEST(safe_save_time_zone_survives_power_cuts) { all_volumes(ktest_ctx, &zone_sa
 /*
  * exFAT's replace rewrites the old set's file and stream entries in one
  * sector write. A set another system made may have them in two sectors
- * (Kovalen never places one so); then the replace writes a new set and
- * deletes the old one. Here such a set is made on purpose (in a new
+ * (Kovalen never places one so); then the replace first moves the set,
+ * unchanged, where its head fits one sector (K320). Here such a set is made on purpose (in a new
  * folder: sets of 3 entries at 0, 3, ... 15 - the last entry of the
  * first sector), and replaced with the power cut at many places.
  */
@@ -811,6 +811,122 @@ KTEST(safe_save_exfat_split_set_survives_power_cuts)
     exfat_test_place_anywhere = false;
     /* The replace moved the set: what this test is for. */
     KCHECK(exfat_replace_moves > moves);
+}
+
+/*
+ * K320: the same replace, the power cut after EVERY write request it
+ * makes (from none to all). The replace first moves the split set,
+ * unchanged, to where its head fits one sector (a copy, then the
+ * original deleted), then rewrites the copy's head in one write. After
+ * every cut the name must hold the whole old file or the whole new one;
+ * where the cut fell between the copy and the delete, the folder lists
+ * the name twice - both the old file, the same set byte for byte - and
+ * `disk check` (exfat_fsck_device) reports it and drops the second,
+ * after which the volume is clean, the name there once, the file as it
+ * was. Some cuts must land there, or the test proves nothing.
+ */
+static unsigned names_like(const char *dir_path, const char *name)
+{
+    struct vfs_file *dir;
+    if (vfs_open(dir_path, FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return 0;
+    struct file_entry e;
+    unsigned n = 0;
+    while (vfs_readdir(dir, &e) > 0)
+        n += strcmp(e.name, name) == 0;
+    vfs_close(dir);
+    return n;
+}
+
+/* 0 the old file, 1 the new one, -1 neither (or unreadable). */
+static int split_state(const void *old, size_t old_size, const void *new, size_t new_size)
+{
+    void *now = NULL;
+    size_t now_size = 0;
+    int state = -1;
+    if (vfs_read_whole(target, FILE_MAX, &now, &now_size) == 0) {
+        if (now_size == old_size && memcmp(now, old, old_size) == 0)
+            state = 0;
+        else if (now_size == new_size && memcmp(now, new, new_size) == 0)
+            state = 1;
+    }
+    kfree(now);
+    return state;
+}
+
+KTEST(safe_save_exfat_split_set_cut_at_every_write)
+{
+    void *old = NULL, *new = NULL;
+    size_t old_size = 0, new_size = 0;
+    ksnprintf(target, sizeof target, MOUNT "/%s", split_saver.name);
+    KCHECK_EQ(make_volume(VOLUME_EXFAT), 0);
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(split_old(), 0);
+    KCHECK_EQ(vfs_read_whole(target, FILE_MAX, &old, &old_size), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    powercut_mark();
+
+    /* Uncut: how many write requests the save and its unmount make. */
+    uint64_t moves = exfat_replace_moves;
+    powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(split_new(), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    uint64_t total = powercut_requests();
+    KCHECK(exfat_replace_moves > moves);    /* the set was split: it moved */
+    KCHECK_EQ(mount_it(), 0);
+    KCHECK_EQ(vfs_read_whole(target, FILE_MAX, &new, &new_size), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    KCHECK_EQ(rewind_disk(), 0);
+
+    unsigned olds = 0, news = 0, twice = 0;
+    for (uint64_t cut = 0; cut <= total && !ktest_ctx->failed; cut++) {
+        powercut_arm_writes(cut, POWERCUT_DROP);
+        if (mount_it() == 0) {
+            split_new();                    /* it can't tell: every write "worked" */
+            storage_unmount(MOUNT);
+        }
+        powercut_arm_writes(UINT64_MAX, POWERCUT_DROP);
+        KCHECK_EQ(forget_cache(), 0);
+        KCHECK_EQ(mount_it(), 0);
+        int state = split_state(old, old_size, new, new_size);
+        unsigned names = names_like(MOUNT "/d", "f5");
+        if (state < 0 || names < 1 || names > 2 || (names == 2 && state != 0)) {
+            kprintf("\n    the cut after %lu of %lu write requests left %s, listed %u times",
+                    (unsigned long)cut, (unsigned long)total,
+                    state < 0 ? "neither the old file nor the new" : state ? "the new file"
+                                                                     : "the old file", names);
+        }
+        KCHECK(state >= 0);
+        KCHECK(names == 1 || (names == 2 && state == 0));
+        olds += state == 0;
+        news += state == 1;
+        twice += names == 2;
+        storage_unmount(MOUNT);
+        /* The check: the second copy found and dropped, nothing else. */
+        struct exfat_fsck_report r;
+        KCHECK_EQ(exfat_fsck_device(disk, true, &r, NULL, NULL), 0);
+        KCHECK(r.refused[0] == '\0');
+        KCHECK_EQ(r.duplicate_sets, names - 1);
+        KCHECK_EQ(exfat_fsck_device(disk, false, &r, NULL, NULL), 0);
+        KCHECK_EQ(exfat_fsck_problems(&r), 0u);
+        KCHECK(!r.marked_dirty);
+        KCHECK_EQ(forget_cache(), 0);
+        KCHECK_EQ(mount_it(), 0);
+        KCHECK_EQ(split_state(old, old_size, new, new_size), state);
+        KCHECK_EQ(names_like(MOUNT "/d", "f5"), 1u);
+        storage_unmount(MOUNT);
+        KCHECK_EQ(rewind_disk(), 0);
+    }
+    if (!ktest_ctx->failed)
+        kprintf("\n    exFAT, a split set replaced: %lu cuts: %u left the old file (%u of them "
+                "listed twice until the check), %u the new", (unsigned long)total + 1, olds,
+                twice, news);
+    KCHECK(olds > 0 && news > 0 && twice > 0);
+    drop_volume();
+    exfat_test_place_anywhere = false;
+    kfree(old);
+    kfree(new);
 }
 
 /* -------------------------------------------------- the replace's rules -- */

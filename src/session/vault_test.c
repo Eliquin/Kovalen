@@ -691,6 +691,142 @@ static bool crypt_device_gone(void)
     return dev == NULL;
 }
 
+/*
+ * K495: a ready volume found while the homes are locked (or /home is in
+ * memory) is known by its name, never held. Before, vault_scan kept a
+ * reference to its disk, and a USB disk with a ready Kovalen volume could
+ * not be removed: block_unregister waited for that reference for ever.
+ * Now each use takes one and gives it back; a disk that went is
+ * forgotten, and one that comes back under the same name with something
+ * else on it is not taken for the homes.
+ */
+/* A ready volume (root's slot) on a new RAM disk `name`; NULL if it
+ * can't be made (nothing left behind). */
+static struct block_device *ready_disk(const char *name)
+{
+    struct block_device *disk = new_disk(name, VAULT_SECTORS);
+    if (disk == NULL)
+        return NULL;
+    struct crypt_volume *v = NULL;
+    int err = crypt_create(disk, "root", ROOT_PW, CRYPT_MIN_ITERATIONS, "ktvheldc", &v);
+    if (err == 0)
+        err = crypt_set_ready(v);
+    int closed = v != NULL ? crypt_close(v) : 0;
+    if (err < 0 || closed < 0) {
+        drop_disk(&disk);
+        return NULL;
+    }
+    return disk;
+}
+
+/* `disk` off the list and freed - only when nothing holds it (the old bug
+ * would wait in block_unregister for ever): false if something does. */
+static bool unplug(struct block_device **disk, uint32_t refs)
+{
+    if ((*disk)->refs != refs || block_in_use(*disk))
+        return false;
+    if (block_unregister(*disk) < 0)
+        return false;
+    ramdisk_destroy(*disk);
+    *disk = NULL;
+    return true;
+}
+
+/*
+ * K495: a ready volume found while the homes are locked (or /home is in
+ * memory) is known by its name, never held. Before, vault_scan kept a
+ * reference to its disk, and a USB disk with a ready Kovalen volume could
+ * not be removed: block_unregister waited for that reference for ever.
+ * Now each use takes one and gives it back; a disk that went is
+ * forgotten, and another under the same name is not taken for the homes.
+ */
+KTEST(vault_never_keeps_a_reference_to_a_found_disk)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    KCHECK(!vault_scan());
+    struct block_device *disk = ready_disk("ktvheld");
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    uint32_t refs = 0;                  /* registered, nobody holding it */
+    KCHECK_EQ(disk->refs, refs);
+    /* Found: present, by its name, no reference kept. */
+    KCHECK(vault_scan());
+    KCHECK(vault_present() && !vault_is_open());
+    struct vault_status st;
+    vault_get_status(&st);
+    KCHECK_STR_EQ(st.device, "ktvheld");
+    KCHECK_EQ(disk->refs, refs);
+    /* A use takes one and gives it back. */
+    KCHECK(vault_locked_without_key("ktuser"));
+    KCHECK_EQ(disk->refs, refs);
+    KCHECK(vault_scan());
+    KCHECK_EQ(disk->refs, refs);
+
+    /* The disk can go, and the vault forgets it. */
+    bool gone = unplug(&disk, refs);
+    KCHECK(gone);
+    if (gone) {
+        KCHECK(!vault_scan());
+        KCHECK(!vault_present());
+        /* Found again; then another disk under the same name, blank, takes
+         * its place before the vault looks: not the homes. */
+        disk = ready_disk("ktvheld");
+        KCHECK(disk != NULL && vault_scan());
+        if (disk != NULL && unplug(&disk, refs)) {
+            disk = new_disk("ktvheld", VAULT_SECTORS);
+            KCHECK(disk != NULL);
+            KCHECK(!vault_locked_without_key("ktuser"));
+            KCHECK(!vault_scan());
+            KCHECK(!vault_present());
+        }
+    }
+    if (disk != NULL && disk->refs == refs)
+        drop_disk(&disk);
+    KCHECK(disk == NULL);
+    KCHECK(!vault_present());
+    homes_refresh();
+}
+
+static const struct block_ops *unread_real;
+static int never_read(struct block_device *dev, uint64_t lba, size_t count, void *buffer)
+{
+    (void)dev; (void)lba; (void)count; (void)buffer;
+    return -EIO;
+}
+
+/*
+ * Review of K495: with no reference kept, a found vault whose disk can't
+ * be read for a moment must refuse a login (-EAGAIN), not let it go on to
+ * accountk without the accounts inside the homes; and stays known.
+ */
+KTEST(vault_a_read_error_refuses_the_login_instead_of_skipping_the_homes)
+{
+    if (vault_present())
+        KCHECK_EQ(vault_test_forget(), 0);
+    struct block_device *disk = ready_disk("ktvunread");
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK(vault_scan());
+    unread_real = disk->ops;
+    struct block_ops failing = *unread_real;
+    failing.read = never_read;
+    block_cache_forget_disk(disk);
+    disk->ops = &failing;
+    KCHECK_EQ(vault_before_password_check("ktuser", "wrong"), -EAGAIN);
+    KCHECK(vault_present());            /* still known: not forgotten */
+    disk->ops = unread_real;
+    /* Readable again: the password is checked (and is wrong). */
+    KCHECK(vault_before_password_check("ktuser", "wrong") != -EAGAIN);
+    KCHECK(vault_present());
+    drop_disk(&disk);
+    KCHECK(disk == NULL);
+    KCHECK(!vault_scan());
+    homes_refresh();
+}
+
 KTEST(vault_logout_locks_the_volume)
 {
     char recovery[CRYPT_RECOVERY_TEXT], where[FILE_PATH_MAX];

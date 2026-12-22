@@ -89,6 +89,9 @@ static inline long agent_records(uint32_t id, struct agent_record *out, size_t m
 { return (long)syscall5(SYS_SECURITY, AGENT_RECORDS, id, (uint64_t)(uintptr_t)out, max, after); }
 static inline int agent_self(struct agent_info *out)
 { return (int)syscall2(SYS_SECURITY, AGENT_SELF, out); }
+/* What Ctrl+Alt+Pause did (K434): root and the person logged in. */
+static inline int agent_stop_key(struct agent_stop_key *out)
+{ return (int)syscall2(SYS_SECURITY, AGENT_STOP_KEY, out); }
 /* Asking the person (TK5b): an agent asks; the person (their desktop's
  * dialog, or `agents answer`) answers. */
 static inline int64_t agent_ask(const struct agent_ask *ask)
@@ -107,6 +110,10 @@ static inline int64_t login_wait(const char *name)
  * kernel's list as root -> its pid (wait_child for its exit code). */
 static inline int64_t login_root_run(struct login_root_run *request)
 { return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
+/* The desktop names the portalk it started for a root dialog (K488):
+ * only that one may call login_root_run (0: none). */
+static inline int login_root_dialog(int64_t pid)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_ROOT_DIALOG, 0, 0, pid); }
 /* The caller's own password (the logged-in person, not an agent). */
 static inline int login_password(const char *old_password, const char *new_password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_PASSWORD, 0, old_password, new_password); }

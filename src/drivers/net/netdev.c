@@ -74,6 +74,87 @@ static uint64_t thread_laps, thread_ticks;  /* netdev_thread_stats (atomic) */
 
 static void start_net_thread(void);
 
+int netdev_claims(const struct pci_device *pci)
+{
+    if (!netdev_is_adapter(pci))
+        return 0;
+    if (iwl_claims(pci))
+        return 2;
+    return e1000_claims(pci) || rtl8168_claims(pci) ? 1 : 0;
+}
+
+static bool place_before(const struct netdev_place *a, const struct netdev_place *b)
+{
+    if (a->bus != b->bus)
+        return a->bus < b->bus;
+    if (a->slot != b->slot)
+        return a->slot < b->slot;
+    return a->function < b->function;
+}
+
+static bool number_taken(uint32_t n, const uint32_t *taken, size_t taken_count)
+{
+    for (size_t i = 0; i < taken_count; i++)
+        if (taken[i] == n)
+            return true;
+    return false;
+}
+
+uint32_t netdev_pick_number(const struct netdev_place *claimed, size_t count,
+                            const struct netdev_place *self, bool wireless,
+                            const uint32_t *taken, size_t taken_count)
+{
+    uint32_t of_kind = 0, place = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (claimed[i].wireless != wireless)
+            continue;
+        of_kind++;
+        if (self != NULL && place_before(&claimed[i], self))
+            place++;
+    }
+    if (self != NULL && !number_taken(place, taken, taken_count))
+        return place;
+    uint32_t n = of_kind;
+    while (number_taken(n, taken, taken_count))
+        n++;
+    return n;
+}
+
+/* The claimed cards, for number_for (under adapters_lock): every PCI
+ * function can be one, so there is room for all. */
+static struct netdev_place claimed_cards[PCI_MAX_DEVICES];
+
+/* `dev`'s number (adapters_lock held): its place among the claimed cards,
+ * found by its location ("bb:ss.f", as the drivers write it). */
+static uint32_t number_for(const struct netdev *dev)
+{
+    struct netdev_place self = { 0 };
+    size_t count = 0;
+    bool found = false;
+    for (size_t i = 0; i < pci_device_count() && count < PCI_MAX_DEVICES; i++) {
+        const struct pci_device *pci = pci_device_at(i);
+        int kind = netdev_claims(pci);
+        if (kind == 0)
+            continue;
+        struct netdev_place p = { pci->bus, pci->slot, pci->function, kind == 2 };
+        char where[sizeof dev->location];
+        ksnprintf(where, sizeof where, "%02x:%02x.%u", pci->bus, pci->slot, pci->function);
+        if (!found && p.wireless == dev->wireless && strcmp(where, dev->location) == 0) {
+            self = p;
+            found = true;
+        }
+        claimed_cards[count++] = p;
+    }
+    struct netdev_place *claimed = claimed_cards;
+    uint32_t taken[NET_ADAPTERS_MAX];
+    size_t taken_count = 0;
+    for (size_t i = 0; i < adapter_count; i++)
+        if (adapters[i]->wireless == dev->wireless)
+            taken[taken_count++] = adapters[i]->number;
+    return netdev_pick_number(claimed, count, found ? &self : NULL, dev->wireless, taken,
+                              taken_count);
+}
+
 int netdev_register(struct netdev *dev)
 {
     mutex_lock(&adapters_lock);
@@ -82,11 +163,11 @@ int netdev_register(struct netdev *dev)
         return -ENOSPC;
     }
     dev->index = (uint32_t)adapter_count;
-    /* Cables are "ethN", radios "wlanN", each counted from 0. */
-    uint32_t kind = 0;
-    for (size_t i = 0; i < adapter_count; i++)
-        kind += adapters[i]->wireless == dev->wireless;
-    ksnprintf(dev->ifname, sizeof dev->ifname, "%s%u", dev->wireless ? "wlan" : "eth", kind);
+    /* Cables are "ethN", radios "wlanN": N by PCI address (netdev.h,
+     * NAMES; K447). */
+    dev->number = number_for(dev);
+    ksnprintf(dev->ifname, sizeof dev->ifname, "%s%u", dev->wireless ? "wlan" : "eth",
+              dev->number);
     /* Publish only a complete adapter: readers look at adapter_count. */
     adapters[adapter_count] = dev;
     __atomic_store_n(&adapter_count, adapter_count + 1, __ATOMIC_RELEASE);

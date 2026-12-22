@@ -100,6 +100,8 @@ void sync_stats_print(void (*print)(const char *format, ...), const struct sync_
 
     uint64_t sem = minus(n->sem_waits, o->sem_waits);
     uint64_t sem_ns = minus(n->sem_wait_ns, o->sem_wait_ns);
-    print("  semaphores: %lu downs waited, %lu ns on average, longest %lu ns\n",
-          sem, mean(sem_ns, sem), n->sem_wait_ns_max);
+    print("  semaphores: %lu downs slept until a permit came (held by another, or an event "
+          "not yet signalled), %lu ns on average, longest %lu ns; %lu timed waits ran out\n",
+          sem, mean(sem_ns, sem), n->sem_wait_ns_max,
+          minus(n->sem_timeouts, o->sem_timeouts));
 }

@@ -763,7 +763,11 @@ carries this into apps:
   `kui_save_finish(app, request, true)`; only then does the portal sync
   it and put it in place (docs/SAFE_SAVING.md), so the old file stays
   whole until the new one is. An app that goes away mid-save leaves the
-  old file, and the temporary one is removed; a portal that dies tells
+  old file, and the temporary one is removed - also when it goes while
+  the chooser is still up, just as the person pressed Save: a Save's
+  portal gives the desktop its port before its window, so the desktop
+  tells it to drop the save and closes the chooser instead of stopping
+  it (K485); a portal that dies tells
   the app -EPIPE; Esc or Cancel is -ECANCELED. The desktop trusts a
   portal's answers only from a process it started itself from
   /bin/portalk (by the pid the kernel stamps on each message; pids are
@@ -798,8 +802,9 @@ carries this into apps:
   job ran and failed; the dialog showed the job's last line), and looks
   again at what it changed. portalk hands the password to the kernel
   (`SYS_LOGIN LOGIN_ROOT_RUN`, session/rootrun.c), which accepts the call
-  only from /bin/portalk started by the session's desktop, running as
-  the logged-in person and not as an agent, checks root's password
+  only from the /bin/portalk the session's desktop started for this
+  dialog and named with `LOGIN_ROOT_DIALOG` (K488; not a chooser's or a
+  question's), running as the logged-in person and not as an agent, checks root's password
   through accountk (with its waits after wrong tries; root with the
   built-in password is refused, -ENOKEY), checks the request against its
   own short list (`settings --install-app FILE --no-window`,
@@ -810,7 +815,13 @@ carries this into apps:
   window stays full screen or may go full screen, every activation goes
   to the dialog, every key reaches it (Alt+F4 closes it), and presses
   outside it do nothing; only the person's own input counts in it (kui
-  KUI_SOURCE_PERSON), and Esc or the X cancel. A running root job can't
+  KUI_SOURCE_PERSON), and Esc or the X cancel. Nothing can be typed in
+  it, and an agent's question can't be allowed, until the window has
+  been in front of the person for a moment (ROOTASK_ARM_MS,
+  ASKING_ARM_MS), counted from the runner's `kui_app_def.shown_msg`
+  (K486): its first frame composed by the desktop (a frame callback),
+  shown and the active window - not from the program's start, which on
+  a loaded machine can be long before. A running root job can't
   be cancelled half way: the window stays until it ends. Settings uses
   it for Install, Uninstall, Add Account and Remove Account when not
   root; a person changes their own password with `SYS_LOGIN

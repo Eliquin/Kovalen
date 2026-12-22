@@ -38,9 +38,11 @@
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "proc/cred.h"
+#include "session/session.h"
 #include "fs/vfs.h"
 #include "net/firewall.h"
 #include "net/netaccess.h"
+#include "abi/socket.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
@@ -457,6 +459,17 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_FILE_OPEN, 0), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SPAWN, 0), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, 0), 0);       /* decided at the socket */
+    /* Every program's sockets (netstat) are other programs' business,
+     * as the connection log is (K410). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SOCKET, SOCKET_LIST), -EACCES);
+    /* SOCKET_LIST's number means nothing to other calls: handle 14, a
+     * 14-byte read, exit code 14 (a review found these refused). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HANDLE_CLOSE, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_FILE_READ, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_SLEEP, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_EXIT, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_SEND, SOCKET_LIST), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_HWINFO, SOCKET_LIST), 0);
     KCHECK_EQ(agent_syscall_gate(id, SYS_CLIPBOARD_GET, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_DISPLAY_OPEN, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_OPEN, 0), -EACCES);
@@ -520,7 +533,11 @@ KTEST(agent_console_input_and_mode_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_READ, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_TERMINAL_WRITE, 0), -EACCES);
     KCHECK(has_detail(id, "terminal window"));
-    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER), -EACCES);
+    /* K437: who has the keyboard may be asked (the answer hides every
+     * other program); every other input call stays refused. */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET_OWNER), 0);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_GET), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_INPUT_CONFIG, INPUT_CONFIG_SET), -EACCES);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
 }
@@ -899,6 +916,24 @@ KTEST(agent_stop_key_pauses_every_agent)
         KCHECK(process_is_suspended(p));
     KCHECK(has_record(a, AGENT_RECORD_PAUSED, 0));
     KCHECK(has_detail(a, "Ctrl+Alt+Pause"));
+    /* K434: what the desktop reads for its notice - the round, and that
+     * it paused (at least) these two; for root and the person logged
+     * in, never for an agent. */
+    struct agent_stop_key status;
+    agents_stop_key_status(&status);
+    KCHECK_EQ(status.version, AGENT_STOP_KEY_VERSION);
+    KCHECK_EQ(status.size, (uint32_t)sizeof status);
+    KCHECK(status.rounds >= presses + 1);
+    KCHECK(status.last_ms > 0 && status.last_ms <= timer_uptime_ms());
+    KCHECK(status.last_paused >= 2);
+    struct cred root = CRED_ROOT;
+    KCHECK_EQ(agents_stop_key_may_read(&root), 0);
+    struct cred agent = f.owner;
+    agent.agent = a;
+    KCHECK_EQ(agents_stop_key_may_read(&agent), -EPERM);
+    struct cred person;
+    if (!session_user(NULL, 0, &person) || person.uid != f.owner.uid)
+        KCHECK_EQ(agents_stop_key_may_read(&f.owner), -EPERM);  /* not at the keyboard */
     /* Resuming is the person's choice, agent by agent. */
     KCHECK_EQ(agent_set_paused(a, false, UID_ROOT), 0);
     if (p != NULL)

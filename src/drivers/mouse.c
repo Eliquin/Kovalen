@@ -127,8 +127,10 @@ static int reset_thread(void *unused)
     (void)unused;
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&mouse_lock);
+        /* Idle (K509): asleep until 0xAA 0x00 comes, which may be never;
+         * the watchdog's hung-thread check must leave it out. */
         while (reset_watch.state != RESET_SUSPECT)
-            wait_queue_wait(&reset_queue, &mouse_lock, WAIT_FOREVER);
+            wait_queue_wait_idle(&reset_queue, &mouse_lock, WAIT_FOREVER);
         spin_unlock_irqrestore(&mouse_lock, flags);
         thread_sleep_ms(MOUSE_RESET_SILENCE_MS + 2);
         flags = spin_lock_irqsave(&mouse_lock);
