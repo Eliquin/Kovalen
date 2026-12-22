@@ -692,12 +692,17 @@ and `process/posix_spawn{,p}.c`.
     into the object instead of sending a signal; relative and
     `TFD_TIMER_ABSTIME`, intervals, `timerfd_gettime`.
   * signalfd: reads pending signals of its set (through `sigtimedwait`) as
-    `signalfd_siginfo` records. Nothing tells a waiter that a *blocked*
-    signal arrived, so a poll or epoll that includes one looks again in
-    20 ms slices (K245).
+    `signalfd_siginfo` records. A poll or epoll that includes one hands
+    its set to the kernel's wait as `struct handle_wait_signals`' watch:
+    a *blocked* signal of the set ends the wait at once, without being
+    taken (K245).
   * epoll: an interest list of up to 1024 entries in an anonymous
-    mapping; `epoll_wait` is a poll of the list (an epoll inside a poll or
-    another epoll is looked at without waiting, then in slices).
+    mapping; `epoll_wait` is a poll of the list. An epoll inside a poll or
+    another epoll is looked at, then its members' own wake-ups (their
+    handles, readiness pipes, signal sets, nested epolls) join the outer
+    wait, so it wakes at once too (K245). Each turn of a wait looks at
+    everything again, so such a wake-up only needs to be a hint. A member
+    added while someone already waits is seen at that wait's next wake-up.
     `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
     correct for programs that read until EAGAIN, as edge-triggered use
     requires, with more wake-ups; an entry whose fd was closed (or now
@@ -995,8 +1000,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
 | `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |
-| `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
-| `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; waited for in 20 ms slices (K245) |
+| `signalfd` | **3 (done)** | a layer object reading its set through `sigtimedwait`; a wait on it ends when a signal of the set comes (the kernel's watch, K245) |
+| `signalfd4` | **3 (done)** | a layer object reading its set through `sigtimedwait`; a wait on it ends when a signal of the set comes (the kernel's watch, K245) |
 | `timerfd_create` | **3 (done)** | a layer object fed by a slot of timer.c's helper thread (expirations counted) |
 | `timerfd_gettime` | **3 (done)** | the slot's remaining time and interval |
 | `timerfd_settime` | **3 (done)** | the slot armed: relative or TFD_TIMER_ABSTIME, with an interval |
@@ -1639,10 +1644,10 @@ Phase 1's and Phase 2's questions were answered (below). Phase 3's:
    `clock_gettime` mattering. Agree to leave it until a profile on real
    hardware asks for it?
 4. **Event objects in the layer** (section 5.6): signalfd and epoll's
-   approximations (slices, level-triggered ET, dropped closed fds, K245).
-   A kernel event object (a waitable counter, signals as a waitable
-   source) would remove the slices; worth it before Rust's async
-   runtimes arrive?
+   approximations (level-triggered ET, dropped closed fds, K245; the
+   slices are gone: signals and nested epolls wake the wait). A kernel
+   event object would give true edge triggering; worth it before Rust's
+   async runtimes arrive?
 5. **Lua as the real program**: unchanged source, checked by a script the
    KTEST writes. Should Lua's own test suite (lua-5.4.7-tests) follow, or
    is the next real program the Rust standard library (ROADMAP step 3)?
@@ -1716,9 +1721,9 @@ EINVAL (K241; overruns are counted now); no shell or Unix tools (K242); no
 System V IPC, a decided won't-do (K243; its `/dev/shm` part done in
 Phase 3); `/dev/null`, `/dev/zero` (K244, done in Phase 3).
 
-K245-K249 (Phase 3): signalfd and an epoll inside a poll are looked at
-in 20 ms slices, epoll reports EPOLLET as level-triggered and drops
-entries whose fd was closed (K245); `memfd_create` has no seals (K246); the small-mapping arena
+K245-K249 (Phase 3): epoll reports EPOLLET as level-triggered and drops
+entries whose fd was closed, and an entry added during a wait is seen at
+its next wake-up (K245; signalfd and nested epolls wake at once now); `memfd_create` has no seals (K246); the small-mapping arena
 gives up guard pages between small mappings, and a page touched after
 its `munmap` reads zeroes (K247); the benchmarks are from emulation only,
 and musl's misaligned large `memcpy` is 4× slower there (K248); POSIX

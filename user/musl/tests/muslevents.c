@@ -1,7 +1,8 @@
 /*
  * muslevents.c - Phase 3's calls on Kovalen's musl (docs/MUSL.md section
  * 5.6): eventfd, timerfd, signalfd, epoll (alone and over all of them, a
- * pipe and a socket), memfd_create, /dev/null and /dev/zero, and
+ * pipe and a socket), waits that only a wake-up ends (a signalfd, nested
+ * epolls: K245), memfd_create, /dev/null and /dev/zero, and
  * shm_open/shm_unlink shared between two programs (the parent and itself
  * started again as "shm-child"). Exits 0 only if everything holds.
  */
@@ -285,6 +286,113 @@ static void check_epoll(void)
 	close(ep);
 }
 
+/* ----------------------------------------- waking, not looking (K245) -- */
+
+struct later {
+	int how;                    /* 0: kill the process, 1: the main thread, 2: write */
+	pthread_t main;
+	int fd;
+};
+
+static void *act_later(void *arg)
+{
+	struct later *l = arg;
+	struct timespec ts = { 0, 40 * 1000000L };
+	nanosleep(&ts, 0);
+	if (l->how == 0)
+		kill(getpid(), SIGUSR1);
+	else if (l->how == 1)
+		pthread_kill(l->main, SIGUSR2);
+	else
+		write(l->fd, "w", 1);
+	return 0;
+}
+
+static pthread_t start_later(struct later *l)
+{
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, act_later, l) == 0);
+	return t;
+}
+
+/*
+ * What only a wake-up can end: poll on a signalfd while a blocked signal
+ * comes from another thread (to the process, then to this thread), an
+ * epoll holding the signalfd, and an epoll inside an epoll inside poll
+ * when a pipe it watches is written. Each with no timeout: the wait ends
+ * because the kernel's wait was told (the watch, the members' handles).
+ */
+static void check_wakeups(void)
+{
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	sigaddset(&set, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &set, 0) == 0);    /* the helpers inherit it */
+	int sfd = signalfd(-1, &set, SFD_NONBLOCK);
+	CHECK(sfd >= 0);
+	struct signalfd_siginfo info;
+
+	/* poll on the signalfd; a signal to the whole process. */
+	struct later l = { 0, pthread_self(), -1 };
+	pthread_t t = start_later(&l);
+	struct pollfd p = { sfd, POLLIN, 0 };
+	long long start = now_ms();
+	CHECK(poll(&p, 1, -1) == 1 && (p.revents & POLLIN));
+	long long took = now_ms() - start;
+	CHECK(took >= 30 && took < 2000);
+	CHECK(read(sfd, &info, sizeof info) == (ssize_t)sizeof info && info.ssi_signo == SIGUSR1);
+	pthread_join(t, 0);
+
+	/* epoll_wait on an epoll holding the signalfd; to this thread. */
+	int ep = epoll_create1(0);
+	CHECK(ep >= 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 77 }, out[2];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sfd, &e) == 0);
+	l.how = 1;
+	t = start_later(&l);
+	start = now_ms();
+	CHECK(epoll_wait(ep, out, 2, -1) == 1 && out[0].data.u64 == 77);
+	took = now_ms() - start;
+	CHECK(took >= 30 && took < 2000);
+	CHECK(read(sfd, &info, sizeof info) == (ssize_t)sizeof info && info.ssi_signo == SIGUSR2);
+	pthread_join(t, 0);
+	/* Nothing pending now: a short wait times out. */
+	CHECK(epoll_wait(ep, out, 2, 30) == 0);
+
+	/* poll on an epoll inside an epoll; a pipe written meanwhile. */
+	int pipefd[2];
+	CHECK(pipe(pipefd) == 0);
+	int inner = epoll_create1(0), outer = epoll_create1(0);
+	CHECK(inner >= 0 && outer >= 0);
+	e.data.u64 = 5;
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, pipefd[0], &e) == 0);
+	e.data.u64 = 6;
+	CHECK(epoll_ctl(outer, EPOLL_CTL_ADD, inner, &e) == 0);
+	l.how = 2;
+	l.fd = pipefd[1];
+	t = start_later(&l);
+	struct pollfd q = { outer, POLLIN, 0 };
+	start = now_ms();
+	CHECK(poll(&q, 1, -1) == 1 && (q.revents & POLLIN));
+	took = now_ms() - start;
+	CHECK(took >= 30 && took < 2000);
+	CHECK(epoll_wait(outer, out, 2, 0) == 1 && out[0].data.u64 == 6);
+	CHECK(epoll_wait(inner, out, 2, 0) == 1 && out[0].data.u64 == 5);
+	pthread_join(t, 0);
+	char c;
+	CHECK(read(pipefd[0], &c, 1) == 1);
+	CHECK(poll(&q, 1, 0) == 0);
+
+	close(outer);
+	close(inner);
+	close(pipefd[0]);
+	close(pipefd[1]);
+	close(ep);
+	close(sfd);
+	CHECK(sigprocmask(SIG_UNBLOCK, &set, 0) == 0);
+}
+
 /* ------------------------------------------------------------ memfd -- */
 
 /* How many names /dev/shm holds (-1: can't list it). */
@@ -494,6 +602,7 @@ int main(int argc, char **argv)
 	check_timerfd();
 	check_signalfd();
 	check_epoll();
+	check_wakeups();
 	check_memfd();
 	check_devices(argv[0]);
 	check_shm(argv[0]);

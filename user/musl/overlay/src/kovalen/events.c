@@ -16,12 +16,16 @@
  *              the count; readable while it is not 0
  *   signalfd   a signal set; read takes pending signals of the set
  *              (sigtimedwait, signal.c) as signalfd_siginfo records.
- *              Nothing tells a waiter that a blocked signal came, so a
- *              poll or epoll that watches one looks again every few
- *              milliseconds (debt K245)
+ *              A poll or epoll that watches one hands the set to the
+ *              kernel's wait (struct handle_wait_signals' watch): a
+ *              blocked signal of the set ends the wait at once (K245)
  *   epoll      an interest list (descriptor, events, data, the
  *              descriptor's table entry when added); epoll_wait is a
- *              poll of the list. Edge-triggered entries are reported as
+ *              poll of the list. An epoll inside a poll or an epoll
+ *              adds its members' wake-ups to that wait (epoll_wake), so
+ *              it too wakes at once (K245); a member added to it while
+ *              someone already waits is seen at that wait's next wake-
+ *              up or slice. Edge-triggered entries are reported as
  *              level-triggered (correct for programs that read until
  *              EAGAIN, as EPOLLET requires; more wake-ups). An entry
  *              whose descriptor was closed (or now names something
@@ -75,7 +79,6 @@ enum { OBJ_FREE, OBJ_EVENT, OBJ_TIMER, OBJ_SIGNAL, OBJ_EPOLL };
 #define L_MFD_ALLOW_SEALING 2u
 #define L_MFD_HUGETLB       4u
 #define COUNTER_MAX 0xfffffffffffffffeull
-#define SLICE_MS 20
 
 struct interest {
 	int fd;
@@ -700,11 +703,73 @@ hidden long __kv_obj_write(int i, const void *data, unsigned long size, unsigned
 #define IN_BITS  (L_EPOLLIN | L_EPOLLRDNORM)
 #define OUT_BITS (L_EPOLLOUT | L_EPOLLWRNORM)
 
-hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, int *slices)
+/*
+ * What would wake a waiter on epoll o when one of its members becomes
+ * ready (K245): each member's own wake-up added to `b` - a pipe's or
+ * socket's handle, an object's readiness pipe or signals, a nested
+ * epoll's members in turn. Read a few entries at a time (no copy of the
+ * whole list on the stack: epolls nest); a list changed meanwhile is
+ * looked at again in a slice.
+ */
+#define WAKE_CHUNK 32
+
+static void epoll_wake(struct obj *o, struct kv_wait_build *b)
 {
-	*handle = -1;
-	*wanted = 0;
-	*slices = 0;
+	struct { int fd; short events; unsigned long long entry; } m[WAKE_CHUNK];
+	epoll_depth++;
+	for (int k = 0;;) {
+		uint64_t saved;
+		lock_obj(o, &saved);
+		int n = o->list ? o->n : 0, got = 0;
+		for (; k < n && got < WAKE_CHUNK; k++) {
+			struct interest *t = &o->list[k];
+			if (t->disabled)
+				continue;
+			m[got].fd = t->fd;
+			m[got].events = (short)(t->events & POLL_BITS);
+			m[got].entry = t->entry;
+			got++;
+		}
+		unlock_obj(o, &saved);
+		for (int j = 0; j < got; j++) {
+			unsigned long long e = __kv_fd_get(m[j].fd);
+			if (e != m[j].entry)
+				continue;           /* closed or reused: dropped at the next look */
+			short ev = m[j].events;
+			switch (KV_FD_KIND(e)) {
+			case KV_FD_PIPE:
+			case KV_FD_SOCKET:
+				__kv_wait_wake(b, KV_FD_HANDLE(e),
+				               ((ev & IN_BITS) ? HANDLE_READABLE : 0) |
+				               ((ev & OUT_BITS) ? HANDLE_WRITABLE : 0));
+				break;
+			case KV_FD_OBJ:
+				/* Ready meanwhile (after the look found nothing):
+				 * looked at again soon. */
+				if (__kv_obj_poll(KV_FD_HANDLE(e), ev, b))
+					b->slices = 1;
+				break;
+			case KV_FD_CONSOLE:
+				if (ev & IN_BITS)
+					b->slices = 1;  /* not a handle (K239) */
+				break;
+			}
+		}
+		if (k >= n)
+			break;
+		lock_obj(o, &saved);
+		int changed = (o->list ? o->n : 0) != n;
+		unlock_obj(o, &saved);
+		if (changed) {
+			b->slices = 1;
+			break;
+		}
+	}
+	epoll_depth--;
+}
+
+hidden short __kv_obj_poll(int i, short events, struct kv_wait_build *b)
+{
 	if ((unsigned)i >= OBJ_MAX)
 		return L_EPOLLNVAL;
 	struct obj *o = &objs[i];
@@ -716,25 +781,30 @@ hidden short __kv_obj_poll(int i, short events, int *handle, unsigned *wanted, i
 			now |= events & IN_BITS;
 		if (o->type == OBJ_EVENT && __atomic_load_n(&o->count, __ATOMIC_ACQUIRE) < COUNTER_MAX)
 			now |= events & OUT_BITS;
-		if (!now && (events & IN_BITS)) {
-			*handle = o->rd;
-			*wanted = HANDLE_READABLE;
-		}
+		if (!now && (events & IN_BITS))
+			__kv_wait_wake(b, o->rd, HANDLE_READABLE);
 		return now;
 	case OBJ_SIGNAL: {
+		/* Not pending yet: the wait ends when one of the set comes
+		 * (the kernel's watch, K245) - blocked, as signalfd's are. */
+		uint64_t set = __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE);
 		uint64_t pending = 0;
 		KV2(SYS_SIGNAL, SIGNAL_PENDING, &pending);
-		if (pending & __atomic_load_n(&o->mask, __ATOMIC_ACQUIRE))
+		if (pending & set)
 			now |= events & IN_BITS;
-		*slices = (events & IN_BITS) != 0;
+		else if (events & IN_BITS)
+			b->watch |= set;
 		return now;
 	}
 	case OBJ_EPOLL: {
-		/* Ready if anything it watches is (looked at, not waited on). */
+		/* Ready if anything it watches is; if not, its members'
+		 * wake-ups go into this wait (K245). */
 		if (!(events & IN_BITS) || epoll_depth > 4)
 			return 0;
-		*slices = 1;
-		return epoll_wait_obj(o, 0, 1, 0, 1, 0) > 0 ? (events & IN_BITS) : 0;
+		if (epoll_wait_obj(o, 0, 1, 0, 1, 0) > 0)
+			return events & IN_BITS;
+		epoll_wake(o, b);
+		return 0;
 	}
 	default:
 		return L_EPOLLNVAL;

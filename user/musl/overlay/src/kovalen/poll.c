@@ -15,9 +15,10 @@
  * are looked at between its slices.
  *
  * The layer's objects (events.c: eventfd, timerfd, signalfd, epoll) say
- * what they are ready for now and which handle to wait on; those that
- * can become ready with nothing to wait on (a signalfd, an epoll) are
- * looked at again every CONSOLE_SLICE_MS, as the console is (K245).
+ * what they are ready for now, and what would wake a wait for them
+ * (struct kv_wait_build): a readiness pipe, a signalfd's signals (the
+ * kernel's watch), an epoll's members. Each turn of the wait looks at
+ * everything again, so a wake-up that is only a hint is enough (K245).
  */
 #include "kovalen_impl.h"
 
@@ -35,7 +36,7 @@
 #define IN_BITS  (L_POLLIN | L_POLLRDNORM)
 #define OUT_BITS (L_POLLOUT | L_POLLWRNORM)
 
-#define WAIT_MAX 128            /* SYS_HANDLE_WAIT's limit */
+#define WAIT_MAX HANDLE_WAIT_MAX /* SYS_HANDLE_WAIT's limit */
 #define CONSOLE_SLICE_MS 20
 
 struct kv_pollfd {
@@ -72,16 +73,31 @@ static short from_ready(unsigned ready, short events)
 	return r;
 }
 
-/* timeout_ms < 0: no timeout. `mask`: ppoll's signal mask for the wait,
- * or 0 to keep the thread's. */
-hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t *mask)
+hidden void __kv_wait_wake(struct kv_wait_build *b, int handle, unsigned wanted)
 {
-	struct kv_pollfd *fds = fds_in;
-	if (n < 0 || n > KV_FD_MAX)
-		return -KE_INVAL;
-	struct handle_wait items[WAIT_MAX];
-	short slot[WAIT_MAX];       /* which pollfd each item is for */
-	int count = 0, ready = 0, console = -1, slicing = 0;
+	if (b->count == HANDLE_WAIT_MAX) {
+		b->slices = 1;      /* no room: looked at again in slices */
+		return;
+	}
+	b->items[b->count] = (struct handle_wait){ handle, wanted, 0, 0 };
+	b->slot[b->count++] = -1;
+}
+
+/*
+ * One look at every descriptor: revents set for those ready now, and `b`
+ * filled with what to wait on. Pipes and sockets first (each needs a
+ * place of its own: more than one wait takes is -EINVAL, as before);
+ * then the objects, whose wake-ups take the places left. *console: the
+ * first console watched for input and not ready (-1: none). Returns how
+ * many are ready, or an error.
+ */
+static long look(struct kv_pollfd *fds, long n, struct kv_wait_build *b, int *console)
+{
+	long ready = 0;
+	b->count = 0;
+	b->watch = 0;
+	b->slices = 0;
+	*console = -1;
 	for (long i = 0; i < n; i++) {
 		fds[i].revents = 0;
 		if (fds[i].fd < 0)
@@ -97,101 +113,118 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 		if (kind == KV_FD_CONSOLE && (fds[i].events & IN_BITS)) {
 			if (__kv_console_ready(0) > 0)
 				now |= fds[i].events & IN_BITS;
-			else if (console < 0)
-				console = (int)i;
-		}
-		if (kind == KV_FD_OBJ) {
-			int handle, sl;
-			unsigned wanted;
-			now |= __kv_obj_poll(KV_FD_HANDLE(e), fds[i].events, &handle, &wanted, &sl);
-			slicing |= sl;
-			if (handle >= 0 && !now) {
-				if (count == WAIT_MAX)
-					return -KE_INVAL;
-				items[count].handle = handle;
-				items[count].wanted = wanted;
-				items[count].ready = 0;
-				items[count].reserved = 0;
-				slot[count] = (short)i;
-				count++;
-			}
+			else if (*console < 0)
+				*console = (int)i;
 		}
 		if (kind == KV_FD_PIPE || kind == KV_FD_SOCKET) {
-			if (count == WAIT_MAX)
+			if (b->count == WAIT_MAX)
 				return -KE_INVAL;   /* more than Kovalen can watch at once */
-			items[count].handle = KV_FD_HANDLE(e);
-			items[count].wanted = ((fds[i].events & IN_BITS) ? HANDLE_READABLE : 0) |
-			                      ((fds[i].events & OUT_BITS) ? HANDLE_WRITABLE : 0);
-			items[count].ready = 0;
-			items[count].reserved = 0;
-			slot[count] = (short)i;
-			count++;
+			b->items[b->count] = (struct handle_wait){
+				KV_FD_HANDLE(e),
+				((fds[i].events & IN_BITS) ? HANDLE_READABLE : 0) |
+				((fds[i].events & OUT_BITS) ? HANDLE_WRITABLE : 0), 0, 0 };
+			b->slot[b->count++] = (short)i;
 		}
 		if (now) {
 			fds[i].revents = now;
 			ready++;
 		}
 	}
+	for (long i = 0; i < n; i++) {
+		unsigned long long e = fds[i].fd >= 0 ? __kv_fd_get(fds[i].fd) : 0;
+		if (!e || KV_FD_KIND(e) != KV_FD_OBJ)
+			continue;
+		short now = __kv_obj_poll(KV_FD_HANDLE(e), fds[i].events, b);
+		if (now) {
+			if (fds[i].revents == 0)
+				ready++;
+			fds[i].revents |= now;
+		}
+	}
+	return ready;
+}
 
+/* timeout_ms < 0: no timeout. `mask`: ppoll's signal mask for the wait,
+ * or 0 to keep the thread's. */
+hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t *mask)
+{
+	struct kv_pollfd *fds = fds_in;
+	if (n < 0 || n > KV_FD_MAX)
+		return -KE_INVAL;
 	unsigned long long deadline = 0;
 	if (timeout_ms > 0)
 		deadline = __kv_monotonic_ns() + (unsigned long long)timeout_ms * 1000000ull;
-	long wait = ready ? 0 : timeout_ms;
-	/* The mask goes with every SYS_HANDLE_WAIT, set by the kernel in the
-	 * same step as the wait (K239): a signal it unblocks that came before
-	 * (or between two waits) ends the next one at once with -EINTR. */
-	struct handle_wait_signals sigs = { mask ? *mask : 0, 0, 0,
-	                                    mask ? HANDLE_WAIT_SET_MASK : 0, 0 };
+	struct kv_wait_build b;
+	int fruitless = 0;
+	/* Each turn looks at everything again (what woke the wait may be
+	 * an object's wake-up only), then waits once. */
 	for (;;) {
+		int console;
+		long ready = look(fds, n, &b, &console);
+		if (ready < 0)
+			return ready;
+		long wait = timeout_ms;
+		if (ready) {
+			wait = 0;
+		} else if (timeout_ms > 0) {
+			unsigned long long now = __kv_monotonic_ns();
+			wait = now >= deadline ? 0 : (long)((deadline - now + 999999) / 1000000);
+		}
+		/* A guard: wake-ups that twice in a row led to nothing ready
+		 * (they shouldn't) are left out, the objects looked at in
+		 * slices instead, so a stuck one can't make this spin. */
+		if (fruitless >= 2) {
+			int kept = 0;
+			for (int k = 0; k < b.count; k++) {
+				if (b.slot[k] < 0)
+					continue;
+				b.items[kept] = b.items[k];
+				b.slot[kept++] = b.slot[k];
+			}
+			b.slices |= kept != b.count;
+			b.count = kept;
+		}
 		long slice = wait;
-		/* (The console can't take a mask: with one, it is read in
-		 * slices too, the mask's signals looked at between them.) */
-		if ((console >= 0 && (count > 0 || mask)) || slicing)
+		/* (The console can't be in the kernel's wait: with handles,
+		 * a mask or signals to watch it takes turns with them.) */
+		int others = b.count > 0 || mask || b.watch;
+		if ((console >= 0 && others) || b.slices)
 			if (slice < 0 || slice > CONSOLE_SLICE_MS)
 				slice = CONSOLE_SLICE_MS;
-		/* Nothing to watch at all: a plain wait for the time (poll with
-		 * no descriptors sleeps, as on Linux) or a signal. */
-		if (count > 0 || mask || (console < 0 && !slicing)) {
-			long r = KVB4(SYS_HANDLE_WAIT, count ? items : 0, count,
+		int woke = 0;
+		/* With only the console, its own read ahead waits; otherwise
+		 * the kernel (with nothing at all to watch, a plain wait for
+		 * the time: poll with no descriptors sleeps, as on Linux). The
+		 * mask is set by the kernel in the same step as the wait
+		 * (K239): a signal it unblocks that came before ends the wait
+		 * at once with -EINTR. The watched signals (a signalfd's set,
+		 * K245) end it without being delivered. */
+		if (console < 0 || others) {
+			struct handle_wait_signals sigs = { mask ? *mask : 0, b.watch, 0,
+			                                    mask ? HANDLE_WAIT_SET_MASK : 0, 0 };
+			long r = KVB4(SYS_HANDLE_WAIT, b.count ? b.items : 0, b.count,
 			              console >= 0 ? 0 : (slice < 0 ? (long)TIMEOUT_FOREVER : slice),
 			              &sigs);
 			if (r < 0)
 				return __kv_err(r);
-			if (r > 0) {
-				for (int k = 0; k < count; k++) {
-					short got = from_ready(items[k].ready, fds[slot[k]].events);
-					if (got) {
-						if (fds[slot[k]].revents == 0)
-							ready++;
-						fds[slot[k]].revents |= got;
-					}
-				}
-			}
-		}
-		if (count == 0 && console < 0 && slicing && slice != 0 && !mask) {
-			long r = KVB2(SYS_SLEEP, slice, 0);
-			if (r == -KE_INTR)
-				return -KE_INTR;
-		}
-		if (slicing && !ready) {
-			/* Look at the objects that can't be waited on again. */
-			for (long i = 0; i < n; i++) {
-				unsigned long long e = fds[i].fd >= 0 ? __kv_fd_get(fds[i].fd) : 0;
-				if (!e || KV_FD_KIND(e) != KV_FD_OBJ)
+			for (int k = 0; r > 0 && k < b.count; k++) {
+				if (!b.items[k].ready)
 					continue;
-				int handle, sl;
-				unsigned wanted;
-				short got = __kv_obj_poll(KV_FD_HANDLE(e), fds[i].events, &handle,
-				                          &wanted, &sl);
+				if (b.slot[k] < 0) {
+					woke = 1;
+					continue;
+				}
+				short got = from_ready(b.items[k].ready, fds[b.slot[k]].events);
 				if (got) {
-					if (fds[i].revents == 0)
+					if (fds[b.slot[k]].revents == 0)
 						ready++;
-					fds[i].revents |= got;
+					fds[b.slot[k]].revents |= got;
 				}
 			}
+			woke |= sigs.pending != 0;
 		}
 		if (console >= 0 && !ready) {
-			int r = __kv_console_ready(count > 0 ? slice : wait);
+			int r = __kv_console_ready(slice);
 			if (r < 0)
 				return r;
 			if (r > 0) {
@@ -205,14 +238,15 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 				}
 			}
 		}
-		if (ready || wait == 0)
+		if (ready)
 			return ready;
-		if (wait > 0) {
-			unsigned long long now = __kv_monotonic_ns();
-			if (now >= deadline)
-				return 0;
-			wait = (long)((deadline - now + 999999) / 1000000);
-		}
+		/* Woken by an object (or a slice ended): look again, unless
+		 * the time is up. */
+		if (wait == 0 && !woke)
+			return 0;
+		if (timeout_ms > 0 && __kv_monotonic_ns() >= deadline && !woke)
+			return 0;
+		fruitless = woke ? fruitless + 1 : 0;
 	}
 }
 
