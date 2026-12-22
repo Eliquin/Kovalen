@@ -599,7 +599,9 @@ addresses again where there are none.
 reports every adapter to `netk` as having no link, so `netk` stops asking;
 `NET_SVC_ADDRESS` and `NET_SVC_DHCP_SEND` are refused (`-ENETDOWN`) while
 it lasts. `net on` reports the links again, and `netk` asks for addresses
-from the start, as after a cable was plugged in.
+from the start, as after a cable was plugged in. The switch is kept across
+a restart (K409, `netaccess.h`): read with the firewall's file, so a
+machine left off is switched off again once root's home is there.
 The firewall's scan and flood guard (G7b, `src/net/fwguard.h`) lives in
 the kernel, not in `netk`: a block outlasts a `netk` crash or restart and
 the network-off switch, so neither is a way to clear it.

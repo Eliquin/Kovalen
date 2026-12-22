@@ -32,6 +32,8 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "lib/format.h"
+#include "fs/vfs.h"
 #include "security/agents.h"
 
 /* Apps logged as using the network without a `network` line: each once
@@ -51,6 +53,12 @@ static uint64_t refused_total, undeclared_total;
 static bool off;                        /* the switch (atomic)             */
 static uint64_t off_since_ms;           /* under `lock`                    */
 static struct mutex switch_mutex = MUTEX_INIT(switch_mutex, "network switch");
+/* Keeping the switch (K409), under switch_mutex: root switched it in this
+ * boot (so a file read later doesn't undo it), and it changed since it was
+ * last written (the firewall thread writes it). `generation` counts the
+ * changes, so a save that raced a newer one doesn't mark it saved. */
+static bool off_chosen, off_unsaved;
+static uint64_t off_generation;
 
 /* --------------------------------------------------- at a program's start -- */
 
@@ -218,20 +226,12 @@ static void release_dhcp_addresses(void)
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
-int netaccess_set_off(bool want_off)
+/* switch_mutex held: the switch to `want_off`, in one step (netaccess.h).
+ * `who` names who asked, for the log. True if it changed. */
+static bool switch_locked(bool want_off, const char *who)
 {
-    struct cred me = cred_current();
-    if (!cred_is_root(&me))
-        return -EPERM;
-    /* One switch at a time, start to end: two roots switching at once
-     * must not leave the gate open with the flag saying off. */
-    mutex_lock(&switch_mutex);
-    if (__atomic_load_n(&off, __ATOMIC_ACQUIRE) == want_off) {
-        mutex_unlock(&switch_mutex);
-        return 0;
-    }
-    struct process *p = process_current();
-    const char *who = p != NULL ? p->name : "the kernel";
+    if (__atomic_load_n(&off, __ATOMIC_ACQUIRE) == want_off)
+        return false;
     if (want_off) {
         /* First the connections, while their resets can still go out (the
          * peers learn at once, rather than after their time-outs); then
@@ -245,7 +245,7 @@ int netaccess_set_off(bool want_off)
         uint64_t flags = spin_lock_irqsave(&lock);
         off_since_ms = timer_uptime_ms() | 1;
         spin_unlock_irqrestore(&lock, flags);
-        klog_info("the network is off (asked by %s): %lu connection(s) reset, every adapter "
+        klog_info("the network is off (%s): %lu connection(s) reset, every adapter "
                   "down%s; loopback still works", who, (unsigned long)reset,
                   wifi == 0 ? ", Wi-Fi's radio off" : "");
     } else {
@@ -255,14 +255,180 @@ int netaccess_set_off(bool want_off)
         uint64_t flags = spin_lock_irqsave(&lock);
         off_since_ms = 0;
         spin_unlock_irqrestore(&lock, flags);
-        klog_info("the network is on again (asked by %s)%s", who,
+        klog_info("the network is on again (%s)%s", who,
                   wifi == 0 ? "; Wi-Fi as its switch says" : "");
     }
     /* netk hears every adapter again: no link while off, and a link (so
      * DHCP) when on (net/service.c). */
     netdev_changed();
+    return true;
+}
+
+int netaccess_set_off(bool want_off)
+{
+    struct cred me = cred_current();
+    if (!cred_is_root(&me))
+        return -EPERM;
+    /* One switch at a time, start to end: two roots switching at once
+     * must not leave the gate open with the flag saying off. */
+    mutex_lock(&switch_mutex);
+    struct process *p = process_current();
+    char who[48];
+    ksnprintf(who, sizeof who, "asked by %s", p != NULL ? p->name : "the kernel");
+    /* Root's choice for this boot, also when it was already so: a file
+     * read later must not undo it (netaccess_store_load). */
+    off_chosen = true;
+    if (switch_locked(want_off, who)) {
+        off_unsaved = true;
+        off_generation++;
+    }
+    bool kick = off_unsaved;
     mutex_unlock(&switch_mutex);
+    if (kick)
+        firewall_kick();                /* its thread writes the file */
     return 0;
+}
+
+/* ------------------------------------------------ keeping the switch -- */
+
+/* The file's text, and what reading it gives: 0 and *off_out, -ENOENT (no
+ * file: on), -EINVAL (damaged), or the read's error. */
+#define SWITCH_FILE_MAX 512
+static const char switch_text_on[] =
+    "# Kovalen's network switch (root only; `net off`, `net on`).\n"
+    "network = on\n";
+static const char switch_text_off[] =
+    "# Kovalen's network switch (root only; `net off`, `net on`).\n"
+    "network = off\n";
+
+int netaccess_switch_parse(const char *text, size_t size, bool *off_out)
+{
+    /* Comment lines ('#') and blank ones are passed over; exactly one
+     * line "network = on" or "network = off" (blanks around '=' as the
+     * settings format allows), nothing else. */
+    int seen = 0;
+    bool want = false;
+    size_t i = 0;
+    while (i < size) {
+        size_t end = i;
+        while (end < size && text[end] != '\n')
+            end++;
+        size_t a = i, b = end;
+        while (a < b && (text[a] == ' ' || text[a] == '\t' || text[a] == '\r'))
+            a++;
+        while (b > a && (text[b - 1] == ' ' || text[b - 1] == '\t' || text[b - 1] == '\r'))
+            b--;
+        if (a < b && text[a] != '#') {
+            if (b - a < 7 || memcmp(text + a, "network", 7) != 0)
+                return -EINVAL;
+            a += 7;
+            while (a < b && (text[a] == ' ' || text[a] == '\t'))
+                a++;
+            if (a == b || text[a] != '=')
+                return -EINVAL;
+            a++;
+            while (a < b && (text[a] == ' ' || text[a] == '\t'))
+                a++;
+            if (b - a == 2 && memcmp(text + a, "on", 2) == 0)
+                want = false;
+            else if (b - a == 3 && memcmp(text + a, "off", 3) == 0)
+                want = true;
+            else
+                return -EINVAL;
+            if (++seen > 1)
+                return -EINVAL;         /* twice: which one? damage */
+        }
+        i = end + 1;
+    }
+    if (seen != 1)
+        return -EINVAL;                 /* empty, or only comments: cut short */
+    *off_out = want;
+    return 0;
+}
+
+int netaccess_store_load(void)
+{
+    void *data = NULL;
+    size_t size = 0;
+    struct cred saved = cred_begin_system_work();
+    int err = vfs_read_whole(NETACCESS_STORE_PATH, SWITCH_FILE_MAX, &data, &size);
+    cred_end_system_work(saved);
+    bool want = false;
+    if (err == 0) {
+        err = netaccess_switch_parse(data, size, &want);
+        kfree(data);
+    }
+    if (err < 0 && err != -ENOENT && err != -EINVAL && err != -EFBIG)
+        return err;                     /* not read: as it is; tried again */
+    mutex_lock(&switch_mutex);
+    if (err == -EINVAL || err == -EFBIG) {
+        /* Damaged (or not what the kernel writes): off, the more closed
+         * of the two - failing safe as the firewall file does. Written
+         * again whole by root's next switch. */
+        klog_warn("%s is damaged: the network stays off until root switches it on (`net on`)",
+                  NETACCESS_STORE_PATH);
+        want = true;
+    }
+    if (off_chosen) {
+        /* Root switched in this boot before the file could be read (or
+         * the file moved with /home): the newer choice stands and is
+         * written there. */
+        if (err != 0 || want != __atomic_load_n(&off, __ATOMIC_ACQUIRE)) {
+            off_unsaved = true;
+            off_generation++;
+        }
+    } else {
+        switch_locked(want, "as it was left");
+    }
+    bool kick = off_unsaved;
+    mutex_unlock(&switch_mutex);
+    if (kick)
+        firewall_kick();                /* (when not called by its thread) */
+    return 0;
+}
+
+bool netaccess_store_unsaved(void)
+{
+    mutex_lock(&switch_mutex);
+    bool unsaved = off_unsaved;
+    mutex_unlock(&switch_mutex);
+    return unsaved;
+}
+
+int netaccess_store_save(void)
+{
+    mutex_lock(&switch_mutex);
+    bool now_off = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
+    uint64_t generation = off_generation;
+    bool unsaved = off_unsaved;
+    mutex_unlock(&switch_mutex);
+    if (!unsaved)
+        return 0;
+    /* Written whole or not at all (docs/SAFE_SAVING.md): .new, synced,
+     * renamed over the file. Root's alone. */
+    struct cred saved = cred_begin_system_work();
+    int err = now_off ? vfs_save_atomic(NETACCESS_STORE_PATH, switch_text_off,
+                                        sizeof switch_text_off - 1,
+                                        FILE_MODE_OWNER_R | FILE_MODE_OWNER_W)
+                      : vfs_save_atomic(NETACCESS_STORE_PATH, switch_text_on,
+                                        sizeof switch_text_on - 1,
+                                        FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+    cred_end_system_work(saved);
+    if (err == 0) {
+        mutex_lock(&switch_mutex);
+        if (off_generation == generation)
+            off_unsaved = false;        /* (else a newer change waits) */
+        mutex_unlock(&switch_mutex);
+    }
+    return err;
+}
+
+void netaccess_test_reboot(void)
+{
+    mutex_lock(&switch_mutex);
+    switch_locked(false, "a test's restart");
+    off_chosen = off_unsaved = false;
+    mutex_unlock(&switch_mutex);
 }
 
 /* ----------------------------------------------------------- NET_REPORT -- */

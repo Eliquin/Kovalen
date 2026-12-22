@@ -51,6 +51,9 @@
  *     same file (K413): NET_GUARD_SET goes through firewall_guard_set,
  *     the load hands them to fwguard_config_replace, the save asks
  *     fwguard_config_get. Lock order: fw_lock, then the guard's lock.
+ *   - THE NETWORK-OFF SWITCH (netaccess.h, K409) is kept in its own file
+ *     in the same folder, network-switch, read and written by this
+ *     thread at the same times (netaccess_store_load / _save).
  *   - EACH APP'S NETWORK CAP (netlog.h) is kept in the same file (K412):
  *     NET_APP_CAP goes through firewall_app_cap, the load hands the file's
  *     caps to netlog_caps_replace, the save asks netlog_caps_get. Lock
@@ -65,6 +68,7 @@
  * ADAPTER" below says which adapter judges what).
  */
 #include "net/firewall.h"
+#include "net/netaccess.h"
 #include "net/fwguard.h"
 #include "net/inet.h"
 #include "net/net.h"
@@ -2780,6 +2784,7 @@ void firewall_test_settle(uint32_t timeout_ms)
         uint64_t flags = spin_lock_irqsave(&fw_lock);
         bool busy = fw.unsaved || fw.kick;
         spin_unlock_irqrestore(&fw_lock, flags);
+        busy = busy || netaccess_store_unsaved();       /* K409 */
         if (!busy && !__atomic_load_n(&saving, __ATOMIC_ACQUIRE))
             return;
         thread_sleep_ms(10);
@@ -2823,11 +2828,18 @@ static void mounts_changed(void)
     spin_unlock_irqrestore(&fw_lock, flags);
 }
 
+void firewall_kick(void)
+{
+    mounts_changed();                   /* (the same: wake the thread) */
+}
+
 static int firewall_thread(void *unused)
 {
     (void)unused;
     char homes[FILE_PATH_MAX] = "", now_homes[FILE_PATH_MAX];
     bool warned = false;
+    bool switch_loaded = false;         /* the network switch's file read */
+    bool switch_warned = false;
     for (;;) {
         bool retry = false;
         if (vfs_mounted_at("/") != NULL) {
@@ -2840,6 +2852,8 @@ static int firewall_thread(void *unused)
             bool loaded = fw.loaded, unsaved = fw.unsaved;
             spin_unlock_irqrestore(&fw_lock, flags);
             int err = 0;
+            if (!loaded)
+                switch_loaded = false;          /* read it again there too */
             if (!loaded) {
                 err = store_load();
                 if (err == 0) {
@@ -2866,6 +2880,28 @@ static int firewall_thread(void *unused)
                     klog_warn("Firewall: %s; will retry", why);
                 warned = true;
                 retry = true;
+            }
+            /* The network-off switch, kept in the same folder at the same
+             * times (K409, netaccess.h): read where the rules were read,
+             * written after each switch. Its own errors, its own retry. */
+            int sw = 0;
+            if (err == 0 && !switch_loaded) {
+                sw = netaccess_store_load();
+                switch_loaded = sw == 0;
+            }
+            if (err == 0 && sw == 0 && netaccess_store_unsaved()) {
+                __atomic_store_n(&saving, true, __ATOMIC_RELEASE);
+                sw = netaccess_store_save();
+                __atomic_store_n(&saving, false, __ATOMIC_RELEASE);
+            }
+            if (sw < 0) {
+                if (!switch_warned)
+                    klog_warn("Firewall: can't use %s yet (%s); will retry",
+                              NETACCESS_STORE_PATH, error_name(sw));
+                switch_warned = true;
+                retry = true;
+            } else {
+                switch_warned = false;
             }
         }
         /* Timed rules end on the net thread's deadline; this only catches

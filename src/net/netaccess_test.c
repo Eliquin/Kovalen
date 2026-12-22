@@ -1,8 +1,8 @@
 /*
  * netaccess_test.c - G7's network items for the battery and for people
  * (docs/AI.md): the net thread sleeping to its next deadline while the
- * stack's timers still run, the network-off switch, and the connection
- * log. The per-app network line is tested with the installed apps
+ * stack's timers still run, the network-off switch (and, K409, its file
+ * kept across a restart), and the connection log. The per-app network line is tested with the installed apps
  * (security/apps_test.c), where an app can be installed.
  *
  * On QEMU's e1000 with netk for DHCP (KTEST_WITH_NETK): 10.0.2.15, the
@@ -12,6 +12,9 @@
 #include "net/netk_ktest.h"
 #include "net/netaccess.h"
 #include "net/netlog.h"
+#include "net/firewall.h"
+#include "fs/vfs.h"
+#include "abi/file.h"
 #include "net/inet.h"
 #include "net/net.h"
 #include "drivers/net/netdev.h"
@@ -221,6 +224,115 @@ KTEST_WITH_NETK(network_off_takes_every_adapter_down_and_keeps_loopback)
     KCHECK(!netaccess_is_off());
     KCHECK(WAIT_UNTIL(dev->ip.address != 0, 15000));
     KCHECK_EQ(net_ping(NET_IPV4(10, 0, 2, 2), 3000, &r), 0);
+}
+
+/* ------------------------------------ the switch kept across a restart -- */
+
+/* K409. The file holds "network = off" (want_off) or "= on". */
+static bool switch_file_says(bool want_off)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(NETACCESS_STORE_PATH, 4096, &data, &size) < 0)
+        return false;
+    bool off = false;
+    bool ok = netaccess_switch_parse(data, size, &off) == 0 && off == want_off;
+    kfree(data);
+    return ok;
+}
+
+static int switch_file_write(const char *text)
+{
+    return vfs_save_atomic(NETACCESS_STORE_PATH, text, strlen(text),
+                           FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+}
+
+/* The checks; the caller switches the network on and puts the file back. */
+static void switch_kept_checks(struct ktest_context *ktest_ctx)
+{
+    /* The text: one line among comments and blank lines, nothing else. */
+    bool off = false;
+    KCHECK_EQ(netaccess_switch_parse("network = off\n", strlen("network = off\n"), &off), 0);
+    KCHECK(off);
+    KCHECK_EQ(netaccess_switch_parse("# x\n\n  network=on  \r\n",
+                                     strlen("# x\n\n  network=on  \r\n"), &off), 0);
+    KCHECK(!off);
+    static const char *const bad[] = {
+        "", "# only a comment\n", "network = of\n", "network = on\nnetwork = on\n",
+        "networks = on\n", "network on\n", "network = on\nx\n", "network = \n",
+        "network = offf\n",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        KCHECK_EQ(netaccess_switch_parse(bad[i], strlen(bad[i]), &off), -EINVAL);
+
+    /* Off: written; a restart reads it back - directly, and through the
+     * firewall thread, as at boot. */
+    KCHECK_EQ(netaccess_set_off(true), 0);
+    firewall_test_settle(5000);
+    KCHECK(!netaccess_store_unsaved());
+    KCHECK(switch_file_says(true));
+    netaccess_test_reboot();
+    KCHECK(!netaccess_is_off());
+    KCHECK_EQ(netaccess_store_load(), 0);
+    KCHECK(netaccess_is_off());
+    netaccess_test_reboot();
+    firewall_test_reboot();
+    KCHECK(WAIT_UNTIL(netaccess_is_off(), 5000));
+
+    /* On: written; read back on. */
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    firewall_test_settle(5000);
+    KCHECK(switch_file_says(false));
+    netaccess_test_reboot();
+    KCHECK_EQ(netaccess_store_load(), 0);
+    KCHECK(!netaccess_is_off());
+
+    /* Damaged: off (failing safe); root's `on` writes it whole again. */
+    KCHECK_EQ(switch_file_write("network = maybe\n"), 0);
+    netaccess_test_reboot();
+    KCHECK_EQ(netaccess_store_load(), 0);
+    KCHECK(netaccess_is_off());
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    firewall_test_settle(5000);
+    KCHECK(switch_file_says(false));
+
+    /* No file: on. */
+    KCHECK_EQ(vfs_unlink(NETACCESS_STORE_PATH), 0);
+    netaccess_test_reboot();
+    KCHECK_EQ(netaccess_store_load(), 0);
+    KCHECK(!netaccess_is_off());
+
+    /* Root's choice in this boot before the file was read stands, and is
+     * written: the file said off, root said on. */
+    KCHECK_EQ(switch_file_write("network = off\n"), 0);
+    netaccess_test_reboot();
+    KCHECK_EQ(netaccess_set_off(false), 0);
+    KCHECK_EQ(netaccess_store_load(), 0);
+    KCHECK(!netaccess_is_off());
+    firewall_test_settle(5000);
+    KCHECK(switch_file_says(false));
+}
+
+KTEST(network_off_switch_is_kept_across_a_restart)
+{
+    firewall_test_settle(5000);
+    void *had = NULL;
+    size_t had_size = 0;
+    int read = vfs_read_whole(NETACCESS_STORE_PATH, 4096, &had, &had_size);
+    KCHECK(read == 0 || read == -ENOENT);
+    switch_kept_checks(ktest_ctx);
+    /* As it was: on, nothing waiting, the file as before. */
+    netaccess_set_off(false);
+    firewall_test_settle(5000);
+    netaccess_test_reboot();
+    int back = 0;
+    if (read == 0)
+        back = vfs_save_atomic(NETACCESS_STORE_PATH, had != NULL ? had : "", had_size,
+                               FILE_MODE_OWNER_R | FILE_MODE_OWNER_W);
+    else
+        vfs_unlink(NETACCESS_STORE_PATH);
+    kfree(had);
+    KCHECK_EQ(back, 0);
 }
 
 /* ------------------------------------------------- the connection log -- */

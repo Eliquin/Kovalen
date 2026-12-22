@@ -183,7 +183,9 @@
  *       other machines reset (-ENETDOWN), new ones refused (-ENETDOWN);
  *       loopback (127.x, this machine's own addresses) keeps working.
  *       0: on again - Wi-Fi as it was, DHCP asked again. Root only
- *       (-EPERM). Not kept across a restart: the network is on at boot.
+ *       (-EPERM). Kept across a restart (K409; src/net/netaccess.h):
+ *       left off, it is switched off again when root's settings are read
+ *       at boot (until then the network is on).
  *   SYS_NET(NET_CONN_LOG, struct net_conn_record *out, size_t max) -> n
  *       Every program's connections, so nothing goes over the network
  *       unseen: the last NET_CONN_LOG_MAX that ended (oldest first), then

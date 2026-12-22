@@ -185,6 +185,9 @@
 /* Start the firewall thread (net_init). The filtering itself works from
  * the first packet, with no rules: it denies. */
 void firewall_init(void);
+/* Wake the firewall thread: something it keeps waits to be written (the
+ * network switch, netaccess.h K409). Any context. */
+void firewall_kick(void);
 
 /* May a new connection / datagram of `protocol` from `source`, come in on
  * `adapter`, reach `port`, whose socket belongs to `app` (its installed
