@@ -1073,6 +1073,23 @@ static int64_t store_set_aside(void)
     return number;
 }
 
+/* ACCOUNT_SVC_STORE_SETTLE (K426): accountk's verdict on an unfinished
+ * first save it was given. */
+static int64_t store_settle(uint64_t whole)
+{
+    if (whole > 1)
+        return -EINVAL;
+    if (!accounts_persistent())
+        return -ENODEV;
+    unsigned number = 0;
+    int err = security_store_settle(ACCOUNTS_FILE, whole == 1, &number);
+    if (err == 1 && whole == 0)
+        security_event(SECURITY_EVENT_RECOVERY, UID_ROOT, 0, "accounts",
+                       "an unfinished first save of the accounts was cut short: kept aside "
+                       "as %s.unfinished-%u, never read", ACCOUNTS_FILE, number);
+    return err;
+}
+
 static int64_t event(struct process *me, uint64_t user_in)
 {
     struct account_svc_event e;
@@ -1172,6 +1189,7 @@ int64_t accounts_service_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t
     case ACCOUNT_SVC_KEEP:          return keep(a1, a2);
     case ACCOUNT_SVC_RECALL:        return recall(a1, a2);
     case ACCOUNT_SVC_STORE_SET_ASIDE: return store_set_aside();
+    case ACCOUNT_SVC_STORE_SETTLE:  return store_settle(a1);
     default:                        return -EINVAL;
     }
 }

@@ -7,6 +7,8 @@
  *     # comment
  *     name:uid:gid:iterations:salt:PBKDF2-HMAC-SHA256
  *     root:0:0:default::             root still has the built-in password
+ *     # end of the accounts           the last line (K426; older files
+ *                                     lack it)
  * Read strictly: anything wrong at all - a bad line, a name or number
  * twice, no root - rejects the whole file: half a list of accounts is
  * worse than none. A rejected file FAILS CLOSED (G8, accounts_reload):
@@ -266,6 +268,28 @@ size_t accounts_salvage(const char *text, size_t size, struct accountk_account *
     return kept;
 }
 
+/* The file's last line (K426): a first save cut short is a prefix of the
+ * file, and a prefix that ends between two lines parses as a shorter
+ * list. Only a whole file ends with this line, so an unfinished save is
+ * taken only with it (accounts_complete). Older files lack it: as a
+ * comment it changes nothing else, and a file that is not an unfinished
+ * save is never asked for it. */
+#define END_LINE "# end of the accounts\n"
+
+/* The longest file: the header, ACCOUNT_LIST_MAX of the longest line
+ * (name, three 10-digit numbers, the salt and the hash in hex, 5 ':' and
+ * '\n') and the end line - it must fit ACCOUNT_SVC_FILE_MAX. */
+_Static_assert(120 + ACCOUNT_LIST_MAX * (ACCOUNT_NAME_MAX + 3 * 10 + 2 * ACCOUNTK_SALT +
+                                         2 * ACCOUNTK_HASH + 6) + sizeof END_LINE
+               <= ACCOUNT_SVC_FILE_MAX, "the accounts file fits");
+
+bool accounts_complete(const char *text, size_t size)
+{
+    size_t n = sizeof END_LINE - 1;
+    return size >= n && memcmp(text + size - n, END_LINE, n) == 0 &&
+           (size == n || text[size - n - 1] == '\n');
+}
+
 size_t accounts_format(const struct accountk_account *list, char *out, size_t size)
 {
     int w = snprintf(out, size, "# Kovalen accounts - written by accountk (users, passwd).\n"
@@ -286,6 +310,10 @@ size_t accounts_format(const struct accountk_account *list, char *out, size_t si
         }
         n += w > 0 ? (size_t)w : 0;
     }
+    if (n < size) {
+        w = snprintf(out + n, size - n, "%s", END_LINE);
+        n += w > 0 ? (size_t)w : 0;
+    }
     return n < size ? n : size;
 }
 
@@ -299,13 +327,23 @@ static void make_root(struct accountk_account *a)
     strlcpy(a->name, "root", sizeof a->name);
 }
 
-static void set_password(struct accountk_account *a, const char *password)
+/* A new password: a fresh salt first - not ready (K470: -ENOTREADY),
+ * and `a` is left as it was. */
+static int set_password(struct accountk_account *a, const char *password)
 {
+    uint8_t salt[ACCOUNTK_SALT];
+    int err = accountk_io->random(salt, sizeof salt);
+    if (err < 0) {
+        secure_zero(salt, sizeof salt);
+        return err;
+    }
     a->default_password = false;
     a->iterations = iterations_for_new;
-    accountk_io->random(a->salt, sizeof a->salt);
+    memcpy(a->salt, salt, sizeof a->salt);
+    secure_zero(salt, sizeof salt);
     pbkdf2_sha256(password, strlen(password), a->salt, sizeof a->salt, a->iterations,
                   a->hash, sizeof a->hash);
+    return 0;
 }
 
 static struct accountk_account *find(struct accountk_account *list, const char *name)
@@ -489,58 +527,86 @@ void accounts_reload(bool keep)
         return;
     }
     static char text[ACCOUNT_SVC_FILE_MAX];
-    int64_t size = read_store(text, sizeof text);
-    last_read_try_ms = accountk_io->now_ms();
-    if (size == -ENODEV) {
-        persistent = false;
-        accountk_log("no system disk: the accounts are kept in memory only");
-    } else if (size == -ENOENT && state == STORE_WHOLE) {
-        /* A new system disk: what is in memory goes onto it. */
-        struct accountk_account copy[ACCOUNT_LIST_MAX];
-        memcpy(copy, table, sizeof copy);
-        if (commit(copy) == 0)
-            accountk_log("the accounts are kept on the system disk from now on");
-        secure_zero(copy, sizeof copy);
-    } else if (size == -ENOENT) {
-        /* Locked, and the store has no file (nor a damaged one aside):
-         * another disk. Nothing to read, nothing written: still locked
-         * until a recovery or a restart. */
-        accountk_log("the system disk has no accounts file; the accounts stay locked");
-    } else if (size == -ESTALE) {
-        if (state != STORE_DAMAGED) {
-            salvaged_count = 0;         /* (its lines are in the file aside) */
-            kept_aside = true;
-            lock(STORE_DAMAGED);
-            accountk_log("the accounts file was found damaged and kept aside earlier, and "
-                         "no recovery has been made since: root is locked");
-        }
-    } else if (size == -EFBIG || size == -EISDIR || size == -EINVAL) {
-        damaged(NULL, 0, size == -EFBIG ? "too big" : "not a file");
-    } else if (size < 0) {
-        if (state != STORE_UNREADABLE)
-            accountk_io->event(0, SECURITY_EVENT_RECOVERY, "accounts",
-                               "the accounts file can't be read: nobody can log in "
-                               "until it can, or a recovery");
-        if (state == STORE_WHOLE)
-            lock(STORE_UNREADABLE);
-        accountk_log("can't read the accounts file (%s): root is locked, the file is not "
-                     "touched; it is read again at the next login", error_name((int)-size));
-    } else {
-        static struct accountk_account parsed[ACCOUNT_LIST_MAX];
-        int err = accounts_parse(text, (size_t)size, parsed);
-        if (err == 0) {
-            if (state != STORE_WHOLE)
-                accountk_log("the accounts file can be read again: the accounts are unlocked");
-            state = STORE_WHOLE;
-            kept_aside = false;
-            secure_zero(salvaged, sizeof salvaged);
-            salvaged_count = 0;
-            memcpy(table, parsed, sizeof table);
-            accountk_log("read the accounts from the system disk");
+    /* Read twice at most: once more after an unfinished first save was
+     * kept aside (K426), to see the store as it was before that save. */
+    for (int pass = 0; pass < 2; pass++) {
+        int64_t size = read_store(text, sizeof text);
+        last_read_try_ms = accountk_io->now_ms();
+        if (size == -ENODEV) {
+            persistent = false;
+            accountk_log("no system disk: the accounts are kept in memory only");
+        } else if (size == -ENOENT && state == STORE_WHOLE) {
+            /* A new system disk: what is in memory goes onto it. */
+            struct accountk_account copy[ACCOUNT_LIST_MAX];
+            memcpy(copy, table, sizeof copy);
+            if (commit(copy) == 0)
+                accountk_log("the accounts are kept on the system disk from now on");
+            secure_zero(copy, sizeof copy);
+        } else if (size == -ENOENT) {
+            /* Locked, and the store has no file (nor a damaged one aside):
+             * another disk. Nothing to read, nothing written: still locked
+             * until a recovery or a restart. */
+            accountk_log("the system disk has no accounts file; the accounts stay locked");
+        } else if (size == -ESTALE) {
+            if (state != STORE_DAMAGED) {
+                salvaged_count = 0;         /* (its lines are in the file aside) */
+                kept_aside = true;
+                lock(STORE_DAMAGED);
+                accountk_log("the accounts file was found damaged and kept aside earlier, and "
+                             "no recovery has been made since: root is locked");
+            }
+        } else if (size == -EFBIG || size == -EISDIR || size == -EINVAL) {
+            damaged(NULL, 0, size == -EFBIG ? "too big" : "not a file");
+        } else if (size < 0) {
+            if (state != STORE_UNREADABLE)
+                accountk_io->event(0, SECURITY_EVENT_RECOVERY, "accounts",
+                                   "the accounts file can't be read: nobody can log in "
+                                   "until it can, or a recovery");
+            if (state == STORE_WHOLE)
+                lock(STORE_UNREADABLE);
+            accountk_log("can't read the accounts file (%s): root is locked, the file is not "
+                         "touched; it is read again at the next login", error_name((int)-size));
         } else {
-            damaged(text, (size_t)size, "a line that breaks the rules");
+            static struct accountk_account parsed[ACCOUNT_LIST_MAX];
+            int err = accounts_parse(text, (size_t)size, parsed);
+            /* What was read may be accounts.new, a first save cut before its
+             * rename (K426): the kernel can't tell a short one from a whole
+             * one, accountk can - it parses, and it ends with the end line
+             * (a prefix cut between two lines parses too, as a shorter
+             * list). Whole: it becomes the file. Short: kept
+             * aside, and read again - the store as before that save (no file:
+             * a new system disk; or a damaged one kept aside earlier: still
+             * locked). Never "damaged", which would lock root out for a save
+             * nobody was told had worked. */
+            int settled = accountk_io->store_settle(err == 0 &&
+                                                    accounts_complete(text, (size_t)size));
+            if (settled < 0 && settled != -ENODEV)
+                accountk_log("can't settle an unfinished save of the accounts (%s)",
+                             error_name(-settled));
+            if (settled == 1 && !accounts_complete(text, (size_t)size))
+                err = -EINVAL;              /* (kept aside: never the file) */
+            if (err != 0 && settled == 1 && pass == 0) {
+                secure_zero(parsed, sizeof parsed);
+                accountk_log("the accounts file's first save was cut short by a power cut or a "
+                             "crash: kept aside (accounts.unfinished-N), never read; the store "
+                             "is as it was before it");
+                continue;
+            }
+            if (err == 0) {
+                if (state != STORE_WHOLE)
+                    accountk_log("the accounts file can be read again: the accounts are unlocked");
+                state = STORE_WHOLE;
+                kept_aside = false;
+                secure_zero(salvaged, sizeof salvaged);
+                salvaged_count = 0;
+                memcpy(table, parsed, sizeof table);
+                accountk_log("read the accounts from the system disk");
+            } else {
+                damaged(text, (size_t)size, "a line that breaks the rules");
+            }
+            secure_zero(parsed, sizeof parsed);
         }
-        secure_zero(parsed, sizeof parsed);
+        break;
     }
     secure_zero(text, sizeof text);
     publish();
@@ -682,8 +748,9 @@ static int set(const struct account_svc_request *r, const char *password)
     struct accountk_account *a = find(copy, r->name);
     int err = -ENOENT;
     if (a != NULL) {
-        set_password(a, password);
-        err = commit(copy);
+        err = set_password(a, password);
+        if (err == 0)
+            err = commit(copy);
     }
     secure_zero(copy, sizeof copy);
     if (err == 0)
@@ -728,8 +795,9 @@ static int create(const struct account_svc_request *r, struct account_svc_answer
         slot->used = true;
         slot->uid = slot->gid = uid;
         strlcpy(slot->name, r->name, sizeof slot->name);
-        set_password(slot, r->secret);
-        err = commit(copy);
+        err = set_password(slot, r->secret);
+        if (err == 0)
+            err = commit(copy);
     }
     secure_zero(copy, sizeof copy);
     if (err == 0) {
@@ -773,16 +841,22 @@ static int recover(const struct account_svc_request *r)
     if (strcmp(r->name, "root") != 0 || !accounts_new_password_acceptable(r->secret) ||
         (r->flags != ACCOUNT_REQ_BY_RECOVERY_KEY && r->flags != ACCOUNT_REQ_BY_RESCUE))
         return -EINVAL;
+    /* Root's new password first: without random bytes (K470) nothing
+     * else may change - not even the damaged file moved aside. */
+    struct accountk_account fresh[ACCOUNT_LIST_MAX];
+    memset(fresh, 0, sizeof fresh);
+    make_root(&fresh[0]);
+    int salted = set_password(&fresh[0], r->secret);
+    if (salted < 0) {
+        secure_zero(fresh, sizeof fresh);
+        return salted;
+    }
     if (persistent && !kept_aside) {
         int aside = accountk_io->store_set_aside();
         kept_aside = aside > 0 || aside == -ENOENT;    /* (gone meanwhile: out of the way) */
         if (aside == -ENODEV)
             persistent = false;
     }
-    struct accountk_account fresh[ACCOUNT_LIST_MAX];
-    memset(fresh, 0, sizeof fresh);
-    make_root(&fresh[0]);
-    set_password(&fresh[0], r->secret);
     size_t n = 1;
     for (size_t i = 0; i < salvaged_count && n < ACCOUNT_LIST_MAX; i++)
         fresh[n++] = salvaged[i];
@@ -834,6 +908,19 @@ void accounts_handle(const struct account_svc_request *r, struct account_svc_ans
         memchr(r->secret2, '\0', sizeof r->secret2) == NULL) {
         out->result = -EINVAL;
         return;
+    }
+    /* The waits' key before anything that looks up a name's wait (every
+     * check, change, set and recovery says whether a name is waiting, or
+     * clears its wait). Not ready (K470): "not yet" - the login screen
+     * and the console say so, and the same request a moment later passes;
+     * nothing was looked at or changed. A delete and a reload need no
+     * key. */
+    if (r->kind != ACCOUNT_REQ_DELETE && r->kind != ACCOUNT_REQ_RELOAD) {
+        int err = throttle_prepare();
+        if (err < 0) {
+            out->result = err;
+            return;
+        }
     }
     switch (r->kind) {
     case ACCOUNT_REQ_CHECK:

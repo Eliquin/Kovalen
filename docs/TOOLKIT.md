@@ -763,7 +763,11 @@ carries this into apps:
   `kui_save_finish(app, request, true)`; only then does the portal sync
   it and put it in place (docs/SAFE_SAVING.md), so the old file stays
   whole until the new one is. An app that goes away mid-save leaves the
-  old file, and the temporary one is removed; a portal that dies tells
+  old file, and the temporary one is removed - also when it goes while
+  the chooser is still up, just as the person pressed Save: a Save's
+  portal gives the desktop its port before its window, so the desktop
+  tells it to drop the save and closes the chooser instead of stopping
+  it (K485); a portal that dies tells
   the app -EPIPE; Esc or Cancel is -ECANCELED. The desktop trusts a
   portal's answers only from a process it started itself from
   /bin/portalk (by the pid the kernel stamps on each message; pids are

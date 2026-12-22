@@ -83,6 +83,7 @@ static inline const char *error_name(int err)
     case EDQUOT: return "over its quota";
     case ENOKEY:   return "no key to the encrypted homes";
     case EUNTRUSTED: return "programs may not run from this place (execution control)";
+    case ENOTREADY: return "not yet: the random generator isn't ready";
     default:     return "unknown error";
     }
 }
@@ -179,6 +180,8 @@ static inline const char *error_explain(int err)
                          "password unlocks them.";
     case EUNTRUSTED: return "Programs may not run from this place: execution control allows "
                             "only /bin and places root allowed ('security allow').";
+    case ENOTREADY: return "Not yet: the random generator isn't ready. Moving the mouse and "
+                           "typing help; try again in a moment.";
     default:      return "An error this system does not know.";
     }
 }

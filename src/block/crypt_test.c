@@ -44,9 +44,12 @@ static int make_disk(const uint8_t *image, uint64_t sectors)
     /* A mount here (storage_mount -> homes_attach) looks for encrypted
      * homes while /home is in memory, and a ready volume on this disk is
      * one: in a full run, where an earlier test can leave /home in
-     * memory, the vault took this disk and block_unregister waited for
-     * its reference for ever (K495). The vault looks away while it is
-     * here; one it holds already is let go first. */
+     * memory, the vault took this disk as the homes - and, until K495,
+     * kept a reference to it, so block_unregister waited for ever. The
+     * vault keeps none now (session/vault.c, found_get); it still looks
+     * away while this disk is here, so the test's volumes are never taken
+     * as the homes by the tests after it. One it knows already is let go
+     * first. */
     if (vault_present())
         KASSERT(vault_test_forget() == 0);
     vault_test_ignore_volumes(true);
@@ -128,8 +131,10 @@ static int check_it(struct filesystem *fs, void *report)
 
 static const char secret_text[] = "The quick brown fox keeps Alice's secret diary.";
 
-/* K495's guard: while the test's disk is here, a ready volume on it is
- * not taken as the homes, whatever state an earlier test left /home in. */
+/* The guard: while the test's disk is here, a ready volume on it is not
+ * taken as the homes, whatever state an earlier test left /home in. (The
+ * reference K495 was about: session/vault_test.c,
+ * vault_never_keeps_a_reference_to_a_found_disk.) */
 KTEST(crypt_test_volumes_are_never_taken_as_the_homes)
 {
     KCHECK_EQ(make_disk(NULL, SECTORS), 0);

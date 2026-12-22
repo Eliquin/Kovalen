@@ -7,10 +7,12 @@
  *     writes failing (the harness of src/net/firewall_test.c and
  *     src/fs/powercut_test.c): the file is the whole old one or the whole
  *     new one; for a first save, none, the new one, or (cut before its
- *     rename) NAME.new, which the attach makes NAME - a prefix of the new
- *     bytes, never anything else, judged by the file's reader;
- *   - what an attach does with a leftover NAME.new (promoted when NAME is
- *     missing, deleted when it is there);
+ *     rename) NAME.new - a prefix of the new bytes, never anything else -
+ *     left by the attach for the file's reader, which settles it (K426):
+ *     whole, it becomes NAME; short, it is kept aside as
+ *     NAME.unfinished-N and NAME stays missing;
+ *   - what an attach does with a leftover NAME.new (left for its reader
+ *     when NAME is missing, deleted when it is there), and the verdict;
  *   - a damaged file kept aside as NAME.damaged-N, never written over;
  *   - the guard against every spelling of a path into the store: 8.3
  *     short names and any case on FAT, "..", a trailing slash, a rename
@@ -80,37 +82,62 @@ static void fill(uint8_t *p, size_t n, uint8_t seed)
 }
 
 /*
- * After the attach's tidy: 0 the old file, 1 the new one, 2 none, 3 a
- * proper prefix of the new one (a first save cut before its rename,
- * promoted), -1 anything else (printed).
+ * After the attach's tidy and the reader's verdict (K426): 0 the old
+ * file, 1 the new one, 2 none, 3 none, with a proper prefix of the new
+ * one kept aside as NAME.unfinished-1 (a first save cut before its
+ * rename, judged short by its reader: never made NAME), -1 anything else
+ * (printed). The reader here knows the new bytes; a real one judges by
+ * the file's format (the accounts: it parses and ends with its end line).
  */
 static int judge(bool first_save, const char *when)
 {
-    unsigned promoted = 0, removed = 0;
-    int tidy = security_store_test_tidy(CUT_MOUNT, &promoted, &removed);
+    unsigned left = 0, removed = 0;
+    int tidy = security_store_test_tidy(CUT_MOUNT, &left, &removed);
     if (tidy < 0)
         kprintf("\n      %s: the tidy failed: %s", when, error_name(tidy));
-    if (exists(CUT_FILE ".new")) {
-        kprintf("\n      %s: NAME.new is left after the tidy", when);
-        return -1;
-    }
     void *data = NULL;
     size_t size = 0;
+    bool lone = false;
+    if (exists(CUT_FILE ".new")) {
+        if (exists(CUT_FILE) || !first_save) {
+            kprintf("\n      %s: NAME.new is left after the tidy, beside NAME", when);
+            return -1;
+        }
+        /* Left for its reader: a prefix of the new bytes, or all of them. */
+        lone = true;
+        int err = vfs_read_whole(CUT_FILE ".new", 1u << 20, &data, &size);
+        bool prefix = err == 0 && size <= sizeof new_bytes && memcmp(data, new_bytes, size) == 0;
+        kfree(data);
+        data = NULL;
+        if (!prefix) {
+            kprintf("\n      %s: the lone NAME.new is not a prefix of the new file (%s, %lu "
+                    "bytes)", when, error_name(err), (unsigned long)size);
+            return -1;
+        }
+        unsigned number = 0;
+        int settled = security_store_test_settle(CUT_FILE, size == sizeof new_bytes, &number);
+        if (settled != 1 || exists(CUT_FILE ".new")) {
+            kprintf("\n      %s: the verdict was not taken (%d)", when, settled);
+            return -1;
+        }
+        if (size < sizeof new_bytes &&
+            (number != 1 || !exists(CUT_FILE ".unfinished-1") || exists(CUT_FILE))) {
+            kprintf("\n      %s: a short NAME.new was not kept aside (%u)", when, number);
+            return -1;
+        }
+    }
     int err = vfs_read_whole(CUT_FILE, 1u << 20, &data, &size);
     int state = -1;
     if (err == -ENOENT && first_save)
-        state = 2;
+        state = lone ? 3 : 2;
     else if (err == 0 && !first_save && size == sizeof old_bytes &&
              memcmp(data, old_bytes, size) == 0)
         state = 0;
     else if (err == 0 && size == sizeof new_bytes && memcmp(data, new_bytes, size) == 0)
         state = 1;
-    else if (err == 0 && first_save && promoted == 1 && size < sizeof new_bytes &&
-             memcmp(data, new_bytes, size) == 0)
-        state = 3;
     if (state < 0)
-        kprintf("\n      %s: read %s, %lu bytes (promoted %u, removed %u)", when,
-                error_name(err), (unsigned long)size, promoted, removed);
+        kprintf("\n      %s: read %s, %lu bytes (left %u, removed %u)", when,
+                error_name(err), (unsigned long)size, left, removed);
     kfree(data);
     return state;
 }
@@ -159,7 +186,8 @@ static void cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v, bool f
                 break;
         }
         KCHECK(cut < MAX_CUTS);
-        kprintf("\n      %s %s save, writes %s: %lu cuts: old %u, new %u, none %u, short %u",
+        kprintf("\n      %s %s save, writes %s: %lu cuts: old %u, new %u, none %u, "
+                "short kept aside %u",
                 fs, first_save ? "first" : "a", mode_names[mode], (unsigned long)cut + 1,
                 seen[0], seen[1], seen[2], seen[3]);
     }
@@ -248,33 +276,65 @@ KTEST(security_store_attach_finishes_or_undoes_a_cut_save)
 {
     KCHECK(ram_store());
     /* NAME and NAME.new: the save never reached its replace - NAME is
-     * whole, NAME.new goes. NAME.new alone: it becomes NAME. */
+     * whole, NAME.new goes. NAME.new alone: left for its reader (K426). */
     KCHECK_EQ(put(RAM_FOLDER "/both", "whole", 5), 0);
     KCHECK_EQ(put(RAM_FOLDER "/both.new", "half", 4), 0);
     KCHECK_EQ(put(RAM_FOLDER "/alone.new", "only copy", 9), 0);
+    KCHECK_EQ(put(RAM_FOLDER "/short.new", "cut sh", 6), 0);
     KCHECK_EQ(put(RAM_FOLDER "/.new", "x", 1), 0);           /* (no NAME: left) */
-    unsigned promoted = 0, removed = 0;
-    KCHECK_EQ(security_store_test_tidy(RAM_FOLDER, &promoted, &removed), 0);
-    KCHECK_EQ(promoted, 1u);
+    unsigned left = 0, removed = 0;
+    KCHECK_EQ(security_store_test_tidy(RAM_FOLDER, &left, &removed), 0);
+    KCHECK_EQ(left, 2u);                 /* (".new" names no file: not counted) */
     KCHECK_EQ(removed, 1u);
     KCHECK(holds(RAM_FOLDER "/both", "whole", 5));
     KCHECK(!exists(RAM_FOLDER "/both.new"));
-    KCHECK(holds(RAM_FOLDER "/alone", "only copy", 9));
-    KCHECK(!exists(RAM_FOLDER "/alone.new"));
+    KCHECK(!exists(RAM_FOLDER "/alone"));
+    KCHECK(holds(RAM_FOLDER "/alone.new", "only copy", 9));
     KCHECK(exists(RAM_FOLDER "/.new"));
     /* Again: nothing more to do. */
-    KCHECK_EQ(security_store_test_tidy(RAM_FOLDER, &promoted, &removed), 0);
-    KCHECK_EQ(promoted + removed, 0u);
+    KCHECK_EQ(security_store_test_tidy(RAM_FOLDER, &left, &removed), 0);
+    KCHECK_EQ(removed, 0u);
+    /* The reader's verdict: whole - it is the file; not - kept aside as
+     * NAME.unfinished-N, and there is no file, as before that save. */
+    unsigned number = 99;
+    KCHECK_EQ(security_store_test_settle(RAM_FOLDER "/alone", true, &number), 1);
+    KCHECK(holds(RAM_FOLDER "/alone", "only copy", 9));
+    KCHECK(!exists(RAM_FOLDER "/alone.new"));
+    KCHECK_EQ(security_store_test_settle(RAM_FOLDER "/short", false, &number), 1);
+    KCHECK_EQ(number, 1u);
+    KCHECK(!exists(RAM_FOLDER "/short"));
+    KCHECK(!exists(RAM_FOLDER "/short.new"));
+    KCHECK(holds(RAM_FOLDER "/short.unfinished-1", "cut sh", 6));
+    /* A second one goes to the next number, never over the first. */
+    KCHECK_EQ(put(RAM_FOLDER "/short.new", "cut 2", 5), 0);
+    KCHECK_EQ(security_store_test_settle(RAM_FOLDER "/short", false, &number), 1);
+    KCHECK_EQ(number, 2u);
+    KCHECK(holds(RAM_FOLDER "/short.unfinished-1", "cut sh", 6));
+    /* Nothing unfinished: NAME is the file, whatever the verdict (a
+     * damaged NAME is its reader's to keep aside), or nothing at all. */
+    KCHECK_EQ(put(RAM_FOLDER "/both.new", "half", 4), 0);
+    KCHECK_EQ(security_store_test_settle(RAM_FOLDER "/both", false, &number), 0);
+    KCHECK(holds(RAM_FOLDER "/both", "whole", 5));
+    KCHECK(exists(RAM_FOLDER "/both.new"));
+    KCHECK_EQ(security_store_test_settle(RAM_FOLDER "/nothing", false, &number), 0);
 
-    /* Through the attach itself, with the store's readers after it. */
+    /* Through the attach itself, with the store's readers after it: a
+     * lone NAME.new is read in NAME's place, and settled by its reader. */
     struct saved_store saved;
     save_store(&saved);
-    KCHECK_EQ(put(RAM_FOLDER "/attach.new", "promoted at attach", 18), 0);
+    KCHECK_EQ(put(RAM_FOLDER "/attach.new", "left at attach", 14), 0);
     struct filesystem *fs = vfs_mounted_at(RAM_TOP);
     KCHECK(fs != NULL);
     if (fs != NULL) {
         security_store_attach(fs, RAM_TOP, "Kovalen/System");
-        KCHECK(holds(RAM_FOLDER "/attach", "promoted at attach", 18));
+        KCHECK(!exists(RAM_FOLDER "/attach"));
+        void *data = NULL;
+        size_t size = 0;
+        KCHECK_EQ(security_store_read("attach", 100, &data, &size), 0);
+        KCHECK(size == 14 && data != NULL && memcmp(data, "left at attach", 14) == 0);
+        kfree(data);
+        KCHECK_EQ(security_store_settle("attach", true, &number), 1);
+        KCHECK(holds(RAM_FOLDER "/attach", "left at attach", 14));
         KCHECK(!exists(RAM_FOLDER "/attach.new"));
         /* The kernel's write leaves no NAME.new behind. */
         KCHECK_EQ(security_store_replace("ktw", "one", 3), 0);

@@ -515,7 +515,8 @@ KTESTs: `musl_signals_handlers_waits_and_timers_work`,
 `__kv_syscall(n, a..f)`, itself static inline: a `switch` with the few hot
 calls translated in place, everything else to the out-of-line
 `__kv_dispatch`. Kovalen's error returns are `-errno` with Linux's values
-except `EUNTRUSTED` (140), which becomes `EACCES`; the console calls'
+except `EUNTRUSTED` (140), which becomes `EACCES`, and `ENOTREADY` (141,
+the random generator not ready yet), which becomes `EAGAIN`; the console calls'
 `-1` becomes `EBADF` where Linux would say so.
 
 Cancellation points: musl's `__syscall_cp_asm` (`syscall_cp.c`) keeps the
@@ -736,6 +737,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | Writing a handle opened for reading (or reading one opened for writing): `-EPERM` | Linux-like: Linux says `EBADF` | proc/syscall_file.c (handle rights) | `-EBADF` (fd.c, file.c) |
 | Mapping a shared memory handle without the right for it: `-EPERM` | Linux-like: mmap says `EACCES` | proc/syscall.c `sys_shm_map` | not reached by musl's mmap |
 | A program a place may not run: `-EUNTRUSTED` (140) | Kovalen's own | security/ (execution control) | `EACCES` (section 5.1) |
+| Not yet: the random generator isn't ready (a new password's salt, K470): `-ENOTREADY` (141) | Kovalen's own | user/programs/accountk (through SYS_LOGIN, SYS_ACCOUNT) | `EAGAIN` |
 | `SYS_KILL` of a process that is not the caller's child: `-ESRCH` (the others are ended through `SYS_PROCESS_END` or signals) | Kovalen's own | proc/syscall.c `sys_kill` | `kill` goes to `SIGNAL_SEND` |
 | Deleting a folder with `SYS_FILE_DELETE`: `-EISDIR`; a folder that isn't empty: `-ENOTEMPTY` | Linux's (unlink, rmdir) | fs/vfs.c | passes it |
 | Renaming a folder into itself: `-EINVAL`; across volumes: `-EXDEV` | Linux's | fs/vfs.c | passes it |

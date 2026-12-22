@@ -2,8 +2,14 @@
  * vault.c - the encrypted homes volume. See vault.h.
  *
  * STATE
- *   found     the partition with a READY header (referenced), or NULL
+ *   found     the partition with a READY header, by NAME (found_name,
+ *             found_known), or none
  *   found_id  its volume id
+ * No reference to that disk is kept between uses (K495): one kept for as
+ * long as /home was in memory meant a USB disk with a ready volume could
+ * not be removed ("waiting for 1 reference"). found_get takes one for a
+ * use, after checking the disk under that name still holds that volume;
+ * a disk that went is forgotten there, and in vault_scan.
  *   volume    the open volume, or NULL
  *   failures  wrong passwords since the volume last opened (for
  *             `homes status`); the WAITS are per name (below)
@@ -48,7 +54,9 @@
 
 static struct mutex work_lock = MUTEX_INIT(work_lock, "vault work");
 static struct mutex state_lock = MUTEX_INIT(state_lock, "vault state");
-static struct block_device *found;
+static bool found_known;
+static char found_name[BLOCK_NAME_MAX];
+static uint64_t found_generation;       /* block_generation() when last seen */
 static uint8_t found_id[16];
 static struct crypt_volume *volume;
 static uint32_t failures;
@@ -128,6 +136,73 @@ static void scan_devices(struct block_device **ready_out, uint8_t ready_id[16],
 
 /* ---------------------------------------------------------- finding -- */
 
+/* state_lock held: forget the found partition (it went, or the vault
+ * let it go). */
+static void forget_found_locked(void)
+{
+    found_known = false;
+    memset(found_name, 0, sizeof found_name);
+    memset(found_id, 0, sizeof found_id);
+}
+
+/* state_lock held: remember `dev` (READY, volume `id`) as the found one. */
+static void remember_found_locked(const struct block_device *dev, const uint8_t id[16])
+{
+    found_known = true;
+    strlcpy(found_name, dev->name, sizeof found_name);
+    memcpy(found_id, id, 16);
+    found_generation = block_generation();
+}
+
+/*
+ * The found partition for one use, referenced (the caller block_puts it),
+ * if it is still there under its name, a candidate, and holds a READY
+ * header with the same volume id; NULL otherwise (with `hidden`, or no
+ * volume found). A disk that went, or now holds something else, is
+ * forgotten (K495); one claimed for a moment (being formatted) is not
+ * used now and stays known. state_lock not held; the header is read from
+ * the disk (a few sectors), so this is for the uses, not vault_scan.
+ */
+static struct block_device *found_get(void)
+{
+    char name[BLOCK_NAME_MAX];
+    uint8_t id[16];
+    mutex_lock(&state_lock);
+    bool known = found_known && !hidden;
+    strlcpy(name, found_name, sizeof name);
+    memcpy(id, found_id, 16);
+    mutex_unlock(&state_lock);
+    if (!known)
+        return NULL;
+    struct block_device *dev = block_get(name);
+    if (dev != NULL && !candidate(dev)) {
+        block_put(dev);
+        return NULL;                    /* claimed now: not used, still known */
+    }
+    bool ready = false;
+    uint8_t this_id[16];
+    uint64_t generation = block_generation();
+    if (dev != NULL && crypt_probe(dev, &ready, this_id) && ready &&
+        memcmp(this_id, id, 16) == 0) {
+        mutex_lock(&state_lock);
+        if (found_known && strcmp(found_name, name) == 0)
+            found_generation = generation;
+        mutex_unlock(&state_lock);
+        return dev;
+    }
+    if (dev != NULL)
+        block_put(dev);
+    mutex_lock(&state_lock);
+    bool same = found_known && strcmp(found_name, name) == 0 && memcmp(found_id, id, 16) == 0;
+    if (same)
+        forget_found_locked();
+    mutex_unlock(&state_lock);
+    if (same)
+        klog_info("Homes: %s no longer holds the encrypted homes (the disk went, or was "
+                  "changed): forgotten", name);
+    return NULL;
+}
+
 static bool test_ignoring;               /* vault_test_ignore_volumes      */
 
 void vault_test_ignore_volumes(bool on)
@@ -141,39 +216,53 @@ void vault_test_ignore_volumes(bool on)
 bool vault_scan(void)
 {
     mutex_lock(&state_lock);
-    bool known = volume != NULL || found != NULL, hide = hidden || test_ignoring;
+    bool open = volume != NULL, hide = hidden || test_ignoring;
+    bool known = found_known && found_generation == block_generation();
+    bool look = found_known && !known;
     mutex_unlock(&state_lock);
     if (hide)
         return false;
-    if (known)
+    if (open || known)
         return true;
+    /* Known, but a disk came or went since (block_generation): is it still
+     * there, with the same volume? found_get reads its header, and
+     * forgets it if not (K495: no reference is kept to notice it by). */
+    if (look) {
+        struct block_device *dev = found_get();
+        if (dev != NULL) {
+            block_put(dev);
+            return true;
+        }
+        mutex_lock(&state_lock);
+        bool still = found_known;       /* (claimed for a moment: still known) */
+        mutex_unlock(&state_lock);
+        if (still)
+            return true;
+    }
     struct block_device *dev;
     uint8_t id[16];
     scan_devices(&dev, id, NULL, NULL);
     if (dev == NULL)
         return false;
     mutex_lock(&state_lock);
-    bool keep = found == NULL && volume == NULL;
-    if (keep) {
-        found = dev;
-        memcpy(found_id, id, 16);
-    }
+    bool keep = !found_known && volume == NULL;
+    if (keep)
+        remember_found_locked(dev, id);
     mutex_unlock(&state_lock);
     if (keep) {
         char text[33];
         id_text(id, text);
         klog_info("Homes: %s holds the encrypted homes (volume %.8s): they open when someone "
                   "logs in", dev->name, text);
-    } else {
-        block_put(dev);
     }
+    block_put(dev);                     /* no reference kept (K495) */
     return true;
 }
 
 bool vault_present(void)
 {
     mutex_lock(&state_lock);
-    bool present = found != NULL || volume != NULL;
+    bool present = found_known || volume != NULL;
     mutex_unlock(&state_lock);
     return present;
 }
@@ -383,14 +472,15 @@ int vault_before_password_check(const char *name, const char *password)
         return 0;                       /* no encrypted homes here */
     mutex_lock(&work_lock);
     mutex_lock(&state_lock);
-    struct block_device *dev = volume == NULL ? found : NULL;
-    if (dev != NULL)
-        block_hold(dev);
+    bool closed = volume == NULL;
+    mutex_unlock(&state_lock);
+    struct block_device *dev = closed ? found_get() : NULL;
+    mutex_lock(&state_lock);
     bool wait = dev != NULL && wait_ms_locked(name, timer_uptime_ms()) > 0;
     mutex_unlock(&state_lock);
     if (dev == NULL) {
         mutex_unlock(&work_lock);
-        return 0;                       /* open already */
+        return 0;                       /* open already, or the disk went */
     }
     if (wait) {
         block_put(dev);
@@ -579,10 +669,9 @@ void vault_account_deleted(const char *name)
 bool vault_locked_without_key(const char *name)
 {
     mutex_lock(&state_lock);
-    struct block_device *dev = volume == NULL && !hidden ? found : NULL;
-    if (dev != NULL)
-        block_hold(dev);
+    bool closed = volume == NULL;
     mutex_unlock(&state_lock);
+    struct block_device *dev = closed ? found_get() : NULL;
     if (dev == NULL)
         return false;
     bool none = crypt_probe_slot(dev, name) == 0;
@@ -622,11 +711,11 @@ void vault_get_status(struct vault_status *out)
     memset(out, 0, sizeof *out);
     mutex_lock(&work_lock);
     mutex_lock(&state_lock);
-    out->present = found != NULL || volume != NULL;
+    out->present = found_known || volume != NULL;
     out->open = volume != NULL;
     out->failures = failures;
-    if (found != NULL)
-        strlcpy(out->device, found->name, sizeof out->device);
+    if (found_known)
+        strlcpy(out->device, found_name, sizeof out->device);
     struct crypt_volume *v = volume;
     mutex_unlock(&state_lock);
     if (v != NULL) {
@@ -761,7 +850,7 @@ bool vault_fat_usable(const char *mount)
     if (noted == 0)
         return !vault_scan();           /* encrypted homes elsewhere: not this */
     mutex_lock(&state_lock);
-    bool ours = noted > 0 && (found != NULL || volume != NULL) && memcmp(found_id, id, 16) == 0;
+    bool ours = noted > 0 && (found_known || volume != NULL) && memcmp(found_id, id, 16) == 0;
     mutex_unlock(&state_lock);
     if (ours || vault_scan())
         return false;
@@ -1156,11 +1245,7 @@ static int setup(const char *device, const char *root_password, bool allow_whole
         return err;
     }
     mutex_lock(&state_lock);
-    if (found == NULL) {
-        found = dev;
-        block_hold(dev);
-    }
-    memcpy(found_id, info.volume_id, 16);
+    remember_found_locked(dev, info.volume_id);     /* by name: no reference (K495) */
     mutex_unlock(&state_lock);
     kfree(c.buffer);
     mutex_unlock(&work_lock);
@@ -1241,22 +1326,17 @@ int vault_lock(bool forget)
         if (err == 0)
             err = crypt_close(v);       /* the key schedules wiped */
     }
-    struct block_device *dev = NULL;
     mutex_lock(&state_lock);
     closing = false;
     if (err == 0) {
         volume = NULL;
         if (forget) {
-            dev = found;
-            found = NULL;
-            memset(found_id, 0, sizeof found_id);
+            forget_found_locked();
             hidden = true;              /* until vault_look_again */
         }
     }
     mutex_unlock(&state_lock);
     mutex_unlock(&work_lock);
-    if (dev != NULL)
-        block_put(dev);
     if (err == 0 && v != NULL) {
         klog_ok("Homes: the encrypted homes are locked: the next login opens them with a "
                 "password");
@@ -1280,7 +1360,6 @@ int vault_test_forget(void)
     mutex_lock(&work_lock);
     mutex_lock(&state_lock);
     struct crypt_volume *v = volume;
-    struct block_device *dev = found;
     hidden = true;                      /* (homes.c chooses without it now) */
     mutex_unlock(&state_lock);
     int err = 0;
@@ -1297,14 +1376,11 @@ int vault_test_forget(void)
     if (err == 0) {
         mutex_lock(&state_lock);
         volume = NULL;
-        found = NULL;
+        forget_found_locked();
         failures = 0;
         forget_all_waits_locked();
         root_has_recovery_key = false;  /* (not known after a restart) */
-        memset(found_id, 0, sizeof found_id);
         mutex_unlock(&state_lock);
-        if (dev != NULL)
-            block_put(dev);
     }
     mutex_lock(&state_lock);
     hidden = false;

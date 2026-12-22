@@ -184,8 +184,10 @@ void vault_shutdown(void);
 int  vault_test_forget(void);
 /* For tests that make encrypted volumes of their own (block/crypt_test.c):
  * while on, vault_scan finds nothing, so no mount in the test makes the
- * vault take the test's disk as the homes and keep a reference to it
- * (K495). Kernel tests only (KASSERTed). */
+ * vault take the test's volume as the homes (which would change what the
+ * logins of the tests after it do). Since K495 the vault keeps no
+ * reference to a disk it found, so this is no longer what lets the
+ * test's disk go. Kernel tests only (KASSERTed). */
 void vault_test_ignore_volumes(bool on);
 /* For tests: vault_setup on a whole disk, with the fewest iterations,
  * moving the FAT32 system disk mounted at `fat` (NULL: /home, as if it

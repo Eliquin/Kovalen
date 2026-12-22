@@ -419,6 +419,19 @@ void exec_policy_load_store(void)
     size_t count = 0;
     err = parsed == NULL ? -ENOMEM : parse_policy(data, size, parsed, &count);
     kfree(data);
+    /* What was read may be an unfinished first save (K426): whole, it
+     * becomes the file; cut short, it is kept aside and there is no
+     * policy, as before that save. (Out of memory says nothing.) */
+    if (err != -ENOMEM) {
+        unsigned number = 0;
+        if (security_store_settle(EXEC_POLICY_FILE, err == 0, &number) == 1 && err != 0) {
+            klog_warn("Security: an unfinished first save of the execution policy was "
+                      "kept aside (%s.unfinished-%u): programs run from /bin only",
+                      EXEC_POLICY_FILE, number);
+            kfree(parsed);
+            return;
+        }
+    }
     if (err == 0) {
         uint64_t flags = spin_lock_irqsave(&policy_lock);
         memcpy(places, parsed, sizeof places);

@@ -755,6 +755,16 @@ void apps_load_store(void)
         }
         kfree(parsed);
         kfree(data);
+        /* An unfinished first save (K426): whole, it becomes the list;
+         * cut short, it is kept aside, and no app was installed yet, as
+         * before that save (the apps' folders are recovered below). */
+        unsigned number = 0;
+        if (err != -ENOMEM && security_store_settle(APPS_LIST_FILE, err == 0, &number) == 1 &&
+            err != 0) {
+            klog_warn("Apps: an unfinished first save of the list was kept aside "
+                      "(%s.unfinished-%u)", APPS_LIST_FILE, number);
+            err = -ENOENT;
+        }
     }
     if (err == -ENOENT) {
         klog_info("Apps: no app installed yet (%s)", apps_dir);

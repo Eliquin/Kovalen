@@ -15,7 +15,8 @@
  *     security log (proc/accounts.h).
  *
  * The request is copied once, and its password wiped in the kernel's copy
- * right after use. Nothing here keeps a lock across accountk's answer.
+ * right after use. Only a delete keeps a lock across accountk's answer:
+ * the session's login gate (session_delete_account, K496).
  */
 #include "session/account_sys.h"
 #include "session/homes.h"
@@ -106,18 +107,15 @@ static int64_t delete_op(const struct account_request *r, uint64_t out_user, uin
     struct account_entry a;
     if (!account_by_name(r->name, &a) || a.uid == UID_NOBODY)
         return -ENOENT;
-    char current[ACCOUNT_NAME_MAX];
-    if (session_user(current, sizeof current, NULL) && strcmp(current, r->name) == 0)
-        return -EBUSY;
-    int err = account_delete(r->name);
+    /* "Not logged in", the delete and the home under the login gate
+     * (K496): a login can't commit in between. */
+    char kept[FILE_PATH_MAX];
+    int home_error = 0;
+    int err = session_delete_account(r->name, (r->flags & ACCOUNT_DELETE_HOME) != 0, kept,
+                                     sizeof kept, &home_error);
     if (err < 0)
         return err;
-    char kept[FILE_PATH_MAX];
-    kept[0] = '\0';
-    done.home_error = homes_retire(r->name, (r->flags & ACCOUNT_DELETE_HOME) != 0, kept,
-                                   sizeof kept);
-    if (done.home_error > 0)
-        done.home_error = 0;
+    done.home_error = home_error;
     if (done.home_error == 0 && strlen(kept) < sizeof done.kept)
         strlcpy(done.kept, kept, sizeof done.kept);
     if (out_user != 0)

@@ -15,9 +15,15 @@
  *
  * A TICKET is one request, from WM_CHOOSE to its last answer:
  *
- *   ASKED      the portal runs; no answer yet. The program goes: the
- *              portal is stopped (kill). The portal ends without an
- *              answer: the program hears -EPIPE.
+ *   ASKED      the portal runs; no answer yet. A Save's portal sends its
+ *              own port first (WM_PORTAL_PORT, before its window). The
+ *              program goes: a Save's portal is told to drop the save
+ *              (WM_EV_PORTAL_FINISH, commit 0, waiting on its port) and
+ *              its window is asked to close, so a temporary file the
+ *              person's Save just made is removed by the portal itself
+ *              (K485); any other portal has made no file and is stopped
+ *              (kill). The portal ends without an answer: the program
+ *              hears -EPIPE.
  *   SAVING     a Save was answered with the temporary file; the program
  *              writes it. The program goes: the portal is told to throw
  *              it away (WM_EV_PORTAL_FINISH, commit 0).
@@ -80,6 +86,8 @@ struct ticket {
     bool     ended;                     /* the portal process has ended    */
     uint64_t ended_at;                  /* ... since (desktop.now)         */
     int      finish_port;               /* a Save's: SEND, or -1           */
+    bool     told;                      /* a finish (keep or drop) went to
+                                           the portal                      */
     char     path[FILE_PATH_MAX];       /* the answer's, in pieces         */
     uint32_t path_got;
     bool     placed;                    /* its window was put over the app's */
@@ -88,7 +96,10 @@ struct ticket {
 };
 
 /* A portal owes nothing more after T_DONE; one still running this long
- * after is stopped, so a stuck one can't hold a slot for ever. */
+ * after is stopped, so a stuck one can't hold a slot for ever. A Save's
+ * portal that was told to drop its save removes the temporary file and
+ * ends well before; only one that is stuck can leave it behind, named as
+ * a safe save's leftover (lib/safesave.c). */
 #define DONE_GRACE_MS   10000
 /* A portal that ended sent its last messages before it did, but they may
  * still wait in our queue behind other programs' (a pass reads
@@ -240,8 +251,10 @@ static bool send_finish(struct ticket *t, bool commit)
      * for long. One message, so a short retry is enough. */
     for (int tries = 0; tries < 50; tries++) {
         int err = port_send(t->finish_port, &m, sizeof m, NO_HANDLE, 0);
-        if (err == 0)
+        if (err == 0) {
+            t->told = true;
             return true;
+        }
         if (err != -EAGAIN)
             return false;
         sleep_ms(2);
@@ -421,11 +434,22 @@ void portal_save_finish(struct client *c, const void *data, size_t size)
         return;
     }
     if (!send_finish(t, m->commit == 1)) {
+        /* The portal can't be told: the program hears -EPIPE, and a drop
+         * is tried again while the portal runs (portal_reap), so its
+         * temporary file still goes (K485). */
         answer_saved(c->pid, m->request, -EPIPE);
         ticket_done(t);
         return;
     }
     t->state = T_FINISHING;
+}
+
+/* Ask every window of a portal to close, as if the person clicked X. */
+static void close_portal_windows(int64_t portal_pid)
+{
+    for (int k = 0; k < stack_count; k++)
+        if (stack[k]->client != NULL && stack[k]->client->pid == portal_pid)
+            window_request_close(stack[k]);
 }
 
 /* The program went: nothing of its requests may be left behind. */
@@ -437,10 +461,24 @@ void portal_client_gone(int64_t pid)
             continue;
         if (t->state == T_ASKED && t->mode == WM_CHOOSE_ROOT)
             root_quiet_note(t->program);    /* quitting doesn't skip the wait */
-        if (t->state == T_ASKED && !t->ended)
-            (void)kill(t->portal_pid);  /* no file was made yet */
-        else if (t->state == T_SAVING)
+        if (t->state == T_ASKED && !t->ended) {
+            if (t->finish_port >= 0) {
+                /* A Save's portal (K485): the person may have just
+                 * pressed Save, so a temporary file may exist. Killing
+                 * would leave it; the portal drops it itself instead -
+                 * the drop waits on its port for when the chooser ends,
+                 * and the chooser is asked to close. */
+                (void)send_finish(t, false);    /* else portal_reap retries */
+                close_portal_windows(t->portal_pid);
+            } else {
+                /* No file can exist: an Open or a Folder makes none, and
+                 * a Save's portal sends its port before its window, so
+                 * the person can't have pressed Save yet. */
+                (void)kill(t->portal_pid);
+            }
+        } else if (t->state == T_SAVING) {
             (void)send_finish(t, false);    /* its temporary file goes */
+        }
         t->app_pid = 0;
         ticket_done(t);
     }
@@ -525,8 +563,8 @@ bool portal_message(int64_t pid, const void *data, size_t size, int handle)
         uint32_t rights = t->mode == WM_CHOOSE_SAVE ? RIGHT_WRITE : RIGHT_READ;
         if (t->app_pid == 0 || client_of(t->app_pid) == NULL) {
             /* The program went meanwhile. */
-            if (status == 0 && t->mode == WM_CHOOSE_SAVE)
-                (void)send_finish(t, false);
+            if (status == 0 && t->mode == WM_CHOOSE_SAVE && !t->told)
+                (void)send_finish(t, false);    /* else portal_reap retries */
             ticket_done(t);
             break;
         }
@@ -605,6 +643,13 @@ void portal_reap(void)
             int code;
             int64_t got = wait_child_no_hang(t->portal_pid, &code);
             if (got == -EAGAIN) {
+                /* A Save whose program is done with it but whose portal
+                 * wasn't told so (a send that failed): tell it now, so it
+                 * removes the temporary file rather than being stopped
+                 * with it (K485). */
+                if (t->state == T_DONE && t->mode == WM_CHOOSE_SAVE && t->finish_port >= 0 &&
+                    !t->told)
+                    (void)send_finish(t, false);
                 if (t->state == T_DONE && desktop.now - t->done_at > DONE_GRACE_MS)
                     (void)kill(t->portal_pid);  /* reaped next time */
                 continue;               /* still running */

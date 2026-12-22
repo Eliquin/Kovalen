@@ -31,4 +31,5 @@ KTEST(errno_every_code_is_named_and_explained)
     KCHECK_STR_EQ(error_explain(0), "It worked.");
     KCHECK(strstr(error_explain(-EACCES), "grants") != NULL);   /* agents are told */
     KCHECK(strstr(error_explain(EUNTRUSTED), "security allow") != NULL);
+    KCHECK(strstr(error_explain(ENOTREADY), "random generator") != NULL);   /* K470 */
 }

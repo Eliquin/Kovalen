@@ -321,10 +321,12 @@ struct wm_set_size {
  *   program                        desktop                    /bin/portalk
  *   WM_CHOOSE_PATH x 0-2 -->   collects the start path
  *   WM_CHOOSE ------------->   checks it; starts a portal  ->  (its argv)
- *                              for this request alone          the chooser
- *                              (as the person)                 window, with
+ *                              for this request alone
+ *                              <------ WM_PORTAL_PORT (Save: its own port,
+ *                                      before the window; K485)
+ *                              (as the person)                 the chooser
+ *                                                              window, with
  *                                                              the system mark
- *                              <------ WM_PORTAL_PORT (Save: its own port)
  *                              <------ WM_PORTAL_PATH x 1-2, WM_PORTAL_ANSWER
  *   <- WM_EV_CHOSEN_PATH x 1-2, WM_EV_CHOSEN (attach: the file)
  *   Save only - the program writes the file, then:
