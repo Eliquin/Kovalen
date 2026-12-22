@@ -1067,6 +1067,33 @@ The toolkit comes **before** the Rust step of the platform (owner,
 December 2026). Rust and C# bindings follow their platform steps. A
 Kovalen IDE (section 6c) is a later project on top of TK8.
 
+## 11a. TK8d: the options for a shared kui (for the owner to choose)
+
+Today every kui app carries its own copy: in Contacts' program (500 KB
+of code) about 275 KB is kui and 146 KB the drawing library and fonts.
+A fix to kui reaches an app only when the app is built again. The
+kernel refuses any program that asks for a dynamic linker
+(`src/proc/elf.c`: PT_INTERP and PT_DYNAMIC), so a shared kui needs one
+of these. Nothing is built until the owner chooses.
+
+| | **A. Static at 1.0** | **B. A user-space loader** | **C. A shared kui page set** |
+|---|---|---|---|
+| How | as now: each app links kui | the kernel starts `/lib/kovalen-ld` (and only it) for a program that names it; the loader maps `/lib/libkui.so` from the system image, relocates, seals | the kernel maps one signed, read-only, position-independent kui blob from the system image into a kui app (asked for by an ELF note), at a random address; apps call it through a versioned table |
+| New kernel code | none | small: accept exactly one interpreter path; `mprotect` that never allows W+X and never X after W | small: map one blob, fill one table pointer; no relocation in the kernel |
+| W^X | as now | the loader writes relocations, then makes them read-only before the app runs (RELRO); needs care | the blob is never writable |
+| The app hash rule | covers all the app's code | covers the app's files; the library is the system's (like /bin), checked as part of the signed image | the same as B |
+| A kui fix reaches apps | after each app is rebuilt | at the next boot with the new image | the same as B |
+| Memory | each app its own copy | one copy | one copy |
+| General shared libraries later (C#, Rust, others) | no | yes: this is the general mechanism | no: kui only (others would each need their own) |
+| Risk | none new | a loader is a classic attack target; the most work | narrow, but special-purpose |
+
+**Recommendation: A now, B later.** Keep kui static at 1.0: the API is
+already frozen-safe for that (every struct has a `size`, additions only),
+apps stay self-contained, and no new kernel surface comes in just
+before the Legion checks. Build B as its own step when a second shared
+library is wanted too (C#'s runtime, TK10, will want one), with its own
+security review; C is smaller but solves only kui.
+
 ## 12. The owner's answers (December 2026)
 
 1. **Name**: Kovalen UI; `kui` in code.
