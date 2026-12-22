@@ -1142,6 +1142,26 @@ build/host/kui_alloc_test: tests/host/kui_alloc_test.c $(filter-out tests/host/k
 	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
 	    tests/host/kui_alloc_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
 	    -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc -lm -pthread -o $@
+# ... and its benchmarks (tests/host/kui_bench.c, the scenes in
+# user/programs/kui_bench.h; docs/BENCHMARKS.md "kui"): -O2, no
+# sanitizers. `make kui-bench` writes build/bench/kui-NAME/boot-N.txt
+# (BENCH_BOOTS runs, default 3) for tools/bench_compare.py; the host
+# checks run it once with --selftest (tiny rounds, every result there).
+KUI_BENCH_SOURCES := tests/host/kui_bench.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES))
+build/host/kui_bench: $(KUI_BENCH_SOURCES) $(wildcard user/kui/*.h) user/programs/kui_bench.h \
+                      user/programs/kuitest_sample.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(KUI_BENCH_SOURCES) -lm -pthread -o $@
+KUI_BENCH_NAME = kui-$(if $(BENCH_NAME),$(BENCH_NAME),$(shell git rev-parse --short HEAD))
+.PHONY: kui-bench
+kui-bench: build/host/kui_bench $(FONTS)
+	@mkdir -p build/bench/$(KUI_BENCH_NAME)
+	@for n in $(shell seq 1 $(if $(BENCH_BOOTS),$(BENCH_BOOTS),3)); do \
+	    build/host/kui_bench res/fonts/fonts.kfp > build/bench/$(KUI_BENCH_NAME)/boot-$$n.txt || exit 1; \
+	done
+	@echo "kui-bench: build/bench/$(KUI_BENCH_NAME)"
 # The catalogue's documentation, written again from user/kui/catalog.c.
 .PHONY: kui-catalog-doc
 kui-catalog-doc: build/host/kui_layout_test
@@ -1149,7 +1169,7 @@ kui-catalog-doc: build/host/kui_layout_test
 	@echo "  GEN  docs/KUI_CATALOG.md"
 .PHONY: kui-host-test
 kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test \
-               build/host/kui_alloc_test $(FONTS)
+               build/host/kui_alloc_test build/host/kui_bench $(FONTS)
 	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
 	@printf '==> host check: '; build/host/kui_layout_test res/fonts/fonts.kfp \
 	    res/themes/dark.theme docs/KUI_CATALOG.md
@@ -1158,6 +1178,7 @@ kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layou
 	    res/themes/dark.theme res/themes/light.theme --out build/golden
 	@python3 tools/golden_png.py build/golden >/dev/null
 	@printf '==> host check: '; build/host/kui_alloc_test res/fonts/fonts.kfp res/themes/dark.theme
+	@printf '==> host check: '; build/host/kui_bench res/fonts/fonts.kfp --selftest
 host-tests: kui-host-test
 
 # The QEMU runs put the same archives on their host-made disk

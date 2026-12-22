@@ -1,7 +1,8 @@
 /*
  * kuitest_test.c - runs Kovalen UI's on-Kovalen checks: `kuitest
  * --selftest` (user/programs/kuitest.c), and the two example apps'
- * self-tests (kuicounter, kuitodo: TK3).
+ * self-tests (kuicounter, kuitodo: TK3), and the toolkit's benchmarks
+ * once, quickly (kuibench --selftest: TK8s).
  *
  * kuitest reads the shipped themes from /res/themes, draws the toolkit's
  * sample window in the dark and light themes at 100% and 150% with the
@@ -53,6 +54,17 @@ KTEST(the_toolkit_draws_its_sample_as_on_the_host)
         KCHECK_EQ(RUN("kuitest", "--selftest", "--golden-out", GOLDEN_FOLDER), 0);
     else
         KCHECK_EQ(RUN("kuitest", "--selftest"), 0);
+}
+
+/* TK8s: the toolkit's benchmarks run on Kovalen (tiny rounds here; a
+ * person runs `kuibench` on the Legion for the numbers). */
+KTEST(the_toolkit_benchmarks_run_on_kovalen)
+{
+    const void *image;
+    size_t size;
+    KCHECK(program_find("kuibench", &image, &size));
+    KCHECK_EQ(RUN("kuibench", "--selftest"), 0);
+    KCHECK_EQ(RUN("kuibench", "--no-such-option"), 2);
 }
 
 KTEST(the_toolkit_test_refuses_unknown_arguments)

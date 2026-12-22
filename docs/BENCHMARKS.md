@@ -119,3 +119,56 @@ page allocator and the heap afterwards, as the test runner does.
 | `net.guard` (`KBENCH=net_guard`) | `src/net/fwguard_bench.c` | G7b's scan and flood guard and the per-app byte counts, on an unregistered adapter: a UDP datagram to a closed port from one source and from a new source each time (the table churning: the worst case), a SYN to a firewalled port, a datagram to an allowed port from new sources and from one far over its rate, a 64-byte UDP send through the test tap and 1 KiB through loopback TCP (the sockets an app's after the change); added with the guard: `fwguard_refuses` with nothing blocked and with blocked sources in every set (a miss and a hit), the cap check without and under a cap. `bench_ab.sh` 5 boots a side (minimums of the medians' range): a new packet's path 1.2-2.5 -> 2.2-5.2 us (closed ports +1.1 us, allowed port +2.7 us with the table full), most of it ONE clock reading - on QEMU an emulated HPET access (K81); the Legion's clock is the TSC. `refuses` 23 ns with nothing blocked, 90 ns for a source not blocked, 520 ns for a blocked one (its clock reading); cap check 31 ns without a cap. Sends and loopback: same within the noise. A/A of the old kernel: every result the same (loopback TCP's spread up to 20 %) |
 | `session.tree` (`KBENCH=session_tree`) | `src/session/tree_bench.c` | G8: a folder of 100, 1,000 and 5,000 empty files deleted whole (`homes_delete_tree`, the shared `fs/tree.c`) on a FAT32 and an ext4 volume on a 256 MiB RAM disk and on the RAM file system (the logout's /tmp), time per file; `homes_holders()` (the logout and `homes release` naming the programs with files open) with 0, 16 and 64 sleeping programs (latency); the installed apps' lock while a 16 MiB app is installed, as another thread sees it (`apps_available` again and again: latency, the longest wait and the install's time as values). About 80 s a boot. `bench_ab.sh` 5 boots a side (median of medians): ext4 per file 1,000 416 -> 281 us, 5,000 847 -> 356 us (the batches: before, every name read the folder from its start); FAT32 5,000 1.14 -> 1.10 ms, the same (its driver found each name by reading the folder from its start; K431 since: `bench_ab.sh` 3 boots a side, best boot, FAT32 per file 1,000 329 -> 167 us, 5,000 1.29 ms -> 254 us, 100 the same; ext4 the same; ramfs 1,000 71 -> 83 us "worse", not touched by the change: noise); RAM file system the same (67-72 us); holders the same (64 programs: p50 ~200 us, max a few ms - no split needed); the longest wait for the apps' lock during the install 264 ms -> 2.8 ms (the hash now runs without it), p50 0.7 us both. The A/A spread on this host (a 1-boot run against the 5 before): up to 40 % on the medians, far more on p99s |
 | `security.store` (`KBENCH=security_store`) | `src/security/store_bench.c` | G8: a store file of 256 bytes and of 8 KiB saved whole on a FAT32 RAM disk (no securityk in a test boot: the kernel's own write, the path G8 made power-cut safe); `account_check_password` end to end, right and wrong (the request to accountk and back, 2 PBKDF2 rounds in a test boot); `apps check` of an app of 100 files of 4 KiB (every file hashed: what one `SECURITY_APP_CHECK` costs, the work G8's per-account budget bounds). `bench_ab.sh` 5 boots a side (medians): `replace_256` 463k -> 355k ns, better (`vfs_save_atomic`: one replace and one sync, where the old code deleted, renamed and synced), `replace_8k` 489k -> 412k (same within the noise), `account_check` 1.05M -> 1.20M and `account_check_wrong` 4.41M -> 4.67M (same: the ranges overlap), `app_check_100_files` 15.6M -> 15.2M (same). A/A of the old kernel: every result the same, at most 9.7 % apart |
+
+## The toolkit (kui)
+
+Kovalen UI (`user/kui`) is user space, so its benchmarks are a program,
+not a kernel suite (TK8s, December 2026). The scenes are in
+`user/programs/kui_bench.h`, shared by two runners:
+
+```bash
+make kui-bench BENCH_NAME=before         # the build machine: 3 runs, -O2, no sanitizers
+# ... change the toolkit ...
+make kui-bench BENCH_NAME=after
+tools/bench_compare.py build/bench/kui-before build/bench/kui-after
+```
+
+and `kuibench` on Kovalen (on the stick; about 30 s), whose KBENCH lines
+a person copies from the Legion for the numbers that matter there. The
+host checks run the host one with `--selftest` (tiny rounds, every result
+measured) and the kernel test `the_toolkit_benchmarks_run_on_kovalen`
+runs `kuibench --selftest`.
+
+Each result is a time per operation at 100 % and 200 % scale (`_100`,
+`_200`):
+
+| Result | What |
+|---|---|
+| `kui.frame/sample_S` | describing, laying out and diffing the sample window (`kuitest_sample.h`, 640x400 points) when nothing changed |
+| `kui.frame/texts_2000_S` | the same for 2,000 text elements in 40 rows (a big tree) |
+| `kui.frame/list_10000_S` | a list of 10,000 items in a 400x600 window: only the items in sight are described |
+| `kui.frame/text_heavy_S` | 100 wrapped paragraphs and a 16 KiB text area |
+| `kui.repaint/one_label_S` | the counter changes: the frame, then painting only the damage (an app at rest that updates one thing) |
+| `kui.paint/sample_S` | painting the sample window whole |
+| `kui.paint/text_heavy_S` | painting the text-heavy view whole |
+| `kui.paint/custom_image_S` | 64 program painters' rectangles and 16 images scaled to 48 points |
+
+First numbers (build machine, TK8s, 22 December 2026, fastest round,
+3 runs; an A/A pair of runs on the shared host differed by up to 18 %):
+frame sample 13 us (100 %) / 15 us (200 %); 2,000 texts 580 us (about
+290 ns an element); the 10,000-item list 12 us (as cheap as a short
+one); text-heavy frame 230 us; one label repainted 39-46 us (100 %) and
+118 us (200 %), against 205 us and 880 us for the whole sample window;
+text-heavy painted 435 us / 1.0-1.2 ms; painters and images 215 us /
+0.74-0.90 ms. Where the time goes (callgrind over the self-test): almost
+all of it is painting in `user/gfx` - filling spans of rounded shapes
+19 %, drawing text 27 %, scaling images 14 % - and kui's own work is
+small (`kui__look` 4.6 %, layout 1.8 %, building the tree 1.3 %). The
+toolkit's cost per frame is in drawing, and painting only the damage
+keeps it to a fraction of a whole repaint.
+
+TK8s before and after (the toolkit at a8cc2fd against K522-K525, the same
+benchmark built on each, 5 runs a side alternated): 14 results the same,
+2 "better" by 5-11 % in painting, which the fixes don't touch (the host's
+noise); the password wipe and the bounded post loop cost nothing that
+shows.
