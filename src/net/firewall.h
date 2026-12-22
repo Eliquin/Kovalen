@@ -53,6 +53,13 @@
  *             root's allow rules about it ("agent NAME") and then its own
  *             network grants; nothing else - with rules or none, strict
  *             or not.
+ *             A change ends what it now refuses: a new block rule ends
+ *             the TCP connections it blocks; an app's list changing (an
+ *             allow rule about it added - its first makes a list -,
+ *             removed or ended) ends that app's TCP connections started
+ *             here that the list as it is now refuses (K420), judged as
+ *             at connect. Loopback, agents' connections and connected
+ *             UDP sockets are left to the next check.
  * "Matches" means: the rule holds in the profile now, has not ended, and
  * its protocol, ports, peer and subject fit (a rule about an app matches
  * only that app's socket - for what comes in, the listening socket's).

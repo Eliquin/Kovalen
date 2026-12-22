@@ -211,6 +211,9 @@ struct tcp_conn {
     struct list_node child_node;
 };
 
+#define SOCK_OUT_PROGRAM    1
+#define SOCK_OUT_AGENT      2
+
 struct sock {
     struct kobject   object;            /* first: a handle's object         */
     struct list_node node;              /* in the socket table              */
@@ -245,6 +248,13 @@ struct sock {
     /* Connections or datagrams from the network the firewall kept from
      * this socket (a listener on a port nobody allowed): SOCKET_OPT_FIREWALL. */
     uint32_t firewall_drops;
+    /* K420: a TCP connection this machine started (sock_connect), and for
+     * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
+     * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
+     * root's rules about it and its grants). 0: not started here (a
+     * listener's child). When an app's outgoing list changes, the
+     * firewall ends its connections the new list refuses. */
+    uint8_t  out_by;
     /* Whose it is, for the connection log (netlog.h; G7). */
     struct netlog_tag log;
     struct tcp_conn tcp;

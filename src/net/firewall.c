@@ -1284,6 +1284,54 @@ static size_t end_blocked_connections(const struct net_fw_rule2 *r)
     return n;
 }
 
+/* Is `r` part of an app's outgoing list (an allow rule out/both about
+ * an app)? Adding, removing or ending one changes the list (K420). */
+static bool in_app_list(const struct net_fw_rule2 *r)
+{
+    return r->action == NET_FW_ALLOW && r->subject_kind == NET_FW_SUBJECT_APP &&
+           (r->direction == NET_FW_OUT || r->direction == NET_FW_BOTH);
+}
+
+/* K420: app `app`'s outgoing list just changed - an allow rule about it
+ * added (its first makes a list where everything was allowed), removed
+ * or ended. End its TCP connections started here that the list as it is
+ * now refuses, as a new block rule ends what it blocks
+ * (end_blocked_connections): a list means now, not from the next
+ * connect. Judged as at connect (decide_out_locked, the profile now);
+ * loopback is left alone, and so are an agent's connections (its own
+ * rules and grants decide them, and the socket can't name the agent:
+ * as for block rules) and UDP (a connected UDP socket's datagrams are
+ * checked against block rules only: PLAN.md K420). Takes inet_lock, and
+ * fw_lock (a leaf) for each decision; fw_lock not held. */
+static size_t end_unlisted_connections(const char *app)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    list_for_each_safe(node, &sock_table) {
+        struct sock *s = list_entry(node, struct sock, node);
+        if (s->type != SOCKET_STREAM || s->out_by != SOCK_OUT_PROGRAM ||
+            s->tcp.state == SOCKET_STATE_CLOSED || s->tcp.state == SOCKET_STATE_LISTEN ||
+            s->tcp.state == SOCKET_STATE_TIME_WAIT || s->remote_address == 0 ||
+            ip_is_local(s->remote_address) || strcmp(s->log.app, app) != 0)
+            continue;
+        uint64_t now = firewall_now();
+        uint64_t fw_flags = spin_lock_irqsave(&fw_lock);
+        int rule;
+        enum out_reason why = decide_out_locked(NET_FW_PROTO_TCP, s->remote_address,
+                                                s->remote_port, app, NULL, true,
+                                                profile_locked(), now, &rule);
+        spin_unlock_irqrestore(&fw_lock, fw_flags);
+        if (why == OUT_ALLOWED || why == OUT_NO_RULES || why == OUT_SYSTEM)
+            continue;
+        kobject_get(&s->object);
+        tcp_abort(s, -EACCES);
+        kobject_put(&s->object);
+        n++;
+    }
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return n;
+}
+
 int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
 {
     struct net_fw_rule2 r = *in;
@@ -1327,6 +1375,8 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
     if (result > 0 && r.expires_ms != 0)
         netdev_stack_timer(to_uptime(r.expires_ms));
     size_t ended_now = result > 0 ? end_blocked_connections(&r) : 0;
+    if (result > 0 && in_app_list(&r))
+        ended_now += end_unlisted_connections(r.subject);
     /* Temporary rules are the kernel tests' own: not worth the log. */
     if (persist) {
         struct who w;
@@ -1335,7 +1385,10 @@ int64_t firewall_rule_add(const struct net_fw_rule2 *in, bool persist)
         net_fw_rule2_format(&r, text, sizeof text);
         if (result > 0) {
             klog_info("Firewall: %s added rule #%u: %s%s", w.text, r.id, text,
-                      ended_now > 0 ? " (connections it blocks were ended)" : "");
+                      ended_now > 0 ? (in_app_list(&r)
+                                       ? " (the app's connections its list now refuses were "
+                                         "ended)"
+                                       : " (connections it blocks were ended)") : "");
             audit_change(&w, "rule-add #%u ok: %s", r.id, text);
             if (saved)
                 wake_thread();
@@ -1371,12 +1424,16 @@ int firewall_rule_remove(uint32_t id)
         }
     }
     spin_unlock_irqrestore(&fw_lock, flags);
+    size_t ended_now = err == 0 && in_app_list(&gone) ? end_unlisted_connections(gone.subject)
+                                                      : 0;
     if (err == 0 && !(gone.flags & NET_FW_RULE_TEMPORARY)) {
         struct who w;
         who_is_calling(&w);
         char text[NET_FW_RULE2_TEXT_MAX];
         net_fw_rule2_format(&gone, text, sizeof text);
-        klog_info("Firewall: %s removed rule #%u: %s", w.text, id, text);
+        klog_info("Firewall: %s removed rule #%u: %s%s", w.text, id, text,
+                  ended_now > 0 ? " (the app's connections its list now refuses were ended)"
+                                : "");
         audit_change(&w, "rule-remove #%u ok: %s", id, text);
         wake_thread();
     }
@@ -1936,6 +1993,12 @@ static uint64_t end_rules(uint64_t now)
             char text[NET_FW_RULE2_TEXT_MAX];
             net_fw_rule2_format(&gone[i], text, sizeof text);
             struct who w = { .uid = 0, .pid = 0, .name = "kernel" };
+            /* K420: a timed allow rule of an app's list ended - so does
+             * what it alone allowed. */
+            size_t cut = in_app_list(&gone[i]) ? end_unlisted_connections(gone[i].subject) : 0;
+            if (cut > 0)
+                klog_info("Firewall: rule #%u's end ended %lu connection(s) of app %s",
+                          gone[i].id, (unsigned long)cut, gone[i].subject);
             if (!(gone[i].flags & NET_FW_RULE_TEMPORARY)) {
                 klog_info("Firewall: rule #%u ended: %s", gone[i].id, text);
                 audit_change(&w, "rule-end #%u: %s", gone[i].id, text);

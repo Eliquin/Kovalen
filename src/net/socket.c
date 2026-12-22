@@ -36,6 +36,7 @@
 #include "net/netaccess.h"
 #include "net/net.h"
 #include "net/firewall.h"
+#include "security/agents.h"
 #include "proc/object.h"
 #include "proc/process.h"
 #include "proc/cred.h"
@@ -695,6 +696,9 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
                                     address, port, true);
     if (refused < 0)
         return refused;
+    /* Who the check was for (K420: an app's list changing later judges
+     * the connection again; an agent's is judged by its own rules). */
+    uint8_t out_by = agent_current() != 0 ? SOCK_OUT_AGENT : SOCK_OUT_PROGRAM;
     /* TCP: the ISN key, from a READY generator - up to a second's wait,
      * once, before the lock (tcp_out.c). Non-blocking sockets wait too:
      * the wait can only come in the first moments after boot, and
@@ -711,6 +715,7 @@ int sock_connect(struct sock *s, uint32_t address, uint16_t port)
     } else if (s->type == SOCKET_DATAGRAM) {
         err = connect_udp(s, address, port);
     } else if ((err = connect_tcp_start(s, address, port)) == 0) {
+        s->out_by = out_by;
         if (s->nonblock) {
             err = -EINPROGRESS;
         } else {
