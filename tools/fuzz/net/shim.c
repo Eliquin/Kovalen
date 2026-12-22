@@ -249,6 +249,8 @@ int vfs_read_whole(const char *path, size_t max, void **data, size_t *size)
 }
 struct filesystem *vfs_mounted_at(const char *path) { (void)path; return NULL; }
 bool homes_where(char *out, size_t size) { if (size) out[0] = '\0'; return false; }
+/* The firewall's thread is never started here: nobody is told of mounts. */
+int block_add_change_hook(void (*hook)(void)) { (void)hook; return 0; }
 
 /* ------------------------------------------------------- the adapter -- */
 
