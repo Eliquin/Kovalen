@@ -24,68 +24,6 @@
 #define MAX_SHOWN     20u                /* bad words printed one by one   */
 #define MIB_PAGES     256u
 
-static const char *const names[MEMTEST_PATTERNS] = {
-    "own address", "checkerboard", "checkerboard inverted", "walking ones", "random",
-};
-
-const char *memtest_pattern_name(enum memtest_pattern pattern)
-{
-    return (unsigned)pattern < MEMTEST_PATTERNS ? names[pattern] : "?";
-}
-
-/* A 64-bit mix (splitmix64's finaliser): a different value for every
- * address, the same one when it is checked. */
-static uint64_t mix(uint64_t x)
-{
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
-uint64_t memtest_value(enum memtest_pattern pattern, uint64_t phys, uint64_t seed)
-{
-    switch (pattern) {
-    case MEMTEST_OWN_ADDRESS:      return phys;
-    case MEMTEST_CHECKER:          return (phys >> 3) & 1 ? 0xAAAAAAAAAAAAAAAAull
-                                                          : 0x5555555555555555ull;
-    case MEMTEST_CHECKER_INVERTED: return (phys >> 3) & 1 ? 0x5555555555555555ull
-                                                          : 0xAAAAAAAAAAAAAAAAull;
-    case MEMTEST_WALKING_ONES:     return 1ull << ((phys >> 3) & 63);
-    case MEMTEST_RANDOM:           return mix(phys ^ seed);
-    default:                       return 0;
-    }
-}
-
-void memtest_fill(uint64_t *p, size_t bytes, uint64_t phys,
-                  enum memtest_pattern pattern, uint64_t seed)
-{
-    volatile uint64_t *w = p;
-    for (size_t i = 0; i < bytes / 8; i++)
-        w[i] = memtest_value(pattern, phys + i * 8, seed);
-}
-
-uint64_t memtest_check(const uint64_t *p, size_t bytes, uint64_t phys,
-                       enum memtest_pattern pattern, uint64_t seed,
-                       uint64_t *bad_phys, uint64_t *expected, uint64_t *actual)
-{
-    const volatile uint64_t *w = p;
-    uint64_t wrong = 0;
-    for (size_t i = 0; i < bytes / 8; i++) {
-        uint64_t want = memtest_value(pattern, phys + i * 8, seed);
-        uint64_t got = w[i];
-        if (got != want) {
-            if (wrong == 0) {
-                *bad_phys = phys + i * 8;
-                *expected = want;
-                *actual = got;
-            }
-            wrong++;
-        }
-    }
-    return wrong;
-}
-
 /* ------------------------------------------------------------ command -- */
 
 struct chunk {
@@ -181,11 +119,11 @@ int64_t memtest_run(const char *args)
     uint64_t started = timer_uptime_ms();
     uint64_t wrong = 0, shown = 0;
     bool stopped = false;
-    uint64_t seed = mix(timer_uptime_ns());
+    uint64_t seed = memtest_mix(timer_uptime_ns());
     for (uint64_t pass = 1; pass <= passes && !stopped; pass++) {
         for (int pattern = 0; pattern < MEMTEST_PATTERNS && !stopped; pattern++) {
             kprintf("  pass %lu/%lu: %-22s", (unsigned long)pass, (unsigned long)passes,
-                    names[pattern]);
+                    memtest_pattern_name(pattern));
             for (uint32_t i = 0; i < used && !stopped; i++) {
                 memtest_fill(phys_to_virt(chunks[i].phys), chunks[i].pages * 4096ull,
                              chunks[i].phys, pattern, seed);
@@ -223,7 +161,7 @@ int64_t memtest_run(const char *args)
                 kprintf(" ok\n");
             else
                 kprintf("    %lu wrong word%s\n", (unsigned long)found, found == 1 ? "" : "s");
-            seed = mix(seed);
+            seed = memtest_mix(seed);
         }
     }
     give_back(chunks, used);

@@ -43,6 +43,13 @@
  *       reads these to give each service the lines its processes wrote
  *       (INIT_MSG_LOG, abi/init.h): `group` is the writer's service group
  *       (abi/process.h).
+ *
+ *   LOG_PREVIOUS_PATH (char *out, size_t size) -> 0
+ *       Root only (-EPERM; an agent: -EACCES). Where the boot before's
+ *       kernel log is kept on the system disk (fs/logkeep.h), for `log
+ *       previous` and `crashes previous` (G8d stage 4). -ENOENT: no
+ *       system disk, so no such log; -ERANGE: `size` is too small
+ *       (LOG_PATH_MAX is always enough).
  */
 #ifndef ABI_LOG_H
 #define ABI_LOG_H
@@ -52,6 +59,7 @@
 /* SYS_LOG operations. */
 #define LOG_WRITE           1u
 #define LOG_READ            2u
+#define LOG_PREVIOUS_PATH   3u
 
 /* Levels. */
 #define LOG_INFO            0u      /* worth knowing, nothing wrong        */
@@ -62,6 +70,7 @@
 #define LOG_BURST           20u     /* lines at once...                     */
 #define LOG_REFILL_MS       250u    /* ...then one per this long (4 a second) */
 #define LOG_RECORDS_KEPT    64u     /* for LOG_READ                        */
+#define LOG_PATH_MAX        256u    /* LOG_PREVIOUS_PATH's longest answer   */
 
 struct log_record {
     uint64_t sequence;              /* 1, 2, 3, ... over the whole boot    */

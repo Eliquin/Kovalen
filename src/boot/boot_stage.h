@@ -37,8 +37,11 @@
  * (boot_stage_run_workers). A disk or network controller that never
  * answers then costs the boot that deadline, not the boot, and not the
  * other controllers: they start next to it, and what they found is kept.
- * The stage is recorded as "did not finish" naming the worker, a warning
- * says so, and the boot goes on. The worker is left to finish, or not,
+ * Their deadlines count from the stage's start, so its waits end by the
+ * stage's deadline. The stage is recorded as "did not finish" naming the
+ * worker, a warning says so, and the boot goes on. Such a stage stopped
+ * at its deadline; it is logged "over its deadline" only if its own work
+ * before the waits already took longer (boot_stage_ended_late). The worker is left to finish, or not,
  * on its own; if it does, that is recorded too ("finished late") and
  * what it started is kept. If it finishes after the DMA lockdown
  * (security stage), its device has been blocked already: the safe side -
@@ -162,7 +165,7 @@ struct boot_stage_work {
 
 /* A contained stage (the current one, once per boot): run each of the
  * `count` works in a worker thread of its own, all at once, and wait for
- * each until its deadline (counted from their common start). Returns how
+ * each until its deadline (counted from the stage's start). Returns how
  * many finished in time; `finished[i]` (if not NULL) says which. One that
  * did not finish is ABANDONED: the stage is recorded as failed ("did not
  * finish", naming it), and its worker goes on alone - so its argument
@@ -205,6 +208,7 @@ struct boot_stage_record {
     uint64_t start_ms;                  /* uptime at its start, once the timer ran */
     bool failed, late, overdue_reported, logged;
     bool abandoned;                     /* contained: a worker was left running */
+    uint64_t waits_tsc;                 /* contained: its waits began (0: none) */
     bool recovered;                     /* hung, and the hang answer acted on it */
     char problem[96];
 };
@@ -252,6 +256,25 @@ bool boot_stage_overdue(enum boot_stage stage, uint64_t start_ms, uint64_t now_m
  * grace at `now_ms` (hung)? */
 bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms);
 
+/* Did a stage that took `took_ms` end over its deadline? A contained
+ * stage whose waits were cut at the deadline (`waits_cut`: a worker was
+ * abandoned) stopped there by design and is judged by its own work before
+ * the waits, `before_waits_ms`, only (K448). */
+bool boot_stage_ended_late(enum boot_stage stage, uint64_t took_ms, bool waits_cut,
+                           uint64_t before_waits_ms);
+
+/* The log line for a stage's problem, with its class's answer said once:
+ * "Boot stage: network had a problem - <problem>. The boot goes on (an
+ * optional stage)". Returns what ksnprintf returns (empty for no stage). */
+size_t boot_stage_problem_line(enum boot_stage stage, const char *problem, char *out,
+                               size_t size);
+
+/* A contained stage's problem when workers were left behind: what
+ * happened only, "did not finish within its deadline of <ms> ms (<names>)";
+ * the answer (the boot goes on) is boot_stage_problem_line's. */
+void boot_stage_left_behind_problem(uint32_t longest_ms, const char *names, char *out,
+                                    size_t size);
+
 /* The stage `option` names in a bootstage.<what>=<option> word of
  * `cmdline`, or BOOT_STAGES. */
 enum boot_stage boot_stage_from_option(const char *cmdline, const char *what);
@@ -274,6 +297,12 @@ struct boot_stage_contained {
     struct boot_stage_worker_record record;     /* under the stages' lock */
 };
 size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count);
+
+/* The same, each deadline counted from `start_ms` (uptime) instead of
+ * now: boot_stage_run_workers passes the stage's start. A start whose
+ * deadline is already past waits not at all (only a finished run counts). */
+size_t boot_stage_contain_from(struct boot_stage_contained *runs, size_t count,
+                               uint64_t start_ms);
 
 /* One run: the same, named `name`, with `deadline_ms`; true if it
  * finished in time. */

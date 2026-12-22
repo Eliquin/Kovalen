@@ -33,6 +33,7 @@
 #include "fs/storage.h"
 #include "fs/fat.h"
 #include "fs/ext4.h"
+#include "fs/exfat.h"
 #include "fs/vfs.h"
 #include "block/block.h"
 #include "block/ptable.h"
@@ -634,7 +635,7 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
         return refuse(reply, reply_size, -EPERM, "Only root can change disks.");
     const uint32_t known = DISK_REQ_FORMAT | DISK_REQ_MOUNT | DISK_REQ_REPAIR |
                            DISK_REQ_UNMOUNT_FIRST | DISK_REQ_SET_NAME | DISK_REQ_SET_TYPE |
-                           DISK_REQ_SET_LABEL | DISK_REQ_UNMOUNT_BOOT_ONLY;
+                           DISK_REQ_SET_LABEL | DISK_REQ_UNMOUNT_BOOT_ONLY | DISK_REQ_EXT4;
     if (req->op < DISK_OP_NEW_TABLE || req->op > DISK_OP_DISCARD_WRITES ||
         (req->flags & ~known))
         return refuse(reply, reply_size, -EINVAL, "Unknown operation.");
@@ -655,6 +656,8 @@ int diskman_start(const struct disk_request *req, const struct cred *who, uint64
     if (req->op == DISK_OP_MERGE && (req->number == req->number2 || req->number == 0 ||
                                      req->number2 == 0))
         return refuse(reply, reply_size, -EINVAL, "Merging needs two different partitions.");
+    if ((req->flags & DISK_REQ_EXT4) && req->op != DISK_OP_FORMAT)
+        return refuse(reply, reply_size, -EINVAL, "Only a format makes an ext4 volume.");
     if (req->op == DISK_OP_DISCARD_WRITES && strcmp(req->confirm, req->disk) != 0)
         return refuse(reply, reply_size, -EINVAL,
                       "Discarding unwritten data needs the disk's name typed to confirm.");
@@ -764,6 +767,7 @@ struct run {
     size_t               held_count;
     struct ptable       *t;
     bool                 claimed;
+    bool                 remount;   /* CHECK unmounted it: mount it again */
     /* Partitions marked "ejected" (kept unmounted) before a rescan: the
      * new devices of the same names get the mark back. */
     char                 ejected[DISK_PART_MAX][BLOCK_NAME_MAX];
@@ -1293,11 +1297,17 @@ static int op_format(struct run *r)
     int err = find_target(r, r->rq->number, &e, &dev);
     if (err == 0)
         err = check_expected(r, e, dev);
+    bool ext4 = r->rq->flags & DISK_REQ_EXT4;
     if (err == 0 && !label_ok(r->rq->label)) {
-        say(r, "A FAT32 label has up to 11 letters, digits, spaces or $%%'-_@~`!(){}^#&.");
+        say(r, "A %s label has up to 11 letters, digits, spaces or $%%'-_@~`!(){}^#&.",
+            ext4 ? "volume" : "FAT32");
         err = -EINVAL;
     }
-    if (err == 0 && fat_format_fits(dev->sectors) < 0) {
+    if (err == 0 && ext4 && dev->sectors < 4u * 2048u) {
+        say(r, "%s is too small for ext4 (it needs at least 4 MiB).", dev->name);
+        err = -ENOSPC;
+    }
+    if (err == 0 && !ext4 && fat_format_fits(dev->sectors) < 0) {
         say(r, "%s is too small for FAT32 (it needs at least 33 MiB).", dev->name);
         err = -ENOSPC;
     }
@@ -1322,6 +1332,22 @@ static int op_format(struct run *r)
         return err;
     r->progress_low = 0;
     r->progress_high = 1000;
+    if (ext4) {
+        /* ext4_format reports no progress; it is quick (only metadata). */
+        set_phase(r, 0, "Formatting ext4");
+        err = ext4_format(dev, r->rq->label);
+        if (err < 0) {
+            say(r, "Formatting %s failed: %s. What was on it may be partly erased; format it "
+                "again.", name, error_name(err));
+            return err;
+        }
+        say(r, "%s was formatted ext4%s%s%s.", name, r->rq->label[0] ? " as \"" : "",
+            r->rq->label, r->rq->label[0] ? "\"" : "");
+        if (e != NULL && r->t->kind == PT_MBR && e->mbr_type != DISK_MBR_LINUX)
+            say(r, "%s was formatted ext4. Its partition type still says something else; "
+                "change the type to linux for other systems to see it.", name);
+        return 0;
+    }
     struct fat_progress progress = { fat_report, NULL, r };
     err = fat_format_ex(dev, r->rq->label, grow_limit, &progress);
     if (err < 0) {
@@ -1694,18 +1720,69 @@ static int op_merge(struct run *r)
     return 0;
 }
 
+/* What op_check checks: the volume kinds it knows. */
+enum check_kind { CHECK_FAT, CHECK_EXFAT, CHECK_EXT4 };
+
 struct check_call {
+    enum check_kind          kind;
     bool                     repair;
-    struct fat_check_report  report;
+    struct fat_check_report  report;        /* CHECK_FAT                     */
     struct fat_progress      progress;
+    struct exfat_fsck_report exfat;         /* CHECK_EXFAT                   */
+    struct ext4_check_report ext4;          /* CHECK_EXT4                    */
 };
 
 static int check_mounted(struct filesystem *fs, void *argument)
 {
     struct check_call *c = argument;
+    switch (c->kind) {
+    case CHECK_EXFAT:
+        return exfat_fsck(fs, &c->exfat, NULL, NULL);
+    case CHECK_EXT4:
+        return ext4_check(fs, &c->ext4);
+    case CHECK_FAT:
+        break;
+    }
     if (!fat_is_fat(fs))
         return -EINVAL;
     return fat_check_ex(fs, c->repair, &c->report, &c->progress);
+}
+
+/* The outcome of an exFAT or ext4 check in words (FAT32's is in op_check). */
+static void say_checked(struct run *r, const struct check_call *c, const char *name)
+{
+    if (c->kind == CHECK_EXFAT) {
+        const struct exfat_fsck_report *x = &c->exfat;
+        uint32_t problems = exfat_fsck_problems(x);
+        if (c->repair && x->refused[0] != '\0')
+            say(r, "%s: %u problem%s found; not repaired: %s.", name, problems,
+                problems == 1 ? "" : "s", x->refused);
+        else if (c->repair && problems > 0)
+            say(r, "%s: %u problem%s found, %u fix%s made%s.", name, problems,
+                problems == 1 ? "" : "s", x->repaired, x->repaired == 1 ? "" : "es",
+                x->dirty_cleared ? "; the volume is marked clean" : "");
+        else if (problems == 0)
+            say(r, "No problems found on %s: %u folders, %u files%s.", name, x->directories,
+                x->files, x->marked_dirty && !x->dirty_cleared
+                              ? " (marked as not unmounted cleanly)" : "");
+        else
+            say(r, "%s: %u lost clusters, %u broken chains, %u cross-links, %u wrong sizes, "
+                "%u wrong checksums, %u stray entries, %u used but marked free. Repair to "
+                "fix them.", name, x->lost_clusters, x->bad_chains, x->cross_links,
+                x->bad_sizes, x->bad_checksums, x->stray_entries, x->used_but_free);
+        return;
+    }
+    const struct ext4_check_report *e = &c->ext4;
+    if (e->problems == 0)
+        say(r, "No problems found on %s: %u folders, %u files and folders in all%s.", name,
+            e->folders, e->inodes,
+            e->journal_pending ? " (its journal holds changes not yet replayed)" : "");
+    else
+        say(r, "%s: %u problems - %u bad inodes, %u blocks outside it, %u blocks owned twice, "
+            "%u lost blocks, %u used but marked free, %u wrong counts, %u wrong link counts, "
+            "%u bad entries. Kovalen doesn't repair ext4; Linux's e2fsck does.", name,
+            e->problems, e->bad_inodes, e->bad_blocks, e->claimed_twice, e->lost_blocks,
+            e->used_but_free, e->bad_counts, e->bad_links, e->bad_entries);
 }
 
 static int op_check(struct run *r)
@@ -1715,12 +1792,25 @@ static int op_check(struct run *r)
     bool repair = r->rq->flags & DISK_REQ_REPAIR;
     int err = find_target(r, r->rq->number, &e, &dev);
     bool writable;
+    enum check_kind kind = CHECK_FAT;
     if (err == 0)
         err = check_expected(r, e, dev);
-    if (err == 0 && !is_fat(probe_fs(dev, &writable))) {
-        say(r, "%s holds no FAT volume; only FAT32, FAT16 and FAT12 can be checked here.",
-            dev->name);
-        err = -EINVAL;
+    if (err == 0) {
+        uint32_t found = probe_fs(dev, &writable);
+        if (found == DISK_FS_EXFAT) {
+            kind = CHECK_EXFAT;
+        } else if (found == DISK_FS_EXT4) {
+            kind = CHECK_EXT4;
+        } else if (!is_fat(found)) {
+            say(r, "%s holds no FAT, exFAT or ext4 volume; only those can be checked here.",
+                dev->name);
+            err = -EINVAL;
+        }
+    }
+    if (err == 0 && repair && kind == CHECK_EXT4) {
+        say(r, "%s holds ext4: Kovalen checks ext4 volumes but doesn't repair them (Linux's "
+            "e2fsck does). Nothing was changed.", dev->name);
+        err = -ENOSYS;
     }
     if (err == 0 && repair && dev->read_only) {
         say(r, "%s is read-only (%s): it can be checked, not repaired.", dev->name,
@@ -1729,15 +1819,33 @@ static int op_check(struct run *r)
     }
     if (err == 0 && repair)
         err = check_confirmed(r, e, dev, "repair");
+    char path[FILE_PATH_MAX], name[BLOCK_NAME_MAX];
+    bool was_mounted = err == 0 && storage_mount_point(dev, path) == 0;
     if (err == 0 && repair && (r->rq->flags & DISK_REQ_UNMOUNT_FIRST))
         err = clear_the_way(r, dev);
-    char path[FILE_PATH_MAX], name[BLOCK_NAME_MAX];
     bool mounted = err == 0 && storage_mount_point(dev, path) == 0;
+    /* Unmounted for the repair: mounted again once it is done, whatever
+     * the outcome (a refused repair wrote nothing). */
+    r->remount = was_mounted && !mounted;
     struct filesystem *fs = NULL;
     if (err == 0) {
         strlcpy(name, dev->name, sizeof name);
         set_device(r, name);
-        if (!mounted) {
+        if (kind == CHECK_EXFAT && repair && mounted) {
+            /* exFAT is repaired unmounted (exfat_fsck_device). */
+            say(r, "%s is mounted at %s; an exFAT volume is repaired unmounted. Nothing was "
+                "changed.", name, path);
+            err = -EBUSY;
+        } else if (kind == CHECK_EXT4 && !mounted) {
+            /* Opening ext4 replays its journal, which writes: a check
+             * looks at the volume as it is mounted, not behind its back. */
+            say(r, "%s isn't mounted; mount it first, then check it (opening an ext4 volume "
+                "replays its journal). Nothing was changed.", name);
+            err = -ENOENT;
+        } else if (kind == CHECK_EXFAT && !mounted) {
+            /* The disk claimed: nothing mounts it while it is checked. */
+            err = claim(r);
+        } else if (kind == CHECK_FAT && !mounted) {
             /* Privately mounted for the check: the block user it holds
              * keeps everyone else from mounting it meanwhile. */
             err = fat_mount_private(dev, !repair, &fs);
@@ -1756,14 +1864,18 @@ static int op_check(struct run *r)
         say(r, "Out of memory.");
         return -ENOMEM;
     }
+    c->kind = kind;
     c->repair = repair;
     c->progress = (struct fat_progress){ fat_report, fat_cancelled, r };
     r->progress_low = 0;
     r->progress_high = 1000;
-    allow_cancel(r, !repair);
+    /* Only FAT's check reports progress and can stop part way. */
+    allow_cancel(r, !repair && kind == CHECK_FAT);
     set_phase(r, 0, repair ? "Checking and repairing" : "Checking");
     if (mounted) {
         err = vfs_with_filesystem(path, check_mounted, c);
+    } else if (kind == CHECK_EXFAT) {
+        err = exfat_fsck_device(dev, repair, &c->exfat, NULL, NULL);
     } else {
         mutex_lock(&fs->lock);          /* fat_check's rule, private or not */
         err = fat_check_ex(fs, repair, &c->report, &c->progress);
@@ -1781,8 +1893,15 @@ static int op_check(struct run *r)
     } else if (err == -EBUSY) {
         say(r, "%s can't be repaired while files are open on it. Close them, or unmount it, "
             "and try again.", name);
+    } else if (err == -EFBIG) {
+        say(r, "%s is too big to check in memory. Nothing was changed.", name);
     } else if (err < 0) {
         say(r, "Checking %s failed: %s.", name, error_name(err));
+    } else if (kind != CHECK_FAT) {
+        say_checked(r, c, name);
+        /* A repair that was refused changed nothing: say so by the result. */
+        if (kind == CHECK_EXFAT && repair && c->exfat.refused[0] != '\0')
+            err = -ENOSYS;
     } else if (problems == 0) {
         say(r, "No problems found on %s: %u folders, %u files.", name, rep->directories,
             rep->files);
@@ -2058,6 +2177,8 @@ static int worker_main(void *argument)
             if (err == 0 && (job->req.flags & DISK_REQ_MOUNT) &&
                 (job->req.op == DISK_OP_CREATE || job->req.op == DISK_OP_FORMAT) &&
                 job->pub.device[0] != '\0')
+                mount_after(r, job->pub.device);
+            else if (r->remount && job->pub.device[0] != '\0')
                 mount_after(r, job->pub.device);
             if (r->t != NULL)
                 ptable_free(r->t);

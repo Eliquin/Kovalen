@@ -48,13 +48,15 @@ struct boot_memory_region {
 /* Limine gives every file it loads (each program in /bin, each picture in
  * /res) a memory map entry of its own, so this grows with the programs:
  * 128 overflowed at about 55 files; it is twice BOOT_MAX_MODULES. */
-#define BOOT_MAX_MEMORY_REGIONS 512
+#define BOOT_MAX_MEMORY_REGIONS 1024
 #define BOOT_CMDLINE_MAX        256
 /* Files the bootloader may load (the GNUmakefile's make_conf refuses a
  * limine.conf with more). Past it a file is dropped, counted in
  * modules_dropped and reported in the boot log; the boot goes on. 128 was
- * nearly reached by the test ISO with the musl programs (docs/MUSL.md). */
-#define BOOT_MAX_MODULES        256
+ * nearly reached by the test ISO with the musl programs (docs/MUSL.md);
+ * 256 by the shell's commands, one program each in /bin (G8d stage 3,
+ * the owner's choice, 21 December 2026). */
+#define BOOT_MAX_MODULES        512
 #define BOOT_MODULE_NAME_MAX    64
 
 /*
@@ -87,9 +89,9 @@ struct boot_module {
  * host fuzzer (tools/fuzz/boot). */
 
 /* The physical address space: 52 bits is the most x86-64 can address
- * (Intel SDM vol. 3, 4.1.4: MAXPHYADDR is at most 52). Nothing the
- * bootloader or the firmware describes may reach past it - and so no
- * base + length that is kept can overflow. The same as PMM_PHYS_LIMIT. */
+ * (Intel SDM vol. 3, 4.1.4: MAXPHYADDR is at most 52). It is the ceiling
+ * of every limit below, and the limit itself only when the processor
+ * does not say its own (CPUID 0x80000008). The same as PMM_PHYS_LIMIT. */
 #define BOOT_PHYSICAL_LIMIT (1ull << 52)
 #define BOOT_EFI_PAGE       4096ull     /* UEFI's page, whatever ours is   */
 
@@ -97,6 +99,22 @@ struct boot_module {
  * characters (below 0x20, 0x7F), no empty part ("//"), no "." or ".."
  * part, not ending in '/'. One leading '/' is allowed. */
 const char *boot_module_path_problem(const char *path);
+
+/*
+ * The physical address limit every check below is made against (K467):
+ * 2^bits for the processor's MAXPHYADDR (CPUID 0x80000008 EAX[7:0],
+ * cpu_info()->physical_address_bits); BOOT_PHYSICAL_LIMIT when it is 0
+ * (the leaf is missing), below 32 or above 52 (impossible on x86-64, so
+ * not trusted). The Legion's i7-10870H says 39 bits (512 GiB): nothing
+ * real - RAM, a module, firmware code - can lie above it, and an address
+ * there would make the processor fault (a reserved bit in a page table
+ * entry, SDM vol. 3, 4.5).
+ *
+ * Each check takes the limit as `limit`, so they stay pure; 0 or
+ * anything above BOOT_PHYSICAL_LIMIT counts as BOOT_PHYSICAL_LIMIT.
+ * boot_info.c works it out once (boot_info()->physical_limit).
+ */
+uint64_t boot_physical_limit_of(uint32_t bits);
 
 /*
  * Add the bootloader's file `path` ("/boot/bin/hello"), at `physical`,
@@ -110,28 +128,30 @@ bool boot_module_add(struct boot_module *modules, size_t *count, uint64_t *dropp
 
 /* A loaded file at direct-map `address`, `size` bytes: its physical
  * address in *physical and NULL, or why it can't be used (below the
- * direct map, or reaching past BOOT_PHYSICAL_LIMIT). */
+ * direct map, or reaching past `limit`). */
 const char *boot_module_location(uint64_t address, uint64_t size, uint64_t hhdm_offset,
-                                 uint64_t *physical);
+                                 uint64_t limit, uint64_t *physical);
 
 /* A memory map entry, checked once when it is copied: */
 enum boot_region_fix {
     BOOT_REGION_KEPT,           /* as it was                              */
-    BOOT_REGION_CLAMPED,        /* *length cut to end at the physical limit
-                                 * (it ran past it, or past 2^64)          */
-    BOOT_REGION_DROPPED,        /* no length, or it starts past the limit */
+    BOOT_REGION_CLAMPED,        /* *length cut to end at `limit` (it ran
+                                 * past it, or past 2^64): the RAM beyond
+                                 * is RAM the processor can't address    */
+    BOOT_REGION_DROPPED,        /* no length, or it starts at or past
+                                 * `limit`                               */
 };
-enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length);
+enum boot_region_fix boot_memory_region_fix(uint64_t base, uint64_t *length, uint64_t limit);
 
 /* NULL if a UEFI runtime descriptor (its PhysicalStart and NumberOfPages)
  * can be mapped, else why not: no pages, not 4 KiB aligned, or reaching
- * past BOOT_PHYSICAL_LIMIT (so pages * 4096 and physical + length never
- * overflow for one that is kept). */
-const char *boot_efi_region_problem(uint64_t physical, uint64_t pages);
+ * past `limit` (so pages * 4096 and physical + length never overflow for
+ * one that is kept). */
+const char *boot_efi_region_problem(uint64_t physical, uint64_t pages, uint64_t limit);
 
 /* NULL if the UEFI memory map itself - `size` bytes at `physical` - lies
- * wholly below `limit` (the processor's physical address limit; 0 or
- * anything above BOOT_PHYSICAL_LIMIT counts as BOOT_PHYSICAL_LIMIT), so
+ * wholly below `limit` (the processor's physical address limit, as
+ * above), so
  * that the direct map's physical + offset and a mapping of it are real
  * addresses; else why not: empty, starting at or past the limit, or
  * reaching past it (by subtraction: physical + size is never computed, so
@@ -168,8 +188,13 @@ struct boot_info {
     uint8_t  boot_gpt_disk_uuid[16];
     uint8_t  boot_gpt_part_uuid[16];
 
-    /* The memory map. Every entry kept ends at or below
-     * BOOT_PHYSICAL_LIMIT (boot_memory_region_fix). */
+    /* The processor's physical address limit (boot_physical_limit_of),
+     * worked out once by boot_info_collect: every check of the
+     * bootloader's and the firmware's answers uses it (K467). */
+    uint64_t physical_limit;
+
+    /* The memory map. Every entry kept ends at or below physical_limit
+     * (boot_memory_region_fix). */
     struct boot_memory_region memory[BOOT_MAX_MEMORY_REGIONS];
     size_t   memory_count;
     uint64_t memory_dropped;    /* entries beyond the limit (should be 0) */
@@ -230,7 +255,9 @@ struct boot_info {
 };
 
 /*
- * Copy everything from the bootloader's answers. Called once, very early.
+ * Copy everything from the bootloader's answers. Called once, very early,
+ * after cpu_info_collect (its physical address width is the limit the
+ * answers are checked against, K467).
  * On a fatal problem (unsupported bootloader, no direct map) it returns a
  * message describing it; otherwise NULL.
  */

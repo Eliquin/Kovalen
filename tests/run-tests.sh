@@ -55,7 +55,9 @@ LOG="build/test-serial.log"
 # After G6 (1121 tests) a full pass passed 700 s at test 1109: 900 s.
 # At TK6 (1297 tests; the toolkit's desktop and golden-picture tests are
 # long without KVM) a full pass passed 900 s at test 840: 1500 s.
-TIMEOUT_SECONDS="${TEST_TIMEOUT:-1500}"  # TEST_TIMEOUT=2000 for slow runs (TEST_SMP=4)
+# At G8d stage 4 (1398 tests: every command program's self-test) a full
+# pass was at test 1008 after 1100 s: 2100 s.
+TIMEOUT_SECONDS="${TEST_TIMEOUT:-2100}"  # TEST_TIMEOUT=2800 for slow runs (TEST_SMP=4)
 HOST_DISK="build/test-disk.img"
 SCRATCH_DISK="build/test-scratch.img"
 PART_START=2048                     # sectors: the partition starts at 1 MiB

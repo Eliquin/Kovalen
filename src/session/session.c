@@ -188,10 +188,21 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
         struct cred caller = me != NULL ? process_cred(me) : cred_current();
         uint64_t flags = spin_lock_irqsave(&state_lock);
         bool secure_screen = me != NULL && session_is_secure_screen(process_pid(me));
-        int err = !logged_in ? -ENOENT
-                : cred_is_root(&caller) || caller.uid == user_cred.uid || secure_screen
-                ? 0 : -EPERM;
+        bool person = caller.uid == user_cred.uid;
         spin_unlock_irqrestore(&state_lock, flags);
+        /* The person's programs only from the foreground (G8d stage 4):
+         * a program in the background must not end everyone's work, as
+         * the kernel shell's `logout` refused it from a background window.
+         * The desktop is the foreground itself; root and the secure
+         * screen may at any time. In a terminal window, the job in its
+         * foreground and the window in front (process_at_keyboard). An
+         * agent never (also refused by its gate). Outside the lock: the
+         * process lock is taken by process_at_keyboard. */
+        int err = caller.agent != 0 ? -EACCES
+                : !logged_in ? -ENOENT
+                : cred_is_root(&caller) || secure_screen ? 0
+                : person && me != NULL && process_at_keyboard(me) ? 0
+                : -EPERM;
         if (err == 0)
             session_request_logout();
         return err;
@@ -219,8 +230,19 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_UNLOCK)             /* the secure screen only (secure.c) */
         return session_unlock(me != NULL ? process_pid(me) : 0, password);
-    if (op == LOGIN_LOCK)
-        return session_lock(me != NULL ? process_pid(me) : 0);
+    if (op == LOGIN_LOCK) {
+        /* The desktop and the secure screen; and, since G8d stage 4 (the
+         * `lock` program), root or the person logged in from a program in
+         * the foreground (a command typed in the window they look at). */
+        int64_t pid = me != NULL ? process_pid(me) : 0;
+        if (me != NULL && process_cred(me).agent != 0)
+            return -EACCES;             /* an agent never (also its gate) */
+        int err = session_lock(pid);
+        if (err != -EPERM || me == NULL || !process_at_keyboard(me))
+            return err;
+        struct cred caller = process_cred(me);
+        return session_lock_for(&caller);
+    }
     if (op == LOGIN_SECURE_INFO)
         return session_secure_info(me != NULL ? process_pid(me) : 0, info);
     if (op == LOGIN_WAIT) {
@@ -578,6 +600,12 @@ static bool stays(struct process *p)
     return process_unstoppable(p) || process_is_service(p) || p->session_manager;
 }
 
+/* Tests (session_test_unstoppable): a pid end_all_programs counts as
+ * running but never tells to end - the program that does not end when
+ * told (one stuck in the kernel), which nothing in a test makes on cue.
+ * 0: none. Everything else about the logout stays real. */
+static int64_t test_unstoppable_pid;
+
 /* Stop every program of the person's, and wait for them to be gone. True
  * when they are; false when some still run after END_WAIT_MS (or the
  * list could not even be read): `left` says how many (0 if unknown). */
@@ -605,7 +633,8 @@ static bool end_all_programs(size_t *left)
                     continue;
                 if (!stays(p)) {
                     running++;
-                    process_kill(p);
+                    if (p->pid != __atomic_load_n(&test_unstoppable_pid, __ATOMIC_ACQUIRE))
+                        process_kill(p);
                 }
                 process_put(p);
             }
@@ -1330,6 +1359,19 @@ void session_test_login(const char *name, struct cred who)
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(user_home, "/", sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);
+}
+
+void session_test_unstoppable(int64_t pid)
+{
+    __atomic_store_n(&test_unstoppable_pid, pid, __ATOMIC_RELEASE);
+}
+
+int64_t session_test_logout(void)
+{
+    mutex_lock(&session_mutex);
+    int64_t err = logout_op();
+    mutex_unlock(&session_mutex);
+    return err;
 }
 
 void session_test_desktop_pid(int64_t pid)

@@ -39,7 +39,8 @@
  *
  *   rsp ->  argc                                 (16-byte aligned)
  *           argv[0] ... argv[argc - 1], NULL
- *           NULL                                 (the environment: empty)
+ *           envp[0] ... envp[envc - 1], NULL     (the environment,
+ *                                                 proc/environment.h)
  *           auxv: (type, value) pairs ..., (AT_NULL, 0)
  *           ... the bytes the pointers above point at: the argument
  *           strings, AT_RANDOM's 16 bytes, the platform name, the

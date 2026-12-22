@@ -17,6 +17,8 @@
 #include "test/ktest.h"
 #include "block/crypt.h"
 #include "block/block.h"
+#include "session/vault.h"
+#include "lib/panic.h"
 #include "fs/vfs.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
@@ -39,6 +41,15 @@ static const struct block_ops *saved_ops;
 
 static int make_disk(const uint8_t *image, uint64_t sectors)
 {
+    /* A mount here (storage_mount -> homes_attach) looks for encrypted
+     * homes while /home is in memory, and a ready volume on this disk is
+     * one: in a full run, where an earlier test can leave /home in
+     * memory, the vault took this disk and block_unregister waited for
+     * its reference for ever (K495). The vault looks away while it is
+     * here; one it holds already is let go first. */
+    if (vault_present())
+        KASSERT(vault_test_forget() == 0);
+    vault_test_ignore_volumes(true);
     disk = ramdisk_create("ktcryptd", sectors);
     if (disk == NULL)
         return -ENOMEM;
@@ -49,8 +60,10 @@ static int make_disk(const uint8_t *image, uint64_t sectors)
 
 static void drop_disk(void)
 {
-    if (disk == NULL)
+    if (disk == NULL) {
+        vault_test_ignore_volumes(false);
         return;
+    }
     block_unregister(disk);
     if (saved_ops != NULL) {
         disk->ops = saved_ops;
@@ -58,6 +71,7 @@ static void drop_disk(void)
     }
     ramdisk_destroy(disk);
     disk = NULL;
+    vault_test_ignore_volumes(false);
 }
 
 /* What the disk itself holds (around the cache). */
@@ -113,6 +127,25 @@ static int check_it(struct filesystem *fs, void *report)
 }
 
 static const char secret_text[] = "The quick brown fox keeps Alice's secret diary.";
+
+/* K495's guard: while the test's disk is here, a ready volume on it is
+ * not taken as the homes, whatever state an earlier test left /home in. */
+KTEST(crypt_test_volumes_are_never_taken_as_the_homes)
+{
+    KCHECK_EQ(make_disk(NULL, SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "alice", "alice's password", ROUNDS, "ktcrypt0", &v), 0);
+    if (v != NULL) {
+        KCHECK_EQ(crypt_set_ready(v), 0);
+        KCHECK(!vault_scan());
+        KCHECK(!vault_present());
+        KCHECK_EQ(crypt_close(v), 0);
+    }
+    KCHECK(!vault_scan());                  /* closed, ready on the disk */
+    KCHECK(!vault_present());
+    KCHECK_EQ(block_in_use(disk), 0);
+    drop_disk();
+}
 
 KTEST(crypt_volume_holds_ext4_and_shows_nothing_underneath)
 {

@@ -26,6 +26,20 @@
  * on the terminal's handle - after it exits and after it crashes; the
  * shell then echoes, and Ctrl+C stops a program, as before.
  *
+ * `termtest kosh`: kosh (user/programs/kosh, G8d), the shell as a
+ * program, started from the terminal's shell: arguments with quotes, a
+ * variable, && and ||, output into a file and a file as input, Ctrl+C at
+ * the prompt (the line is forgotten) and while a program runs (it stops,
+ * kosh stays), a background job listed and ended by `exit`, and the
+ * terminal's mode back to the default after it.
+ *
+ * `termtest su NAME PASSWORD`: `su` (G8d stage 4) typed into kosh in a
+ * terminal window: the password asked without being shown, a shell as
+ * NAME that has the keyboard (whoami), `exit` back to the first one, and
+ * a wrong password refused. The kernel test starts it in the foreground
+ * (src/session/run_as_test.c); the password is an argument only because
+ * this is a test program.
+ *
  * Exit code: the number of failed checks. The kernel runs it
  * (terminal_test.c).
  */
@@ -205,10 +219,140 @@ static int rawmode(void)
     return failures;
 }
 
+/* termtest kosh (above). */
+static int kosh_mode(void)
+{
+    int h = terminal_open("/bin");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    type(h, "run kosh\n");
+    if (!expect(h, "Kovalen shell.") || !expect(h, "@kovalen:/bin# "))
+        fail("kosh did not start with its prompt");
+
+    type(h, "hello one 'two words'\n");
+    if (!expect(h, "\"one\" \"two words\""))
+        fail("kosh: quoted arguments");
+    type(h, "KOSH_W=from-var; hello $KOSH_W\n");
+    if (!expect(h, "\"from-var\""))
+        fail("kosh: a variable");
+    type(h, "kosh -c 'exit 5' && hello not-me || hello after-or\n");
+    if (!expect(h, "\"after-or\""))
+        fail("kosh: && and ||");
+    if (strstr(output, "not-me\"") != NULL)
+        fail("kosh: && ran after a failure");
+
+    /* Output into a file, then the file as kosh's input: its first word
+     * ("Hello") is then a program kosh can't find. */
+    type(h, "hello > /tmp/termtest-kosh.txt && kosh < /tmp/termtest-kosh.txt\n");
+    if (!expect(h, "there is no program 'Hello'"))
+        fail("kosh: > and < with a file");
+
+    /* Ctrl+C at the prompt forgets the line. */
+    type(h, "half a line");
+    sleep_ms(200);
+    press_ctrl_c(h);
+    if (!expect(h, "^C"))
+        fail("kosh: Ctrl+C at the prompt");
+    type(h, "hello after-ctrl-c\n");
+    if (!expect(h, "\"after-ctrl-c\""))
+        fail("kosh: the line after Ctrl+C");
+    if (strstr(output, "\"half\"") != NULL)
+        fail("kosh: Ctrl+C did not forget the line");
+
+    /* Ctrl+C while a program runs stops it; kosh stays. */
+    type(h, "spin\n");
+    sleep_ms(500);
+    press_ctrl_c(h);
+    if (!expect(h, "^C"))
+        fail("kosh: Ctrl+C while a program runs");
+    type(h, "hello still-here\n");
+    if (!expect(h, "\"still-here\""))
+        fail("kosh: the prompt after Ctrl+C stopped a program");
+
+    /* A background job: listed, then ended with kosh. */
+    type(h, "spin sleep &\n");
+    if (!expect(h, "[1] "))
+        fail("kosh: a background job's number");
+    type(h, "jobs\n");
+    if (!expect(h, "spin sleep"))
+        fail("kosh: jobs");
+    type(h, "exit\n");
+    if (!expect(h, "Ending 1 background job."))
+        fail("kosh: exit ends the background job");
+    if (!expect(h, "kosh (process"))
+        fail("kosh: the terminal's shell did not see kosh end");
+    sleep_ms(200);
+    check_default_mode(h, "after kosh");
+    file_delete("/tmp/termtest-kosh.txt");
+    handle_close(h);
+    return failures;
+}
+
+static int su_mode(const char *name, const char *password)
+{
+    struct account_entry me;
+    if (identity(&me) < 0)
+        return 1;
+    int h = terminal_open("/");
+    if (h < 0) {
+        printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+        return 1;
+    }
+    if (!expect(h, "kovalen"))
+        fail("no prompt");
+    type(h, "run kosh\n");
+    if (!expect(h, "Kovalen shell."))
+        fail("kosh did not start");
+    char line[96];
+    snprintf(line, sizeof line, "su %s\n", name);
+    type(h, line);
+    snprintf(line, sizeof line, "Password for %s: ", name);
+    if (!expect(h, line))
+        fail("su: no password prompt");
+    sleep_ms(200);
+    snprintf(line, sizeof line, "%s\n", password);
+    type(h, line);
+    if (!expect(h, "Kovalen shell."))
+        fail("su: no shell as the account");
+    if (strstr(output, password) != NULL)
+        fail("su: the password was shown");
+    /* whoami's answer (and the prompt after it) names the account. */
+    type(h, "whoami\n");
+    if (!expect(h, "whoami") || !expect(h, name))
+        fail("su: whoami in the new shell");
+    type(h, "exit\n");
+    sleep_ms(300);
+    type(h, "whoami\n");
+    if (!expect(h, "whoami") || !expect(h, me.name))
+        fail("su: exit did not come back to the first shell");
+    /* A wrong password: refused, and nothing started. */
+    snprintf(line, sizeof line, "su %s\n", name);
+    type(h, line);
+    if (!expect(h, "Password for "))
+        fail("su: no prompt the second time");
+    sleep_ms(200);
+    type(h, "not the password\n");
+    if (!expect(h, "wrong password"))
+        fail("su: a wrong password was not refused");
+    type(h, "exit\n");
+    if (!expect(h, "kosh (process"))
+        fail("the terminal's shell did not see kosh end");
+    handle_close(h);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "su") == 0)
+        return su_mode(argv[2], argv[3]);
     if (argc > 1 && strcmp(argv[1], "rawmode") == 0)
         return rawmode();
+    if (argc > 1 && strcmp(argv[1], "kosh") == 0)
+        return kosh_mode();
     int h = terminal_open("/bin");
     if (h < 0) {
         printf("termtest FAILED: terminal_open: %s\n", error_name(h));

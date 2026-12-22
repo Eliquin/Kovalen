@@ -1,0 +1,371 @@
+/*
+ * main.c - kosh, Kovalen's shell, as a program (kosh.h; G8d).
+ *
+ *   kosh                 interactive when its input is the keyboard: a
+ *                        prompt, line editing (lib/line_edit.c, shared
+ *                        with the kernel), history, Tab completion, jobs;
+ *                        otherwise it reads lines from its input (a pipe
+ *                        or a file) and runs each, without a prompt
+ *   kosh -c 'LINE'       run one line and end with its exit code
+ *   kosh --selftest      check itself (variables, the parser, built-ins)
+ *
+ * THE PROMPT is the kernel shell's, so nothing that reads it changes:
+ * "NAME@kovalen:FOLDER> " ('#' for root), green or red, and in a terminal
+ * window first the two codes the Terminal names its tab after and opens
+ * new tabs and Files with (ESC ] 7 ; file://kovalen/... BEL, ESC ] 0 ;
+ * folder BEL).
+ *
+ * AT THE PROMPT the console is in raw mode without signals: kosh edits the
+ * line itself, and Ctrl+C is a byte that throws the line away (as in sh).
+ * While a program runs, the console is back in its normal mode and that
+ * program has the keyboard (run.c).
+ */
+#include "kosh.h"
+#include "lib/line_edit.h"
+
+struct kosh kosh;
+
+/* --------------------------------------------------------- messages -- */
+
+void kosh_error(const char *format, ...)
+{
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text - 1, format, args);
+    va_end(args);
+    if (n > sizeof text - 2)
+        n = sizeof text - 2;
+    text[n++] = '\n';
+    /* Handle 2 when it was redirected (abi/pipe.h): the errors go where
+     * whoever started kosh asked. Otherwise the console, like the rest. */
+    if (file_write(2, text, n) < 0)
+        console_write(text, n);
+}
+
+void kosh_refresh_cwd(void)
+{
+    if (getcwd(kosh.cwd, sizeof kosh.cwd) < 0)
+        strlcpy(kosh.cwd, "/", sizeof kosh.cwd);
+}
+
+/* ------------------------------------------------------------ prompt -- */
+
+/* The folder for the Terminal's codes: ' ', '%' and control bytes as %XX
+ * in the URL; control bytes as '?' in the title (they would end it). */
+static void tell_terminal_where(void)
+{
+    char url[FILE_PATH_MAX * 3 + 1], title[FILE_PATH_MAX];
+    size_t n = 0, t = 0;
+    for (const char *p = kosh.cwd; *p && n + 4 < sizeof url; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= ' ' || c == '%' || c == 0x7F) {
+            static const char hex[] = "0123456789ABCDEF";
+            url[n++] = '%';
+            url[n++] = hex[c >> 4];
+            url[n++] = hex[c & 15];
+        } else {
+            url[n++] = (char)c;
+        }
+        if (t + 1 < sizeof title)
+            title[t++] = c < ' ' || c == 0x7F ? '?' : (char)c;
+    }
+    url[n] = '\0';
+    title[t] = '\0';
+    printf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
+}
+
+static void prompt(void)
+{
+    if (kosh.in_terminal)
+        tell_terminal_where();
+    bool root = kosh.me.uid == 0;
+    printf("%s%s@kovalen:%s%s \x1b[97m", root ? "\x1b[91m" : "\x1b[92m", kosh.me.name,
+           kosh.cwd, root ? "#" : ">");
+}
+
+static void prompt_again(void *context)
+{
+    (void)context;
+    prompt();
+}
+
+static void echo(const char *text, size_t length, void *context)
+{
+    (void)context;
+    console_write(text, length);
+}
+
+/* -------------------------------------------------------- completion -- */
+
+/* Offer every name in folder `dir` that could complete `word` (whose
+ * folder part is word[0..name_from)). */
+static void offer_folder(struct line_completion *c, const char *word, size_t name_from,
+                         bool programs_only)
+{
+    char dir[FILE_PATH_MAX];
+    if (name_from == 0) {
+        strlcpy(dir, programs_only ? "/bin" : ".", sizeof dir);
+    } else {
+        if (name_from >= sizeof dir)
+            return;
+        memcpy(dir, word, name_from);
+        dir[name_from] = '\0';
+        if (dir[0] == '~' && (name_from == 1 || dir[1] == '/'))
+            return;                     /* the editor's word is literal */
+    }
+    int h = file_open(dir, FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return;
+    struct file_entry entry;
+    char text[LINE_HISTORY_WIDTH];
+    while (dir_read(h, &entry) > 0) {
+        if (entry.name[0] == '.' && word[name_from] != '.')
+            continue;                   /* hidden unless asked for */
+        bool folder = entry.type == FILE_TYPE_DIR;
+        if (programs_only && folder)
+            continue;
+        if (snprintf(text, sizeof text, "%.*s%s", (int)name_from, word, entry.name) >=
+            sizeof text)
+            continue;
+        line_completion_offer(c, text, name_from, folder);
+    }
+    handle_close(h);
+}
+
+static void complete(struct line_completion *c, const char *line, size_t word_start,
+                     void *context)
+{
+    (void)context;
+    /* The first word of a command: after the start, |, ;, & (skipping
+     * blanks) - a program or a built-in; any other word: a path. */
+    size_t i = word_start;
+    while (i > 0 && (line[i - 1] == ' ' || line[i - 1] == '\t'))
+        i--;
+    bool command = i == 0 || line[i - 1] == '|' || line[i - 1] == ';' || line[i - 1] == '&';
+    const char *word = c->word;
+    const char *slash = strrchr(word, '/');
+    size_t name_from = slash != NULL ? (size_t)(slash - word) + 1 : 0;
+    if (command && slash == NULL) {
+        for (size_t b = 0; builtin_names[b] != NULL; b++)
+            line_completion_offer(c, builtin_names[b], 0, false);
+        offer_folder(c, word, 0, true);
+        return;
+    }
+    offer_folder(c, word, name_from, false);
+}
+
+/* ------------------------------------------------------ reading lines -- */
+
+static struct line_history history;
+static struct line_completion completion;
+
+/* Raw at the prompt: every key as typed, nothing echoed by the console
+ * (the editor echoes), Ctrl+C a byte. */
+static void prompt_mode(void)
+{
+    struct console_mode raw = { .flags = 0, .min = 1, .time = 0 };
+    console_mode(CONSOLE_MODE_SET, &raw);
+}
+
+/* One typed line into `line`. false when the input is gone (the window
+ * closed). */
+static bool read_typed_line(char *line, size_t capacity)
+{
+    const struct line_edit_io io = {
+        .write = echo, .complete = complete, .completion = &completion,
+        .prompt = prompt_again,
+    };
+    for (;;) {
+        prompt_mode();
+        prompt();
+        struct line_editor editor;
+        line_edit_start(&editor, line, capacity, &history, &io);
+        for (;;) {
+            char c;
+            long n = console_read(&c, 1);
+            if (n <= 0) {
+                if (n == -EINTR)
+                    continue;
+                printf("\x1b[0m\n");
+                return false;           /* -EPIPE: the window is gone */
+            }
+            if (c == 3) {               /* Ctrl+C: forget this line */
+                printf("^C\x1b[0m\n");
+                break;
+            }
+            enum line_edit_result r = line_edit_feed(&editor, c);
+            if (r == LINE_EDIT_DONE) {
+                printf("\x1b[0m");      /* the program's output: plain */
+                return true;
+            }
+            /* LINE_EDIT_END_OF_INPUT (Ctrl+D on an empty line): the
+             * kernel shell ignored it, and so does kosh - 'exit' ends. */
+        }
+    }
+}
+
+/* One line from a pipe or a file. 1: a line; 0: the end; -1: a line too
+ * long (skipped, reported). */
+static int read_piped_line(char *line, size_t capacity)
+{
+    static char buffer[4096];
+    static size_t have, at;
+    static bool ended;
+    size_t length = 0;
+    bool too_long = false;
+    for (;;) {
+        if (at == have) {
+            if (ended)
+                break;
+            long n = console_read(buffer, sizeof buffer);
+            if (n == -EINTR)
+                continue;
+            if (n <= 0) {
+                ended = true;
+                break;
+            }
+            have = (size_t)n;
+            at = 0;
+        }
+        char c = buffer[at++];
+        if (c == '\n') {
+            line[length] = '\0';
+            return too_long ? -1 : 1;
+        }
+        if (length + 1 < capacity)
+            line[length++] = c;
+        else
+            too_long = true;
+    }
+    if (length == 0 && !too_long)
+        return 0;
+    line[length] = '\0';                /* a last line without '\n' */
+    return too_long ? -1 : 1;
+}
+
+/* --------------------------------------------------------- self test -- */
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { printf("kosh selftest: line %d: %s\n", __LINE__, #c); \
+                                  failures++; } } while (0)
+
+static int selftest(void)
+{
+    kosh.interactive = false;
+    /* Variables: set, read, replace, unset; the limits. */
+    CHECK(run_line("KOSH_A=one KOSH_B='two words'") == 0);
+    CHECK(vars_get("KOSH_A", 6) != NULL && strcmp(vars_get("KOSH_A", 6), "one") == 0);
+    CHECK(strcmp(vars_get("KOSH_B", 6), "two words") == 0);
+    CHECK(run_line("KOSH_A=$KOSH_B") == 0 && strcmp(vars_get("KOSH_A", 6), "two words") == 0);
+    CHECK(run_line("unset KOSH_A KOSH_B") == 0 && vars_get("KOSH_A", 6) == NULL);
+    CHECK(run_line("unset 9x") == 1);
+    static char big[KOSH_VARS_BYTES];
+    memset(big, 'x', sizeof big - 1);
+    CHECK(vars_set("KOSH_BIG", 8, big) == -E2BIG);
+    /* $? and refusals. */
+    CHECK(run_line("echo 'never") == 2 && kosh.last_code == 2);
+    CHECK(run_line("KOSH_C=$?") == 0 && strcmp(vars_get("KOSH_C", 6), "2") == 0);
+    /* Each part of a line is filled in just before it runs, as in sh. */
+    CHECK(run_line("KOSH_H=first; KOSH_I=$KOSH_H") == 0 &&
+          strcmp(vars_get("KOSH_I", 6), "first") == 0);
+    CHECK(run_line("kosh -c 'exit 4'; KOSH_J=$?") == 0 && strcmp(vars_get("KOSH_J", 6), "4") == 0);
+    CHECK(run_line("KOSH_D=1 kosh-no-such") == 2);
+    CHECK(run_line("cd | x") == 2);
+    /* Programs: one that isn't there, && and || after it. */
+    CHECK(run_line("kosh-no-such-program") == 127);
+    CHECK(run_line("kosh-no-such-program || KOSH_E=ran") == 0 &&
+          vars_get("KOSH_E", 6) != NULL);
+    CHECK(run_line("kosh-no-such-program && KOSH_F=ran") == 127 && vars_get("KOSH_F", 6) == NULL);
+    /* A renamed command reaches its program's word: `uninstall` with no
+     * name is Kondensar's usage refusal, not "no program". */
+    CHECK(run_line("uninstall > /tmp/kosh-selftest.out") == 2);
+    CHECK(run_line("/bin/uninstall") == 127);
+    /* cd: there and back, a file, nowhere. */
+    char start[FILE_PATH_MAX];
+    strlcpy(start, kosh.cwd, sizeof start);
+    CHECK(run_line("cd /bin") == 0 && strcmp(kosh.cwd, "/bin") == 0);
+    CHECK(run_line("cd -") == 0 && strcmp(kosh.cwd, start) == 0);
+    CHECK(run_line("cd /bin/kosh") == 1 && strcmp(kosh.cwd, start) == 0);
+    CHECK(run_line("cd /kosh-nowhere") == 1);
+    /* Redirection: into a file, then from it (kosh itself reads it). */
+    CHECK(run_line("kosh -c 'KOSH_G=1' > /tmp/kosh-selftest.out") == 0);
+    CHECK(run_line("kosh < /tmp/kosh-selftest.out") == 0);
+    CHECK(run_line("kosh -c 'exit 7'") == 7);
+    CHECK(run_line("kosh -c 'exit 7' || kosh -c 'exit 3'") == 3);
+    CHECK(run_line("kosh -c 'exit 300'") == 2);
+    file_delete("/tmp/kosh-selftest.out");
+    /* The kernel's job-control rules (abi/syscall.h, SYS_CONSOLE_MODE):
+     * nobody to give the keyboard to, a signal to a foreground kosh never
+     * handed over, a signal that is not allowed, a handle given. */
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, 0, 0) == -ESRCH);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SET, 0x7fffffffffffull, 0) == -EPERM);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SIGNAL, SIGINT, 0) == -EPERM);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SIGNAL, SIGPIPE, 0) == -EINVAL);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_FOREGROUND_SIGNAL, 1ull << 40, 0) == -EINVAL);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS, 0, 1) == -EINVAL);
+    CHECK(syscall3(SYS_CONSOLE_MODE, CONSOLE_INTERRUPTS, 0, 0) >= 0);
+    if (failures == 0)
+        printf("kosh selftest: all checks passed\n");
+    return failures == 0 ? 0 : 1;
+}
+
+/* -------------------------------------------------------------- main -- */
+
+int main(int argc, char **argv)
+{
+    /* The environment follows the arguments on the start stack
+     * (abi/program.h, proc/environment.h). */
+    vars_init(argv + argc + 1);
+    if (identity(&kosh.me) < 0)
+        strlcpy(kosh.me.name, "?", sizeof kosh.me.name);
+    kosh_refresh_cwd();
+    vars_set("PWD", 3, kosh.cwd);
+
+    if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
+        return selftest();
+    if (argc == 3 && strcmp(argv[1], "-c") == 0) {
+        kosh.interactive = false;
+        return run_line(argv[2]);
+    }
+    if (argc != 1) {
+        kosh_error("Usage: kosh [-c 'LINE' | --selftest]   (no arguments: read lines)");
+        return 2;
+    }
+
+    struct console_info info;
+    bool have_info = syscall1(SYS_CONSOLE_INFO, &info) == 0;
+    kosh.interactive = have_info && !(info.flags & CONSOLE_INFO_INPUT_REDIRECTED);
+    kosh.in_terminal = have_info && (info.flags & CONSOLE_INFO_WINDOW);
+
+    static char line[KOSH_LINE_MAX + 1];
+    if (!kosh.interactive) {
+        /* Lines from a pipe or a file: each run in turn, no prompt. */
+        int r;
+        while (!kosh.ended && (r = read_piped_line(line, sizeof line)) != 0) {
+            if (r < 0) {
+                kosh_error("kosh: a line longer than %d bytes was skipped", KOSH_LINE_MAX);
+                kosh.last_code = 2;
+                continue;
+            }
+            run_line(line);
+            jobs_reap(false);
+        }
+        jobs_stop_all();
+        return kosh.ended ? kosh.exit_code : kosh.last_code;
+    }
+
+    /* Interactive. kosh keeps running through Ctrl+C: SIGINT is ignored
+     * here (its programs get it, run.c). */
+    struct signal_action ignore = { .handler = SIGNAL_IGNORE };
+    signal_action(SIGINT, &ignore, NULL);
+    printf("Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
+    while (!kosh.ended) {
+        jobs_reap(true);
+        if (!read_typed_line(line, sizeof line))
+            break;                      /* the window is gone */
+        run_line(line);
+    }
+    jobs_stop_all();
+    return kosh.ended ? kosh.exit_code : 0;
+}

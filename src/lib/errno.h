@@ -41,6 +41,7 @@ static inline const char *error_name(int err)
     case ENOMEM: return "out of memory";
     case EFAULT: return "bad address";
     case EBUSY:  return "busy";
+    case ENOTTY:  return "not the keyboard";
     case ETXTBSY: return "a running program";
     case EEXIST: return "already exists";
     case EINVAL: return "invalid argument";
@@ -130,6 +131,7 @@ static inline const char *error_explain(int err)
     case EFAULT:  return "A bad address: the program passed memory it can't use.";
     case EBUSY:   return "Busy: something else is using it (a mounted disk, an open "
                          "device).";
+    case ENOTTY:  return "This needs the keyboard; its input is a pipe or a file.";
     case ETXTBSY: return "The file is a program that is running; it can't be changed "
                          "until it ends.";
     case EEXIST:  return "Already exists: something has that name already.";

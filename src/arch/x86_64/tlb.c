@@ -18,6 +18,7 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/probe.h"
 #include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "lib/elf_symbols.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -132,29 +133,35 @@ size_t tlb_callers(struct tlb_caller *out, size_t max)
     return n;
 }
 
-void tlb_stats_print(void)
+void tlb_stats_print(void (*print)(const char *format, ...))
 {
     struct tlb_cause_counts total[TLB_CAUSES];
     uint64_t lazy_flushes;
     tlb_stats_total(total, &lazy_flushes);
-    kprintf("TLB invalidations since boot, by cause (PLAN.md K254):\n");
-    kprintf("  %-20s %10s %10s %10s %10s %8s\n", "CAUSE", "CHANGES", "TO OTHERS", "IPIS",
+    print("TLB invalidations since boot, by cause (PLAN.md K254):\n");
+    print("  %-20s %10s %10s %10s %10s %8s\n", "CAUSE", "CHANGES", "TO OTHERS", "IPIS",
             "LAZY NOTE", "FORCED");
     for (int k = 0; k < TLB_CAUSES; k++) {
         const struct tlb_cause_counts *n = &total[k];
         if (n->changes == 0)
             continue;
-        kprintf("  %-20s %10lu %10lu %10lu %10lu %8lu\n", tlb_cause_name((enum tlb_cause)k),
+        print("  %-20s %10lu %10lu %10lu %10lu %8lu\n", tlb_cause_name((enum tlb_cause)k),
                 n->changes, n->remote, n->ipis, n->deferred, n->forced);
     }
-    kprintf("  Sleeping CPUs flushed their whole TLB on waking %lu times instead.\n",
+    print("  Sleeping CPUs flushed their whole TLB on waking %lu times instead.\n",
             lazy_flushes);
 
-    static struct tlb_caller list[CALLERS_MAX];   /* the shell's thread: one at a time */
+    /* The list is big for a stack: one static copy, one reader at a time
+     * (the kernel shell's `cpus tlb` and SYS_STATS's STATS_REPORT_TLB). */
+    static struct tlb_caller list[CALLERS_MAX];
+    static struct mutex list_mutex = MUTEX_INIT(list_mutex, "tlb callers report");
+    mutex_lock(&list_mutex);
     size_t n = tlb_callers(list, CALLERS_MAX);
-    if (n == 0)
+    if (n == 0) {
+        mutex_unlock(&list_mutex);
         return;
-    kprintf("Kernel-half unmaps by caller (most frequent first):\n");
+    }
+    print("Kernel-half unmaps by caller (most frequent first):\n");
     for (size_t i = 0; i < n && i < 16; i++) {
         char where[TLB_CALLER_DEPTH][64];
         for (int d = 0; d < TLB_CALLER_DEPTH; d++) {
@@ -162,13 +169,14 @@ void tlb_stats_print(void)
             if (list[i].from[d] != 0)
                 elf_symbol_format(NULL, 0, list[i].from[d], where[d], sizeof where[d]);
         }
-        kprintf("  %8lu  %-14s %s%s%s%s%s\n", list[i].count,
+        print("  %8lu  %-14s %s%s%s%s%s\n", list[i].count,
                 list[i].cause == TLB_CAUSE_KERNEL_DEVICE ? "device" : "free", where[0],
                 where[1][0] ? " < " : "", where[1], where[2][0] ? " < " : "", where[2]);
     }
+    mutex_unlock(&list_mutex);
     uint64_t flags = spin_lock_irqsave(&callers_lock);
     uint64_t rest = others;
     spin_unlock_irqrestore(&callers_lock, flags);
     if (rest != 0)
-        kprintf("  %8lu  (other callers: the table is full)\n", rest);
+        print("  %8lu  (other callers: the table is full)\n", rest);
 }

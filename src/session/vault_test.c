@@ -41,6 +41,9 @@
 #include "shell/homes_cmds.h"
 #include "fs/diskman.h"
 #include "drivers/timer.h"
+#include "session/homes_sys.h"
+#include "session/keepfiles.h"
+#include "sched/thread.h"
 
 #define VAULT_SECTORS  (16u * 2048)        /* 16 MiB */
 #define FAT_SECTORS    (40u * 2048)
@@ -1021,4 +1024,206 @@ KTEST(vault_account_without_a_key_gets_one_from_root)
     KCHECK(!vault_scan());
     homes_refresh();
     homes_delete_tree(HOME_PATH "/ktvdave");
+}
+
+/* ------------------------------------------- the DISK_HOMES_* calls -- */
+/*
+ * session/homes_sys.c and keepfiles_setup_partition: the `homes` program's
+ * calls (G8d stage 4). Driven here with kernel copies of the requests;
+ * proc/syscall_disk.c only copies them.
+ */
+
+static struct disk_homes_request homes_req(const char *device, const char *password)
+{
+    struct disk_homes_request r;
+    memset(&r, 0, sizeof r);
+    strlcpy(r.device, device, sizeof r.device);
+    strlcpy(r.password, password, sizeof r.password);
+    return r;
+}
+
+static bool names_include(const char *list, const char *name)
+{
+    size_t n = strlen(name);
+    for (const char *p = list; *p != '\0';) {
+        if (strncmp(p, name, n) == 0 && (p[n] == ' ' || p[n] == '\0'))
+            return true;
+        while (*p != '\0' && *p != ' ')
+            p++;
+        while (*p == ' ')
+            p++;
+    }
+    return false;
+}
+
+KTEST(homes_calls_are_roots_never_an_agents_and_refuse_bad_requests)
+{
+    accounts_test_mode(true);
+    KCHECK(!vault_scan());
+    struct cred user = CRED_USER, root = CRED_ROOT, agent = CRED_ROOT;
+    agent.agent = 1;
+    struct disk_homes_status st;
+    struct disk_homes_key key;
+    struct disk_homes_busy busy;
+    struct disk_homes_request r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_status(&user, &st), -EPERM);
+    KCHECK_EQ(homes_sys_status(&agent, &st), -EACCES);
+    KCHECK_EQ(homes_sys_recovery(&user, &r, &key), -EPERM);
+    KCHECK(r.password[0] == '\0');                      /* wiped all the same */
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_recovery(&agent, &r, &key), -EACCES);
+    KCHECK_EQ(homes_sys_release(&user, &busy), -EPERM);
+    KCHECK_EQ(homes_sys_release(&agent, &busy), -EACCES);
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_attach(&user, &r), -EPERM);
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_attach(&agent, &r), -EACCES);
+    r = homes_req("ktvault", ROOT_PW);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &user), -EPERM);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &agent), -EACCES);
+
+    /* Malformed: a device where none belongs, reserved bytes, no NUL. */
+    r = homes_req("ktvault", ROOT_PW);
+    KCHECK_EQ(homes_sys_recovery(&root, &r, &key), -EINVAL);
+    r = homes_req("", ROOT_PW);
+    r.reserved = 1;
+    KCHECK_EQ(homes_sys_attach(&root, &r), -EINVAL);
+    r = homes_req("", "");
+    memset(r.password, 'x', sizeof r.password);
+    KCHECK_EQ(homes_sys_recovery(&root, &r, &key), -EINVAL);
+    r = homes_req("ktvault", ROOT_PW);
+    r.reserved = 7;
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EINVAL);
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EINVAL);
+    r = homes_req("", ROOT_PW);
+    memset(r.device, 'a', sizeof r.device);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EINVAL);
+
+    /* Nothing encrypted: the status says so; the rest say why not. */
+    KCHECK_EQ(homes_sys_status(&root, &st), 0);
+    KCHECK(!(st.flags & (DISK_HOMES_ENCRYPTED | DISK_HOMES_OPEN | DISK_HOMES_RELEASED)));
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_recovery(&root, &r, &key), -ENOENT);
+    KCHECK(key.key[0] == '\0');
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_attach(&root, &r), -EALREADY);
+    r = homes_req("ktnosuch", ROOT_PW);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -ENODEV);
+    struct block_device *disk = new_disk("ktvault", VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    r = homes_req("ktvault", ROOT_PW);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EISDIR);   /* a whole disk */
+    KCHECK(!vault_scan());
+    drop_disk(&disk);
+}
+
+KTEST(homes_calls_set_up_a_partition_and_change_the_recovery_key)
+{
+    accounts_test_mode(true);
+    KCHECK(!vault_scan());
+    struct cred root = CRED_ROOT;
+    struct block_device *disk = new_disk("ktvhs", 2 * VAULT_SECTORS);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    KCHECK_EQ(one_partition("ktvhs", 18), 0);
+
+    /* A wrong password: refused at once, nothing started. */
+    struct disk_homes_request r = homes_req("ktvhsp1", "not root's");
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EACCES);
+    KCHECK(!vault_scan());
+
+    /* The setup runs in the background; its status hands the key once. */
+    r = homes_req("ktvhsp1", ROOT_PW);
+    int err = keepfiles_setup_partition(&r, &root);
+    KCHECK_EQ(err, 0);
+    struct disk_keep_status job;
+    memset(&job, 0, sizeof job);
+    for (int waited = 0; err == 0 && waited < 600; waited++) {
+        KCHECK_EQ(keepfiles_status(&job, &root), 0);
+        if (job.state != DISK_KEEP_WORKING)
+            break;
+        thread_sleep_ms(100);
+    }
+    KCHECK_EQ(job.state, DISK_KEEP_FINISHED);
+    KCHECK_STR_EQ(job.device, "ktvhsp1");
+    KCHECK(job.recovery_key[0] != '\0');
+    char first_key[CRYPT_RECOVERY_TEXT];
+    strlcpy(first_key, job.recovery_key, sizeof first_key);
+    keepfiles_recovery_key_delivered(&job);
+    secure_zero(&job, sizeof job);
+    if (!vault_is_open()) {
+        secure_zero(first_key, sizeof first_key);
+        block_remove_partitions(disk);
+        drop_disk(&disk);
+        return;
+    }
+    r = homes_req("ktvhsp1", ROOT_PW);
+    KCHECK_EQ(keepfiles_setup_partition(&r, &root), -EEXIST);
+
+    struct disk_homes_status st;
+    KCHECK_EQ(homes_sys_status(&root, &st), 0);
+    KCHECK(st.flags & DISK_HOMES_ENCRYPTED);
+    KCHECK(st.flags & DISK_HOMES_OPEN);
+    KCHECK(st.flags & DISK_HOMES_RECOVERY_KEY);
+    KCHECK_STR_EQ(st.device, "ktvhsp1");
+    KCHECK_EQ(st.slots_max, (uint32_t)CRYPT_SLOTS);
+    KCHECK(st.slots_used >= 2);                         /* root's and the key */
+    KCHECK(names_include(st.with_key, "root"));
+    KCHECK(!names_include(st.without_key, "root"));
+
+    /* A new recovery key: the wrong password changes nothing. */
+    struct disk_homes_key key;
+    r = homes_req("", "not root's");
+    KCHECK_EQ(homes_sys_recovery(&root, &r, &key), -EACCES);
+    KCHECK(key.key[0] == '\0');
+    KCHECK_EQ(vault_recovery_key_check(first_key), 0);
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_recovery(&root, &r, &key), 0);
+    KCHECK(r.password[0] == '\0');                      /* the kernel copy wiped */
+    KCHECK(key.key[0] != '\0');
+    KCHECK_EQ(vault_recovery_key_check(key.key), 0);
+    KCHECK_EQ(vault_recovery_key_check(first_key), -EACCES);
+    secure_zero(first_key, sizeof first_key);
+    secure_zero(&key, sizeof key);
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);   /* (the count reset) */
+
+    /* Released: in memory and locked; attach without a password finds
+     * it again but leaves it locked; root's password opens it. */
+    struct disk_homes_busy busy;
+    KCHECK_EQ(homes_sys_release(&root, &busy), 0);
+    KCHECK_EQ(homes_sys_status(&root, &st), 0);
+    KCHECK(st.flags & DISK_HOMES_RELEASED);
+    KCHECK(!(st.flags & DISK_HOMES_OPEN));
+    KCHECK_EQ(homes_sys_release(&root, &busy), -ENOENT);
+    r = homes_req("", "");
+    KCHECK_EQ(homes_sys_attach(&root, &r), -ENOKEY);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(homes_sys_status(&root, &st), 0);
+    KCHECK(!(st.flags & DISK_HOMES_RELEASED));
+    KCHECK(st.flags & DISK_HOMES_ENCRYPTED);
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(vault_is_open());
+
+    KCHECK_EQ(homes_sys_release(&root, &busy), 0);
+    r = homes_req("", "not root's");
+    KCHECK_EQ(homes_sys_attach(&root, &r), -EACCES);
+    KCHECK(!vault_is_open());
+    KCHECK_EQ(homes_sys_release(&root, &busy), -ENOENT);  /* not on a disk now */
+    KCHECK_EQ(account_check_password("root", ROOT_PW, NULL), 0);
+    KCHECK(vault_is_open());
+    KCHECK_EQ(homes_sys_release(&root, &busy), 0);
+    r = homes_req("", ROOT_PW);
+    KCHECK_EQ(homes_sys_attach(&root, &r), 0);
+    KCHECK(vault_is_open());
+    KCHECK_EQ(homes_sys_status(&root, &st), 0);
+    KCHECK(st.flags & DISK_HOMES_ON_DISK);
+
+    session_again();
+    KCHECK_EQ(restart(), 0);
+    block_remove_partitions(disk);
+    drop_disk(&disk);
+    KCHECK(!vault_scan());
+    homes_refresh();
 }

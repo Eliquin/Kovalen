@@ -8,7 +8,9 @@
  * memory first (they are a few KiB, too big for the kernel stack), then
  * copied with copy_to_user - no lock is held while user memory is
  * touched. Serial numbers, UUIDs are blanked for anyone but root
- * (HWINFO_FLAG_MASKED); the kernel log only goes to root.
+ * (HWINFO_FLAG_MASKED); the kernel log only goes to root; interrupt
+ * counts, energies and the random generator's counts are coarse for
+ * anyone but root (or, for the generator, the person at the computer).
  */
 #include "drivers/backlight.h"
 #include "proc/syscall_hwinfo.h"
@@ -35,6 +37,7 @@
 #include "lib/random.h"
 #include "security/random_seed.h"
 #include "arch/x86_64/cpu_info.h"
+#include "boot/verified_boot.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -60,6 +63,7 @@ static size_t answer_size(uint64_t op)
     case HWINFO_BOOT_STAGES: return sizeof(struct hwinfo_boot_stages);
     case HWINFO_LOG_ENTRIES: return sizeof(struct hwinfo_log_entries);
     case HWINFO_RANDOM:     return sizeof(struct hwinfo_random);
+    case HWINFO_BOOT_CHECK: return sizeof(struct hwinfo_boot_check);
     }
     return 0;
 }
@@ -284,6 +288,94 @@ static void energy_coarsen(struct hwinfo_cpu *c)
     spin_unlock_irqrestore(&energy_lock, flags);
 }
 
+/*
+ * HWINFO_BOOT_CHECK (abi/hwinfo.h): the boot files hashed again, root's
+ * `bootcheck`. Root only - it hashes every file the kernel kept, so anyone
+ * calling it in a loop would cost the machine - and never an agent's.
+ */
+_Static_assert(sizeof(((struct hwinfo_boot_check *)0)->policy_reason) ==
+               BOOT_POLICY_REASON_MAX, "the reason fits");
+
+static void boot_check_report(const char *path, enum boot_file_outcome outcome, bool critical,
+                              void *context)
+{
+    struct hwinfo_boot_check *c = context;
+    /* An optional file that isn't here is normal (the development list
+     * names the test programs too): not reported, as the boot does. */
+    if (outcome == BOOT_FILE_UNCHECKED && !critical)
+        return;
+    if (c->reported < HWINFO_BOOT_CHECK_FILES) {
+        struct hwinfo_boot_check_file *f = &c->files[c->reported];
+        strlcpy(f->path, path, sizeof f->path);
+        f->outcome = outcome == BOOT_FILE_CHANGED  ? HWINFO_BOOT_FILE_CHANGED
+                   : outcome == BOOT_FILE_UNLISTED ? HWINFO_BOOT_FILE_UNLISTED
+                                                   : HWINFO_BOOT_FILE_NOT_LOADED;
+        f->critical = critical ? 1 : 0;
+    }
+    c->reported++;
+}
+
+static int hwinfo_boot_check(struct hwinfo_boot_check *c, bool root)
+{
+    if (cred_current().agent != 0)
+        return -EACCES;
+    if (!root)
+        return -EPERM;
+    memset(c, 0, sizeof *c);
+    struct verified_boot_recheck r;
+    verified_boot_recheck(&r, boot_check_report, c);
+    switch (r.list) {
+    case BOOT_LIST_ABSENT:  c->list = HWINFO_BOOT_LIST_ABSENT; break;
+    case BOOT_LIST_EMPTY:   c->list = HWINFO_BOOT_LIST_EMPTY; break;
+    case BOOT_LIST_DAMAGED: c->list = HWINFO_BOOT_LIST_DAMAGED; break;
+    case BOOT_LIST_FOREIGN: c->list = HWINFO_BOOT_LIST_FOREIGN; break;
+    case BOOT_LIST_VALID:   c->list = HWINFO_BOOT_LIST_VALID; break;
+    }
+    c->checked = r.checked;
+    c->changed = r.changed;
+    c->unlisted = r.unlisted;
+    c->not_loaded = r.not_loaded;
+    c->critical_not_loaded = r.critical_not_loaded;
+    const struct boot_policy_result *p = &verified_boot_status()->policy;
+    c->fails_closed = p->fails_closed ? 1 : 0;
+    strlcpy(c->policy_reason, p->reason, sizeof c->policy_reason);
+    return 0;
+}
+
+/*
+ * HWINFO_INTERRUPTS for anyone but root (K473; abi/hwinfo.h, "WHO MAY"):
+ * every count rounded down to HWINFO_INTERRUPTS_COARSE. Exact and read in
+ * a fast loop, the keyboard's line (IRQ 1, or the USB controller's
+ * vector) and an idle CPU's wake-ups step at each key press, which times
+ * someone's typing from another account. Rounding keeps the answer live
+ * (no kept copy, as HWINFO_RANDOM has): System Monitor computes rates
+ * from its own clock between two samples, and a copy up to a second old
+ * would make those rates jump. Rounding down keeps every count monotonic
+ * and keeps a <= b between two counts that had it.
+ */
+_Static_assert((HWINFO_INTERRUPTS_COARSE & (HWINFO_INTERRUPTS_COARSE - 1)) == 0,
+               "the step is a power of two (a mask rounds down)");
+#define IRQ_COARSE(n) ((n) & ~(uint64_t)(HWINFO_INTERRUPTS_COARSE - 1))
+
+static void interrupts_coarsen(struct hwinfo_interrupts *q)
+{
+    for (int line = 0; line < 16; line++)
+        q->irq[line] = IRQ_COARSE(q->irq[line]);
+    q->spurious = IRQ_COARSE(q->spurious);
+    /* All entries, not only cpu_count/source_count ones: the unused ones
+     * are zero (hwinfo_fill cleared the answer), and so stay. */
+    for (int i = 0; i < HWINFO_CPUS_MAX; i++) {
+        q->cpus[i].timer_ticks = IRQ_COARSE(q->cpus[i].timer_ticks);
+        q->cpus[i].ipis = IRQ_COARSE(q->cpus[i].ipis);
+        q->cpus[i].shootdowns = IRQ_COARSE(q->cpus[i].shootdowns);
+        q->cpu_idle[i].ticks = IRQ_COARSE(q->cpu_idle[i].ticks);
+        q->cpu_idle[i].sleeps = IRQ_COARSE(q->cpu_idle[i].sleeps);
+    }
+    for (int i = 0; i < HWINFO_IRQ_SOURCES_MAX; i++)
+        q->sources[i].count = IRQ_COARSE(q->sources[i].count);
+    q->h.flags |= HWINFO_FLAG_COARSE;
+}
+
 int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 {
     size_t full = answer_size(op);
@@ -314,7 +406,11 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         }
         break;
     }
-    case HWINFO_INTERRUPTS: inventory_interrupts(answer); break;
+    case HWINFO_INTERRUPTS:
+        inventory_interrupts(answer);
+        if (!root)
+            interrupts_coarsen(answer);
+        break;
     case HWINFO_SYSTEM:     inventory_system(answer); break;
     case HWINFO_WATCHDOG:   watchdog_read(answer); break;
     case HWINFO_DRIVERS:
@@ -337,7 +433,14 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
     /* The power kit (drivers/power/power_meter.h): whole-system figures
      * for anyone (energies coarse unless root); per-thread and
      * per-program ones only of the caller's account unless root. */
-    case HWINFO_ENERGY:       power_meter_read(answer, root); break;
+    case HWINFO_ENERGY:
+        /* A recorder (`power report`) asks for the battery every few
+         * seconds instead of every 30: battery_poke is rate-limited to
+         * once a second by the driver, so asking costs nothing more. */
+        if (index == HWINFO_ENERGY_FRESH_BATTERY)
+            battery_poke();
+        power_meter_read(answer, root);
+        break;
     case HWINFO_DEVICE_POWER: power_devices_read(answer); break;
     case HWINFO_WAKEUPS:      power_wakeups_read(answer, cred_current().uid, root); break;
     case HWINFO_APP_ENERGY:   power_app_energy_read(answer, cred_current().uid, root); break;
@@ -345,6 +448,7 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
      * problem sentences only for root. */
     case HWINFO_BOOT_STAGES:  boot_stage_report(answer, root); break;
     case HWINFO_LOG_ENTRIES:  rc = hwinfo_log_entries(answer, index, root); break;
+    case HWINFO_BOOT_CHECK:   rc = hwinfo_boot_check(answer, root); break;
     /* The random generator: counts for anyone, exact for the person at
      * the computer (see hwinfo_random). */
     case HWINFO_RANDOM: {
@@ -364,9 +468,13 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
 
 int64_t sys_hwinfo(uint64_t op, uint64_t out, uint64_t size, uint64_t index, uint64_t a5)
 {
+    /* The fifth register is past HWINFO's arguments and must be 0, as
+     * abi/hwinfo.h says; one of the calls docs/APPS-SDK.md ("Reserved
+     * fields and unused arguments") lists as refusing it (K461). */
     if (op >= HWINFO_OP_COUNT || a5 != 0)
         return -EINVAL;
-    if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES)
+    if (index != 0 && op != HWINFO_NVME && op != HWINFO_LOG_ENTRIES &&
+        !(op == HWINFO_ENERGY && index == HWINFO_ENERGY_FRESH_BATTERY))
         return -EINVAL;
     if (op == HWINFO_NVME && index > 0xFFFFFFFFull)
         return -EINVAL;

@@ -31,6 +31,8 @@
 #include "proc/process.h"
 #include "proc/object.h"
 #include "proc/uaccess.h"
+#include "proc/signal.h"
+#include "abi/signal.h"
 #include "input/tty.h"
 #include "drivers/timer.h"
 #include "sched/wait.h"
@@ -423,6 +425,93 @@ long console_mode_read(struct console_state *s, char *out, size_t max, bool time
     }
 }
 
+/* ------------------------------------------------------ job control -- */
+
+/* Is `self` (or an ancestor) in the foreground of its console? */
+static bool in_foreground(struct process *self)
+{
+    if (self->terminal == NULL)
+        return process_in_foreground(self);
+    int64_t pid = terminal_foreground(self->terminal, NULL);
+    return pid != 0 && process_descends_from(self, pid);
+}
+
+/*
+ * CONSOLE_FOREGROUND_SET, CONSOLE_INTERRUPTS, CONSOLE_FOREGROUND_SIGNAL
+ * (abi/syscall.h): what the kernel's shell did inside the kernel
+ * (shell/jobs.c, wait_foreground), as narrow calls for kosh (G8d). The
+ * rules keep each console's keyboard inside one tree of programs: only
+ * the foreground passes it on, only down its own tree.
+ */
+static int64_t job_control(struct process *self, uint64_t op, uint64_t argument)
+{
+    struct terminal *t = self->terminal;
+    int64_t me = process_pid(self);
+
+    if (op == CONSOLE_INTERRUPTS) {
+        if (t == NULL)
+            return (int64_t)(tty_interrupt_count() & INT64_MAX);
+        if (terminal_hung_up(t))
+            return -EPIPE;
+        return (int64_t)(terminal_interrupts(t) & INT64_MAX);
+    }
+
+    if (op == CONSOLE_FOREGROUND_SIGNAL) {
+        int signal = (int)argument;
+        if (argument > SIGNAL_MAX ||
+            (signal != SIGINT && signal != SIGTERM && signal != SIGHUP && signal != SIGKILL))
+            return -EINVAL;
+        int64_t by = 0;
+        int64_t pid = t != NULL ? terminal_foreground(t, &by) : process_foreground(&by);
+        if (by != me || pid == me)
+            return -EPERM;              /* not the one who handed it over */
+        struct process *target = process_find(pid);
+        if (target == NULL)
+            return -ESRCH;
+        int err = 0;
+        if (signal == SIGKILL)
+            err = process_kill(target);
+        else
+            signal_send_tree(target, signal);
+        process_put(target);
+        return err;
+    }
+
+    /* CONSOLE_FOREGROUND_SET */
+    if (argument == 0 || argument > (uint64_t)INT64_MAX)
+        return -ESRCH;
+    int64_t pid = (int64_t)argument;
+    /* Taking it back is always allowed to the one who handed it over:
+     * the program it went to may have ended between the check below and
+     * the hand-over, leaving nobody to give it back. */
+    int64_t by = 0;
+    if (t != NULL)
+        terminal_foreground(t, &by);
+    else
+        process_foreground(&by);
+    bool taking_back = pid == me && by == me;
+    if (!taking_back && !in_foreground(self))
+        return -EPERM;
+    if (pid != me) {
+        struct process *target = process_find(pid);
+        if (target == NULL)
+            return -ESRCH;
+        bool ended = process_has_ended(target);
+        bool ours = target != self && process_descends_from(target, me) &&
+                    target->terminal == t;
+        process_put(target);
+        if (ended)
+            return -ESRCH;
+        if (!ours)
+            return -EPERM;
+    }
+    if (t != NULL)
+        terminal_hand_foreground(t, pid, me);
+    else
+        process_hand_foreground(pid, me);
+    return 0;
+}
+
 /* -------------------------------------------------- the system call -- */
 
 int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, uint64_t a4,
@@ -441,6 +530,9 @@ int64_t sys_console_mode(uint64_t op, uint64_t mode_address, uint64_t handle, ui
         kobject_put(object);
         return copy_to_user((void *)mode_address, &mode, sizeof mode) < 0 ? -EFAULT : 0;
     }
+    if (op == CONSOLE_FOREGROUND_SET || op == CONSOLE_INTERRUPTS ||
+        op == CONSOLE_FOREGROUND_SIGNAL)
+        return handle != 0 ? -EINVAL : job_control(self, op, mode_address);
     if (handle != 0)
         return -EINVAL;
     struct console_state *s = console_state_of(self->terminal);

@@ -12,6 +12,7 @@
 #include "proc/process.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
+#include "fs/vfs.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "abi/syscall.h"
@@ -260,4 +261,53 @@ KTEST(sessionk_starts_a_desktop_ended_from_a_task_manager_again)
     KCHECK(ended_pids[2] > ended_pids[1]);      /* ...and again */
     KCHECK_EQ(console_mode, SESSION_CONSOLE_CONTINUE);
     KCHECK(strstr(console_text, "crashed too often") != NULL);
+}
+
+/* ------------------------------------------------- the logout's /tmp -- */
+
+/* A logout empties /tmp only once every program of the session is gone:
+ * one still running could keep adding files, or hold one open, and the
+ * next person would find the rest (session.c, empty_tmp). Here a `spin
+ * sleep` the logout counts but never tells to end (session_test_
+ * unstoppable) - a program that does not end when told: the logout still
+ * ends the session, after its wait (END_WAIT_MS), and /tmp keeps its
+ * file. Results are taken first; the checks come after the clean-up (a
+ * KCHECK returns). */
+#define KEPT_FILE "/tmp/ktlogout-kept"
+KTEST(logout_keeps_tmp_while_a_program_of_the_session_still_runs)
+{
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(KEPT_FILE, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f), 0);
+    vfs_close(f);
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p;
+    int spawned = process_spawn("spin", argv, 2, NULL, &p);
+    if (spawned != 0) {
+        vfs_unlink(KEPT_FILE);
+        KCHECK_EQ(spawned, 0);
+    }
+    session_test_unstoppable(p->pid);
+    session_test_login("ktlogout", (struct cred){ .uid = 1000, .gid = 1000 });
+
+    uint64_t start = timer_uptime_ms();
+    int64_t logged_out = session_test_logout();
+    uint64_t took = timer_uptime_ms() - start;
+    bool someone_after = session_user(NULL, 0, NULL);
+    struct file_info info;
+    bool kept = vfs_stat(KEPT_FILE, &info) == 0;
+    int status = -1;
+    bool still_running = process_wait(p, &status, false, timer_ticks()) == -ETIMEDOUT;
+
+    session_test_unstoppable(0);
+    session_test_forget();
+    process_kill(p);
+    process_wait(p, NULL, false, WAIT_FOREVER);
+    process_release(p);
+    vfs_unlink(KEPT_FILE);
+
+    KCHECK_EQ(logged_out, 0);
+    KCHECK(!someone_after);                 /* the session ended all the same */
+    KCHECK(still_running);                  /* (the stand-in really ran on)   */
+    KCHECK(took >= 3000);                   /* it waited (END_WAIT_MS, 3 s)    */
+    KCHECK(kept);                           /* and /tmp was left as it was    */
 }

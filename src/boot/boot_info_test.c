@@ -8,6 +8,7 @@
  */
 #include "test/ktest.h"
 #include "boot/boot_info.h"
+#include "arch/x86_64/cpu_info.h"
 #include "boot/boot_policy.h"
 #include "lib/string.h"
 #include "lib/format.h"
@@ -126,7 +127,7 @@ KTEST(boot_steps_keep_the_first_time_only)
  */
 KTEST(boot_modules_fit_up_to_the_limit_and_more_are_dropped_and_counted)
 {
-    KCHECK(BOOT_MAX_MODULES >= 256);
+    KCHECK(BOOT_MAX_MODULES >= 512);
     KCHECK(BOOT_MAX_MEMORY_REGIONS >= 2 * BOOT_MAX_MODULES);
     KCHECK_EQ(boot_info()->modules_dropped, 0);
     KCHECK(boot_info()->module_count > 0 && boot_info()->module_count <= BOOT_MAX_MODULES);
@@ -261,28 +262,28 @@ KTEST(boot_module_addresses_are_checked)
 {
     const uint64_t hhdm = 0xffff800000000000ull;
     uint64_t physical = 1;
-    KCHECK(boot_module_location(hhdm + 0x100000, 4096, hhdm, &physical) == NULL);
+    KCHECK(boot_module_location(hhdm + 0x100000, 4096, hhdm, 0, &physical) == NULL);
     KCHECK_EQ(physical, 0x100000u);
-    KCHECK(boot_module_location(hhdm, 0, hhdm, &physical) == NULL);   /* empty file at 0 */
+    KCHECK(boot_module_location(hhdm, 0, hhdm, 0, &physical) == NULL);   /* empty file at 0 */
     KCHECK_EQ(physical, 0u);
     /* Below the direct map: the old subtraction wrapped. */
-    KCHECK(boot_module_location(0x100000, 4096, hhdm, &physical) != NULL);
+    KCHECK(boot_module_location(0x100000, 4096, hhdm, 0, &physical) != NULL);
     KCHECK_EQ(physical, 0u);
     /* Past 2^52, by start or by size; sizes that would wrap. (A direct
      * map at 0 here: with the real offset the high addresses would wrap
      * first, and be refused for that instead.) */
-    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT, 1, 0, &physical) != NULL);
-    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4097, 0, &physical) != NULL);
-    KCHECK(boot_module_location(hhdm + 0x1000, UINT64_MAX, hhdm, &physical) != NULL);
-    KCHECK(boot_module_location(UINT64_MAX, 2, 0, &physical) != NULL);
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT, 1, 0, 0, &physical) != NULL);
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4097, 0, 0, &physical) != NULL);
+    KCHECK(boot_module_location(hhdm + 0x1000, UINT64_MAX, hhdm, 0, &physical) != NULL);
+    KCHECK(boot_module_location(UINT64_MAX, 2, 0, 0, &physical) != NULL);
     /* Up to the limit exactly: fine. */
-    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4096, 0, &physical) == NULL);
+    KCHECK(boot_module_location(BOOT_PHYSICAL_LIMIT - 4096, 4096, 0, 0, &physical) == NULL);
     KCHECK_EQ(physical, BOOT_PHYSICAL_LIMIT - 4096);
-    /* This boot's files all passed. */
+    /* This boot's files all passed, against this processor's limit. */
+    const uint64_t limit = boot_info()->physical_limit;
     for (size_t i = 0; i < boot_info()->module_count; i++) {
         const struct boot_module *mod = &boot_info()->modules[i];
-        KCHECK(mod->physical < BOOT_PHYSICAL_LIMIT &&
-               mod->size <= BOOT_PHYSICAL_LIMIT - mod->physical);
+        KCHECK(mod->physical < limit && mod->size <= limit - mod->physical);
     }
 }
 
@@ -291,31 +292,100 @@ KTEST(boot_module_addresses_are_checked)
 KTEST(boot_memory_map_entries_never_overflow)
 {
     uint64_t length = 0x1000;
-    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_KEPT);
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length, 0), BOOT_REGION_KEPT);
     KCHECK_EQ(length, 0x1000u);
     length = 0;
-    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_DROPPED);
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length, 0), BOOT_REGION_DROPPED);
     length = 0x1000;
-    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT, &length), BOOT_REGION_DROPPED);
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT, &length, 0), BOOT_REGION_DROPPED);
     length = 0x1000;
-    KCHECK_EQ(boot_memory_region_fix(UINT64_MAX - 0xfff, &length), BOOT_REGION_DROPPED);
+    KCHECK_EQ(boot_memory_region_fix(UINT64_MAX - 0xfff, &length, 0), BOOT_REGION_DROPPED);
     /* Wraps past 2^64: cut at the limit. */
     length = UINT64_MAX;
-    KCHECK_EQ(boot_memory_region_fix(0x100000, &length), BOOT_REGION_CLAMPED);
+    KCHECK_EQ(boot_memory_region_fix(0x100000, &length, 0), BOOT_REGION_CLAMPED);
     KCHECK_EQ(0x100000 + length, BOOT_PHYSICAL_LIMIT);
     /* Runs past the limit: cut; ends at it exactly: kept. */
     length = 0x3000;
-    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length),
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length, 0),
               BOOT_REGION_CLAMPED);
     KCHECK_EQ(length, 0x1000u);
     length = 0x1000;
-    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length), BOOT_REGION_KEPT);
-    /* This boot's map: every entry kept ends inside the limit. */
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT - 0x1000, &length, 0), BOOT_REGION_KEPT);
+    /* This boot's map: every entry kept ends inside this processor's
+     * limit (K467). */
     const struct boot_info *b = boot_info();
     for (size_t i = 0; i < b->memory_count; i++)
-        KCHECK(b->memory[i].length > 0 && b->memory[i].base < BOOT_PHYSICAL_LIMIT &&
-               b->memory[i].length <= BOOT_PHYSICAL_LIMIT - b->memory[i].base);
+        KCHECK(b->memory[i].length > 0 && b->memory[i].base < b->physical_limit &&
+               b->memory[i].length <= b->physical_limit - b->memory[i].base);
     KCHECK_EQ(b->memory_invalid, 0u);
+}
+
+/*
+ * K467: one limit, the processor's own, for every check. The widths: 0
+ * (no CPUID leaf) and the impossible ones give the architecture's 52 bits;
+ * the Legion's Comet Lake H reports 39 bits (512 GiB), QEMU 40 or more.
+ */
+KTEST(boot_physical_limit_is_the_processors_own)
+{
+    KCHECK_EQ(boot_physical_limit_of(39), 1ull << 39);
+    KCHECK_EQ(boot_physical_limit_of(46), 1ull << 46);
+    KCHECK_EQ(boot_physical_limit_of(32), 1ull << 32);
+    KCHECK_EQ(boot_physical_limit_of(52), BOOT_PHYSICAL_LIMIT);
+    KCHECK_EQ(boot_physical_limit_of(0), BOOT_PHYSICAL_LIMIT);
+    KCHECK_EQ(boot_physical_limit_of(31), BOOT_PHYSICAL_LIMIT);
+    KCHECK_EQ(boot_physical_limit_of(53), BOOT_PHYSICAL_LIMIT);
+    KCHECK_EQ(boot_physical_limit_of(255), BOOT_PHYSICAL_LIMIT);
+    /* This boot worked it out from this processor (QEMU reports the leaf),
+     * before the memory map was copied. */
+    KCHECK(cpu_info()->physical_address_bits >= 32);
+    KCHECK_EQ(boot_info()->physical_limit,
+              boot_physical_limit_of(cpu_info()->physical_address_bits));
+}
+
+/* For a 39-bit and a 46-bit processor: an entry, a module and a runtime
+ * region past it are cut or refused; up to it exactly, they are kept. */
+KTEST(boot_inputs_are_checked_against_a_39_and_a_46_bit_limit)
+{
+    const uint32_t widths[] = { 39, 46 };
+    for (size_t w = 0; w < sizeof widths / sizeof widths[0]; w++) {
+        const uint64_t limit = boot_physical_limit_of(widths[w]);
+        uint64_t length, physical;
+        /* Memory map entries. */
+        length = 0x2000;
+        KCHECK_EQ(boot_memory_region_fix(limit - 0x2000, &length, limit), BOOT_REGION_KEPT);
+        length = 0x3000;
+        KCHECK_EQ(boot_memory_region_fix(limit - 0x1000, &length, limit), BOOT_REGION_CLAMPED);
+        KCHECK_EQ(length, 0x1000u);
+        length = 0x1000;
+        KCHECK_EQ(boot_memory_region_fix(limit, &length, limit), BOOT_REGION_DROPPED);
+        length = 0x1000;
+        KCHECK_EQ(boot_memory_region_fix(limit + 0x100000, &length, limit),
+                  BOOT_REGION_DROPPED);
+        length = UINT64_MAX;                        /* wraps: cut at the limit */
+        KCHECK_EQ(boot_memory_region_fix(0x100000, &length, limit), BOOT_REGION_CLAMPED);
+        KCHECK_EQ(0x100000 + length, limit);
+        /* Below 52 bits but past this processor: what was kept before. */
+        length = 0x1000;
+        KCHECK_EQ(boot_memory_region_fix(limit, &length, 0), BOOT_REGION_KEPT);
+        /* Modules (a direct map at 0, as above). */
+        KCHECK(boot_module_location(limit - 4096, 4096, 0, limit, &physical) == NULL);
+        KCHECK_EQ(physical, limit - 4096);
+        KCHECK(boot_module_location(limit - 4096, 4097, 0, limit, &physical) != NULL);
+        KCHECK_EQ(physical, 0u);
+        KCHECK(boot_module_location(limit, 1, 0, limit, &physical) != NULL);
+        KCHECK(boot_module_location(limit, 1, 0, 0, &physical) == NULL);
+        /* Runtime regions. */
+        KCHECK(boot_efi_region_problem(limit - 0x1000, 1, limit) == NULL);
+        KCHECK(boot_efi_region_problem(limit - 0x1000, 2, limit) != NULL);
+        KCHECK(boot_efi_region_problem(limit, 1, limit) != NULL);
+        KCHECK(boot_efi_region_problem(0, limit / 4096, limit) == NULL);
+        KCHECK(boot_efi_region_problem(0, limit / 4096 + 1, limit) != NULL);
+        KCHECK(boot_efi_region_problem(limit, 1, 0) == NULL);
+    }
+    /* A limit above 52 bits never widens a check past the architecture. */
+    uint64_t length = 0x1000;
+    KCHECK_EQ(boot_memory_region_fix(BOOT_PHYSICAL_LIMIT, &length, UINT64_MAX),
+              BOOT_REGION_DROPPED);
 }
 
 /* --- made-up UEFI memory maps (boot_efi_map_read) --- */
@@ -353,7 +423,7 @@ KTEST(efi_map_descriptors_are_checked_when_read)
     put_desc(map, 5, 11, UINT64_MAX & ~0xfffull, 1, rt);     /* physical + length wraps */
     put_desc(map, 6, 11, BOOT_PHYSICAL_LIMIT - 0x1000, 2, rt);   /* past 52 bits */
     put_desc(map, 7, 6, 0x80040000, 8, rt);                  /* data: kept */
-    KCHECK(boot_efi_map_read(b, map, 8 * DESC, DESC));
+    KCHECK(boot_efi_map_read(b, map, 8 * DESC, DESC));     /* physical_limit 0: 52 bits */
     KCHECK_EQ(b->efi_runtime_count, 2u);
     KCHECK_EQ(b->efi_runtime_invalid, 5u);
     KCHECK_EQ(b->efi_runtime_dropped, 0u);
@@ -361,8 +431,20 @@ KTEST(efi_map_descriptors_are_checked_when_read)
     KCHECK_EQ(b->efi_runtime[1].type, 6u);
     KCHECK(strstr(b->efi_runtime_invalid_first, "no pages") != NULL);
     for (size_t i = 0; i < b->efi_runtime_count; i++)
-        KCHECK(boot_efi_region_problem(b->efi_runtime[i].physical, b->efi_runtime[i].pages)
+        KCHECK(boot_efi_region_problem(b->efi_runtime[i].physical, b->efi_runtime[i].pages, 0)
                == NULL);
+
+    /* On a 39-bit processor (K467): a region past 2^39 is refused, one
+     * ending at it kept. */
+    b->physical_limit = 1ull << 39;
+    put_desc(map, 0, 5, (1ull << 39) - 0x2000, 2, rt);       /* ends at it: kept */
+    put_desc(map, 1, 6, (1ull << 39) - 0x1000, 2, rt);       /* across it */
+    put_desc(map, 2, 11, 1ull << 40, 1, rt);                 /* past it */
+    KCHECK(boot_efi_map_read(b, map, 3 * DESC, DESC));
+    KCHECK_EQ(b->efi_runtime_count, 1u);
+    KCHECK_EQ(b->efi_runtime_invalid, 2u);
+    KCHECK(strstr(b->efi_runtime_invalid_first, "beyond") != NULL);
+    b->physical_limit = 0;
 
     /* Too many: the first BOOT_MAX_EFI_RUNTIME kept, the rest counted. */
     for (size_t i = 0; i < 80; i++)
@@ -401,7 +483,7 @@ KTEST(efi_map_descriptors_are_checked_when_read)
  */
 KTEST(efi_map_address_and_length_are_checked_against_the_physical_limit)
 {
-    const uint64_t limit = 1ull << 39;          /* the Legion's i7-10750H: 39 bits */
+    const uint64_t limit = 1ull << 39;          /* the Legion's Comet Lake H: 39 bits */
     KCHECK(boot_efi_map_problem(0x7f000000, 0x3000, limit) == NULL);
     KCHECK(boot_efi_map_problem(limit - 0x1000, 0x1000, limit) == NULL);  /* ends at it */
     KCHECK(boot_efi_map_problem(0x1000, 0, limit) != NULL);                /* empty */
@@ -428,17 +510,17 @@ KTEST(efi_map_address_and_length_are_checked_against_the_physical_limit)
 /* The descriptor check itself, at its edges. */
 KTEST(efi_runtime_region_checks_at_the_edges)
 {
-    KCHECK(boot_efi_region_problem(0x1000, 1) == NULL);
-    KCHECK(boot_efi_region_problem(0, 1) == NULL);
-    KCHECK(boot_efi_region_problem(0x1000, 0) != NULL);
-    KCHECK(boot_efi_region_problem(0x1001, 1) != NULL);
-    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 1) == NULL);
-    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 2) != NULL);
-    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT, 1) != NULL);
-    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096) == NULL);
-    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096 + 1) != NULL);
-    KCHECK(boot_efi_region_problem(0, UINT64_MAX) != NULL);
-    KCHECK(boot_efi_region_problem(UINT64_MAX & ~0xfffull, 1) != NULL);
+    KCHECK(boot_efi_region_problem(0x1000, 1, 0) == NULL);
+    KCHECK(boot_efi_region_problem(0, 1, 0) == NULL);
+    KCHECK(boot_efi_region_problem(0x1000, 0, 0) != NULL);
+    KCHECK(boot_efi_region_problem(0x1001, 1, 0) != NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 1, 0) == NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT - 0x1000, 2, 0) != NULL);
+    KCHECK(boot_efi_region_problem(BOOT_PHYSICAL_LIMIT, 1, 0) != NULL);
+    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096, 0) == NULL);
+    KCHECK(boot_efi_region_problem(0, BOOT_PHYSICAL_LIMIT / 4096 + 1, 0) != NULL);
+    KCHECK(boot_efi_region_problem(0, UINT64_MAX, 0) != NULL);
+    KCHECK(boot_efi_region_problem(UINT64_MAX & ~0xfffull, 1, 0) != NULL);
     /* This boot's regions (UEFI in QEMU): none was refused. */
     KCHECK_EQ(boot_info()->efi_runtime_invalid, 0u);
 }

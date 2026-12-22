@@ -19,6 +19,7 @@
  * the list of failures Kovalen expects (user/musl/libc-test/).
  */
 #include "test/ktest.h"
+#include "lib/random.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "fs/vfs.h"
@@ -115,6 +116,46 @@ KTEST(a_program_built_with_musl_writes_to_a_redirected_output)
     KCHECK(strstr(text, "muslhello: all checks passed\n") != NULL);
     kfree(data);
     vfs_unlink(OUT);
+}
+
+/* K466: musl's getrandom waits for an unseeded generator, as Linux's
+ * blocks; GRND_NONBLOCK says EAGAIN. The generator is made not ready
+ * with a CPU source that always fails, so nothing seeds it behind the
+ * test's back; the program must still be waiting after 3 s (its
+ * GRND_NONBLOCK try alone takes one), and finish once it is ready. */
+static bool never_a_word(uint64_t *out)
+{
+    (void)out;
+    return false;
+}
+
+KTEST(musl_getrandom_waits_for_an_unseeded_generator)
+{
+    struct random_test_saved saved;
+    random_test_unready(&saved);
+    random_cpu_test_source before = random_set_cpu_test_source(never_a_word);
+    const char *argv[] = { "muslhello", "random-wait" };
+    struct cred user = CRED_USER;
+    struct process *p;
+    int err = process_spawn_with(argv[0], argv, 2, NULL, "/", 0, &user, NULL, &p);
+    KCHECK_EQ(err, 0);
+    int code = -99999;
+    if (err == 0) {
+        KCHECK(process_wait(p, &code, false, timer_deadline_ms(3000)) < 0);
+        random_set_cpu_test_source(before);
+        random_test_restore(&saved);
+        if (process_wait(p, &code, false, timer_deadline_ms(10000)) < 0) {
+            process_kill(p);
+            process_wait(p, &code, false, WAIT_FOREVER);
+            code = -99999;
+        }
+        process_release(p);
+        KCHECK_EQ(code, 0);
+    } else {
+        random_set_cpu_test_source(before);
+        random_test_restore(&saved);
+    }
+    KCHECK(random_ready());
 }
 
 /* Run a Phase 2 test program as `who` (spawn `flags`) with its output in

@@ -16,6 +16,11 @@
  *   DISK_KEEP_CHOOSE DISK_KEEP_NOT_NOW / _NEVER / _ASK_AGAIN  0       0
  *   DISK_KEEP_START  struct disk_keep_request *req  0                0
  *   DISK_KEEP_STATUS struct disk_keep_status *out   0                0
+ *   DISK_HOMES_STATUS   struct disk_homes_status *out    0           0
+ *   DISK_HOMES_SETUP    struct disk_homes_request *req   0           0
+ *   DISK_HOMES_RECOVERY struct disk_homes_request *req   struct disk_homes_key *out  0
+ *   DISK_HOMES_RELEASE  struct disk_homes_busy *out (or 0)  0       0
+ *   DISK_HOMES_ATTACH   struct disk_homes_request *req   0           0
  *
  * LOOKING (anyone)
  * The kernel keeps a DESCRIPTION of every disk: its partition table, the
@@ -60,6 +65,35 @@
  * ask again" (on the stick itself), START begins the setup in the
  * background with root's password (checked first: -EACCES), STATUS
  * follows it and hands over the recovery key ONCE, at its end.
+ *
+ * WHERE THE HOMES ARE (session/homes.h, session/vault.h; G8d stage 4)
+ * What the kernel shell's `homes` did, for the `homes` program. All of
+ * it is root's (-EPERM), never an agent's (-EACCES, also refused by the
+ * agent gate), and every request with a password is copied once and its
+ * password wiped in the kernel's copy at once.
+ *   HOMES_STATUS    where /home is, and for encrypted homes the volume,
+ *                   its key slots and who has one.
+ *   HOMES_SETUP     `device` (a partition, never on the NVMe SSD, never
+ *                   the boot partitions) becomes the encrypted volume and
+ *                   everything moves in: root's password is checked
+ *                   first (-EACCES); then it runs in the background as
+ *                   KEEP_START does, followed with DISK_KEEP_STATUS (the
+ *                   recovery key handed over once, at its end). -EEXIST:
+ *                   encrypted already; -ENODEV: no such partition;
+ *                   -EISDIR: a whole disk; -EROFS; -EBUSY: a setup runs.
+ *   HOMES_RECOVERY  a new recovery key (the old one stops working),
+ *                   with root's password (-EACCES). The out struct is
+ *                   written (zeros) BEFORE the key changes, so a bad
+ *                   pointer (-EFAULT) changes nothing.
+ *   HOMES_RELEASE   /home and /config into memory until the next login
+ *                   (the encrypted volume locked), so their disk can be
+ *                   changed. -EBUSY: files are open there, and `out`
+ *                   (optional) names the programs; -ENOENT: the homes are
+ *                   in memory already.
+ *   HOMES_ATTACH    back onto the disk now; for encrypted homes root's
+ *                   password opens the volume (an empty one: they open
+ *                   at the next login, and the call says -ENOKEY).
+ *                   -EALREADY: not released; -ENOENT: the disk is gone.
  *
  * UNWRITTEN DATA (G5; block/block.h, WHEN WRITES FAIL)
  * When a disk keeps refusing writes, what could not be written is KEPT
@@ -120,6 +154,11 @@
 #define DISK_KEEP_CHOOSE 9u
 #define DISK_KEEP_START  10u
 #define DISK_KEEP_STATUS 11u
+#define DISK_HOMES_STATUS   12u
+#define DISK_HOMES_SETUP    13u
+#define DISK_HOMES_RECOVERY 14u
+#define DISK_HOMES_RELEASE  15u
+#define DISK_HOMES_ATTACH   16u
 
 #define DISK_NAME_MAX   16
 #define DISK_PART_MAX   32          /* partitions described per disk         */
@@ -290,6 +329,9 @@ struct disk_status {
  * the disk refuses the job (-EBUSY) before anything is unmounted. The
  * "keep your files" setup (session/keepfiles.c) asks for this. */
 #define DISK_REQ_UNMOUNT_BOOT_ONLY (1u << 7)
+/* FORMAT: an ext4 volume instead of FAT32 (label: up to 11 characters,
+ * as for FAT32). Only with DISK_OP_FORMAT. */
+#define DISK_REQ_EXT4           (1u << 8)
 
 struct disk_request {
     uint32_t op;                    /* DISK_OP_*                             */
@@ -415,6 +457,51 @@ struct disk_keep_status {
     char     phase[128];            /* what it is doing now                 */
     char     message[256];          /* at the end: the outcome in words      */
     char     recovery_key[48];      /* FINISHED, read once; then ""          */
+};
+
+
+/* ------------------------------------------------ where the homes are -- */
+
+/* disk_homes_status.flags */
+#define DISK_HOMES_RELEASED     (1u << 0)   /* 'homes release': in memory    */
+#define DISK_HOMES_ON_DISK      (1u << 1)   /* `where` is /home's disk folder */
+#define DISK_HOMES_ENCRYPTED    (1u << 2)   /* an encrypted volume exists    */
+#define DISK_HOMES_OPEN         (1u << 3)   /*   and is open                 */
+#define DISK_HOMES_AES_NI       (1u << 4)   /*   with the processor's AES-NI */
+#define DISK_HOMES_RECOVERY_KEY (1u << 5)   /*   one slot is a recovery key  */
+#define DISK_HOMES_ROOT_IS_KEY  (1u << 6)   /* root's password is still the
+                                             * recovery key (a login used it) */
+#define DISK_HOMES_NAMES_CUT    (1u << 7)   /* a name list didn't fit        */
+
+#define DISK_HOMES_NAMES 256
+
+struct disk_homes_status {
+    uint32_t flags;
+    uint32_t slots_used;            /* OPEN: key slots in use               */
+    uint32_t slots_max;
+    uint32_t iterations;            /* OPEN: PBKDF2 rounds                  */
+    uint64_t data_bytes;            /* OPEN: the volume's size              */
+    char     device[DISK_NAME_MAX]; /* ENCRYPTED: the partition             */
+    char     where[256];            /* ON_DISK: /home's folder on its disk  */
+    char     with_key[DISK_HOMES_NAMES];    /* OPEN: who opens it, by name,
+                                             * separated by spaces          */
+    char     without_key[DISK_HOMES_NAMES]; /* OPEN: people without a key yet
+                                             * (accounts made before setup) */
+};
+
+struct disk_homes_request {
+    char     device[DISK_NAME_MAX]; /* SETUP: the partition; else ""       */
+    uint32_t reserved;              /* 0 (-EINVAL otherwise)                */
+    char     password[132];         /* root's (wiped by the kernel's copy;
+                                     * wipe yours)                         */
+};
+
+struct disk_homes_key {
+    char     key[48];               /* the new recovery key, shown once     */
+};
+
+struct disk_homes_busy {
+    char     programs[200];         /* RELEASE -EBUSY: who has files open   */
 };
 
 #endif

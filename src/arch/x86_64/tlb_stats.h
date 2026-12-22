@@ -83,6 +83,6 @@ struct tlb_caller {
 size_t tlb_callers(struct tlb_caller *out, size_t max);
 
 /* Print the counts and the callers (the shell's `cpus tlb`, the tests). */
-void tlb_stats_print(void);
+void tlb_stats_print(void (*print)(const char *format, ...));
 
 #endif

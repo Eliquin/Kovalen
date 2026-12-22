@@ -210,7 +210,7 @@ bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_
         }
         if (!(attribute & EFI_MEMORY_RUNTIME_BIT))
             continue;
-        const char *why = boot_efi_region_problem(physical, pages);
+        const char *why = boot_efi_region_problem(physical, pages, into->physical_limit);
         if (why != NULL) {
             if (into->efi_runtime_invalid++ == 0)
                 ksnprintf(into->efi_runtime_invalid_first, sizeof into->efi_runtime_invalid_first,
@@ -241,15 +241,6 @@ bool boot_efi_map_read(struct boot_info *into, const uint8_t *map, uint64_t map_
  * outside the direct map is mapped on its own; one we still can't read
  * becomes one warning and "Secure Boot: unknown".
  */
-/* The processor's physical address limit (CPUID 0x80000008, read by
- * cpu_info_collect before this runs), never above BOOT_PHYSICAL_LIMIT;
- * that limit when the processor did not say. */
-static uint64_t physical_limit(void)
-{
-    uint32_t bits = cpu_info()->physical_address_bits;
-    return bits >= 32 && bits < 52 ? 1ull << bits : BOOT_PHYSICAL_LIMIT;
-}
-
 void boot_info_collect_efi_runtime(void)
 {
     if (info.firmware != BOOT_FIRMWARE_UEFI64)
@@ -280,7 +271,7 @@ void boot_info_collect_efi_runtime(void)
                                                             : map_address;
     /* Where it is, before the direct map is read there or a mapping made
      * (G3c): wholly inside what this processor can address. */
-    const char *where = boot_efi_map_problem(physical_map, map_size, physical_limit());
+    const char *where = boot_efi_map_problem(physical_map, map_size, info.physical_limit);
     if (where != NULL) {
         ksnprintf(info.efi_map_problem, sizeof info.efi_map_problem,
                   "%s (%lu bytes at physical %#lx)", where, map_size, physical_map);
@@ -389,6 +380,12 @@ const char *boot_info_collect(void)
         return "the bootloader did not provide the higher-half direct map";
     info.hhdm_offset = hhdm_request.response->offset;
 
+    /* The processor's own physical address limit, once, for every check
+     * below and the runtime regions' later (K467). kmain has run
+     * cpu_info_collect before this; if it hadn't, the bits read 0 and
+     * the limit is the architecture's 52 bits, the old behaviour. */
+    info.physical_limit = boot_physical_limit_of(cpu_info()->physical_address_bits);
+
     if (kernel_address_request.response == NULL)
         return "the bootloader did not report the kernel's load address";
     info.kernel_physical_base = kernel_address_request.response->physical_base;
@@ -407,7 +404,7 @@ const char *boot_info_collect(void)
          * a real address (reserve_range, pmm_setup and the log rely on
          * it). A firmware's map with an entry that wraps or runs past the
          * physical address space loses only that part of it. */
-        enum boot_region_fix fix = boot_memory_region_fix(base, &length);
+        enum boot_region_fix fix = boot_memory_region_fix(base, &length, info.physical_limit);
         if (fix != BOOT_REGION_KEPT)
             info.memory_invalid++;
         if (fix == BOOT_REGION_DROPPED)
@@ -482,7 +479,7 @@ const char *boot_info_collect(void)
          * then stops, its own file unchecked. */
         uint64_t physical;
         if (boot_module_location((uint64_t)file->address, file->size, info.hhdm_offset,
-                                 &physical) == NULL) {
+                                 info.physical_limit, &physical) == NULL) {
             info.kernel_file_physical = physical;
             info.kernel_file_size = file->size;
         }
@@ -500,7 +497,8 @@ const char *boot_info_collect(void)
             struct limine_file *file = mods->modules[i];
             uint64_t physical = 0;
             const char *why = boot_module_location((uint64_t)file->address, file->size,
-                                                   info.hhdm_offset, &physical);
+                                                   info.hhdm_offset, info.physical_limit,
+                                                   &physical);
             if (why != NULL)
                 info.modules_dropped++;
             else if (boot_module_add(info.modules, &info.module_count, &info.modules_dropped,

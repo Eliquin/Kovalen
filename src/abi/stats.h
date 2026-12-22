@@ -8,6 +8,12 @@
  *   STATS_SCHED     struct sched_summary *out  0                        0
  *   STATS_PROCESS   int64_t pid                struct process_details * 0
  *   STATS_THREADS   struct kernel_thread_entry *out   size_t max        how many there are
+ *   STATS_PROFILE   uint64_t seconds (1-60)    struct stats_profile *out  0
+ *   STATS_MEMORY_MAP   struct stats_memory_map *out   0                 0
+ *   STATS_MEMORY_CHECK struct stats_memory_check *out 0                 0
+ *   STATS_MEMTEST      struct stats_memtest *io       0                 0
+ *   STATS_REPORT       uint64_t which (STATS_REPORT_*) char *out (STATS_REPORT_MAX)  bytes
+ *   STATS_ACPI_REPORT  const struct stats_acpi_request *  char *out     bytes
  *
  * WHY A SEPARATE CALL
  * SYS_SYSTEM_INFO (abi/syscall.h) answers "how much memory is free"; a
@@ -38,6 +44,54 @@
  * the keyboard's, the network's - can't be watched to time what someone
  * types.
  *
+ * STATS_PROFILE (root only, never an agent: -EPERM / -EACCES; G8d stage
+ * 4, the kernel shell's `profile`): samples where the processors spend
+ * their time for `seconds` (sched/profile.h), the caller waiting that
+ * long, then the top kernel functions and programs. -EBUSY: another
+ * profile runs.
+ *
+ * ROOT'S DIAGNOSTICS (G8d stage 4: the kernel shell's `mem map`, `mem
+ * check`, `memtest`, `cpus tlb` and `cpus locks` as programs). Root only
+ * (-EPERM), never an agent (-EACCES):
+ *   STATS_MEMORY_MAP    the physical memory map the boot loader gave, and
+ *                       the paging features (physical addresses: root's).
+ *   STATS_MEMORY_CHECK  the page allocator's and the heap's own data walked
+ *                       for damage (read-only).
+ *   STATS_MEMTEST       ONE step of a memory test: the kernel takes up to
+ *                       `mib` MiB of the free RAM it can spare (0: all it
+ *                       can spare - the free RAM less an eighth of the RAM,
+ *                       at least 64 MiB, kept for the system), writes
+ *                       `pattern` (STATS_MEMTEST_*, with `seed`) into all of
+ *                       it before reading any back (far more than the
+ *                       caches hold, so the reads come from the RAM),
+ *                       gives it back, and says what was wrong. The
+ *                       program loops over patterns and passes, so nothing
+ *                       is kept between calls. A signal stops a step
+ *                       (-EINTR, the RAM given back); -ENOMEM too little to
+ *                       spare. `memtest` (user/commands/memtest.c).
+ *   STATS_REPORT        a developer's text report into `out` (at most
+ *                       STATS_REPORT_MAX bytes, '\0'-ended; returns the
+ *                       length): STATS_REPORT_TLB, the TLB invalidations
+ *                       by cause and caller (PLAN.md K254);
+ *                       STATS_REPORT_LOCKS, how often the locks were
+ *                       contended (sync/sync_stats.h). Text, as the kernel
+ *                       shell printed it: these are for reading by a
+ *                       person while chasing a problem, and their layout
+ *                       follows the kernel's counters, so no program
+ *                       should parse them. -ERANGE: it was cut.
+ *   STATS_ACPI_REPORT   root's `acpi` (drivers/acpi/acpi_report.h): what
+ *                       the firmware's AML interpreter knows, as text for
+ *                       a person - the summary, the namespace tree below a
+ *                       path, the devices, one read-only method evaluated
+ *                       (a fixed list: _STA _BST _BIF _BIX _PSR _LID _BCL
+ *                       _BQC _TMP _HID _UID _ADR _CRS _STR _CRT), the
+ *                       recent notifications, the backlight's ways. Into
+ *                       `out` (request.size bytes, at most
+ *                       STATS_ACPI_REPORT_MAX); returns the whole length:
+ *                       -ERANGE when it did not fit (what fit is there,
+ *                       '\0'-ended). Text, for the same reason as
+ *                       STATS_REPORT. -ENOMEM: longer than the maximum.
+ *
  * Errors: -EINVAL an unknown op or a non-zero unused argument, -EFAULT a
  * bad pointer, -ESRCH (STATS_PROCESS) no program with that pid.
  */
@@ -50,6 +104,12 @@
 #define STATS_SCHED     1u
 #define STATS_PROCESS   2u
 #define STATS_THREADS   3u
+#define STATS_PROFILE   4u
+#define STATS_MEMORY_MAP    5u
+#define STATS_MEMORY_CHECK  6u
+#define STATS_MEMTEST       7u
+#define STATS_REPORT        8u
+#define STATS_ACPI_REPORT   9u
 
 /*
  * STATS_MEMORY: where the RAM is (all in bytes). How the parts relate:
@@ -171,5 +231,127 @@ struct kernel_thread_entry {
     uint16_t reserved;                      /* 0                              */
 };
 _Static_assert(sizeof(struct kernel_thread_entry) == 56, "struct kernel_thread_entry is ABI");
+
+/* STATS_PROFILE */
+#define STATS_PROFILE_SECONDS_MAX 60
+#define STATS_PROFILE_TOP         16
+
+struct stats_profile_entry {
+    char     name[48];              /* a kernel function, or a program     */
+    uint64_t samples;
+};
+
+struct stats_profile {
+    uint64_t samples, idle, kernel, user, dropped;
+    uint64_t ms;                    /* how long it ran                     */
+    uint32_t cpus;                  /* processors that took samples        */
+    uint32_t kernel_count;          /* kernel_top[0..kernel_count)         */
+    uint32_t user_count;            /* user_top[0..user_count)             */
+    uint32_t reserved;
+    struct stats_profile_entry kernel_top[STATS_PROFILE_TOP];   /* most first */
+    struct stats_profile_entry user_top[STATS_PROFILE_TOP];
+};
+_Static_assert(sizeof(struct stats_profile) == 64 + 2 * 16 * 56, "struct stats_profile is ABI");
+
+/* STATS_MEMORY_MAP */
+#define STATS_MAP_ENTRIES 256u
+
+#define STATS_MAP_USABLE              0u    /* free RAM                       */
+#define STATS_MAP_RESERVED            1u    /* firmware/devices               */
+#define STATS_MAP_ACPI_RECLAIMABLE    2u
+#define STATS_MAP_ACPI_NVS            3u
+#define STATS_MAP_BAD                 4u    /* broken RAM                     */
+#define STATS_MAP_BOOTLOADER          5u    /* the boot loader's, freed later */
+#define STATS_MAP_KERNEL              6u
+#define STATS_MAP_FRAMEBUFFER         7u
+#define STATS_MAP_UNKNOWN             8u
+
+struct stats_map_entry {
+    uint64_t base, length;              /* physical, bytes                   */
+    uint32_t type;                      /* STATS_MAP_*                       */
+    char     type_name[28];             /* the kernel's word for it          */
+};
+_Static_assert(sizeof(struct stats_map_entry) == 48, "struct stats_map_entry is ABI");
+
+#define STATS_PAGING_NX     (1u << 0)   /* no-execute protection             */
+#define STATS_PAGING_PAT    (1u << 1)   /* own page attribute table          */
+#define STATS_PAGING_GLOBAL (1u << 2)   /* global pages                      */
+
+struct stats_memory_map {
+    uint32_t count;                     /* entries in the map                */
+    uint32_t shown;                     /* entries[0..shown)                 */
+    uint64_t dropped;                   /* entries the boot ignored          */
+    uint64_t lost_pages;                /* usable pages ignored              */
+    uint32_t paging;                    /* STATS_PAGING_*                    */
+    uint32_t reserved;
+    uint64_t kva_used_pages, kva_total_pages, kva_allocations, kva_device_mappings;
+    struct stats_map_entry entries[STATS_MAP_ENTRIES];
+};
+_Static_assert(sizeof(struct stats_memory_map) == 64 + 48 * STATS_MAP_ENTRIES,
+               "struct stats_memory_map is ABI");
+
+/* STATS_MEMORY_CHECK */
+struct stats_memory_check {
+    uint32_t pages_ok;                  /* 1: the page allocator is consistent */
+    uint32_t heap_ok;                   /* 1: the kernel heap is consistent  */
+    char     pages_problem[192];        /* "" when ok                        */
+    char     heap_problem[192];
+};
+_Static_assert(sizeof(struct stats_memory_check) == 392, "struct stats_memory_check is ABI");
+
+/* STATS_MEMTEST: `mib`, `pattern` and `seed` in; the rest out. */
+#define STATS_MEMTEST_OWN_ADDRESS       0u
+#define STATS_MEMTEST_CHECKER           1u
+#define STATS_MEMTEST_CHECKER_INVERTED  2u
+#define STATS_MEMTEST_WALKING_ONES      3u
+#define STATS_MEMTEST_RANDOM            4u
+#define STATS_MEMTEST_PATTERNS          5u
+#define STATS_MEMTEST_BAD_MAX           16u
+
+struct stats_memtest_bad {
+    uint64_t phys;                      /* the first wrong word of its block */
+    uint64_t expected, actual;
+    uint64_t more;                      /* wrong words after it in the block */
+};
+
+struct stats_memtest {
+    uint64_t mib;                       /* in: 0 = all it can spare           */
+    uint32_t pattern;                   /* in: STATS_MEMTEST_*                */
+    uint32_t reserved;                  /* in: 0                              */
+    uint64_t seed;                      /* in: the random pattern's           */
+    /* out */
+    uint64_t tested_mib;                /* what it could take                 */
+    uint64_t spare_mib, free_mib, kept_mib;   /* the limits it worked to      */
+    uint64_t wrong;                     /* wrong words                        */
+    uint64_t ms;                        /* how long the step took             */
+    uint32_t bad_count;                 /* bad[0..bad_count)                  */
+    uint32_t reserved2;
+    struct stats_memtest_bad bad[STATS_MEMTEST_BAD_MAX];
+};
+_Static_assert(sizeof(struct stats_memtest) == 80 + 32 * STATS_MEMTEST_BAD_MAX,
+               "struct stats_memtest is ABI");
+
+/* STATS_REPORT */
+#define STATS_REPORT_TLB    0u
+#define STATS_REPORT_LOCKS  1u
+#define STATS_REPORT_MAX    16384u
+
+/* STATS_ACPI_REPORT */
+#define STATS_ACPI_SUMMARY    0u
+#define STATS_ACPI_TREE       1u        /* path: "" the whole namespace   */
+#define STATS_ACPI_DEVICES    2u
+#define STATS_ACPI_EVAL       3u        /* path: the method               */
+#define STATS_ACPI_EVENTS     4u
+#define STATS_ACPI_BACKLIGHT  5u
+#define STATS_ACPI_REPORT_MAX (8u << 20)
+#define STATS_ACPI_PATH_MAX   208u
+
+struct stats_acpi_request {
+    uint32_t part;                      /* STATS_ACPI_*                    */
+    uint32_t reserved;                  /* 0                               */
+    uint64_t size;                      /* bytes at `out`                  */
+    char     path[STATS_ACPI_PATH_MAX]; /* TREE and EVAL; "" otherwise     */
+};
+_Static_assert(sizeof(struct stats_acpi_request) == 224, "struct stats_acpi_request is ABI");
 
 #endif

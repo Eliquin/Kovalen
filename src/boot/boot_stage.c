@@ -123,6 +123,59 @@ bool boot_stage_hung(enum boot_stage stage, uint64_t start_ms, uint64_t now_ms)
     return now_ms - start_ms > (uint64_t)stages[stage].deadline_ms + BOOT_STAGE_HANG_GRACE_MS;
 }
 
+bool boot_stage_ended_late(enum boot_stage stage, uint64_t took_ms, bool waits_cut,
+                           uint64_t before_waits_ms)
+{
+    if ((unsigned)stage >= BOOT_STAGES)
+        return false;
+    /* A contained stage whose waits were cut stopped AT its deadline, by
+     * design: the cut itself (the timer's wake-up, then the warnings that
+     * report it) runs a few ms past it and is not an overrun (K448). It
+     * ran over only if its own work before the waits already took longer
+     * than the deadline. (A stage stuck after the cut is still the
+     * watchdog's: it is current until it ends.) */
+    if (waits_cut)
+        return before_waits_ms > stages[stage].deadline_ms;
+    return took_ms > stages[stage].deadline_ms;
+}
+
+size_t boot_stage_problem_line(enum boot_stage stage, const char *problem, char *out,
+                               size_t size)
+{
+    if (size == 0)
+        return 0;
+    if ((unsigned)stage >= BOOT_STAGES || problem == NULL) {
+        out[0] = '\0';
+        return 0;
+    }
+    const struct boot_stage_info *i = &stages[stage];
+    /* The class's answer is said here, once: a problem's own text says
+     * what went wrong, never what the boot does about it (K448). */
+    switch (i->class) {
+    case BOOT_STAGE_FATAL:
+        return ksnprintf(out, size, "boot stage '%s' failed: %s", i->name, problem);
+    case BOOT_STAGE_RECOVERABLE:
+        return ksnprintf(out, size, "Boot stage: %s FAILED - %s. No services start: the "
+                         "rescue console opens instead", i->name, problem);
+    case BOOT_STAGE_OPTIONAL:
+        return ksnprintf(out, size, "Boot stage: %s had a problem - %s. The boot goes on "
+                         "(an optional stage)", i->name, problem);
+    }
+    out[0] = '\0';
+    return 0;
+}
+
+void boot_stage_left_behind_problem(uint32_t longest_ms, const char *names, char *out,
+                                    size_t size)
+{
+    if (size == 0)
+        return;
+    /* What happened only: boot_stage_problem_line adds that the boot goes
+     * on. (tests/boot-stage-test.sh looks for this sentence.) */
+    ksnprintf(out, size, "did not finish within its deadline of %u ms (%s)", longest_ms,
+              names != NULL ? names : "");
+}
+
 enum boot_stage boot_stage_from_option(const char *cmdline, const char *what)
 {
     if (cmdline == NULL)
@@ -224,10 +277,18 @@ static void log_ended(enum boot_stage s)
      * and the CPUs' counters agree only to within their sync: a very
      * short stage can seem to end before it began. */
     uint64_t took = to > from ? to - from : 0;
-    r->late = took > stages[s].deadline_ms;
-    bool late = r->late, failed = r->failed;
+    /* A contained stage: how long its own work took before its waits. */
+    uint64_t waits = r->waits_tsc != 0 ? boot_stage_tsc_to_ms(origin_tsc, r->waits_tsc, tsc_hz)
+                                       : to;
+    uint64_t before_waits = waits > from ? waits - from : 0;
+    r->late = boot_stage_ended_late(s, took, r->abandoned, before_waits);
+    bool late = r->late, failed = r->failed, cut = r->abandoned;
     spin_unlock_irqrestore(&lock, flags);
-    if (late)
+    if (cut && !late)
+        /* Its warnings said what was left behind; this is the time only. */
+        klog_info("Boot stage: %s - %lu ms (from %lu to %lu ms), stopped waiting at its "
+                  "deadline of %u ms", stages[s].name, took, from, to, stages[s].deadline_ms);
+    else if (late)
         klog_warn("Boot stage: %s - %lu ms (from %lu to %lu ms), over its deadline of %u ms",
                   stages[s].name, took, from, to, stages[s].deadline_ms);
     else
@@ -349,19 +410,19 @@ void boot_stage_fail(const char *format, ...)
     spin_unlock_irqrestore(&lock, flags);
 
     const struct boot_stage_info *i = &stages[s];
+    char line[sizeof problem + 128];
+    boot_stage_problem_line(s, problem, line, sizeof line);
     switch (i->class) {
     case BOOT_STAGE_FATAL:
-        panic("boot stage '%s' failed: %s", i->name, problem);
+        panic("%s", line);
     case BOOT_STAGE_RECOVERABLE:
-        klog_fail("Boot stage: %s FAILED - %s. No services start: the rescue console opens "
-                  "instead", i->name, problem);
+        klog_fail("%s", line);
         if (rescue_reason[0] == '\0')
             ksnprintf(rescue_reason, sizeof rescue_reason, "boot stage '%s' failed: %s",
                       i->name, problem);
         break;
     case BOOT_STAGE_OPTIONAL:
-        klog_warn("Boot stage: %s had a problem - %s. The boot goes on (an optional stage)",
-                  i->name, problem);
+        klog_warn("%s", line);
         break;
     }
 }
@@ -491,11 +552,12 @@ static int contained_worker(void *argument)
     return 0;
 }
 
-size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count)
+size_t boot_stage_contain_from(struct boot_stage_contained *runs, size_t count,
+                               uint64_t start_ms)
 {
     /* Every worker first, so they run side by side; then the waits, each
-     * until its own deadline from this common start. */
-    uint64_t start_ms = timer_uptime_ms();
+     * until its own deadline from `start_ms` (the stage's start, for a
+     * stage's workers: so its waits end by the stage's deadline). */
     bool inline_run[BOOT_STAGE_WORKERS_MAX] = { false };
     KASSERT(count <= BOOT_STAGE_WORKERS_MAX);
     for (size_t i = 0; i < count; i++) {
@@ -544,6 +606,11 @@ size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count)
         finished += done;
     }
     return finished;
+}
+
+size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count)
+{
+    return boot_stage_contain_from(runs, count, timer_uptime_ms());
 }
 
 bool boot_stage_contain(struct boot_stage_contained *run, const char *name,
@@ -625,11 +692,21 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
         run->record.deadline_ms = deadline;
         spin_unlock_irqrestore(&lock, flags);
     }
+    /* The workers' deadlines count from the stage's start, as the stage's
+     * own and the watchdog's do: the work the stage did before (block_init,
+     * the PCI walk) is inside them, and its waits end by its deadline -
+     * not that work's few ms past it (K448). Its start is known: a
+     * contained stage comes after the timer (boot_stage_clock_ready). */
+    uint64_t now_ms = timer_uptime_ms();
     uint64_t flags = spin_lock_irqsave(&lock);
     workers_used += count;              /* the report lists them from now */
+    records[s].waits_tsc = now_tsc();
+    uint64_t stage_start_ms = records[s].start_ms;
     spin_unlock_irqrestore(&lock, flags);
+    if (!clock_is_known() || stage_start_ms == 0 || stage_start_ms > now_ms)
+        stage_start_ms = now_ms;        /* no clock at its start: from now */
 
-    size_t in_time = boot_stage_contain_all(runs, count);
+    size_t in_time = boot_stage_contain_from(runs, count, stage_start_ms);
 
     /* Who was left behind: each named in a warning, all in the stage's
      * problem (short: the record keeps 96 characters). */
@@ -648,8 +725,9 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
             longest = r.deadline_ms;
         size_t at = strlen(names);
         ksnprintf(names + at, sizeof names - at, "%s%s", at > 0 ? ", " : "", r.name);
+        /* (That the boot goes on is the stage's line to say, once, below.) */
         klog_warn("Boot stage: %s: its worker '%s' did not finish within its deadline of %u ms; "
-                  "the boot goes on without it (its devices may still appear later)",
+                  "its devices may still appear later",
                   stages[s].name, r.name, r.deadline_ms);
     }
     if (left == 0)
@@ -657,8 +735,9 @@ size_t boot_stage_run_workers(const struct boot_stage_work *works, size_t count,
     flags = spin_lock_irqsave(&lock);
     records[s].abandoned = true;
     spin_unlock_irqrestore(&lock, flags);
-    boot_stage_fail("did not finish within its deadline of %u ms (%s); the boot goes on "
-                    "without it", longest, names);
+    char problem[sizeof records[0].problem];
+    boot_stage_left_behind_problem(longest, names, problem, sizeof problem);
+    boot_stage_fail("%s", problem);
     return in_time;
 }
 

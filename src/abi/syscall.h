@@ -147,7 +147,8 @@ enum syscall_number {
      * (the program should exit now: the session takes over), -EACCES =
      * wrong name or password (after a delay), -EPERM = not the login
      * screen. LOGIN_LOGOUT: end the session of whoever is logged in -
-     * only they (or root) may. LOGIN_UNLOCK: is `password` the logged-in
+     * root, the secure screen, or the person's own program while it is
+     * in the foreground (G8d: not from a window in the background). LOGIN_UNLOCK: is `password` the logged-in
      * user's? Only the kernel's secure screen may ask (docs/SERVICES.md
      * section 14); a right one unlocks the session: 0 = yes, -EACCES =
      * no, -EPERM = not the secure screen, -ENOENT = nobody logged in.
@@ -254,6 +255,10 @@ enum syscall_number {
      * socket's handle is -EBADF. Offsets over INT64_MAX: -EINVAL. */
     SYS_FILE_PREAD      = 93, /* (int handle, void *buffer, size_t size, uint64_t offset) -> bytes read */
     SYS_FILE_PWRITE     = 94, /* (int handle, const void *data, size_t size, uint64_t offset) -> bytes written */
+    /* Accounts, made and changed by root (G8d stage 4: the kernel shell's
+     * `users` and `passwd NAME`; struct account_request below). */
+    SYS_ACCOUNT         = 95, /* (uint32_t op = ACCOUNT_*, const struct account_request *,
+                               *  void *out, size_t out_size)            -> see ACCOUNT_* */
     SYS_COUNT
 };
 
@@ -289,7 +294,9 @@ enum syscall_number {
                                          * first starts the person's startup apps */
 #define LOGIN_LOCK    7u                /* lock the session: the kernel's secure
                                          * screen asks for the password (the
-                                         * session's desktop, the secure screen) */
+                                         * session's desktop, the secure screen;
+                                         * root or the person logged in from a
+                                         * program in the foreground, G8d) */
 #define LOGIN_SECURE_INFO 8u            /* (info) the secure screen only: why it
                                          * was started (LOGIN_SECURE_*); info's
                                          * last_name is who is logged in */
@@ -451,6 +458,36 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
  *   CONSOLE_MODE_GET_TERMINAL   the mode of the terminal window `handle`
  *                               (RIGHT_READ; the Terminal app asks)
  * -EINVAL: unknown flags, or reserved bytes not 0 (`depth` is ignored).
+ *
+ * JOB CONTROL (G8d: what a shell in user space - kosh - needs; a2 is
+ * not an address for these, handle must be 0):
+ *   CONSOLE_FOREGROUND_SET      a2 = pid: give the keyboard (reading, the
+ *                               mode) of the caller's console to `pid`.
+ *                               The caller must be in the foreground now
+ *                               (it or an ancestor), and `pid` the caller
+ *                               itself or a program it started (directly
+ *                               or not) on the same console: a program can
+ *                               only pass the keyboard down its own tree,
+ *                               never take it from another. When `pid`
+ *                               ends, the keyboard goes back to the caller
+ *                               by itself, before the caller can see the
+ *                               end (SYS_WAIT, SYS_HANDLE_WAIT). -EPERM
+ *                               (not in the foreground - checked first, so
+ *                               a background program learns nothing; not
+ *                               its program; another console), -ESRCH (pid
+ *                               0, or no such program, or it has ended)
+ *   CONSOLE_INTERRUPTS          Ctrl+C presses on the caller's console so
+ *                               far (a counter: compare two readings);
+ *                               -EPIPE once its terminal window is gone
+ *   CONSOLE_FOREGROUND_SIGNAL   a2 = SIGINT, SIGTERM or SIGHUP: to the
+ *                               program the caller handed the keyboard to
+ *                               and everything it started (the job Ctrl+C
+ *                               reaches); SIGKILL ends that program. Only
+ *                               the program that handed it over (-EPERM),
+ *                               -ESRCH if it has ended, -EINVAL for any
+ *                               other signal
+ * An agent may make none of the three (docs/AGENTS.md: the console is the
+ * person's; a shell run by an agent reads a pipe, not the keyboard).
  */
 #define CONSOLE_LINE_MODE           (1u << 0)
 #define CONSOLE_ECHO                (1u << 1)
@@ -462,6 +499,9 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
 #define CONSOLE_MODE_SET            1u
 #define CONSOLE_MODE_SET_FLUSH      2u
 #define CONSOLE_MODE_GET_TERMINAL   3u
+#define CONSOLE_FOREGROUND_SET      4u
+#define CONSOLE_INTERRUPTS          5u
+#define CONSOLE_FOREGROUND_SIGNAL   6u
 #define CONSOLE_MODE_DEPTH          8u
 #define CONSOLE_LINE_MAX            1024u   /* longest line in line mode */
 struct console_mode {
@@ -663,6 +703,72 @@ struct account_entry {
 };
 #define ACCOUNT_LIST_MAX 16
 _Static_assert(sizeof(struct account_entry) == 136, "struct account_entry is ABI");
+
+/*
+ * SYS_ACCOUNT (G8d stage 4): what the kernel shell's `users` and
+ * `passwd NAME` did, for the programs `users` and `passwd` and for
+ * Settings. Root only (-EPERM), never an agent (-EACCES; an agent is
+ * never root either). Each change is in the security log (accountk
+ * writes it). The request is copied once; its password is wiped in the
+ * kernel's copy as soon as it was used.
+ *
+ *   ACCOUNT_CREATE        name, password -> the new uid. Its home,
+ *                         /home/NAME, is made too (if that fails the
+ *                         account stays, and the home is made at its first
+ *                         login: ACCOUNT_STATUS_HOME_LATER in `out`, a
+ *                         uint32_t, when out_size >= 4). -EINVAL: not a
+ *                         name (abi rules: 1-31 of a-z 0-9 _ -, starting
+ *                         with a letter or _, not a reserved one) or not a
+ *                         password (1-128 bytes, no control characters);
+ *                         -EEXIST; -ENOSPC (ACCOUNT_LIST_MAX accounts);
+ *                         -EROFS (the store can't be written)
+ *   ACCOUNT_DELETE        name; flags ACCOUNT_DELETE_HOME deletes its home
+ *                         too, else root keeps its files as /home/NAME.old.
+ *                         0 once the account is gone; `out` (NULL, or a
+ *                         struct account_deleted) then says what became of
+ *                         its home - an error there does not bring the
+ *                         account back. -EPERM for root itself; -EBUSY
+ *                         while NAME is logged in; -ENOENT; -EINVAL for an
+ *                         `out` smaller than the struct
+ *   ACCOUNT_SET_PASSWORD  name, password -> 0. -ENOENT; -EINVAL. (Root
+ *                         sets anyone's without the old one; a person
+ *                         changes their own with SYS_LOGIN's LOGIN_PASSWORD.)
+ *   ACCOUNT_STATUS        request NULL; `out` a struct account_status.
+ *                         Anyone may ask (not root only); the built-in
+ *                         password flag is given to root alone.
+ */
+#define ACCOUNT_CREATE        1u
+#define ACCOUNT_DELETE        2u
+#define ACCOUNT_SET_PASSWORD  3u
+#define ACCOUNT_STATUS        4u
+#define ACCOUNT_DELETE_HOME   (1u << 0)     /* account_request.flags */
+#define ACCOUNT_STATUS_HOME_LATER (1u << 0) /* ACCOUNT_CREATE's out  */
+#define ACCOUNT_REQUEST_PASSWORD_MAX 129    /* with its '\0'         */
+struct account_request {
+    char     name[ACCOUNT_NAME_MAX];                /* '\0'-terminated  */
+    char     password[ACCOUNT_REQUEST_PASSWORD_MAX]; /* '\0'-terminated */
+    uint8_t  reserved[3];                           /* 0                */
+    uint32_t flags;                                 /* ACCOUNT_DELETE_* */
+};
+_Static_assert(sizeof(struct account_request) == 168, "struct account_request is ABI");
+
+struct account_deleted {
+    int32_t  home_error;            /* 0, or why the home could not be
+                                     * deleted or kept (-errno)             */
+    uint32_t reserved;
+    char     kept[256];             /* where root keeps its files, or ""    */
+};
+_Static_assert(sizeof(struct account_deleted) == 264, "struct account_deleted is ABI");
+
+#define ACCOUNT_STATUS_PERSISTENT       (1u << 0)   /* on a system disk         */
+#define ACCOUNT_STATUS_HOMES_KEPT       (1u << 1)   /* homes on a disk          */
+#define ACCOUNT_STATUS_ROOT_DEFAULT     (1u << 2)   /* root has "toor" (root asks) */
+struct account_status {
+    uint32_t flags;                 /* ACCOUNT_STATUS_*                     */
+    uint32_t reserved;
+    char     homes[256];            /* where the homes are kept, or ""      */
+};
+_Static_assert(sizeof(struct account_status) == 264, "struct account_status is ABI");
 
 /*
  * Filled in by SYS_CPU_STATS: one entry per processor that schedules

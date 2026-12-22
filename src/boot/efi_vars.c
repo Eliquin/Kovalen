@@ -222,7 +222,7 @@ static bool in_runtime(const struct boot_info *boot, uint64_t address, uint64_t 
             continue;
         /* boot_info kept only regions that pass this; checked again so
          * the end below is never computed for one that would overflow. */
-        if (boot_efi_region_problem(r->physical, r->pages) != NULL)
+        if (boot_efi_region_problem(r->physical, r->pages, boot->physical_limit) != NULL)
             continue;
         uint64_t end = r->physical + r->pages * PAGE_SIZE;
         if (address >= r->physical && address < end && size <= end - address)
@@ -301,7 +301,7 @@ static enum secure_boot_state read_secure_boot(const struct boot_info *boot,
     bool too_large = false;
     for (size_t i = 0; i < boot->efi_runtime_count && !too_large; i++) {
         const struct boot_efi_region *r = &boot->efi_runtime[i];
-        if (boot_efi_region_problem(r->physical, r->pages) != NULL)
+        if (boot_efi_region_problem(r->physical, r->pages, boot->physical_limit) != NULL)
             continue;                   /* never mapped (below) */
         if (r->pages > MAX_PAGES - pages)
             too_large = true;
@@ -324,7 +324,7 @@ static enum secure_boot_state read_secure_boot(const struct boot_info *boot,
     bool mapped = true;
     for (size_t i = 0; i < boot->efi_runtime_count && mapped; i++) {
         const struct boot_efi_region *r = &boot->efi_runtime[i];
-        if (boot_efi_region_problem(r->physical, r->pages) != NULL ||
+        if (boot_efi_region_problem(r->physical, r->pages, boot->physical_limit) != NULL ||
             r->physical >= LOWER_HALF_LIMIT ||
             r->pages > (LOWER_HALF_LIMIT - r->physical) / PAGE_SIZE)
             continue;                   /* can't be at its own address: left out */

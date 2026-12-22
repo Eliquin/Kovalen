@@ -10,13 +10,16 @@
  * diskman_start / diskman_cancel with the caller's credentials - so the
  * rule holds for any way into the disk manager, not only this one.
  * The DISK_KEEP_* calls (session/keepfiles.h) likewise: KEEP_INFO for
- * anyone, the rest root's, checked there.
+ * anyone, the rest root's, checked there. The DISK_HOMES_* calls (`homes`,
+ * G8d stage 4) are root's and never an agent's, checked in
+ * session/homes_sys.c and keepfiles_setup_partition.
  */
 #include "proc/syscall_disk.h"
 #include "proc/process.h"
 #include "proc/uaccess.h"
 #include "fs/diskman.h"
 #include "session/keepfiles.h"
+#include "session/homes_sys.h"
 #include "lib/sha256.h"            /* secure_zero */
 #include "block/block.h"
 #include "abi/disk.h"
@@ -133,6 +136,76 @@ static int64_t keep_start(uint64_t a, const struct cred *who)
     return err;
 }
 
+static int64_t homes_setup_op(uint64_t a, const struct cred *who)
+{
+    if (!user_range_ok(a, sizeof(struct disk_homes_request)))
+        return -EFAULT;
+    struct disk_homes_request req;
+    int err = copy_from_user(&req, (const void *)a, sizeof req) < 0 ? -EFAULT
+            : keepfiles_setup_partition(&req, who);
+    secure_zero(&req, sizeof req);
+    return err;
+}
+
+static int64_t homes_status_op(uint64_t a, const struct cred *who)
+{
+    if (!user_range_ok(a, sizeof(struct disk_homes_status)))
+        return -EFAULT;
+    struct disk_homes_status *st = kmalloc(sizeof *st);
+    if (st == NULL)
+        return -ENOMEM;
+    int err = homes_sys_status(who, st);
+    if (err == 0 && copy_to_user((void *)a, st, sizeof *st) < 0)
+        err = -EFAULT;
+    kfree(st);
+    return err;
+}
+
+static int64_t homes_recovery_op(uint64_t a, uint64_t b, const struct cred *who)
+{
+    struct disk_homes_request req;
+    struct disk_homes_key key;
+    memset(&key, 0, sizeof key);
+    /* The answer's place is written BEFORE the key changes: a bad
+     * pointer must not lose the new key after the old one stopped. */
+    if (copy_to_user((void *)b, &key, sizeof key) < 0)
+        return -EFAULT;
+    if (copy_from_user(&req, (const void *)a, sizeof req) < 0) {
+        secure_zero(&req, sizeof req);  /* a copy that faulted part way */
+        return -EFAULT;
+    }
+    int err = homes_sys_recovery(who, &req, &key);
+    secure_zero(&req, sizeof req);
+    if (err == 0 && copy_to_user((void *)b, &key, sizeof key) < 0)
+        err = -EFAULT;      /* the page went between: the program's own doing */
+    secure_zero(&key, sizeof key);
+    return err;
+}
+
+static int64_t homes_release_op(uint64_t a, const struct cred *who)
+{
+    if (a != 0 && !user_range_ok(a, sizeof(struct disk_homes_busy)))
+        return -EFAULT;
+    struct disk_homes_busy busy;
+    int err = homes_sys_release(who, &busy);
+    /* Released all the same when the copy fails: only the names are lost. */
+    if (a != 0 && copy_to_user((void *)a, &busy, sizeof busy) < 0 && err == 0)
+        err = -EFAULT;
+    return err;
+}
+
+static int64_t homes_attach_op(uint64_t a, const struct cred *who)
+{
+    struct disk_homes_request req;
+    if (copy_from_user(&req, (const void *)a, sizeof req) < 0) {
+        secure_zero(&req, sizeof req);  /* a copy that faulted part way */
+        return -EFAULT;
+    }
+    int err = homes_sys_attach(who, &req);
+    secure_zero(&req, sizeof req);
+    return err;
+}
+
 static int64_t keep_status(uint64_t a, const struct cred *who)
 {
     if (!user_range_ok(a, sizeof(struct disk_keep_status)))
@@ -214,6 +287,24 @@ int64_t sys_disk(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         if (b != 0)
             return -EINVAL;
         return keep_status(a, &me);
+    case DISK_HOMES_STATUS:
+        if (b != 0)
+            return -EINVAL;
+        return homes_status_op(a, &me);
+    case DISK_HOMES_SETUP:
+        if (b != 0)
+            return -EINVAL;
+        return homes_setup_op(a, &me);
+    case DISK_HOMES_RECOVERY:
+        return homes_recovery_op(a, b, &me);
+    case DISK_HOMES_RELEASE:
+        if (b != 0)
+            return -EINVAL;
+        return homes_release_op(a, &me);
+    case DISK_HOMES_ATTACH:
+        if (b != 0)
+            return -EINVAL;
+        return homes_attach_op(a, &me);
     default:
         return -EINVAL;
     }

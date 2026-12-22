@@ -93,6 +93,15 @@ person's own act in Settings, never a loop's; what the generator is built
 on stays readable through `HWINFO_RANDOM`, as of up to a second ago). And it may
 signal, suspend, re-prioritise or end only programs of the same agent.
 
+**Another account's powers (G8d stage 4)**: an agent never starts a
+program as another account (`PROCESS_SPAWN_AS`, behind `su` and `sudo`:
+refused by the gate, and by the call itself before it reads the
+request, so no password is ever typed for an agent), never makes,
+deletes or changes an account (`SYS_ACCOUNT`) and never changes a
+password (`LOGIN_PASSWORD`). `su`, `sudo`, `passwd` and `users` say so
+before they ask for anything. Locking and ending the session (`lock`,
+`logout`) are the person's too.
+
 ### 2.1 Folders
 
 A folder grant names a folder **where it really is**: when it is given,

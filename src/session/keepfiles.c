@@ -44,6 +44,7 @@ static struct disk_keep_status status;  /* the last setup's                 */
 static struct {
     uint64_t sectors;
     bool     use_existing;
+    char     device[BLOCK_NAME_MAX];    /* `homes setup DEVICE`: that one   */
     char     password[ACCOUNT_PASSWORD_MAX + 1];
 } order;
 
@@ -633,8 +634,22 @@ static void heard(const char *line, void *arg)
     mutex_unlock(&lock);
 }
 
-static const char *failure_words(int err)
+static const char *failure_words(int err, bool named)
 {
+    if (named) {
+        switch (err) {
+        case -EACCES: return "That is not root's password. Nothing was changed.";
+        case -EEXIST: return "The homes are encrypted already.";
+        case -EROFS:  return "The partition is read-only. Nothing was changed.";
+        case -EBUSY:  return "The partition is in use (mounted?): unmount it first, or "
+                             "choose another.";
+        case -ENOSPC: return "The partition is too small for what there is to move (and "
+                             "the file system's journal).";
+        case -EPERM:  return "That partition holds the boot files Kovalen starts from, or "
+                             "is on the computer's own SSD: choose another.";
+        default:      return NULL;
+        }
+    }
     switch (err) {
     case -EACCES:  return "That is not root's password. Nothing was changed.";
     case -EEXIST:  return "Your files are kept encrypted already.";
@@ -656,14 +671,24 @@ static int setup_thread(void *argument)
     mutex_lock(&lock);
     uint64_t sectors = order.sectors;
     bool existing = order.use_existing;
+    char named[BLOCK_NAME_MAX];
+    strlcpy(named, order.device, sizeof named);
     char *password = kmalloc(sizeof order.password);
     if (password != NULL)
         memcpy(password, order.password, sizeof order.password);
     secure_zero(order.password, sizeof order.password);
     mutex_unlock(&lock);
 
-    int err = password == NULL ? -ENOMEM
-            : keepfiles_run(sectors, existing, password, 0, device, key, heard, NULL);
+    device[0] = '\0';
+    int err;
+    if (password == NULL) {
+        err = -ENOMEM;
+    } else if (named[0] != '\0') {
+        strlcpy(device, named, sizeof device);
+        err = vault_setup(named, password, false, 0, key, heard, NULL);
+    } else {
+        err = keepfiles_run(sectors, existing, password, 0, device, key, heard, NULL);
+    }
     if (password != NULL) {
         secure_zero(password, sizeof order.password);
         kfree(password);
@@ -681,6 +706,13 @@ static int setup_thread(void *argument)
         memcpy(status.recovery_key, key, sizeof status.recovery_key < sizeof key
                                          ? sizeof status.recovery_key : sizeof key);
         status.recovery_key[sizeof status.recovery_key - 1] = '\0';
+        if (named[0] != '\0')
+            ksnprintf(status.message, sizeof status.message,
+                      moved ? "Done. The homes, the accounts, the settings and the logs are "
+                              "now on %s, encrypted."
+                            : "Done. From the next login the homes are on %s, encrypted.",
+                      device);
+        else
         ksnprintf(status.message, sizeof status.message,
                   moved ? "Done. Your files, settings and accounts are now kept on this "
                           "stick, encrypted (%s)."
@@ -688,9 +720,12 @@ static int setup_thread(void *argument)
                           "are kept on this stick, encrypted (%s).", device);
     } else {
         status.state = DISK_KEEP_FAILED;
-        const char *words = failure_words(err);
+        const char *words = failure_words(err, named[0] != '\0');
         if (words != NULL)
             strlcpy(status.message, words, sizeof status.message);
+        else if (named[0] != '\0')
+            ksnprintf(status.message, sizeof status.message, "It stopped: %s (%s).",
+                      status.phase, error_name(err));
         else
             ksnprintf(status.message, sizeof status.message, "It stopped: %s (%s). %s",
                       status.phase, error_name(err),
@@ -699,6 +734,62 @@ static int setup_thread(void *argument)
     running = false;
     mutex_unlock(&lock);
     secure_zero(key, sizeof key);
+    return 0;
+}
+
+/*
+ * Start the setup thread with its orders; `password` (root's, checked)
+ * is wiped here whatever happens. `device` "": the boot stick's space.
+ */
+static int launch(uint64_t sectors, bool use_existing, const char *device, char *password)
+{
+    mutex_lock(&lock);
+    if (running) {
+        mutex_unlock(&lock);
+        secure_zero(password, ACCOUNT_PASSWORD_MAX + 1);
+        return -EBUSY;
+    }
+    running = true;
+    asked_this_boot = true;
+    memset(&status, 0, sizeof status);
+    status.state = DISK_KEEP_WORKING;
+    status.step = 1;
+    strlcpy(status.phase, "Starting...", sizeof status.phase);
+    order.sectors = sectors;
+    order.use_existing = use_existing;
+    strlcpy(order.device, device, sizeof order.device);
+    memcpy(order.password, password, sizeof order.password);
+    mutex_unlock(&lock);
+    secure_zero(password, ACCOUNT_PASSWORD_MAX + 1);
+
+    struct thread *t = thread_create("keep files", setup_thread, NULL);
+    if (t == NULL) {
+        mutex_lock(&lock);
+        secure_zero(order.password, sizeof order.password);
+        running = false;
+        status.state = DISK_KEEP_FAILED;
+        status.result = -ENOMEM;
+        strlcpy(status.message, "Out of memory. Nothing was changed.", sizeof status.message);
+        mutex_unlock(&lock);
+        return -ENOMEM;
+    }
+    thread_detach(t);
+    return 0;
+}
+
+/* Root's password from a request field of `size` bytes, checked.
+ * 0, or -EACCES (wiped). */
+static int root_password(const char *field, size_t size, char *out)
+{
+    size_t length = strnlen(field, size);
+    if (length == 0 || length > ACCOUNT_PASSWORD_MAX)
+        return -EACCES;
+    memcpy(out, field, length);
+    out[length] = '\0';
+    if (account_check_password("root", out, NULL) != 0) {
+        secure_zero(out, ACCOUNT_PASSWORD_MAX + 1);
+        return -EACCES;
+    }
     return 0;
 }
 
@@ -715,15 +806,9 @@ int keepfiles_start(const struct disk_keep_request *req, const struct cred *who)
     if (busy)
         return -EBUSY;
     char password[ACCOUNT_PASSWORD_MAX + 1];
-    size_t length = strnlen(req->password, sizeof req->password);
-    if (length == 0 || length > ACCOUNT_PASSWORD_MAX)
-        return -EACCES;
-    memcpy(password, req->password, length);
-    password[length] = '\0';
-    if (account_check_password("root", password, NULL) != 0) {
-        secure_zero(password, sizeof password);
-        return -EACCES;
-    }
+    int checked = root_password(req->password, sizeof req->password, password);
+    if (checked < 0)
+        return checked;
     /* A quick look before going to the background (the thread looks
      * again). */
     struct plan p;
@@ -746,37 +831,50 @@ int keepfiles_start(const struct disk_keep_request *req, const struct cred *who)
         return err;
     }
 
-    mutex_lock(&lock);
-    if (running) {
-        mutex_unlock(&lock);
-        secure_zero(password, sizeof password);
-        return -EBUSY;
-    }
-    running = true;
-    asked_this_boot = true;
-    memset(&status, 0, sizeof status);
-    status.state = DISK_KEEP_WORKING;
-    status.step = 1;
-    strlcpy(status.phase, "Starting...", sizeof status.phase);
-    order.sectors = req->sectors;
-    order.use_existing = req->use_existing != 0;
-    memcpy(order.password, password, sizeof order.password);
-    mutex_unlock(&lock);
-    secure_zero(password, sizeof password);
+    return launch(req->sectors, req->use_existing != 0, "", password);
+}
 
-    struct thread *t = thread_create("keep files", setup_thread, NULL);
-    if (t == NULL) {
-        mutex_lock(&lock);
-        secure_zero(order.password, sizeof order.password);
-        running = false;
-        status.state = DISK_KEEP_FAILED;
-        status.result = -ENOMEM;
-        strlcpy(status.message, "Out of memory. Nothing was changed.", sizeof status.message);
-        mutex_unlock(&lock);
-        return -ENOMEM;
-    }
-    thread_detach(t);
-    return 0;
+/*
+ * `homes setup DEVICE` (DISK_HOMES_SETUP): the encrypted volume on a
+ * partition the caller names, in the same background job (and status)
+ * as the stick's. The quick checks here say why at once; vault_setup
+ * checks everything again against the disk as it is then.
+ */
+int keepfiles_setup_partition(const struct disk_homes_request *req, const struct cred *who)
+{
+    if (who->agent != 0)
+        return -EACCES;
+    if (!cred_is_root(who))
+        return -EPERM;
+    if (req->reserved != 0 || memchr(req->device, '\0', sizeof req->device) == NULL ||
+        req->device[0] == '\0' || memchr(req->password, '\0', sizeof req->password) == NULL)
+        return -EINVAL;
+    mutex_lock(&lock);
+    bool busy = running;
+    mutex_unlock(&lock);
+    if (busy)
+        return -EBUSY;
+    if (vault_present())
+        return -EEXIST;
+    struct block_device *dev = block_get(req->device);
+    if (dev == NULL)
+        return -ENODEV;
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    int err = 0;
+    if (dev->parent == NULL)
+        err = -EISDIR;
+    else if (disk->bus == BLOCK_BUS_NVME)
+        err = -EPERM;
+    else if (!block_writable(dev))
+        err = -EROFS;
+    block_put(dev);
+    if (err < 0)
+        return err;
+    char password[ACCOUNT_PASSWORD_MAX + 1];
+    err = root_password(req->password, sizeof req->password, password);
+    if (err < 0)
+        return err;
+    return launch(0, false, req->device, password);
 }
 
 int keepfiles_status(struct disk_keep_status *out, const struct cred *who)

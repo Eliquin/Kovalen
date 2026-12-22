@@ -15,10 +15,13 @@
 #include "arch/x86_64/cpu.h"
 #include "lib/blake2b.h"
 #include "lib/string.h"
+#include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "mm/kheap.h"
 #include "mm/pmm.h"
 #include "test/ktest.h"
+#include "proc/syscall_hwinfo.h"
+#include "abi/hwinfo.h"
 
 KTEST(verified_boot_this_boot)
 {
@@ -42,6 +45,40 @@ KTEST(verified_boot_this_boot)
     } else {
         KCHECK_EQ(s->secure_boot.state, SECURE_BOOT_NOT_UEFI);
     }
+}
+
+/* HWINFO_BOOT_CHECK (`bootcheck`): root's only, and on the test ISO the
+ * kept files hash as they did at boot. */
+KTEST(hwinfo_boot_check_hashes_again_for_root_only)
+{
+    struct hwinfo_boot_check *c = kzalloc(sizeof *c);
+    KCHECK(c != NULL);
+    if (c == NULL)
+        return;
+    KCHECK_EQ(hwinfo_fill(HWINFO_BOOT_CHECK, 0, false, c), -EPERM);
+    KCHECK_EQ(hwinfo_fill(HWINFO_BOOT_CHECK, 0, true, c), 0);
+    KCHECK_EQ(c->h.size, (uint32_t)sizeof *c);
+    /* A stick with the hash list (a release image) checks again what
+     * the boot checked; a test image may have none, and then says so. */
+    const struct verified_boot_status *s = verified_boot_status();
+    if (s->hashes == BOOT_HASH_NONE) {
+        KCHECK(c->list == HWINFO_BOOT_LIST_ABSENT || c->list == HWINFO_BOOT_LIST_EMPTY);
+        KCHECK_EQ(c->changed, 0u);
+    } else {
+        KCHECK_EQ(c->list, HWINFO_BOOT_LIST_VALID);
+        /* What the boot hashed, less kernel.elf (its file is not kept
+         * once the kernel runs) and the files it left out (forgotten). */
+        uint32_t kept = s->checked - s->mismatched - (s->kernel_checked ? 1u : 0u);
+        KCHECK_EQ(c->checked, kept);
+        KCHECK_EQ(c->changed, 0u);
+        KCHECK_EQ(c->unlisted, 0u);
+    }
+    KCHECK_EQ(c->critical_not_loaded, 0u);
+    KCHECK(c->policy_reason[sizeof c->policy_reason - 1] == '\0');
+    for (uint32_t i = 0; i < c->reported && i < HWINFO_BOOT_CHECK_FILES; i++)
+        KCHECK(c->files[i].outcome >= HWINFO_BOOT_FILE_CHANGED &&
+               c->files[i].outcome <= HWINFO_BOOT_FILE_NOT_LOADED);
+    kfree(c);
 }
 
 /* Firmware-style functions for the thunk: the Microsoft convention. */

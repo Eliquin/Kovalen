@@ -57,6 +57,7 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "abi/exceptions.h"
@@ -248,6 +249,19 @@ static bool make_log_request(struct security_request *out)
     size_t n = security_logs_pending((char *)out->data, sizeof out->data, &batch);
     if (n == 0)
         return false;
+    /* The file's path before anything is claimed: a store folder too
+     * long for it (path_join: never a cut path, which would name another
+     * file) leaves the lines waiting - nothing is lost - and tries again
+     * after LOG_RETRY_MS, as after a failed write. */
+    int err = path_join(out->path, sizeof out->path, "%s/%s", folder, batch.name);
+    if (err < 0) {
+        klog_fail("Security: the log %s in %s: %s; its lines wait", batch.name, folder,
+                  error_name(err));
+        flags = spin_lock_irqsave(&service_lock);
+        log_retry_after = timer_uptime_ms() + LOG_RETRY_MS;
+        spin_unlock_irqrestore(&service_lock, flags);
+        return false;
+    }
     flags = spin_lock_irqsave(&service_lock);
     out->id = next_id++;
     log_in_flight = true;
@@ -256,7 +270,6 @@ static bool make_log_request(struct security_request *out)
     spin_unlock_irqrestore(&service_lock, flags);
     out->kind = SECURITY_REQUEST_APPEND;
     out->size = (uint32_t)n;
-    ksnprintf(out->path, sizeof out->path, "%s/%s", folder, batch.name);
     return true;
 }
 

@@ -91,6 +91,14 @@ bool     terminal_hung_up(struct terminal *t);
 
 /* The program the shell waits for (0: the shell itself). */
 void terminal_set_foreground(struct terminal *t, int64_t pid);
+/* The same, handed over by program `by` (SYS_CONSOLE_MODE's
+ * CONSOLE_FOREGROUND_SET, checked there): when `pid` ends, the foreground
+ * goes back to `by` (terminal_process_ended). */
+void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by);
+/* The foreground pid now (0: the kernel shell), and who handed it over. */
+int64_t terminal_foreground(struct terminal *t, int64_t *handed_by);
+/* Program `pid`, which runs in `t`, is ending (process_exit). */
+void terminal_process_ended(struct terminal *t, int64_t pid);
 /* Wait until `p` (or an ancestor) is the foreground of `t`. 0, -EINTR or
  * -EPIPE (hung up). */
 int  terminal_wait_for_foreground(struct terminal *t, struct process *p);

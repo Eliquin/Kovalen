@@ -10,8 +10,16 @@
  * HTTP/1.1, plain (http://) or over TLS (https://, kv_tls.h: TLS 1.2 or
  * 1.3, the server's certificate always checked against /res/certs/
  * roots.pem and the host name - there is no option to skip that). Without
- * FILE the name comes from the URL ("notes.txt"; "index.html" for "/").
- * Follows up to five redirects, but never from https:// down to http://.
+ * FILE the name comes from the address as typed ("notes.txt"; "index.html"
+ * for "/") - never from where a redirect led, so a server can't choose the
+ * name (K480). Follows up to five redirects, but never from https:// down
+ * to http://.
+ *
+ * SAVING (K480). The download goes to FILE.part; only once it is whole -
+ * and its SHA-256 is the expected one, with --sha256 - is it synced and
+ * put in FILE's place in one step (file_replace: a power cut leaves the
+ * old FILE or the new one). A transfer that fails, or a wrong SHA-256,
+ * deletes FILE.part and leaves an existing FILE as it was.
  * Understands Content-Length, chunked transfer encoding and "read until
  * the server closes" (over TLS that end must be TLS's own close message:
  * a connection merely cut is an error, so nobody can shorten a download
@@ -96,6 +104,7 @@ struct options {
     bool quiet;
     bool verbose;
     const char *output;
+    char name[FILE_PATH_MAX];       /* where it is saved: FILE, or from the typed URL */
     bool check_sha;
     uint8_t sha[SHA256_SIZE];
 };
@@ -427,18 +436,23 @@ static int send_request(struct conn *c, const struct url *u)
     return sent < 0 ? (int)sent : 0;
 }
 
-/* The file to write (*file -1: the screen). 0 or a negative error. */
-static int open_output(const struct options *o, const struct url *u, char *name, size_t size,
-                       int *file)
+/* FILE.part, where the download is written until it is whole. */
+static bool part_name(const char *name, char *out, size_t size)
+{
+    int n = snprintf(out, size, "%s.part", name);
+    return n > 0 && (size_t)n < size;
+}
+
+/* The file to write (*file -1: the screen): FILE.part, emptied. 0 or a
+ * negative error. */
+static int open_output(const struct options *o, char *part, size_t size, int *file)
 {
     *file = -1;
     if (o->output != NULL && strcmp(o->output, "-") == 0)
         return 0;
-    if (o->output != NULL)
-        strlcpy(name, o->output, size);
-    else
-        name_from_path(u->path, name, size);
-    int f = file_open(name, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (!part_name(o->name, part, size))
+        return -ENAMETOOLONG;
+    int f = file_open(part, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
     if (f < 0)
         return f;
     *file = f;
@@ -603,32 +617,52 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
         code = 3;
         goto out;
     }
-    char name[FILE_NAME_MAX];
+    char part[FILE_PATH_MAX];
     struct transfer t = { .started_ms = uptime_ms(), .quiet = o->quiet,
                           .expected = resp.has_length ? resp.length : 0 };
     sha256_init(&t.sha);
-    int opened = open_output(o, u, name, sizeof name, &t.file);
+    int opened = open_output(o, part, sizeof part, &t.file);
     if (opened < 0) {
-        printf("fetch: can't write '%s': %s\n", name, error_name(-opened));
+        printf("fetch: can't write '%s': %s\n", o->name, error_name(-opened));
         code = 4;
         goto out;
     }
     int err = get_body(r, &resp, &t);
     report(&t, true);
-    if (t.file >= 0)
-        handle_close(t.file);
-    else
+    if (t.file < 0) {
         fflush(stdout);
+    } else {
+        /* Whole on the disk before it takes FILE's place. */
+        int synced = err < 0 ? 0 : file_sync(t.file);
+        handle_close(t.file);
+        if (err == 0 && synced < 0)
+            err = -EIO;
+    }
     if (err < 0) {
         printf("fetch: the transfer failed after %lu bytes: %s\n", (unsigned long)t.bytes,
                err == -EPIPE ? "the server closed the connection early" : error_text(err));
         if (t.file >= 0)
-            file_delete(name);                  /* never leave half a file as if whole */
+            file_delete(part);                  /* never leave half a file as if whole */
         code = err == -EIO ? 4 : 1;
         goto out;
     }
-    describe(&t, t.file >= 0 ? name : NULL);
     code = check_sha(o, &t);
+    if (t.file >= 0 && code != 0) {
+        file_delete(part);                      /* a wrong file never replaces FILE */
+        printf("fetch: nothing was saved; '%s' is as it was\n", o->name);
+        goto out;
+    }
+    if (t.file >= 0) {
+        int moved = file_replace(part, o->name);
+        if (moved < 0) {
+            printf("fetch: can't put the download in '%s''s place: %s\n", o->name,
+                   error_name(-moved));
+            file_delete(part);
+            code = 4;
+            goto out;
+        }
+    }
+    describe(&t, t.file >= 0 ? o->name : NULL);
 out:
     free(r);
     conn_close(&c);
@@ -681,6 +715,16 @@ int main(int argc, char **argv)
     if (!parse_url(address, &u)) {
         printf("fetch: '%s' is not an http:// or https:// address I can use\n", address);
         return 2;
+    }
+    /* The name is decided now, from what was typed (K480). */
+    if (o.output != NULL && strcmp(o.output, "-") != 0) {
+        if (strlen(o.output) >= sizeof o.name) {
+            printf("fetch: the file name '%s' is too long\n", o.output);
+            return 2;
+        }
+        strlcpy(o.name, o.output, sizeof o.name);
+    } else {
+        name_from_path(u.path, o.name, sizeof o.name);
     }
     for (int hop = 0; hop <= REDIRECTS_MAX; hop++) {
         bool redirect;

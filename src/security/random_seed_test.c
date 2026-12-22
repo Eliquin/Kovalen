@@ -8,7 +8,8 @@
  * Each case of random_seed.h: a fresh seed (counted), one read before
  * (put back, or no ledger), one from a start that did not save, one from
  * another machine, a damaged one (refused and replaced, not used), none
- * at all (both files made), a read-only volume (nothing read, nothing
+ * at all (both files made), one the volume won't read (kept aside as
+ * .damaged-N and replaced, K476), a read-only volume (nothing read, nothing
  * written), the saves (periodic and shutdown; refused before a load), and
  * a power cut between the ledger's write and the seed's.
  */
@@ -288,6 +289,142 @@ KTEST(random_seed_damaged_is_refused_and_replaced)
         KCHECK_EQ(now.origin, RANDOM_SEED_ORIGIN_BOOT);
         KCHECK_EQ(now.generation, 8);           /* the ledger's 7, plus one */
     }
+    teardown(ktest_ctx, &f);
+}
+
+/* Holds `path` exactly these bytes? */
+static bool holds(const char *path, const void *want, size_t size)
+{
+    void *data = NULL;
+    size_t got = 0;
+    if (vfs_read_whole(path, 4096, &data, &got) < 0)
+        return false;
+    bool same = got == size && memcmp(data, want, size) == 0;
+    kfree(data);
+    return same;
+}
+
+/* `path`'s bytes, exactly `size` of them, into out. */
+static bool snapshot(const char *path, void *out, size_t size)
+{
+    void *data = NULL;
+    size_t got = 0;
+    if (vfs_read_whole(path, 4096, &data, &got) < 0)
+        return false;
+    bool ok = got == size;
+    if (ok)
+        memcpy(out, data, size);
+    kfree(data);
+    return ok;
+}
+
+static bool exists(const char *path)
+{
+    struct file_info info;
+    return vfs_stat(path, &info) == 0;
+}
+
+/* A seed file the volume won't read (K476; the store's fault injection,
+ * security_store_test_fail_reads): kept aside as random-seed.damaged-N,
+ * byte for byte, its owner and mode kept, and a fresh seed written in its
+ * place - so the saves work and the next start counts again (before, it
+ * stayed and every start went without a seed). The same for the ledger
+ * (the seed is then mixed in, not counted). An error that may pass is
+ * tried again; one that lasts (no memory) leaves the file where it is.
+ * Every place taken: it stays, no seed this start, nothing written. */
+KTEST(random_seed_unreadable_is_kept_aside_and_replaced)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    put_ledger(ktest_ctx, 30);
+    uint8_t old[RANDOM_SEED_FILE_SIZE];
+    put_seed(ktest_ctx, RANDOM_SEED_ORIGIN_SHUTDOWN, RANDOM_SEED_FLAG_READY, 31, here, 0x3C, old);
+    struct file_info before, after;
+    KCHECK_EQ(vfs_stat(SEED, &before), 0);
+    uint64_t m0, c0, m1, c1;
+    stats(&m0, &c0);
+    security_store_test_fail_reads(RANDOM_SEED_FILE_NAME, -EIO, 1);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_UNREADABLE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    stats(&m1, &c1);
+    KCHECK_EQ(m1 - m0, 0);                      /* not used */
+    KCHECK(holds(SEED ".damaged-1", old, sizeof old));
+    KCHECK_EQ(vfs_stat(SEED ".damaged-1", &after), 0);
+    KCHECK_EQ(after.mode, before.mode);
+    KCHECK_EQ(after.uid, before.uid);
+    KCHECK_EQ(after.gid, before.gid);
+    struct random_seed_record now;
+    KCHECK(read_seed(&now));                    /* a fresh one in its place */
+    KCHECK_EQ(now.origin, RANDOM_SEED_ORIGIN_BOOT);
+    KCHECK_EQ(now.generation, 31);              /* the ledger's 30, plus one */
+    KCHECK_EQ(reported_state(), HWINFO_RANDOM_SEED_UNREADABLE);
+    /* The saves work, and the next start counts the shutdown's seed. */
+    KCHECK_EQ(random_seed_save_now(RANDOM_SEED_ORIGIN_SHUTDOWN), 0);
+    KCHECK(read_seed(&now));
+    KCHECK_EQ(now.generation, 32);
+    random_seed_test_reset(here);
+    stats(&m0, &c0);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_COUNTED);
+    stats(&m1, &c1);
+    KCHECK_EQ(c1 - c0, 1);
+
+    /* The ledger: kept aside; the seed mixed in, not counted; a new
+     * ledger written. The next one goes to .damaged-2 (none written over). */
+    random_seed_test_reset(here);
+    uint8_t ledger_old[RANDOM_SEED_LEDGER_SIZE];
+    KCHECK(snapshot(LEDGER, ledger_old, sizeof ledger_old));
+    security_store_test_fail_reads(RANDOM_SEED_LEDGER_NAME, -EIO, 1);
+    stats(&m0, &c0);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_SEEN_BEFORE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    stats(&m1, &c1);
+    KCHECK_EQ(m1 - m0, 1);
+    KCHECK_EQ(c1 - c0, 0);
+    KCHECK(holds(LEDGER ".damaged-1", ledger_old, sizeof ledger_old));
+    uint64_t consumed = 0;
+    KCHECK(read_ledger(&consumed));
+    KCHECK(consumed >= 33);
+    random_seed_test_reset(here);
+    uint8_t second[RANDOM_SEED_FILE_SIZE];
+    KCHECK(snapshot(SEED, second, sizeof second));
+    security_store_test_fail_reads(RANDOM_SEED_FILE_NAME, -EIO, 1);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_UNREADABLE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    KCHECK(holds(SEED ".damaged-1", old, sizeof old));
+    KCHECK(holds(SEED ".damaged-2", second, sizeof second));
+
+    /* An error that may pass: tried again, the file used. */
+    random_seed_test_reset(here);
+    security_store_test_fail_reads(RANDOM_SEED_FILE_NAME, -EAGAIN, 2);
+    stats(&m0, &c0);
+    KCHECK(random_seed_load_now() != HWINFO_RANDOM_SEED_UNREADABLE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    stats(&m1, &c1);
+    KCHECK_EQ(m1 - m0, 1);
+    KCHECK(!exists(SEED ".damaged-3"));
+    /* One that lasts: left where it is, nothing written. */
+    random_seed_test_reset(here);
+    uint8_t kept[RANDOM_SEED_FILE_SIZE];
+    KCHECK(snapshot(SEED, kept, sizeof kept));
+    security_store_test_fail_reads(RANDOM_SEED_FILE_NAME, -ENOMEM, 100);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_UNREADABLE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    KCHECK(holds(SEED, kept, sizeof kept));
+    KCHECK(!exists(SEED ".damaged-3"));
+    KCHECK_EQ(random_seed_save_now(RANDOM_SEED_ORIGIN_PERIODIC), -ESRCH);
+
+    /* Every place taken: it stays, untouched, and no saves to it. */
+    for (unsigned i = 3; i <= SECURITY_STORE_ASIDE_MAX; i++) {
+        char name[48];
+        ksnprintf(name, sizeof name, RANDOM_SEED_FILE_NAME ".damaged-%u", i);
+        KCHECK_EQ(security_store_write_kernel(SECURITY_REQUEST_APPEND, name, "x", 1), 0);
+    }
+    random_seed_test_reset(here);
+    security_store_test_fail_reads(RANDOM_SEED_FILE_NAME, -EIO, 1);
+    KCHECK_EQ(random_seed_load_now(), HWINFO_RANDOM_SEED_UNREADABLE);
+    security_store_test_fail_reads(NULL, 0, 0);
+    KCHECK(holds(SEED, kept, sizeof kept));
+    KCHECK_EQ(random_seed_save_now(RANDOM_SEED_ORIGIN_PERIODIC), -ESRCH);
     teardown(ktest_ctx, &f);
 }
 

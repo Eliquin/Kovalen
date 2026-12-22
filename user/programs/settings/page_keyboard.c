@@ -28,20 +28,10 @@
  */
 #include "settingsapp.h"
 #include "desktop_prefs.h"
+#include "keyboard_layouts.h"
 
 enum { ID_LAYOUT = 1, ID_DELAY, ID_RATE, ID_TRY };
 
-static const struct {
-    const char *name;               /* as `keymap` knows it */
-    const char *description;
-} layouts[] = {
-    { "us", "English (United States)" },
-    { "uk", "English (United Kingdom)" },
-    { "de", "German (QWERTZ)" },
-    { "fr", "French (AZERTY)" },
-    { "es", "Spanish (Spain)" },
-};
-#define LAYOUT_COUNT ((int)(sizeof layouts / sizeof layouts[0]))
 
 static const char *const delay_names[PREFS_REPEAT_DELAY_CHOICE_COUNT] = {
     "Short", "Medium", "Long", "Longest" };
@@ -84,8 +74,8 @@ static int current_layout(void)
 {
     if (!have_state)
         return -1;
-    for (int i = 0; i < LAYOUT_COUNT; i++)
-        if (strcmp(state.layout, layouts[i].name) == 0)
+    for (int i = 0; i < KEYBOARD_LAYOUT_COUNT; i++)
+        if (strcmp(state.layout, keyboard_layouts[i].name) == 0)
             return i;
     return -1;
 }
@@ -116,10 +106,10 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     int now = current_layout();
 
     y = draw_heading(s, x, y, w, "Keyboard layout");
-    struct gfx_rect card = gfx_rect_make(x, y, w, LAYOUT_COUNT * ROW_H);
+    struct gfx_rect card = gfx_rect_make(x, y, w, KEYBOARD_LAYOUT_COUNT * ROW_H);
     draw_card(s, card);
     anchor_add("Keyboard layout", card);
-    for (int i = 0; i < LAYOUT_COUNT; i++) {
+    for (int i = 0; i < KEYBOARD_LAYOUT_COUNT; i++) {
         struct gfx_rect row = gfx_rect_make(x, y + i * ROW_H, w, ROW_H);
         if (i > 0)
             draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
@@ -134,11 +124,11 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
             gfx_draw_circle(s, cx, cy, 7.5f, 1.5f, gfx_rgba(0xA0, 0xA0, 0xA0, 0xC0));
         }
         char code[8];
-        snprintf(code, sizeof code, "%s", layouts[i].name);
+        snprintf(code, sizeof code, "%s", keyboard_layouts[i].name);
         for (char *p = code; *p != '\0'; p++)
             *p = (char)(*p - 'a' + 'A');
-        draw_row(s, gfx_rect_make(row.x + 26, row.y, row.w - 26, row.h), layouts[i].description,
-                 NULL, code);
+        draw_row(s, gfx_rect_make(row.x + 26, row.y, row.w - 26, row.h),
+                 keyboard_layouts[i].description, NULL, code);
         if (control_focused(ID_LAYOUT, i) && controls.focus_visible)
             draw_focus_ring(s, gfx_rect_inset(row, -3), 6);
         control_add(row, ID_LAYOUT, i, CONTROL_CHOICE, true);
@@ -193,17 +183,17 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
 
 static void choose_layout(int value)
 {
-    int err = input_set_layout(layouts[value].name);
+    int err = input_set_layout(keyboard_layouts[value].name);
     if (err < 0) {
         refused(err, "keyboard layout");
         return;
     }
     if (app.desktop != NULL) {
-        settings_set_string(app.desktop, "keyboard", "layout", layouts[value].name);
+        settings_set_string(app.desktop, "keyboard", "layout", keyboard_layouts[value].name);
         app_save_desktop();
     }
     read_state();
-    app_toast(false, "Keyboard layout: %s", layouts[value].description);
+    app_toast(false, "Keyboard layout: %s", keyboard_layouts[value].description);
 }
 
 static void set_repeat(uint32_t delay, uint32_t rate)
@@ -239,7 +229,7 @@ static void activate(int id, int value)
 {
     switch (id) {
     case ID_LAYOUT:
-        if (value >= 0 && value < LAYOUT_COUNT && value != current_layout())
+        if (value >= 0 && value < KEYBOARD_LAYOUT_COUNT && value != current_layout())
             choose_layout(value);
         break;
     case ID_DELAY:

@@ -124,7 +124,10 @@ kit"). The kernel side is `src/drivers/power/`.
   a thread. The top list is a guide to who wakes the machine, not a
   partition of the wake-ups. Kernel threads' counts are coarse (multiples
   of 16) for anyone but root, as their CPU times are in SYS_STATS. Other
-  accounts' threads are only summed.
+  accounts' threads are only summed. `HWINFO_INTERRUPTS` is coarse the
+  same way for anyone but root (K473): every count in steps of 16, so the
+  keyboard's line can't time someone's typing. `power report` reads the
+  kernel's counts directly and stays exact.
 - **Device activity** (`HWINFO_ENERGY.activity[]`;
   `src/drivers/power/power_activity.h`). Each driver adds one line where
   the work completes:
@@ -205,7 +208,7 @@ confirmed by measuring on the Legion:
   - **Devices**: D-states, links with ASPM off, and the dGPU's row.
 
   The monitor's text report (Save report) has the same rows.
-- **`power report [seconds] [file]`** in the terminal (the kernel shell).
+- **`power report [seconds] [file]`** in the terminal (`/bin/power`; the kernel shell keeps its own copy until G8d stage 5).
   It records `seconds` (default 60, at most 600) into a text file, by
   default `power-report-<uptime>.txt` in the current folder. The file has
   one CSV row a second (battery rate and the reading's age, the RAPL
@@ -324,5 +327,5 @@ with its reason where the page has a row for it.
 | `src/drivers/power/power_test.c` | KTESTs (`make test-one KTEST=power_`) |
 | `src/drivers/power/power_bench.c` | `drivers.power` (docs/BENCHMARKS.md) |
 | `src/proc/process.c` | `process_energy_round`, the per-program lists |
-| `src/shell/power_report.c` | `power report` |
+| `user/commands/power_report.h` | `power report` (the program; `src/shell/power_report.c` is the kernel shell's copy until G8d stage 5) |
 | `user/programs/sysmon/view_power.c`, `sample.c` (`build_power_kit`) | the Power page |

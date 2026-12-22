@@ -33,10 +33,20 @@
 #include "mm/user_memory.h"
 #include "mm/page_cache.h"
 #include "sched/thread.h"
+#include "sched/profile.h"
 #include "arch/x86_64/percpu.h"   /* MAX_CPUS */
 #include "drivers/timer.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/format.h"
+#include "mm/memtest.h"
+#include "drivers/acpi/acpi_report.h"
+#include "boot/boot_info.h"
+#include "arch/x86_64/tlb_stats.h"
+#include "sync/sync_stats.h"
+#include "sync/mutex.h"
+#include "proc/signal.h"
+#include <stdarg.h>
 
 void stats_memory(struct memory_stats *out)
 {
@@ -160,6 +170,260 @@ static int64_t stats_threads(uint64_t user_out, uint64_t max)
     return result;
 }
 
+_Static_assert(STATS_PROFILE_TOP == PROFILE_TOP && STATS_PROFILE_SECONDS_MAX == PROFILE_SECONDS_MAX,
+               "abi/stats.h: the profile's sizes");
+_Static_assert(sizeof(((struct stats_profile_entry *)0)->name) ==
+               sizeof(((struct profile_entry *)0)->name), "abi/stats.h: a profile name");
+
+/* STATS_PROFILE: root's `profile` (G8d stage 4). */
+static int64_t stats_profile(uint64_t seconds, uint64_t user_out)
+{
+    struct cred me = process_cred(process_current());
+    if (me.agent != 0)
+        return -EACCES;
+    if (!cred_is_root(&me))
+        return -EPERM;
+    if (seconds == 0 || seconds > PROFILE_SECONDS_MAX)
+        return -EINVAL;
+    if (!user_range_ok(user_out, sizeof(struct stats_profile)))
+        return -EFAULT;
+    struct profile_result *r = kmalloc(sizeof *r);
+    struct stats_profile *out = kzalloc(sizeof *out);
+    int64_t err = r == NULL || out == NULL ? -ENOMEM : profile_run(seconds * 1000, r);
+    if (err == 0) {
+        out->samples = r->samples;
+        out->idle = r->idle;
+        out->kernel = r->kernel;
+        out->user = r->user;
+        out->dropped = r->dropped;
+        out->ms = r->ms;
+        out->cpus = r->cpus;
+        out->kernel_count = (uint32_t)(r->kernel_count < PROFILE_TOP ? r->kernel_count
+                                                                     : PROFILE_TOP);
+        out->user_count = (uint32_t)(r->user_count < PROFILE_TOP ? r->user_count : PROFILE_TOP);
+        for (uint32_t i = 0; i < out->kernel_count; i++) {
+            strlcpy(out->kernel_top[i].name, r->kernel_top[i].name, sizeof out->kernel_top[i].name);
+            out->kernel_top[i].samples = r->kernel_top[i].samples;
+        }
+        for (uint32_t i = 0; i < out->user_count; i++) {
+            strlcpy(out->user_top[i].name, r->user_top[i].name, sizeof out->user_top[i].name);
+            out->user_top[i].samples = r->user_top[i].samples;
+        }
+        if (copy_to_user((void *)user_out, out, sizeof *out) < 0)
+            err = -EFAULT;
+    }
+    kfree(r);
+    kfree(out);
+    return err;
+}
+
+/* ------------------------------------------ root's diagnostics (G8d) -- */
+
+/* abi/stats.h, ROOT'S DIAGNOSTICS: root only, never an agent. */
+static int64_t diagnostics_allowed(void)
+{
+    struct cred me = process_cred(process_current());
+    if (me.agent != 0)
+        return -EACCES;
+    return cred_is_root(&me) ? 0 : -EPERM;
+}
+
+_Static_assert(BOOT_MEMORY_USABLE == STATS_MAP_USABLE && BOOT_MEMORY_RESERVED == STATS_MAP_RESERVED &&
+               BOOT_MEMORY_ACPI_RECLAIMABLE == STATS_MAP_ACPI_RECLAIMABLE &&
+               BOOT_MEMORY_ACPI_NVS == STATS_MAP_ACPI_NVS && BOOT_MEMORY_BAD == STATS_MAP_BAD &&
+               BOOT_MEMORY_BOOTLOADER_RECLAIMABLE == STATS_MAP_BOOTLOADER &&
+               BOOT_MEMORY_KERNEL == STATS_MAP_KERNEL &&
+               BOOT_MEMORY_FRAMEBUFFER == STATS_MAP_FRAMEBUFFER &&
+               BOOT_MEMORY_UNKNOWN == STATS_MAP_UNKNOWN, "abi/stats.h: the map's types");
+
+/* STATS_MEMORY_MAP: `mem map`. The boot's map never changes after the
+ * boot, so it is read without a lock. */
+static int64_t stats_memory_map(uint64_t user_out)
+{
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    if (!user_range_ok(user_out, sizeof(struct stats_memory_map)))
+        return -EFAULT;
+    struct stats_memory_map *m = kzalloc(sizeof *m);
+    if (m == NULL)
+        return -ENOMEM;
+    const struct boot_info *boot = boot_info();
+    m->count = (uint32_t)boot->memory_count;
+    m->shown = m->count < STATS_MAP_ENTRIES ? m->count : STATS_MAP_ENTRIES;
+    for (uint32_t i = 0; i < m->shown; i++) {
+        const struct boot_memory_region *r = &boot->memory[i];
+        m->entries[i].base = r->base;
+        m->entries[i].length = r->length;
+        m->entries[i].type = (uint32_t)r->type <= STATS_MAP_UNKNOWN ? (uint32_t)r->type
+                                                                    : STATS_MAP_UNKNOWN;
+        strlcpy(m->entries[i].type_name, boot_memory_type_name(r->type),
+                sizeof m->entries[i].type_name);
+    }
+    m->dropped = boot->memory_dropped;
+    struct pmm_stats p;
+    pmm_get_stats(&p);
+    m->lost_pages = p.lost_pages;
+    struct vmm_stats v;
+    vmm_get_stats(&v);
+    m->paging = (v.nx_supported ? STATS_PAGING_NX : 0) | (v.pat_supported ? STATS_PAGING_PAT : 0) |
+                (v.global_pages ? STATS_PAGING_GLOBAL : 0);
+    m->kva_used_pages = v.kva_used_pages;
+    m->kva_total_pages = v.kva_total_pages;
+    m->kva_allocations = v.kva_allocations;
+    m->kva_device_mappings = v.kva_device_mappings;
+    err = copy_to_user((void *)user_out, m, sizeof *m) < 0 ? -EFAULT : 0;
+    kfree(m);
+    return err;
+}
+
+/* STATS_MEMORY_CHECK: `mem check`. Walks the allocators' own data: every
+ * bitmap, free list, poison byte and counter. Read-only. */
+static int64_t stats_memory_check(uint64_t user_out)
+{
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    if (!user_range_ok(user_out, sizeof(struct stats_memory_check)))
+        return -EFAULT;
+    struct stats_memory_check *c = kzalloc(sizeof *c);
+    if (c == NULL)
+        return -ENOMEM;
+    c->pages_ok = pmm_check_consistency(c->pages_problem, sizeof c->pages_problem) ? 1 : 0;
+    c->heap_ok = kheap_check_consistency(c->heap_problem, sizeof c->heap_problem) ? 1 : 0;
+    if (c->pages_ok)
+        c->pages_problem[0] = '\0';
+    if (c->heap_ok)
+        c->heap_problem[0] = '\0';
+    err = copy_to_user((void *)user_out, c, sizeof *c) < 0 ? -EFAULT : 0;
+    kfree(c);
+    return err;
+}
+
+/* A signal (Ctrl+C at the terminal) ends a memory-test step early. */
+static bool memtest_stop(void)
+{
+    return signal_pending_current() != 0;
+}
+
+/* STATS_MEMTEST: one step of `memtest` (mm/memtest.h). One at a time:
+ * two at once would only fight over the same spare RAM. */
+static int64_t stats_memtest(uint64_t user_io)
+{
+    static struct mutex memtest_mutex = MUTEX_INIT(memtest_mutex, "memtest step");
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    struct stats_memtest *io = kzalloc(sizeof *io);
+    if (io == NULL)
+        return -ENOMEM;
+    if (copy_from_user(io, (const void *)user_io, sizeof *io) < 0) {
+        kfree(io);
+        return -EFAULT;
+    }
+    if (!mutex_trylock(&memtest_mutex)) {
+        kfree(io);
+        return -EBUSY;
+    }
+    err = memtest_step(io, memtest_stop);
+    mutex_unlock(&memtest_mutex);
+    /* The counts are worth having after a stop too. */
+    if ((err == 0 || err == -EINTR) && copy_to_user((void *)user_io, io, sizeof *io) < 0)
+        err = -EFAULT;
+    kfree(io);
+    return err;
+}
+
+/* STATS_REPORT: the kernel's own text reports, collected into a buffer
+ * (their print functions take a printf-like function and no context, so
+ * the collector is one static buffer, one report at a time). */
+static struct mutex report_mutex = MUTEX_INIT(report_mutex, "stats report");
+static char  *report_text;
+static size_t report_length;
+static bool   report_cut;
+
+static void report_print(const char *format, ...)
+{
+    if (report_cut)
+        return;
+    va_list args;
+    va_start(args, format);
+    size_t room = STATS_REPORT_MAX - report_length;
+    size_t wanted = kvsnprintf(report_text + report_length, room, format, args);
+    va_end(args);
+    if (wanted >= room) {
+        report_length = STATS_REPORT_MAX - 1;
+        report_cut = true;
+    } else {
+        report_length += wanted;
+    }
+}
+
+static int64_t stats_report(uint64_t which, uint64_t user_out)
+{
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    if (which != STATS_REPORT_TLB && which != STATS_REPORT_LOCKS)
+        return -EINVAL;
+    if (!user_range_ok(user_out, STATS_REPORT_MAX))
+        return -EFAULT;
+    char *text = kzalloc(STATS_REPORT_MAX);
+    if (text == NULL)
+        return -ENOMEM;
+    mutex_lock(&report_mutex);
+    report_text = text;
+    report_length = 0;
+    report_cut = false;
+    if (which == STATS_REPORT_TLB)
+        tlb_stats_print(report_print);
+    else
+        sync_stats_print(report_print, NULL);
+    size_t length = report_length;
+    bool cut = report_cut;
+    report_text = NULL;
+    mutex_unlock(&report_mutex);
+    text[length] = '\0';
+    err = copy_to_user((void *)user_out, text, length + 1) < 0 ? -EFAULT
+        : cut ? -ERANGE : (int64_t)length;
+    kfree(text);
+    return err;
+}
+
+/* STATS_ACPI_REPORT: root's `acpi`. */
+static int64_t stats_acpi_report(uint64_t user_request, uint64_t user_out)
+{
+    int64_t err = diagnostics_allowed();
+    if (err < 0)
+        return err;
+    struct stats_acpi_request req;
+    if (copy_from_user(&req, (const void *)user_request, sizeof req) < 0)
+        return -EFAULT;
+    if (req.reserved != 0 || req.part > STATS_ACPI_BACKLIGHT || req.size == 0 ||
+        req.size > STATS_ACPI_REPORT_MAX ||
+        memchr(req.path, '\0', sizeof req.path) == NULL)
+        return -EINVAL;
+    bool takes_path = req.part == STATS_ACPI_TREE || req.part == STATS_ACPI_EVAL;
+    if (!takes_path && req.path[0] != '\0')
+        return -EINVAL;
+    if (!user_range_ok(user_out, req.size))
+        return -EFAULT;
+    char *text;
+    size_t length;
+    err = acpi_report((enum acpi_report_part)req.part, takes_path ? req.path : NULL, &text,
+                      &length);
+    if (err < 0)
+        return err;
+    size_t fits = length < req.size ? length : (size_t)req.size - 1;
+    char saved = text[fits];
+    text[fits] = '\0';
+    err = copy_to_user((void *)user_out, text, fits + 1) < 0 ? -EFAULT
+        : fits < length ? -ERANGE : (int64_t)length;
+    text[fits] = saved;
+    kfree(text);
+    return err;
+}
+
 int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
 {
     if (a4 != 0 || a5 != 0)
@@ -180,6 +444,18 @@ int64_t sys_stats(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5)
         return stats_process(a, b);
     case STATS_THREADS:
         return stats_threads(a, b);
+    case STATS_PROFILE:
+        return stats_profile(a, b);
+    case STATS_MEMORY_MAP:
+        return b != 0 ? -EINVAL : stats_memory_map(a);
+    case STATS_MEMORY_CHECK:
+        return b != 0 ? -EINVAL : stats_memory_check(a);
+    case STATS_MEMTEST:
+        return b != 0 ? -EINVAL : stats_memtest(a);
+    case STATS_REPORT:
+        return stats_report(a, b);
+    case STATS_ACPI_REPORT:
+        return stats_acpi_report(a, b);
     default:
         return -EINVAL;
     }

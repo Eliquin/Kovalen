@@ -12,6 +12,7 @@
  * want it. Nothing here prints while holding it (kprintf could end up
  * here again).
  */
+#include "proc/handover.h"
 #include "proc/terminal.h"
 #include "proc/object.h"
 #include "proc/account_limits.h"
@@ -59,6 +60,10 @@ struct terminal {
 
     uint64_t          interrupts;       /* Ctrl+C presses                 */
     int64_t           foreground;       /* pid, 0: the shell              */
+    struct handover   handed;           /* who gave it with SYS_CONSOLE_MODE's
+                                           CONSOLE_FOREGROUND_SET, a chain
+                                           (proc/handover.h; empty: the
+                                           kernel shell did)              */
     uint64_t          foreground_generation;
     int64_t           owner;            /* the window's program           */
     bool              hung_up;          /* the window let go              */
@@ -351,10 +356,37 @@ bool terminal_hung_up(struct terminal *t)
 
 void terminal_set_foreground(struct terminal *t, int64_t pid)
 {
+    terminal_hand_foreground(t, pid, 0);
+}
+
+void terminal_hand_foreground(struct terminal *t, int64_t pid, int64_t by)
+{
     uint64_t flags = spin_lock_irqsave(&t->lock);
-    t->foreground = pid;
+    handover_give(&t->handed, &t->foreground, pid, by);
     t->foreground_generation++;
     wait_queue_wake_all(&t->foreground_waiters);
+    spin_unlock_irqrestore(&t->lock, flags);
+}
+
+int64_t terminal_foreground(struct terminal *t, int64_t *handed_by)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    int64_t pid = t->foreground;
+    if (handed_by != NULL)
+        *handed_by = handover_top(&t->handed);
+    spin_unlock_irqrestore(&t->lock, flags);
+    return pid;
+}
+
+void terminal_process_ended(struct terminal *t, int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&t->lock);
+    /* The keyboard goes back to the program that handed it over (kosh,
+     * waiting for this one), before it hears of the end. */
+    if (handover_ended(&t->handed, &t->foreground, pid) != 0) {
+        t->foreground_generation++;
+        wait_queue_wake_all(&t->foreground_waiters);
+    }
     spin_unlock_irqrestore(&t->lock, flags);
 }
 

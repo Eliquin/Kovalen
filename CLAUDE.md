@@ -296,6 +296,20 @@ In short:
   on the Legion: settings, themes, Calendar, Calculator, Disks, the file
   chooser, the root dialog and the Lua apps all work. Next: TK7 (every
   other app moved to kui), which ends the stage.
+- **Helium-835** (22 December 2026, merged to `Development` from
+  wip/shell-out): G8d stages 1-4 (the shell `kosh` and the commands as
+  programs in /bin; su/sudo on PROCESS_SPAWN_AS; accounts, homes,
+  diagnostics and disks on narrow root-only calls, reviewed by a fresh
+  agent) and the debt items K432, K442, K443, K448, K459, K460, K461,
+  K466, K467, K473, K476, K480 and the app test's package limit (K493).
+  Tests on 7793775: the plain kernel tests 1007 in the first full run
+  plus the remaining folders 436/436 (owner: rerun only what failed or
+  didn't run), IOMMU 572/572, no-AML 225/225, host checks, Secure Boot,
+  boot policy 18/18, boot stages 13/13, every end-to-end test, the
+  quick fuzzers. The hang guard is 2100 s now (1398 tests). Not on the
+  Legion yet. Open: K491 (image/recover: the owner decides), K492, K494,
+  K495, K496. Next: G8d stage 5 (the kernel shell cut down to the
+  rescue console).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

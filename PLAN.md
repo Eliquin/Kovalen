@@ -2606,6 +2606,181 @@ Vendored code (ACPICA, miniz) is checked only where Kovalen calls it.
   smaller kernel and no typed input in kernel mode. Small follow-ups
   for `netk` (firewall file parsing, Wi-Fi scan and join) are listed
   separately when G8d is planned.
+
+  **The plan (owner's decisions, 21 December 2026).** Inventory: 92
+  commands (plus 6 aliases); about 30 already only start a program in
+  /bin, about 66 can move on today's system calls, about 24 need a new
+  narrow call (often for one subcommand or the root case).
+  - The shell program is **`kosh`** (`/bin/kosh`). Its syntax stays
+    **small**: pipes, `<` `>` `>>`, `;` `&&` `||`, quotes, `$NAME`
+    variables and `&`; no loops or functions (Lua is there for
+    scripts). The parser is fuzzed (closes K71) and the pipe and
+    redirection syntax closes K97.
+  - The commands become **small programs** in /bin, one per command,
+    each with `--selftest`, and `--json` for a versioned record an
+    agent can read (docs/AI.md 3.1).
+  - The **rescue console stays in the kernel** (owner's choice over the
+    static rescue program described above): small, root-only, on the
+    serial line and the screen, needing no service and no AI
+    (docs/AI.md section 8). It keeps only what repairs a machine: log
+    and crashes, disks, mount and unmount, fsck, passwd and users,
+    service, bootcheck, memtest, reboot and shutdown. Its commands keep
+    the full shell's names. Its parser is fuzzed.
+  - Stages: (1) `kosh` itself (line editor from `lib/line_edit.c`, the
+    same prompt and OSC codes the Terminal reads, completion, history,
+    jobs, Ctrl+C); (2) the Terminal and console login start `kosh`, a
+    foreground call for a terminal's owner, `desktop` as an exit code;
+    (3) the ~66 ready commands as programs; (4) the new calls, area by
+    area: accounts (run as another account after its password, for su
+    and sudo, rate-limited; root sets a password; create and delete
+    accounts, so Settings drops its hidden shell), encrypted homes,
+    disks (exFAT/ext4 check and format, mount at a path, raw sector
+    read for `image`, the mount list for `df`), diagnostics (profile,
+    memory map, allocator check, AML tree, boot-file recheck); (5) the
+    kernel shell cut down to the rescue console; (6) the shell's
+    KTESTs become host tests and self-tests, then `src/shell` loses
+    everything else. Kernel size and boot time measured before and after.
+  - AI: `kosh` gets no trust of its own; every rule is in the system
+    calls, so an agent's command is checked like the person's, plus
+    docs/AGENTS.md (no disks, accounts, power, the person's terminal,
+    no su or sudo). Refusals name the rule. Acting commands (format,
+    mount, kill, install, users) take `--preview` and leave an action
+    record.
+  - **Progress (21 December 2026, wip/shell-out).** Stage 1: `kosh`
+    (user/programs/kosh), its parser with a host test and a fuzzer
+    (K71), and the kernel's job-control calls. Stage 3 begun: one small
+    program per command in `user/commands/`, sharing `user/lib/command.c`
+    (`--help`, `--json` version 1 with an `errors` list and `ok`,
+    `--preview` for acting commands, `--selftest`; exit 0 done, 1
+    failed, 2 usage; refusals say why, ported from the kernel shell's
+    reasons). Owner's choice (21 December 2026): one ELF per command,
+    so `BOOT_MAX_MODULES` went from 256 to 512 (and the memory-region
+    table from 512 to 1024 to stay twice as large); each command is
+    about 70 KB of code on the stick (debug info is stripped). Moved so
+    far (42): pwd, echo, ls, cat, touch, mkdir, rmdir, rm, cp, mv, ln,
+    readlink, chmod, chown, du, clear, sleep, sync, clip; ps, kill,
+    nice, suspend, resume, programs; whoami, id, uptime, date, timezone,
+    info, cpus, mem, random; battery, sensors, power, lspci, keymap,
+    input; reboot, shutdown (initk decides). The commands that only
+    started a program are names in `kosh`: the network ones, firewall,
+    security, agents, volume, startup, kondensar, config and service
+    are programs already; `install`, `uninstall` and `apps` run
+    Kondensar's, `search` prints the Search app's answers, and `hw` and
+    `boot` print the System Monitor's report (kosh/run.c). KTESTs
+    (`src/proc/commands_test.c`) run every self-test and the shared
+    option rules: 67/67 pass in QEMU (with kosh and the layout test).
+    The keyboard layouts are listed once for Settings and `keymap`
+    (user/include/keyboard_layouts.h; a KTEST keeps it equal to the
+    kernel's table).
+    Left in the kernel shell for now, each refused cleanly by its
+    program ("type it in the kernel's console"): `mem map`/`mem check`,
+    `cpus tlb`/`cpus locks` (stage 4's diagnostics calls), `battery
+    simulate` (a test fixture of the kernel, kept there on purpose); the
+    others moved in stage 4 (below).
+  - Stage 4 (owner's order, 21 December 2026: the session and accounts
+    first, then homes, diagnostics, disks last), **done** on
+    wip/shell-out (22 December 2026) except the raw sector read for
+    `image`, which waits for the owner's choice (K491):
+    - `lock` and `logout` as programs. LOGIN_LOCK and LOGIN_LOGOUT now
+      also take the person logged in from a program at the keyboard
+      (`process_at_keyboard`: in a terminal, the terminal's job in front
+      in the window in front; otherwise the screen's foreground); one in
+      the background is refused, and agents always are. KTESTs in session/lock_logout_test.c.
+    - `su` and `sudo` on a new narrow call, PROCESS_SPAWN_AS
+      (abi/process.h; owner's choice): one program as account NAME
+      after NAME's password, checked as at the login screen (its
+      waits); the built-in password opens nothing (-ENOKEY, said only
+      after the right password); never service accounts; never agents
+      (gate and call); only from a program at the keyboard
+      (`process_at_keyboard`; a desktop program without a terminal is
+      refused, since every desktop app counts as the screen's
+      foreground); root types none. Honest limit: a program at the
+      keyboard can still try passwords, bounded by accountk's waits and
+      logged. The credentials come from
+      the password check, the request is copied once and the password
+      wiped; the child gets the account's own environment and the
+      caller's folder only if the account may enter it. Every start and
+      refusal is a "run as" security event. `sudo PROGRAM ...` runs it
+      as root (refuses kosh's own commands, su and sudo); `su [NAME]`
+      starts kosh as NAME and `exit` comes back. A program asks "may I?"
+      (request at 0) before any password prompt. A start that fails
+      after the right password is logged and reported as -ENOEXEC (or
+      -EUNTRUSTED), never as a wrong password; program names in the log
+      have control characters replaced. KTESTs: session/run_as_test.c
+      with user/programs/runastest, and termtest's `su` (kosh -> su ->
+      kosh -> exit in a terminal window). Not directly tested: the
+      -EACCES/-EPERM -> -ENOEXEC mapping, the encrypted-home -ENOKEY.
+    - The keyboard's hand-over is a stack now (proc/handover.h, 16
+      deep) for a terminal and for the screen: with one "handed by",
+      kosh -> su -> kosh left nobody with the keyboard after `exit`.
+      KTESTs in proc/handover_test.c.
+    - Reviewed by a fresh agent (security): the foreground gate, the
+      two meanings of -ENOKEY, mislabelled spawn failures and log
+      injection were true and are fixed. `su root` never offers the
+      recovery key when the store is locked (owner, 21 December 2026):
+      that stays with the login screen and the rescue console.
+    - SYS_ACCOUNT (95, session/account_sys.c): root's create (with the
+      home), delete (home kept as NAME.old or deleted; root and the
+      account logged in refused) and set-password, plus a status read
+      for anyone (root's built-in password flag for root only). Never
+      for agents. `users [list|create|delete]` and `passwd [NAME]` (own:
+      LOGIN_PASSWORD; root: anyone's) on it; passwords are typed twice
+      at the keyboard without echo (command_read_password: never an
+      argument, a pipe or a file; ENOTTY added).
+    - Settings > Users no longer drives a hidden kernel shell: the page
+      and `settings --create-account/--delete-account` (the root
+      dialog's) call SYS_ACCOUNT and LOGIN_PASSWORD on a thread.
+      Settings still uses the hidden shell for apps and About (later).
+    - `homes` as a program (user/commands/homes.c) on five new SYS_DISK
+      ops (abi/disk.h DISK_HOMES_*; session/homes_sys.c): STATUS,
+      SETUP (a named partition, in keepfiles' background job and
+      followed with DISK_KEEP_STATUS, the recovery key handed over
+      once), RECOVERY (a new key with root's password; the answer's
+      place is written before the key changes), RELEASE and ATTACH. Root
+      only, never an agent (refused by name and by the agent gate).
+      `homes stick ...` uses the DISK_KEEP_* calls the Keep files window
+      uses. A partition is confirmed by typing its name at the keyboard
+      (command_confirm; never from a pipe). KTESTs in
+      session/vault_test.c (homes_calls_*) and the program's selftest.
+      The kernel shell's `homes` stays until stage 5 (its tests too).
+    - Diagnostics and disks (21 December 2026): `log` and `crashes`
+      (LOG_PREVIOUS_PATH), `profile` (STATS_PROFILE), `selftest`,
+      `bootcheck` (HWINFO_BOOT_CHECK: the boot files hashed again, root
+      only), `memtest` (STATS_MEMTEST: one pattern over a slice of free
+      memory per call, mm/memtest.c shared with the rescue console;
+      Ctrl+C stops between calls), `mem map`/`mem check`
+      (STATS_MEMORY_MAP/_CHECK), `cpus tlb`/`cpus locks` (STATS_REPORT),
+      `acpi` (STATS_ACPI_REPORT; the text from drivers/acpi/acpi_report.c,
+      shared with the rescue console), `power report` (only HWINFO
+      answers; HWINFO_ENERGY's index HWINFO_ENERGY_FRESH_BATTERY asks
+      for a battery reading, rate-limited by the driver), `df`, `mount`,
+      `umount`, `eject` (VOLUME_MOUNTS, _MOUNT_AT, _UNMOUNT), `disk`
+      (the partition editor on the Disks app's SYS_DISK jobs; typed-back
+      names at the keyboard only, `--preview`, `--json` for list, show
+      and jobs) and `fsck` (a mount path or device, run as `disk check`).
+      The disk manager's check now covers exFAT (repaired unmounted,
+      mounted again after) and ext4 (checked while mounted, not
+      repaired); DISK_REQ_EXT4 formats ext4. Every diagnostic call is
+      root's and refuses agents (-EACCES). Each program has its
+      self-test in `commands_test.c`; new KTESTs for boot check, memtest
+      and the disk manager's exFAT/ext4 paths.
+    Reviewed by a fresh agent (security, 22 December 2026), every claim
+    checked against the code: VOLUME_UNMOUNT's doc said the device is
+    not marked ejected while the code (on purpose, as the shell's
+    `umount`) marks it: the doc is fixed; SYS_ACCOUNT ignored its fifth
+    register and cut the op to 32 bits: both refused now, with
+    `abiprobe reserved` rows; DISK_HOMES_RECOVERY/ATTACH left a part-
+    copied password on the stack when the copy faulted: wiped now; the
+    ACCOUNT_DELETE race with a login is K496; the idle-time leak K473
+    leaves is K494. True and accepted for root: memtest takes all free
+    memory but its reserve, the allocator check holds every lock, an
+    ext4 check may take about 150 MiB of kernel heap (each bounded and
+    refused cleanly). Noted for the owner: a person's `su` may send
+    SIGKILL to the root program it started (as Ctrl+C does on Unix).
+    Left in the rescue console for now: `image` and `recover` (K491).
+    The kernel shell's copies stay until stage 5 cuts it down.
+    Not yet wired: the Terminal and console still start the kernel shell
+    (stage 2), so these programs run from `kosh` or by path.
 - [ ] G9 `user/lib`, `user/gfx`, `user/wm`, `user/look`, `user/musl`
 - [ ] G10 the services (initk, securityk, sessionk, netk, accountk, diskk) and the desktop
 - [ ] G11 the apps and programs in `user/programs`
@@ -2992,7 +3167,7 @@ confirming.
 | K429 | Agents: no named tool capabilities yet (ports, clipboard, screenshots; FR-07, FR-14); asking the person for a grant is done (TK5b, docs/AGENTS.md 2.4), asking before one operation waits for named tools (FR-06) | G8 agents | open (tools) |
 | K430 | Agents last only the boot (registry and grants not saved; their logs are); revocation leaves memory-mapped files mapped; a block rule about an agent doesn't end its open connections; no in-rules for agents; no per-agent CPU/memory/energy budget (FR-13); SYS_FS_INFO shows any volume's free space; a folder grant names a path (a renamed folder loses it); no power-cut test of log rotation | G8 agents | open |
 | K431 | FAT32's name lookup reads a folder from its start (dir_lookup_named): deleting or creating n names in one folder costs n^2 entry reads (5,000 files ~5.5 s in QEMU); a per-volume hint would fix it | G8 session | open |
-| K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST | G8 session | open |
+| K432 | path_join not yet used in security/store.c (:80, :346) and service.c (:254); the logout's "programs still running, /tmp kept" path has no KTEST. **Fixed:** every store path (security_store_path, the folder/name builds, the attach's marker) and the service's log path go through path_join; a store whose path does not fit is not attached (no store: fail closed), a log path that does not fit leaves its lines waiting and tries again. KTESTs `security_store_refuses_paths_too_long_never_cuts_them` and `logout_keeps_tmp_while_a_program_of_the_session_still_runs` (a test-only seam, session_test_unstoppable, stands in for a program that does not end when told) | G8 session | fixed (debt pass, December 2026) |
 | K433 | RTL8168H and AX201 don't send MSI on the Legion (K114): MSI-X for both, tried on the Legion | Legion | open (Legion) |
 | K434 | Ctrl+Alt+Pause leaves no notice on the desktop (kernel and security log only): the desktop should watch SECURITY_EVENT_AGENT | G8b | open |
 | K435 | mouse_reset_is_told_from_a_packet_by_the_silence_after_it fails repeated (REPEAT=10, 4 CPUs: 5/10 on the base): its restore after a detected reset depends on timing | G8b | open |
@@ -3002,13 +3177,13 @@ confirming.
 | K439 | The security store's log chain has no anchor off the disk: someone who can write the disk and recomputes the links, cuts lines off the end or drops the oldest copy is not caught. Next: the kernel keeps each log's last link per boot and `security verify` compares; a TPM-sealed key across boots | G8c | open |
 | K440 | Up to 3 lines or 2 KiB added by hand at the very end of a log are attested by the next write as an interrupted write (verify names each such place). Tighten: attest only after an unclean shutdown | G8c | open |
 | K441 | Software AES-XTS is 2.9-4.8x slower (constant-time) under QEMU, so the crypt/vault tests run slower. Next: a smaller S-box circuit (Boyar-Peralta or Canright), or run those tests also with TEST_CPU=max | G8c | open |
-| K442 | The crc32 tables are built lazily: two first users can race (they write the same values). Build them at compile time or at boot | G8c | open |
-| K443 | kprintf_capture's state is unsynchronised | G8c | open |
+| K442 | The crc32 tables are built lazily: two first users can race (they write the same values). Build them at compile time or at boot | G8c | done (wip/debt-K442): compile-time constant tables in src/lib/crc32_table.h (CRC-32 and CRC-32C), used by src/lib/crc32.c and by user/gfx's gfx_crc32, which had its own lazy, non-atomic copy; constants rather than boot-time init because the code also runs in user programs, the musl bridge, host checks and fuzzers. Tests rebuild every entry from the polynomials: KTEST crc32_tables_match_their_polynomials (also CRC-32C's 0xE3069283) and lib_test's test_crc32 (CRC-32 "123456789" = 0xCBF43926, every split point); a corrupted entry fails 47 checks. `make host-tests` passes; `test-one KTEST=crc32,gpt,imgview_passes,kondensar_reads,ext4` 34/34. No crc32 benchmark exists; on the build machine 4 KiB takes the same (11.5 vs 11.5 us) |
+| K443 | ~~kprintf_capture's state is unsynchronised~~ **Done:** one owner (the capturing thread's id, claimed by compare-and-swap; only the owner touches the buffer); a second start or a stranger's stop is refused (false), a thread that ends frees its capture; KTESTs `kprintf_capture_*` in `src/lib/kprintf_test.c` | G8c | done |
 | K444 | Log records take their source from the message's "Name: " start; an explicit subsystem argument would be exact. The history holds 384 entries | G8c | open |
 | K445 | QEMU benchmarks are sensitive to code layout (kvformat crossing a page boundary moved ksnprintf by ~20%) | G8c | open |
 | K446 | Legion: AES-NI XTS speed; `security verify` on the real store after the first G8c boot; the console fence's cost | G8c | open (Legion) |
 | K447 | Network adapters started side by side are named in the order they register: two adapters of one kind can swap eth0/eth1 (or wlan0/wlan1) between boots. Name by PCI position among the adapters a driver claims | G3b | open |
-| K448 | A contained stage's warning repeats itself ("...; the boot goes on without it. The boot goes on (an optional stage)"), as before G3b; such a stage is also logged "over its deadline" by about 10 ms because the wait ends at the deadline | G3b | open |
+| K448 | ~~A contained stage's warning repeats itself ("...; the boot goes on without it. The boot goes on (an optional stage)"), as before G3b; such a stage is also logged "over its deadline" by about 10 ms because the wait ends at the deadline~~ **Done:** the problem text says what happened and the class's line says once that the boot goes on (`boot_stage_problem_line`, `boot_stage_left_behind_problem`); workers' deadlines count from the stage's start, and a stage whose waits were cut is late only if its own work before them overran (`boot_stage_ended_late`), else logged "stopped waiting at its deadline". KTESTs in `src/boot/boot_stage_test.c` | G3b | done |
 | K449 | Legion: the `boot` command's "Boot stages" section and the side-by-side start of the NVMe disk and the RTL8168/AX201 adapters | G3b | open (Legion) |
 | K450 | mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing fails now and then on 1 CPU in the G1b targeted set (second repeat): free pages end 38-48 above the start, with 52 deferred at the end and 0 at the start; not reproduced in subsets. Find what is counted free twice or released late | G1b | open |
 | K451 | page_cache_a_volume_unmounted_while_every_cache_syncs hits the busy window only with several CPUs (0 refusals on 1 CPU); a sync hook would make it certain | G1b | open |
@@ -3019,27 +3194,27 @@ confirming.
 | K456 | sched.switch round_trip_two_threads came out "worse" in the G2c A/B (53.8k -> 63.5k ns) with no G2c code on that path; run an A/A and measure again | G2c | open |
 | K457 | Legion: `cpus locks` under a desktop load, and MUTEX_SPIN_NS judged there (on QEMU spins succeed after about 2 us; 0.06 % hit the 50 us budget) | G2c | open (Legion) |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it | G2c | open |
-| K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them | G2c | open |
-| K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | open |
-| K461 | sys_hwinfo refuses a non-zero 5th register (a5), while APPS-SDK.md says registers past a call's arguments are ignored. Harmless (libraries pass 0); document it as an exception or ignore a5 | G4b | open |
+| K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
+| K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |
+| K461 | ~~sys_hwinfo refuses a non-zero 5th register (a5), while APPS-SDK.md says registers past a call's arguments are ignored. Harmless (libraries pass 0); document it as an exception or ignore a5~~ **Done (December 2026): the doc was wrong, not HWINFO.** HWINFO was not the odd one out: `SYS_DISK`, `SYS_STATS`, `SYS_VOLUME` (a4, a5), `SYS_INPUT_CONFIG` (a3-a5), every operation of `SYS_AUDIO`, `SYS_LINK` and `SYS_POWER_POLICY`, `SYS_CLOCK`'s `CLOCK_OP_SET`/`_ZONE`/`_SET_ZONE` and `SECURITY_RANDOM_FOLD` refuse a non-zero register past an operation's arguments too (abi/hwinfo.h and abi/stats.h already said so), while the older calls (files, processes, `SYS_THREAD`, `SYS_MEMORY`'s last, ...) ignore them, and musl's thread start code relies on that. Making the refusing calls ignore would loosen v1 behaviour and checks; making the ignoring ones refuse would break musl. So both halves stay as they are, frozen for v1, and APPS-SDK.md "Reserved fields and unused arguments" now says: pass them as 0 (every library does), lists the calls that refuse, and says the rest ignore them and new calls refuse. `abiprobe reserved` gets 18 rows for those registers (HWINFO a5, DISK/STATS/VOLUME a4 and a5, INPUT_CONFIG_GET a3 and a5, every LINK operation's a5, AUDIO_INFO, POWER_POLICY, CLOCK_OP_ZONE, SECURITY_RANDOM_FOLD), each with its control where the mended call changes nothing; plain `abiprobe` checks that `SYS_GETPID` and `CLOCK_OP_GET` still ignore them | G4b | done |
 | K462 | Reserved-rule table gaps: 10 rows without a control call; not tested, read only: SYS_DISPLAY_PRESENT frame.reserved (needs the foreground display), agent grants, system-only calls (SYS_SESSION, SYS_INIT, service channels) | G4b | open |
 | K463 | The old-binary check builds from a hand-written v1 header; a stronger check also builds the v1-era abiprobe from the commit where v1 was frozen (needs full git history in the test environment) | G4b | open |
 | K464 | A clear-ID word in shared memory unmapped before its thread ends: the wake uses a private key and misses a sleeper keyed by the object, which waits for its timeout (documented). Remember the futex key at THREAD_SET_CLEAR_ID / CREATE_EX time | G4b | open |
 | K465 | A socket send after shutdown or reset gives -EPIPE but no SIGPIPE (Linux sends one unless MSG_NOSIGNAL); decide whether the musl layer matches Linux | G4b | open |
-| K466 | musl's getrandom returns EAGAIN while the generator is not yet seeded, even without GRND_NONBLOCK (Linux blocks) | G4b | open |
-| K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | open |
+| K466 | musl's getrandom returns EAGAIN while the generator is not yet seeded, even without GRND_NONBLOCK (Linux blocks). **Done:** a plain getrandom tries again (each try a one-second kernel wait) until the generator is seeded; GRND_NONBLOCK and GRND_INSECURE get EAGAIN; a signal does not end the wait (user/musl/overlay/src/kovalen/time.c). KTEST musl_getrandom_waits_for_an_unseeded_generator | G4b | fixed |
+| K467 | Only the EFI map check uses the CPUID physical limit; module locations, memory-map entries and runtime regions still use the 52-bit constant: one limit for all, measured on the Legion | G3c | fixed (wip/debt-K467): cpu_info_collect moved before boot_info_collect (CPUID only); boot_info.physical_limit (boot_physical_limit_of: 2^bits, 52 bits if CPUID says nothing or the impossible) is passed to every check, efi_vars included; KTESTs for 39 and 46 bits, fuzzer. Legion (owner): the boot log's "Physical address limit: 39 bits (the processor's own)" line, and no new "memory map entries ... past the processor's physical addresses", "boot file(s) ignored" or "UEFI memory map: ... runtime region(s) left out" warning |
 | K468 | format.c sends characters to its emitter one at a time; a buffered emitter (chunks to the serial port and the screen) may speed heavy output - measure first (lib bench ksnprintf, kprintf to serial), mind stack use in interrupt context | G8c (older lib review) | open |
 | K469 | A long-running stress of src/lib together (formatting, log, string, crypto, random) for progressive degradation, as part of a soak run | G8c (older lib review) | open |
 | K470 | accountk can't finish a login while the generator is not ready for more than 8 s (the new password's salt): answer "not yet" so the login screen says so, instead of failing | Randomness | open |
 | K471 | The seed's freshness can't be proven against a restore of the whole disk image on the same machine (the ledger travels with it): an anchor off the disk (UEFI variable, TPM NV counter) | Randomness | open |
 | K472 | The seed's machine tie is weak where firmware gives no UUID or serials (QEMU, some boards): every such machine hashes the same | Randomness | open |
-| K473 | HWINFO_INTERRUPTS gives anyone per-line IRQ counts, which can time keystrokes; make it coarse for others as HWINFO_RANDOM is | Randomness | open |
+| K473 | HWINFO_INTERRUPTS gives anyone per-line IRQ counts, which can time keystrokes; make it coarse for others as HWINFO_RANDOM is | Randomness | fixed: for anyone but root every count (lines, sources, per-CPU ticks, IPIs, idle sleeps) is rounded down to 16 and the header has the new HWINFO_FLAG_COARSE; root exact; System Monitor says so; KTEST hwinfo_interrupts_is_exact_for_root_and_coarse_for_others |
 | K474 | QEMU's PS/2 and mouse timing earn far less than a person: measure both sources' real rates on the Legion and tune the caps | Randomness | open (Legion) |
 | K475 | The generator stress can't pin threads to CPUs (no affinity call): its spread is best-effort and printed | Randomness | open |
-| K476 | A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts | Randomness | open |
+| K476 | ~~A seed file the volume won't read is left in place; set it aside as .damaged-N like the accounts~~ **Done:** when `random-seed` or its ledger `random-seed.used` is there but can't be read (a disk error, too big), `security/random_seed.c` keeps it aside as NAME.damaged-N with the accounts' helper (`security_store_set_aside`: renamed, never written over, owner and mode kept, the first free N of 1-16), logs one line (never the seed's bytes) and writes a fresh one, so the saves work again and the next start counts; before, every start went without a seed. An error that may pass (-EAGAIN, -EBUSY, -ETIMEDOUT, -EINTR, -ENOMEM: accountk's rule) is tried 4 times, 100 ms apart doubling, and one that lasts leaves the file in place; a failed set-aside (every N taken) is logged and the start goes on without a seed, as before. A ledger kept aside counts as none (the seed mixed in, not counted). A file that reads but doesn't parse is still refused and replaced (nothing in it is used, nothing to salvage). KTEST `random_seed_unreadable_is_kept_aside_and_replaced` (the store's read fault injection) | Randomness | done |
 | K477 | TLS checks no revocation (no CRL, no OCSP, no OCSP stapling): a stolen server key with a revoked certificate is still accepted until the certificate expires. Mozilla's own answer for most cases is CRLite; for Kovalen, OCSP stapling (the server sends the proof, no extra connection) is the first step - Mbed TLS 3.6 has no client support for it, so it waits for Mbed TLS 4 or a small parser of our own, fuzzed (docs/TLS.md section 9) | TLS (G7c) | open |
 | K478 | No TLS session resumption (tickets are not compiled in): every connection is a full handshake. Measure first (tlstest bench); add tickets only if a real app reconnects often | TLS (G7c) | open (measure) |
-| K480 | `fetch` (older than G7c) names the saved file from the final, redirected URL, and truncates an existing file before the download starts (deleting it if the transfer fails): download to NAME.part and rename on success, and keep the name from the address the person typed | fetch | open |
+| K480 | `fetch` (older than G7c) names the saved file from the final, redirected URL, and truncates an existing file before the download starts (deleting it if the transfer fails): download to NAME.part and rename on success, and keep the name from the address the person typed  **Done:** the download goes to FILE.part, synced and put in FILE's place in one step (file_replace) only when whole and, with --sha256, right; a failure or a wrong hash deletes FILE.part and leaves FILE as it was; without FILE the name comes from the typed address. Checked in net_tools_end_to_end_with_the_host | fetch | fixed |
 | K481 | Kovalen has no system-wide theme or scale setting: every app is dark at 100%, and kui_run starts the built-in dark theme at 100% unless the app asks otherwise (kui_app_def .theme, .scale). Needs a Settings > Appearance choice (dark/light, 100-200%) that kui_run reads and follows while running, and the desktop drawing at that scale too | TK3 | done (K481, wip/kui-tk5: the `system` settings domain, Settings > Appearance, Accessibility, Region and AI and agents, WM_EV_SETTINGS and WM_SET_SIZE, kui_run follows; TOOLKIT.md section 6). On the Legion (owner, 21 December 2026, signed ISO from 0036c55): light and dark switch, window size, text size, accessibility and regional settings work; the AI and agents page is there (no AI is connected yet, so it has nothing to show) |
 | K482 | The desktop itself (panel, start panel, menus, notifications, lock screen) draws at 100% in the dark look whatever the person chose in Settings > Appearance; only kui windows follow the theme, accent and scale (the desktop already follows the week start and date format in its clock and calendar). The desktop needs its own scaled, themed drawing | K481 | open |
 | K483 | Apps not yet on kui (Files, Notepad, Paint, Music, Task Manager, System Monitor, Settings, Search, Photos) stay dark at 100%; System Monitor follows only the temperature unit. Each follows the choices when it moves to kui (TK5, TK7) | K481 | open |
@@ -3050,6 +3225,12 @@ confirming.
 | K488 | The kernel accepts LOGIN_ROOT_RUN from any /bin/portalk the session's desktop started (a file chooser too), not only the one it started for that root dialog; the desktop is trusted, but a hijacked chooser portal could ask. Fix: the desktop registers the dialog's pid with the kernel (a one-shot token) when it starts it (TK5c review, finding 6) | TK5c review | open |
 | K489 | The Lua binding offers what a layout file can hold, not more: no template by name, no style classes or templates defined by a script, no pictures (`image`), custom painters (`custom`) or the code editor (`editor`). A script that uses one is stopped with the reason. Needs a safe way to hand pictures (decoded by the system, with limits) and painters (a drawing list, not raw pixels) to a script, and templates by name once TK8 freezes their names | TK6 | open |
 | K490 | Every app written in Lua carries its own copy of the runner (about 1 MB: Lua, kui and the bridge, static like every musl program), so ten Lua apps hold ten copies. When kui becomes a shared system library (TK8), the runner shrinks to the binding, or the app hash rule learns to trust a system runner by its own hash | TK6 | open |
+| K491 | `image` (copy a dying disk sector by sector, ddrescue map) and `recover` (copy files off a machine that doesn't start) are still only in the kernel shell: about 2,500 lines of data-rescue code that needs a raw uncached sector-read call (root only) for `image` and a read-back past the page cache for `recover`. Both fit the rescue console's purpose; the owner decides whether they stay there or move to /bin in stage 5 | G8d stage 4 | open |
+| K492 | Kovalen can't make exFAT volumes (`disk format PART exfat` is refused with that reason; FAT32 and ext4 are offered). An exFAT formatter (boot region with its checksum, FAT, bitmap, upcase table) would let big USB drives hold files over 4 GiB | G8d stage 4 | open |
+| K493 | The app test runner (src/proc/app_selftest_test.c) took only the first 8 packages in the test disk's extapps and passed over the rest without a word. **Fixed:** up to PACKAGES_MAX (64) packages, the list on the heap; the whole folder is read, and a package beyond the limit (or with a path too long) fails the test with its name in the log, never skipped; a folder that can't be read to its end fails too. KTEST `app_runner_counts_the_packages_it_cannot_test` | CLAUDE.md small debt | fixed (debt pass, December 2026) |
+| K494 | HWINFO_INTERRUPTS' idle durations (cpu_idle[].sleep_us, tickless_us) and HWINFO_WAKEUPS' per-CPU counters stay exact for anyone: on an idle machine they step when a key press wakes a processor. Rounding does not hide that moment; a kept answer would (as HWINFO_RANDOM's), but System Monitor's rates come from its own clock, so the answer would need its own time stamp first | K473 | open |
+| K495 | vault_scan keeps a reference to the disk of the first ready encrypted volume it finds whenever /home is in memory and something is mounted (storage_mount -> homes_attach -> find_disk). A USB disk with a ready Kovalen volume plugged in then can't be removed cleanly ("waiting for 1 reference") until the vault lets it go; found in a full test run, where crypt_test's disk was held and the run hung (the test now has the vault let go first). Give the reference back when the disk goes, or take one only while it is used | G8d stage 4 | open |
+| K496 | ACCOUNT_DELETE checks "not the person logged in" (session_user), then deletes the account and (with ACCOUNT_DELETE_HOME) its home, with no lock over the three: a login in between could have its home deleted under it. Root only and a narrow window; hold the session's login lock across the check and the delete (fresh review, G8d stage 4) | G8d stage 4 | open |
 | K479 | Only `fetch` and apps through the SDK use TLS; musl's own `getaddrinfo`/BSD-socket programs (a ported curl, say) would need kv_tls's BIO over a BSD socket - kv_tls_start takes a Kovalen socket handle today | TLS (G7c) | later |
 | K400 | A `ktest=` value over 159 characters is silently ignored and every test runs (`src/test/ktest.c`): refuse it with a message | G6 | a debt pass |
 

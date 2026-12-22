@@ -109,7 +109,9 @@ void exec_policy_test_open(bool open);
 
 /* The store folder is `folder` ("Kovalen/System") on the file system `fs`
  * mounted at `mount` ("/disk"). Marks it (see store.c), reads the
- * policy. NULL fs: there is no store (accounts in memory). */
+ * policy. NULL fs: there is no store (accounts in memory). A store whose
+ * marker path does not fit FILE_PATH_MAX is refused the same way: logged,
+ * and no store at all rather than a path cut short (lib/path_join.h). */
 void security_store_attach(struct filesystem *fs, const char *mount, const char *folder);
 void security_store_detach(void);
 /* "/disk/Kovalen/System" (FILE_PATH_MAX), or false if there is none. */

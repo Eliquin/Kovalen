@@ -63,7 +63,12 @@
  *                                                           the battery's energy counted
  *                                                           since boot, the package C-state
  *                                                           limit, device activity (see
- *                                                           "the power kit" below)
+ *                                                           "the power kit" below).
+ *                                                           index HWINFO_ENERGY_FRESH_BATTERY
+ *                                                           (1): also ask the battery driver
+ *                                                           to read the battery soon (at most
+ *                                                           once a second, its own limit) -
+ *                                                           a recorder's denser readings
  *   HWINFO_DEVICE_POWER struct hwinfo_device_power 0        each PCI function's D-state and
  *                                                           its PCIe link's ASPM state
  *   HWINFO_WAKEUPS      struct hwinfo_wakeups      0        IPIs by kind per CPU, wake-ups
@@ -89,6 +94,14 @@
  *                                                           the saved seed (see "the random
  *                                                           generator" below). Counts only,
  *                                                           never its state
+ *   HWINFO_BOOT_CHECK   struct hwinfo_boot_check   0        root only (-EPERM; an agent
+ *                                                           -EACCES): the boot files the
+ *                                                           kernel kept, hashed again now
+ *                                                           against the list it was given,
+ *                                                           and why the boot policy judged
+ *                                                           as it did (`bootcheck`). Takes
+ *                                                           a moment: every kept file is
+ *                                                           hashed
  *
  * GROWING WITHOUT BREAKING
  * Every answer but HWINFO_LOG starts with a struct hwinfo_header whose
@@ -159,6 +172,20 @@
  * into one "other accounts" line); kernel threads' wake-up counts coarse
  * for anyone but root (as SYS_STATS's CPU times).
  *
+ * HWINFO_INTERRUPTS (K473): for anyone but root every COUNT in it - the
+ * legacy lines (irq[], spurious), each source's count, each CPU's timer
+ * ticks, IPIs and shootdowns, and cpu_idle[]'s ticks and sleeps - is
+ * rounded down to a multiple of HWINFO_INTERRUPTS_COARSE (16), and
+ * header.flags has HWINFO_FLAG_COARSE. Read fast and exactly, the
+ * keyboard's or the mouse's line steps at each key press and release, so
+ * another account could time someone's typing. Rounded, it steps only
+ * at every 16th interrupt, so no two key presses in a row can be timed;
+ * rates per second still read right to within 16/s, which is what
+ * System Monitor shows. The idle durations (sleep_us,
+ * tickless_us) stay exact (PLAN.md K494). Root's answer is exact; the
+ * kernel's own `power report` reads the counts directly, at the start and
+ * the end of a run.
+ *
  * Errors: -EINVAL unknown op, size below the header, a non-zero unused
  * argument or index; -EFAULT a bad pointer; -ENODEV no such NVMe disk;
  * -EPERM HWINFO_LOG for someone other than root; -ENOMEM.
@@ -194,7 +221,8 @@
 #define HWINFO_BOOT_STAGES  18u     /* the boot's stages and their outcomes  */
 #define HWINFO_LOG_ENTRIES  19u     /* the kernel log as records (G8c)       */
 #define HWINFO_RANDOM       20u     /* the random generator (random training) */
-#define HWINFO_OP_COUNT     21u
+#define HWINFO_BOOT_CHECK   21u     /* the boot files hashed again (root; G8d) */
+#define HWINFO_OP_COUNT     22u
 
 #define HWINFO_LOG_MAX      (160u * 1024u)      /* bytes HWINFO_LOG returns at most */
 
@@ -208,6 +236,8 @@ _Static_assert(sizeof(struct hwinfo_header) == 16, "struct hwinfo_header is ABI"
 
 #define HWINFO_FLAG_MASKED      (1u << 0)   /* serials/UUIDs left out: not root  */
 #define HWINFO_FLAG_TRUNCATED   (1u << 1)   /* more entries than fit             */
+#define HWINFO_FLAG_COARSE      (1u << 2)   /* counts rounded down (not root):
+                                               HWINFO_INTERRUPTS, "WHO MAY"     */
 
 #define HWINFO_TEXT             64          /* most strings, with their '\0'     */
 #define HWINFO_CPUS_MAX         64          /* = the kernel's MAX_CPUS           */
@@ -628,6 +658,9 @@ struct hwinfo_irq_source {
     uint64_t count;                         /* since boot / since allocated   */
 };
 _Static_assert(sizeof(struct hwinfo_irq_source) == 48, "struct hwinfo_irq_source is ABI");
+
+/* Not root: the counts are rounded down to this step (see "WHO MAY"). */
+#define HWINFO_INTERRUPTS_COARSE 16u
 
 /*
  * Version 3: each CPU's tick and idle sleeps (tickless idle, PLAN.md
@@ -1451,6 +1484,9 @@ _Static_assert(sizeof(struct hwinfo_battery_meter) == 72, "hwinfo_battery_meter 
 #define HWINFO_ACT_MAX              16u
 
 /* hwinfo_energy.flags */
+/* HWINFO_ENERGY's index: 0, or this (a fresh battery reading asked for). */
+#define HWINFO_ENERGY_FRESH_BATTERY 1u
+
 #define HWINFO_ENERGY_RAPL          (1u << 0)   /* the RAPL unit register was read  */
 #define HWINFO_ENERGY_COARSE        (1u << 1)   /* not root: energies in 1/16 J steps,
                                                    at most twice a second           */
@@ -1956,5 +1992,46 @@ struct hwinfo_random {
 };
 _Static_assert(sizeof(struct hwinfo_random) == 104 + 112 * HWINFO_RANDOM_SOURCES_MAX,
                "struct hwinfo_random is ABI");
+
+/* HWINFO_BOOT_CHECK (boot/verified_boot.h's recheck). Only the copies the
+ * kernel kept are hashed: the stick is not read again, so a file that
+ * changed now means memory that was overwritten. */
+#define HWINFO_BOOT_LIST_ABSENT   0u        /* no list of hashes was loaded  */
+#define HWINFO_BOOT_LIST_EMPTY    1u
+#define HWINFO_BOOT_LIST_DAMAGED  2u
+#define HWINFO_BOOT_LIST_FOREIGN  3u        /* not the list this kernel was
+                                             * built with                    */
+#define HWINFO_BOOT_LIST_VALID    4u
+
+#define HWINFO_BOOT_FILE_CHANGED   1u       /* listed, another hash          */
+#define HWINFO_BOOT_FILE_UNLISTED  2u       /* not in the list               */
+#define HWINFO_BOOT_FILE_NOT_LOADED 3u      /* listed, not loaded            */
+
+#define HWINFO_BOOT_CHECK_FILES 16u         /* files named; the rest counted */
+
+struct hwinfo_boot_check_file {
+    char     path[64];
+    uint32_t outcome;                       /* HWINFO_BOOT_FILE_*             */
+    uint32_t critical;                      /* 1: a critical file             */
+};
+_Static_assert(sizeof(struct hwinfo_boot_check_file) == 72,
+               "struct hwinfo_boot_check_file is ABI");
+
+struct hwinfo_boot_check {
+    struct hwinfo_header h;
+    uint32_t list;                          /* HWINFO_BOOT_LIST_*             */
+    uint32_t checked;                       /* files hashed again             */
+    uint32_t changed;                       /* ... whose hash is not the list's */
+    uint32_t unlisted;                      /* files the list doesn't name    */
+    uint32_t not_loaded;                    /* listed files not here          */
+    uint32_t critical_not_loaded;
+    uint32_t reported;                      /* files that are not a match: the
+                                             * first ..._FILES are in files[] */
+    uint32_t fails_closed;                  /* 1: the policy fails closed     */
+    char     policy_reason[160];            /* at boot: the first problem ""  */
+    struct hwinfo_boot_check_file files[HWINFO_BOOT_CHECK_FILES];
+};
+_Static_assert(sizeof(struct hwinfo_boot_check) == 16 + 32 + 160 + 72 * HWINFO_BOOT_CHECK_FILES,
+               "struct hwinfo_boot_check is ABI");
 
 #endif

@@ -190,6 +190,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
+#include "lib/kprintf.h"
 #include "sched/sched_internal.h"
 
 /* In context_switch.asm. */
@@ -1617,6 +1618,9 @@ void thread_exit(int exit_code)
         panic("the idle thread must never exit");
     if (this_cpu_preempt_count() != 0)
         panic("thread '%s' exited while holding a spinlock", self->name);
+    /* A capture it left running (a test that returned early) would hold
+     * a buffer on the stack that goes now: free it (K443). */
+    kprintf_capture_thread_exit(self->id);
 
     raw_spin_lock(&sched_wait_lock);
     self->exit_code = exit_code;

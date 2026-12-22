@@ -428,6 +428,62 @@ static inline int clipboard_clear_raw(uint64_t expected_sequence)
  * Returns how many were written. */
 static inline long account_list(struct account_entry *out, size_t max)
 { return syscall2(SYS_ACCOUNT_LIST, out, max); }
+/* SYS_ACCOUNT (abi/syscall.h), root only: a new account and its home
+ * (its uid; *flags_out gets ACCOUNT_STATUS_HOME_LATER when the home must
+ * wait for the first login), an account deleted (*out, may be NULL: what
+ * became of its home - kept for root, or deleted with
+ * ACCOUNT_DELETE_HOME), anyone's password set. The request is wiped before returning. */
+static inline int64_t account_make(const char *name, const char *password,
+                                   uint32_t *flags_out)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    int64_t result = -EINVAL;
+    if (strlen(name) < sizeof r.name && strlen(password) < sizeof r.password) {
+        strlcpy(r.name, name, sizeof r.name);
+        strlcpy(r.password, password, sizeof r.password);
+        uint32_t flags = 0;
+        result = syscall4(SYS_ACCOUNT, ACCOUNT_CREATE, &r, &flags, sizeof flags);
+        if (flags_out != NULL)
+            *flags_out = flags;
+    }
+    volatile char *v = (volatile char *)&r;
+    for (size_t i = 0; i < sizeof r; i++)
+        v[i] = 0;
+    return result;
+}
+static inline int account_remove(const char *name, uint32_t flags,
+                                 struct account_deleted *out)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    if (strlen(name) >= sizeof r.name)
+        return -ENOENT;
+    strlcpy(r.name, name, sizeof r.name);
+    r.flags = flags;
+    return (int)syscall4(SYS_ACCOUNT, ACCOUNT_DELETE, &r, out, out != NULL ? sizeof *out : 0);
+}
+static inline int account_password_set(const char *name, const char *password)
+{
+    struct account_request r;
+    memset(&r, 0, sizeof r);
+    int result = -EINVAL;
+    if (strlen(name) >= sizeof r.name)
+        result = -ENOENT;
+    else if (strlen(password) < sizeof r.password) {
+        strlcpy(r.name, name, sizeof r.name);
+        strlcpy(r.password, password, sizeof r.password);
+        result = (int)syscall4(SYS_ACCOUNT, ACCOUNT_SET_PASSWORD, &r, 0, 0);
+    }
+    volatile char *v = (volatile char *)&r;
+    for (size_t i = 0; i < sizeof r; i++)
+        v[i] = 0;
+    return result;
+}
+/* Where accounts and homes are kept (anyone), and (root) whether root
+ * still has the built-in password. */
+static inline int account_status_get(struct account_status *out)
+{ return (int)syscall4(SYS_ACCOUNT, ACCOUNT_STATUS, 0, out, sizeof *out); }
 
 /* ---------------------------------------------------------------------------
  * Keyboard and mouse events (abi/input.h)
@@ -473,6 +529,14 @@ static inline int volume_eject(const char *path)
 { return (int)syscall3(SYS_VOLUME, VOLUME_EJECT, path, 0); }
 static inline int volume_mount(const char *device, char *path_out)
 { return (int)syscall3(SYS_VOLUME, VOLUME_MOUNT, device, path_out); }
+/* What is mounted where (df): how many there are, up to `max` filled. */
+static inline long volume_mounts(struct volume_mount *out, size_t max)
+{ return syscall3(SYS_VOLUME, VOLUME_MOUNTS, out, max); }
+/* Root: mount `device` at `path`; unmount whatever is at `path`. */
+static inline int volume_mount_at(const char *device, const char *path)
+{ return (int)syscall3(SYS_VOLUME, VOLUME_MOUNT_AT, device, path); }
+static inline int volume_unmount(const char *path)
+{ return (int)syscall3(SYS_VOLUME, VOLUME_UNMOUNT, path, 0); }
 /* The disk service's own calls (abi/volume.h, DISK_SVC_*): -EPERM for
  * every other program. */
 static inline int disk_service_attach(void)
@@ -513,6 +577,18 @@ static inline int disk_keep_start(struct disk_keep_request *req)
 { return (int)syscall3(SYS_DISK, DISK_KEEP_START, req, 0); }
 static inline int disk_keep_status(struct disk_keep_status *out)
 { return (int)syscall3(SYS_DISK, DISK_KEEP_STATUS, out, 0); }
+/* Where the homes are (abi/disk.h, DISK_HOMES_*): root's, never an agent's.
+ * A setup runs in the background: follow it with disk_keep_status. */
+static inline int disk_homes_status(struct disk_homes_status *out)
+{ return (int)syscall3(SYS_DISK, DISK_HOMES_STATUS, out, 0); }
+static inline int disk_homes_setup(struct disk_homes_request *req)
+{ return (int)syscall3(SYS_DISK, DISK_HOMES_SETUP, req, 0); }
+static inline int disk_homes_recovery(struct disk_homes_request *req, struct disk_homes_key *out)
+{ return (int)syscall3(SYS_DISK, DISK_HOMES_RECOVERY, req, out); }
+static inline int disk_homes_release(struct disk_homes_busy *out)
+{ return (int)syscall3(SYS_DISK, DISK_HOMES_RELEASE, out, 0); }
+static inline int disk_homes_attach(struct disk_homes_request *req)
+{ return (int)syscall3(SYS_DISK, DISK_HOMES_ATTACH, req, 0); }
 
 /* ---------------------------------------------------------------------------
  * Statistics for a task manager (abi/stats.h): where the memory is, the
@@ -529,6 +605,22 @@ static inline int process_details(int64_t pid, struct process_details *out)
  * many there are (may be more than max), or a negative error. */
 static inline long kernel_threads(struct kernel_thread_entry *out, size_t max)
 { return syscall3(SYS_STATS, STATS_THREADS, out, max); }
+/* Root: sample for `seconds` (1-60) where the processors spend their time,
+ * waiting that long (abi/stats.h STATS_PROFILE). 0 or a negative error. */
+static inline int stats_profile(uint64_t seconds, struct stats_profile *out)
+{ return (int)syscall3(SYS_STATS, STATS_PROFILE, seconds, out); }
+/* Root's diagnostics (abi/stats.h): `mem map`, `mem check`, `memtest`,
+ * `cpus tlb` and `cpus locks`. */
+static inline int stats_memory_map(struct stats_memory_map *out)
+{ return (int)syscall3(SYS_STATS, STATS_MEMORY_MAP, out, 0); }
+static inline int stats_memory_check(struct stats_memory_check *out)
+{ return (int)syscall3(SYS_STATS, STATS_MEMORY_CHECK, out, 0); }
+static inline int stats_memtest(struct stats_memtest *io)
+{ return (int)syscall3(SYS_STATS, STATS_MEMTEST, io, 0); }
+static inline long stats_report(uint32_t which, char *out)
+{ return syscall3(SYS_STATS, STATS_REPORT, which, out); }
+static inline long stats_acpi_report(const struct stats_acpi_request *request, char *out)
+{ return syscall3(SYS_STATS, STATS_ACPI_REPORT, request, out); }
 
 /* Hardware inventory and sensors (abi/hwinfo.h), read-only: answer `op`
  * into out[size] (index: the NVMe disk, else 0). Bytes written, or a
@@ -1095,6 +1187,13 @@ static inline int process_status(int handle, struct process_status *out)
 static inline int64_t process_spawn(const struct process_spawn *request,
                                     struct process_spawned *out)
 { return syscall3(SYS_PROCESS, PROCESS_SPAWN, request, out); }
+/* PROCESS_SPAWN_AS (abi/process.h): start a program as another account,
+ * after its password (su, sudo). The child's pid, or an error. With
+ * request NULL nothing is started: -EFAULT says this program may ask
+ * (no agent, in the foreground), before anyone types a password. */
+static inline int64_t process_spawn_as(const struct process_spawn_as *request,
+                                       struct process_spawned *out)
+{ return syscall3(SYS_PROCESS, PROCESS_SPAWN_AS, request, out); }
 /* `signal` to every running process of `group` (root): how many. */
 static inline long process_group_signal(int64_t group, int signal)
 { return syscall3(SYS_PROCESS, PROCESS_GROUP_SIGNAL, group, signal); }
@@ -1150,6 +1249,10 @@ static inline long log_write(unsigned level, const char *text, size_t length)
 /* Root: the newest program lines from *cursor on (abi/log.h, LOG_READ). */
 static inline long log_read(uint64_t *cursor, struct log_record *out, size_t max)
 { return syscall4(SYS_LOG, LOG_READ, cursor, out, max); }
+/* Root: where the boot before's kernel log is kept (LOG_PREVIOUS_PATH):
+ * 0, -ENOENT (no system disk), -EPERM. */
+static inline int log_previous_path(char *out, size_t size)
+{ return (int)syscall4(SYS_LOG, LOG_PREVIOUS_PATH, out, size, 0); }
 long program_log(unsigned level, const char *format, ...) PRINTF_FORMAT(2, 3);
 
 /* ---------------------------------------------------------------------------

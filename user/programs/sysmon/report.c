@@ -286,6 +286,8 @@ static void part_interrupts(struct writer *w, const struct snapshot *snap,
         }
         if (snap->irq_source_total > snap->irq_source_count)
             put(w, "  (%u more not listed)\n", snap->irq_source_total - snap->irq_source_count);
+        if (snap->irq_coarse)
+            put(w, "  (counts and rates in steps of 16: exact only for root)\n");
     }
 }
 

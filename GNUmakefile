@@ -156,6 +156,10 @@ USER_LIB         := build/user/libkovalen.a
 # a folder of files (user/programs/desktop/*.c) linked together.
 SINGLE_PROGRAMS := $(basename $(notdir $(wildcard user/programs/*.c)))
 FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/programs/*/*.c))))
+# The shell's commands (G8d stage 3): one small program each, from
+# user/commands/NAME.c, sharing user/lib/command.c (--help, --json,
+# --preview, --selftest and failures said with their reason).
+COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
 MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
@@ -176,7 +180,8 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
 ABI_V1_PROGRAMS := abiv1basic abiv1threads
-PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
+PROGRAMS     := $(sort $(SINGLE_PROGRAMS) $(FOLDER_PROGRAMS) $(COMMAND_PROGRAMS) \
+                       $(MUSL_PROGRAMS) $(ABI_V1_PROGRAMS))
 FOLDER_PROGRAM_OBJECTS := $(patsubst user/programs/%.c,build/user/programs/%.o,\
                             $(wildcard user/programs/*/*.c))
 # Pictures for the graphical programs (icons as BMP, wallpapers as PNG),
@@ -232,7 +237,7 @@ PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -424,6 +429,17 @@ build/user/programs/%.o: user/programs/%.c GNUmakefile
 	@gcc $(USER_CFLAGS) -c $< -o $@
 
 build/user/bin/%: build/user/programs/%.o $(USER_CRT0) $(USER_LIB) user/user.ld
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@"
+	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
+
+build/user/commands/%.o: user/commands/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $<"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+$(addprefix build/user/bin/,$(COMMAND_PROGRAMS)): build/user/bin/%: build/user/commands/%.o \
+                                                 $(USER_CRT0) $(USER_LIB) user/user.ld
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@"
 	@ld $(USER_LDFLAGS) $(USER_CRT0) $< $(USER_LIB) -o $@
@@ -883,6 +899,8 @@ include tools/fuzz/acpica/fuzz.mk
 include tools/fuzz/boot/fuzz.mk
 # ... and of Kovalen UI's theme reader; adds fuzz-kui-quick to `make test`.
 include tools/fuzz/kui/fuzz.mk
+# ... and of kosh's command-line parser (G8d); adds fuzz-kosh-quick to `make test`.
+include tools/fuzz/kosh/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -917,12 +935,12 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 
 # src/lib's pure code with the sanitizers (G8c): unicode, format, time,
 # dns, the log chain, the error explanations, the entropy judge and the
-# saved random seed's files (tests/host/lib_test.c).
+# saved random seed's files and crc32's constant tables (tests/host/lib_test.c).
 # The error codes' list is made from abi/errno.h itself, so a code added
 # there without a name and an explanation fails here.
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
-                    src/lib/random_seed_file.c src/lib/blake2b.c
+                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
@@ -936,6 +954,19 @@ build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_
 lib-host-test: build/host/lib_test
 	@printf '==> host check: '; build/host/lib_test
 host-tests: lib-host-test
+
+# kosh's command-line parser (user/programs/kosh/parse.c; G8d) with the
+# sanitizers: every part of the syntax, each refusal and each limit.
+build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
+                      user/programs/kosh/parse.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Iuser/programs/kosh -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/kosh_test.c user/programs/kosh/parse.c -o $@
+.PHONY: kosh-host-test
+kosh-host-test: build/host/kosh_test
+	@printf '==> host check: '; build/host/kosh_test
+host-tests: kosh-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
@@ -1356,4 +1387,5 @@ distclean: clean
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
          $(patsubst %,build/user/programs/%.d,$(SINGLE_PROGRAMS)) \
-         $(FOLDER_PROGRAM_OBJECTS:.o=.d)
+         $(FOLDER_PROGRAM_OBJECTS:.o=.d) \
+         $(patsubst %,build/user/commands/%.d,$(COMMAND_PROGRAMS))

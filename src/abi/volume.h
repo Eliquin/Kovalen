@@ -6,6 +6,9 @@
  *   VOLUME_EJECT    const char *path           0             0
  *   VOLUME_MOUNT    const char *device         char *path_out 0
  *                                              (FILE_PATH_MAX bytes, or 0)
+ *   VOLUME_MOUNTS   struct volume_mount *out   max entries   how many there are
+ *   VOLUME_MOUNT_AT const char *device         const char *path  0
+ *   VOLUME_UNMOUNT  const char *path           0             0
  *
  * VOLUME_LIST describes every disk and partition that holds a file system
  * Kovalen can read (FAT32, NTFS, exFAT, ext4), mounted or not: its device name
@@ -29,6 +32,22 @@
  *
  * A volume mounted by hand after it was ejected goes back to the folder
  * it was last mounted at, if that folder is free (until it is unplugged).
+ *
+ * VOLUME_MOUNTS (anyone, as `df` always was) lists what is mounted where:
+ * every file system's mount point with its device ("" for one in memory),
+ * then every bind mount (VOLUME_MOUNT_BIND: `shows` is the folder it
+ * shows). With SYS_FS_INFO on each path, that is `df` (G8d stage 4).
+ * max = 0 just counts.
+ *
+ * VOLUME_MOUNT_AT (root only: -EPERM; never an agent: -EACCES) mounts a
+ * device's file system at `path`, an existing empty folder or a new
+ * /NAME (fs/storage.c's rules), for root's `mount DEVICE DIRECTORY`.
+ * VOLUME_UNMOUNT (root only, never an agent) unmounts whatever file
+ * system is mounted at `path`, and it stays unmounted (automount skips
+ * the device) until it is mounted again or plugged in again - what a
+ * person who typed `umount` expects (fs/storage.c storage_unmount): -EBUSY files
+ * open there or the logged-in person's home, -EINVAL nothing mounted
+ * there.
  *
  * WHO MAY: root, any drive. The person logged in (or anyone, while nobody
  * is): REMOVABLE drives only - their USB sticks, not the computer's own
@@ -71,6 +90,21 @@
 #define VOLUME_LIST   0u
 #define VOLUME_EJECT  1u
 #define VOLUME_MOUNT  2u
+
+#define VOLUME_MOUNTS   3u
+#define VOLUME_MOUNT_AT 4u
+#define VOLUME_UNMOUNT  5u
+
+#define VOLUME_MOUNT_BIND (1u << 0)     /* volume_mount: a bind mount        */
+
+struct volume_mount {
+    char     path[256];                 /* where: "/", "/disk1", "/tmp"      */
+    char     shows[256];                /* BIND: the folder shown there      */
+    char     device[16];                /* the device ("usb0p1"), "" if none */
+    uint32_t flags;                     /* VOLUME_MOUNT_*                    */
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct volume_mount) == 536, "struct volume_mount is ABI");
 
 #define DISK_SVC_ATTACH  64u
 #define DISK_SVC_WAIT    65u

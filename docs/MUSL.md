@@ -725,7 +725,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | A file lock in the way: `FILE_LOCK_TRY` `-EAGAIN`; `FILE_LOCK_WAIT` with a timeout: `-ETIMEDOUT` | Linux-like: Linux's F_SETLKW has no timeout | proc/syscall_lock.c, abi/file.h | F_SETLK, F_OFD_SETLK, flock: `EAGAIN`/`EWOULDBLOCK` |
 | `SIGNAL_WAIT` at its deadline: `-EAGAIN` | Linux's (sigtimedwait) | proc/signal.c | passes it |
 | `SYS_WAIT` with `WAIT_NO_HANG` and the child still running: `-EAGAIN` | Kovalen's own (waitpid's WNOHANG returns 0) | proc/syscall.c `sys_wait` | `wait4`/`waitid`: 0 (process.c) |
-| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom`: `EAGAIN` (or the bytes already made), whatever its flags (time.c) |
+| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom` waits as Linux's does (tries again until seeded, K466); `GRND_NONBLOCK` and `GRND_INSECURE`: `EAGAIN` (time.c) |
 | `SYS_CONSOLE_READ` with `CONSOLE_READ_TIMEOUT` that times out: 0 bytes, no error | Kovalen's own | proc/syscall.c `sys_console_read` | `read` of a console with VMIN/VTIME: 0 |
 | `SYS_HANDLE_WAIT` timing out: 0 ready, no error | Linux's (poll) | proc/syscall.c | `poll`, `select`, `epoll_wait`: 0 |
 | A wait cut short by a signal: `-EINTR`; with `SIGNAL_RESTART` made again with the same arguments, a sleep or futex wait only until the first call's deadline; `SYS_HANDLE_WAIT`, `SIGNAL_SUSPEND`, `SIGNAL_WAIT` never | Linux-like (SA_RESTART; Linux's poll and sigsuspend aren't restarted either) | proc/signal.c `restartable_after_handler`, abi/signal.h | SA_RESTART is `SIGNAL_RESTART` |
@@ -779,7 +779,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getgroups` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getpid` | **1 (done)** | `SYS_GETPID`; inline fast path |
-| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces (flags ignored: never blocks) |
+| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK`/`GRND_INSECURE` (K466) |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |

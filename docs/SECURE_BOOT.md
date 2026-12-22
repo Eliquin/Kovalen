@@ -329,14 +329,16 @@ made-up sticks).
 The kernel also checks the boot loader's own answers before using them
 (`src/boot/boot_input.c`): a loaded file whose path is not canonical (an
 empty, `.` or `..` part, a control character, a trailing `/`) or whose
-address is outside the direct map or past the 52-bit physical address
-space is refused and counted (`N boot file(s) ignored; the first: ...`);
-memory map entries that wrap or run past it are cut short or dropped;
+address is outside the direct map or past the processor's own physical
+address limit (CPUID 0x80000008; 52 bits, x86-64's most, if the
+processor doesn't say; K467) is refused and counted (`N boot file(s)
+ignored; the first: ...`); memory map entries that wrap or run past it
+are cut short or dropped (RAM the processor couldn't address anyway);
 UEFI runtime regions that are not page aligned, have no pages or reach
 past it are left out (`UEFI memory map: N runtime region(s) left out`),
 and a map with nothing usable left makes Secure Boot read as unknown.
-The UEFI memory map itself must lie wholly below the processor's own
-physical address limit (CPUID; at most 52 bits) before it is read
+The limit in force is logged at boot (`Physical address limit: N bits`).
+The UEFI memory map itself must lie wholly below the same limit before it is read
 through the direct map or mapped (`boot_efi_map_problem`; otherwise
 `UEFI memory map: a map beyond ...`, Secure Boot unknown), and bytes
 after its last whole descriptor are counted and logged (`UEFI memory
