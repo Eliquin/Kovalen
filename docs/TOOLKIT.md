@@ -734,6 +734,69 @@ the pixels of its C view (checked at 100% and 150%), and `kuicounter
 --layout` runs it in a window. A parser of our own instead of expat:
 xml.c says why.
 
+## 6d. The remaining apps, on paper (TK8a)
+
+Before API 1.0 is frozen, every app not yet on kui was checked against
+it on paper (22 December 2026): what it draws today (its `look_*` calls)
+and what it asks of the window system (its `wm_*` calls), against what
+kui has. Freezing means only additions afterwards, so the question that
+matters before the freeze is whether any app needs an *existing* call
+changed. **None does**: every gap below is an addition (new calls, or new
+fields at the end of a struct that has a `size`).
+
+**The controls are all there.** Between them the apps draw buttons,
+switches, check boxes, sliders, text fields, tabs, nav items, cards,
+menus and menu bars, in-window dialogs, badges, separators, flyouts,
+scroll bars and focus rings - each has a kui element with the decided
+look (DEFAULT_LOOK.md). Tables (Task Manager, System Monitor) are a list
+of rows with sortable headers and splitters; icon views (Files) a list
+with `variant="tiles"`; graphs (System Monitor, Task Manager), the
+canvas (Paint) and the terminal's character grid are custom elements
+with painters (`track` for the pointer, `keys_msg` for keys).
+
+| App | Lines | On kui it needs, beyond what is there |
+|---|---|---|
+| Settings | 14,400 | nothing new: nav, cards, switches, sliders, fields, swatches; `wm_lock_screen`, `wm_ask_root` and `wm_notify` are window-free calls it keeps |
+| Search | 5,600 | **two windows** (the search and its options); a **tray icon and its menu**; **bringing its window to the front** |
+| Task Manager | 10,000 | nothing new in kui (`wm_list_windows`, `wm_window_control` act on other windows) |
+| System Monitor | 11,400 | nothing new: cards, graphs as painters, scrolling |
+| Music | 12,200 | a **tray icon**; **its title changed** while it runs (the song) |
+| Photos | (imgview) | **its title changed**; the window's **opening animation** (`wm_window_animate`) |
+| Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
+| Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
+| Paint | 9,800 | nothing new beyond its title: the canvas is a custom element with `track`, in a scroll; the file chooser it already uses |
+| Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys |
+| Kondensar | 1,400 | its title |
+| The desktop's dialogs | - | its text fields (run box, rename) are look_edit today; the desktop draws into its own surfaces, which kui already can (a `kui_ui` painted into any surface, without `kui_run`) |
+
+**The additions this asks for**, each a later step's, none needed for the
+freeze:
+
+1. `kui_set_title(app, title)`: the window's title while it runs
+   (Music, Photos, Files, Notepad, Paint, Terminal, Kondensar).
+2. More than one window per app (Search): a second `kui_app` in the same
+   `kui_run` loop, or `kui_run_windows`.
+3. Tray icons and their menus as messages (Search, Music).
+4. Drag and drop: a drag source (paths, from a custom element or a list
+   item) and a drop target (a message with the paths), on the existing
+   `wm_drag_*` rules (only the person's own drag, only to their own
+   user's windows).
+5. Waking on the program's own handles (Terminal): `kui_watch(app,
+   handle, msg)`, a message when the handle is ready. A task (`kui_task`)
+   that blocks on the handle and posts works today, with the program's
+   own lock for the data.
+6. A document element for big texts (Notepad): the program keeps the
+   text and kui asks for the lines it shows (as a list asks for its
+   items), with edits sent as messages. **This is the one with design
+   choices** (what the model's calls are, how undo and find fit, what an
+   agent and a screen reader see); it goes to the owner before it is
+   built.
+7. Bringing the window to the front (Search's hot key), and the opening
+   animation (Photos): small, on `wm_window_control` and
+   `wm_window_animate`.
+8. A pointer shape per element (Search shows a text cursor over its own
+   painted field): a `cursor` property for custom elements.
+
 ## 7. The C interface: rules that keep it stable and bindable
 
 These rules exist so the interface can stay compatible for years and
