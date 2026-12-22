@@ -433,7 +433,7 @@ int64_t netaccess_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         char app[NET_APP_NAME_MAX];
         int err = read_app_name(a1, a2, app, sizeof app);
         if (err == 0)
-            err = netlog_app_cap(app, a3);
+            err = firewall_app_cap(app, a3);     /* kept in firewall.conf (K412) */
         if (err < 0)
             return err;
         /* Who changed what, for the person and an agent alike (FR-12). */

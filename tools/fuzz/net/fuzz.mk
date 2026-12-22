@@ -65,6 +65,7 @@ FUZZ_NET_COVER  := -fsanitize-coverage=trace-pc
 FUZZ_NET_STACK := src/net/net.c src/net/ip.c src/net/udp.c src/net/tcp.c \
                   src/net/tcp_out.c src/net/socket.c src/net/service_check.c \
                   src/net/firewall.c src/net/firewall_conf.c src/lib/dns.c src/net/wifi/bss.c \
+                  src/security/apps_list.c \
                   src/net/wifi/wpa_crypto.c \
                   src/lib/sha256.c src/lib/sha1.c src/lib/aes.c \
                   user/programs/netk/dhcp.c user/programs/netk/wpa.c \
@@ -81,9 +82,8 @@ FUZZ_NET_SEARCH_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_SEARCH))
 # The font file's reader and the drawing code: only its own target.
 FUZZ_NET_FONTS      := user/gfx/fontpack.c user/gfx/font.c user/gfx/surface.c
 FUZZ_NET_FONTS_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_FONTS))
-# The installed apps' list and app.conf: only their own targets.
-FUZZ_NET_APPLIST    := src/security/apps_list.c
-FUZZ_NET_APPLIST_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_APPLIST))
+# app.conf: only its own target. (The installed apps' list, apps_list.c,
+# is in the stack: firewall.conf's reader checks app names with it, K412.)
 FUZZ_NET_APPCONF    := user/lib/appconf.c
 FUZZ_NET_APPCONF_OBJS := $(patsubst %.c,$(FUZZ_NET_OUT)/%.o,$(FUZZ_NET_APPCONF))
 # The musl translation layer (user/musl/overlay/src/kovalen), unchanged
@@ -150,8 +150,7 @@ $(FUZZ_NET_OUT)/netfuzz-logchain: $(FUZZ_NET_OUT)/fuzz_logchain.o \
 $(FUZZ_NET_OUT)/netfuzz-accounts: $(FUZZ_NET_ACCOUNTK_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-searchidx: $(FUZZ_NET_SEARCH_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-fonts: $(FUZZ_NET_FONTS_OBJS)
-$(FUZZ_NET_OUT)/netfuzz-applist: $(FUZZ_NET_APPLIST_OBJS)
-$(FUZZ_NET_OUT)/netfuzz-appconf: $(FUZZ_NET_APPCONF_OBJS) $(FUZZ_NET_APPLIST_OBJS)
+$(FUZZ_NET_OUT)/netfuzz-appconf: $(FUZZ_NET_APPCONF_OBJS)
 $(FUZZ_NET_OUT)/netfuzz-musl: $(FUZZ_NET_MUSL_OBJS)
 # The layer's files: its own headers (not the shim's, not the kernel's
 # sync/), Kovalen's ABI headers after everything else, as in musl's build.

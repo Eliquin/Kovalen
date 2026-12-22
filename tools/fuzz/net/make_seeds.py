@@ -193,12 +193,19 @@ def fwconf_seeds():
           '"block both with 10.0.0.5 profile all", "block in udp 5000-5010 profile public", '
           '"allow in tcp 8080 app httpd profile home"]\n'
           'network = ["home 525400123456 4b6f76616c656e", "home 0a1b2c3d4e5f"]\n')
+    # Version 3 (K412): the same with each app's network cap, its count
+    # before the rules.
+    v3 = ('[firewall]\nversion = 3\nenabled = true\nping = false\nstrict = false\n'
+          'caps = 3\nrules = 1\n'
+          'rule = ["allow out tcp 443 to 1.2.3.0/24 app mail profile all"]\n'
+          'network = ["home 525400123456 4b6f76616c656e"]\n'
+          'cap = ["(system) 4096", "mail 50000000", "big_app-2 18446744073709551615"]\n')
     rules2 = (b"allow tcp 80\nallow in tcp 8080 app httpd for 30m\n"
               b"block both with 10.0.0.0/8 profile public\nblock out any app game\n"
               b"allow out udp 53 to 10.0.2.3 app mail profile all for 7d\n")
     return {"conf": conf.encode(), "rules": b"tcp 8080\nudp 53 from 10.0.0.0/8\ntcp 1-65535\n",
             "off": b"[firewall]\nenabled = false\nping = true\nallow = []\n",
-            "v2": v2.encode(), "rules2": rules2,
+            "v2": v2.encode(), "v3": v3.encode(), "rules2": rules2,
             "v2strict": b"[firewall]\nversion = 2\nstrict = true\nrules = 0\nrule = []\n"}
 
 

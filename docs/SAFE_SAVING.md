@@ -222,6 +222,10 @@ old file or the whole new one.
   its shape shows) also turns "strict" on, so that no app is let out by
   the loss of its outgoing rules. A damaged block rule can't be given
   back: the record says the file was damaged (`NET_FW_FORCED`).
+  Version 3 (K412) also keeps each app's network cap (`net cap`), with
+  its count before the rules: a damaged cap entry or a wrong count is a
+  problem (on, no pings) but not a rule's; a version 2 file is read and
+  saved again as version 3.
 - `src/security/store_test.c` (G8) does the same for the kernel's own
   store write (`security_store_write_survives_power_cuts_{fat32,exfat,ext4}`):
   a cut after every write request, dropped and failing, over an old file

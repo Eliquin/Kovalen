@@ -22,6 +22,7 @@
 #include "net/inet.h"
 #include "drivers/net/netdev.h"
 #include "net/netaccess.h"
+#include "net/netlog.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/random.h"
@@ -294,6 +295,12 @@ void agent_net_refused(uint32_t agent, uint8_t protocol, uint32_t destination, u
                        const char *why)
 { (void)agent; (void)protocol; (void)destination; (void)port; (void)why; }
 void netlog_socket_owned(struct sock *s) { (void)s; }
+/* Each app's network cap (netlog.c, kept in firewall.conf by firewall.c,
+ * K412): the fuzzer has no apps; firewall.c's calls only link. */
+int netlog_app_cap(const char *app, uint64_t bytes) { (void)app; (void)bytes; return 0; }
+size_t netlog_caps_get(struct netlog_cap *out, size_t max) { (void)out; (void)max; return 0; }
+size_t netlog_caps_replace(const struct netlog_cap *caps, size_t count)
+{ (void)caps; (void)count; return 0; }
 void netlog_socket_gone(struct sock *s) { (void)s; }
 void fuzz_receive(const uint8_t *frame, size_t length)
 {

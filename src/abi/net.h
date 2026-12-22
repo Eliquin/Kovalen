@@ -1367,9 +1367,11 @@ _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is
  *   SYS_NET(NET_APP_CAP, const char *app, size_t length, uint64_t bytes) -> 0
  *       Root: cap `app` (its name, as in app.conf; NET_APP_SYSTEM_NAME for
  *       the system's programs) at `bytes` per hour; 0 takes the cap away.
- *       For this boot (kept with the firewall's settings later: PLAN.md).
- *       -EINVAL a bad name or a cap below NET_APP_CAP_MIN, -ENOSPC no room
- *       for another app, -ENOENT no cap to take away, -EPERM not root,
+ *       Kept across a restart in firewall.conf with the firewall's
+ *       settings (K412). -EINVAL a bad name (an app's name is what the
+ *       installer takes: a-z, 0-9, '-', '_') or a cap below
+ *       NET_APP_CAP_MIN, -ENOSPC no room for another app, -ENOENT no cap
+ *       to take away, -EPERM not root,
  *       -EFAULT.
  */
 #define NET_GUARD_LIST          96u

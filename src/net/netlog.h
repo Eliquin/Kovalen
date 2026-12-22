@@ -61,14 +61,22 @@
  *     stops growing. A download already under way still finishes; closing
  *     the TCP window for an app over its cap is written down as debt
  *     (PLAN.md G7b).
- * The caps are root's settings for this boot (NET_APP_CAP); keeping them
- * across a restart, with the firewall's settings, is G7b's merge.
+ * The caps are root's settings, kept in firewall.conf with the
+ * firewall's (K412): NET_APP_CAP goes through firewall_app_cap, which sets
+ * the cap here and marks the file unsaved in one step; the firewall
+ * thread reads them back at boot (netlog_caps_replace) and writes them
+ * with the rules (netlog_caps_get). A cap's hour starts when it is set or
+ * read back.
  */
 #ifndef NET_NETLOG_H
 #define NET_NETLOG_H
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
+#include "abi/net.h"
+#include "security/apps.h"
+#include "lib/string.h"
 
 struct sock;
 struct net_conn_record;
@@ -125,6 +133,36 @@ size_t netlog_app_usage(struct net_app_usage *out, size_t max);
  * name no app can have, or a cap below NET_APP_CAP_MIN), -ENOSPC, -ENOENT
  * (0 for an app that never had an entry). */
 int  netlog_app_cap(const char *app, uint64_t bytes);
+
+/* Is `name` one NET_APP_CAP takes: NET_APP_SYSTEM_NAME, or a name the
+ * installer gives an app (security/apps.h apps_name_ok: a-z, 0-9, '-' and
+ * '_', at most 32 bytes)? A cap for a name no app has yet is allowed (root
+ * may cap an app before it is installed or first runs). Until K412 any
+ * printable name without '/' was taken; a name no app can have never
+ * matched an app anyway, and the strict rule is what lets firewall.conf
+ * carry the name as it is (no quote, comma or blank in it). Inline: the
+ * file's reader (firewall_conf.c) asks the same, in the kernel and in the
+ * host fuzzer. */
+static inline bool netlog_cap_name_ok(const char *name)
+{
+    return strcmp(name, NET_APP_SYSTEM_NAME) == 0 || apps_name_ok(name);
+}
+
+/* One cap as firewall.conf keeps it (K412). */
+struct netlog_cap {
+    char     app[NET_APP_NAME_MAX];     /* NET_APP_SYSTEM_NAME or an app's  */
+    uint64_t bytes;                     /* per hour, >= NET_APP_CAP_MIN      */
+};
+/* Every cap set now (at most NETLOG_CAPS_MAX), into `out`; how many. */
+#define NETLOG_CAPS_MAX     (NETLOG_APPS + 1)   /* every app and the system  */
+size_t netlog_caps_get(struct netlog_cap *out, size_t max);
+/* The caps read from firewall.conf: every cap set now is replaced by
+ * these (a cap that stays the same keeps its hour). Names and sizes are
+ * checked again; returns how many could not be taken (a bad entry, or no
+ * room in the table: both logged by the caller). Any context; takes
+ * apps_lock (firewall.c calls it with fw_lock held: fw_lock, then
+ * apps_lock - nothing takes them the other way round). */
+size_t netlog_caps_replace(const struct netlog_cap *caps, size_t count);
 
 /* Tests and benchmarks: hold `s` as if a program of `app` ("" for the
  * system's) had just been given it; forget every app's counts and caps. */

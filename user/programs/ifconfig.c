@@ -463,7 +463,7 @@ static int set_cap(const char *app, const char *size)
         printf("%s may now send and receive ", app);
         print_bytes(bytes);
         printf(" an hour to and from other machines; over it, its sends fail until the "
-               "hour starts over. For this boot.\n");
+               "hour starts over. Kept across a restart.\n");
     }
     return 0;
 }

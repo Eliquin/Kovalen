@@ -46,7 +46,7 @@ _Static_assert(NETLOG_APP_MAX == sizeof(((struct process *)0)->net_app),
 #define OTHERS      (NETLOG_APPS + 1)
 #define APP_ENTRIES (NETLOG_APPS + 2)
 
-struct app_entry {
+struct app_use {
     char     name[NETLOG_APP_MAX];      /* "" for apps[0] and apps[OTHERS]   */
     bool     used;
     /* Written under inet_lock, read without it. */
@@ -60,7 +60,7 @@ struct app_entry {
 };
 
 static struct spinlock apps_lock = SPINLOCK_INIT("network use per app");
-static struct app_entry apps[APP_ENTRIES];
+static struct app_use apps[APP_ENTRIES];
 static uint64_t apps_test_now;          /* 0: uptime (atomic) */
 
 static uint64_t apps_now(void)
@@ -110,7 +110,7 @@ void netlog_count_in(struct sock *s, size_t n, uint32_t peer)
 {
     if (s->log.born_ms == 0 || n == 0)
         return;                                 /* the kernel's own */
-    struct app_entry *e = &apps[s->log.app_slot];
+    struct app_use *e = &apps[s->log.app_slot];
     add(is_local(peer) ? &e->local_in : &e->in, n);
 }
 
@@ -118,11 +118,11 @@ void netlog_count_out(struct sock *s, size_t n, uint32_t peer)
 {
     if (s->log.born_ms == 0 || n == 0)
         return;
-    struct app_entry *e = &apps[s->log.app_slot];
+    struct app_use *e = &apps[s->log.app_slot];
     add(is_local(peer) ? &e->local_out : &e->out, n);
 }
 
-static uint64_t network_bytes(const struct app_entry *e)
+static uint64_t network_bytes(const struct app_use *e)
 {
     return __atomic_load_n(&e->in, __ATOMIC_RELAXED) + __atomic_load_n(&e->out, __ATOMIC_RELAXED);
 }
@@ -130,7 +130,7 @@ static uint64_t network_bytes(const struct app_entry *e)
 /* Start the cap's hour over if it has run out (lock held). Whole hours
  * are skipped at once; bytes counted between the hour's end and this look
  * (only receives: a send looks first) go to the hour that ended. */
-static void roll_hour(struct app_entry *e, uint64_t now)
+static void roll_hour(struct app_use *e, uint64_t now)
 {
     if (now - e->hour_start < NET_APP_HOUR_MS)
         return;
@@ -146,7 +146,7 @@ int netlog_may_send(struct sock *s, uint32_t address)
     uint16_t slot = __atomic_load_n(&s->log.app_slot, __ATOMIC_RELAXED);
     if (slot >= APP_ENTRIES)
         return 0;
-    struct app_entry *e = &apps[slot];
+    struct app_use *e = &apps[slot];
     if (__atomic_load_n(&e->cap, __ATOMIC_RELAXED) == 0)
         return 0;                               /* the common case: one load */
     /* The peer: read without inet_lock - a connect racing this send only
@@ -190,7 +190,7 @@ size_t netlog_app_usage(struct net_app_usage *out, size_t max)
     size_t n = 0;
     uint64_t flags = spin_lock_irqsave(&apps_lock);
     for (int i = 0; i < APP_ENTRIES; i++) {
-        struct app_entry *e = &apps[i];
+        struct app_use *e = &apps[i];
         if (!e->used)
             continue;
         if (n < max) {
@@ -220,25 +220,10 @@ size_t netlog_app_usage(struct net_app_usage *out, size_t max)
     return n;
 }
 
-/* Could `name` be an app's (security/apps.h: what the installer takes)?
- * Printable, no '/', within APPS_NAME_MAX. Only to refuse nonsense: a cap
- * for a name no app has yet is allowed (root may cap an app before it is
- * installed or first runs). */
-static bool name_ok(const char *name)
-{
-    size_t n = strlen(name);
-    if (n == 0 || n >= NETLOG_APP_MAX)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)name[i] <= 0x20 || (unsigned char)name[i] >= 0x7F || name[i] == '/')
-            return false;
-    return true;
-}
-
 int netlog_app_cap(const char *app, uint64_t bytes)
 {
     bool system = strcmp(app, NET_APP_SYSTEM_NAME) == 0;
-    if (!system && !name_ok(app))
+    if (!netlog_cap_name_ok(app))
         return -EINVAL;
     if (bytes != 0 && bytes < NET_APP_CAP_MIN)
         return -EINVAL;
@@ -257,7 +242,7 @@ int netlog_app_cap(const char *app, uint64_t bytes)
         return -ENOENT;                         /* no cap to take away */
     }
     {
-        struct app_entry *e = &apps[i];
+        struct app_use *e = &apps[i];
         __atomic_store_n(&e->cap, bytes, __ATOMIC_RELAXED);
         e->hour_start = now;
         e->hour_base = network_bytes(e);
@@ -265,6 +250,60 @@ int netlog_app_cap(const char *app, uint64_t bytes)
     }
     spin_unlock_irqrestore(&apps_lock, flags);
     return 0;
+}
+
+size_t netlog_caps_get(struct netlog_cap *out, size_t max)
+{
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&apps_lock);
+    /* The system's entry and the apps' own; "(others)" never has a cap. */
+    for (int i = 0; i <= NETLOG_APPS && n < max; i++) {
+        const struct app_use *e = &apps[i];
+        if (!e->used || e->cap == 0)
+            continue;
+        strlcpy(out[n].app, i == 0 ? NET_APP_SYSTEM_NAME : e->name, sizeof out[n].app);
+        out[n].bytes = e->cap;
+        n++;
+    }
+    spin_unlock_irqrestore(&apps_lock, flags);
+    return n;
+}
+
+size_t netlog_caps_replace(const struct netlog_cap *caps, size_t count)
+{
+    uint64_t now = apps_now();
+    size_t refused = 0;
+    uint64_t flags = spin_lock_irqsave(&apps_lock);
+    /* Which entries the file caps: the rest lose theirs. */
+    bool keep[APP_ENTRIES] = { false };
+    for (size_t k = 0; k < count; k++) {
+        const struct netlog_cap *c = &caps[k];
+        /* The reader checked these; checked again, as this is the table. */
+        if (memchr(c->app, '\0', sizeof c->app) == NULL || !netlog_cap_name_ok(c->app) ||
+            c->bytes < NET_APP_CAP_MIN) {
+            refused++;
+            continue;
+        }
+        bool system = strcmp(c->app, NET_APP_SYSTEM_NAME) == 0;
+        int i = app_find(system ? "" : c->app, true);
+        if (i == OTHERS) {
+            refused++;                          /* no room: as NET_APP_CAP's -ENOSPC */
+            continue;
+        }
+        struct app_use *e = &apps[i];
+        keep[i] = true;
+        if (e->cap == c->bytes)
+            continue;                           /* the same cap: its hour goes on */
+        __atomic_store_n(&e->cap, c->bytes, __ATOMIC_RELAXED);
+        e->hour_start = now;
+        e->hour_base = network_bytes(e);
+        e->told = false;
+    }
+    for (int i = 0; i < APP_ENTRIES; i++)
+        if (!keep[i] && apps[i].cap != 0)
+            __atomic_store_n(&apps[i].cap, 0, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&apps_lock, flags);
+    return refused;
 }
 
 /* Hold `s` for `app` (inet_lock is taken here; apps_lock first, apart). */
@@ -315,7 +354,7 @@ void netlog_test_apps_reset(void)
     uint64_t inet = spin_lock_irqsave(&inet_lock);
     uint64_t flags = spin_lock_irqsave(&apps_lock);
     for (int i = 0; i < APP_ENTRIES; i++) {
-        struct app_entry *e = &apps[i];
+        struct app_use *e = &apps[i];
         e->cap = e->hour_start = e->hour_base = e->refused = 0;
         e->told = false;
         __atomic_store_n(&e->in, 0, __ATOMIC_RELAXED);
