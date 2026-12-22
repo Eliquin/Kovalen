@@ -866,11 +866,14 @@ toolkit" rule honest without refusing good programs.
 | **TK5** | System file chooser (portal) and system root dialog; Notepad and Paint use them | an app can open and save without path access |
 | **TK6** | Lua binding and `kui-lua`; two sample apps; an app template | a 50-line Lua app installs as a `.kapp` and runs |
 | **TK7** | The big apps moved one by one: Settings, Search, Task Manager, System Monitor, Music, Photos, Files, Notepad, Paint, Terminal, Kondensar; the desktop's own dialogs | no app keeps its own controls; `look` is only kui's renderer |
-| **TK8** | API 1.0 frozen; the toolkit becomes a shared system library; the SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua; the inspector and headless preview a designer needs (section 6c) | a person outside the project builds and installs an app from the docs alone |
+| **TK8a** | The remaining apps (TK7's list) checked on paper against kui; what they need added; **API 1.0 frozen** | every control and message those apps need is in kui or listed as an addition |
+| **TK8b** | The SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
+| **TK8c** | The inspector and headless preview a designer needs (section 6c) | a layout file previews without running its app |
+| **TK8d** | The toolkit as a shared system library: a loader for shared libraries and its security design, decided with the owner first (or static kept at 1.0) | the owner's choice, built and tested |
 | **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme; text scaling | a window can be used by keyboard and screen reader only |
 | **TK10** | C#: a NativeAOT test program built for `linux-musl-x64`, linked with Kovalen's musl; then a C# binding (`Kovalen.Kui`) and the counter example in C# | a C# app runs on the Legion |
 
-TK1-TK4 are one stage of work; TK5-TK7 the next; TK8-TK10 after.
+TK1-TK4 are one stage of work; TK5-TK6 the next; then TK8 (owner, 22 December 2026: TK8 before TK7), TK7, TK9 and TK10.
 The toolkit comes **before** the Rust step of the platform (owner,
 December 2026). Rust and C# bindings follow their platform steps. A
 Kovalen IDE (section 6c) is a later project on top of TK8.
@@ -879,7 +882,9 @@ Kovalen IDE (section 6c) is a later project on top of TK8.
 
 1. **Name**: Kovalen UI; `kui` in code.
 2. **Static or shared library**: static (linked into each app) until
-   TK8, a shared system library from API 1.0.
+   TK8, a shared system library from API 1.0. (22 December 2026: the
+   shared library is its own step, TK8d, because Kovalen has no loader
+   for shared libraries yet; its design goes to the owner first.)
 3. **Light theme**: yes, in TK2, next to the dark one.
 4. **Order**: the toolkit before the Rust step.
 
