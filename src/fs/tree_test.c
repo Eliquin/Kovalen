@@ -4,11 +4,10 @@
  *
  *   tree_delete_takes_5000_files_in_linear_time
  *       on the RAM file system, ext4 and FAT32: a folder of 5,000 files
- *       goes completely, in about 5000/64 passes; on the RAM file system
- *       and ext4 it takes at most twice five times what 1,000 took (the
- *       one-name-per-pass loop before: 10.8 times on ext4, session.tree).
- *       FAT32's own name lookup is linear in the folder, so its time is
- *       not checked (PLAN.md debt)
+ *       goes completely, in about 5000/64 passes; on the RAM file system,
+ *       ext4 and FAT32 it takes at most twice five times what 1,000 took (the
+ *       one-name-per-pass loop before: 10.8 times on ext4, session.tree);
+ *       on FAT32 too since its lookup keeps a hint (K431)
  *   tree_delete_never_follows_a_link
  *       links to a folder outside, to a file outside, relative and
  *       absolute, and the tree's top being a link: each removed itself,
@@ -128,10 +127,10 @@ KTEST(tree_delete_takes_5000_files_in_linear_time)
         if (err == 0)
             err = ktest_volume_mount(&v);
         KCHECK_EQ(err, 0);
-        /* FAT32: the passes, not the time - its driver finds each name by
-         * reading the folder from its start (fs/fat.c, dir_lookup_named),
-         * so each unlink of n costs n (PLAN.md debt; session.tree). */
-        linear_on(ktest_ctx, VOL, ktest_fs_name(kinds[i]), kinds[i] != KTEST_FS_FAT32);
+        /* FAT32 too since K431: its lookup reads on from where the last
+         * name it found in the folder starts (fs/fat.c, dir_lookup_named);
+         * before, each unlink read the folder from its start (n^2). */
+        linear_on(ktest_ctx, VOL, ktest_fs_name(kinds[i]), true);
         ktest_volume_drop(&v);
     }
 }
