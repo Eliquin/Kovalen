@@ -1556,18 +1556,19 @@ size, as on any static build.)
 * `--cpuflags FLAGS` first restricts FFmpeg's SIMD (`0` = plain C).
 
 **Tests.** `tests/make-video-clips.py` (run by `make` before the QEMU
-tests; skipped without an `ffmpeg` on the build machine) makes 32 clips
+tests; skipped without an `ffmpeg` on the build machine) makes 34 clips
 with the build machine's ffmpeg (6.1 here, with libx264, libx265,
 libvpx, libaom, SVT-AV1, libtheora, libvorbis, libopus, libmp3lame and
 its own encoders): 320x240, 25 pictures/s, 2 s, stereo 48 kHz (5.1 for
 E-AC-3, DTS, TrueHD), subtitle tracks in MP4 (mov_text), MKV (SRT and
-ASS) and WebM (WebVTT) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
+ASS), WebM (WebVTT) and picture subtitles in MKV (PGS copied, and DVD
+`dvdsub` encoded, from a PGS stream the script builds by hand: ffmpeg
+can't turn text into bitmap subtitles; K340) - H.264 (8- and 10-bit) in MP4, MKV, FLV and
 MPEG-TS (AAC-LATM), HEVC (8- and 10-bit), VP8, VP9, AV1 (8- and 10-bit),
 MPEG-4, MS-MPEG-4 v3 and MP3 in AVI, MPEG-2 in TS, MPEG-1 in PS, Theora
 in Ogg, MJPEG in AVI and MOV, and sound alone: DTS, TrueHD, ALAC, WMA v2,
 FLAC, PCM s16 and f32, MP3, MP2, ADTS AAC, Opus, Vorbis; and SRT and ASS
-files. Not made: `dvdsub` and `pgssub` (ffmpeg can't turn text into
-bitmap subtitles; the decoders are in, unchecked). Plus `bench.mp4`,
+files. Plus `bench.mp4`,
 1080p H.264, 2 s with grain (1.8 MB). The references come from
 `build/host-av/avtest`: avtest built for the build machine against the
 **same** FFmpeg 9.1 and dav1d 1.5.5 (built a second time, with its own
@@ -1762,12 +1763,14 @@ K330-K333 (FFmpeg and dav1d, section 8.5): dav1d's AVX2 `ipred_z2` fails
 under QEMU 8.2's `-cpu max`, to be confirmed fine on the Legion (K330);
 an ISO given away needs the FFmpeg and dav1d tarballs beside it (K331);
 avtest is on the test ISO only (K332, done); `dvdsub` and `pgssub`
-have no test clip, and float sound is checked within rounding (K333).
+have test clips now (built from a hand-made PGS stream, K340), float
+sound is checked within rounding (K333).
 
-K340-K346 (the Video Player, section 3.1): bitmap subtitles are not
-shown (K340); "Open..." takes a typed path, there is no file picker
-(K341); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
+K340-K346 (the Video Player, section 3.1): bitmap subtitles (PGS,
+DVD) are shown, scaled with the picture (K340, done); "Open..." uses the system file chooser now and opens the
+chosen path (K341, done); MPEG-1 video in `.mpg` is taken for sound for want of FFmpeg's
 `mpegvideo` demuxer (K342); the pointer is not hidden in full screen
 (K343); its speed is known
-only under QEMU (K345); seeking in `.ts`/`.mpg`, resume by path and
-`.ts` taken for video (K346).
+only under QEMU (K345); seeking in `.ts`/`.mpg` lands late when key
+frames are over 16 s apart (K346; a `.ts` is a film only when its bytes
+say so, and a film's place is kept by its size and ends, not its path).

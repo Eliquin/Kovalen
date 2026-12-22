@@ -3,6 +3,7 @@
  */
 #include "drivers/acpi/cstate.h"
 #include "drivers/acpi/aml_internal.h"
+#include "sync/mutex.h"
 #include "lib/klog.h"
 #include "lib/string.h"
 #include "lib/errno.h"
@@ -195,7 +196,7 @@ int acpi_cstate_read(const char *path, struct idle_table *out, uint32_t *skipped
     return read_cst(h, out, skipped);
 }
 
-/* ---- at boot ------------------------------------------------------------------ */
+/* ---- at boot, and when the firmware says the states changed ------------ */
 
 struct processors {
     ACPI_HANDLE handles[PROCESSORS_MAX];
@@ -215,7 +216,217 @@ static ACPI_STATUS processor_found(ACPI_HANDLE handle, UINT32 level, void *conte
     return AE_OK;
 }
 
+/*
+ * The state the notifications work on (K258). `found` is written once,
+ * by acpi_cstates_init, before `watching` is set; after that only read.
+ * `source` (the processor whose _CST is in force, NULL: none yet) and the
+ * re-reading itself are under state_lock, a mutex: evaluating _CST runs
+ * AML, which may sleep. The notify worker (acpi_os.c) calls
+ * acpi_cstate_notify one notification at a time; a burst (the firmware
+ * notifies every processor, \_SB.PR00-PR19) is folded into one re-read:
+ * the first sets `cst_pending` and queues the work behind the rest of the
+ * burst, the others find it set.
+ */
 static struct processors found;
+static volatile bool watching;
+static struct mutex state_lock = MUTEX_INIT(state_lock, "acpi cstate");
+static ACPI_HANDLE source;              /* under state_lock */
+static ACPI_HANDLE boot_source;         /* under state_lock */
+static ACPI_HANDLE test_object;         /* under state_lock: also watched */
+static bool told_failed;                /* _OSC/_PDC failed: no _CST at all */
+static volatile uint32_t cst_pending, ppc_pending;
+static int64_t last_ppc = -2;           /* under state_lock: -1 none, -2 not read */
+static struct acpi_cstate_counts counts;   /* under state_lock */
+
+/* Read `h`'s _CST, keep what this processor can do. The usable count,
+ * or the error (as acpi_cstate_read); `listed`: entries the firmware gave. */
+static int read_filtered(ACPI_HANDLE h, struct idle_table *t, uint32_t *listed,
+                         uint32_t *skipped)
+{
+    int rc = read_cst(h, t, skipped);
+    if (rc < 0)
+        return rc;
+    *listed = t->count + *skipped;
+    struct idle_features f;
+    cpu_idle_features_now(&f);
+    cpu_idle_filter(&f, t);
+    return (int)t->count;
+}
+
+static bool same_table(const struct idle_table *a, const struct idle_table *b)
+{
+    if (a->count != b->count || a->source != b->source)
+        return false;
+    for (uint32_t i = 0; i < a->count && i < IDLE_STATES_MAX; i++)
+        if (a->states[i].hint != b->states[i].hint ||
+            a->states[i].latency_us != b->states[i].latency_us ||
+            a->states[i].target_us != b->states[i].target_us ||
+            a->states[i].acpi_type != b->states[i].acpi_type)
+            return false;
+    return true;
+}
+
+/* Notify 0x81 ("C-states changed"): read the _CST again and use it if it
+ * is different. With no source yet (none at boot), look again for the
+ * first processor that has one: firmware may add it on a change. Hostile
+ * AML stays harmless: parse_cst checks every entry, and a _CST that
+ * can't be read keeps the table in force (said once in the log). */
+static void reread_locked(void)
+{
+    if (told_failed || cpu_idle_halt_only())
+        return;
+    counts.rereads++;
+    struct idle_table t;
+    uint32_t listed = 0, skipped = 0;
+    int rc = -ENOENT;
+    ACPI_HANDLE from = source;
+    if (from != NULL) {
+        rc = read_filtered(from, &t, &listed, &skipped);
+    } else {
+        for (uint32_t i = 0; i < found.count && rc == -ENOENT; i++) {
+            rc = read_filtered(found.handles[i], &t, &listed, &skipped);
+            if (rc != -ENOENT)
+                from = found.handles[i];
+        }
+    }
+    char path[96] = "the processors";
+    if (from != NULL)
+        aml_node_path(from, path, sizeof path);
+    if (rc < 0) {
+        counts.failed++;
+        if (rc != -ENOENT)
+            klog_warn("CPU idle: %s._CST could not be read again after the firmware's "
+                      "notice: the states in force stay", path);
+        return;
+    }
+    if (rc == 0) {
+        counts.failed++;
+        klog_warn("CPU idle: %s._CST lists nothing usable now: the states in force stay",
+                  path);
+        return;
+    }
+    struct idle_table now;
+    cpu_idle_table(&now);
+    if (same_table(&now, &t)) {
+        counts.unchanged++;
+        return;
+    }
+    if (!cpu_idle_install(&t)) {
+        counts.failed++;
+        return;
+    }
+    counts.installed++;
+    source = from;
+    klog_info("CPU idle: the firmware changed its C-states: %s._CST lists %u, %u usable here",
+              path, listed, t.count);
+}
+
+static void cst_work(void *context)
+{
+    (void)context;
+    /* Cleared first: a notice that comes while we read queues another. */
+    __atomic_store_n(&cst_pending, 0, __ATOMIC_SEQ_CST);
+    mutex_lock(&state_lock);
+    reread_locked();
+    mutex_unlock(&state_lock);
+}
+
+/* Notify 0x80 ("performance capabilities changed"): the firmware's limit
+ * on the P-states, _PPC (an index into _PSS; 0 the fastest). Kovalen
+ * leaves the clock to the processor (HWP, cpu_power.h) and tells the
+ * firmware nothing about P-states, so the limit is not followed: it is
+ * read and logged when it changes, for the record (K258 says what
+ * following it would need). */
+static void ppc_work(void *context)
+{
+    (void)context;
+    __atomic_store_n(&ppc_pending, 0, __ATOMIC_SEQ_CST);
+    mutex_lock(&state_lock);
+    counts.ppc_notices++;
+    ACPI_HANDLE h = source != NULL ? source : found.count > 0 ? found.handles[0] : NULL;
+    int64_t ppc = -1;
+    if (h != NULL && has_method(h, "_PPC")) {
+        ACPI_OBJECT obj;
+        ACPI_BUFFER result = { sizeof obj, &obj };
+        ACPI_STATUS st = AcpiEvaluateObjectTyped(h, "_PPC", NULL, &result, ACPI_TYPE_INTEGER);
+        if (ACPI_SUCCESS(st))
+            ppc = obj.Integer.Value > 0xFFFF ? 0xFFFF : (int64_t)obj.Integer.Value;
+        else
+            aml_count_error();
+    }
+    if (ppc != last_ppc) {
+        char path[96] = "no processor";
+        if (h != NULL)
+            aml_node_path(h, path, sizeof path);
+        if (ppc < 0)
+            klog_detail("CPU power: the firmware's performance notice: %s has no _PPC", path);
+        else
+            klog_info("CPU power: the firmware's performance limit: %s._PPC = %lld (0: no limit); "
+                      "not followed, the processor's own clock control (HWP) stays",
+                      path, (long long)ppc);
+        last_ppc = ppc;
+    }
+    counts.ppc = ppc;
+    mutex_unlock(&state_lock);
+}
+
+static bool watched(ACPI_HANDLE device)
+{
+    for (uint32_t i = 0; i < found.count; i++)
+        if (found.handles[i] == device)
+            return true;
+    mutex_lock(&state_lock);
+    bool test = test_object != NULL && device == test_object;
+    mutex_unlock(&state_lock);
+    return test;
+}
+
+/* Run `fn` once for a burst: queued behind the notices already waiting,
+ * or here if the queue is full. */
+static void once_per_burst(volatile uint32_t *pending, void (*fn)(void *))
+{
+    if (__atomic_exchange_n(pending, 1, __ATOMIC_SEQ_CST) != 0)
+        return;
+    if (ACPI_FAILURE(AcpiOsExecute(OSL_NOTIFY_HANDLER, fn, NULL)))
+        fn(NULL);
+}
+
+bool acpi_cstate_notify(void *device, uint32_t value)
+{
+    if (value != 0x80 && value != 0x81)
+        return false;
+    if (!__atomic_load_n(&watching, __ATOMIC_ACQUIRE) || !watched(device))
+        return false;
+    mutex_lock(&state_lock);
+    counts.notices++;
+    mutex_unlock(&state_lock);
+    once_per_burst(value == 0x81 ? &cst_pending : &ppc_pending,
+                   value == 0x81 ? cst_work : ppc_work);
+    return true;
+}
+
+void acpi_cstate_counts(struct acpi_cstate_counts *out)
+{
+    mutex_lock(&state_lock);
+    *out = counts;
+    mutex_unlock(&state_lock);
+}
+
+int acpi_cstate_test_source(const char *path)
+{
+    ACPI_HANDLE h = NULL;
+    if (path != NULL) {
+        int rc = handle_of(path, &h);
+        if (rc < 0)
+            return rc;
+    }
+    mutex_lock(&state_lock);
+    test_object = h;
+    source = h != NULL ? h : boot_source;
+    mutex_unlock(&state_lock);
+    __atomic_store_n(&watching, true, __ATOMIC_RELEASE);
+    return 0;
+}
 
 void acpi_cstates_init(void)
 {
@@ -241,7 +452,14 @@ void acpi_cstates_init(void)
     }
     char path[96];
     aml_node_path(found.handles[0], path, sizeof path);
+    mutex_lock(&state_lock);
+    /* From here, Notify 0x80/0x81 from these processors is heard: one
+     * that comes while we read below waits for state_lock and reads
+     * again after us (K258). */
+    __atomic_store_n(&watching, true, __ATOMIC_RELEASE);
     if (failed > 0) {
+        told_failed = true;
+        mutex_unlock(&state_lock);
         klog_warn("CPU idle: _OSC/_PDC failed on %u of %u processors: the firmware's _CST is "
                   "not used", failed, found.count);
         return;
@@ -252,17 +470,25 @@ void acpi_cstates_init(void)
     struct idle_table t;
     uint32_t skipped = 0;
     int rc = -ENOENT;
+    ACPI_HANDLE from = NULL;
     for (uint32_t i = 0; i < found.count && rc == -ENOENT; i++) {
         rc = read_cst(found.handles[i], &t, &skipped);
-        if (rc != -ENOENT)
-            aml_node_path(found.handles[i], path, sizeof path);
+        if (rc != -ENOENT) {
+            from = found.handles[i];
+            aml_node_path(from, path, sizeof path);
+        }
     }
     if (rc == -ENOENT) {
+        mutex_unlock(&state_lock);
         klog_detail("CPU idle: %u processor objects (%s ...), %s; no _CST", found.count, path,
                     told > 0 ? "told by _OSC/_PDC" : "no _OSC/_PDC");
         return;
     }
+    /* The one whose _CST a notice reads again (also after a failed read:
+     * the firmware may mend it). */
+    source = boot_source = from;
     if (rc < 0) {
+        mutex_unlock(&state_lock);
         klog_warn("CPU idle: %s._CST could not be read: CPUID's states stay", path);
         return;
     }
@@ -271,9 +497,15 @@ void acpi_cstates_init(void)
     struct idle_features f;
     cpu_idle_features_now(&f);
     cpu_idle_filter(&f, &t);
+    /* Installed under state_lock: a notice's re-read can't come between
+     * this read and its install with an older table. */
+    if (t.count > 0)
+        cpu_idle_install(&t);
+    mutex_unlock(&state_lock);
     klog_info("CPU idle: %s._CST lists %u state(s); %u usable here%s%s", path, listed + skipped,
               t.count, skipped > 0 ? " (I/O-port entries skipped)" : "",
               !f.arat ? " (no ARAT: nothing deeper than C1E)" : "");
-    if (t.count > 0)
-        cpu_idle_install(&t);
+    klog_detail("CPU power: %s %s _PPC and %s _PSS (the firmware's P-state limit; not "
+                "followed: K258)", path, has_method(from, "_PPC") ? "has" : "has no",
+                has_method(from, "_PSS") ? "a" : "no");
 }

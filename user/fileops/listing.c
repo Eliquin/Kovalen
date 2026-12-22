@@ -67,11 +67,12 @@ static bool is_audio_extension(const char *ext)
     return false;
 }
 
-/* The films and series the Video Player plays (user/musl/video): the
- * containers of its FFmpeg (docs/MUSL.md 8.5). */
+/* The films and series the Video Player plays (Kovalen-apps, video/): the
+ * containers of its FFmpeg (docs/MUSL.md 8.5). ".ts" is not here: kind_for
+ * looks at such a file's bytes (mpeg_ts_file). */
 static bool is_video_extension(const char *ext)
 {
-    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts",
+    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm",
                                          "m2ts", "mts", "mpg", "mpeg", "ogv", "flv" };
     for (size_t i = 0; i < sizeof video / sizeof video[0]; i++) {
         const char *a = ext, *b = video[i];
@@ -105,6 +106,11 @@ static const char *image_type_name(const char *ext)
     return NULL;
 }
 
+static bool is_ts_extension(const char *ext)
+{
+    return (ext[0] | 0x20) == 't' && (ext[1] | 0x20) == 's' && ext[2] == '\0';
+}
+
 enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
 {
     if (type == FILE_TYPE_DIR)
@@ -117,6 +123,16 @@ enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
         return KIND_IMAGE;
     if (is_audio_extension(ext))
         return KIND_AUDIO;
+    /* ".ts" is both an MPEG transport stream and a TypeScript source
+     * (K346): the file's first bytes decide. Only for this one extension,
+     * so a listing reads nothing for any other file; a .ts that can't be
+     * read is taken as text (Notepad says why it can't open it). */
+    if (is_ts_extension(ext)) {
+        char path[FILE_PATH_MAX];
+        if (type == FILE_TYPE_FILE && path_join(folder, name, path) == 0 && mpeg_ts_file(path))
+            return KIND_VIDEO;
+        return KIND_TEXT;
+    }
     if (is_video_extension(ext))
         return KIND_VIDEO;
     return is_text_extension(ext) ? KIND_TEXT : KIND_FILE;

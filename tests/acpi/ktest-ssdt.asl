@@ -39,7 +39,10 @@
  *               given in OSCC) and a _CST as a Comet Lake laptop's
  *               firmware has it, plus an I/O-port entry and a hint no
  *               processor lists. _HID "KOV0007", NOT ACPI0007, so the boot
- *               leaves it alone (its states are never used)
+ *               leaves it alone (its states are never used unless a test
+ *               says so). SETM/SETP change its _CST and _PPC and notify
+ *               0x81/0x80, as a laptop's firmware does on a charger
+ *               change (K258)
  *   \_SB.KCP2   only _PDC (keeps its capabilities in PDCC)
  *   \_SB.KCP3   an _OSC that answers "failed"
  *
@@ -310,7 +313,90 @@ DefinitionBlock ("", "SSDT", 2, "KOVALN", "KTESTS", 0x00000001)
                 Return (Arg3)
             }
 
-            Name (_CST, Package (0x06)
+            /* K258: _CST answers by CSTM (0 the one below, as on the
+             * charger; 1 on the battery: C1 and C6 only; 2 a broken one:
+             * not a _CST package; 3 nothing usable). SETM sets it and
+             * notifies 0x81 as firmware does on a charger change; SETP
+             * sets _PPC and notifies 0x80. */
+            Name (CSTM, Zero)
+            Name (CSTX, 0x05)
+            Name (PPCV, Zero)
+            Method (_CST, 0, Serialized)
+            {
+                If ((CSTM == One))
+                {
+                    Return (CSTB)
+                }
+
+                If ((CSTM == 0x02))
+                {
+                    Return (CSTX)   /* an Integer: iasl checks only literals */
+                }
+
+                If ((CSTM == 0x03))
+                {
+                    Return (CSTC)
+                }
+
+                Return (CSTA)
+            }
+
+            Method (SETM, 1, Serialized)
+            {
+                CSTM = Arg0
+                Notify (KCPU, 0x81)
+            }
+
+            Method (_PPC, 0, NotSerialized)
+            {
+                Return (PPCV)
+            }
+
+            Method (SETP, 1, Serialized)
+            {
+                PPCV = Arg0
+                Notify (KCPU, 0x80)
+            }
+
+            Name (CSTB, Package (0x03)
+            {
+                0x02,
+                Package (0x04)      /* C1: MWAIT 0x00 */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000000, 0x01, )
+                    },
+                    One,
+                    One,
+                    1000
+                },
+                Package (0x04)      /* C6: MWAIT 0x20, a longer latency */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (FFixedHW, 0x01, 0x02, 0x0000000000000020, 0x03, )
+                    },
+                    0x02,
+                    0xC8,
+                    200
+                }
+            })
+            Name (CSTC, Package (0x02)
+            {
+                One,
+                Package (0x04)      /* an I/O-port C3 only: nothing usable */
+                {
+                    ResourceTemplate ()
+                    {
+                        Register (SystemIO, 0x08, 0x00, 0x0000000000001816, , )
+                    },
+                    0x03,
+                    0xFD,
+                    150
+                }
+            })
+            Name (CSTA, Package (0x06)
             {
                 0x05,
                 Package (0x04)      /* C1: MWAIT 0x00 */

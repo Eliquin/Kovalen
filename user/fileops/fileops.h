@@ -130,7 +130,8 @@ enum item_kind {
     KIND_TEXT,          /* .txt and other text: Notepad                 */
     KIND_FILE,          /* anything else: Notepad too                   */
     KIND_AUDIO,         /* .mp3, .flac, .wav: Music                     */
-    KIND_VIDEO,         /* .mkv, .mp4, .avi, .webm...: the Video Player */
+    KIND_VIDEO,         /* .mkv, .mp4, .avi, .webm, a .ts that is an MPEG
+                           stream (not TypeScript): the Video Player     */
     KIND_COUNT
 };
 
@@ -232,6 +233,11 @@ void item_type_text(const struct listing *l, const struct item *it, char *out, s
 /* The kind of `name` in `folder` (FILE_TYPE_* `type`), and the "Type"
  * text for a name of that kind - what item_type_text uses. */
 enum item_kind kind_for(const char *folder, const char *name, uint32_t type);
+/* Is it an MPEG transport stream (188-byte packets, or a Blu-ray .m2ts's
+ * 192)? By its first bytes, not its name: ".ts" is a TypeScript source
+ * too (K346). kind_for asks this for ".ts" only; Search the same. */
+bool mpeg_ts_bytes(const uint8_t *data, size_t size);
+bool mpeg_ts_file(const char *path);
 void type_text_for(enum item_kind kind, const char *name, char *out, size_t size);
 
 /* "0 bytes", "1 KB", "12 KB", "1.4 MB", "3.2 GB" (Explorer style: KB are
