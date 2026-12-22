@@ -652,7 +652,16 @@ KTEST(firewall_thread_sleeps_until_there_is_work)
     KCHECK(idle);
     /* What block_changed's hook does (vfs_mount, vfs_bind, unmounts). */
     block_changed();
-    KCHECK(thread_goes_idle(5000, &woken));
+    bool idle_again = false;
+    for (uint32_t waited = 0; waited <= 2000; waited += 10) {
+        firewall_test_thread(&woken, &idle_again);
+        if (woken > after)
+            break;
+        thread_sleep_ms(10);
+    }
     KCHECK(woken > after);
-    KCHECK(woken - after <= 2);         /* the kick, and perhaps a disk service's */
+    /* ...and goes back to its sleep with no deadline. */
+    uint64_t settled = 0;
+    KCHECK(thread_goes_idle(5000, &settled));
+    KCHECK(settled - after <= 2);       /* the kick, and perhaps another change's */
 }

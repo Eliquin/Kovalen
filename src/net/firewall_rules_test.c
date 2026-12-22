@@ -493,16 +493,16 @@ KTEST(firewall_check_answers_for_the_asking_app)
     firewall_test_network(NULL);                /* Public */
     const uint16_t port = 47123;
     KCHECK_EQ(firewall_check(FIREWALL_TCP, port, "fwtest"), NET_FW_CHECK_BLOCKED);
-    int64_t mine = add("allow in tcp 47123 app fwtest");
+    int64_t mine = add("allow in tcp 47123 app fwtest profile all");
     KCHECK(mine > 0);
     int fw_mine = firewall_check(FIREWALL_TCP, port, "fwtest");
     int fw_other = firewall_check(FIREWALL_TCP, port, "other");
     int fw_system = firewall_check(FIREWALL_TCP, port, NULL);
     int fw_empty = firewall_check(FIREWALL_TCP, port, "");
-    int64_t others = add("allow in tcp 47123 from 10.77.0.0/16 app other");
+    int64_t others = add("allow in tcp 47123 from 10.77.0.0/16 app other profile all");
     int fw_other_some = others > 0 ? firewall_check(FIREWALL_TCP, port, "other") : -1;
     int fw_mine_still = firewall_check(FIREWALL_TCP, port, "fwtest");
-    int64_t block = add("block in tcp 47123 app fwtest");
+    int64_t block = add("block in tcp 47123 app fwtest profile all");
     int fw_mine_blocked = block > 0 ? firewall_check(FIREWALL_TCP, port, "fwtest") : -1;
     int fw_other_after = firewall_check(FIREWALL_TCP, port, "other");
     /* The system call: the caller's own app. */
