@@ -40,9 +40,12 @@
  * ROOT WORK (TK5c; protocol.h "ROOT WORK"). WM_CHOOSE with mode
  * WM_CHOOSE_ROOT starts `portalk root ...`: the system's root dialog,
  * which asks for root's password and has the kernel start the job
- * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from a
- * portalk this desktop started). One at a time. While it is up it holds
- * the screen (portal_root_guard, K484): no full screen, on top, focused,
+ * (abi/syscall.h LOGIN_ROOT_RUN - the kernel accepts it only from the
+ * portalk this desktop started and named for it with LOGIN_ROOT_DIALOG,
+ * K488: not from a file chooser's or a question's portalk). A pid named
+ * once stays named until its job starts or another dialog is named; one
+ * that ended can do nothing with it (pids are never reused). One at a
+ * time. While it is up it holds the screen (portal_root_guard, K484): no full screen, on top, focused,
  * presses outside it and the desktop's own shortcuts ignored. For an
  * install the person must be able to read the file themselves.
  * A program whose root dialog ended without the work done (cancelled,
@@ -417,6 +420,20 @@ void portal_choose(struct client *c, const void *data, size_t size)
         program_log(LOG_PROBLEM, "desktop: can't start the file chooser: %s", error_name((int)pid));
         answer_app(c->pid, m->request, -EPIPE, m->mode, NULL, -1, 0);
         return;
+    }
+    /* K488: tell the kernel which portalk is this root dialog, so no other
+     * portalk of ours (a chooser, a question) can call LOGIN_ROOT_RUN.
+     * Done before the person can type anything (the dialog is armed only
+     * ROOTASK_ARM_MS after it shows). The kernel can't be told: no dialog. */
+    if (root) {
+        int named = login_root_dialog(pid);
+        if (named < 0) {
+            program_log(LOG_PROBLEM, "desktop: the kernel won't take the root dialog's "
+                        "portal: %s", error_name(named));
+            (void)kill(pid);
+            answer_app(c->pid, m->request, -EPIPE, m->mode, NULL, -1, 0);
+            return;
+        }
     }
     memset(t, 0, sizeof *t);
     t->state = T_ASKED;

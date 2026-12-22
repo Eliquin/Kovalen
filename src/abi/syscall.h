@@ -305,7 +305,8 @@ enum syscall_number {
 #define LOGIN_ROOT_RUN 9u              /* (NULL, NULL, struct login_root_run *)
                                          * the system's root dialog only
                                          * (/bin/portalk from the boot image,
-                                         * started by the session's desktop,
+                                         * started by the session's desktop
+                                         * and named by it, LOGIN_ROOT_DIALOG;
                                          * not an agent): with root's
                                          * password, start one program of
                                          * the kernel's short list as root
@@ -324,6 +325,16 @@ enum syscall_number {
                                          * is not acceptable (shorter than
                                          * LOGIN_NEW_PASSWORD_MIN, or the
                                          * built-in one)                  */
+#define LOGIN_ROOT_DIALOG 11u           /* (NULL, NULL, pid) the session's
+                                         * desktop only (K488): the
+                                         * /bin/portalk it just started for
+                                         * a root dialog is the one
+                                         * LOGIN_ROOT_RUN takes, until a
+                                         * job starts or another is named
+                                         * (0: none). -EPERM not the
+                                         * desktop, -ESRCH no such process,
+                                         * -EINVAL not its portalk as the
+                                         * person                          */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_READY_FIRST 1

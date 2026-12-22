@@ -802,8 +802,9 @@ carries this into apps:
   job ran and failed; the dialog showed the job's last line), and looks
   again at what it changed. portalk hands the password to the kernel
   (`SYS_LOGIN LOGIN_ROOT_RUN`, session/rootrun.c), which accepts the call
-  only from /bin/portalk started by the session's desktop, running as
-  the logged-in person and not as an agent, checks root's password
+  only from the /bin/portalk the session's desktop started for this
+  dialog and named with `LOGIN_ROOT_DIALOG` (K488; not a chooser's or a
+  question's), running as the logged-in person and not as an agent, checks root's password
   through accountk (with its waits after wrong tries; root with the
   built-in password is refused, -ENOKEY), checks the request against its
   own short list (`settings --install-app FILE --no-window`,

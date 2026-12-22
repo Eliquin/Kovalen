@@ -733,7 +733,9 @@ the console, the session's `SYS_LOGIN` and the shell's `su`, `sudo`,
 `SYS_LOGIN` operations use the same checks. `LOGIN_ROOT_RUN` (9) is
 the system's root dialog's (session/rootrun.c): only `/bin/portalk`
 whose parent is the session's desktop, running as the logged-in person,
-never an agent; root's password checked by `accountk` (its waits apply;
+never an agent, and named by that desktop for this dialog with
+`LOGIN_ROOT_DIALOG` (11) right after it started it (K488: a file
+chooser's or a question's portalk is refused); root's password checked by `accountk` (its waits apply;
 root's built-in password gives -ENOKEY); then one job from a fixed list
 started as root (`settings --install-app`, `--uninstall-app`,
 `--create-account`, `--delete-account`, each with its own argument

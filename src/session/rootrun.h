@@ -45,6 +45,12 @@ int  rootrun_caller_allowed(bool system_program, const char *path, int64_t paren
                             int64_t desktop_pid, const struct cred *cred,
                             bool logged_in, uint32_t person_uid);
 
+/* K488: is the caller the portalk the desktop named for the root dialog
+ * (LOGIN_ROOT_DIALOG), named by the session's desktop of now? 0 or -EPERM
+ * (the facts kept apart so a test can try each). */
+int  rootrun_dialog_named(int64_t caller_pid, int64_t named, int64_t named_by,
+                          int64_t desktop_pid);
+
 /* Is the request one of the list? Its strings must already be checked to
  * end inside their fields (rootrun_request_terminated). Fills argv
  * (pointing into `r`) and *argc with what the kernel starts. 0, -EPERM
@@ -55,8 +61,13 @@ int  rootrun_request_argv(const struct login_root_run *r, const char *argv[ROOTR
 /* Does every string of `r` end with '\0' inside its field? */
 bool rootrun_request_terminated(const struct login_root_run *r);
 
-/* The two system calls (session_sys_login sends them here). */
+/* The system calls (session_sys_login sends them here). */
 int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request);
+/* LOGIN_ROOT_DIALOG (K488): the session's desktop names the portalk it
+ * just started for a root dialog (0: none). 0, -EPERM (not the desktop),
+ * -ESRCH (no such process), -EINVAL (not the desktop's /bin/portalk
+ * running as the person). */
+int64_t rootrun_sys_dialog(struct process *me, int64_t pid);
 int64_t rootrun_sys_password(struct process *me, const char *old_password,
                              const char *new_password);
 

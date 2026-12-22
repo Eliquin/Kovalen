@@ -274,6 +274,8 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_ROOT_RUN)           /* the root dialog (session/rootrun.c) */
         return rootrun_sys_run(me, (struct login_root_run *)(void *)info);
+    if (op == LOGIN_ROOT_DIALOG)        /* the desktop names it (K488) */
+        return rootrun_sys_dialog(me, (int64_t)(uintptr_t)info);
     if (op == LOGIN_PASSWORD)           /* the caller's own password */
         return rootrun_sys_password(me, password, (const char *)(void *)info);
     if (op != LOGIN_TRY && op != LOGIN_CHANGE)
