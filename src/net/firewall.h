@@ -315,8 +315,8 @@ size_t firewall_format(char *out, size_t size, const struct firewall_conf *conf)
  * (firewall_conf.c FAILING SAFE). */
 struct firewall_parse_info {
     bool migrated;
-    bool outdated;                      /* an older version 2 file: written
-                                           again in today's version         */
+    bool outdated;                      /* a whole version 2 or 3 file:
+                                           written again in today's version */
     size_t rule_problems;
 };
 size_t firewall_parse(const char *text, size_t length, struct firewall_conf *conf,
@@ -334,7 +334,7 @@ struct firewall_saved {
                                            (fail safe)                       */
     bool forced;                        /* a damaged file said otherwise     */
     bool migrated;                      /* a G7 file                         */
-    bool outdated;                      /* an older version 2 file           */
+    bool outdated;                      /* a version 2 or 3 file             */
     size_t problems;                    /* lines not understood              */
 };
 /* Read the rules from firewall.conf at `path` - what the firewall thread

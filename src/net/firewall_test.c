@@ -1,7 +1,7 @@
 /*
  * firewall_test.c - firewall.conf (G7, version 2 in G7b, version 3 with
- * each app's network cap in K412): its text, and the file on disk under
- * faults. (The rule model itself, profiles,
+ * each app's network cap in K412, version 4 with its checksum in K404):
+ * its text, and the file on disk under faults. (The rule model itself, profiles,
  * outgoing rules, timed rules, explain and the record: firewall_rules_test.c.)
  *
  * The rules in memory filter; firewall.conf only carries them across a
@@ -30,6 +30,12 @@
  *      K412: a cap set as NET_APP_CAP sets it is written by the firewall
  *      thread, comes back when the file is read again as at boot, and is
  *      gone from the file when taken away
+ *  firewall_conf_checksum_tells_bit_rot_from_the_file_written
+ *      K404: one bit flipped anywhere in the text the kernel writes - in
+ *      a rule that still reads as a rule too - is damage that may have
+ *      cost a rule (strict); a version 4 file without its checksum, with a
+ *      damaged one, two, or text after it, likewise; an older file
+ *      without one reads clean, and one with a checksum is checked
  *  firewall_conf_reads_a_g7_file_as_home_rules
  *      migration: G7's "allow" lines (one of them 2,700 bytes long) become
  *      "allow in ... profile home", and are written back as version 2
@@ -164,7 +170,7 @@ KTEST(firewall_conf_cut_short_anywhere_is_never_more_open)
     KCHECK(text != NULL);
     size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
     KCHECK(n < FIREWALL_STORE_MAX);
-    const char *version = strstr(text, "version = 3\n");
+    const char *version = strstr(text, "version = 4\n");
     KCHECK(version != NULL);
     size_t version_end = (size_t)(version - text) + 12;
     bool bad = false;
@@ -429,6 +435,111 @@ KTEST(firewall_conf_keeps_each_apps_cap)
     KCHECK(got->conf.enabled && !got->conf.ping && !got->conf.strict && got->forced);
     KCHECK_EQ(got->conf.cap_count, 0);
     kfree(got);
+    vfs_unlink(RAM_CONF);
+}
+
+/* ------------------------------------------------ the checksum (K404) -- */
+
+KTEST(firewall_conf_checksum_tells_bit_rot_from_the_file_written)
+{
+    memset(&conf_a, 0, sizeof conf_a);
+    conf_a.enabled = true;
+    conf_a.count = make_rules(conf_a.rules, 12, 1);
+    KCHECK(net_fw_rule2_parse("allow in tcp 22 profile home", &conf_a.rules[conf_a.count]));
+    conf_a.count++;
+    conf_a.cap_count = 1;
+    strlcpy(conf_a.caps[0].app, "mail", sizeof conf_a.caps[0].app);
+    conf_a.caps[0].bytes = 50000000;
+    char *text = kmalloc(FIREWALL_STORE_MAX);
+    char *copy = kmalloc(FIREWALL_STORE_MAX);
+    KCHECK(text != NULL && copy != NULL);
+    if (text == NULL || copy == NULL) {
+        kfree(text);
+        kfree(copy);
+        return;
+    }
+    size_t n = firewall_format(text, FIREWALL_STORE_MAX, &conf_a);
+    KCHECK(n < FIREWALL_STORE_MAX);
+    const char *line = strstr(text, "\nchecksum = sha256 ");
+    KCHECK(line != NULL);
+    /* The last line, 64 hex digits; the whole reads clean. */
+    KCHECK(line != NULL && (size_t)(line - text) + 1 + 18 + 64 + 1 == n);
+    struct firewall_parse_info info;
+    KCHECK_EQ(firewall_parse(text, n, &conf_b, &info), 0);
+    KCHECK_EQ(info.rule_problems, 0);
+
+    /* One bit flipped, at every byte (bit i % 8 of byte i): always damage
+     * that may have cost a rule. */
+    size_t missed = 0;
+    for (size_t i = 0; i < n; i++) {
+        memcpy(copy, text, n);
+        copy[i] = (char)(copy[i] ^ (1u << (i % 8)));
+        size_t problems = firewall_parse(copy, n, &conf_b, &info);
+        if (problems == 0 || info.rule_problems == 0) {
+            if (missed++ < 4)
+                kprintf("\n      bit %lu of byte %lu flipped: not seen", (unsigned long)(i % 8),
+                        (unsigned long)i);
+        }
+    }
+    KCHECK_EQ(missed, 0);
+
+    /* Bit rot that still reads as a rule: "tcp 22" turned "tcp 23". The
+     * rule is there - but the file is known to be damaged, and read
+     * through the store it fails safe: on, no pings, strict. */
+    memcpy(copy, text, n + 1);
+    char *port = strstr(copy, "allow in tcp 22 profile home");
+    KCHECK(port != NULL);
+    if (port != NULL)
+        port[14] = '3';
+    KCHECK_EQ(firewall_parse(copy, n, &conf_b, &info), 1);
+    KCHECK_EQ(info.rule_problems, 1);
+    struct firewall_saved *got = kmalloc(sizeof *got);
+    KCHECK(got != NULL);
+    if (got != NULL) {
+        KCHECK_EQ(read_text(copy, got), 0);
+        KCHECK_EQ(got->problems, 1);
+        KCHECK(got->conf.enabled && !got->conf.ping && got->conf.strict && got->forced);
+    }
+
+    /* Version 4 without its checksum (the line gone: a cut file). */
+    memcpy(copy, text, n + 1);
+    copy[line - text + 1] = '\0';
+    KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);
+    KCHECK_EQ(info.rule_problems, 1);
+    /* Text after it, which it does not cover. */
+    memcpy(copy, text, n + 1);
+    strlcpy(copy + n, "rule = [\"allow in tcp 80 profile all\"]\n", FIREWALL_STORE_MAX - n);
+    KCHECK(firewall_parse(copy, strlen(copy), &conf_b, &info) >= 1);
+    KCHECK(info.rule_problems >= 1);
+    /* Twice. */
+    memcpy(copy, text, n + 1);
+    strlcpy(copy + n, line + 1, FIREWALL_STORE_MAX - n);
+    KCHECK(firewall_parse(copy, strlen(copy), &conf_b, &info) >= 1);
+    KCHECK(info.rule_problems >= 1);
+    /* Damaged values: too short, upper-case hex, another method. */
+    static const char *const bad[] = { "checksum = sha256 00\n",
+                                       "checksum = sha256 " "ABCDEF0123456789ABCDEF0123456789"
+                                       "ABCDEF0123456789ABCDEF0123456789\n",
+                                       "checksum = md5 0123456789abcdef0123456789abcdef\n" };
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        memcpy(copy, text, (size_t)(line - text) + 1);
+        strlcpy(copy + (line - text) + 1, bad[k], FIREWALL_STORE_MAX - (size_t)(line - text) - 1);
+        KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);
+        KCHECK_EQ(info.rule_problems, 1);
+    }
+
+    /* Older files have none and read clean (and are to be written
+     * again); a version 3 file with a checksum line has it checked. */
+    static const char v3[] = "[firewall]\nversion = 3\ncaps = 0\nrules = 0\nrule = []\n";
+    KCHECK_EQ(firewall_parse(v3, sizeof v3 - 1, &conf_b, &info), 0);
+    KCHECK(info.outdated);
+    memcpy(copy, v3, sizeof v3);
+    strlcpy(copy + sizeof v3 - 1, line + 1, FIREWALL_STORE_MAX - sizeof v3);
+    KCHECK_EQ(firewall_parse(copy, strlen(copy), &conf_b, &info), 1);    /* another file's */
+    KCHECK_EQ(info.rule_problems, 1);
+    kfree(got);
+    kfree(copy);
+    kfree(text);
     vfs_unlink(RAM_CONF);
 }
 

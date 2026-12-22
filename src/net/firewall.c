@@ -39,8 +39,9 @@
  *     FIREWALL_RETRY_MS; NET_FW_STATUS shows NET_FW_UNSAVED meanwhile. The
  *     rules in memory, the ones that filter, never depend on a save.
  *   - A G7 file is read (its allow rules become Home-only) and saved again
- *     in today's version at once, as is a version 2 one; a damaged one
- *     fails safe (firewall_conf.c).
+ *     in today's version at once, as is a version 2 or 3 one (version 4
+ *     carries a checksum, K404); a damaged one fails safe
+ *     (firewall_conf.c).
  *   - EACH APP'S NETWORK CAP (netlog.h) is kept in the same file (K412):
  *     NET_APP_CAP goes through firewall_app_cap, the load hands the file's
  *     caps to netlog_caps_replace, the save asks netlog_caps_get. Lock

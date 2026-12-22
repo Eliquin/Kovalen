@@ -8,7 +8,7 @@
  * cost its bad lines. The rule parsers in abi/net.h are the same code the
  * firewall program and Settings run on what a user types.
  *
- * Input: the text of a firewall.conf (G7's, version 2 or 3). Checked:
+ * Input: the text of a firewall.conf (G7's, version 2, 3 or 4). Checked:
  *   - firewall_parse never takes more rules, networks or caps than it has
  *     room for, every rule it takes is valid (net_fw_rule2_valid) and not
  *     timed, every cap an app's name (or the system's) and at least
@@ -23,6 +23,8 @@
  *     lost a rule says so (a rule problem: the loader then makes apps
  *     strict), one that lost a cap says so (a problem);
  *   - every line written stays within the settings format's 1,024 bytes;
+ *   - the written text with one bit flipped (where the input picks) is
+ *     always damage that may have cost a rule: its checksum (K404);
  *   - each line of the input through both rule parsers (G7's and the
  *     model's), and what they accept formats to text that parses to the
  *     same rule (the model's: the canonical text formats to itself).
@@ -150,7 +152,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     /* Cuts: a few places the input picks. Past the version line, a cut
      * that lost a rule must say so. */
-    const char *version = strstr(out, "version = 3\n");
+    /* One bit flipped, where the input says: the checksum sees it. */
+    for (size_t k = 0; k < 4 && n > 0; k++) {
+        size_t at = (size_t)(size > k + 8 ? data[k + 8] * 257u + data[k] : k * 7919u) % n;
+        out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
+        memset(&cut_conf, 0, sizeof cut_conf);
+        size_t flipped = firewall_parse(out, n, &cut_conf, &info);
+        CHECK(flipped > 0 && info.rule_problems > 0);
+        out[at] = (char)(out[at] ^ (1u << ((size > k ? data[k] : k) % 8)));
+    }
+    const char *version = strstr(out, "version = 4\n");
     CHECK(version != NULL);
     size_t version_end = (size_t)(version - out) + 12;
     for (size_t k = 0; k < 8 && n > 0; k++) {
