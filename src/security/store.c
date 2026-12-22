@@ -54,6 +54,7 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/path_join.h"
 #include "lib/errno.h"
 #include "lib/log_chain.h"
 #include "lib/klog.h"
@@ -74,12 +75,14 @@ static uint64_t refusal_second;
 static uint32_t refusal_count;
 #define REFUSALS_LOGGED_PER_SECOND 5
 
+/* path_join, never a cut path: a store whose path does not fit is no
+ * store (false), so every reader fails closed - and the attach refuses
+ * such a store at the start (security_store_attach). */
 bool security_store_path(char *out)
 {
     uint64_t flags = spin_lock_irqsave(&store_lock);
-    bool have = store_fs != NULL;
-    if (have)
-        ksnprintf(out, FILE_PATH_MAX, "%s/%s", store_mount, store_folder);
+    bool have = store_fs != NULL &&
+                path_join(out, FILE_PATH_MAX, "%s/%s", store_mount, store_folder) == 0;
     spin_unlock_irqrestore(&store_lock, flags);
     return have;
 }
@@ -363,7 +366,7 @@ int security_store_write_kernel(uint32_t kind, const char *name, const void *dat
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
     if (!security_store_path(folder))
         return -ENOENT;
-    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
     return kernel_write(kind, path, data, size);
 }
@@ -375,7 +378,7 @@ int security_store_replace(const char *name, const void *data, size_t size)
         return -ENOENT;
     if (size > SECURITY_REQUEST_DATA_MAX)
         return -EFBIG;
-    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
     int err = security_service_request(SECURITY_REQUEST_REPLACE, path, data, size);
     if (err == 0)
@@ -428,7 +431,7 @@ int security_store_read(const char *name, size_t max, void **data_out, size_t *s
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
     if (!security_store_path(folder))
         return -ENOENT;
-    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
     int fault = injected_fault(name);
     if (fault < 0)
@@ -499,7 +502,7 @@ int security_store_set_aside(const char *name, unsigned *number_out)
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
     if (!security_store_path(folder))
         return -ENOENT;
-    if ((size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+    if (path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return -ENAMETOOLONG;
     struct aside_order o = { path, 0 };
     int err = as_writer(set_aside_now, &o);
@@ -518,7 +521,7 @@ bool security_store_has_aside(const char *name)
 {
     char path[FILE_PATH_MAX], folder[FILE_PATH_MAX], aside[FILE_PATH_MAX];
     if (!security_store_path(folder) ||
-        (size_t)ksnprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+        path_join(path, sizeof path, "%s/%s", folder, name) < 0)
         return false;
     struct cred saved = cred_begin_system_work();
     bool found = false;
@@ -650,6 +653,18 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
         security_store_detach();
         return;
     }
+    /* The marker's path - the longest the attach builds - must fit, or
+     * the store is not attached at all: a store path cut short would
+     * name another folder (path_join). Without a store, the accounts and
+     * the policy fail closed (security.h). */
+    char path[FILE_PATH_MAX];
+    int err = path_join(path, sizeof path, "%s/%s/%s", mount, folder, SECURITY_STORE_MARKER);
+    if (err < 0) {
+        klog_fail("Security: the security store %s/%s: %s; not attached", mount, folder,
+                  error_name(err));
+        security_store_detach();
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&store_lock);
     store_fs = fs;
     strlcpy(store_mount, mount, sizeof store_mount);
@@ -658,15 +673,13 @@ void security_store_attach(struct filesystem *fs, const char *mount, const char 
 
     /* The marker, the first time (it is what makes the guard see the
      * folder; see the top). */
-    char path[FILE_PATH_MAX];
     struct file_info info;
-    ksnprintf(path, sizeof path, "%s/%s/%s", mount, folder, SECURITY_STORE_MARKER);
     struct cred saved = cred_begin_system_work();
     bool have = vfs_stat(path, &info) == 0;
     cred_end_system_work(saved);
     if (!have) {
-        int err = security_store_write_kernel(SECURITY_REQUEST_REPLACE, SECURITY_STORE_MARKER,
-                                              marker_text, sizeof marker_text - 1);
+        err = security_store_write_kernel(SECURITY_REQUEST_REPLACE, SECURITY_STORE_MARKER,
+                                          marker_text, sizeof marker_text - 1);
         if (err < 0)
             klog_fail("Security: can't mark %s/%s as the security store (%s): it is not "
                       "protected from root's programs", mount, folder, error_name(err));

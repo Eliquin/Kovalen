@@ -286,6 +286,52 @@ KTEST(security_store_attach_finishes_or_undoes_a_cut_save)
     ram_store_gone();
 }
 
+/* K432: every store path through path_join - a name or a store folder
+ * too long for FILE_PATH_MAX is refused (-ENAMETOOLONG, or no store at
+ * all), never cut short into the path of another file. The results are
+ * taken first and checked after the store is put back (a KCHECK returns). */
+KTEST(security_store_refuses_paths_too_long_never_cuts_them)
+{
+    KCHECK(ram_store());
+    struct saved_store saved;
+    save_store(&saved);
+    struct filesystem *fs = vfs_mounted_at(RAM_TOP);
+    KCHECK(fs != NULL);
+    if (fs == NULL) {
+        ram_store_gone();
+        return;
+    }
+    static char long_name[241], long_folder[251];
+    memset(long_name, 'n', sizeof long_name - 1);
+    memset(long_folder, 'f', sizeof long_folder - 1);
+    char path[FILE_PATH_MAX];
+    void *data = NULL;
+    size_t size = 0;
+
+    /* A name too long in a store that fits. */
+    security_store_attach(fs, RAM_TOP, "Kovalen/System");
+    bool attached = security_store_path(path);
+    int read_long = security_store_read(long_name, 64, &data, &size);
+    int replace_long = security_store_replace(long_name, "x", 1);
+    int kernel_long = security_store_write_kernel(SECURITY_REQUEST_REPLACE, long_name, "x", 1);
+    bool aside_long = security_store_has_aside(long_name);
+
+    /* A store folder too long: not attached, so no store path at all. */
+    security_store_attach(fs, RAM_TOP, long_folder);
+    bool long_store = security_store_path(path);
+    int read_none = security_store_read("anything", 64, &data, &size);
+    restore_store(&saved);
+    ram_store_gone();
+
+    KCHECK(attached);
+    KCHECK_EQ(read_long, -ENAMETOOLONG);
+    KCHECK_EQ(replace_long, -ENAMETOOLONG);
+    KCHECK_EQ(kernel_long, -ENAMETOOLONG);
+    KCHECK(!aside_long);
+    KCHECK(!long_store);
+    KCHECK_EQ(read_none, -ENOENT);
+}
+
 KTEST(security_store_keeps_a_damaged_file_aside)
 {
     KCHECK(ram_store());

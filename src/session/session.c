@@ -578,6 +578,12 @@ static bool stays(struct process *p)
     return process_unstoppable(p) || process_is_service(p) || p->session_manager;
 }
 
+/* Tests (session_test_unstoppable): a pid end_all_programs counts as
+ * running but never tells to end - the program that does not end when
+ * told (one stuck in the kernel), which nothing in a test makes on cue.
+ * 0: none. Everything else about the logout stays real. */
+static int64_t test_unstoppable_pid;
+
 /* Stop every program of the person's, and wait for them to be gone. True
  * when they are; false when some still run after END_WAIT_MS (or the
  * list could not even be read): `left` says how many (0 if unknown). */
@@ -605,7 +611,8 @@ static bool end_all_programs(size_t *left)
                     continue;
                 if (!stays(p)) {
                     running++;
-                    process_kill(p);
+                    if (p->pid != __atomic_load_n(&test_unstoppable_pid, __ATOMIC_ACQUIRE))
+                        process_kill(p);
                 }
                 process_put(p);
             }
@@ -1330,6 +1337,19 @@ void session_test_login(const char *name, struct cred who)
     strlcpy(user_name, name, sizeof user_name);
     strlcpy(user_home, "/", sizeof user_home);
     spin_unlock_irqrestore(&state_lock, flags);
+}
+
+void session_test_unstoppable(int64_t pid)
+{
+    __atomic_store_n(&test_unstoppable_pid, pid, __ATOMIC_RELEASE);
+}
+
+int64_t session_test_logout(void)
+{
+    mutex_lock(&session_mutex);
+    int64_t err = logout_op();
+    mutex_unlock(&session_mutex);
+    return err;
 }
 
 void session_test_desktop_pid(int64_t pid)

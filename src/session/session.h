@@ -138,6 +138,13 @@ int64_t session_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_
 void session_test_console_runner(int (*runner)(uint32_t mode, const char *message));
 void session_test_login(const char *name, struct cred who);
 void session_test_forget(void);
+/* Tests only: the logout counts process `pid` as one of the person's
+ * programs still running but never tells it to end - a program that does
+ * not end when told (0: none). session_test_logout: SESSION_LOGOUT as
+ * the session manager's call does it (-ENOENT: nobody logged in; -EBUSY
+ * while a login screen, desktop or console runs). */
+void session_test_unstoppable(int64_t pid);
+int64_t session_test_logout(void);
 /* Tests: the desktop's pid, as if sessionk had started it (rootrun.c
  * checks the root dialog's parent against it); 0 forgets it. */
 void session_test_desktop_pid(int64_t pid);
