@@ -24,10 +24,18 @@
  *   - no wrong answer, no worker failed;
  *   - TIME: each round is timed next to a YARDSTICK (fixed work in
  *     registers, no library state), so a host that slows the machine for
- *     a while (other virtual machines) slows both; the median ratio of
- *     round to yardstick over the last tenth of the stretches is at most
- *     SLOWER_MAX times that of the first tenth (after the first stretch,
- *     the warm-up);
+ *     a while (other virtual machines) slows both. Per stretch, the
+ *     FASTEST round is set against the FASTEST yardstick: a time slice
+ *     given to another thread, or a host stall, lands inside some rounds
+ *     and some yardsticks but never makes one faster, so the minimum is
+ *     the work itself (a sum or mean is mostly the luck of the
+ *     preemption, and a short yardstick's luck differs from a long
+ *     round's: a run under load once measured the yardstick 4.7 times
+ *     faster at the end than at the start, when the rounds were only
+ *     1.4 times slower - K469). The median of that ratio over the last
+ *     tenth of the stretches is at most SLOWER_MAX times that of the
+ *     first tenth (after the first stretch, the warm-up). A real
+ *     degradation slows every round, the fastest too;
  *   - HEAP: the most heap in use in the last tenth is within HEAP_SLACK
  *     of the most in the first tenth, and every heap object and page
  *     came back (mem_settle_like).
@@ -74,6 +82,8 @@ struct soak_worker {
     uint64_t bucket_ns[BUCKETS];    /* time spent in rounds, per stretch  */
     uint64_t bucket_rounds[BUCKETS];/* rounds begun in that stretch       */
     uint64_t bucket_yard_ns[BUCKETS];/* the yardstick's time there        */
+    uint64_t bucket_min_ns[BUCKETS];/* the fastest round there (0: none)  */
+    uint64_t bucket_min_yard_ns[BUCKETS];/* the fastest yardstick there  */
     uint64_t sink;                  /* the yardstick's result (kept)      */
     uint64_t done;                  /* all rounds                         */
     int      failures;
@@ -291,9 +301,13 @@ static int soak_worker_run(void *arg)
         uint64_t t2 = timer_uptime_ns();
         uint64_t bucket = into / (length / BUCKETS + 1);
         if (bucket < BUCKETS) {
-            w->bucket_ns[bucket] += t1 - t0;
-            w->bucket_yard_ns[bucket] += t2 - t1;
-            w->bucket_rounds[bucket]++;
+            uint64_t round = t1 - t0, yard = t2 - t1;
+            w->bucket_ns[bucket] += round;
+            w->bucket_yard_ns[bucket] += yard;
+            if (w->bucket_rounds[bucket]++ == 0 || round < w->bucket_min_ns[bucket])
+                w->bucket_min_ns[bucket] = round;
+            if (w->bucket_rounds[bucket] == 1 || yard < w->bucket_min_yard_ns[bucket])
+                w->bucket_min_yard_ns[bucket] = yard;
         }
         w->done++;
         if (w->failures > 0)
@@ -302,10 +316,10 @@ static int soak_worker_run(void *arg)
     return 0;
 }
 
-/* The median over the stretches [from, to) of a worker's round time
- * against the yardstick's, in thousandths (or, `plain`, of its mean
- * round time in ns): a median, so one stretch the host stalled doesn't
- * count. */
+/* The median over the stretches [from, to) of a worker's fastest round
+ * against its fastest yardstick, in thousandths (or, `plain`, of its
+ * mean round time in ns, shown only): a median, so one stretch the host
+ * stalled throughout doesn't count. */
 static uint64_t median_round(const struct soak_worker *w, uint32_t from, uint32_t to, bool plain)
 {
     uint64_t mean[BUCKETS];
@@ -315,8 +329,8 @@ static uint64_t median_round(const struct soak_worker *w, uint32_t from, uint32_
             continue;
         if (plain)
             mean[n++] = w->bucket_ns[b] / w->bucket_rounds[b];
-        else if (w->bucket_yard_ns[b] > 0)
-            mean[n++] = w->bucket_ns[b] * 1000 / w->bucket_yard_ns[b];
+        else if (w->bucket_min_yard_ns[b] > 0)
+            mean[n++] = w->bucket_min_ns[b] * 1000 / w->bucket_min_yard_ns[b];
     }
     for (uint32_t i = 1; i < n; i++)    /* at most 10: insertion sort    */
         for (uint32_t j = i; j > 0 && mean[j - 1] > mean[j]; j--) {
@@ -395,11 +409,11 @@ KTEST(lib_soak_formatting_log_strings_crypto_and_random_dont_degrade)
         KCHECK_EQ(w->failures, 0);
         KCHECK(w->done >= BUCKETS);
         /* The first tenth after a warm-up stretch, and the last tenth:
-         * the round against the yardstick (what is checked), and the
-         * plain round time (shown). */
+         * the fastest round against the fastest yardstick (what is
+         * checked), and the mean round time (shown). */
         uint64_t first = median_round(w, 1, 1 + BUCKETS / 10, false);
         uint64_t last = median_round(w, BUCKETS - BUCKETS / 10, BUCKETS, false);
-        kprintf("(round %lu -> %lu us, %lu.%03lu -> %lu.%03lu yardsticks) ",
+        kprintf("(mean round %lu -> %lu us; fastest %lu.%03lu -> %lu.%03lu yardsticks) ",
                 (unsigned long)(median_round(w, 1, 1 + BUCKETS / 10, true) / 1000),
                 (unsigned long)(median_round(w, BUCKETS - BUCKETS / 10, BUCKETS, true) / 1000),
                 (unsigned long)(first / 1000), (unsigned long)(first % 1000),
