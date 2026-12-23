@@ -76,8 +76,7 @@ static char replace_path[FILE_PATH_MAX];      /* waiting for "replace it?" */
 
 /* The canvas's own drags (the tools' are in tools.c). */
 static struct {
-    struct look_scrollbar *bar;     /* DRAG_THUMB                          */
-    int32_t grab;                   /* pointer - thumb start               */
+    struct kui_scrollbar *bar;      /* DRAG_THUMB (kui keeps the grab)     */
     int64_t pan_x, pan_y;           /* DRAG_PAN: the scroll it started at  */
 } drag;
 
@@ -1797,13 +1796,32 @@ static uint32_t input_modifiers(uint32_t kui)
            ((kui & KUI_MOD_ALT) ? MOD_LEFT_ALT : 0);
 }
 
-static void set_hot(struct look_scrollbar *bar, enum look_scroll_part part, bool pressed)
+/* A pointer message for one of kui's bars (1.4): it keeps what is near and
+ * the thumb's drag; a move scrolls the view, a change of look redraws. */
+static uint32_t bar_pointer(struct kui_scrollbar *bar, uint32_t what, int32_t x, int32_t y)
 {
-    if (bar->hot != part || bar->pressed != pressed) {
-        bar->hot = part;
-        bar->pressed = pressed;
-        view_damage(bar->rect);
+    struct kui_msg m = { .size = sizeof m, .what = what, .button = 1, .x = x, .y = y };
+    uint32_t did = kui_scrollbar_pointer(bar, &m, x, y, app.scale > 0 ? app.scale : 100);
+    if (did & KUI_SCROLLBAR_MOVED) {
+        if (bar->across)
+            view_scroll_to(bar->position, app.view.scroll_y);
+        else
+            view_scroll_to(app.view.scroll_x, bar->position);
     }
+    if (did & KUI_SCROLLBAR_REDRAW)
+        view_damage(bar->rect);
+    return did;
+}
+
+/* A thumb drag whose up never came ends here. */
+static void bar_drop(void)
+{
+    struct kui_scrollbar *bars[2] = { &app.view.vbar, &app.view.hbar };
+    for (int i = 0; i < 2; i++)
+        if (bars[i]->dragging) {
+            bars[i]->dragging = false;
+            view_damage(bars[i]->rect);
+        }
 }
 
 static void track_mouse(int32_t x, int32_t y)
@@ -1842,25 +1860,14 @@ static void wheel(int32_t lines, bool sideways, uint32_t modifiers)
 static bool press_scrollbars(int32_t x, int32_t y)
 {
     struct view *v = &app.view;
-    struct look_scrollbar *bars[2] = { &v->vbar, &v->hbar };
+    struct kui_scrollbar *bars[2] = { &v->vbar, &v->hbar };
     for (int i = 0; i < 2; i++) {
-        enum look_scroll_part part = look_scrollbar_hit(bars[i], x, y);
-        if (part == LOOK_SCROLL_NONE)
+        if (kui_scrollbar_hit(bars[i], x, y, app.scale) == KUI_SCROLLBAR_NONE)
             continue;
-        if (part == LOOK_SCROLL_THUMB) {
-            struct gfx_rect thumb = look_scrollbar_thumb(bars[i]);
+        bar_pointer(bars[i], KUI_WHAT_DOWN, x, y);
+        if (bars[i]->dragging) {
             app.drag = DRAG_THUMB;
             drag.bar = bars[i];
-            drag.grab = bars[i]->vertical ? y - thumb.y : x - thumb.x;
-            set_hot(bars[i], part, true);
-        } else {
-            int64_t page = (bars[i]->vertical ? v->workspace.h : v->workspace.w) * 9 / 10;
-            if (part == LOOK_SCROLL_PAGE_BACK)
-                page = -page;
-            if (bars[i]->vertical)
-                view_scroll_to(v->scroll_x, v->scroll_y + page);
-            else
-                view_scroll_to(v->scroll_x + page, v->scroll_y);
         }
         return true;
     }
@@ -1876,8 +1883,8 @@ static bool right_draws(int32_t x, int32_t y)
 {
     return app.tool != TOOL_SELECT_RECT && app.tool != TOOL_SELECT_FREE &&
            app.tool != TOOL_TEXT && gfx_rect_contains(app.view.workspace, x, y) &&
-           look_scrollbar_hit(&app.view.vbar, x, y) == LOOK_SCROLL_NONE &&
-           look_scrollbar_hit(&app.view.hbar, x, y) == LOOK_SCROLL_NONE;
+           kui_scrollbar_hit(&app.view.vbar, x, y, app.scale) == KUI_SCROLLBAR_NONE &&
+           kui_scrollbar_hit(&app.view.hbar, x, y, app.scale) == KUI_SCROLLBAR_NONE;
 }
 
 /* The middle button: the picture moves with the pointer. */
@@ -1909,6 +1916,7 @@ static void pointer_down_with(int32_t x, int32_t y, uint32_t button, uint32_t mo
     }
     if (app.drag == DRAG_THUMB || app.drag == DRAG_PAN)
         app.drag = DRAG_NONE;               /* (an up that never came) */
+    bar_drop();
     if (button == 2) {
         if (gfx_rect_contains(app.view.workspace, x, y))
             pan_start(x, y);
@@ -1930,6 +1938,7 @@ static void pointer_down(int32_t x, int32_t y, uint32_t modifiers)
     }
     if (app.drag == DRAG_THUMB || app.drag == DRAG_PAN)
         app.drag = DRAG_NONE;               /* (an up that never came) */
+    bar_drop();
     if (press_scrollbars(x, y))
         return;
     if (app.space_held && gfx_rect_contains(app.view.workspace, x, y)) {
@@ -1943,15 +1952,9 @@ static void pointer_drag(int32_t x, int32_t y, uint32_t modifiers)
 {
     track_mouse(x, y);
     switch (app.drag) {
-    case DRAG_THUMB: {
-        struct look_scrollbar *bar = drag.bar;
-        int64_t p = look_scrollbar_position_at(bar, (bar->vertical ? y : x) - drag.grab);
-        if (bar->vertical)
-            view_scroll_to(app.view.scroll_x, p);
-        else
-            view_scroll_to(p, app.view.scroll_y);
+    case DRAG_THUMB:
+        bar_pointer(drag.bar, KUI_WHAT_DRAG, x, y);
         return;
-    }
     case DRAG_PAN:
         view_scroll_to(drag.pan_x - (x - app.drag_x), drag.pan_y - (y - app.drag_y));
         return;
@@ -1965,7 +1968,7 @@ static void pointer_up(int32_t x, int32_t y, uint32_t modifiers)
 {
     if (app.drag == DRAG_THUMB) {
         app.drag = DRAG_NONE;
-        set_hot(drag.bar, look_scrollbar_hit(drag.bar, x, y), false);
+        bar_pointer(drag.bar, KUI_WHAT_UP, x, y);
         return;
     }
     if (app.drag == DRAG_PAN) {
@@ -2000,16 +2003,16 @@ static void on_canvas(const struct kui_msg *m)
     case KUI_WHAT_HOVER:
         track_mouse(m->x, m->y);
         if (app.drag == DRAG_NONE) {
-            set_hot(&v->vbar, look_scrollbar_hit(&v->vbar, m->x, m->y), false);
-            set_hot(&v->hbar, look_scrollbar_hit(&v->hbar, m->x, m->y), false);
+            bar_pointer(&v->vbar, KUI_WHAT_HOVER, m->x, m->y);
+            bar_pointer(&v->hbar, KUI_WHAT_HOVER, m->x, m->y);
             tools_pointer(POINTER_MOVE, m->x, m->y, 0, input_modifiers(m->modifiers));
         }
         return;
     case KUI_WHAT_LEAVE:
         app.mouse_in_canvas = false;
         if (app.drag == DRAG_NONE) {
-            set_hot(&v->vbar, LOOK_SCROLL_NONE, false);
-            set_hot(&v->hbar, LOOK_SCROLL_NONE, false);
+            bar_pointer(&v->vbar, KUI_WHAT_LEAVE, m->x, m->y);
+            bar_pointer(&v->hbar, KUI_WHAT_LEAVE, m->x, m->y);
         }
         return;
     case KUI_WHAT_DOWN:

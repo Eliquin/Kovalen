@@ -331,7 +331,9 @@ it only grows, so an app built against 1.0 keeps building
 watched handles, drag and drop, more windows; 1.2: frames paced by the
 screen, full screen and a hidden pointer, for players and games; 1.3:
 `KUI_ALL_BUTTONS`, right- and middle-button drags on a drawing area,
-`kui_msg.button` saying which).
+`kui_msg.button` saying which; 1.4: `struct kui_scrollbar`, kui's
+scroll bar for a custom element that scrolls itself, drawn and driven
+by `kui_scrollbar_paint` and `kui_scrollbar_pointer`).
 
 An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
 compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.

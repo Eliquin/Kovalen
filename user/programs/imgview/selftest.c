@@ -1460,6 +1460,44 @@ static bool window_checks(kui_app *a)
     win_key(a, KUI_KEY_ESCAPE, 0);
     CHECK(app.dialog == DIALOG_NONE && app.folder.count == 12);
 
+    /* The zoom moves with the screen (kui_frames, 1.2): while it moves
+     * the window asks for frames, each frame is one step, and when it
+     * is there it asks for none (a still window costs nothing). */
+    CHECK(kui_app_frames(a) == 0 && !app.zoom_anim);
+    double from = app.view.scale;
+    win_type(a, "+");
+    CHECK(app.zoom_anim && app.zoom_paced && kui_app_frames(a) == PM_FRAME);
+    double to = app.zoom_to;
+    CHECK(to > from);
+    struct kui_msg frame = { .size = sizeof frame, .msg = PM_FRAME, .what = KUI_WHAT_FRAME,
+                             .source = KUI_SOURCE_PROGRAM };
+    app.scene_now += 16;
+    frame.value = (int64_t)app.scene_now * 1000000;
+    kui_app_deliver(a, &frame);
+    win_step(a);
+    CHECK(app.zoom_anim && app.view.scale > from && app.view.scale < to);   /* a step */
+    /* a frame an agent made up moves nothing */
+    double at = app.view.scale;
+    struct kui_msg fake = frame;
+    fake.source = KUI_SOURCE_AGENT;
+    app.scene_now += 16;
+    kui_app_deliver(a, &fake);
+    win_step(a);
+    CHECK(app.view.scale == at);
+    for (int i = 0; i < 40 && app.zoom_anim; i++) {
+        app.scene_now += 16;
+        frame.value = (int64_t)app.scene_now * 1000000;
+        kui_app_deliver(a, &frame);
+        win_step(a);
+    }
+    CHECK(!app.zoom_anim && near(app.view.scale, to));
+    CHECK(kui_app_frames(a) == 0 && !app.zoom_paced);
+    /* a zoom cut short (Fit) stops the frames too */
+    win_type(a, "+");
+    CHECK(kui_app_frames(a) == PM_FRAME);
+    win_deliver(a, PM_COMMAND, CMD_FIT, KUI_SOURCE_PERSON);
+    CHECK(!app.zoom_anim && app.view.fitted && kui_app_frames(a) == 0);
+
     /* Keys: H flips, Ctrl+R turns, 0 fits, F11 and Esc. */
     win_type(a, "h");
     CHECK(app.turn.mirror);

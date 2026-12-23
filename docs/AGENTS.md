@@ -132,6 +132,25 @@ takes no arguments. The settings live in the person's `desktop.conf`: a
 `write` grant on their settings folder would reach them, so don't give
 one to an agent that has no business there.
 
+**Keeping files on the stick is the person's (TK7, 23 December 2026)**:
+an agent program has no disk calls at all (the kernel's agent gate
+keeps `SYS_DISK` shut, `DISK_KEEP_INFO` included), so what the boot
+stick can do reaches it only as the person shows it: the "Keep your
+files on this stick?" window's meaning tree (sizes, the steps, what went
+wrong). It never sets the stick up, answers the offer or sees a secret. The window (`keepfiles`)
+is `KUI_PERSON_ONLY` as a whole, so kui refuses every agent action in it
+(-EACCES, with the rule's words); its update also drops any message that
+is not the person's (or, for its own timer, the program's). Root's
+password goes into kui's system password box (never in the meaning
+tree, never typed by an agent, wiped by kui), and the program wipes its
+copy as soon as the kernel has it; the recovery key is drawn by a
+painter, so it is on the screen and in no meaning tree. Behind the window the
+kernel's `DISK_KEEP_CHOOSE`, `_START` and `_STATUS` are root's, and the
+agent gate refuses them first; behind the gate, keepfiles_choose, _start,
+_status and _setup_partition refuse an agent's cred themselves (-EACCES,
+the KTESTs check it), so a later change to the gate opens nothing here.
+The window's self-test checks each of these.
+
 ### 2.1 Folders
 
 A folder grant names a folder **where it really is**: when it is given,

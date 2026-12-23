@@ -1244,8 +1244,10 @@ static void paint_canvas(void *user, struct gfx_surface *s, struct gfx_rect r,
     if (sub.pixels == NULL)
         return;
     view_colors(&app.view.colors, theme, app.dark);
+    app.view.bar_theme = theme;         /* (for this paint only) */
     if (app.full_screen) {
         view_paint_fullscreen(&sub, sub.clip);
+        app.view.bar_theme = NULL;
         return;
     }
     /* (laid out at another size than the view knows yet: the ground until
@@ -1253,6 +1255,7 @@ static void paint_canvas(void *user, struct gfx_surface *s, struct gfx_rect r,
     if (r.w != app.view.width || r.h != app.view.height)
         gfx_fill_rect(&sub, sub.clip, app.view.colors.ground);
     view_paint_workspace(&sub, sub.clip);
+    app.view.bar_theme = NULL;
 }
 
 static struct kui_painter canvas_painter = { .paint = paint_canvas };

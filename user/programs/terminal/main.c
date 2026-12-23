@@ -1041,40 +1041,17 @@ static void on_tab(const struct kui_msg *m)
 
 static void on_scroll(struct tab *t, const struct kui_msg *m)
 {
-    struct look_scrollbar *sb = &app.scrollbar;
-    switch (m->what) {
-    case KUI_WHAT_DOWN: {
-        enum look_scroll_part part = look_scrollbar_hit(sb, m->x, m->y);
-        sb->hot = part;
-        if (part == LOOK_SCROLL_THUMB) {
-            app.thumb_held = true;
-            app.thumb_grab = m->y - look_scrollbar_thumb(sb).y;
-        } else if (part != LOOK_SCROLL_NONE) {
-            int64_t page = t->grid.rows > 1 ? t->grid.rows - 1 : 1;
-            scroll_by(t, part == LOOK_SCROLL_PAGE_BACK ? page : -page);
-        }
-        break;
+    /* kui's bar (1.4) does the pointer: near, a page, the thumb dragged */
+    struct kui_scrollbar *sb = &app.scrollbar;
+    uint32_t did = kui_scrollbar_pointer(sb, m, m->x, m->y, app.scale > 0 ? app.scale : 100);
+    if (did & KUI_SCROLLBAR_MOVED) {
+        uint64_t history = max_back(t);
+        uint64_t p = sb->position < 0 ? 0 : (uint64_t)sb->position;
+        t->back = p > history ? 0 : history - p;
     }
-    case KUI_WHAT_DRAG:
-        if (app.thumb_held) {
-            int64_t position = look_scrollbar_position_at(sb, m->y - app.thumb_grab);
-            uint64_t history = max_back(t);
-            uint64_t p = position < 0 ? 0 : (uint64_t)position;
-            t->back = p > history ? 0 : history - p;
-        }
-        break;
-    case KUI_WHAT_UP:
-        app.thumb_held = false;
-        sb->hot = look_scrollbar_hit(sb, m->x, m->y);
-        break;
-    case KUI_WHAT_HOVER:
-        if (!app.thumb_held)
-            sb->hot = look_scrollbar_hit(sb, m->x, m->y);
-        break;
-    case KUI_WHAT_LEAVE:
-        if (!app.thumb_held)
-            sb->hot = LOOK_SCROLL_NONE;
-        break;
+    if (did & KUI_SCROLLBAR_USED)
+        return;
+    switch (m->what) {
     case KUI_WHAT_WHEEL:
         scroll_by(t, -m->value * WHEEL_LINES);
         break;
@@ -1509,6 +1486,13 @@ static void expect(bool ok, const char *what)
 }
 
 /* A key as the kernel delivers it. */
+/* A pointer event, as kui_run gives it. */
+static void pointer(kui_app *a, uint32_t kind, int32_t x, int32_t y, uint32_t button)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = button };
+    kui_app_event(a, &e);
+}
+
 static void press_key(kui_app *a, uint16_t key, uint32_t codepoint, uint16_t modifiers)
 {
     struct input_event e = { .type = INPUT_EVENT_KEY, .key = key, .action = KEY_ACTION_PRESS,
@@ -1634,6 +1618,46 @@ int terminal_window_selftest(void)
     expect(b->grid.cols == (app.area_w - 2 * PAD) / app.view.cell_w, "the grid fits it");
     expect(kui_focused(ui) == ui_text_id(), "the text has the keyboard");
     expect(strcmp(kui_app_title(a), "build \xE2\x80\x94 Terminal") == 0, "the title");
+
+    /* kui's scroll bar (1.4) on the scroll back: the docs tab has history.
+     * A press above the thumb goes a page back (a line kept), the thumb
+     * dragged to the top shows the oldest line, to the bottom the newest,
+     * and the up ends the drag. */
+    {
+        struct tab *t = tabs_active(&app.tabs);
+        struct gfx_rect bar;
+        expect(kui_rect_of(ui, ui_scroll_id(), &bar), "the scroll bar is there");
+        uint64_t history = grid_top(&t->grid) - grid_oldest(&t->grid);
+        expect(history > 0 && t->back == 0, "history, and the newest lines shown");
+        expect(app.scrollbar.total == (int64_t)history + t->grid.rows &&
+               app.scrollbar.position == (int64_t)history, "the bar's numbers");
+        expect(app.scrollbar.rect.w == bar.w && app.scrollbar.rect.h == bar.h,
+               "the bar fills its element");
+        struct gfx_rect th = kui_scrollbar_thumb(&app.scrollbar, kui_scale(ui));
+        int32_t x = bar.x + bar.w / 2;
+        if (th.y > 2) {
+            pointer(a, KUI_EV_POINTER_MOVE, x, bar.y + 1, 0);
+            pointer(a, KUI_EV_POINTER_DOWN, x, bar.y + 1, 1);
+            pointer(a, KUI_EV_POINTER_UP, x, bar.y + 1, 1);
+            settle(a, SCENE_W, SCENE_H);
+            uint64_t page = t->grid.rows > 1 ? (uint64_t)t->grid.rows - 1 : 1;
+            expect(t->back == (page < history ? page : history), "a page back, a line kept");
+        }
+        th = kui_scrollbar_thumb(&app.scrollbar, kui_scale(ui));
+        int32_t y = bar.y + th.y + th.h / 2;
+        pointer(a, KUI_EV_POINTER_MOVE, x, y, 0);
+        pointer(a, KUI_EV_POINTER_DOWN, x, y, 1);
+        expect(app.scrollbar.dragging, "the thumb is held");
+        pointer(a, KUI_EV_POINTER_MOVE, x, y - 100000, 0);
+        settle(a, SCENE_W, SCENE_H);
+        expect(t->back == history, "dragged to the top: the oldest line");
+        pointer(a, KUI_EV_POINTER_MOVE, x, y + 100000, 0);
+        settle(a, SCENE_W, SCENE_H);
+        expect(t->back == 0, "to the bottom: the newest");
+        pointer(a, KUI_EV_POINTER_UP, x, y + 100000, 1);
+        settle(a, SCENE_W, SCENE_H);
+        expect(!app.scrollbar.dragging, "the up lets it go");
+    }
 
     /* shortcuts through raw keys: Ctrl+1 shows the first tab, Ctrl+9 the last */
     press_key(a, KEY_1, '1', MOD_LEFT_CTRL);

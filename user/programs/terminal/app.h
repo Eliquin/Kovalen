@@ -20,7 +20,6 @@
 #include "kovalen.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
-#include "look/look.h"
 #include "wm/wm.h"
 #include "kui/kui.h"
 #include "settings.h"
@@ -108,9 +107,7 @@ struct app {
     uint64_t bands_for;             /* `painted` when bands[] was started    */
 
     /* The pointer. */
-    struct look_scrollbar scrollbar; /* in the scroll bar element           */
-    int32_t  thumb_grab;            /* pointer y - thumb y while dragging   */
-    bool     thumb_held;
+    struct kui_scrollbar scrollbar; /* in the scroll bar element (kui 1.4) */
     int32_t  pointer_x, pointer_y;  /* in the text area, last seen           */
     bool     text_held;             /* the left button is down on the text  */
     int      tab_hot;               /* the tab under the pointer, -1        */
@@ -163,6 +160,7 @@ void terminal_view(kui_ui *ui, const void *state, void *user);
 /* The ids of the text area and the find field (focus, tests). */
 kui_id ui_text_id(void);
 kui_id ui_find_field_id(void);
+kui_id ui_scroll_id(void);                  /* the scroll bar's element */
 kui_id ui_tab_id(int index);
 /* Lay out the scroll bar for the active tab (app.scrollbar), h pixels. */
 void ui_update_scrollbar(int32_t h);

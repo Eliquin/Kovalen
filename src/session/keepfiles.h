@@ -68,12 +68,17 @@
  * root's login (said in the log). */
 void keepfiles_info(struct disk_keep_info *out, const struct cred *who, bool at_login);
 
+/* choose, start, setup_partition and status are the person's: an agent's
+ * cred gets -EACCES before anything else (docs/AGENTS.md), on top of the
+ * agent gate that shuts SYS_DISK. */
+
 /* DISK_KEEP_NOT_NOW / _NEVER / _ASK_AGAIN, as `who` (root only: -EPERM).
  * NEVER and ASK_AGAIN write the stick: -EROFS, -ENODEV (no stick). */
 int  keepfiles_choose(uint32_t choice, const struct cred *who);
 
 /* Start the setup in the background (DISK_KEEP_START). The password is
- * checked first (-EACCES); -EBUSY while one runs; -EINVAL/-ENOSPC for a
+ * checked first (-EACCES wrong, -EAGAIN wait after wrong ones, -EIO the
+ * account service didn't answer); -EBUSY while one runs; -EINVAL/-ENOSPC for a
  * size that doesn't fit; -ENODEV when nothing may be set up. */
 int  keepfiles_start(const struct disk_keep_request *req, const struct cred *who);
 /* How it goes; the recovery key is given once (then wiped). */
@@ -101,6 +106,10 @@ typedef void (*keepfiles_progress)(const char *line, void *arg);
 int  keepfiles_run(uint64_t sectors, bool use_existing, const char *root_password,
                    uint32_t rounds, char *device_out, char *recovery_out,
                    keepfiles_progress progress, void *arg);
+
+/* account_check_password's answer for root as START tells it: 0,
+ * -EACCES, -EAGAIN or -EIO. */
+int  keepfiles_password_answer(int checked);
 
 /* The sector "don't ask again" is kept in, for a disk of `sectors`. */
 uint64_t keepfiles_marker_sector(uint64_t disk_sectors);

@@ -800,12 +800,13 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Task Manager | 10,000 | nothing new in kui (`wm_list_windows`, `wm_window_control` act on other windows) |
 | System Monitor | 11,400 | nothing new: cards, graphs as painters, scrolling |
 | Music | 12,200 | a **tray icon**; **its title changed** while it runs (the song) |
-| Photos | (imgview) | **its title changed**; the window's **opening animation** (`wm_window_animate`) |
+| Photos | (imgview) | **its title changed**; frames paced by the screen for its zoom (`wm_window_animate`, read here first as an "opening animation": the old Photos had none; 1.2's `kui_frames` paces the zoom again since TK7's end) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3 |
-| Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
+| Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys; its scroll bar is kui 1.4's (`kui_scrollbar`) |
 | Kondensar | 1,400 | its title |
+| Keep your files (keepfiles) | 740 | moved (23 December 2026, TK7's end): reference pictures of its ten screens first, then kui; the window KUI_PERSON_ONLY, root's password in kui's system password box, the recovery key drawn by a painter (in no meaning tree) |
 | The desktop's dialogs | - | moved (23 December 2026): each dialog a headless kui app painted into the window's own surface (dialogs.c); the rename field on the wallpaper is still look_edit (K568) |
 
 **Built in 1.1 (23 December 2026, TK7):** additions 1, 3, 5, 7's
@@ -951,9 +952,11 @@ its menu, as for a click) and that menu hangs at the panel's x and
 top. Only the window's first menu bar goes to the panel (owner, 23
 December 2026): a large app's second or third bar (a pane's, a
 document's) stays in the window as it is, keeps its room and opens its
-menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
-and drop), 6 (the document element, the owner's design first) and 7's
-opening animation.
+menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Drag and drop (4)
+and more windows (2) came in 1.1 as well. Still to come: 6, the document
+element (the owner's "later": K575). 7's opening animation was never
+there: Photos before its move had none (it paced its zoom by the
+screen, which it does again with 1.2's `kui_frames`).
 
 **Built in 1.2 (23 December 2026, for the Video Player):** frames paced
 by the screen and full screen. `kui_frames(app, msg)` asks for a
@@ -991,6 +994,33 @@ release, a second button ignored, the right-click's menu after a click
 and none after a drag, the focus lost mid-drag, and 1.1's behaviour
 without the flag); the tree fuzzer now sets 1.1-1.3's flags too.
 `kui_version_minor()` is 3.
+
+**Built in 1.4 (23 December 2026, TK7: Paint and Terminal):** a scroll
+bar for a custom element that scrolls itself. Paint's canvas and
+Terminal's scroll back move their own pixels, so kui's scroll containers
+can't hold them; they drew look's bar by hand. `struct kui_scrollbar`
+(a leading `size`, so it may grow) says where the bar is in the
+element (`rect`, pixels; `KUI_SCROLLBAR_ROOM`, 12 points, is the room
+for one), which way (`across`) and the numbers in the program's own
+units (`total`, `visible`, `position`, `page`: pixels for Paint, lines
+for Terminal); `hot`, `dragging` and `grab` are kui's. Five calls work
+on it: `kui_scrollbar_paint` draws it, `kui_scrollbar_pointer` takes the
+element's `KUI_TRACK` messages (near or not, a press on the track pages,
+the thumb dragged, the left button only) and says what it did
+(`KUI_SCROLLBAR_USED`, `_MOVED`, `_REDRAW`), and `kui_scrollbar_thumb`,
+`_hit` and `_position_at` give the arithmetic. At rest it is exactly the
+bar kui's own scroll containers draw (the same function places the
+thumb; a host check compares the pixels at 100% and 150%); with the
+pointer near it is DEFAULT_LOOK's batch 2 B, which the containers don't
+show yet: the 6-point pill on a faint track, brighter on the thumb and
+brighter again dragged. Numbers up to 2^63 are safe (wild ones are
+clamped, a wrong `size` does nothing), and nothing is drawn outside
+`rect`. A helper, not an element: the bar is part of the custom
+element's pixels and its meaning tree entry (agents scroll by the
+element's own actions). Host checks in kui_core_test.c
+(`test_scrollbar`); the tree fuzzer paints bars with wild numbers in
+custom elements and gives every message to one. `kui_version_minor()`
+is 4.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

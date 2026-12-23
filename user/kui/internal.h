@@ -378,6 +378,12 @@ struct kui_edit *kui__edit_of(struct kui_ui *ui, int32_t i);
 void kui__edit_free(struct kui_edit *e);
 void kui__edit_sync(struct kui_ui *ui);
 void kui__edit_scroll(struct kui_ui *ui);
+/* A scroll bar's thumb along a track of `track` pixels: its start (from
+ * the track's start) and length, at least min_length; 0, 0 when nothing
+ * can be scrolled. Any numbers: clamped, and no product overflows
+ * (scrollbar.c; paint.c's scroll containers use it too). */
+void kui__scroll_thumb(int32_t track, int32_t min_length, int64_t visible, int64_t total,
+                       int64_t position, int64_t range, int32_t *at, int32_t *length);
 void kui__edit_taken(struct kui_ui *ui, kui_id element);
 void kui__edit_leave(struct kui_ui *ui, kui_id id);
 bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev);
