@@ -880,6 +880,13 @@ extern struct app app;
 /* The clock the app runs on: uptime_ms, or a scene's made-up one. */
 uint64_t app_now(void);
 /* The menus' contents (main.c): enabled, checked, the label. */
+/* The commands an agent may not run (ui.c's header says why): their
+ * menu items are KUI_PERSON_ONLY, and execute() refuses an agent's. */
+bool command_person_only(enum command c);
+/* The File menu's label of recent file `number` (from 1): "N  path", or
+ * with a long path "N  …" and its end, cut between characters. */
+#define RECENT_LABEL_MAX 72
+void recent_label(char *out, size_t size, size_t number, const char *path);
 bool command_enabled(enum command c);
 bool command_checked(enum command c);
 /* Open `path` in the window as File > Open does (true), or say why not

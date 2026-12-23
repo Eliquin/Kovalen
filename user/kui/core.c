@@ -2847,7 +2847,10 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
         int32_t under = target_at(ui, e->x, e->y);
         bool sideways = e->button == KUI_WHEEL_SIDEWAYS;
-        if (tracked(ui, under) && delta != 0) {     /* the element's own wheel, with
+        /* a sideways wheel only to an element that asked for it: 1.0
+         * programs read a wheel as up and down (.last is new in 1.1) */
+        if (tracked(ui, under) && delta != 0 &&
+            (!sideways || (ui->nodes[under].p.flags & KUI_SIDEWAYS_WHEEL))) {     /* the element's own wheel, with
                                                        the wheel's own modifiers
                                                        (1.1: Ctrl zooms, Shift goes
                                                        sideways) */

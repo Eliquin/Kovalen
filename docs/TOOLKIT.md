@@ -894,7 +894,13 @@ carries the wheel's own modifiers (it carried the last press's: Ctrl
 zooms, Shift scrolls sideways), and a sideways wheel comes as
 `KUI_EV_WHEEL` with `.button` `KUI_WHEEL_SIDEWAYS` (kui_run sends the
 platform's `hwheel` so; `.last` of the message says it; kui's own boxes
-scroll up and down only and leave it); and Left or Right in a menu that
+scroll up and down only and leave it). Only an element that asks with
+the flag `KUI_SIDEWAYS_WHEEL` (bit 12; Files' flag is bit 11) hears a
+sideways wheel - a 1.0 program's tracked element (Terminal, Music's
+volume, Calendar's months) never reads `.last`, so a sideways swipe must
+not reach it as an up-and-down wheel; `KUI_EV_WHEEL`'s `.button` meant
+nothing in 1.0, so `KUI_WHEEL_SIDEWAYS` is 0x100, not a button's number;
+and Left or Right in a menu that
 hangs from a menu bar's title presses the neighbouring title, so the
 next menu opens in its place (a submenu's Right and Left are as
 before). Still to come: 4 (drag

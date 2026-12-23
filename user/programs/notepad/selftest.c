@@ -2154,10 +2154,51 @@ static bool test_window(void)
     CHECK(win_act(a, ui_menu_item_id(CMD_STATUS_BAR), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
     CHECK(app.status_bar);
 
-    /* Closing with unsaved changes asks; agents can't answer that. */
+    /* An agent can't take back the person's typing (Undo until nothing
+     * looks unsaved, then a close that asks nothing), nor change bytes
+     * past the find bar: refused by kui, and by execute() again. */
     win_type(a, "z");
+    CHECK(doc_modified(&app.doc));
+    win_chord(a, 'e', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_TIME_DATE), KUI_ACT_PRESS, KUI_SOURCE_AGENT) ==
+          -EACCES);
+    static const enum command theirs[] = { CMD_UNDO, CMD_REDO, CMD_DELETE, CMD_TIME_DATE,
+                                           CMD_INDENT, CMD_UNINDENT, CMD_EOL_LF, CMD_BOM,
+                                           CMD_AUTO_INDENT, CMD_SPACES, CMD_PASTE };
+    for (size_t i = 0; i < sizeof theirs / sizeof theirs[0]; i++)
+        CHECK(command_person_only(theirs[i]));
+    static const enum command agents[] = { CMD_FIND, CMD_REPLACE, CMD_GO_TO, CMD_SELECT_ALL,
+                                           CMD_WORD_WRAP, CMD_ZOOM_IN, CMD_STATUS_BAR };
+    for (size_t i = 0; i < sizeof agents / sizeof agents[0]; i++)
+        CHECK(!command_person_only(agents[i]));
+    CHECK(win_act(a, ui_menu_item_id(CMD_SELECT_ALL), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    struct kui_msg undo = { .size = sizeof undo, .msg = MSG_COMMAND, .value = CMD_UNDO,
+                            .element = ui_menu_item_id(CMD_UNDO), .source = KUI_SOURCE_AGENT };
+    CHECK(kui_app_deliver(a, &undo));
+    win_step(a);
+    CHECK(doc_modified(&app.doc));
+    CHECK(strstr(app.status, "for the person only") != NULL);
+    win_key(a, KEY_HOME, MOD_CTRL);
+
+    /* Closing with unsaved changes asks; agents can't answer that. */
+    kui_id stale = ui_dialog_button_id(1);  /* the last dialog's Don't save */
     win_chord(a, 'q', MOD_CTRL);
     CHECK(app.dialog.kind == DIALOG_MESSAGE && app.dialog.person_only);
+    /* a message for an older dialog, or an agent's past kui: ignored */
+    struct kui_msg late = { .size = sizeof late, .msg = MSG_DIALOG_BUTTON, .value = 1,
+                            .element = stale, .source = KUI_SOURCE_PERSON };
+    CHECK(kui_app_deliver(a, &late));
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && !kui_app_done(a, NULL));
+    late.element = ui_dialog_button_id(1);
+    late.source = KUI_SOURCE_AGENT;
+    CHECK(kui_app_deliver(a, &late));
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && !kui_app_done(a, NULL));
+    struct kui_msg shut = { .size = sizeof shut, .msg = MSG_DIALOG, .what = KUI_WHAT_CLOSE,
+                            .element = ui_dialog_id(), .source = KUI_SOURCE_AGENT };
+    CHECK(kui_app_deliver(a, &shut));
+    CHECK(app.dialog.kind == DIALOG_MESSAGE);
+    win_step(a);
     CHECK(kui_focused(ui) == ui_dialog_button_id(0));
     CHECK(win_act(a, ui_dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
     CHECK(app.dialog.kind == DIALOG_MESSAGE && !kui_app_done(a, NULL));
@@ -2206,6 +2247,13 @@ static bool test_window(void)
     m.last = 99;
     CHECK(kui_app_deliver(a, &m));
     CHECK(strcmp(app.doc.path, chosen_path) == 0);
+    /* The window's X while Go to line is open: that closes first, then
+     * Notepad (nothing unsaved: no question). */
+    win_chord(a, 'g', MOD_CTRL);
+    CHECK(app.dialog.kind == DIALOG_PROMPT && !app.dialog.person_only);
+    kui_app_close(a);
+    win_step(a);
+    CHECK(app.dialog.kind == DIALOG_NONE && kui_app_done(a, NULL));
     /* --json: the recent files, escaped (a quote, a tab, a byte that
      * isn't UTF-8); and a buffer too small refuses it whole. */
     app_remember_file("/tmp/a\"b\tc\xFF.txt");
@@ -2275,6 +2323,39 @@ static bool test_window_speed(void)
     CHECK(open_ms < 4000 && first_ms < 500 && keys_ms < 4000 && pages_ms < 4000);
     notepad_scene_close(a);
     file_delete(TEST_DIR "/five.txt");
+    return true;
+}
+
+/* The File menu's recent files: a long path keeps its end after "…",
+ * never cut inside a character (whichever byte the cut falls on). */
+static bool test_recent_label(void)
+{
+    char out[RECENT_LABEL_MAX];
+    recent_label(out, sizeof out, 1, "/disk/notes.txt");
+    CHECK(strcmp(out, "1  /disk/notes.txt") == 0);
+    for (int shift = 0; shift < 3; shift++) {
+        char path[300];
+        size_t n = 0;
+        path[n++] = '/';
+        for (int i = 0; i < shift; i++)
+            path[n++] = 'a';
+        for (int i = 0; i < 60; i++) {      /* "é" and "€": 2 and 3 bytes */
+            const char *c = i % 2 ? "\xC3\xA9" : "\xE2\x82\xAC";
+            memcpy(path + n, c, strlen(c));
+            n += strlen(c);
+        }
+        memcpy(path + n, "/x.txt", 7);
+        recent_label(out, sizeof out, 8, path);
+        size_t length = strlen(out);
+        CHECK(length < sizeof out && strncmp(out, "8  \xE2\x80\xA6", 6) == 0);
+        CHECK(((uint8_t)out[6] & 0xC0) != 0x80);  /* a character's first byte */
+        CHECK(length > 12 && strcmp(out + length - 6, "/x.txt") == 0);
+        CHECK(strstr(path, out + 6) != NULL);     /* the path's own end */
+    }
+    recent_label(out, 8, 1, "/a/very/long/path.txt");     /* little room */
+    CHECK(strcmp(out, "1  \xE2\x80\xA6t") == 0);
+    recent_label(out, 6, 1, "/a/very/long/path.txt");     /* none: the number */
+    CHECK(strcmp(out, "1  ") == 0);
     return true;
 }
 
@@ -2364,6 +2445,7 @@ int notepad_selftest(void)
         { "50 MB file",             test_big_file },
         { "10 MB line",             test_long_line },
         { "replace all speed",      test_replace_speed },
+        { "recent file labels",     test_recent_label },
         { "the window",             test_window },
         { "the window with 5 MB",   test_window_speed },
         { "golden pictures",        test_pictures },

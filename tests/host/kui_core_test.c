@@ -4425,8 +4425,10 @@ static void np_frame(kui_ui *ui)
         }
         kui_field(ui, np_field_text, KUI_KEY("f"), .msg = 12, .width = KUI_FIXED(200));
         kui_button(ui, "Go", KUI_KEY("b"), .msg = 13);
-        kui_custom(ui, KUI_KEY("ed"), .msg = 14, .flags = KUI_TRACK, .width = KUI_GROW,
-                   .height = KUI_GROW);
+        kui_custom(ui, KUI_KEY("ed"), .msg = 14, .flags = KUI_TRACK | KUI_SIDEWAYS_WHEEL,
+                   .width = KUI_GROW, .height = KUI_GROW);
+        kui_custom(ui, KUI_KEY("old"), .msg = 17, .flags = KUI_TRACK, .width = KUI_GROW,
+                   .height = KUI_FIXED(40));
         kui_scroll(ui, KUI_KEY("s"), .width = KUI_GROW, .height = KUI_FIXED(40))
             for (int i = 0; i < 10; i++)
                 kui_textf(ui, KUI_P(.key = kui_key_n("r", (uint64_t)i)), "row %d", i);
@@ -4505,6 +4507,19 @@ static void test_notepad_needs(void)
     CHECK(kui_event(ui, &e) & KUI_HANDLED, "a sideways wheel too");
     CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_WHEEL && m.value == 3 &&
           m.last == KUI_WHEEL_SIDEWAYS && m.modifiers == 0, "...said as sideways");
+    /* a 1.0 tracked element (no KUI_SIDEWAYS_WHEEL): a sideways wheel
+     * never reaches it, an up-and-down one does */
+    struct gfx_rect old_r;
+    CHECK(kui_rect_of(ui, kui_child_id(w, kui_key("old")), &old_r), "the 1.0 element is there");
+    e.x = old_r.x + 4;
+    e.y = old_r.y + 4;
+    CHECK(!(kui_event(ui, &e) & KUI_HANDLED), "a sideways wheel passes a 1.0 element by");
+    CHECK(!kui_message(ui, &m), "...without a message");
+    e.button = 0;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "the plain wheel is its own");
+    CHECK(kui_message(ui, &m) && m.msg == 17 && m.what == KUI_WHAT_WHEEL && m.last == 0,
+          "...said as up and down");
+    e.button = KUI_WHEEL_SIDEWAYS;
     struct gfx_rect sc;
     CHECK(kui_rect_of(ui, kui_child_id(w, kui_key("s")), &sc), "the scroll area is there");
     e.x = sc.x + 4;

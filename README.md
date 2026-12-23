@@ -1204,11 +1204,12 @@ size, the line ending, encoding and zoom. A right click (or Shift+F10, or
 the menu key) opens Undo, Cut, Copy, Paste, Delete, Select all and Find;
 F5 types the time and date. Notepad is made with the toolkit (kui), so
 every menu item, button and field is named for screen readers and
-agents: an agent can read the text on screen and use Find, Replace, Go
-to line and the View and Format menus (each change it makes is one Ctrl+Z
-step, and the status line says so), but New, Open, Save, Reload, the
-clipboard, Exit and the "save the changes?" questions are the person's
-alone. `notepad --json` prints the settings, the recent files and any
+agents: an agent can read the text on screen, find, go to a line,
+change the text only with Replace and Replace all (each one Ctrl+Z step,
+and the status line says so) and change the view (word wrap, zoom, the
+status bar); New, Open, Save, Reload, Exit, the clipboard, Undo and
+Redo, Delete, Indent, Time/date, line endings and the "save the
+changes?" questions are the person's alone. `notepad --json` prints the settings, the recent files and any
 unsaved texts left behind, without opening a window.
 
 **Kondensar - archives.** `kondensar` opens, tests, unpacks and makes

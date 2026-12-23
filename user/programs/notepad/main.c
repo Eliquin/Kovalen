@@ -1605,6 +1605,10 @@ bool command_checked(enum command c)
  * the text), so what an agent did can be said. */
 static void execute(enum command command, const struct kui_msg *m)
 {
+    if (m != NULL && m->source == KUI_SOURCE_AGENT && command_person_only(command)) {
+        set_status("That is for the person only: an agent can't do it.", true);
+        return;                         /* (kui refuses it first; twice safe) */
+    }
     if (!command_enabled(command)) {
         if (command == CMD_PASTE && app.doc.read_only)
             edit_failed(-EROFS);
@@ -2462,6 +2466,18 @@ static void saved(const struct kui_msg *m)
 /* Keys no element took (kui_app_def.keys_msg): in a dialog, a button's
  * first letter presses it and Left/Right move between the buttons; in
  * the find bar, Esc closes it and Alt+C/W/R toggle its options. */
+/* Is m for the dialog open now, from someone allowed to answer it? Each
+ * dialog is a new layer (its generation in its ids), so a message queued
+ * for an older one - its element gone - can't answer this one (an old
+ * "Save" pressing a newer question's Save); and a person-only question
+ * takes no agent's answer, whatever kui let through. */
+static bool dialog_message_ok(const struct kui_msg *m, kui_id expected)
+{
+    if (app.dialog.kind == DIALOG_NONE || m->element != expected)
+        return false;
+    return !(app.dialog.person_only && m->source == KUI_SOURCE_AGENT);
+}
+
 static void on_keys(const struct kui_msg *m)
 {
     kui_ui *ui = app.kui != NULL ? kui_app_ui(app.kui) : NULL;
@@ -2527,8 +2543,11 @@ void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user
         last_input_ms = app_now();
     switch (m->msg) {
     case MSG_CLOSE:
-        /* the window's X (or Alt+F4): as File > Exit; while a question
-         * is open, that question comes first */
+        /* the window's X (or Alt+F4): as File > Exit. A simple dialog (a
+         * notice, Go to line) is closed first, as Windows does; a question
+         * about the person's work stays and comes first (as before kui) */
+        if (app.dialog.kind != DIALOG_NONE && !app.dialog.person_only)
+            dialog_answer(app.dialog.cancel);
         if (app.dialog.kind == DIALOG_NONE)
             request(ACTION_EXIT);
         break;
@@ -2592,15 +2611,16 @@ void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user
     case MSG_REPLACE_ALL:   replace_all(m); break;
     case MSG_DIALOG:
         /* Esc, or the layer's close: the dialog's Cancel */
-        if (app.dialog.kind != DIALOG_NONE && m->what == KUI_WHAT_CLOSE)
+        if (dialog_message_ok(m, ui_dialog_id()) && m->what == KUI_WHAT_CLOSE)
             dialog_answer(app.dialog.cancel);
         break;
     case MSG_DIALOG_BUTTON:
-        if (app.dialog.kind != DIALOG_NONE && m->value >= 0 && m->value < app.dialog.button_count)
+        if (m->value >= 0 && m->value < app.dialog.button_count &&
+            dialog_message_ok(m, ui_dialog_button_id((int)m->value)))
             dialog_answer((int)m->value);
         break;
     case MSG_DIALOG_FIELD:
-        if (app.dialog.kind != DIALOG_PROMPT)
+        if (app.dialog.kind != DIALOG_PROMPT || !dialog_message_ok(m, ui_dialog_field_id()))
             break;
         if (m->value == KUI_EDIT_SUBMIT) {
             dialog_answer(app.dialog.focus);

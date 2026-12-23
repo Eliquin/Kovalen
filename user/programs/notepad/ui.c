@@ -20,8 +20,8 @@
  * element in kui is addition 6 there, a design for the owner first). It
  * takes the keyboard raw (KUI_RAW_KEYS: every key reaches main.c as the
  * platform's event, so the editor's keys are exactly as before), follows
- * the pointer (KUI_TRACK) and hears its size (KUI_TELL_SIZE). view.c
- * paints it; the rectangles view.c marked as damaged go to kui as the
+ * the pointer and both wheels (KUI_TRACK, KUI_SIDEWAYS_WHEEL) and hears
+ * its size (KUI_TELL_SIZE). view.c paints it; the rectangles view.c marked as damaged go to kui as the
  * element's changed parts, so kui asks the painter for those alone -
  * typing a letter repaints one row.
  *
@@ -35,15 +35,24 @@
  * in the meaning tree. An agent reads the text through it: under the
  * editor, a group "Text shown" holds the rows on the screen as texts,
  * with where the caret is and what is selected (the screen's rows, not
- * the whole file: what the person sees, and no more). An agent can move
- * around (the menus' Find, Go to line), search, and change the text only
- * through Notepad's own commands - Replace, Replace all, the Format menu
- * - each one undo step that Ctrl+Z takes back, with a status line saying
- * an agent did it. It can't type into the text (the editor takes the
- * person's keyboard raw), and it can't save, open, close or touch the
- * clipboard: the File menu, Cut/Copy/Paste and every question about the
- * person's unsaved work (save, don't save, reload, replace a file,
- * discard a recovery) are KUI_PERSON_ONLY.
+ * the whole file: what the person sees, and no more). Exactly this an
+ * agent may do (command_person_only says the rest, and main.c refuses an
+ * agent's message for those again, whatever kui let through):
+ * - move and look: Find, Find next/previous, Go to line, Select all,
+ *   Select line, and the find bar's fields and options;
+ * - change the text ONLY with the find bar's Replace and Replace all:
+ *   each one undo step, and the status line says an agent did it;
+ * - change how the window looks: Word wrap, zoom, Status bar. These are
+ *   saved settings, view only - they never change the file's bytes, and
+ *   the person sees them at once.
+ * Everything else is KUI_PERSON_ONLY: the File menu and recent files,
+ * Exit, Cut/Copy/Paste (the clipboard), Undo and Redo (they would take
+ * back the person's own typing until nothing looks unsaved), Delete,
+ * Indent/Unindent, Time/date, the line ending and byte order mark (they
+ * change bytes silently), the typing settings (auto-indent, spaces for
+ * tabs), and every question about the person's unsaved work (save,
+ * don't save, reload, replace a file, discard a recovery). An agent
+ * can't type into the text: the editor takes the person's keyboard raw.
  */
 #include "notepad.h"
 #include "clipboard.h"
@@ -205,20 +214,53 @@ static const struct {
 /* What agents may not press (docs/AI.md 3.1: the person's files and
  * clipboard are the person's): everything in the File menu, and the
  * clipboard's commands. */
-static bool person_only(enum command c)
+bool command_person_only(enum command c)
 {
     switch (c) {
+    /* the person's files, the window and the clipboard */
     case CMD_NEW: case CMD_OPEN: case CMD_SAVE: case CMD_SAVE_AS: case CMD_RELOAD:
     case CMD_EXIT: case CMD_CUT: case CMD_COPY: case CMD_PASTE:
+    /* the person's text: undo and redo would take back (or bring back)
+     * the person's own typing until nothing looks unsaved; the others
+     * change the bytes without the find bar's "an agent replaced" line */
+    case CMD_UNDO: case CMD_REDO: case CMD_DELETE: case CMD_INDENT: case CMD_UNINDENT:
+    case CMD_TIME_DATE: case CMD_EOL_LF: case CMD_EOL_CRLF: case CMD_EOL_CR: case CMD_BOM:
+    /* how the person's typing works (saved settings) */
+    case CMD_AUTO_INDENT: case CMD_SPACES:
         return true;
     default:
         return c >= CMD_RECENT_FIRST && c <= CMD_RECENT_LAST;
     }
 }
 
+/* "N  path" for the File menu; a path too long keeps its end after "…",
+ * cut at the start of a character (never inside one). */
+void recent_label(char *out, size_t size, size_t number, const char *path)
+{
+    if (size == 0)
+        return;
+    char head[24];
+    int h = snprintf(head, sizeof head, "%zu  ", number);
+    size_t head_len = h > 0 ? (size_t)h : 0;
+    size_t length = strlen(path);
+    if (head_len + length < size) {
+        snprintf(out, size, "%s%s", head, path);
+        return;
+    }
+    size_t room = size - 1 - head_len - (sizeof ELLIPSIS - 1);   /* bytes of the end */
+    if (head_len + (sizeof ELLIPSIS - 1) >= size - 1) {
+        snprintf(out, size, "%s", head);
+        return;
+    }
+    const char *tail = path + length - room;
+    while (*tail != '\0' && ((uint8_t)*tail & 0xC0) == 0x80)
+        tail++;                         /* to the next character's start */
+    snprintf(out, size, "%s" ELLIPSIS "%s", head, tail);
+}
+
 static void item(kui_ui *ui, const char *label, const char *shortcut, enum command c)
 {
-    uint32_t flags = (command_enabled(c) ? 0 : KUI_DISABLED) | (person_only(c) ? KUI_PERSON_ONLY : 0);
+    uint32_t flags = (command_enabled(c) ? 0 : KUI_DISABLED) | (command_person_only(c) ? KUI_PERSON_ONLY : 0);
     kui_menu_item(ui, label, .key = kui_key_n("cmd", (uint64_t)c), .msg = MSG_COMMAND,
                   .value = (int32_t)c, .detail = shortcut, .checked = command_checked(c),
                   .flags = flags);
@@ -246,13 +288,8 @@ static void menu(kui_ui *ui)
             if (n > 0)
                 kui_menu_separator(ui);
             for (size_t i = 0; i < n && i < RECENT_MAX; i++) {
-                char label[72];
-                size_t length = strlen(paths[i]);
-                if (length > sizeof label - 8)
-                    snprintf(label, sizeof label, "%zu  ...%s", i + 1,
-                             paths[i] + length - (sizeof label - 11));
-                else
-                    snprintf(label, sizeof label, "%zu  %s", i + 1, paths[i]);
+                char label[RECENT_LABEL_MAX];
+                recent_label(label, sizeof label, i + 1, paths[i]);
                 item(ui, label, NULL, (enum command)(CMD_RECENT_FIRST + (int)i));
             }
             kui_menu_separator(ui);
@@ -329,7 +366,7 @@ static void commands(kui_ui *ui)
         for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
             enum command c = list[i].c;
             uint32_t flags = (command_enabled(c) ? 0 : KUI_DISABLED) |
-                             (person_only(c) ? KUI_PERSON_ONLY : 0);
+                             (command_person_only(c) ? KUI_PERSON_ONLY : 0);
             kui_command(ui, .key = kui_key_n("cmd", (uint64_t)c), .name = list[i].name,
                         .shortcut = KUI_SHORTCUT(list[i].mods, list[i].key), .msg = MSG_COMMAND,
                         .value = (int32_t)c, .flags = flags);
@@ -505,7 +542,8 @@ static void editor(kui_ui *ui)
     kui_row(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW) {
         kui_custom(ui, KUI_KEY("editor"), .width = KUI_GROW, .height = KUI_GROW,
                    .painter = &editor_painter, .msg = MSG_EDITOR, .name = name,
-                   .flags = KUI_FOCUSABLE | KUI_RAW_KEYS | KUI_TRACK | KUI_TELL_SIZE,
+                   .flags = KUI_FOCUSABLE | KUI_RAW_KEYS | KUI_TRACK | KUI_TELL_SIZE |
+                            KUI_SIDEWAYS_WHEEL,
                    .cursor = KUI_CURSOR_TEXT,
                    .changed = app.changed_count > 0 && !app.changed_all ? app.changed : NULL,
                    .changed_count = app.changed_all ? 0 : (uint32_t)app.changed_count);

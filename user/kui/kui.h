@@ -450,8 +450,17 @@ enum kui_button_style {
                                            PgDn, Home, End and Enter, and the
                                            pointer, still work the list.
                                            Music's song table */
+/* (bit 11 is Files' 1.1 flag, on its own branch) */
+#define KUI_SIDEWAYS_WHEEL (1u << 12)   /* 1.1 (TK7): a KUI_TRACK element that
+                                           also hears a sideways wheel
+                                           (KUI_WHAT_WHEEL, .last
+                                           KUI_WHEEL_SIDEWAYS). Without it a
+                                           sideways wheel never reaches the
+                                           element (1.0 programs don't read
+                                           .last). Notepad's text */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x7FFu       /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x17FFu      /* 1.1: every flag kui knows (bit 11:
+                                        Files' branch, merged later)       */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1460,7 +1469,8 @@ kui_id kui_focused(const kui_ui *ui);
 int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
 /* 1.1 (TK7): a sideways wheel (kui_event .button with KUI_EV_WHEEL, and
  * KUI_WHAT_WHEEL's .last): .delta lines, + right. kui's own boxes scroll
- * up and down only and leave it; a KUI_TRACK element gets it. Not a mouse
+ * up and down only and leave it; a KUI_TRACK element gets it only with
+ * KUI_SIDEWAYS_WHEEL. Not a mouse
  * button's number: in 1.0 a wheel's .button meant nothing, and programs
  * that put 1 there (a left button) keep an up-and-down wheel. */
 #define KUI_WHEEL_SIDEWAYS 0x100u
