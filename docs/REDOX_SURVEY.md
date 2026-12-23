@@ -222,6 +222,18 @@ from docs/MUSL.md; "?" was not checked.
 
 ## Owner decisions needed
 
+**The owner's answers (23 December 2026):**
+- GPL programs: yes, as separate apps (`.kapp` in Kovalen-apps), each
+  with its full source published beside it. Kovalen itself stays MIT.
+- Existing open-source games and emulators: may be ported, with the
+  original creators credited in the app (its About box). The "original
+  games" rule is for games we write ourselves. Decompiled games and
+  non-open licences stay out.
+- Rust GUI: the winit backend (with softbuffer) first, then egui.
+- The order of the top picks is agreed.
+- No NetSurf: it can't run modern sites such as YouTube. A modern engine
+  is to be ported instead (choice below, in PLAN.md).
+
 1. **GPL programs as separate apps.** NetSurf (GPL-2.0 only), DOSBox
    (GPL-2.0+), ScummVM (GPL-3.0) and most cookbook games are GPL. PLAN.md
    section 7 says "No GPL code linked into what we ship". In plain words,

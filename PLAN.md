@@ -1124,7 +1124,7 @@ needs. The order:
    software OpenGL...: what each needed from the system). The result is
    a list of what to take, each with its licence checked (section 7);
    their kernel and drivers are a different design, ideas only.
-   **The survey is written (docs/REDOX_SURVEY.md, 23 December 2026).**
+   **The survey is written (docs/REDOX_SURVEY.md, 23 December 2026).** **Owner (23 December 2026):** GPL programs only as separate apps with their full source published; others' open-source games and emulators may be ported, credited to their creators in the app; winit (with softbuffer) first, then egui; the picks' order agreed; no NetSurf - a modern engine instead, one that can run sites such as YouTube.
    Top 3 picks: SDL2 with a Kovalen backend (zlib), a Kovalen backend
    for winit + softbuffer (Apache-2.0 / MIT) to carry egui and iced,
    and NetSurf as the browser (GPL-2.0, so only as a separate app: the
