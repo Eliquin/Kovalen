@@ -66,6 +66,14 @@ kui_id ui_search_id(void)
     return kui_child_id(kui_child_id(side, kui_key("find")), kui_key("search"));
 }
 
+/* The sidebar's item for a view (what a click or an agent presses). */
+kui_id ui_view_id(int view)
+{
+    kui_id body = kui_child_id(root_id(), kui_key("body"));
+    kui_id side = kui_child_id(kui_child_id(body, kui_key("top")), kui_key("side"));
+    return kui_child_id(kui_child_id(side, kui_key("views")), kui_key_n("view", (uint64_t)view));
+}
+
 kui_id ui_bar_id(const char *key)
 {
     kui_id body = kui_child_id(root_id(), kui_key("body"));
@@ -290,7 +298,9 @@ static void sidebar(kui_ui *ui)
                 char tip[48];
                 snprintf(tip, sizeof tip, "%s (Ctrl+%d)", view_names[i], i + 1);
                 kui_nav(ui, view_names[i], KUI_KEY_N("view", (uint64_t)i), .width = KUI_GROW,
-                        .height = KUI_FIXED(NAV_ITEM_H), .msg = MSG_VIEW, .value = i,
+                        /* one message per view: kui sends a nav item's
+                         * value as 1, so the view is in the message */
+                        .height = KUI_FIXED(NAV_ITEM_H), .msg = MSG_VIEW + i,
                         .checked = app.view == (enum view)i,
                         .template_id = nav_template, .image = nav_icon((enum view)i),
                         .image_version = icons_version(),

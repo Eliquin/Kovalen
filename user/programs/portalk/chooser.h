@@ -97,6 +97,7 @@ bool chooser_type_matches(const struct chooser *c, const char *name);
 /* The keys to Save's name box, or else the list: 0, or -ENOENT before
  * the first frame. */
 int  chooser_focus(kui_ui *ui, const struct chooser *c);
+kui_id chooser_place_id(int i);
 void chooser_view(kui_ui *ui, const void *state, void *user);
 void chooser_update(kui_app *app, void *state, const struct kui_msg *m, void *user);
 /* The window's title for a mode ("Open", "Save As", "Choose a Folder"). */
