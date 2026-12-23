@@ -80,7 +80,7 @@ static void prefs_defaults(void)
 {
     prefs = (struct photos_settings){
         .wheel_zooms = true, .wrap = true, .smooth = true, .filmstrip = false,
-        .info_pane = false, .menubar = false, .slideshow_seconds = 4,
+        .info_pane = false, .menubar = true, .slideshow_seconds = 4,
         .slideshow_shuffle = false, .toolbar_hide_ms = 2500, .sort = PHOTO_SORT_NAME,
         .descending = false,
     };
@@ -98,7 +98,7 @@ void settings_load_prefs(void)
     prefs.smooth = settings_get_bool(settings, "view", "smooth", true);
     prefs.filmstrip = settings_get_bool(settings, "view", "filmstrip", false);
     prefs.info_pane = settings_get_bool(settings, "view", "info", false);
-    prefs.menubar = settings_get_bool(settings, "view", "menubar", false);
+    prefs.menubar = settings_get_bool(settings, "view", "menubar", true);
     prefs.toolbar_hide_ms = (int)settings_get_int_in(settings, "view", "toolbar_hide_ms", 2500,
                                                      500, 60000);
     prefs.slideshow_seconds = (int)settings_get_int_in(settings, "slideshow", "seconds", 4, 1,
@@ -1515,11 +1515,8 @@ int photos_scene(int which, bool dark, struct gfx_surface *out)
         open_menu(560, 120);
     if (which == PHOTOS_SCENE_DELETE)
         command_delete();
-    if (which == PHOTOS_SCENE_MENUBAR) {
-        prefs.menubar = true;
-        scene_poke(a, PM_SCENE, KUI_WHAT_PRESS, 0, 0);
+    if (which == PHOTOS_SCENE_MENUBAR)     /* the menu bar is on by default */
         scene_poke(a, PM_MENU_TITLE, KUI_WHAT_PRESS, 1, ui_menu_title_id(2));
-    }
     if (which == PHOTOS_SCENE_SLIDESHOW) {
         scene_poke(a, PM_COMMAND, KUI_WHAT_PRESS, CMD_SLIDESHOW, 0);
         app.toast[0] = '\0';

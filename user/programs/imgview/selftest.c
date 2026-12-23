@@ -1523,10 +1523,10 @@ static bool test_golden(void)
     };
     /* [dark][scene]: the light theme's (row 0), then the dark one's */
     static const uint64_t expected[2][PHOTOS_SCENE_COUNT] = {
-        { 0xff1c87979f1be6f6, 0x9e82abbb730304c7, 0x2b58f319fbd30f51, 0xaed16723fad4f6f0,
-          0x6c0ecd5cda8d5874, 0xe2c6431d4b245c3d, 0xff10c64a20ae30d9 },
-        { 0x0305cfb134690961, 0x89ec4ddb36015860, 0x3f1b84e28d80ad82, 0x8f52c01d2ffb36e4,
-          0x44bc3be82ec528b2, 0xe6f82b26b3d27cd5, 0x72997071beaf4d2b },
+        { 0x46d22759f5a842b9, 0x63e03b23537eee77, 0x04c952ceaa72d487, 0xed5e35032be21c94,
+          0xb522aaea918046c4, 0xe2c6431d4b245c3d, 0xff10c64a20ae30d9 },
+        { 0x170c0fbf544eb66a, 0x05bf19402e969722, 0x57064f64d7114360, 0xe7584d631896cfdb,
+          0x26576a611ca9fd0a, 0xe6f82b26b3d27cd5, 0x72997071beaf4d2b },
     };
     bool ok = true;
     for (int dark = 1; dark >= 0; dark--)

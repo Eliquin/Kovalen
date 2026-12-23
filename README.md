@@ -167,7 +167,7 @@ laptop.
   folder, searched by name and sorted by name, date or size; slideshow
   (F5, with its own controls) and full screen (F11); copy the picture or
   its path, open in Paint, set as desktop background, move to the Trash
-  (asked first); an optional menu bar (File, Edit, View, Go). Built on
+  (asked first); a menu bar (File, Edit, View, Go) that can be hidden. Built on
   Kovalen UI: every button and menu item has a name and keys, it follows
   the light or dark theme and the scale, and an agent may look around
   but never delete or overwrite. Pictures are decoded by two helper
