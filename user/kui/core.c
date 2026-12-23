@@ -434,7 +434,7 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (given == NULL || given->size < sizeof(struct kui_props))
         given = &none;  /* a program built against an older, smaller header */
     n->p = *given;
-    n->p.flags &= KUI_FLAG_MASK;
+    n->p.flags &= KUI_FLAGS_KNOWN;
     if (n->p.width.mode > KUI_SIZE_TOKEN ||
         (n->p.width.mode == KUI_SIZE_TOKEN && n->p.width.value >= KUI_SIZE_COUNT))
         n->p.width = KUI_FIT;
@@ -476,7 +476,7 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->kind != KUI_LIST)
         n->p.flags &= ~KUI_MULTI;
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
-        n->p.flags &= ~KUI_TRACK;       /* only a custom with a message tracks */
+        n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS);  /* only a custom with a message */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -1518,6 +1518,24 @@ static int32_t top_layer(const struct kui_ui *ui)
         if (layer_takes_keys(&ui->nodes[ui->layers[k]]))
             return ui->layers[k];
     return KUI_NONE;
+}
+
+int32_t kui__raw_keys_node(const struct kui_ui *ui)
+{
+    if (!ui->ended || ui->focus == 0)
+        return KUI_NONE;
+    int32_t i = node_of(ui, ui->focus);
+    if (i == KUI_NONE)
+        return KUI_NONE;
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->kind != KUI_CUSTOM || !(n->p.flags & KUI_RAW_KEYS) || !(n->p.flags & KUI_FOCUSABLE) ||
+        (n->p.flags & KUI_DISABLED) || n->p.msg == 0)
+        return KUI_NONE;
+    /* a menu, a dialog or another layer with the keys: kui's, not raw */
+    int32_t top = top_layer(ui);
+    if (top != KUI_NONE && n->in_layer != top)
+        return KUI_NONE;
+    return i;
 }
 
 /* Ask the program to close layer l (KUI_WHAT_CLOSE with its .msg). */

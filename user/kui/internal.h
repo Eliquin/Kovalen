@@ -307,6 +307,8 @@ int  kui__fail(struct kui_ui *ui, int error);
 
 /* core.c, for the other parts */
 int32_t kui__node_of(const struct kui_ui *ui, kui_id id);
+/* The KUI_RAW_KEYS element that has the keyboard now, or KUI_NONE. */
+int32_t kui__raw_keys_node(const struct kui_ui *ui);
 bool kui__post(struct kui_ui *ui, const struct kui_msg *m);
 void kui__changed(struct kui_ui *ui);
 

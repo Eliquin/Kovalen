@@ -4512,6 +4512,114 @@ static void test_changed_parts(void)
     kui_destroy(ui);
 }
 
+/* TK7: raw keys. A focused KUI_RAW_KEYS custom element gets the platform's
+ * key events untouched (Tab included) as KUI_WHAT_RAW_KEY; with a dialog
+ * open, the focus elsewhere, no msg or disabled, kui translates as before. */
+struct raw_state {
+    int raws, presses;
+    uint32_t last_size;
+    char last[8];
+    bool dialog, disabled, no_msg;
+};
+enum { RAW_GRID = 1, RAW_BUTTON, RAW_DIALOG };
+
+static void raw_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)user;
+    const struct raw_state *st = state;
+    static const struct kui_painter pa = { 0 };
+    kui_column(ui, KUI_KEY("col")) {
+        kui_custom(ui, KUI_KEY("grid"), .width = KUI_FIXED(100), .height = KUI_FIXED(50),
+                   .painter = &pa, .msg = st->no_msg ? 0 : RAW_GRID,
+                   .flags = KUI_FOCUSABLE | KUI_RAW_KEYS | (st->disabled ? KUI_DISABLED : 0));
+        kui_button(ui, "Next", KUI_KEY("next"), .msg = RAW_BUTTON);
+    }
+    if (st->dialog) {
+        kui_dialog_open(ui, KUI_P(KUI_KEY("dlg"), .msg = RAW_DIALOG), "Sure?");
+        kui_button(ui, "OK", KUI_KEY("ok"), .msg = RAW_DIALOG);
+        kui_close(ui);
+    }
+}
+
+static void raw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app; (void)user;
+    struct raw_state *st = state;
+    if (m->msg == RAW_GRID && m->what == KUI_WHAT_RAW_KEY) {
+        st->raws++;
+        st->last_size = m->raw_size;
+        memcpy(st->last, m->raw, m->raw_size < sizeof st->last ? m->raw_size : sizeof st->last);
+        /* the test's commands, as keys */
+        const char *k = m->raw;
+        if (k[0] == 'D')
+            st->dialog = true;
+        else if (k[0] == 'X')
+            st->disabled = true;
+        else if (k[0] == 'N')
+            st->no_msg = true;
+    } else if (m->msg == RAW_DIALOG) {
+        st->dialog = false;
+    } else if (m->msg == RAW_BUTTON) {
+        st->presses++;
+        st->disabled = false;
+    }
+}
+
+static void test_raw_keys(void)
+{
+    static struct raw_state st;
+    struct kui_app_def def = { .size = sizeof def, .state = &st, .state_size = sizeof st,
+                               .view = raw_view, .update = raw_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "raw: create");
+    if (app == NULL)
+        return;
+    kui_app_frame(app, 300, 200);
+    kui_ui *ui = kui_app_ui(app);
+    kui_id col = kui_child_id(root_id(), kui_key("col"));
+    kui_id grid = kui_child_id(col, kui_key("grid"));
+    kui_id next = kui_child_id(col, kui_key("next"));
+    /* not focused yet: kui's */
+    CHECK(!kui_app_raw_key(app, "abc", 3), "raw: no focus, not taken");
+    CHECK(kui_act(ui, grid, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "raw: focus the grid");
+    kui_app_frame(app, 300, 200);
+    CHECK(kui_app_raw_key(app, "tab\t", 4) && st.raws == 1 && st.last_size == 4 &&
+          memcmp(st.last, "tab\t", 4) == 0, "raw: the bytes reach update");
+    CHECK(!kui_app_raw_key(app, NULL, 4) && !kui_app_raw_key(app, "x", 0), "raw: nothing");
+    /* a Tab through kui is not taken raw, and still moves the focus */
+    struct kui_event tab = { .size = sizeof tab, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_TAB };
+    kui_app_event(app, &tab);
+    kui_app_frame(app, 300, 200);
+    CHECK(!kui_app_raw_key(app, "a", 1) && st.raws == 1, "raw: the focus moved on");
+    CHECK(kui_act(ui, grid, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "raw: back to the grid");
+    kui_app_frame(app, 300, 200);
+    /* a dialog has the keys */
+    CHECK(kui_app_raw_key(app, "D", 1) && st.raws == 2, "raw: opens the dialog");
+    kui_app_frame(app, 300, 200);
+    CHECK(st.dialog && !kui_app_raw_key(app, "a", 1) && st.raws == 2, "raw: a dialog's");
+    kui_id ok = kui_child_id(kui_child_id(root_id(), kui_key("dlg")), kui_key("ok"));
+    CHECK(kui_act(ui, ok, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "raw: OK");
+    kui_app_event(app, &(struct kui_event){ .size = sizeof(struct kui_event) });  /* take it */
+    kui_app_frame(app, 300, 200);
+    CHECK(!st.dialog, "raw: the dialog closed");
+    CHECK(kui_act(ui, grid, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "raw: focus again");
+    kui_app_frame(app, 300, 200);
+    CHECK(kui_app_raw_key(app, "b", 1) && st.raws == 3, "raw: after the dialog");
+    /* disabled, or without a message: not raw */
+    CHECK(kui_app_raw_key(app, "X", 1) && st.raws == 4, "raw: disable it");
+    kui_app_frame(app, 300, 200);
+    CHECK(st.disabled && !kui_app_raw_key(app, "c", 1) && st.raws == 4, "raw: disabled");
+    CHECK(kui_act(ui, next, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "raw: enable it");
+    kui_app_event(app, &(struct kui_event){ .size = sizeof(struct kui_event) });
+    kui_app_frame(app, 300, 200);
+    CHECK(kui_act(ui, grid, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "raw: focus once more");
+    kui_app_frame(app, 300, 200);
+    CHECK(kui_app_raw_key(app, "N", 1) && st.raws == 5, "raw: take its msg");
+    kui_app_frame(app, 300, 200);
+    CHECK(st.no_msg && !kui_app_raw_key(app, "c", 1) && st.raws == 5, "raw: no msg");
+    kui_app_destroy(app);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -4566,6 +4674,7 @@ int main(int argc, char **argv)
     test_follow(&dark, &light);
     test_system_prefs();
     test_changed_parts();
+    test_raw_keys();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

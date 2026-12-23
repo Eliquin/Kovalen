@@ -218,6 +218,12 @@ static bool modifier_event(struct runner *r, const struct input_event *in)
 
 static void key_event(struct runner *r, const struct input_event *in)
 {
+    /* 1.1: an element that takes the keyboard raw (a terminal) gets the
+     * event untouched, releases and modifiers included */
+    if (kui_app_raw_key(r->app, in, sizeof *in)) {
+        r->alt_alone = false;
+        return;
+    }
     if (modifier_event(r, in))
         return;
     if (in->action == KEY_ACTION_RELEASE)

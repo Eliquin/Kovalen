@@ -820,7 +820,13 @@ pixels from its top-left; at most `KUI_CHANGED_MAX` a frame): when
 nothing but its painter's version changed, kui damages only those parts
 and calls the painter with each as the clip, so a line of output
 redraws one row, not the whole text area. A program-only pointer, like
-`painter`: not in layout files. Still
+`painter`: not in layout files. And a focusable custom element can take
+the keyboard raw (`KUI_RAW_KEYS`, the owner's choice, 23 December 2026):
+while it has the keys and no menu or dialog does, kui_run hands every
+platform key event to update untouched (`KUI_WHAT_RAW_KEY`,
+`kui_msg.raw`; `kui_app_raw_key` for a self-test) - no Tab focus moves,
+access keys, shortcuts or undo; the program offers its own keys out.
+Only the person's keys: agents still act through kui_act. Still
 to come: 2 (several windows), 4 (drag and drop), 6 (the document
 element, the owner's design first) and 7's opening animation.
 

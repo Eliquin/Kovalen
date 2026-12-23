@@ -380,6 +380,22 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
     return r;
 }
 
+bool kui_app_raw_key(kui_app *app, const void *event, size_t size)
+{
+    if (app == NULL || event == NULL || size == 0 || size > UINT32_MAX || app->done ||
+        app->in_update)
+        return false;
+    int32_t i = kui__raw_keys_node(app->ui);
+    if (i == KUI_NONE)
+        return false;
+    const struct kui_node *n = &app->ui->nodes[i];
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_RAW_KEY, .raw = event,
+                         .raw_size = (uint32_t)size };
+    run_update(app, &m);
+    return true;
+}
+
 bool kui_app_deliver(kui_app *app, const struct kui_msg *m)
 {
     if (app == NULL || m == NULL || m->size < sizeof *m || app->done || app->in_update)

@@ -414,7 +414,22 @@ enum kui_button_style {
                                            payment, a setting that widens what
                                            agents may do); the meaning tree
                                            says for=person                   */
-#define KUI_FLAG_MASK  0x7Fu
+#define KUI_RAW_KEYS   (1u << 7)        /* 1.1 (TK7): a focusable custom element
+                                           with a .msg takes the keyboard raw.
+                                           While it has the keys and no menu,
+                                           dialog or other layer does, every
+                                           key event reaches update as the
+                                           platform delivered it (on Kovalen a
+                                           struct input_event; KUI_WHAT_RAW_KEY,
+                                           kui_msg.raw): no focus moves with
+                                           Tab, no access keys, no shortcuts,
+                                           no undo. For a terminal; the program
+                                           offers its own keys to get out (a
+                                           tab switch, a menu key). Only the
+                                           person's keys: agents act through
+                                           kui_act, never through this */
+#define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
+#define KUI_FLAGS_KNOWN 0xFFu        /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1179,6 +1194,9 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 #define KUI_WHAT_TRAY      23
 #define KUI_WHAT_TRAY_MENU 24
 #define KUI_WHAT_SUMMON    25
+/* 1.1 (TK7): a KUI_RAW_KEYS element's key event: kui_msg.raw and
+ * .raw_size, valid only during that update (kui_app_raw_key) */
+#define KUI_WHAT_RAW_KEY   26
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1225,6 +1243,10 @@ struct kui_msg {
                                            element; KUI_WHAT_MENU: in the
                                            window; else 0                     */
     int64_t  last;                      /* KUI_WHAT_RANGE...: the range's end  */
+    /* 1.1 (TK7) */
+    const void *raw;                    /* KUI_WHAT_RAW_KEY: the platform's
+                                           event, during the update only     */
+    uint32_t raw_size;
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
 bool kui_message(kui_ui *ui, struct kui_msg *out);
@@ -1671,6 +1693,13 @@ void     kui_app_close(kui_app *app);
  * answer): to update now, unless the app is done or inside update
  * (false: not delivered). */
 bool     kui_app_deliver(kui_app *app, const struct kui_msg *m);
+/* 1.1 (TK7): a platform key event (on Kovalen a struct input_event, any
+ * action, modifiers included), before kui translates it. When a
+ * KUI_RAW_KEYS element has the keyboard it goes to update untouched
+ * (KUI_WHAT_RAW_KEY with the element's msg, source PERSON) and true is
+ * returned: give kui nothing more for it. Else false: translate it into
+ * kui_events as usual. kui_run calls it for every key; a self-test may. */
+bool     kui_app_raw_key(kui_app *app, const void *event, size_t size);
 /* Quitting (kui_quit or closed): true and its code. */
 bool     kui_app_done(const kui_app *app, int *code);
 /* Called (from any thread) when kui_post queued a message, so a sleeping
