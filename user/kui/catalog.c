@@ -24,7 +24,7 @@
 
 #define ALIGNS "start center end"
 #define MARKS  "none check dot chevron-down chevron-right cross ring arc chevron-up " \
-               "search eye grip chevron-left calendar halo"
+               "search eye grip chevron-left calendar halo plus"
 #define FONTS  "caption body strong subtitle title display mono"
 #define STATES "hot pressed focused disabled checked warning danger over empty away " \
                "today outside marked weekend"

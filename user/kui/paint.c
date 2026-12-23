@@ -540,6 +540,10 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 4.0f * k, cx + 4.0f * k, cy - 4.0f * k, line,
                              v->color);
         break;
+    case KUI_MARK_PLUS:                 /* Terminal's "+": 12 points, 1.6 thick */
+        gfx_draw_line_smooth(s, cx - 6.0f * k, cy, cx + 6.0f * k, cy, 1.6f * k, v->color);
+        gfx_draw_line_smooth(s, cx, cy - 6.0f * k, cx, cy + 6.0f * k, 1.6f * k, v->color);
+        break;
     default:
         break;
     }

@@ -451,6 +451,7 @@ enum kui_mark {
     KUI_MARK_CALENDAR,                  /* a page of a calendar (a date picker) */
     KUI_MARK_HALO,                      /* a 2-point ring, as big as fits (a
                                            chosen swatch)                     */
+    KUI_MARK_PLUS,                      /* 1.1 (TK7): a + (a new tab)         */
     KUI_MARK_COUNT
 };
 
