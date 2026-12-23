@@ -799,7 +799,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Paint | 9,800 | nothing new beyond its title: the canvas is a custom element with `track`, in a scroll; the file chooser it already uses |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys |
 | Kondensar | 1,400 | its title |
-| The desktop's dialogs | - | its text fields (run box, rename) are look_edit today; the desktop draws into its own surfaces, which kui already can (a `kui_ui` painted into any surface, without `kui_run`) |
+| The desktop's dialogs | - | moved (23 December 2026): each dialog a headless kui app painted into the window's own surface (dialogs.c); the rename field on the wallpaper is still look_edit (K568) |
 
 **Built in 1.1 (23 December 2026, TK7):** additions 1, 3, 5, 7's
 bringing to the front and 8, plus the summon message. They are

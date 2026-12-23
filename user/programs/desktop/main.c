@@ -31,6 +31,7 @@
  *     program can't fill our handle table.
  */
 #include "desktop.h"
+#include "golden.h"
 #include "desktop_prefs.h"
 #include "startup.h"
 #include "lib/time.h"
@@ -357,6 +358,7 @@ void system_choices_refresh(bool file_changed)
     desktop.choices = next;
     /* the desktop's own readers: the panel's date, the calendar */
     calendar_choices_changed();
+    dialogs_choices_changed();          /* the open dialogs' theme */
     damage_all();
     struct wm_ev_settings m = { { WM_EV_SETTINGS, 0 }, next };
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1198,6 +1200,16 @@ int main(int argc, char **argv)
             /* One part: a drop on the Trash and the rename box, the
              * icons' places, or the copy queue. */
             return icons_selftest(argv[2]);
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc >= 3 &&
+                   strcmp(argv[2], "dialogs") == 0) {
+            /* The desktop's own dialogs without a screen: their pictures
+             * (and, with --golden-out DIR, saved there). */
+            for (int k = 3; k < argc; k++)
+                if (!golden_option(argc, argv, &k)) {
+                    printf("usage: desktop --selftest dialogs [--golden-out DIR]\n");
+                    return 2;
+                }
+            return dialogs_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -1216,6 +1228,8 @@ int main(int argc, char **argv)
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
                    "       desktop --selftest [trash-rename | places | jobs]\n"
+                   "       desktop --selftest dialogs [--golden-out DIR]\n"
+                   "                         the desktop's dialogs and their pictures\n"
                    "                         check the desktop icons' rules in /tmp (or only\n"
                    "                         a drop on the Trash and the rename box, the\n"
                    "                         icons' places, or the copy queue)\n"
@@ -1264,6 +1278,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = icons_tick();
+        if (t < timeout)
+            timeout = t;
+        t = dialogs_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

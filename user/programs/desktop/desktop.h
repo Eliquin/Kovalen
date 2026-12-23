@@ -94,7 +94,6 @@
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
 
 /* Shown in About Kovalen (the kernel says the same at boot). */
-#define DESKTOP_VERSION     "0.1-dev (stage 8)"
 
 /* ----------------------------------------------------------- colours -- */
 
@@ -168,8 +167,15 @@ void stack_rename(int stack, const char *name);
 /* Start app `index` (with an extra argument, e.g. a file, or NULL).
  * Shows a message if it can't. */
 void app_launch(int index, const char *argument);
-/* Start any program by name with arguments (the Run box). 0 or error. */
+/* Start any program by name with arguments (the Run box): words apart by
+ * blanks, a word in double quotes keeps its blanks. 0 or error: -EINVAL
+ * a quote not closed, -ENOENT no program name, -E2BIG more than PROGRAM_WORDS_MAX
+ * words, -ENAMETOOLONG longer than TEXT_MAX, or the start's. */
+#define PROGRAM_WORDS_MAX 8
 int  program_launch(const char *command_line);
+/* Split `line` in place into argv (PROGRAM_WORDS_MAX entries) by those
+ * rules: 0 and *argc, or -EINVAL / -ENOENT / -E2BIG. */
+int  command_split(char *line, const char **argv, size_t *argc);
 /* The same with the arguments apart (argv[0] is the program's name): file
  * names with spaces. 0 or error. */
 int  program_launch_argv(const char *program, const char *const *argv, size_t argc);
@@ -456,6 +462,8 @@ int      icons_selftest(const char *only);
  * too): a line saying what failed, and where. */
 void     selftest_result(bool ok, const char *file, int line, const char *condition,
                          const char *format, ...) __attribute__((format(printf, 5, 6)));
+/* How many checks have failed so far. */
+int      selftest_failures(void);
 #define SELFTEST_CHECK(condition, ...) \
     selftest_result((condition), __FILE__, __LINE__, #condition, __VA_ARGS__)
 /* The parts in selftest.c, in folder `root`: the grid's places (places.c)
@@ -939,6 +947,15 @@ struct text_box {
     size_t cursor;                      /* byte offset                     */
 };
 void text_box_clear(struct text_box *t);
+/* `desktop --selftest dialogs` (dialogs.c): the dialogs' checks and
+ * pictures; the number that failed. */
+int dialogs_selftest(void);
+/* The dialogs' time (dialogs.c): the caret, the keys lost. The ms until
+ * it wants to be called again. */
+uint64_t dialogs_tick(void);
+/* The person's choices changed (desktop.choices): the open dialogs take
+ * the new theme, accent and text (their size stays until reopened). */
+void dialogs_choices_changed(void);
 /* Edit with a key press. True if the text or cursor changed. Ctrl+V
  * pastes the clipboard's first line, Ctrl+C copies the whole text,
  * Ctrl+X cuts it (the box has no selection). */

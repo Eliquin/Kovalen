@@ -1487,6 +1487,11 @@ void icons_align(void)
 
 static int checks, failures;
 
+int selftest_failures(void)
+{
+    return failures;
+}
+
 void selftest_result(bool ok, const char *file, int line, const char *condition,
                      const char *format, ...)
 {

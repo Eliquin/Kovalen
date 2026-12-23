@@ -120,6 +120,22 @@ static struct process *start(const char *program, const char *mode)
     return p;
 }
 
+/*
+ * The desktop's own dialogs (dialogs.c; TK7): `desktop --selftest
+ * dialogs` checks them without a screen and draws each one's reference
+ * picture (saved to the host disk when it is there, golden.h).
+ */
+KTEST(desktop_dialogs_pass_their_selftest)
+{
+    const char *with_disk[] = { "desktop", "--selftest", "dialogs", "--golden-out",
+                                "/disk/Kovalen Golden" };
+    const char *plain[] = { "desktop", "--selftest", "dialogs" };
+    bool disk = vfs_mounted_at("/disk") != NULL;
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn("desktop", disk ? with_disk : plain, disk ? 5 : 3, NULL, &p), 0);
+    KCHECK_EQ(finish(p, 60000), 0);
+}
+
 KTEST(desktop_icons_selftest_passes)
 {
     struct process *p = start("desktop", "--selftest");
