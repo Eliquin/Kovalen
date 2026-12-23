@@ -55,7 +55,12 @@ KTEST(kondensar_app_is_installed)
 
 KTEST(kondensar_app_selftest_passes)
 {
-    KCHECK_EQ(RUN("kondensar-app", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("kondensar-app", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("kondensar-app", "--selftest"), 0);
     KCHECK(!tmp_has_prefix("kondensar-app-selftest-"));
 }
 

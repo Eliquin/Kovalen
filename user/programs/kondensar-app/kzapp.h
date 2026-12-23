@@ -80,6 +80,7 @@ struct start_args {
     char (*sources)[FILE_PATH_MAX];         /* START_COMPRESS (malloc)     */
     size_t source_count;
     char   list_file[FILE_PATH_MAX];        /* --compress-list: its FILE   */
+    char   golden_out[FILE_PATH_MAX];       /* --selftest --golden-out DIR  */
 };
 
 /* Read the command line (argv[0] is the program). Relative paths are
@@ -309,7 +310,13 @@ const char *phase_text(enum kz_phase phase);
 
 /* ========================================================= selftest.c */
 
-int kzapp_selftest(void);
+int kzapp_selftest(const char *golden_out);
+/* The golden scenes (TK7: the pictures the move to kui must keep), drawn
+ * headless by main.c's own code into `s`: 0 the window with no archive,
+ * 1 the archive at `archive` open with its first folder expanded and its
+ * second row chosen, 2 the same under a message sheet. 0, or -1 (the
+ * archive didn't open). */
+int kzapp_scene(int which, struct gfx_surface *s, const char *archive);
 
 /* ================================================== ui.c and main.c */
 
@@ -435,6 +442,8 @@ struct hit ui_hit(int32_t x, int32_t y);
 struct gfx_rect ui_level_rect(void);
 /* Draw everything and present it. */
 void ui_draw(void);
+/* What ui_draw shows, into any surface (the golden scenes). */
+void ui_paint(struct gfx_surface *s);
 /* Lines the sheet's list shows (DRY_RUN) / sources (CREATE). */
 long ui_sheet_list_rows(void);
 

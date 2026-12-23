@@ -762,7 +762,12 @@ void ui_draw(void)
 {
     if (app.window == NULL || !app.visible)
         return;
-    struct gfx_surface *s = wm_window_surface(app.window);
+    ui_paint(wm_window_surface(app.window));
+    wm_window_present(app.window, NULL, 0);
+}
+
+void ui_paint(struct gfx_surface *s)
+{
     struct layout l;
     layout_compute(&l, s->width, s->height);
     gfx_clear(s, LOOK_WINDOW);
@@ -772,5 +777,4 @@ void ui_draw(void)
     draw_status(s, &l);
     if (app.sheet.kind != SHEET_NONE)
         draw_sheet(s);
-    wm_window_present(app.window, NULL, 0);
 }

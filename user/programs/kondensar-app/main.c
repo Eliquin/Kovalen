@@ -735,9 +735,13 @@ static void run_tool(enum tool t)
 
 /* -------------------------------------------------------- the list -- */
 
+/* The surface a golden scene draws into (kzapp_scene): the window's
+ * size when there is no window. */
+static const struct gfx_surface *scene_surface;
+
 static struct layout current_layout(void)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
+    const struct gfx_surface *s = app.window != NULL ? wm_window_surface(app.window) : scene_surface;
     struct layout l;
     layout_compute(&l, s->width, s->height);
     return l;
@@ -1237,6 +1241,41 @@ static int run(struct start_args *args)
     return 0;
 }
 
+/* ------------------------------------------------------ golden scenes -- */
+
+/* The window in fixed states, drawn by the same code the window uses
+ * (ui_paint) without opening one. Whatever the scenes changed is put
+ * back as a fresh start, so the scenes can run in any order. */
+int kzapp_scene(int which, struct gfx_surface *s, const char *archive)
+{
+    close_archive();
+    memset(&app.sheet, 0, sizeof app.sheet);
+    app.status[0] = '\0';
+    app.focused = app.visible = true;
+    app.hover.kind = app.pressed.kind = HIT_NONE;
+    app.top = 0;
+    scene_surface = s;
+    int result = 0;
+    if (which >= 1) {
+        kz_archive *a = NULL;
+        struct kz_result r;
+        if (kz_open(archive, NULL, &a, &r) != KZ_OK) {
+            result = -1;
+        } else {
+            install_archive(a, archive);
+            toggle_folder(0, 1);        /* the first folder, open */
+            move_focus(1, 0);           /* the second row, chosen */
+        }
+    }
+    if (which == 2 && result == 0)
+        message(FOR_NOTHING, "Extracted", "3 files were extracted to /home/ana/Downloads.");
+    ui_paint(s);
+    close_archive();
+    memset(&app.sheet, 0, sizeof app.sheet);
+    scene_surface = NULL;
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     char cwd[FILE_PATH_MAX], why[200] = "";
@@ -1249,11 +1288,11 @@ int main(int argc, char **argv)
                "usage: kondensar-app [ARCHIVE]\n"
                "       kondensar-app --extract-here ARCHIVE | --extract-to ARCHIVE\n"
                "       kondensar-app --compress PATH... | --compress-list FILE\n"
-               "       kondensar-app --selftest\n", why);
+               "       kondensar-app --selftest [--golden-out FOLDER]\n", why);
         return code;
     }
     if (args.mode == START_SELFTEST)
-        return kzapp_selftest();
+        return kzapp_selftest(args.golden_out[0] != '\0' ? args.golden_out : NULL);
     if (args.list_file[0] != '\0') {
         int err = args_read_list(&args, args.list_file, cwd);
         /* Files' own list (/tmp/kondensar-list-*): read once, then gone.

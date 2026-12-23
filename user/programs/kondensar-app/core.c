@@ -262,6 +262,14 @@ int args_parse(int argc, const char *const *argv, const char *cwd, struct start_
         out->mode = START_SELFTEST;
         return 0;
     }
+    if (strcmp(first, "--selftest") == 0 && argc == 4 && strcmp(argv[2], "--golden-out") == 0) {
+        if (!path_absolute(cwd, argv[3], out->golden_out, sizeof out->golden_out)) {
+            snprintf(why, why_size, "%s: not a valid path", argv[3]);
+            return EXIT_USAGE;
+        }
+        out->mode = START_SELFTEST;
+        return 0;
+    }
     if (strcmp(first, "--extract-here") == 0 || strcmp(first, "--extract-to") == 0) {
         if (argc != 3 || argv[2][0] == '\0') {
             snprintf(why, why_size, "%s takes one archive", first);

@@ -15,6 +15,8 @@
  * Every check prints what failed; what was made is always removed.
  */
 #include "kzapp.h"
+#include "golden.h"
+#include "gfx/system.h"            /* gfx_surface_alloc */
 
 static int checks, failures;
 
@@ -170,7 +172,10 @@ static void test_args(void)
     CHECK(PARSE(&a, "--extract-to", "a.zip", "b.zip") == EXIT_USAGE, "one archive");
     CHECK(PARSE(&a, "--no-such-option") == EXIT_USAGE, "unknown option");
     CHECK(PARSE(&a, "a.zip", "b.zip") == EXIT_USAGE, "two archives");
-    CHECK(PARSE(&a, "--selftest", "more") == EXIT_USAGE, "selftest takes nothing");
+    CHECK(PARSE(&a, "--selftest", "more") == EXIT_USAGE, "selftest takes nothing else");
+    CHECK(PARSE(&a, "--selftest", "--golden-out", "pics") == 0 && a.mode == START_SELFTEST &&
+          strcmp(a.golden_out, "/home/ana/pics") == 0, "selftest with pictures: %s", a.golden_out);
+    CHECK(PARSE(&a, "--selftest", "--golden-out") == EXIT_USAGE, "pictures need a folder");
     CHECK(PARSE(&a, "--extract-here", "") == EXIT_USAGE, "an empty path");
 }
 
@@ -669,8 +674,89 @@ static void test_jobs(void)
 
 /* ------------------------------------------------------------------ all -- */
 
-int kzapp_selftest(void)
+/* ---------------------------------------------------- golden pictures -- */
+
+/* The window in three fixed states, drawn headless by main.c's own code
+ * and hashed (golden.h): the pictures Kondensar must keep when it moves
+ * to kui (TK7). A changed hash is printed with the new number; the
+ * picture is looked at (--golden-out) before the number here changes. */
+#define GOLDEN_KZ_EMPTY   0xf759119036dd41f8ull
+#define GOLDEN_KZ_ARCHIVE 0x7cf052d8df8a27cfull
+#define GOLDEN_KZ_SHEET   0x1576aeeaccde15abull
+
+/* One ustar header (POSIX.1-1988): name, mode, size and mtime in octal,
+ * the checksum over the header with its own field as spaces. */
+static void tar_header(unsigned char h[512], const char *name, char type, size_t size)
 {
+    memset(h, 0, 512);
+    strlcpy((char *)h, name, 100);
+    snprintf((char *)h + 100, 8, "%07o", type == '5' ? 0755 : 0644);
+    snprintf((char *)h + 108, 8, "%07o", 1000);
+    snprintf((char *)h + 116, 8, "%07o", 1000);
+    snprintf((char *)h + 124, 12, "%011lo", (unsigned long)size);
+    snprintf((char *)h + 136, 12, "%011lo", 1765000000ul);     /* 6 December 2025 */
+    h[156] = (unsigned char)type;
+    memcpy(h + 257, "ustar", 6);
+    memcpy(h + 263, "00", 2);
+    memset(h + 148, ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++)
+        sum += h[i];
+    snprintf((char *)h + 148, 8, "%06o", sum);
+    h[155] = ' ';
+}
+
+/* A small tar made byte by byte, so its dates never change: a folder
+ * with two files, and two files beside it. */
+static bool write_scene_tar(const char *path)
+{
+    static const struct { const char *name; char type; size_t size; } entries[] = {
+        { "docs/", '5', 0 }, { "docs/readme.txt", '0', 1300 }, { "docs/notes.md", '0', 72 },
+        { "photo.bmp", '0', 24000 }, { "build.sh", '0', 210 },
+    };
+    size_t total = 1024;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++)
+        total += 512 + (entries[i].size + 511) / 512 * 512;
+    unsigned char *tar = calloc(1, total);
+    if (tar == NULL)
+        return false;
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++) {
+        tar_header(tar + at, entries[i].name, entries[i].type, entries[i].size);
+        at += 512;
+        for (size_t k = 0; k < entries[i].size; k++)
+            tar[at + k] = (unsigned char)('a' + (k * 7 + i) % 26);
+        at += (entries[i].size + 511) / 512 * 512;
+    }
+    bool ok = write_file(path, tar, total);
+    free(tar);
+    return ok;
+}
+
+static void test_pictures(void)
+{
+    const char *tar = at("scene.tar");
+    CHECK(write_scene_tar(tar), "the scenes' archive");
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, 820, 540) < 0) {
+        CHECK(false, "no memory for the pictures");
+        return;
+    }
+    static const struct { const char *name; uint64_t expected; } scenes[] = {
+        { "empty", GOLDEN_KZ_EMPTY }, { "archive", GOLDEN_KZ_ARCHIVE }, { "sheet", GOLDEN_KZ_SHEET },
+    };
+    for (int i = 0; i < 3; i++) {
+        CHECK(kzapp_scene(i, &s, tar) == 0, "scene %s", scenes[i].name);
+        CHECK(golden_check("kondensar", scenes[i].name, &s, scenes[i].expected) == 0,
+              "the picture %s", scenes[i].name);
+    }
+    gfx_surface_free(&s);
+}
+
+int kzapp_selftest(const char *golden_out)
+{
+    if (golden_out != NULL)
+        golden_set_output(golden_out);
     snprintf(root, sizeof root, "/tmp/kondensar-app-selftest-%ld", (long)getpid());
     remove_tree(root);
     CHECK(dir_create(root) == 0, "make %s", root);
@@ -681,6 +767,7 @@ int kzapp_selftest(void)
     if (exists(root)) {
         test_list_file();
         test_jobs();
+        test_pictures();
     }
     remove_tree(root);
     CHECK(!exists(root), "clean-up");
