@@ -1087,7 +1087,11 @@ of these. Nothing is built until the owner chooses.
 | General shared libraries later (C#, Rust, others) | no | yes: this is the general mechanism | no: kui only (others would each need their own) |
 | Risk | none new | a loader is a classic attack target; the most work | narrow, but special-purpose |
 
-**Recommendation: A now, B later.** Keep kui static at 1.0: the API is
+**The owner's choice (23 December 2026): A.** kui stays static at 1.0.
+A shared library (B) is its own later step, when a second shared library
+is wanted too.
+
+**Recommendation (as written for the choice): A now, B later.** Keep kui static at 1.0: the API is
 already frozen-safe for that (every struct has a `size`, additions only),
 apps stay self-contained, and no new kernel surface comes in just
 before the Legion checks. Build B as its own step when a second shared
@@ -1101,6 +1105,9 @@ security review; C is smaller but solves only kui.
    TK8, a shared system library from API 1.0. (22 December 2026: the
    shared library is its own step, TK8d, because Kovalen has no loader
    for shared libraries yet; its design goes to the owner first.)
+   (23 December 2026, TK8d: static at 1.0; a user-space loader later,
+   as its own step, when a second shared library is wanted - section
+   11a.)
 3. **Light theme**: yes, in TK2, next to the dark one.
 4. **Order**: the toolkit before the Rust step.
 
