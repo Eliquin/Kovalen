@@ -159,7 +159,7 @@ const char *command_label(enum command c)
         [CMD_INVERT_SELECTION] = "Invert selection",
         [CMD_EXTRACT_HERE] = "Extract here", [CMD_EXTRACT_TO] = "Extract to...",
         [CMD_INSTALL_APP] = "Install",
-        [CMD_COMPRESS] = "Compress...",
+        [CMD_COMPRESS] = "Compress...", [CMD_UNDO] = "Undo",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";
 }
@@ -1058,7 +1058,7 @@ static void commands(kui_ui *ui)
         CMD_NEW_FOLDER, CMD_NEW_FILE, CMD_PASTE, CMD_REFRESH, CMD_SELECT_ALL,
         CMD_INVERT_SELECTION, CMD_COPY, CMD_CUT, CMD_RENAME, CMD_STAR, CMD_TRASH,
         CMD_DELETE, CMD_RESTORE, CMD_EMPTY_TRASH, CMD_OPEN, CMD_PROPERTIES, CMD_TERMINAL,
-        CMD_COPY_PATH,
+        CMD_COPY_PATH, CMD_UNDO,
     };
     for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
         enum command c = list[i];

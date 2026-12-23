@@ -1846,6 +1846,50 @@ static void test_window_scene(void)
 
 /* On a real folder: an agent makes a folder; the person renames and
  * deletes for good, past the question an agent can't answer. */
+/* command.c's runner (command.h can't be included next to files.h: the
+ * two share the tag name "command"). */
+int command_run_capture(const char *const *argv, size_t argc, char *output, size_t size);
+
+/* `files --json`: what an agent reads instead of the window. Run as a
+ * program (as an agent would), its output captured: the folder's items
+ * with hostile names escaped, a missing folder said, wrong calls refused. */
+static void test_json(void)
+{
+    bool made = dir_create(at("json")) == 0 && dir_create(at("json/sub")) == 0 &&
+                write_file(at("json/plain.txt"), "hello", 5) == 0;
+    CHECK(made, "make the JSON folder");
+    if (!made)
+        return;
+    /* A name with a quote, a backslash and a tab (ramfs takes them; the
+     * window refuses to make such names, a disk can still hold them). */
+    bool odd = write_file(at("json/q\"\\\t.txt"), "x", 1) == 0;
+    static char out[16384];
+    const char *argv[] = { "files", "--json", at("json") };
+    int code = command_run_capture(argv, 3, out, sizeof out);
+    CHECK(code == 0, "files --json exits 0: %d (%s)", code, out);
+    CHECK(strstr(out, "\"command\":\"files\"") != NULL && strstr(out, "\"ok\":true") != NULL,
+          "it is the command contract's JSON: %s", out);
+    CHECK(strstr(out, "{\"name\":\"plain.txt\",\"kind\":\"text\"") != NULL &&
+          strstr(out, "\"size\":5") != NULL, "a file with its kind and size: %s", out);
+    CHECK(strstr(out, "{\"name\":\"sub\",\"kind\":\"folder\"") != NULL,
+          "a folder: %s", out);
+    CHECK(strstr(out, "\"folders\":1,\"files\":") != NULL && strstr(out, "\"truncated\":false"),
+          "the counts: %s", out);
+    if (odd)
+        CHECK(strstr(out, "\"name\":\"q\\\"\\\\\\t.txt\"") != NULL,
+              "a hostile name comes escaped: %s", out);
+    const char *missing[] = { "files", "--json", at("json/not-there") };
+    code = command_run_capture(missing, 3, out, sizeof out);
+    CHECK(code == 1 && strstr(out, "\"ok\":false") != NULL && strstr(out, "\"errno\":2"),
+          "a missing folder is said: %d %s", code, out);
+    const char *two[] = { "files", "--json", "/", "/tmp" };
+    code = command_run_capture(two, 4, out, sizeof out);
+    CHECK(code == 2, "two folders are a wrong call: %d %s", code, out);
+    const char *help[] = { "files", "--help" };
+    code = command_run_capture(help, 2, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "files --json [FOLDER]") != NULL, "--help: %d %s", code, out);
+}
+
 static void test_window_files(void)
 {
     bool made = dir_create(at("win")) == 0 && write_file(at("win/a.txt"), "a", 1) == 0 &&
@@ -1853,11 +1897,19 @@ static void test_window_files(void)
     CHECK(made, "make the window's folder");
     if (!made)
         return;
+    /* A Trash of its own: whoever runs the test may have no home, and a
+     * person's Trash is left alone. */
+    bool trash = (dir_create(at("win-trash")) == 0 || exists(at("win-trash"))) &&
+                 trash_prepare(at("win-trash")) == 0;
+    CHECK(trash, "make the window's Trash");
+    files_use_trash(at("win-trash"));
     kui_app *a = NULL;
     int r = files_headless_open(at("win"), &a);
     CHECK(r == 0, "open the window on %s: %s", at("win"), error_name(r));
-    if (r < 0)
+    if (r < 0) {
+        files_use_trash(NULL);
         return;
+    }
     kui_ui *ui = kui_app_ui(a);
     STEP_UNTIL(a, !load_pending() && app.list.count == 2);
     CHECK(strcmp(app.list.path, at("win")) == 0 && app.list.count == 2,
@@ -1911,16 +1963,85 @@ static void test_window_files(void)
     CHECK(r == -EACCES && !dialog_open() && exists(at("win/c.txt")),
           "an agent's Delete for good is refused: %s", error_name(r));
 
+    /* Undo (Ctrl+Z), newest first. The rename: an agent may undo it. */
+    CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo rename") == 0,
+          "the menu offers: %s", undo_label() != NULL ? undo_label() : "(nothing)");
+    r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !load_pending() && index_of("b.txt") >= 0);
+    CHECK(r == 0 && exists(at("win/b.txt")) && !exists(at("win/c.txt")),
+          "an agent's Undo renamed c.txt back to b.txt: %s", error_name(r));
+    /* Next, the agent's new folder: undoing it moves it to the Trash - the
+     * person's, as Move to Trash is. */
+    CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo new item") == 0,
+          "then: %s", undo_label() != NULL ? undo_label() : "(nothing)");
+    r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == -EACCES && exists(at("win/made-by-agent")),
+          "an agent can't undo by moving to the Trash: %s (%s)", error_name(r),
+          kui_refusal(ui));
+    CHECK(strcmp(app.trash, at("win-trash")) == 0, "the window uses the test's Trash: %s",
+          app.trash);
+    {
+        click(a, view_item_id(index_of("b.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, 'z', KUI_MOD_CTRL);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("made-by-agent") < 0);
+        CHECK(!exists(at("win/made-by-agent")) && undo_label() == NULL,
+              "the person's Ctrl+Z moved the new folder to the Trash; nothing more to undo");
+        /* Delete (to the Trash), then the agent's Undo restores it. */
+        click(a, view_item_id(index_of("b.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, KUI_KEY_DELETE, 0);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
+        CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move to Trash") == 0, "Delete moved b.txt to the Trash");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
+        CHECK(r == 0 && exists(at("win/b.txt")), "an agent's Undo restored b.txt: %s",
+              error_name(r));
+    }
+
+    /* A move into sub (as a drop does), then an agent's Undo: back where
+     * it was, under its old name. A copy's Undo is the person's. */
+    char sub[FILE_PATH_MAX], b_path[FILE_PATH_MAX];
+    strlcpy(sub, at("win/sub"), sizeof sub);
+    strlcpy(b_path, at("win/b.txt"), sizeof b_path);
+    CHECK(dir_create(sub) == 0, "make win/sub");
+    const char *moved[1] = { b_path };
+    files_transfer_paths(moved, 1, sub, true);
+    STEP_UNTIL(a, !job_running() && !exists(b_path));
+    CHECK(exists(at("win/sub/b.txt")) && !exists(b_path) && undo_label() != NULL &&
+          strcmp(undo_label(), "Undo move") == 0, "b.txt moved into sub: %s",
+          undo_label() != NULL ? undo_label() : "(no undo)");
+    r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !job_running() && exists(b_path));
+    CHECK(r == 0 && exists(b_path) && !exists(at("win/sub/b.txt")),
+          "an agent's Undo moved it back: %s", error_name(r));
+    files_transfer_paths(moved, 1, sub, false);
+    STEP_UNTIL(a, !job_running() && exists(at("win/sub/b.txt")));
+    CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo copy") == 0 &&
+          kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) ==
+              -EACCES && exists(at("win/sub/b.txt")),
+          "an agent can't undo a copy (it moves the copy to the Trash)");
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, 'z', KUI_MOD_CTRL);
+    STEP_UNTIL(a, !job_running() && !exists(at("win/sub/b.txt")));
+    CHECK(!exists(at("win/sub/b.txt")) && exists(b_path),
+          "the person's Ctrl+Z moved the copy to the Trash; the original stays");
+    STEP_UNTIL(a, !load_pending());
+
     /* A folder changed outside (another program): seen, read again. */
     CHECK(write_file(at("win/outside.txt"), "o", 1) == 0, "write a file from outside");
     STEP_UNTIL(a, index_of("outside.txt") >= 0);
     CHECK(index_of("outside.txt") >= 0, "a file made outside shows up (the folder's watch)");
     files_scene_close(a);
+    files_use_trash(NULL);
 
     struct op_report rep;
     report_init(&rep);
     delete_tree(at("win"), &rep, NULL);
-    CHECK(!exists(at("win")), "removed the window's folder");
+    delete_tree(at("win-trash"), &rep, NULL);
+    CHECK(!exists(at("win")) && !exists(at("win-trash")), "removed the window's folders");
 }
 
 /* The Properties window, headless on a real file: the person changes
@@ -2028,6 +2149,7 @@ int files_selftest(void)
         test_links(NULL);
         test_drops();
         test_jobs();
+        test_json();
         test_window_files();
         test_properties_window();
     }

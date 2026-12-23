@@ -129,7 +129,9 @@ laptop.
   Esc to cancel (a copy is counted first: it shows how much is done, and
   one that can't fit is refused before it writes anything); a real
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
-  deletes for good); right-click menus everywhere, and a **Properties**
+  deletes for good); **Undo** (Ctrl+Z) of the last renames, moves, copies,
+  moves to the Trash and new items (an undo never deletes for good);
+  `files --json [FOLDER]` gives a folder as JSON for programs and agents; right-click menus everywhere, and a **Properties**
   window: size, dates, volume space, and the owner / group / everyone
   permissions, editable by the file's owner. An agent can drive every
   control through kui's meaning tree, but deleting, emptying the Trash,

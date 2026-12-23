@@ -99,4 +99,10 @@ KTEST(the_file_explorer_rejects_bad_arguments)
      * window opened (the test kernel has no desktop or display grab). */
     KCHECK_EQ(RUN("files", "--no-such-option"), 2);
     KCHECK_EQ(RUN("files", "/a", "/b"), 2);
+    /* The JSON listing for agents: help, a wrong call, a folder that
+     * isn't there (said, exit 1); none of them opens a window. */
+    KCHECK_EQ(RUN("files", "--help"), 0);
+    KCHECK_EQ(RUN("files", "--json", "/a", "/b"), 2);
+    KCHECK_EQ(RUN("files", "--json", "/no-such-folder"), 1);
+    KCHECK_EQ(RUN("files", "--json", "/tmp"), 0);
 }

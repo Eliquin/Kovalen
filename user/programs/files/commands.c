@@ -190,6 +190,8 @@ bool job_cancel(void)
     return true;
 }
 
+/* The job running undoes (UNDO, below): it is not recorded itself. */
+static bool job_is_undo;
 static void finish_transfer(struct file_job *j);
 static void count_tick_now(void);
 static void finish_delete(struct file_job *j);
@@ -212,6 +214,7 @@ static void job_finish(void)
     case FILE_JOB_RESTORE:     finish_restore(j); break;
     case FILE_JOB_EMPTY_TRASH: finish_empty_trash(j); break;
     }
+    job_is_undo = false;
     file_job_free(j);
 }
 
@@ -238,6 +241,187 @@ void job_tick(void)
 /* --------------------------------------------------------- commands -- */
 
 static char pending_path[FILE_PATH_MAX];       /* rename: the item         */
+
+/*
+ * UNDO (Ctrl+Z, and "Undo ..." at the top of the folder's menu), as in
+ * Windows' File Explorer: the last changes made in this window can be
+ * taken back, newest first - a rename (renamed back), a move (moved back
+ * under the old names), a move to the Trash (restored), a copy and a new
+ * file or folder (moved to the Trash: an undo never deletes anything for
+ * good, so what it took away is still in the Trash). Deleting for good
+ * and emptying the Trash can't be undone, and their question says so.
+ *
+ * A record says where things are now and where they go back. Nothing in
+ * it is trusted at undo time: each thing is looked for again, and what
+ * isn't where the record says is reported (the job's report, or the
+ * rename's message), never guessed at. Records are bounded: UNDO_MAX of
+ * them, UNDO_ITEMS_MAX things each (a bigger change is not offered for
+ * undo; the log says so). Only this window's own changes are recorded,
+ * and they live as long as it does.
+ *
+ * An agent may undo what takes nothing away (renames, moves, restores);
+ * an undo that moves things to the Trash is the person's, like Move to
+ * Trash (command_person_only(CMD_UNDO) and undo_last check it).
+ */
+#define UNDO_MAX       8
+#define UNDO_ITEMS_MAX 4096
+
+enum undo_kind { UNDO_RENAME, UNDO_MOVE, UNDO_COPY, UNDO_TRASH, UNDO_NEW };
+
+struct undo {
+    enum undo_kind kind;
+    char   now_folder[FILE_PATH_MAX];   /* where they are now (TRASH: the */
+                                        /* Trash's files folder)           */
+    char   back_folder[FILE_PATH_MAX];  /* where they go back (TRASH: the */
+                                        /* Trash itself, for its notes)    */
+    char (*now)[FILE_NAME_MAX];         /* their names in now_folder       */
+    char (*back)[FILE_NAME_MAX];        /* RENAME, MOVE: their old names   */
+    size_t count;
+};
+
+static struct undo undos[UNDO_MAX];
+static int undo_count;
+
+static void undo_free(struct undo *u)
+{
+    free(u->now);
+    free(u->back);
+    memset(u, 0, sizeof *u);
+}
+
+/* A fresh record with room for `count` things (the oldest is dropped
+ * when all UNDO_MAX are in use); NULL when it is too big or there is no
+ * memory - then that change just can't be undone. */
+static struct undo *undo_new(enum undo_kind kind, size_t count, bool with_back)
+{
+    if (count == 0)
+        return NULL;
+    if (count > UNDO_ITEMS_MAX) {
+        files_log("%lu items changed at once: more than Undo keeps (%d)", (unsigned long)count,
+                  UNDO_ITEMS_MAX);
+        return NULL;
+    }
+    char (*now)[FILE_NAME_MAX] = calloc(count, FILE_NAME_MAX);
+    char (*back)[FILE_NAME_MAX] = with_back ? calloc(count, FILE_NAME_MAX) : NULL;
+    if (now == NULL || (with_back && back == NULL)) {
+        free(now);
+        free(back);
+        files_log("no memory to remember an undo");
+        return NULL;
+    }
+    if (undo_count == UNDO_MAX) {
+        undo_free(&undos[0]);
+        memmove(&undos[0], &undos[1], (UNDO_MAX - 1) * sizeof undos[0]);
+        memset(&undos[UNDO_MAX - 1], 0, sizeof undos[0]);
+        undo_count--;
+    }
+    struct undo *u = &undos[undo_count++];
+    u->kind = kind;
+    u->now = now;
+    u->back = back;
+    u->count = 0;
+    return u;
+}
+
+/* Drop the newest record (it was used, or came out empty). */
+static void undo_pop(void)
+{
+    if (undo_count > 0)
+        undo_free(&undos[--undo_count]);
+}
+
+/* `from` was renamed to `to` (one folder). */
+static void undo_note_rename(const char *from, const char *to)
+{
+    struct undo *u = undo_new(UNDO_RENAME, 1, true);
+    if (u == NULL)
+        return;
+    path_parent(to, u->now_folder);
+    strlcpy(u->back_folder, u->now_folder, sizeof u->back_folder);
+    strlcpy(u->now[0], path_name(to), FILE_NAME_MAX);
+    strlcpy(u->back[0], path_name(from), FILE_NAME_MAX);
+    u->count = 1;
+}
+
+/* `path` was made (New folder, New text file). */
+static void undo_note_new(const char *path)
+{
+    struct undo *u = undo_new(UNDO_NEW, 1, false);
+    if (u == NULL)
+        return;
+    path_parent(path, u->now_folder);
+    strlcpy(u->now[0], path_name(path), FILE_NAME_MAX);
+    u->count = 1;
+}
+
+/* A transfer or a move to the Trash has finished: what got there
+ * completely. A move is undone into one folder, so a move whose items
+ * came from several (Recent, Starred) is not offered. */
+static void undo_note_job(const struct file_job *j)
+{
+    if (job_is_undo || j->landed == NULL)
+        return;
+    size_t done = 0;
+    for (size_t i = 0; i < j->count; i++)
+        done += j->done[i] && j->landed[i][0] != '\0';
+    enum undo_kind kind = j->kind == FILE_JOB_TRASH ? UNDO_TRASH
+                                                    : j->move ? UNDO_MOVE : UNDO_COPY;
+    char back_folder[FILE_PATH_MAX] = "";
+    if (kind == UNDO_MOVE) {
+        for (size_t i = 0; i < j->count; i++) {
+            if (!j->done[i] || j->landed[i][0] == '\0')
+                continue;
+            char parent[FILE_PATH_MAX];
+            path_parent(j->paths[i], parent);
+            if (back_folder[0] == '\0')
+                strlcpy(back_folder, parent, sizeof back_folder);
+            else if (strcmp(back_folder, parent) != 0)
+                return;                 /* from several folders */
+        }
+    }
+    struct undo *u = undo_new(kind, done, kind == UNDO_MOVE);
+    if (u == NULL)
+        return;
+    if (kind == UNDO_TRASH) {
+        strlcpy(u->now_folder, j->trash_files, sizeof u->now_folder);
+        strlcpy(u->back_folder, j->trash, sizeof u->back_folder);
+    } else {
+        strlcpy(u->now_folder, j->dest, sizeof u->now_folder);
+        strlcpy(u->back_folder, back_folder, sizeof u->back_folder);
+    }
+    for (size_t i = 0; i < j->count && u->count < done; i++) {
+        if (!j->done[i] || j->landed[i][0] == '\0')
+            continue;
+        strlcpy(u->now[u->count], j->landed[i], FILE_NAME_MAX);
+        if (u->back != NULL)
+            strlcpy(u->back[u->count], path_name(j->paths[i]), FILE_NAME_MAX);
+        u->count++;
+    }
+    if (u->count == 0)
+        undo_pop();
+}
+
+/* What Ctrl+Z would do now, for the menu ("Undo rename"); NULL: nothing. */
+const char *undo_label(void)
+{
+    if (undo_count == 0)
+        return NULL;
+    switch (undos[undo_count - 1].kind) {
+    case UNDO_RENAME: return "Undo rename";
+    case UNDO_MOVE:   return "Undo move";
+    case UNDO_COPY:   return "Undo copy";
+    case UNDO_TRASH:  return "Undo move to Trash";
+    case UNDO_NEW:    return "Undo new item";
+    }
+    return NULL;
+}
+
+/* Would undoing move things to the Trash (the person's to do)? */
+static bool undo_trashes(void)
+{
+    return undo_count > 0 && (undos[undo_count - 1].kind == UNDO_COPY ||
+                              undos[undo_count - 1].kind == UNDO_NEW);
+}
 
 static bool can_change_here(void)
 {
@@ -319,6 +503,7 @@ static bool new_item_done(int button, const char *typed)
         return false;
     }
     files_activity("made %s %s", new_file_is_folder ? "the folder" : "the file", path);
+    undo_note_new(path);
     const char *names[1] = { name };
     reload(names, 1);
     return true;
@@ -385,6 +570,7 @@ static bool rename_done(int button, const char *typed)
         return false;
     }
     files_activity("renamed %s to %s", pending_path, name);
+    undo_note_rename(pending_path, target);
     /* A starred item keeps its star under the new name. */
     if (is_starred(pending_path)) {
         set_starred(pending_path, false);
@@ -726,6 +912,7 @@ static void finish_trash(struct file_job *j)
         if (j->done[i] && is_starred(j->paths[i]))
             set_starred(j->paths[i], false);
     files_log_report("move to the Trash", r);
+    undo_note_job(j);
     reload_refocus(app.focus);
     char text[DIALOG_TEXT_MAX], headline[300];
     if (r->failures == 0 && !r->cancelled) {
@@ -1062,6 +1249,7 @@ static void finish_transfer(struct file_job *j)
             free(kept);
         }
     }
+    undo_note_job(j);
     files_log_report(job_from_clipboard ? (j->move ? "move (paste)" : "copy (paste)")
                                         : (j->move ? "move (drop)" : "copy (drop)"), r);
     /* Into the folder shown: select what came; elsewhere (a folder row, a
@@ -1586,6 +1774,42 @@ static struct {
     uint32_t action;
 } drop_cache;
 
+/* Ready a drop's (or the self-test's) copy or move into `dest`: what
+ * isn't allowed is said at once, as a whole, and nothing is done. A path
+ * too long to keep refuses the whole drop rather than leave one out. */
+static bool transfer_prepare(const char *const *paths, size_t count, const char *dest,
+                             bool move)
+{
+    char why[REPORT_LINE_MAX];
+    if (drop_problem(paths, count, dest, move ? DROP_MOVE : DROP_COPY, why,
+                     sizeof why) != NULL) {
+        dialog_message(move ? "Can't move" : "Can't copy", why);
+        return false;
+    }
+    if (job_busy(move ? "Moving" : "Copying"))
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        if (strlen(paths[i]) >= FILE_PATH_MAX) {
+            dialog_message(move ? "Can't move" : "Can't copy", "A path among them is too "
+                           "long for Files to work with. Nothing was done.");
+            return false;
+        }
+    }
+    transfer_forget();
+    transfer.paths = calloc(count > 0 ? count : 1, FILE_PATH_MAX);
+    if (transfer.paths == NULL) {
+        set_status("Not enough memory for the drop.", true);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++)
+        strlcpy(transfer.paths[i], paths[i], FILE_PATH_MAX);
+    transfer.count = count;
+    transfer.move = move;
+    transfer.from_clipboard = false;
+    strlcpy(transfer.dest, dest, sizeof transfer.dest);
+    return true;
+}
+
 static void drag_over(const struct wm_drag_info *d, bool entering)
 {
     char dest[FILE_PATH_MAX];
@@ -1676,30 +1900,17 @@ static void drop(const struct wm_drag_info *d)
         drop_on_the_trash(d);
         return;
     }
-    /* What isn't allowed (any more) is said at once, as a whole. */
-    char why[REPORT_LINE_MAX];
-    bool move = d->action == DROP_MOVE;
-    if (drop_problem((const char *const *)d->paths, d->count, dest, d->action, why,
-                     sizeof why) != NULL) {
-        dialog_message(move ? "Can't move" : "Can't copy", why);
-        return;
-    }
-    if (job_busy(move ? "Moving" : "Copying"))
-        return;
-    transfer_forget();
-    transfer.paths = calloc(d->count, FILE_PATH_MAX);
-    if (transfer.paths == NULL) {
-        set_status("Not enough memory for the drop.", true);
-        return;
-    }
-    for (size_t i = 0; i < d->count; i++)
-        if (strlcpy(transfer.paths[transfer.count], d->paths[i], FILE_PATH_MAX) <
-            FILE_PATH_MAX)
-            transfer.count++;
-    transfer.move = move;
-    transfer.from_clipboard = false;
-    strlcpy(transfer.dest, dest, sizeof transfer.dest);
-    pending_drop = true;
+    if (transfer_prepare((const char *const *)d->paths, d->count, dest,
+                         d->action == DROP_MOVE))
+        pending_drop = true;            /* after the drag's own end (run_pending) */
+}
+
+/* Copy or move `paths` into `dest` as a drop does, now (the self-test's
+ * way in; no dialog may be open). */
+void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move)
+{
+    if (transfer_prepare(paths, count, dest, move))
+        run_transfer();
 }
 
 /* MSG_DROP: the desktop's drag over our window, in its phases. */
@@ -1838,6 +2049,140 @@ void sort_by(enum sort_key key, bool flip_if_same)
     resort();
 }
 
+/* ---------------------------------------------------------- undo (2) -- */
+
+/* The record's things as full paths in `folder` (malloc'ed; NULL: out of
+ * memory, or a path too long - said). */
+static char (*undo_paths(const struct undo *u))[FILE_PATH_MAX]
+{
+    char (*paths)[FILE_PATH_MAX] = calloc(u->count, FILE_PATH_MAX);
+    if (paths == NULL) {
+        set_status("Not enough memory to undo that.", true);
+        return NULL;
+    }
+    for (size_t i = 0; i < u->count; i++) {
+        if (path_join(u->now_folder, u->now[i], paths[i]) < 0) {
+            free(paths);
+            dialog_message("Undo", "It can't be undone: a path got too long.");
+            return NULL;
+        }
+    }
+    return paths;
+}
+
+static void undo_rename(const struct undo *u)
+{
+    char now[FILE_PATH_MAX], back[FILE_PATH_MAX], message[DIALOG_TEXT_MAX];
+    if (path_join(u->now_folder, u->now[0], now) < 0 ||
+        path_join(u->back_folder, u->back[0], back) < 0)
+        return;
+    struct file_info info;
+    bool case_only = strlen(u->now[0]) == strlen(u->back[0]) &&
+                     name_starts_with(u->now[0], u->back[0], strlen(u->back[0]));
+    int err = file_lstat(now, &info) < 0 ? -ENOENT
+              : !case_only && file_lstat(back, &info) == 0 ? -EEXIST
+              : file_rename(now, back);
+    if (err < 0) {
+        if (err == -ENOENT)
+            snprintf(message, sizeof message, "The rename can't be undone: \"%.200s\" isn't "
+                     "in %.300s any more.", u->now[0], u->now_folder);
+        else if (err == -EEXIST)
+            snprintf(message, sizeof message, "The rename can't be undone: there is a new "
+                     "\"%.200s\" in that folder now.", u->back[0]);
+        else
+            snprintf(message, sizeof message, "The rename can't be undone: %s.",
+                     error_name(err));
+        dialog_message("Undo", message);
+        return;
+    }
+    files_activity("undid a rename: %s is %s again", now, u->back[0]);
+    if (is_starred(now)) {
+        set_starred(now, false);
+        set_starred(back, true);
+    }
+    const char *names[1] = { u->back[0] };
+    if (app.mode == MODE_FOLDER && strcmp(app.list.path, u->back_folder) == 0)
+        reload(names, 1);
+    else
+        reload(NULL, 0);
+    snprintf(message, sizeof message, "Undone: \"%.200s\" is called \"%.200s\" again.",
+             u->now[0], u->back[0]);
+    set_status(message, false);
+}
+
+/* Ctrl+Z: take back the newest change (see UNDO above). */
+static void undo_last(void)
+{
+    if (undo_count == 0) {
+        set_status("There is nothing to undo.", false);
+        return;
+    }
+    if (undo_trashes() && agent_refused("undoing by moving things to the Trash"))
+        return;
+    struct undo *u = &undos[undo_count - 1];
+    if (u->kind == UNDO_RENAME) {
+        undo_rename(u);
+        undo_pop();
+        return;
+    }
+    if (job_busy("Undoing"))
+        return;
+    char (*paths)[FILE_PATH_MAX] = undo_paths(u);
+    if (paths == NULL)
+        return;
+    struct file_job *j = NULL;
+    switch (u->kind) {
+    case UNDO_MOVE: {
+        char (*names)[FILE_NAME_MAX] = malloc(u->count * FILE_NAME_MAX);
+        j = names != NULL ? file_job_new(FILE_JOB_TRANSFER, paths, u->count) : NULL;
+        if (j == NULL) {
+            free(names);
+            if (names == NULL)
+                free(paths);
+            break;
+        }
+        memcpy(names, u->back, u->count * FILE_NAME_MAX);
+        j->names = names;               /* back under the old names */
+        strlcpy(j->dest, u->back_folder, sizeof j->dest);
+        j->move = true;
+        job_from_clipboard = false;
+        files_activity("undoing a move: %lu items back into %s", (unsigned long)u->count,
+                       u->back_folder);
+        break;
+    }
+    case UNDO_TRASH:
+        j = file_job_new(FILE_JOB_RESTORE, paths, u->count);
+        if (j != NULL)
+            strlcpy(j->trash, u->back_folder, sizeof j->trash);
+        files_activity("undoing a move to the Trash: %lu items", (unsigned long)u->count);
+        break;
+    case UNDO_COPY:
+    case UNDO_NEW:
+        /* Moved to the Trash, never deleted: the undo can be undone there. */
+        if (trash_problem() != NULL) {
+            free(paths);
+            dialog_message("Undo", trash_problem());
+            return;
+        }
+        forget_delete();
+        delete_paths = paths;
+        delete_count = u->count;
+        undo_pop();
+        job_is_undo = true;
+        trash_delete_paths();
+        if (job == NULL)
+            job_is_undo = false;
+        return;
+    case UNDO_RENAME:
+        break;
+    }
+    undo_pop();
+    job_is_undo = true;
+    job_begin(j);                       /* NULL: says there was no memory */
+    if (job == NULL)
+        job_is_undo = false;
+}
+
 bool command_enabled(enum command c)
 {
     long i = primary_item();
@@ -1877,6 +2222,7 @@ bool command_enabled(enum command c)
     case CMD_COMPRESS:      return (selection_archive_actions() & ARCHIVE_COMPRESS) != 0;
     case CMD_INSTALL_APP:   return (selection_archive_actions() & ARCHIVE_INSTALL) != 0;
     case CMD_REFRESH:       return true;
+    case CMD_UNDO:          return undo_count > 0;
     case CMD_PROPERTIES:    return app.selected > 0 || folder_view;
     case CMD_TERMINAL:      terminal_folder(path); return terminal_possible(path);
     case CMD_VIEW_LIST:
@@ -1919,6 +2265,8 @@ bool command_person_only(enum command c)
         return selection_has_program();
     case CMD_PASTE:
         return app.foreign;
+    case CMD_UNDO:
+        return undo_trashes();
     default:
         return false;
     }
@@ -1931,7 +2279,7 @@ bool command_run(enum command c)
     switch (c) {
     case CMD_OPEN:
         /* Several selected: Explorer opens them all; Files opens the
-         * focused (or first) one, as before (K-row: opening several). */
+         * focused (or first) one, as before (opening several at once: PLAN.md K552). */
         open_item(i);
         break;
     case CMD_OPEN_NOTEPAD:
@@ -1977,6 +2325,7 @@ bool command_run(enum command c)
     case CMD_EMPTY_TRASH:   empty_trash(); break;
     case CMD_STAR:          star_selected(); break;
     case CMD_COPY_PATH:     copy_path(); break;
+    case CMD_UNDO:          undo_last(); break;
     case CMD_SELECT_ALL:
         for (size_t k = 0; k < app.list.count; k++)
             set_selected((long)k, true);
@@ -2172,6 +2521,12 @@ void open_context_menu(int32_t x, int32_t y)
         items[n++] = separator;
         items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
     } else {
+        const char *undo = undo_label();
+        if (undo != NULL) {
+            items[n] = command_item(CMD_UNDO, "Ctrl+Z");
+            items[n++].label = undo;
+            items[n++] = separator;
+        }
         if (!app.list.virtual_view && !app.in_trash) {
             items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N");
             items[n++] = command_item(CMD_NEW_FILE, NULL);

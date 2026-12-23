@@ -69,8 +69,10 @@
  *   view.c       the view: the whole window described for kui from `app`.
  *   update.c     the update: every message (keys, clicks, an agent's
  *                actions, timers, tasks) turned into a call below.
- *   commands.c   what can be done: the commands and their jobs, the
- *                drives, drag and drop, the right-click menus.
+ *   commands.c   what can be done: the commands and their jobs, Undo,
+ *                the drives, drag and drop, the right-click menus.
+ *   json.c       `files --json [FOLDER]`: a folder as JSON, no window,
+ *                for programs and agents.
  *   main.c       the state: history, status, selection, the remembered
  *                lists, the places, reading folders, starting programs,
  *                the settings, and main().
@@ -202,11 +204,16 @@ struct file_job {
                                         /* can't fit                         */
     char     trash[FILE_PATH_MAX];      /* the Trash (not for a transfer)    */
     char     trash_files[FILE_PATH_MAX];/* its files folder (delete)         */
+    char   (*names)[FILE_NAME_MAX];     /* a transfer (an undo): each path's */
+                                        /* name to have in dest; NULL: its   */
+                                        /* own (the job frees it)            */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
     bool    *done;                      /* per path: done completely         */
     char   (*made)[FILE_NAME_MAX];      /* a transfer: names now in dest     */
+    char   (*landed)[FILE_NAME_MAX];    /* per path, once done: its name in  */
+                                        /* dest, or in the Trash (for Undo)  */
     size_t   made_count;
     size_t   refused;                   /* a transfer: paste_problem said no */
     char     refusals[JOB_REFUSALS][REPORT_LINE_MAX];
@@ -560,6 +567,7 @@ enum command {
     CMD_INVERT_SELECTION,
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
+    CMD_UNDO,                                           /* Ctrl+Z       */
     CMD_COUNT
 };
 
@@ -668,6 +676,8 @@ int  view_templates(kui_ui *ui);
 const char *command_label(enum command c);
 bool command_enabled(enum command c);
 /* Only the person may run it (an agent's press is refused). */
+/* What Ctrl+Z would undo ("Undo rename"), or NULL (commands.c, UNDO). */
+const char *undo_label(void);
 bool command_person_only(enum command c);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);
@@ -833,6 +843,12 @@ void files_scene_step(kui_app *a, uint64_t now_ms);
 void files_scene_close(kui_app *a);
 /* Files headless on a real folder (main.c): the window's self-test copies,
  * deletes and refuses in /tmp through it. Close it with files_scene_close. */
+/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window. */
+int  files_json(int argc, char **argv);
+/* Copy or move `paths` into `dest`, as a drop does (commands.c). */
+void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move);
+/* The self-test's: use this Trash instead of the home's (NULL: the home's). */
+void files_use_trash(const char *trash);
 int  files_headless_open(const char *folder, kui_app **out);
 /* The Properties window of a made-up notes.txt (properties.c). */
 int  properties_scene(struct gfx_surface *out);

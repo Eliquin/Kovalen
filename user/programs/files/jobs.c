@@ -121,17 +121,21 @@ static void run_transfer(struct file_job *job, struct op_context *ctx)
         path_parent(from, parent);
         struct file_info info;
         bool is_folder = file_stat(from, &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(job->dest, path_name(from), is_folder,
+        /* An undo puts things back under their old names (job->names). */
+        const char *want = job->names != NULL ? job->names[i] : path_name(from);
+        int err = free_destination(job->dest, want, is_folder,
                                    strcmp(parent, job->dest) == 0, target);
         if (err < 0) {
             report_failure(&job->report, "find a free name for", from, err);
             continue;
         }
-        if (strcmp(path_name(target), path_name(from)) != 0)
+        if (strcmp(path_name(target), want) != 0)
             job->report.renamed++;
         err = job->move ? move_tree(from, target, &job->report, ctx)
                         : copy_tree(from, target, &job->report, ctx);
         job->done[i] = err == 0;
+        if (job->done[i])
+            strlcpy(job->landed[i], path_name(target), FILE_NAME_MAX);
         /* Even a partly copied folder exists now: the window selects it. */
         if (file_stat(target, &info) == 0)
             strlcpy(job->made[job->made_count++], path_name(target), FILE_NAME_MAX);
@@ -156,7 +160,8 @@ static void run_delete(struct file_job *job, struct op_context *ctx)
 static void run_trash(struct file_job *job, struct op_context *ctx)
 {
     for (size_t i = 0; i < job->count && !cancelled(job); i++)
-        job->done[i] = trash_put(job->trash, job->paths[i], NULL, 0, &job->report, ctx) == 0;
+        job->done[i] = trash_put(job->trash, job->paths[i], job->landed[i], FILE_NAME_MAX,
+                                 &job->report, ctx) == 0;
 }
 
 static void run_restore(struct file_job *job, struct op_context *ctx)
@@ -192,10 +197,17 @@ struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_M
         job->done = calloc(slots, sizeof *job->done);
         if (kind == FILE_JOB_TRANSFER)
             job->made = malloc(slots * FILE_NAME_MAX);
+        /* Where each one went, for Undo (commands.c). */
+        if (kind == FILE_JOB_TRANSFER || kind == FILE_JOB_TRASH)
+            job->landed = calloc(slots, FILE_NAME_MAX);
     }
-    if (job == NULL || job->done == NULL || (kind == FILE_JOB_TRANSFER && job->made == NULL)) {
+    bool no_landed = kind != FILE_JOB_TRANSFER && kind != FILE_JOB_TRASH;
+    if (job == NULL || job->done == NULL || (kind == FILE_JOB_TRANSFER && job->made == NULL) ||
+        (!no_landed && job->landed == NULL)) {
         if (job != NULL) {
             free(job->done);
+            free(job->made);
+            free(job->landed);
             free(job);
         }
         free(paths);
@@ -232,5 +244,7 @@ void file_job_free(struct file_job *job)
     free(job->paths);
     free(job->done);
     free(job->made);
+    free(job->landed);
+    free(job->names);
     free(job);
 }

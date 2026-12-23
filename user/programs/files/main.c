@@ -558,6 +558,16 @@ static struct place *add_place(enum place_kind kind, const char *path, const cha
     return p;
 }
 
+/* The self-test's own Trash for a window on a real folder (the test may
+ * run as an account with no home, and must not touch a person's Trash);
+ * empty: the home's, as always. */
+static char trash_instead[FILE_PATH_MAX];
+
+void files_use_trash(const char *trash)
+{
+    strlcpy(trash_instead, trash != NULL ? trash : "", sizeof trash_instead);
+}
+
 /*
  * The sidebar: Home, Recent, Starred, Trash, your starred folders, then
  * the drives. The kernel has no "list the mounts" call, but every mount
@@ -601,8 +611,10 @@ void load_places(void)
     add_place(PLACE_RECENT, TAG_RECENT, "Recent");
     add_place(PLACE_STARRED, TAG_STARRED, "Starred");
     app.trash[0] = app.trash_files[0] = '\0';
-    if (app.home[0] != '\0' && trash_folder(app.trash) == 0 &&
-        trash_files_folder(app.trash, app.trash_files) == 0) {
+    bool trash = trash_instead[0] != '\0'
+                     ? strlcpy(app.trash, trash_instead, sizeof app.trash) < sizeof app.trash
+                     : app.home[0] != '\0' && trash_folder(app.trash) == 0;
+    if (trash && trash_files_folder(app.trash, app.trash_files) == 0) {
         add_place(PLACE_TRASH, app.trash_files, "Trash");
         app.trash_full = trash_has_items(app.trash);   /* not a count: one entry */
     } else {
@@ -1982,6 +1994,10 @@ int main(int argc, char **argv)
         return files_selftest_crash(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--selftest-links") == 0)
         return files_selftest_links(argv[2]);
+    /* For programs and agents: a folder as JSON, no window (json.c). */
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--help") == 0)
+            return files_json(argc, argv);
     files_crash_guard();
     if (argc == 3 && strcmp(argv[1], "--properties") == 0) {
         char cwd[FILE_PATH_MAX], target[FILE_PATH_MAX];
@@ -1997,6 +2013,8 @@ int main(int argc, char **argv)
         printf("usage: files [FOLDER]        a file explorer (try: files /res)\n"
                "       files --properties PATH  show (and change) what PATH is, its size,\n"
                "                             dates and permissions\n"
+               "       files --json [FOLDER]     what FOLDER holds, as JSON (for programs\n"
+               "                             and agents)\n"
                "       files --selftest [--golden-out DIR]\n"
                "                             check the copy/move/delete/Trash code in /tmp\n"
                "                             and the window's pictures\n");

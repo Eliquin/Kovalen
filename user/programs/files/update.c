@@ -241,6 +241,7 @@ static void key(const struct kui_msg *m)
         case 'x': command_if(CMD_CUT); return;
         case 'v': command_run(CMD_PASTE); return;
         case 'd': command_if(CMD_STAR); return;
+        case 'z': command_run(CMD_UNDO); return;
         case 'n':
             if (shift)
                 command_if(CMD_NEW_FOLDER);
