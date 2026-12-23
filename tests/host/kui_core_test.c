@@ -4381,6 +4381,31 @@ static void test_search_needs(void)
           (long long)m.value);
     CHECK(!kui_message(ui, &m), "and nothing else");
     kui_destroy(ui);
+
+    /* a field: Ctrl+Enter says Ctrl; Ctrl+C with nothing chosen, or with
+     * Shift, is the program's */
+    CHECK(kui_create(&config, &ui) == 0, "search needs: a field");
+    for (int pass = 0; pass < 2; pass++) {
+        kui_begin(ui, 300, 60);
+        kui_field(ui, "report", KUI_KEY("q"), .variant = KUI_FIELD_SEARCH, .msg = 8);
+        kui_end(ui);
+    }
+    kui_id q = kui_child_id(root, kui_key("q"));
+    CHECK(kui_act(ui, q, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0) == 0, "focus the field");
+    while (kui_message(ui, &m))
+        ;
+    CHECK(key(ui, KUI_KEY_ENTER, KUI_MOD_CTRL) & KUI_HANDLED, "Ctrl+Enter submits");
+    CHECK(kui_message(ui, &m) && m.msg == 8 && m.value == KUI_EDIT_SUBMIT &&
+          m.modifiers == KUI_MOD_CTRL, "... with Ctrl in the message (%u)", m.modifiers);
+    CHECK(key(ui, KUI_KEY_ENTER, 0) & KUI_HANDLED, "Enter submits");
+    CHECK(kui_message(ui, &m) && m.value == KUI_EDIT_SUBMIT && m.modifiers == 0, "... plain");
+    CHECK(!(key(ui, 'c', KUI_MOD_CTRL) & KUI_HANDLED), "Ctrl+C, nothing chosen: the program's");
+    CHECK(!(key(ui, 'c', KUI_MOD_CTRL | KUI_MOD_SHIFT) & KUI_HANDLED), "Ctrl+Shift+C too");
+    CHECK(key(ui, 'a', KUI_MOD_CTRL) & KUI_HANDLED, "Ctrl+A chooses the text");
+    CHECK(key(ui, 'c', KUI_MOD_CTRL) & KUI_HANDLED, "Ctrl+C with a choice: the field copies");
+    CHECK(!(key(ui, KUI_KEY_DOWN, 0) & KUI_HANDLED) && !(key(ui, KUI_KEY_PAGE_DOWN, 0) & KUI_HANDLED),
+          "Down and Page Down: the program's");
+    kui_destroy(ui);
 }
 
 /* 1.1: several windows (Search's settings) - one state, one update, each

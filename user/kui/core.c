@@ -2608,6 +2608,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     bool caret_off = ui->caret_off;
     if (e->time_ms != 0)
         ui->now = e->time_ms;
+    ui->key_mods = e->kind == KUI_EV_KEY_DOWN ? e->modifiers : 0;
     if (e->kind == KUI_EV_KEY_DOWN || e->kind == KUI_EV_TEXT || e->kind == KUI_EV_POINTER_DOWN) {
         ui->blink_restart = true;           /* the caret shows while one types */
         ui->caret_off = false;

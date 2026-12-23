@@ -855,7 +855,13 @@ minimize comes as `kui_app_def.minimize_msg` (`KUI_WHAT_MINIMIZE`).
 kui_run makes the desktop's windows match each turn and sends each
 event to its own window; headless, `kui_window_frame` and
 `kui_window_event` drive a window as kui_app_frame and kui_app_event do
-the main one. Raw keys stay the main window's. Still to come: 4 (drag
+the main one. Raw keys stay the main window's. For Search too: a list
+item chosen by `kui_act_value` (the program's or an agent's) comes into
+sight as the keys bring one; a double-click on a splitter sends
+`KUI_WHAT_ACTIVATE` (fit the column); a text control's message sent by
+a key carries its modifiers (Ctrl+Enter); and Ctrl+C or Ctrl+X in a
+text box with nothing chosen, or with Shift, is left to the program
+(Search copies the chosen file's path). Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

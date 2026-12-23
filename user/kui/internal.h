@@ -178,6 +178,9 @@ struct kui_ui {
     kui_id   slid;                      /* the slider that last sent a value  */
     kui_id   over;                      /* the action part under the pointer  */
     bool     rebuild;                   /* a list scrolled since kui_event began */
+    uint32_t key_mods;                  /* 1.1: the modifiers of the key being
+                                           handled (a text's messages carry
+                                           them: Ctrl+Enter); 0 otherwise    */
     int32_t  layers[KUI_MAX_LAYERS];    /* this frame's layers, in order       */
     uint32_t layer_count;
     kui_id   return_focus;              /* where the keyboard goes back to when

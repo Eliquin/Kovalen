@@ -342,6 +342,7 @@ static void post_text(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t 
         .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = value,
         .text = e->text, .text_len = e->len,
+        .modifiers = source == KUI_SOURCE_PERSON ? ui->key_mods : 0,
     };
     if (kui__post(ui, &m))
         e->pending++;
@@ -734,7 +735,9 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
         return true;
     case 'c':
     case 'x':
-        if (!ctrl)
+        /* 1.1: with Shift, or with nothing chosen to copy, it is the
+         * program's (Search copies the chosen file's path) */
+        if (!ctrl || (ev->modifiers & KUI_MOD_SHIFT) || sel_lo(e) == sel_hi(e))
             return false;
         copy_out(ui, e);
         if (ev->key == 'x' && !e->secret)

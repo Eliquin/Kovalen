@@ -1270,7 +1270,9 @@ struct kui_msg {
     uint32_t raw_size;
     uint32_t modifiers;                 /* KUI_MOD_... when the button went
                                            down: a KUI_TRACK element's
-                                           messages and KUI_WHAT_MIDDLE      */
+                                           messages and KUI_WHAT_MIDDLE; the
+                                           key's, for a text control's
+                                           message sent by a key (Ctrl+Enter) */
     uint32_t window;                    /* the window whose element sent it
                                            (kui_window_open's number; 0 the
                                            main window, and every message
