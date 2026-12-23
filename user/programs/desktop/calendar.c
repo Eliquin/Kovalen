@@ -927,7 +927,7 @@ void calendar_toggle(void)
     follow_selection();
 
     /* As many agenda rows as the screen has room for (1-4). */
-    int32_t room = desktop.work.h - 24;
+    int32_t room = flat() ? panel_flyout_room() : desktop.work.h - 24;
     cp.rows = AGENDA_ROWS_MAX;
     while (cp.rows > 1 && total_height(cp.rows) > room)
         cp.rows--;
@@ -939,9 +939,14 @@ void calendar_toggle(void)
         x = desktop.width - 4 - w;
     if (x < 4)
         x = 4;
-    int32_t y = below ? desktop.work.y + 8 : desktop.work.y + desktop.work.h - h - 6;
+    int32_t y = desktop.work.y + desktop.work.h - h - 6;
     if (y < 4)
         y = 4;
+    if (below) {                        /* from the panel, wherever it is */
+        struct gfx_rect at = panel_flyout(c, x, w, h);
+        x = at.x;
+        y = at.y;
+    }
     struct popup p = {
         .kind = POPUP_CALENDAR,
         .rect = gfx_rect_make(x, y, w, h),

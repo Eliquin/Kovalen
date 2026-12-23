@@ -1057,11 +1057,11 @@ static void launcher_open(int stack, bool rename)
     int32_t h = HEADER_H + 14 + SEARCH_H + 16 + TITLE_H + rows * TILE_H + 12;
     if (h > LAUNCHER_H)
         h = LAUNCHER_H;
-    if (h > desktop.work.h - 8)
-        h = desktop.work.h - 8;
+    if (h > panel_flyout_room())
+        h = panel_flyout_room();
     struct popup p = {
         .kind = POPUP_LAUNCHER,
-        .rect = gfx_rect_make(panel_anchor_x(PANEL_ITEM_APPS, w), desktop.work.y + 4, w, h),
+        .rect = panel_flyout(panel_item_rect(PANEL_ITEM_APPS), panel_anchor_x(PANEL_ITEM_APPS, w), w, h),
         .draw = launcher_draw,
         .pointer = launcher_pointer,
         .key = launcher_key,

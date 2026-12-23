@@ -415,7 +415,7 @@ void volume_flyout_toggle(struct gfx_rect anchor)
         x = 4;
     struct popup p = {
         .kind = POPUP_VOLUME,
-        .rect = gfx_rect_make(x, desktop.work.y + 4, FLYOUT_W, flyout_height()),
+        .rect = panel_flyout(anchor, x, FLYOUT_W, flyout_height()),
         .draw = volume_draw,
         .pointer = volume_pointer,
         .key = volume_key,

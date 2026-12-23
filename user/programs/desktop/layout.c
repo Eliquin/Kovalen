@@ -33,7 +33,7 @@ static struct gfx_rect work_for(enum desktop_layout layout)
 {
     if (layout == LAYOUT_CLASSIC)
         return gfx_rect_make(0, 0, desktop.width, desktop.height - TASKBAR_HEIGHT);
-    return gfx_rect_make(0, PANEL_HEIGHT, desktop.width, desktop.height - PANEL_HEIGHT);
+    return panel_work_area();
 }
 
 static void layout_apply(enum desktop_layout layout)
@@ -49,6 +49,16 @@ static void layout_apply(enum desktop_layout layout)
     windows_refit(contents);
     bar_changed();
     damage_all();
+}
+
+void layout_work_changed(void)
+{
+    if (!loaded || desktop.layout != LAYOUT_PANTHEON)
+        return;
+    struct gfx_rect w = work_for(LAYOUT_PANTHEON);
+    if (w.x != desktop.work.x || w.y != desktop.work.y || w.w != desktop.work.w ||
+        w.h != desktop.work.h)
+        layout_apply(LAYOUT_PANTHEON);
 }
 
 void layout_load(void)
@@ -74,7 +84,22 @@ void layout_choose(enum desktop_layout layout)
 
 /* ------------------------------------------------------------ the menu -- */
 
-enum { BM_TITLE, BM_PANTHEON, BM_CLASSIC, BM_SEPARATOR, BM_TASKMGR, BM_SHOW_DESKTOP, BM_COUNT };
+enum { BM_TITLE, BM_PANTHEON, BM_CLASSIC, BM_SEPARATOR, BM_TASKMGR, BM_SHOW_DESKTOP,
+       BM_SEPARATOR2, BM_LOCK, BM_PANEL_SETTINGS, BM_COUNT };
+
+/* "Lock the panel" (Pantheon): flip [panel] locked, kept at once. */
+static void panel_lock_flip(void)
+{
+    if (desktop.settings == NULL)
+        return;
+    bool locked = panel_shape_now()->locked;
+    if (settings_set_bool(desktop.settings, "panel", "locked", !locked) < 0 ||
+        settings_save(desktop.settings) < 0) {
+        message_box("Panel", "The panel's lock couldn't be saved.", "error");
+        return;
+    }
+    panel_settings_changed();
+}
 
 static void bar_menu_chosen(int index, void *context)
 {
@@ -88,6 +113,11 @@ static void bar_menu_chosen(int index, void *context)
                 app_launch(i, NULL);
         break;
     case BM_SHOW_DESKTOP: windows_show_desktop(); break;
+    case BM_LOCK:         panel_lock_flip(); break;
+    case BM_PANEL_SETTINGS:
+        if (program_launch("settings panel") < 0)
+            message_box("Panel", "Settings couldn't be opened.", "info");
+        break;
     default: break;
     }
 }
@@ -106,8 +136,13 @@ void bar_menu_open(int32_t x, int32_t y, bool above)
         [BM_SEPARATOR]    = { NULL, false, false },
         [BM_TASKMGR]      = { "Task Manager", false, false },
         [BM_SHOW_DESKTOP] = { "Show desktop", false, false },
+        /* The panel's own (Pantheon only): locked shows the tick. */
+        [BM_SEPARATOR2]   = { NULL, false, false },
+        [BM_LOCK]         = { panel_shape_now()->locked ? "Lock the panel  \xE2\x9C\x93"
+                                                        : "Lock the panel", false, false },
+        [BM_PANEL_SETTINGS] = { "Panel settings...", false, false },
     };
-    menu_open(x, y, above, items, BM_COUNT, bar_menu_chosen, NULL);
+    menu_open(x, y, above, items, pantheon ? BM_COUNT : BM_SEPARATOR2, bar_menu_chosen, NULL);
 }
 
 /* ------------------------------------------------------- the dispatch -- */
@@ -127,6 +162,8 @@ struct gfx_rect bar_clock_rect(void)
 struct gfx_rect bar_flyout_rect(struct gfx_rect anchor, int32_t w, int32_t h)
 {
     int32_t x = anchor.x + anchor.w / 2 - w / 2;
+    if (desktop.layout != LAYOUT_CLASSIC)
+        return panel_flyout(anchor, x, w, h);
     if (x + w > desktop.width - 4)
         x = desktop.width - 4 - w;
     if (x < 4)

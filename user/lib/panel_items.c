@@ -234,3 +234,36 @@ bool panel_items_valid(const struct panel_items *p)
             return false;
     return total == PANEL_ITEM_COUNT;
 }
+
+/* ------------------------------------------------------- the shape -- */
+
+static const char *const edge_names[PANEL_EDGES] = { "top", "bottom", "left", "right" };
+
+const char *panel_edge_name(enum panel_edge edge)
+{
+    return (unsigned)edge < PANEL_EDGES ? edge_names[edge] : "top";
+}
+
+int32_t panel_size_clamp(enum panel_edge edge, int64_t px)
+{
+    int64_t min = panel_edge_vertical(edge) ? PANEL_WIDTH_MIN : PANEL_HEIGHT_MIN;
+    if (px < min)
+        return (int32_t)min;
+    if (px > PANEL_SIZE_MAX)
+        return PANEL_SIZE_MAX;
+    return (int32_t)px;
+}
+
+void panel_shape_read(struct panel_shape *s, const char *position, int64_t height,
+                      int64_t width, bool locked, bool autohide, int64_t gap)
+{
+    s->edge = PANEL_EDGE_TOP;
+    for (int e = 0; position != NULL && e < PANEL_EDGES; e++)
+        if (strcmp(position, edge_names[e]) == 0)
+            s->edge = (enum panel_edge)e;
+    s->height = panel_size_clamp(PANEL_EDGE_TOP, height);
+    s->width = panel_size_clamp(PANEL_EDGE_LEFT, width);
+    s->locked = locked;
+    s->autohide = autohide;
+    s->gap = gap < 0 ? 0 : gap > PANEL_GAP_MAX ? PANEL_GAP_MAX : (int32_t)gap;
+}

@@ -86,4 +86,51 @@ bool panel_items_shown(const struct panel_items *p, int item);
  * keep (for tests and assertions). */
 bool panel_items_valid(const struct panel_items *p);
 
+/* ----------------------------------------------------- the panel's shape --
+ * (shell stage 3) Where the panel is and how big, in [panel]:
+ *
+ *   position = top        top, bottom, left or right
+ *   height   = 28         its thickness along the top or bottom, px
+ *   width    = 56         its width at the left or right, px
+ *   locked   = true       a locked panel can't be resized by dragging
+ *                         its inner edge (Settings changes it either way)
+ *   autohide = false      it hides at its edge; touching the edge brings it
+ *   gap      = 4          px between the panel and what opens from it
+ *                         (its drop-downs); 0 = touching
+ *
+ * Out-of-range numbers are pulled into range, an unknown position is
+ * the top: never an error, as the items above. */
+enum panel_edge { PANEL_EDGE_TOP, PANEL_EDGE_BOTTOM, PANEL_EDGE_LEFT, PANEL_EDGE_RIGHT,
+                  PANEL_EDGES };
+#define PANEL_SIZE_MAX       500        /* the owner's limit, both ways      */
+#define PANEL_HEIGHT_MIN     28         /* one line of text                  */
+#define PANEL_HEIGHT_DEFAULT 28
+#define PANEL_WIDTH_MIN      48         /* one icon and room round it        */
+#define PANEL_WIDTH_DEFAULT  56
+#define PANEL_WIDTH_LABELS   160        /* from here, labels beside the icons */
+#define PANEL_GAP_MAX        32
+#define PANEL_GAP_DEFAULT    4
+
+struct panel_shape {
+    enum panel_edge edge;
+    int32_t         height, width;      /* each in its own range             */
+    bool            locked, autohide;
+    int32_t         gap;
+};
+
+void panel_shape_read(struct panel_shape *s, const char *position, int64_t height,
+                      int64_t width, bool locked, bool autohide, int64_t gap);
+const char *panel_edge_name(enum panel_edge edge);   /* "top" ... */
+static inline bool panel_edge_vertical(enum panel_edge edge)
+{
+    return edge == PANEL_EDGE_LEFT || edge == PANEL_EDGE_RIGHT;
+}
+/* Its thickness now: the height along the top or bottom, else the width. */
+static inline int32_t panel_shape_thickness(const struct panel_shape *s)
+{
+    return panel_edge_vertical(s->edge) ? s->width : s->height;
+}
+/* A size dragged to `px`, pulled into the edge's range. */
+int32_t panel_size_clamp(enum panel_edge edge, int64_t px);
+
 #endif

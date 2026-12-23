@@ -66,16 +66,196 @@ static enum part hover, pressed;
  * again (clicking a button toggles its pop-up). */
 static bool pressed_closed_it;
 
-/* ------------------------------------------------------------- layout -- */
+/* ------------------------------------------------------------- shape -- */
+
+/* (shell stage 3) Where the panel is, how thick, locked or not, hidden
+ * or not, and the gap to its drop-downs: [panel] in desktop.conf
+ * (panel_items.h). drag_size is the thickness while the person drags
+ * the inner edge (0 otherwise); it is saved when they let go. */
+static struct panel_shape shape = { PANEL_EDGE_TOP, PANEL_HEIGHT_DEFAULT, PANEL_WIDTH_DEFAULT,
+                                    true, false, PANEL_GAP_DEFAULT };
+static int32_t drag_size;
+static bool revealed;           /* auto-hide: the pointer brought it out */
+static uint64_t hide_at;        /* auto-hide: when it goes again (0: not set) */
+static bool drawn_out;          /* auto-hide: out when it was last drawn */
+static bool menu_from_panel;    /* the open menu is the panel's right-click one */
+#define HIDDEN_STRIP    2       /* auto-hide: the sliver left at the edge */
+#define GRIP            4       /* the inner edge that resizes it (unlocked) */
+#define HIDE_MS         700     /* auto-hide: how long after the pointer leaves */
+
+static void read_once(void);
+
+static bool vertical(void)
+{
+    read_once();
+    return panel_edge_vertical(shape.edge);
+}
+
+static int32_t thickness(void)
+{
+    read_once();
+    return drag_size > 0 ? drag_size : panel_shape_thickness(&shape);
+}
+
+/* A side panel wide enough for words: its parts are drawn as along the
+ * top (text and all), one under the other. Narrower: icons only. */
+static bool wide(void)
+{
+    return vertical() && thickness() >= PANEL_WIDTH_LABELS;
+}
+
+/* The whole panel, out. */
+static struct gfx_rect full_rect(void)
+{
+    int32_t t = thickness();
+    switch (shape.edge) {
+    case PANEL_EDGE_BOTTOM: return gfx_rect_make(0, desktop.height - t, desktop.width, t);
+    case PANEL_EDGE_LEFT:   return gfx_rect_make(0, 0, t, desktop.height);
+    case PANEL_EDGE_RIGHT:  return gfx_rect_make(desktop.width - t, 0, t, desktop.height);
+    default:                return gfx_rect_make(0, 0, desktop.width, t);
+    }
+}
+
+/* A drop-down of the panel's, or a menu, is open: an auto-hiding panel
+ * stays out under it. */
+static bool own_popup_open(void)
+{
+    switch (popup.kind) {
+    case POPUP_LAUNCHER: case POPUP_WINDOWLIST: case POPUP_CALENDAR: case POPUP_QUICK:
+    case POPUP_BATTERY: case POPUP_NOTIFY: case POPUP_NETWORK: case POPUP_VOLUME:
+    case POPUP_TRAY:
+        return true;
+    default:
+        if (!menu_is_open())
+            menu_from_panel = false;
+        return menu_from_panel;
+    }
+}
+
+static bool panel_out(void)
+{
+    read_once();
+    return !shape.autohide || revealed || drag_size > 0 || own_popup_open();
+}
 
 struct gfx_rect panel_rect(void)
 {
-    return gfx_rect_make(0, 0, desktop.width, PANEL_HEIGHT);
+    struct gfx_rect r = full_rect();
+    if (panel_out())
+        return r;
+    switch (shape.edge) {                /* hidden: the sliver at the edge */
+    case PANEL_EDGE_BOTTOM: return gfx_rect_make(r.x, r.y + r.h - HIDDEN_STRIP, r.w, HIDDEN_STRIP);
+    case PANEL_EDGE_LEFT:   return gfx_rect_make(r.x, r.y, HIDDEN_STRIP, r.h);
+    case PANEL_EDGE_RIGHT:  return gfx_rect_make(r.x + r.w - HIDDEN_STRIP, r.y, HIDDEN_STRIP, r.h);
+    default:                return gfx_rect_make(r.x, r.y, r.w, HIDDEN_STRIP);
+    }
 }
 
+/* Where windows go and maximize to: the screen less the panel - all of
+ * it when the panel hides itself. */
+struct gfx_rect panel_work_area(void)
+{
+    read_once();
+    int32_t t = panel_shape_thickness(&shape), W = desktop.width, H = desktop.height;
+    if (shape.autohide)
+        return gfx_rect_make(0, 0, W, H);
+    switch (shape.edge) {
+    case PANEL_EDGE_BOTTOM: return gfx_rect_make(0, 0, W, H - t);
+    case PANEL_EDGE_LEFT:   return gfx_rect_make(t, 0, W - t, H);
+    case PANEL_EDGE_RIGHT:  return gfx_rect_make(0, 0, W - t, H);
+    default:                return gfx_rect_make(0, t, W, H - t);
+    }
+}
+
+const struct panel_shape *panel_shape_now(void)
+{
+    read_once();
+    return &shape;
+}
+
+/* The auto-hiding panel came out or went: redraw where it is. */
+static void autohide_settle(void)
+{
+    bool out = panel_out();
+    if (out != drawn_out) {
+        drawn_out = out;
+        damage(full_rect());
+    }
+}
+
+/* Every pointer move (main.c), before anything else takes it: touching
+ * the panel's edge of the screen brings an auto-hiding panel out; it
+ * goes HIDE_MS after the pointer leaves it. */
+void panel_autohide_pointer(int32_t x, int32_t y)
+{
+    if (desktop.layout != LAYOUT_PANTHEON || !shape.autohide)
+        return;
+    bool at_edge = shape.edge == PANEL_EDGE_TOP ? y <= 0
+                 : shape.edge == PANEL_EDGE_BOTTOM ? y >= desktop.height - 1
+                 : shape.edge == PANEL_EDGE_LEFT ? x <= 0 : x >= desktop.width - 1;
+    if (at_edge || (revealed && gfx_rect_contains(full_rect(), x, y))) {
+        revealed = true;
+        hide_at = 0;
+    } else if (revealed && hide_at == 0) {
+        hide_at = desktop.now + HIDE_MS;
+    }
+    autohide_settle();
+}
+
+/* A drop-down `w` x `h` opened from `anchor` (a part of the panel):
+ * along the top or the bottom it goes at `x` (the caller's choice, as
+ * each drop-down lines up its own way), `gap` px off the panel; at a
+ * side it goes beside the panel, level with the top of the part in the
+ * upper third of the screen, its bottom in the lower third, else
+ * centred on it. Kept on the screen. */
+struct gfx_rect panel_flyout(struct gfx_rect anchor, int32_t x, int32_t w, int32_t h)
+{
+    read_once();
+    int32_t t = panel_shape_thickness(&shape), g = shape.gap;
+    int32_t W = desktop.width, H = desktop.height, y;
+    if (panel_edge_vertical(shape.edge)) {
+        x = shape.edge == PANEL_EDGE_LEFT ? t + g : W - t - g - w;
+        int32_t mid = anchor.y + anchor.h / 2;
+        y = mid < H / 3 ? anchor.y : mid > 2 * H / 3 ? anchor.y + anchor.h - h : mid - h / 2;
+        if (y + h > H - 4)
+            y = H - 4 - h;
+        if (y < 4)
+            y = 4;
+    } else {
+        y = shape.edge == PANEL_EDGE_BOTTOM ? H - t - g - h : t + g;
+        if (x + w > W - 4)
+            x = W - 4 - w;
+        if (x < 4)
+            x = 4;
+    }
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    return gfx_rect_make(x, y, w, h);
+}
+
+/* The tallest a drop-down may be. */
+int32_t panel_flyout_room(void)
+{
+    read_once();
+    int32_t room = panel_edge_vertical(shape.edge)
+                   ? desktop.height - 8
+                   : desktop.height - panel_shape_thickness(&shape) - shape.gap - 4;
+    return room > 64 ? room : 64;
+}
+
+/* ------------------------------------------------------------- layout -- */
+
+/* The rounded shape under the pointer: the part's height less 3 px each
+ * side along the top (at most 40 px tall on a thick panel); in a side
+ * panel, the part itself. */
 static struct gfx_rect pill(struct gfx_rect r)
 {
-    return gfx_rect_make(r.x, r.y + 3, r.w, r.h - 6);
+    if (vertical())
+        return r;
+    int32_t h = r.h - 6 < 40 ? r.h - 6 : 40;
+    return gfx_rect_make(r.x, r.y + (r.h - h) / 2, r.w, h);
 }
 
 static int window_count(void)
@@ -128,7 +308,32 @@ _Static_assert(PART_APPS == PANEL_ITEM_APPS + 1 && PART_DESKTOP == PANEL_ITEM_DE
 static struct panel_items arrangement;
 static bool arrangement_read;
 
-/* Read [panel] again (at start, and when the settings change). */
+static void read_once(void)
+{
+    if (!arrangement_read)
+        panel_items_reread();
+}
+
+/* Take a new shape: redraw where the panel was and where it is, and
+ * give the windows the new work area. */
+static void shape_take(const struct panel_shape *next, bool settled)
+{
+    if (memcmp(next, &shape, sizeof shape) == 0)
+        return;
+    damage(full_rect());
+    shape = *next;
+    if (!shape.autohide) {
+        revealed = false;
+        hide_at = 0;
+    }
+    drawn_out = panel_out();
+    damage(full_rect());
+    if (settled)
+        layout_work_changed();
+}
+
+/* Read [panel] again (at start, and when the settings change): the
+ * items' places and the panel's shape. */
 void panel_items_reread(void)
 {
     const char *keys[PANEL_ZONES] = { "start", "centre", "end" };
@@ -138,24 +343,40 @@ void panel_items_reread(void)
     v[PANEL_ZONES] = settings_get_string(desktop.settings, "panel", "hidden", "");
     struct panel_items next;
     panel_items_read(&next, v[0], v[1], v[2], v[PANEL_ZONES]);
-    if (!arrangement_read || memcmp(&next, &arrangement, sizeof next) != 0) {
+    bool first = !arrangement_read;
+    arrangement_read = true;            /* (before the shape: it asks) */
+    if (first || memcmp(&next, &arrangement, sizeof next) != 0) {
         arrangement = next;
-        arrangement_read = true;
         damage(panel_rect());
     }
+    struct settings *st = desktop.settings;
+    struct panel_shape sh;
+    panel_shape_read(&sh, settings_get_string(st, "panel", "position", "top"),
+                     settings_get_int(st, "panel", "height", PANEL_HEIGHT_DEFAULT),
+                     settings_get_int(st, "panel", "width", PANEL_WIDTH_DEFAULT),
+                     settings_get_bool(st, "panel", "locked", true),
+                     settings_get_bool(st, "panel", "autohide", false),
+                     settings_get_int(st, "panel", "gap", PANEL_GAP_DEFAULT));
+    if (drag_size == 0)                 /* (not under the person's drag) */
+        shape_take(&sh, !first);
 }
 
 void panel_items_use(const struct panel_items *p)
 {
+    read_once();
     arrangement = *p;
-    arrangement_read = true;
     damage(panel_rect());
+}
+
+void panel_shape_use(const struct panel_shape *s)
+{
+    read_once();
+    shape_take(s, true);
 }
 
 const struct panel_items *panel_arrangement(void)
 {
-    if (!arrangement_read)
-        panel_items_reread();
+    read_once();
     return &arrangement;
 }
 
@@ -210,64 +431,109 @@ static int32_t part_width(enum part p)
     }
 }
 
-/* Every part's place, from the arrangement:
- *   start   from the left edge (4 px in), 4 px apart;
- *   end     from the right edge inwards, 2 px apart - 4 px from the
- *           edge and next to the show-desktop strip, which sits flush
- *           against the edge;
- *   centre  centred on the screen, 4 px apart, pushed aside rather than
- *           over the start or the end.
+/* A part's length down a narrow side panel (icons only): 0 when it
+ * isn't shown, as part_width. */
+static int32_t part_height(enum part p)
+{
+    if (part_width(p) == 0)
+        return 0;
+    switch (p) {
+    case PART_APPS:    return 40;
+    case PART_WINDOWS: {
+        int n = window_count();
+        int icons = n < ICONS_SHOWN ? n : ICONS_SHOWN;
+        return n == 0 ? 36 : 8 + 16 + (icons - 1) * 10 + 4 + 14 + 6;
+    }
+    case PART_CLOCK:   return settings_get_bool(desktop.settings, "clock", "show_date", true)
+                              ? 44 : 30;
+    case PART_TRAY:
+    case PART_KEYBOARD: return 26;
+    case PART_DESKTOP: return DESKTOP_W;
+    default:           return GLYPH_W;
+    }
+}
+
+/* Its length along the panel: across along the top or bottom, down at a
+ * side (a wide side panel gives each part a row). */
+static int32_t part_length(enum part p)
+{
+    if (!vertical())
+        return part_width(p);
+    if (wide())
+        return part_width(p) == 0 ? 0 : p == PART_DESKTOP ? DESKTOP_W : 32;
+    return part_height(p);
+}
+
+/* The part's rectangle at `pos` along the panel, `len` long. */
+static struct gfx_rect part_at_pos(int32_t pos, int32_t len)
+{
+    struct gfx_rect bar = full_rect();
+    if (vertical())
+        return gfx_rect_make(bar.x + 4, pos, bar.w - 8, len);
+    return gfx_rect_make(pos, bar.y, len, bar.h);
+}
+
+/* Every part's place, from the arrangement, along the panel (left to
+ * right, or down a side panel):
+ *   start   from the start (4 px in), 4 px apart;
+ *   end     from the far end inwards, 2 px apart - 4 px from the end
+ *           and next to the show-desktop strip, which sits flush
+ *           against it;
+ *   centre  centred, 4 px apart, pushed aside rather than over the
+ *           start or the end.
  * A part not shown gets an empty rectangle where it would be (a drop-
- * down opened from it, by a key or the scene, still opens there). Cheap (a dozen widths), so
- * it is worked out when asked rather than kept and gone stale. */
+ * down opened from it, by a key or the scene, still opens there). Cheap
+ * (a dozen lengths), so it is worked out when asked rather than kept and
+ * gone stale. */
 static void layout(struct gfx_rect rects[PART_LAST + 1])
 {
     const struct panel_items *a = panel_arrangement();
+    int32_t length = vertical() ? desktop.height : desktop.width;
     for (int p = 0; p <= PART_LAST; p++)
         rects[p] = gfx_rect_make(0, 0, 0, 0);
-    int32_t x = 4;
+    int32_t pos = 4;
     for (int i = 0; i < a->count[PANEL_START]; i++) {
         enum part p = (enum part)(a->order[PANEL_START][i] + 1);
-        int32_t w = part_width(p);
-        rects[p] = gfx_rect_make(x, 0, w, PANEL_HEIGHT);
-        if (w > 0)
-            x += w + 4;
+        int32_t len = part_length(p);
+        rects[p] = part_at_pos(pos, len);
+        if (len > 0)
+            pos += len + 4;
     }
-    int32_t start_end = x;
-    int32_t right = desktop.width;
-    enum part after = PART_NOTHING;     /* the part to the right, placed last */
+    int32_t start_end = pos;
+    int32_t end = length;
+    enum part after = PART_NOTHING;     /* the part further along, placed last */
     for (int i = a->count[PANEL_END] - 1; i >= 0; i--) {
         enum part p = (enum part)(a->order[PANEL_END][i] + 1);
-        int32_t w = part_width(p);
-        if (w == 0) {
-            rects[p] = gfx_rect_make(right, 0, 0, PANEL_HEIGHT);
+        int32_t len = part_length(p);
+        if (len == 0) {
+            rects[p] = part_at_pos(end, 0);
             continue;
         }
         int32_t gap = after == PART_NOTHING ? (p == PART_DESKTOP ? 0 : 4)
                       : (p == PART_DESKTOP || after == PART_DESKTOP) ? 4 : 2;
-        right -= gap + w;
-        rects[p] = gfx_rect_make(right, 0, w, PANEL_HEIGHT);
+        end -= gap + len;
+        rects[p] = part_at_pos(end, len);
         after = p;
     }
     int32_t total = 0, shown = 0;
     for (int i = 0; i < a->count[PANEL_CENTRE]; i++) {
-        int32_t w = part_width((enum part)(a->order[PANEL_CENTRE][i] + 1));
-        if (w > 0) {
-            total += (shown > 0 ? 4 : 0) + w;
+        int32_t len = part_length((enum part)(a->order[PANEL_CENTRE][i] + 1));
+        if (len > 0) {
+            total += (shown > 0 ? 4 : 0) + len;
             shown++;
         }
     }
-    x = (desktop.width - total) / 2;
-    if (x + total > right - 4)
-        x = right - 4 - total;
-    if (x < start_end)
-        x = start_end;
+    pos = (length - total) / 2;
+    if (pos + total > end - 4)
+        pos = end - 4 - total;
+    if (pos < start_end)
+        pos = start_end;
     for (int i = 0; i < a->count[PANEL_CENTRE]; i++) {
         enum part p = (enum part)(a->order[PANEL_CENTRE][i] + 1);
-        int32_t w = part_width(p);
-        rects[p] = gfx_rect_make(x, 0, w, PANEL_HEIGHT);
-        if (w > 0)
-            x += w + 4;
+        int32_t len = part_length(p);
+        rects[p] = part_at_pos(pos, len);
+        if (len > 0)
+            pos += len + 4;
     }
 }
 
@@ -290,6 +556,11 @@ static struct gfx_rect power_rect(void)     { return part_rect(PART_POWER); }
 static struct gfx_rect keyboard_rect(void)  { return part_rect(PART_KEYBOARD); }
 static struct gfx_rect tray_rect(void)      { return part_rect(PART_TRAY); }
 static struct gfx_rect desktop_strip_rect(void) { return part_rect(PART_DESKTOP); }
+
+struct gfx_rect panel_item_rect(int item)
+{
+    return part_rect((enum part)(item + 1));
+}
 
 struct gfx_rect panel_clock_rect(void)
 {
@@ -321,6 +592,8 @@ int32_t panel_anchor_x(int item, int32_t w)
 
 static enum part part_at(int32_t x, int32_t y)
 {
+    if (!panel_out())
+        return PART_NOTHING;
     for (enum part p = PART_FIRST; p <= PART_LAST; p++)
         if (gfx_rect_contains(part_rect(p), x, y))
             return p;
@@ -394,17 +667,28 @@ static void draw_part_background(struct gfx_surface *s, enum part p)
     if (p == PART_DESKTOP) {
         /* Windows 7's corner: set off by a line, lit under the pointer. */
         struct gfx_rect r = desktop_strip_rect();
+        if (vertical())
+            r = gfx_rect_make(full_rect().x, r.y, full_rect().w, r.h);  /* edge to edge */
         if (hover == p)
             gfx_fill_rect(s, r, shell_tint(pressed == p ? 0x3A : 0x26));
-        gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, shell_tint(0x30));
-        gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel);
+        uint32_t shade = look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel;
+        if (vertical()) {
+            gfx_draw_hline(s, r.x + 4, r.y, r.w - 8, shell_tint(0x30));
+            gfx_draw_hline(s, r.x + 4, r.y - 1, r.w - 8, shade);
+        } else {
+            gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, shell_tint(0x30));
+            gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, shade);
+        }
         return;
     }
     struct gfx_rect r = pill(part_rect(p));
+    int32_t radius = r.h / 2 < PILL_RADIUS ? r.h / 2 : PILL_RADIUS;
+    if (vertical())
+        radius = 6;                     /* a rounded square, not a pill */
     if (p == PART_WINDOWS)
-        gfx_fill_round_rect(s, r, PILL_RADIUS, PILL_BACKGROUND);
+        gfx_fill_round_rect(s, r, radius, PILL_BACKGROUND);
     if (hover == p || part_open(p))
-        draw_flat_hover(s, r, PILL_RADIUS, pressed == p || part_open(p));
+        draw_flat_hover(s, r, radius, pressed == p || part_open(p));
 }
 
 /* The open apps: their icons overlapping, how many, and a chevron. */
@@ -437,7 +721,62 @@ static void draw_windows_part(struct gfx_surface *s, struct gfx_rect wr)
     }
     draw_chevron(s, (float)x + 4.0f, (float)mid + 0.5f, popup.kind == POPUP_WINDOWLIST,
                  FLAT_TEXT);
+}
 
+/* The same down a narrow side panel: the icons overlapping downwards,
+ * then how many. */
+static void draw_windows_column(struct gfx_surface *s, struct gfx_rect wr)
+{
+    int n = window_count();
+    int32_t cx = wr.x + wr.w / 2;
+    char text[8];
+    snprintf(text, sizeof text, "%d", n);
+    if (n == 0) {
+        gfx_draw_text_in(s, desktop.font_bold, wr, text, GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
+        return;
+    }
+    struct window *list[MAX_WINDOWS];
+    int count = winlist_by_age(list, MAX_WINDOWS);
+    int icons = count < ICONS_SHOWN ? count : ICONS_SHOWN;
+    int32_t y = wr.y + 8;
+    for (int i = 0; i < icons; i++) {
+        struct window *w = list[count - icons + i];
+        draw_icon(s, w->icon, cx - 8, y + i * 10, 16, w->minimized ? 0x99 : 255);
+    }
+    y += 16 + (icons - 1) * 10 + 4;
+    gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(wr.x, y, wr.w, 14), text,
+                     GFX_ALIGN_CENTER, FLAT_TEXT);
+}
+
+/* "Applications" as an icon: nine dots, as app grids are drawn. */
+static void draw_apps_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    for (int row = -1; row <= 1; row++)
+        for (int col = -1; col <= 1; col++)
+            gfx_fill_circle(s, cx + 5.0f * (float)col, cy + 5.0f * (float)row, 1.7f, color);
+}
+
+/* The clock down a narrow side panel: the time, and under it the day. */
+static void draw_clock_column(struct gfx_surface *s, struct gfx_rect r)
+{
+    int64_t seconds = 0;
+    desktop_unix_time(&seconds);
+    struct date_time dt;
+    time_from_unix(seconds, &dt);
+    char time[16];
+    desktop_clock_time(&dt, time, sizeof time, true);
+    const struct gfx_font *f = gfx_text_width(desktop.font_bold, time) <= r.w ? desktop.font_bold
+                                                                              : desktop.font_small;
+    bool date = settings_get_bool(desktop.settings, "clock", "show_date", true);
+    gfx_draw_text_in(s, f, gfx_rect_make(r.x, r.y + (date ? 6 : 0), r.w, date ? 18 : r.h), time,
+                     GFX_ALIGN_CENTER, FLAT_TEXT);
+    if (date) {
+        static const char *const days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        char day[16];
+        snprintf(day, sizeof day, "%s %d", days[dt.weekday % 7], dt.day);
+        gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(r.x, r.y + 24, r.w, 14), day,
+                         GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
+    }
 }
 
 void panel_draw(struct gfx_surface *s)
@@ -446,61 +785,86 @@ void panel_draw(struct gfx_surface *s)
     if (gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
         return;
     gfx_fill_rect(s, bar, PANEL_BACKGROUND);
-    gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, PANEL_EDGE);
+    if (!panel_out())
+        return;                         /* hidden: the sliver only */
+    /* The faint line on the inner edge. */
+    switch (shape.edge) {
+    case PANEL_EDGE_BOTTOM: gfx_draw_hline(s, bar.x, bar.y, bar.w, PANEL_EDGE); break;
+    case PANEL_EDGE_LEFT:   gfx_draw_vline(s, bar.x + bar.w - 1, bar.y, bar.h, PANEL_EDGE); break;
+    case PANEL_EDGE_RIGHT:  gfx_draw_vline(s, bar.x, bar.y, bar.h, PANEL_EDGE); break;
+    default:                gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, PANEL_EDGE); break;
+    }
 
     for (enum part p = PART_FIRST; p <= PART_LAST; p++)
         draw_part_background(s, p);
 
-    gfx_draw_text_in(s, desktop.font_bold, apps_rect(), "Applications", GFX_ALIGN_CENTER,
-                     FLAT_TEXT);
-    int32_t mid = PANEL_HEIGHT / 2;
+    bool icons = vertical() && !wide();
+    struct gfx_rect ar = apps_rect();
+    if (!gfx_rect_empty(ar)) {
+        if (icons)
+            draw_apps_glyph(s, (float)ar.x + (float)ar.w / 2.0f, (float)ar.y + (float)ar.h / 2.0f,
+                            FLAT_TEXT);
+        else
+            gfx_draw_text_in(s, desktop.font_bold, ar, "Applications", GFX_ALIGN_CENTER,
+                             FLAT_TEXT);
+    }
     struct gfx_rect wr = windows_rect();
-    if (!gfx_rect_empty(wr))
-        draw_windows_part(s, wr);
-
-    if (!gfx_rect_empty(panel_clock_rect())) {
-        char clock[48];
-        clock_text(clock, sizeof clock);
-        gfx_draw_text_in(s, desktop.font_bold, panel_clock_rect(), clock, GFX_ALIGN_CENTER,
-                         FLAT_TEXT);
+    if (!gfx_rect_empty(wr)) {
+        if (icons)
+            draw_windows_column(s, wr);
+        else
+            draw_windows_part(s, wr);
+    }
+    struct gfx_rect cr = panel_clock_rect();
+    if (!gfx_rect_empty(cr)) {
+        if (icons) {
+            draw_clock_column(s, cr);
+        } else {
+            char clock[48];
+            clock_text(clock, sizeof clock);
+            gfx_draw_text_in(s, desktop.font_bold, cr, clock, GFX_ALIGN_CENTER, FLAT_TEXT);
+        }
     }
 
-    /* The right side: the tray's chevron, the layout in a little
-     * outlined box, power, network, sound, the bell. */
+    /* The small parts: the tray's chevron, the layout in a little
+     * outlined box, power, network, sound, the bell - each centred in
+     * its place. */
+#define CX(r) ((float)(r).x + (float)(r).w / 2.0f)
+#define CY(r) ((float)(r).y + (float)(r).h / 2.0f)
     struct gfx_rect tr = tray_rect();
     if (!gfx_rect_empty(tr)) {
-        draw_chevron(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 0.5f,
-                     popup.kind == POPUP_TRAY, FLAT_TEXT);
+        draw_chevron(s, CX(tr), CY(tr) + 0.5f, popup.kind == POPUP_TRAY, FLAT_TEXT);
         if (tray_count() > 0)
-            gfx_fill_circle(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 7.5f, 1.5f,
-                            FLAT_TEXT);
+            gfx_fill_circle(s, CX(tr), CY(tr) + 7.5f, 1.5f, FLAT_TEXT);
     }
     struct gfx_rect vr = volume_rect();     /* (empty when not shown) */
     if (!gfx_rect_empty(vr))
-        draw_speaker(s, (float)vr.x + (float)vr.w / 2.0f + 1.0f, (float)mid, FLAT_TEXT);
+        draw_speaker(s, CX(vr) + 1.0f, CY(vr), FLAT_TEXT);
     struct gfx_rect nr = network_rect();
     if (!gfx_rect_empty(nr))
-        draw_net_glyph(s, (float)nr.x + (float)nr.w / 2.0f, (float)mid, FLAT_TEXT);
+        draw_net_glyph(s, CX(nr), CY(nr), FLAT_TEXT);
     struct gfx_rect br = battery_rect();
     if (!gfx_rect_empty(br))
-        draw_battery_glyph(s, (float)br.x + (float)br.w / 2.0f, (float)mid, FLAT_TEXT);
+        draw_battery_glyph(s, CX(br), CY(br), FLAT_TEXT);
     struct gfx_rect bl = bell_rect();
     if (!gfx_rect_empty(bl)) {
-        float bx = (float)bl.x + (float)bl.w / 2.0f;
-        draw_bell(s, bx, (float)mid, FLAT_TEXT);
+        draw_bell(s, CX(bl), CY(bl), FLAT_TEXT);
         if (notify_unseen() > 0)
-            gfx_fill_circle(s, bx + 5.5f, (float)mid - 5.5f, 2.8f, gfx_rgb(0xFF, 0x5A, 0x4A));
+            gfx_fill_circle(s, CX(bl) + 5.5f, CY(bl) - 5.5f, 2.8f, gfx_rgb(0xFF, 0x5A, 0x4A));
     }
     struct gfx_rect kr = keyboard_rect();
     if (!gfx_rect_empty(kr)) {
-        struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
+        int32_t bw = gfx_text_width(desktop.font_small, layout_code()) + 12;
+        struct gfx_rect box = gfx_rect_make(kr.x + (kr.w - bw) / 2, kr.y + kr.h / 2 - 8, bw, 16);
         gfx_draw_round_rect(s, box, 4, 1, shell_tint(0xB0));
         gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER,
                          FLAT_TEXT);
     }
     struct gfx_rect pr = power_rect();
     if (!gfx_rect_empty(pr))
-        draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
+        draw_power_glyph(s, CX(pr), CY(pr) + 1.0f, FLAT_TEXT);
+#undef CX
+#undef CY
 }
 
 /* Settings, at one of its pages. */
@@ -613,22 +977,20 @@ static struct gfx_rect wl_build(void)
     }
     /* Too many for the screen: drop pinned apps, then windows. */
     struct gfx_rect anchor = windows_rect();
-    int32_t x = anchor.x;
-    if (x + WL_W > desktop.width - 4)
-        x = desktop.width - 4 - WL_W;
-    int32_t y = PANEL_HEIGHT + 4;
-    int32_t h = wl_layout(x, y);
-    while (h > desktop.height - y - 8 && wl.count > 0) {
+    int32_t h = wl_layout(0, 0);
+    while (h > panel_flyout_room() && wl.count > 0) {
         wl.count--;
         if (wl.windows > wl.count)
             wl.windows = wl.count;
-        h = wl_layout(x, y);
+        h = wl_layout(0, 0);
     }
+    struct gfx_rect r = panel_flyout(anchor, anchor.x, WL_W, h);
+    wl_layout(r.x, r.y);                /* the rows where it really is */
     if (wl.hover >= wl.count)
         wl.hover = -1;
     if (wl.selected >= wl.count)
         wl.selected = wl.count - 1;
-    return gfx_rect_make(x, y, WL_W, h);
+    return r;
 }
 
 static const char *wl_subtitle(const struct window *w)
@@ -971,6 +1333,69 @@ bool panel_open_part(const char *name)
     return true;
 }
 
+/* --- resizing (unlocked): drag the inner edge, PANEL_HEIGHT_MIN or
+ * PANEL_WIDTH_MIN up to PANEL_SIZE_MAX px; saved when let go. */
+
+/* (x, y) is on the inner edge an unlocked panel is resized by. */
+static bool on_grip(int32_t x, int32_t y)
+{
+    if (shape.locked || !panel_out() || desktop.layout != LAYOUT_PANTHEON)
+        return false;
+    struct gfx_rect r = full_rect(), g;
+    switch (shape.edge) {
+    case PANEL_EDGE_BOTTOM: g = gfx_rect_make(r.x, r.y, r.w, GRIP); break;
+    case PANEL_EDGE_LEFT:   g = gfx_rect_make(r.x + r.w - GRIP, r.y, GRIP, r.h); break;
+    case PANEL_EDGE_RIGHT:  g = gfx_rect_make(r.x, r.y, GRIP, r.h); break;
+    default:                g = gfx_rect_make(r.x, r.y + r.h - GRIP, r.w, GRIP); break;
+    }
+    return gfx_rect_contains(g, x, y);
+}
+
+bool panel_resizing(void)
+{
+    return drag_size > 0;
+}
+
+enum wm_cursor panel_cursor(int32_t x, int32_t y)
+{
+    if (!panel_resizing() && !on_grip(x, y))
+        return WM_CURSOR_ARROW;
+    return vertical() ? WM_CURSOR_RESIZE_LR : WM_CURSOR_RESIZE_UD;
+}
+
+/* The pointer while the edge is held (main.c hands it every event). */
+void panel_resize_pointer(const struct input_event *e)
+{
+    int64_t size;
+    switch (shape.edge) {
+    case PANEL_EDGE_BOTTOM: size = desktop.height - e->y; break;
+    case PANEL_EDGE_LEFT:   size = (int64_t)e->x + 1; break;
+    case PANEL_EDGE_RIGHT:  size = desktop.width - e->x; break;
+    default:                size = (int64_t)e->y + 1; break;
+    }
+    int32_t next = panel_size_clamp(shape.edge, size);
+    if (next != drag_size) {
+        struct gfx_rect before = full_rect();
+        drag_size = next;
+        damage(gfx_rect_union(before, full_rect()));
+    }
+    if (e->buttons & BUTTON_LEFT)
+        return;
+    /* Let go: keep it. The work area follows now, not at every step. */
+    struct panel_shape next_shape = shape;
+    if (vertical())
+        next_shape.width = drag_size;
+    else
+        next_shape.height = drag_size;
+    if (desktop.settings != NULL) {
+        settings_set_int(desktop.settings, "panel", vertical() ? "width" : "height", drag_size);
+        if (settings_save(desktop.settings) < 0)
+            message_box("Panel", "The panel's new size couldn't be saved.", "error");
+    }
+    drag_size = 0;
+    shape_take(&next_shape, true);
+}
+
 bool panel_pointer(const struct input_event *e)
 {
     bool inside = gfx_rect_contains(panel_rect(), e->x, e->y);
@@ -991,6 +1416,11 @@ bool panel_pointer(const struct input_event *e)
         return false;
     }
     bool down = (e->changed & e->buttons) != 0;
+    if (down && (e->buttons & BUTTON_LEFT) && on_grip(e->x, e->y)) {
+        drag_size = thickness();
+        hover = pressed = PART_NOTHING;
+        return true;
+    }
     bool left_up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     bool right_up = (e->changed & BUTTON_RIGHT) && !(e->buttons & BUTTON_RIGHT);
     if (down) {
@@ -1012,7 +1442,14 @@ bool panel_pointer(const struct input_event *e)
         if (p != PART_NOTHING && p == was && !closed_it)
             activate_part(p);
     } else if (right_up) {
-        bar_menu_open(e->x, PANEL_HEIGHT + 2, false);
+        struct gfx_rect bar = full_rect();
+        menu_from_panel = true;
+        switch (shape.edge) {
+        case PANEL_EDGE_BOTTOM: bar_menu_open(e->x, bar.y - 2, true); break;
+        case PANEL_EDGE_LEFT:   bar_menu_open(bar.x + bar.w + 2, e->y, false); break;
+        case PANEL_EDGE_RIGHT:  bar_menu_open(bar.x - 240, e->y, false); break;
+        default:                bar_menu_open(e->x, bar.y + bar.h + 2, false); break;
+        }
     }
     return true;
 }
@@ -1042,5 +1479,16 @@ uint64_t panel_tick(void)
         next = 2000;
     if (desktop_clock_seconds())
         next = 250;                     /* the seconds move: look often */
+    /* Auto-hide: go once the pointer has been away HIDE_MS, and not
+     * while a drop-down of the panel's is open. */
+    if (shape.autohide) {
+        if (hide_at != 0 && desktop.now >= hide_at && !own_popup_open()) {
+            revealed = false;
+            hide_at = 0;
+        }
+        autohide_settle();
+        if (drawn_out && next > 200)
+            next = 200;
+    }
     return calendar_tick(next);
 }

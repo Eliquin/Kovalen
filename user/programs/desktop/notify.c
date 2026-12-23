@@ -320,13 +320,14 @@ void notify_center_toggle(struct gfx_rect anchor)
         x = desktop.width - 4 - CENTER_W;
     if (x < 4)
         x = 4;
-    int32_t y = desktop.layout == LAYOUT_CLASSIC ? desktop.work.y + desktop.work.h - 4 - h
-                                                 : desktop.work.y + 4;
+    struct gfx_rect place = desktop.layout == LAYOUT_CLASSIC
+        ? gfx_rect_make(x, desktop.work.y + desktop.work.h - 4 - h, CENTER_W, h)
+        : panel_flyout(anchor, x, CENTER_W, h);
     nt.hover = -1;
     nt.clear_hover = false;
     struct popup p = {
         .kind = POPUP_NOTIFY,
-        .rect = gfx_rect_make(x, y, CENTER_W, h),
+        .rect = place,
         .draw = center_draw,
         .pointer = center_pointer,
         .key = center_key,

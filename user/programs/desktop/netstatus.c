@@ -829,8 +829,9 @@ void net_flyout_toggle(struct gfx_rect anchor)
         x = desktop.width - 4 - FLYOUT_W;
     if (x < 4)
         x = 4;
-    P = gfx_rect_make(x, desktop.work.y + 4, FLYOUT_W, 100);
-    P.h = layout(NULL);
+    P = panel_flyout(anchor, x, FLYOUT_W, 100);
+    P = panel_flyout(anchor, x, FLYOUT_W, layout(NULL));   /* now its height is known */
+    layout(NULL);                       /* its rows, where it really is */
     struct popup p = {
         .kind = POPUP_NETWORK,
         .rect = P,

@@ -632,6 +632,23 @@ void panel_items_reread(void);
 void panel_items_use(const struct panel_items *p);
 const struct panel_items *panel_arrangement(void);
 int32_t panel_anchor_x(int item, int32_t w);
+/* (shell stage 3) The panel's shape: position, size, lock, auto-hide,
+ * gap ([panel] in desktop.conf; panel_items.h). */
+const struct panel_shape *panel_shape_now(void);
+struct gfx_rect panel_item_rect(int item);          /* PANEL_ITEM_...: where it is */
+void panel_shape_use(const struct panel_shape *s);   /* the shell scene's */
+struct gfx_rect panel_work_area(void);
+/* A drop-down w x h from the panel part at `anchor`; `x` is where it
+ * goes along a top or bottom panel. */
+struct gfx_rect panel_flyout(struct gfx_rect anchor, int32_t x, int32_t w, int32_t h);
+int32_t panel_flyout_room(void);
+void panel_autohide_pointer(int32_t x, int32_t y);
+bool panel_resizing(void);
+void panel_resize_pointer(const struct input_event *e);
+enum wm_cursor panel_cursor(int32_t x, int32_t y);
+/* layout.c: the panel's shape changed - give the windows the new work
+ * area. */
+void layout_work_changed(void);
 /* Everything a frame draws, into s's clip (compose.c). */
 void compose_scene(struct gfx_surface *s);
 

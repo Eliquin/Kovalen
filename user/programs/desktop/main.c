@@ -698,6 +698,10 @@ static void cursor_update(int32_t x, int32_t y)
     bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, x, y);
     bool over_taskbar = gfx_rect_contains(bar_rect(), x, y) && !windows_dragging() &&
                         !windows_bar_hidden();
+    if (desktop.layout == LAYOUT_PANTHEON && (panel_resizing() || (over_taskbar && !over_popup))) {
+        set_cursor(panel_cursor(x, y), x, y);    /* the resize arrows on its edge */
+        return;
+    }
     set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(x, y), x, y);
 }
 
@@ -728,11 +732,16 @@ static void on_pointer(const struct input_event *e)
     }
     if (dnd_collecting())
         dnd_check_press();
+    if (desktop.layout == LAYOUT_PANTHEON)
+        panel_autohide_pointer(e->x, e->y);  /* the edge brings a hidden panel out */
     if (menu_layer_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
-    if (icons_grabbing()) {
+    if (panel_resizing()) {
+        panel_resize_pointer(e);        /* its edge held: all of the pointer */
+        goto cursor;
+    } else if (icons_grabbing()) {
         icons_pointer(e);               /* a press on the wallpaper: all of it */
     } else if (windows_dragging()) {
         windows_pointer(e);

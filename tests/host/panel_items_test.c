@@ -158,8 +158,34 @@ static void random_values(void)
     }
 }
 
+static void shape(void)
+{
+    struct panel_shape sh;
+    panel_shape_read(&sh, "left", 10, 9999, false, true, -3);
+    CHECK(sh.edge == PANEL_EDGE_LEFT && panel_edge_vertical(sh.edge));
+    CHECK(sh.height == PANEL_HEIGHT_MIN && sh.width == PANEL_SIZE_MAX);
+    CHECK(!sh.locked && sh.autohide && sh.gap == 0);
+    CHECK(panel_shape_thickness(&sh) == PANEL_SIZE_MAX);
+    panel_shape_read(&sh, "sideways", 40, 60, true, false, 99);
+    CHECK(sh.edge == PANEL_EDGE_TOP && sh.height == 40 && sh.width == 60 && sh.gap == PANEL_GAP_MAX);
+    CHECK(panel_shape_thickness(&sh) == 40);
+    panel_shape_read(&sh, NULL, PANEL_HEIGHT_DEFAULT, PANEL_WIDTH_DEFAULT, true, false,
+                     PANEL_GAP_DEFAULT);
+    CHECK(sh.edge == PANEL_EDGE_TOP && sh.height == 28 && sh.gap == 4);
+    for (int e = 0; e < PANEL_EDGES; e++) {
+        panel_shape_read(&sh, panel_edge_name((enum panel_edge)e), 28, 56, true, false, 4);
+        CHECK((int)sh.edge == e);
+    }
+    CHECK(panel_size_clamp(PANEL_EDGE_BOTTOM, 0) == PANEL_HEIGHT_MIN);
+    CHECK(panel_size_clamp(PANEL_EDGE_RIGHT, 0) == PANEL_WIDTH_MIN);
+    CHECK(panel_size_clamp(PANEL_EDGE_TOP, (int64_t)1 << 40) == PANEL_SIZE_MAX);
+    CHECK(panel_size_clamp(PANEL_EDGE_TOP, 200) == 200);
+    CHECK(strcmp(panel_edge_name(PANEL_EDGES), "top") == 0);
+}
+
 int main(void)
 {
+    shape();
     defaults();
     forgiving();
     edits();

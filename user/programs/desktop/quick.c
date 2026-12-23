@@ -454,7 +454,7 @@ void quick_toggle(struct gfx_rect anchor)
     memset(&q, 0, sizeof q);
     struct popup p = {
         .kind = POPUP_QUICK,
-        .rect = gfx_rect_make(x, PANEL_HEIGHT + 4, QUICK_W, h),
+        .rect = panel_flyout(anchor, x, QUICK_W, h),
         .draw = quick_draw,
         .pointer = quick_pointer,
         .key = quick_key,

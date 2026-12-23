@@ -85,7 +85,7 @@ struct shot {
 };
 static const struct shot shots[] = {
     { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull },
-    { "shell-calendar", 0x44fa4ad8dc307bbaull, 0x104eb083e35373c6ull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull },
+    { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull },
     { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull },
 };
 
@@ -179,7 +179,7 @@ int shell_scene(void)
     shell_look_refresh();
     static const struct { const char *name, *part; uint64_t expected; } items_shots[] = {
         { "shell-items", NULL, 0xcac2f00b7db722d8ull },
-        { "shell-items-calendar", "clock", 0x1c7e248628d8d5a2ull },
+        { "shell-items-calendar", "clock", 0x1f1674b2c2ed2363ull },
         { "shell-items-windows", "windows", 0x391ebe9ae3eb6cd0ull },
     };
     for (size_t i = 0; i < sizeof items_shots / sizeof items_shots[0]; i++) {
@@ -189,6 +189,44 @@ int shell_scene(void)
         gfx_reset_clip(&screen);
         compose_scene(&screen);
         if (golden_check("desktop", items_shots[i].name, &screen, items_shots[i].expected) < 0)
+            failures++;
+    }
+    /* Shell stage 3: the panel's shape - each edge, a thick and a wide
+     * panel, the gap at 0, and an auto-hiding one hidden - with the
+     * usual items, and the drop-downs opening beside it. */
+    struct panel_items usual;
+    panel_items_default(&usual);
+    panel_items_use(&usual);
+    static const struct {
+        const char *name, *part, *edge;
+        int32_t size;
+        bool autohide;
+        int32_t gap;
+        uint64_t expected;
+    } shape_shots[] = {
+        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x98fb228f3cc1e503ull },
+        { "shell-left", "apps", "left", 56, false, 4, 0x4268dadccebe26d4ull },
+        { "shell-left-calendar", "clock", "left", 56, false, 4, 0xe7679bd844cd7eb6ull },
+        { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
+        { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
+        { "shell-gap0", "apps", "top", 28, false, 0, 0xf6dc916fbe07aa22ull },
+        { "shell-autohide", NULL, "top", 28, true, 4, 0x4744ba7c5cbed732ull },
+    };
+    for (size_t i = 0; i < sizeof shape_shots / sizeof shape_shots[0]; i++) {
+        popup_close();
+        struct panel_shape sh;
+        bool side = strcmp(shape_shots[i].edge, "left") == 0 ||
+                    strcmp(shape_shots[i].edge, "right") == 0;
+        panel_shape_read(&sh, shape_shots[i].edge, side ? 28 : shape_shots[i].size,
+                         side ? shape_shots[i].size : 56, true, shape_shots[i].autohide,
+                         shape_shots[i].gap);
+        panel_shape_use(&sh);
+        desktop.work = panel_work_area();
+        if (shape_shots[i].part != NULL)
+            panel_open_part(shape_shots[i].part);
+        gfx_reset_clip(&screen);
+        compose_scene(&screen);
+        if (golden_check("desktop", shape_shots[i].name, &screen, shape_shots[i].expected) < 0)
             failures++;
     }
     popup_close();
