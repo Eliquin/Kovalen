@@ -584,7 +584,8 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
         if (p->placeholder != NULL && (kui__is_text((uint8_t)kind) || kind == KUI_SHAREBAR))
             keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
                       &n->placeholder_len);
-        if (p->detail != NULL && kind == KUI_MENU_ITEM)
+        if (p->detail != NULL && (kind == KUI_MENU_ITEM || kind == KUI_NAV))  /* 1.1: a nav
+                                                   item's, for a template's DETAIL part */
             keep_text(ui, p->detail, strlen(p->detail), &n->detail, &n->detail_len);
         if (p->tooltip != NULL && part_key == 0) {
             size_t length = 0;          /* at most 512 bytes, cut at a character */
@@ -743,6 +744,13 @@ int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list)
     return kui__px(ui, list->p.item_width != 0 ? list->p.item_width : 104);
 }
 
+/* 1.1 (TK7): from one tile's left to the next one's - its width and the
+ * list's .gap, across as down (Music's album tiles, 18 points apart). */
+int32_t kui__tile_step(const struct kui_ui *ui, const struct kui_node *list)
+{
+    return kui__item_w(ui, list) + kui__px(ui, list->p.gap);
+}
+
 struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
 {
     struct kui_range range = { 0, 0 };
@@ -757,11 +765,12 @@ struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
     int32_t view_w = was != NULL && was->view_w > 0 ? was->view_w : ui->width;
     int32_t view_h = was != NULL && was->view_h > 0 ? was->view_h : ui->height;
     int32_t scroll = was != NULL ? was->scroll_y : 0;
-    int32_t ih = kui__item_step(ui, n), iw = kui__item_w(ui, n);
+    int32_t ih = kui__item_step(ui, n), iw = kui__tile_step(ui, n);
+    int32_t gap = kui__px(ui, n->p.gap);
     if (ih <= 0)
         return range;
-    uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && view_w / iw > 1
-                  ? (uint64_t)(view_w / iw) : 1;
+    uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && (view_w + gap) / iw > 1
+                  ? (uint64_t)((view_w + gap) / iw) : 1;
     uint64_t first = (uint64_t)(scroll > 0 ? scroll : 0) / (uint64_t)ih * cols;
     uint64_t in_view = ((uint64_t)view_h / (uint64_t)ih + 2) * cols;
     if (first > n->p.count)

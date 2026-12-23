@@ -567,7 +567,8 @@ struct kui_props {
     uint16_t          min_height, max_height;
     struct kui_edges  pad;
     uint16_t          gap;              /* points between children (a list:
-                                           between its items, TK4c)           */
+                                           between its items, TK4c; 1.1:
+                                           tiles across as well as down)     */
     uint8_t           align_x, align_y; /* enum kui_align                     */
     uint8_t           columns;          /* KUI_GRID: 0 or 1 is one column     */
     uint8_t           variant;          /* a control's built-in look: KUI_BUTTON
@@ -613,7 +614,9 @@ struct kui_props {
     uint8_t           placement;        /* KUI_LAYER: enum kui_placement      */
     kui_id            anchor;           /* KUI_LAYER: placed by this element  */
     int32_t           at_x, at_y;       /* KUI_PLACE_AT: pixels in the window */
-    const char       *detail;           /* a menu item's shortcut (copied)    */
+    const char       *detail;           /* a menu item's shortcut (copied);
+                                           1.1: a nav item's too, for its
+                                           template's DETAIL part (a count)  */
     /* TK3c */
     const char       *tooltip;          /* shown after the pointer rests on it
                                            half a second (copied; at most 512

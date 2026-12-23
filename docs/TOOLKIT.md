@@ -845,7 +845,11 @@ a list (one at a time) with `KUI_ARROWS_OUT` leaves the plain arrow
 keys and Space to the program's `keys_msg` (its arrows seek and set the
 volume, Space plays and pauses, as before kui); PgUp, PgDn, Home, End,
 Enter, Shift+arrows and the pointer still work the list, and the flag
-is dropped on any other element. Program-only: not in layout files. **Several
+is dropped on any other element. Program-only: not in layout files. A
+tiles list keeps its `.gap` across as well as down (Music's album
+tiles stand 18 points apart; no 1.0 app set a gap on tiles), and a nav
+item keeps its `.detail` for a template's DETAIL part (the queue's
+length beside Music's Queue). **Several
 windows (addition 2; the owner chose it over making Search's settings a
 dialog, 23 December 2026):** `kui_window_open` gives an app up to
 `KUI_WINDOWS_MAX` (4) windows besides its main one, each with its own

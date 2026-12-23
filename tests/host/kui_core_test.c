@@ -5036,6 +5036,70 @@ static void test_arrows_out(void)
     kui_destroy(ui);
 }
 
+/* TK7 (Music): a tiles list keeps its .gap across as well as down, and
+ * Down moves by the tiles that fit with their gaps; a nav item keeps its
+ * .detail for a template's DETAIL part (the queue's length). */
+static void test_tile_gap_and_nav_detail(void)
+{
+    kui_ui *ui = new_ui();
+    struct kui_range in;
+    /* 400 wide: tiles of 100 with gaps of 20 fit 3 ((400 + 20) / 120) */
+    kui_begin(ui, 400, 300);
+    kui_list(ui, in, KUI_KEY("t"), .variant = KUI_LIST_TILES, .width = KUI_FIXED(400),
+             .height = KUI_FIXED(300), .count = 9, .item_width = 100, .item_height = 50,
+             .gap = 20, .msg = 3)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i);
+    kui_end(ui);
+    kui_id list = kui_child_id(root_id(), kui_key("t"));
+    struct gfx_rect r0 = rect_of(ui, kui_child_id(list, kui_key_n("i", 0)));
+    struct gfx_rect r1 = rect_of(ui, kui_child_id(list, kui_key_n("i", 1)));
+    struct gfx_rect r3 = rect_of(ui, kui_child_id(list, kui_key_n("i", 3)));
+    CHECK(r1.x - r0.x == 120 && r0.w == 100, "tiles: 20 across (%d)", r1.x - r0.x);
+    CHECK(r3.y - r0.y == 70 && r3.x == r0.x, "tiles: three a row, 20 down");
+    CHECK(kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "tiles: focus");
+    struct kui_msg m;
+    while (kui_message(ui, &m)) {
+    }
+    kui_begin(ui, 400, 300);
+    kui_list(ui, in, KUI_KEY("t"), .variant = KUI_LIST_TILES, .width = KUI_FIXED(400),
+             .height = KUI_FIXED(300), .count = 9, .item_width = 100, .item_height = 50,
+             .gap = 20, .msg = 3, .value = 0)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i, .checked = i == 0);
+    kui_end(ui);
+    CHECK((key(ui, KUI_KEY_DOWN, 0) & KUI_MESSAGE) && kui_message(ui, &m) && m.value == 3,
+          "tiles: Down is three on");
+    kui_destroy(ui);
+
+    /* the nav item's detail, through a template */
+    ui = new_ui();
+    const struct kui_template *base = kui_template_builtin(KUI_NAV, 0);
+    CHECK(base != NULL && base->part_count == 2, "nav: the built-in template");
+    if (base == NULL || base->part_count != 2) {
+        kui_destroy(ui);
+        return;
+    }
+    struct kui_part parts[3] = { base->parts[0], base->parts[1] };
+    parts[2] = (struct kui_part){ .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_DETAIL,
+                                  .props = { .size = sizeof(struct kui_props),
+                                             .width = KUI_FIXED(40) } };
+    struct kui_template t = { sizeof t, "nav-count", parts, 3 };
+    uint32_t tid = 0;
+    CHECK(kui_template_add(ui, &t, &tid) == 0, "nav: a template with the detail");
+    kui_begin(ui, 300, 100);
+    kui_nav(ui, "Queue", KUI_KEY("q"), .template_id = tid, .detail = "6", .msg = 1);
+    kui_end(ui);
+    kui_id nav = kui_child_id(root_id(), kui_key("q"));
+    kui_id count = kui_child_id(kui_child_id(nav, kui_key_n("kui-part", 0)),
+                                kui_key_n("kui-part", 2));
+    int32_t at = kui__node_of(ui, count);
+    CHECK(at != KUI_NONE && ui->nodes[at].text_len == 1 &&
+          kui__text(ui, &ui->nodes[at])[0] == '6',
+          "nav: the detail shown");
+    kui_destroy(ui);
+}
+
 static void test_tell_size(void)
 {
     static struct size_state st;
@@ -5119,6 +5183,7 @@ int main(int argc, char **argv)
     test_middle_and_modifiers();
     test_tell_size();
     test_arrows_out();
+    test_tile_gap_and_nav_detail();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;
