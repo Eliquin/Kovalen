@@ -42,6 +42,8 @@
  * changed are drawn and presented (top bar, rail, page).
  */
 #include "sysmon.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 #define VERSION "1.0"
 
@@ -473,6 +475,59 @@ static void on_pointer(const struct input_event *e)
         app_invalidate(DIRTY_CONTENT);
 }
 
+/* ------------------------------------------------ reference pictures -- */
+
+/* The window drawn headless from scene.c's made-up machine, one picture
+ * per page a person checks most (PLAN.md TK7): Summary, Sensors (a
+ * sensor selected), Thermal, Power, Devices and Services (one selected). */
+#define SCENE_W 1060
+#define SCENE_H 700
+struct scene_picture { const char *name; enum page page; uint64_t expected; };
+static const struct scene_picture scene_pictures[] = {
+    { "summary",  PAGE_SUMMARY,  0xd851e0f6150b131cull },
+    { "sensors",  PAGE_SENSORS,  0x02309099b1d32cfeull },
+    { "thermal",  PAGE_THERMAL,  0x4d75b028500df061ull },
+    { "power",    PAGE_POWER,    0x9ba5b683d56af37eull },
+    { "devices",  PAGE_DEVICES,  0x770295d2e672593aull },
+    { "services", PAGE_SERVICES, 0xcb4416b5ccd7aca1ull },
+};
+
+int sysmon_pictures(void)
+{
+    ui_init();
+    scene_build();
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, SCENE_W, SCENE_H) < 0) {
+        printf("sysmon selftest: no memory for the pictures\n");
+        return 1;
+    }
+    int failures = 0;
+    for (size_t i = 0; i < sizeof scene_pictures / sizeof scene_pictures[0]; i++) {
+        app.hover_nav = app.hover_rate = app.hover_button = -1;
+        app.sensor_hover = app.device_hover = app.service_hover = app.hover_margin = -1;
+        app.device_selected = -1;
+        app.rate = 2;
+        app.margin = 10;
+        app.message[0] = '\0';
+        app.page = scene_pictures[i].page;
+        app.search_focused = app.page == PAGE_DEVICES;
+        strlcpy(app.sensor_selected, app.page == PAGE_SENSORS ? "cpu.pkg.temp" : "",
+                sizeof app.sensor_selected);
+        strlcpy(app.service_selected, app.page == PAGE_SERVICES ? "netk" : "",
+                sizeof app.service_selected);
+        struct layout l;
+        layout_compute(&s, &l);
+        gfx_reset_clip(&s);
+        draw_top(&s, &l);
+        draw_nav(&s, &l);
+        draw_content(&s, &l);
+        if (golden_check("sysmon", scene_pictures[i].name, &s, scene_pictures[i].expected) < 0)
+            failures++;
+    }
+    gfx_surface_free(&s);
+    return failures;
+}
+
 /* ----------------------------------------------------------- settings -- */
 
 /*
@@ -626,8 +681,15 @@ static void follow_choices(void)
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
-        return selftest_run();
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        for (int i = 2; i < argc; i++)
+            if (!golden_option(argc, argv, &i)) {
+                printf("usage: sysmon --selftest [--golden-out DIR]\n");
+                return 2;
+            }
+        int failed = selftest_run();
+        return failed + sysmon_pictures();
+    }
     if (argc == 3 && strcmp(argv[1], "--report") == 0)
         return report_mode(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--print") == 0)

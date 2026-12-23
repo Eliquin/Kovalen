@@ -722,6 +722,14 @@ void drivers_summary(const struct hwinfo_driver *list, uint32_t count, char *out
 /* ------------------------------------------------------------ selftest.c */
 
 int selftest_run(void);
+/* The reference pictures from scene.c's made-up machine (main.c);
+ * returns the number that differ. */
+void scene_build(void);
+/* While the pictures are drawn, the sensors' histories are the scene's
+ * (two minutes from a formula), not the sampler's. */
+extern bool scene_active;
+uint32_t scene_history(const char *key, int64_t *out, uint32_t max);
+int  sysmon_pictures(void);
 
 /* ---------------------------------------------------------------- ui ---- */
 

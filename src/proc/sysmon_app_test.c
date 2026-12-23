@@ -42,7 +42,12 @@ KTEST(the_sysmon_app_passes_its_selftest)
     const void *image;
     size_t size;
     KCHECK(program_find("sysmon", &image, &size));
-    KCHECK_EQ(RUN("sysmon", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("sysmon", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("sysmon", "--selftest"), 0);
 }
 
 KTEST(the_sysmon_app_refuses_unknown_arguments)
