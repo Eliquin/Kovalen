@@ -794,6 +794,7 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_REGION]        = { "time/region", "", 900, 620 },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", "", 900, 620 },
         [SETTINGS_SCENE_SHORT]         = { "personalisation", "", 760, 420 },
+        [SETTINGS_SCENE_PANEL]         = { "personalisation/panel", "", 900, 1100 },
         [SETTINGS_SCENE_SEARCH]        = { "personalisation", "dark", 900, 620 },
     };
     memset(out, 0, sizeof *out);

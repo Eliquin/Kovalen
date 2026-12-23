@@ -1061,7 +1061,7 @@ static void launcher_open(int stack, bool rename)
         h = desktop.work.h - 8;
     struct popup p = {
         .kind = POPUP_LAUNCHER,
-        .rect = gfx_rect_make(4, desktop.work.y + 4, w, h),
+        .rect = gfx_rect_make(panel_anchor_x(PANEL_ITEM_APPS, w), desktop.work.y + 4, w, h),
         .draw = launcher_draw,
         .pointer = launcher_pointer,
         .key = launcher_key,

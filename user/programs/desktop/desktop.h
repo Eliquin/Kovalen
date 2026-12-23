@@ -68,6 +68,7 @@
 #include "wm/protocol.h"
 #include "settings.h"
 #include "system_prefs.h"
+#include "panel_items.h"
 #include "clipboard.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
@@ -623,6 +624,14 @@ int shell_scene(void);
 /* Open a panel part's drop-down by its name ("apps", "clock" ...;
  * panel.c). False for an unknown name. */
 bool panel_open_part(const char *name);
+/* The panel's items (shell stage 2, panel_items.h): read [panel] again;
+ * the arrangement in use; where a drop-down `w` wide opens under an
+ * item (PANEL_ITEM_...). */
+void panel_items_reread(void);
+/* Use this arrangement until the settings next change (the shell scene). */
+void panel_items_use(const struct panel_items *p);
+const struct panel_items *panel_arrangement(void);
+int32_t panel_anchor_x(int item, int32_t w);
 /* Everything a frame draws, into s's clip (compose.c). */
 void compose_scene(struct gfx_surface *s);
 

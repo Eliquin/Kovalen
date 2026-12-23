@@ -167,6 +167,30 @@ int shell_scene(void)
                 failures++;
         }
     }
+    /* Shell stage 2: the items rearranged - the clock at the end, the
+     * bell and the sound hidden, the open apps in the centre - in the
+     * dark theme, with the launcher and the calendar opening under
+     * where their items now are. */
+    struct panel_items moved;
+    panel_items_read(&moved, "apps", "windows", "tray keyboard network power battery clock desktop",
+                     "bell volume");
+    panel_items_use(&moved);
+    desktop.choices.dark = 1;
+    shell_look_refresh();
+    static const struct { const char *name, *part; uint64_t expected; } items_shots[] = {
+        { "shell-items", NULL, 0xcac2f00b7db722d8ull },
+        { "shell-items-calendar", "clock", 0x1c7e248628d8d5a2ull },
+        { "shell-items-windows", "windows", 0x391ebe9ae3eb6cd0ull },
+    };
+    for (size_t i = 0; i < sizeof items_shots / sizeof items_shots[0]; i++) {
+        popup_close();
+        if (items_shots[i].part != NULL)
+            panel_open_part(items_shots[i].part);
+        gfx_reset_clip(&screen);
+        compose_scene(&screen);
+        if (golden_check("desktop", items_shots[i].name, &screen, items_shots[i].expected) < 0)
+            failures++;
+    }
     popup_close();
     printf("desktop shell scene: %s\n", failures == 0 ? "all pictures as expected" : "FAILED");
     return failures > 100 ? 100 : failures;

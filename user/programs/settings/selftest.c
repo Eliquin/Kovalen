@@ -812,6 +812,8 @@ static void test_anchors(void)
         { "security/agents", "Agents may ask you", -EACCES },
         { "accounts/lock", "Lock Now", -EACCES },
         { "notifications", "Do Not Disturb", 0 },
+        { "personalisation/panel", "Clock", -EACCES },
+        { "personalisation/panel", "Usual arrangement", -EACCES },
     };
     for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
         kui_app *a = NULL;
@@ -848,7 +850,8 @@ static void test_anchors(void)
         { "mouse", "devices/mouse" }, { "datetime", "time" }, { "appearance", "personalisation" },
         { "wallpaper", "personalisation/wallpaper" }, { "region", "time/region" },
         { "firewall", "security/firewall" }, { "startup", "apps/startup" },
-        { "battery", "power" },
+        { "battery", "power" }, { "panel", "personalisation/panel" },
+        { "taskbar", "personalisation/panel" },
     };
     for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
         int c = category_find(aliases[i].old);
@@ -1343,12 +1346,13 @@ static void test_install(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
-        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xb6554a93db95a038ull },
+        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xb6393c01fa07f651ull },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x6a35f81515d7e32cull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
-        [SETTINGS_SCENE_SHORT]         = { "short", 0xcd1e5bf3a3596e4full },
+        [SETTINGS_SCENE_SHORT]         = { "short", 0x29aef18edfc5ae9aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x3b1c62a4a8824042ull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0xdbf1fd3bdc32400dull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;

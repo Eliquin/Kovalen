@@ -19,7 +19,7 @@
  *     Keyboard, Mouse & Touchpad              (later: Bluetooth, Printers)
  *   Display, Sound, Notifications
  *   Personalisation    theme, accent, size, layout
- *     Wallpaper
+ *     Wallpaper, Panel   the panel's items: where, shown or hidden
  *   Apps               installed apps
  *     Startup apps                            (later: Default apps)
  *   Accounts
@@ -53,21 +53,22 @@ const struct category categories[] = {
     { &page_notifications, -1 },
     { &page_appearance, -1 },       /*  9: Personalisation */
     { &page_wallpaper, 9 },
-    { &page_apps, -1 },             /* 11 */
-    { &page_startup, 11 },
-    { &page_users, -1 },            /* 13: Accounts */
-    { &page_lock, 13 },
-    { &page_datetime, -1 },         /* 15: Time & Language */
-    { &page_region, 15 },
-    { &page_accessibility, -1 },    /* 17 */
-    { &page_security, -1 },         /* 18: Privacy & Security */
-    { &page_firewall, 18 },
-    { &page_agents, 18 },
-    { &page_power, -1 },            /* 21 */
+    { &page_panel, 9 },
+    { &page_apps, -1 },             /* 12 */
+    { &page_startup, 12 },
+    { &page_users, -1 },            /* 14: Accounts */
+    { &page_lock, 14 },
+    { &page_datetime, -1 },         /* 16: Time & Language */
+    { &page_region, 16 },
+    { &page_accessibility, -1 },    /* 18 */
+    { &page_security, -1 },         /* 19: Privacy & Security */
+    { &page_firewall, 19 },
+    { &page_agents, 19 },
+    { &page_power, -1 },            /* 22 */
     { &page_storage, -1 },
-    { &page_about, -1 },            /* 23 */
-    { &page_software, 23 },
-    { &page_hardware, 23 },
+    { &page_about, -1 },            /* 24 */
+    { &page_software, 24 },
+    { &page_hardware, 24 },
 };
 const int category_count = (int)(sizeof categories / sizeof categories[0]);
 

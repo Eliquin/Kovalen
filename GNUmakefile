@@ -1050,6 +1050,20 @@ kernel-version-host-test:
 	@tests/host/kernel-version-test.sh build/host/kernel-version
 host-tests: kernel-version-host-test
 
+# The Pantheon panel's item list (user/lib/panel_items.c, shell stage 2):
+# the defaults, hand-edited values, moving and hiding, random values.
+build/host/panel_items_test: tests/host/panel_items_test.c user/lib/panel_items.c \
+                             user/include/panel_items.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DPANEL_ITEMS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/panel_items_test.c user/lib/panel_items.c -o $@
+.PHONY: panel-items-host-test
+panel-items-host-test: build/host/panel_items_test
+	@printf '==> host check: '; build/host/panel_items_test
+host-tests: panel-items-host-test
+
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
 # and the sanitizers (G6).

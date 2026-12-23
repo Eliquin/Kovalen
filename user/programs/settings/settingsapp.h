@@ -457,7 +457,7 @@ int selftest_run(void);
  * headless; selftest.c hashes them). */
 enum { SETTINGS_SCENE_APPEARANCE, SETTINGS_SCENE_ACCESSIBILITY, SETTINGS_SCENE_REGION,
        SETTINGS_SCENE_NOTIFICATIONS, SETTINGS_SCENE_SHORT, SETTINGS_SCENE_SEARCH,
-       SETTINGS_SCENE_COUNT };
+       SETTINGS_SCENE_PANEL, SETTINGS_SCENE_COUNT };
 int settings_scene(int which, struct gfx_surface *out);
 /* main.c, for the self-tests: the window without a screen, on `page`,
  * w x h pixels (0, or an error; *out is the app to end in any case if
@@ -729,7 +729,7 @@ struct page {
 /* A dialog's flags on a person-only page. */
 #define PAGE_DIALOG_FLAGS KUI_PERSON_ONLY
 
-extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
+extern const struct page page_appearance, page_wallpaper, page_panel, page_display, page_notifications,
                          page_network, page_wifi, page_ethernet, page_sound, page_devices,
                          page_keyboard, page_mouse, page_users, page_lock, page_security,
                          page_firewall, page_power, page_datetime, page_storage, page_apps,

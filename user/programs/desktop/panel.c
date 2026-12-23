@@ -118,36 +118,56 @@ static void clock_text(char *out, size_t size)
     }
 }
 
-static struct gfx_rect apps_rect(void)
-{
-    return gfx_rect_make(4, 0, gfx_text_width(desktop.font_bold, "Applications") + 22,
-                         PANEL_HEIGHT);
-}
-
 #define ICONS_SHOWN 4
 
-static struct gfx_rect windows_rect(void)
+/* --- the items (shell stage 2): where each sits, from [panel] in
+ * desktop.conf (panel_items.h). The parts are the items, one to one. */
+_Static_assert(PART_APPS == PANEL_ITEM_APPS + 1 && PART_DESKTOP == PANEL_ITEM_DESKTOP + 1 &&
+               PART_LAST - PART_FIRST + 1 == PANEL_ITEM_COUNT, "a part per panel item");
+
+static struct panel_items arrangement;
+static bool arrangement_read;
+
+/* Read [panel] again (at start, and when the settings change). */
+void panel_items_reread(void)
 {
-    struct gfx_rect a = apps_rect();
-    int n = window_count();
-    int32_t w;
-    if (n == 0) {
-        w = gfx_text_width(desktop.font, "No open apps") + 8 + 8 + 20;
-    } else {
-        int icons = n < ICONS_SHOWN ? n : ICONS_SHOWN;
-        char count[8];
-        snprintf(count, sizeof count, "%d", n);
-        w = 16 + (icons - 1) * 12 + 7 + gfx_text_width(desktop.font_bold, count) + 8 + 8 + 20;
+    const char *keys[PANEL_ZONES] = { "start", "centre", "end" };
+    const char *v[PANEL_ZONES + 1];
+    for (int z = 0; z < PANEL_ZONES; z++)
+        v[z] = settings_get_string(desktop.settings, "panel", keys[z], NULL);
+    v[PANEL_ZONES] = settings_get_string(desktop.settings, "panel", "hidden", "");
+    struct panel_items next;
+    panel_items_read(&next, v[0], v[1], v[2], v[PANEL_ZONES]);
+    if (!arrangement_read || memcmp(&next, &arrangement, sizeof next) != 0) {
+        arrangement = next;
+        arrangement_read = true;
+        damage(panel_rect());
     }
-    return gfx_rect_make(a.x + a.w + 4, 0, w, PANEL_HEIGHT);
 }
 
-struct gfx_rect panel_clock_rect(void)
+void panel_items_use(const struct panel_items *p)
 {
-    char text[48];
-    clock_text(text, sizeof text);
-    int32_t w = gfx_text_width(desktop.font_bold, text) + 24;
-    return gfx_rect_make((desktop.width - w) / 2, 0, w, PANEL_HEIGHT);
+    arrangement = *p;
+    arrangement_read = true;
+    damage(panel_rect());
+}
+
+const struct panel_items *panel_arrangement(void)
+{
+    if (!arrangement_read)
+        panel_items_reread();
+    return &arrangement;
+}
+
+static int32_t windows_width(void)
+{
+    int n = window_count();
+    if (n == 0)
+        return gfx_text_width(desktop.font, "No open apps") + 8 + 8 + 20;
+    int icons = n < ICONS_SHOWN ? n : ICONS_SHOWN;
+    char count[8];
+    snprintf(count, sizeof count, "%d", n);
+    return 16 + (icons - 1) * 12 + 7 + gfx_text_width(desktop.font_bold, count) + 8 + 8 + 20;
 }
 
 /* The keyboard layout in use ("us", "de"...), as the input hub says. */
@@ -164,72 +184,139 @@ static const char *layout_code(void)
     return code;
 }
 
-static struct gfx_rect desktop_strip_rect(void)
+/* A part's width now: 0 when hidden, or when there is nothing to show
+ * (no battery, no sound card, no network adapter). */
+static int32_t part_width(enum part p)
 {
-    return gfx_rect_make(desktop.width - DESKTOP_W, 0, DESKTOP_W, PANEL_HEIGHT);
+    if (!panel_items_shown(panel_arrangement(), (int)p - 1))
+        return 0;
+    switch (p) {
+    case PART_APPS:     return gfx_text_width(desktop.font_bold, "Applications") + 22;
+    case PART_WINDOWS:  return windows_width();
+    case PART_CLOCK: {
+        char text[48];
+        clock_text(text, sizeof text);
+        return gfx_text_width(desktop.font_bold, text) + 24;
+    }
+    case PART_TRAY:     return 26;
+    case PART_KEYBOARD: return gfx_text_width(desktop.font_small, layout_code()) + 12 + 18;
+    case PART_POWER:    return GLYPH_W;
+    case PART_BATTERY:  return battery_icon_shown() ? BATTERY_W : 0;
+    case PART_NETWORK:  return net_icon_shown() ? GLYPH_W : 0;
+    case PART_VOLUME:   return volume_icon_shown() ? GLYPH_W : 0;
+    case PART_BELL:     return GLYPH_W;
+    case PART_DESKTOP:  return DESKTOP_W;
+    default:            return 0;
+    }
 }
 
-/* From the edge inwards: bell, sound, network, battery, power, keyboard,
- * tray. A part that isn't shown has no width and takes no room. */
-static struct gfx_rect left_of(struct gfx_rect r, int32_t width, int32_t gap)
+/* Every part's place, from the arrangement:
+ *   start   from the left edge (4 px in), 4 px apart;
+ *   end     from the right edge inwards, 2 px apart - 4 px from the
+ *           edge and next to the show-desktop strip, which sits flush
+ *           against the edge;
+ *   centre  centred on the screen, 4 px apart, pushed aside rather than
+ *           over the start or the end.
+ * A part not shown gets an empty rectangle where it would be (a drop-
+ * down opened from it, by a key or the scene, still opens there). Cheap (a dozen widths), so
+ * it is worked out when asked rather than kept and gone stale. */
+static void layout(struct gfx_rect rects[PART_LAST + 1])
 {
-    if (width == 0)
-        return gfx_rect_make(r.x, 0, 0, PANEL_HEIGHT);
-    return gfx_rect_make(r.x - gap - width, 0, width, PANEL_HEIGHT);
-}
-
-static struct gfx_rect bell_rect(void)
-{
-    return left_of(desktop_strip_rect(), GLYPH_W, 4);
-}
-
-static struct gfx_rect volume_rect(void)
-{
-    return left_of(bell_rect(), volume_icon_shown() ? GLYPH_W : 0, 2);
-}
-
-static struct gfx_rect network_rect(void)
-{
-    return left_of(volume_rect(), net_icon_shown() ? GLYPH_W : 0, 2);
-}
-
-static struct gfx_rect battery_rect(void)
-{
-    return left_of(network_rect(), battery_icon_shown() ? BATTERY_W : 0, 2);
-}
-
-static struct gfx_rect power_rect(void)
-{
-    return left_of(battery_rect(), GLYPH_W, 2);
-}
-
-static struct gfx_rect keyboard_rect(void)
-{
-    int32_t w = gfx_text_width(desktop.font_small, layout_code()) + 12 + 18;
-    return left_of(power_rect(), w, 2);
-}
-
-static struct gfx_rect tray_rect(void)
-{
-    return left_of(keyboard_rect(), 26, 2);
+    const struct panel_items *a = panel_arrangement();
+    for (int p = 0; p <= PART_LAST; p++)
+        rects[p] = gfx_rect_make(0, 0, 0, 0);
+    int32_t x = 4;
+    for (int i = 0; i < a->count[PANEL_START]; i++) {
+        enum part p = (enum part)(a->order[PANEL_START][i] + 1);
+        int32_t w = part_width(p);
+        rects[p] = gfx_rect_make(x, 0, w, PANEL_HEIGHT);
+        if (w > 0)
+            x += w + 4;
+    }
+    int32_t start_end = x;
+    int32_t right = desktop.width;
+    enum part after = PART_NOTHING;     /* the part to the right, placed last */
+    for (int i = a->count[PANEL_END] - 1; i >= 0; i--) {
+        enum part p = (enum part)(a->order[PANEL_END][i] + 1);
+        int32_t w = part_width(p);
+        if (w == 0) {
+            rects[p] = gfx_rect_make(right, 0, 0, PANEL_HEIGHT);
+            continue;
+        }
+        int32_t gap = after == PART_NOTHING ? (p == PART_DESKTOP ? 0 : 4)
+                      : (p == PART_DESKTOP || after == PART_DESKTOP) ? 4 : 2;
+        right -= gap + w;
+        rects[p] = gfx_rect_make(right, 0, w, PANEL_HEIGHT);
+        after = p;
+    }
+    int32_t total = 0, shown = 0;
+    for (int i = 0; i < a->count[PANEL_CENTRE]; i++) {
+        int32_t w = part_width((enum part)(a->order[PANEL_CENTRE][i] + 1));
+        if (w > 0) {
+            total += (shown > 0 ? 4 : 0) + w;
+            shown++;
+        }
+    }
+    x = (desktop.width - total) / 2;
+    if (x + total > right - 4)
+        x = right - 4 - total;
+    if (x < start_end)
+        x = start_end;
+    for (int i = 0; i < a->count[PANEL_CENTRE]; i++) {
+        enum part p = (enum part)(a->order[PANEL_CENTRE][i] + 1);
+        int32_t w = part_width(p);
+        rects[p] = gfx_rect_make(x, 0, w, PANEL_HEIGHT);
+        if (w > 0)
+            x += w + 4;
+    }
 }
 
 static struct gfx_rect part_rect(enum part p)
 {
-    switch (p) {
-    case PART_APPS:    return apps_rect();
-    case PART_WINDOWS: return windows_rect();
-    case PART_CLOCK:   return panel_clock_rect();
-    case PART_BELL:    return bell_rect();
-    case PART_NETWORK: return network_rect();
-    case PART_VOLUME:  return volume_rect();
-    case PART_KEYBOARD: return keyboard_rect();
-    case PART_TRAY:    return tray_rect();
-    case PART_POWER:   return power_rect();
-    case PART_BATTERY: return battery_rect();
-    case PART_DESKTOP: return desktop_strip_rect();
-    default:           return gfx_rect_make(0, 0, 0, 0);
-    }
+    struct gfx_rect rects[PART_LAST + 1];
+    if (p < PART_FIRST || p > PART_LAST)
+        return gfx_rect_make(0, 0, 0, 0);
+    layout(rects);
+    return rects[p];
+}
+
+static struct gfx_rect apps_rect(void)      { return part_rect(PART_APPS); }
+static struct gfx_rect windows_rect(void)   { return part_rect(PART_WINDOWS); }
+static struct gfx_rect bell_rect(void)      { return part_rect(PART_BELL); }
+static struct gfx_rect volume_rect(void)    { return part_rect(PART_VOLUME); }
+static struct gfx_rect network_rect(void)   { return part_rect(PART_NETWORK); }
+static struct gfx_rect battery_rect(void)   { return part_rect(PART_BATTERY); }
+static struct gfx_rect power_rect(void)     { return part_rect(PART_POWER); }
+static struct gfx_rect keyboard_rect(void)  { return part_rect(PART_KEYBOARD); }
+static struct gfx_rect tray_rect(void)      { return part_rect(PART_TRAY); }
+static struct gfx_rect desktop_strip_rect(void) { return part_rect(PART_DESKTOP); }
+
+struct gfx_rect panel_clock_rect(void)
+{
+    return part_rect(PART_CLOCK);
+}
+
+/* Where a drop-down `w` wide opens under a part: aligned with its left
+ * edge in the start zone, its right edge in the end zone, centred in the
+ * centre - and kept on the screen. A hidden part: the zone's edge. */
+int32_t panel_anchor_x(int item, int32_t w)
+{
+    enum panel_zone z;
+    int at;
+    panel_items_where(panel_arrangement(), item, &z, &at);
+    struct gfx_rect r = part_rect((enum part)(item + 1));
+    int32_t x;
+    if (z == PANEL_END)
+        x = gfx_rect_empty(r) ? desktop.width - 4 - w : r.x + r.w - w;
+    else if (z == PANEL_CENTRE)
+        x = gfx_rect_empty(r) ? (desktop.width - w) / 2 : r.x + r.w / 2 - w / 2;
+    else
+        x = gfx_rect_empty(r) ? 4 : r.x;
+    if (x + w > desktop.width - 4)
+        x = desktop.width - 4 - w;
+    if (x < 4)
+        x = 4;
+    return x;
 }
 
 static enum part part_at(int32_t x, int32_t y)
@@ -302,6 +389,8 @@ void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 
 static void draw_part_background(struct gfx_surface *s, enum part p)
 {
+    if (gfx_rect_empty(part_rect(p)))
+        return;                         /* hidden, or nothing to show */
     if (p == PART_DESKTOP) {
         /* Windows 7's corner: set off by a line, lit under the pointer. */
         struct gfx_rect r = desktop_strip_rect();
@@ -318,25 +407,12 @@ static void draw_part_background(struct gfx_surface *s, enum part p)
         draw_flat_hover(s, r, PILL_RADIUS, pressed == p || part_open(p));
 }
 
-void panel_draw(struct gfx_surface *s)
+/* The open apps: their icons overlapping, how many, and a chevron. */
+static void draw_windows_part(struct gfx_surface *s, struct gfx_rect wr)
 {
-    struct gfx_rect bar = panel_rect();
-    if (gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
-        return;
-    gfx_fill_rect(s, bar, PANEL_BACKGROUND);
-    gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, PANEL_EDGE);
-
-    for (enum part p = PART_FIRST; p <= PART_LAST; p++)
-        draw_part_background(s, p);
-
-    gfx_draw_text_in(s, desktop.font_bold, apps_rect(), "Applications", GFX_ALIGN_CENTER,
-                     FLAT_TEXT);
-
-    /* The open apps: their icons overlapping, how many, and a chevron. */
-    struct gfx_rect wr = windows_rect();
+    int32_t mid = wr.y + wr.h / 2;
     int n = window_count();
     int32_t x = wr.x + 10;
-    int32_t mid = wr.y + wr.h / 2;
     if (n == 0) {
         int32_t tw = gfx_text_width(desktop.font, "No open apps");
         gfx_draw_text_in(s, desktop.font, gfx_rect_make(x, wr.y, tw, wr.h), "No open apps",
@@ -362,42 +438,69 @@ void panel_draw(struct gfx_surface *s)
     draw_chevron(s, (float)x + 4.0f, (float)mid + 0.5f, popup.kind == POPUP_WINDOWLIST,
                  FLAT_TEXT);
 
-    char clock[48];
-    clock_text(clock, sizeof clock);
-    gfx_draw_text_in(s, desktop.font_bold, panel_clock_rect(), clock, GFX_ALIGN_CENTER,
+}
+
+void panel_draw(struct gfx_surface *s)
+{
+    struct gfx_rect bar = panel_rect();
+    if (gfx_rect_empty(gfx_rect_intersect(bar, s->clip)))
+        return;
+    gfx_fill_rect(s, bar, PANEL_BACKGROUND);
+    gfx_draw_hline(s, bar.x, bar.y + bar.h - 1, bar.w, PANEL_EDGE);
+
+    for (enum part p = PART_FIRST; p <= PART_LAST; p++)
+        draw_part_background(s, p);
+
+    gfx_draw_text_in(s, desktop.font_bold, apps_rect(), "Applications", GFX_ALIGN_CENTER,
                      FLAT_TEXT);
+    int32_t mid = PANEL_HEIGHT / 2;
+    struct gfx_rect wr = windows_rect();
+    if (!gfx_rect_empty(wr))
+        draw_windows_part(s, wr);
+
+    if (!gfx_rect_empty(panel_clock_rect())) {
+        char clock[48];
+        clock_text(clock, sizeof clock);
+        gfx_draw_text_in(s, desktop.font_bold, panel_clock_rect(), clock, GFX_ALIGN_CENTER,
+                         FLAT_TEXT);
+    }
 
     /* The right side: the tray's chevron, the layout in a little
      * outlined box, power, network, sound, the bell. */
     struct gfx_rect tr = tray_rect();
-    draw_chevron(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 0.5f,
-                 popup.kind == POPUP_TRAY, FLAT_TEXT);
-    if (tray_count() > 0)
-        gfx_fill_circle(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 7.5f, 1.5f, FLAT_TEXT);
-    if (volume_icon_shown()) {
-        struct gfx_rect vr = volume_rect();
+    if (!gfx_rect_empty(tr)) {
+        draw_chevron(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 0.5f,
+                     popup.kind == POPUP_TRAY, FLAT_TEXT);
+        if (tray_count() > 0)
+            gfx_fill_circle(s, (float)tr.x + (float)tr.w / 2.0f, (float)mid + 7.5f, 1.5f,
+                            FLAT_TEXT);
+    }
+    struct gfx_rect vr = volume_rect();     /* (empty when not shown) */
+    if (!gfx_rect_empty(vr))
         draw_speaker(s, (float)vr.x + (float)vr.w / 2.0f + 1.0f, (float)mid, FLAT_TEXT);
-    }
-    if (net_icon_shown()) {
-        struct gfx_rect nr = network_rect();
+    struct gfx_rect nr = network_rect();
+    if (!gfx_rect_empty(nr))
         draw_net_glyph(s, (float)nr.x + (float)nr.w / 2.0f, (float)mid, FLAT_TEXT);
-    }
-    if (battery_icon_shown()) {
-        struct gfx_rect br = battery_rect();
+    struct gfx_rect br = battery_rect();
+    if (!gfx_rect_empty(br))
         draw_battery_glyph(s, (float)br.x + (float)br.w / 2.0f, (float)mid, FLAT_TEXT);
-    }
     struct gfx_rect bl = bell_rect();
-    float bx = (float)bl.x + (float)bl.w / 2.0f;
-    draw_bell(s, bx, (float)mid, FLAT_TEXT);
-    if (notify_unseen() > 0) {
-        gfx_fill_circle(s, bx + 5.5f, (float)mid - 5.5f, 2.8f, gfx_rgb(0xFF, 0x5A, 0x4A));
+    if (!gfx_rect_empty(bl)) {
+        float bx = (float)bl.x + (float)bl.w / 2.0f;
+        draw_bell(s, bx, (float)mid, FLAT_TEXT);
+        if (notify_unseen() > 0)
+            gfx_fill_circle(s, bx + 5.5f, (float)mid - 5.5f, 2.8f, gfx_rgb(0xFF, 0x5A, 0x4A));
     }
     struct gfx_rect kr = keyboard_rect();
-    struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
-    gfx_draw_round_rect(s, box, 4, 1, shell_tint(0xB0));
-    gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER, FLAT_TEXT);
+    if (!gfx_rect_empty(kr)) {
+        struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
+        gfx_draw_round_rect(s, box, 4, 1, shell_tint(0xB0));
+        gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER,
+                         FLAT_TEXT);
+    }
     struct gfx_rect pr = power_rect();
-    draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
+    if (!gfx_rect_empty(pr))
+        draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
 }
 
 /* Settings, at one of its pages. */
@@ -818,6 +921,7 @@ static void window_list_toggle(void)
 
 void panel_settings_changed(void)
 {
+    panel_items_reread();               /* [panel]: the items' places */
     if (popup.kind != POPUP_WINDOWLIST)
         return;
     bool was = wl.icons_only;
@@ -860,18 +964,11 @@ static void activate_part(enum part p)
  * "volume", "desktop". False for an unknown name. */
 bool panel_open_part(const char *name)
 {
-    static const struct { const char *name; enum part part; } names[] = {
-        { "apps", PART_APPS }, { "windows", PART_WINDOWS }, { "clock", PART_CLOCK },
-        { "keyboard", PART_KEYBOARD }, { "tray", PART_TRAY }, { "power", PART_POWER },
-        { "battery", PART_BATTERY }, { "bell", PART_BELL }, { "network", PART_NETWORK },
-        { "volume", PART_VOLUME }, { "desktop", PART_DESKTOP },
-    };
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (strcmp(names[i].name, name) == 0) {
-            activate_part(names[i].part);
-            return true;
-        }
-    return false;
+    int item = panel_item_find(name, strlen(name));
+    if (item < 0)
+        return false;
+    activate_part((enum part)(item + 1));
+    return true;
 }
 
 bool panel_pointer(const struct input_event *e)
