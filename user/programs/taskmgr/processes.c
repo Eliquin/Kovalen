@@ -13,7 +13,8 @@
  * line, priority); a right-click on the headings (or the Menu key with
  * nothing selected) opens a menu of check marks to choose, as in Windows,
  * and the Settings page has the same list. model.c's columns_layout()
- * decides the widths from the table's measured width: when the window is
+ * decides the widths from the page's width (kui tells it in MSG_BODY_SIZE,
+ * app.body_w, less the scroll lane when the rows overflow): when the window is
  * narrow, the least important chosen columns are left out of the layout -
  * never squeezed into "..." - and come back when it widens.
  *

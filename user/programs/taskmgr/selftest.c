@@ -1667,17 +1667,17 @@ static void test_window(void)
 }
 
 /* The window drawn headless (scene.c), its pixels hashed: the pictures
- * the Task Manager keeps when it moves to kui (TK7). A changed hash is
- * printed with the new number; the picture is looked at (--golden-out)
- * before the number here changes. */
+ * of the Task Manager on kui (TK7; compared side by side with the ones
+ * its old code drew). A changed hash is printed with the new number; the
+ * picture is looked at (--golden-out) before the number here changes. */
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[TASKMGR_SCENE_COUNT] = {
-        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x3574dc108a569076ull },
-        [TASKMGR_SCENE_MENU]      = { "menu", 0x55868734d80c6618ull },
-        [TASKMGR_SCENE_CPU]       = { "cpu", 0x8865d8e71004152dull },
-        [TASKMGR_SCENE_MEMORY]    = { "memory", 0x82d1c6313a881444ull },
-        [TASKMGR_SCENE_SERVICES]  = { "services", 0x61e355c88c45c21dull },
+        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x02fe169f5fdae22aull },
+        [TASKMGR_SCENE_MENU]      = { "menu", 0x956f20640349d9b2ull },
+        [TASKMGR_SCENE_CPU]       = { "cpu", 0x47efb8e8eb4a4a53ull },
+        [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
+        [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;
