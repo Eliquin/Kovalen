@@ -178,6 +178,7 @@ make kovalen-musl    # build/musl/kovalen/libkovalen-musl.a
 | Part | What a program gets |
 |---|---|
 | `user/wm` | `wm/wm.h`: windows on the desktop (or the whole screen without one), events, frame callbacks, whole frames (`WM_FLAG_FLIP`), full screen, clipboard, drag and drop |
+| `user/wm/wm_flat.c` | `wm/wm_flat.h`: the same windows with only numbers and plain structs across the interface, for other languages (Rust's winit and softbuffer back ends, docs/RUST.md section 8) |
 | `user/gfx` (+ its fonts) | `gfx/gfx.h`: surfaces, rectangles, text, images, gradients |
 | `user/look` | `look/look.h`, `look/edit.h`: the system's look (colours, frames) and the one-line text field |
 | `user/lib`: `audio.c`, `clipboard.c`, `util.c`, `settings.c`, `settings_format.c`, `safesave.c` | `kovalen.h`'s sound streams (`audio_stream_*`, the clock `audio_stream_position`), the clipboard, `uptime_ms`/`uptime_ns`, `error_name`, settings, safe saving |

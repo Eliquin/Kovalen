@@ -40,7 +40,7 @@ command -v cargo > /dev/null 2>&1 ||
 # with spaces stays one flag. Cargo reads it before RUSTFLAGS, so the
 # caller's flags are folded in after ours rather than lost.
 us=$(printf '\037')
-flags="-Clink-self-contained=no${us}-Crelocation-model=static${us}-Ctarget-feature=+crt-static${us}-Cpanic=abort${us}-Lnative=$KV_RUST_UNWIND${us}--cfg=rustix_use_libc"
+flags="-Clink-self-contained=no${us}-Crelocation-model=static${us}-Ctarget-feature=+crt-static${us}-Cpanic=abort${us}-Lnative=$KV_RUST_UNWIND${us}--cfg=rustix_use_libc${us}--cfg=kovalen"
 if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
     flags="$flags$us$CARGO_ENCODED_RUSTFLAGS"
 elif [ -n "${RUSTFLAGS:-}" ]; then

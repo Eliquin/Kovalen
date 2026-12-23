@@ -109,14 +109,18 @@ section 3).
 
 `user/rust/rust.mk` builds every folder of `user/rust/`: one with a
 `Cargo.toml` through `kovalen-cargo build --release --locked --offline`
-(its `Cargo.lock` is committed; nothing is fetched), one with a `main.rs`
+(its `Cargo.lock` is committed; crates.io dependencies, pinned by SHA-256
+there, are fetched first by `kovalen-cargo fetch --locked`; section 8),
+one with a `main.rs`
 alone through `kovalen-rustc` (edition 2021, `-C opt-level=2 -g -D
 warnings`). Results go to `build/rust/bin/`, are checked (section 3.3),
 then copied to `build/user/bin/` where the image rules strip and hash
 every program. `make rust` builds them alone.
 
 The programs are test programs (`RUST_PROGRAMS` in the GNUmakefile):
-`rusthello` (a cargo crate) and `rusttests` (one file). They go on the
+`rusthello` (a cargo crate), `rusttests` (one file) and `glowmoth` (a
+game in a window, section 8). `user/rust/lib/` (crates programs use) and
+`user/rust/patches/` (section 8) are not programs. They go on the
 **test images only** - every image made from `build/limine-test.conf`, with
 their own list of hashes `build/test/hashes.b2` (make_iso's sixth
 argument) - so `make` (kovalen.iso) and `make release`, whose list of
@@ -183,7 +187,11 @@ build stops, naming the problem, if:
 4. a `PT_LOAD` segment is writable and executable;
 5. any function outside Kovalen's `libc.a` executes a `syscall`,
    `sysenter` or `int $0x80` instruction (or no system call instruction
-   is found at all: the disassembly was not readable).
+   is found at all: the disassembly was not readable). A program that
+   links Kovalen's own C libraries (the musl bridge, whose functions make
+   Kovalen's system calls) names them after `libc.a`: their global
+   functions are allowed by name, their local ones only by name and size
+   (section 8.1).
 
 Check 5 is a **lint**, not a proof. It reads the disassembly and trusts
 symbol names: code made at run time or hidden in data is not seen, and a
@@ -207,7 +215,8 @@ program with an inline `syscall`, `int 0x80` and `sysenter` (all three
 named), a program built for Linux by plain
 `rustc --target x86_64-unknown-linux-musl` (no note), and copies of
 `rusthello` stripped (no `__kv_dispatch`), made a PIE's type, given a
-`PT_INTERP`, and given a W+X segment.
+`PT_INTERP`, and given a W+X segment, and a raw call under the name of
+one of the bridge's local helpers with the bridge given (named too).
 
 The check runs in the make rules and is in the SDK
 (`KOVALEN_RUST_CHECK`), not inside `kovalen-rustc`/`kovalen-cargo`: the
@@ -398,4 +407,151 @@ there.
 - **IPv6** (`[::1]`): Kovalen has no IPv6; std returns the error.
 
 Next (PLAN.md): the Redox survey (Rust step 2), `wordcraft-cli` (step 3),
-then the egui backend.
+then egui (section 8).
+
+## 8. Windows: winit and softbuffer (Rust step 4)
+
+A Rust program opens Kovalen windows the way it would on Linux or
+Windows: through [winit](https://github.com/rust-windowing/winit)
+(windows, input, the event loop) and
+[softbuffer](https://github.com/rust-windowing/softbuffer) (a picture
+drawn on the processor, shown in the window). Both carry a Kovalen back
+end, so the program's source is the ordinary one:
+
+```toml
+[dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "=0.4.8", default-features = false }
+
+[patch.crates-io]   # Kovalen's back ends (tools/fetch_rust_crates.sh)
+winit = { path = "../../../build/rust/crates/winit-0.30.13" }
+softbuffer = { path = "../../../build/rust/crates/softbuffer-0.4.8" }
+raw-window-handle = { path = "../../../build/rust/crates/raw-window-handle-0.6.2" }
+```
+
+### 8.1 The layers
+
+| Layer | Where | What it does |
+|---|---|---|
+| The flat C interface | `user/wm/wm_flat.h`, `wm_flat.c` (in the musl bridge `libkovalen-musl.a`, and in `libkovalen.a`) | Kovalen's window client (`wm.h`) with nothing but numbers, sizes and plain structs across it, for other languages: windows are named by a number never used twice (a closed window's number is refused with `ENOENT`, never mistaken for a new one); `kvw_present` copies a picture in, clipped to the window, opaque, with up to 32 damage boxes (cut to the window; more become their union); `kvw_wait` gives one flat `struct kvw_event` (keys with their text, the pointer, focus, close, resize, visibility, the frame callback, settings, the desktop gone) or wakes up through a pipe another thread writes (`kvw_wake`). An ABI number and the event's size are checked at start. |
+| `kovalen-window` | `user/rust/lib/kovalen-window` (MIT) | The safe Rust crate over it: `open`, `present`, `wait`, `set_size` ... return `Result`; every size and length is checked before it crosses; the C library is not thread-safe, so one lock guards it, and a thread blocked in `wait` is woken through the pipe when another thread needs the library (it waits at most 10 ms a slice when there is no desktop, and empties the pipe itself then). Neither side can starve the other: a waiter told to let go first looks for an event without waiting, and a thread calling the library nonstop yields (a bounded number of times) to a waiter about to take the lock, as std's Mutex is not fair. With no window open, a wait watches only the pipe and the time: wm.h disconnects when the last window closes, and that is "no windows now", not "the desktop is gone" (a program may close its last window and open another). Its `Key` enum mirrors the kernel's key codes, checked against the C side's count at start. |
+| winit's back end | `user/rust/patches/winit-0.30.13/` (`src/platform_impl/kovalen/`, and `winit-0.30.13.patch`: `build.rs`, `Cargo.toml` and the platform lists) | winit 0.30's whole platform interface: `EventLoop` with `run_app`; `EventLoopProxy` (wakes the loop through the pipe), `ControlFlow::Wait`/`WaitUntil`/`Poll`, windows with title, size (asked sizes are kept between 64 and 4096 and on the screen; the answer comes as `Resized`), full screen, cursor icons, focus, scale factor (Settings' scale) and theme (Settings' look; both followed while running); keys as winit's `PhysicalKey`, `Key` (text with Shift, AltGr and dead keys applied by Kovalen), `location`, `repeat` and modifiers; the pointer (`CursorMoved`, `CursorEntered`/`Left`, buttons, the wheel in lines both ways, `MouseMotion`). `request_redraw` asks the desktop for a frame callback and delivers `RedrawRequested` when it comes (or after 250 ms if none does), so a program that redraws in every `RedrawRequested` runs at the screen's rate and no faster. What Kovalen has not (window position, maximize and minimize asked by the program - the person does them -, icons, IME, transparency, custom cursors, drag-resize from the program) is a no-op or `NotSupported`, as winit allows. |
+| softbuffer's back end | `user/rust/patches/softbuffer-0.4.8/` | A buffer of the window's size in the program (`try_reserve`: a size the program cannot have is an error, not an abort); `present` and `present_with_damage` copy it into the window (damage outside is `DamageOutOfRange`); sizes above 4096 are `SizeOutOfRange`; `buffer.age()` is honest (1 after a present). |
+| raw-window-handle | `user/rust/patches/raw-window-handle-0.6.2/` | A `Kovalen` window handle (the window's number) and display handle, so softbuffer and winit meet. |
+
+Why pixels are copied rather than lent: the window's buffer is the
+desktop's shared memory, which a resize replaces under the program
+(`wm.c` unmaps the old one while events are read); a Rust slice into it
+could outlive it. One copy per frame of the damaged part is cheap next to
+drawing it.
+
+**How winit is told it is on Kovalen.** Rust's target says Linux, so
+winit would choose X11 and Wayland. `tools/kovalen-cargo` and
+`kovalen-rustc` pass `--cfg=kovalen` (section 3), and the patched crates
+choose Kovalen by it (`cfg(kovalen)` in code, `[target.'cfg(kovalen)']`
+in their `Cargo.toml`, so no X11, Wayland or `calloop` crate is even
+built). Built without it (a plain cargo), `kovalen-window`'s build stops
+with a message.
+
+**The patched crates are not committed.** `tools/fetch_rust_crates.sh`
+fetches each `.crate` from crates.io into `external/rust-crates/`, checks
+its SHA-256 (the one crates.io's index publishes), unpacks it into
+`build/rust/crates/`, applies `NAME-VERSION.patch` and copies
+`NAME-VERSION/` over it; `rust.mk` runs it again when a patch changes.
+A patch must fit exactly (`patch -F0`, no fuzz), and a crate folder that
+is missing is fetched again even if the stamp is there. The other
+dependencies are plain crates.io crates in the program's `Cargo.lock`
+(with their SHA-256s), fetched by `kovalen-cargo fetch --locked`: that
+needs the network when cargo's cache is cold (K613), and cargo refuses
+any crate whose bytes don't match the lock's checksum. They are, for glowmoth: `bitflags`, `cursor-icon`,
+`dpi`, `smol_str`, `tracing`, `tracing-core`, `pin-project-lite` and, at
+build time, `cfg_aliases`.
+
+**The check after the link** (section 3.3) is given the bridge
+(`libkovalen-musl.a`) as well: its functions make Kovalen's own system
+calls through `kovalen.h`, as every native program does. Its global
+functions are allowed by name, its local (static) ones only as local
+functions of the same name AND size (a static name need not be unique);
+anything else that makes one is still refused (`make rust-check-test`
+checks a raw call under a bridge helper's name).
+
+### 8.2 glowmoth, the test program
+
+`user/rust/glowmoth`: a small original game (fly a moth to the lanterns
+before they burn out; each one that goes out lets in another shade, and
+three touches end the night). It is a plain winit + softbuffer program -
+the same `main.rs` would build for Linux or Windows - drawing a 640x400
+picture scaled to the window (arrows or WASD, or the pointer; Enter or a
+click starts, Space pauses, Esc quits). It is on the test images only
+(`RUST_PROGRAMS`).
+
+`glowmoth --selftest [--golden-out DIR]` (KTEST
+`rust_window_game_plays_resizes_and_closes`, `src/proc/rust_window_test.c`):
+
+1. The game alone: its rules (a lantern scores, a pause stops the game,
+   keys and the pointer move the moth, a shade costs one life and not
+   two, the last life ends the game, the best score is kept) and three
+   golden pictures (title, a scripted game, the end; golden.h's FNV-1a,
+   saved as BMP/PNG with `--golden-out`).
+2. In a real window, what a careless program may do: a 1x1 window
+   (raised to 64), a 100000x100000 one (cut to the screen), back to
+   640x400 (each answered by `Resized`); a 5000x5000 softbuffer buffer
+   (`SizeOutOfRange`); a picture for a window closed a moment before
+   (`ENOENT`), its size and title (errors), a second close (nothing); a
+   short picture, a picture of no size and one too wide (refused); damage
+   boxes at `i32::MAX`, negative, empty and of `u32::MAX` size (cut to the
+   window); a title with a NUL and one too long (cut); a window and a
+   size too big (refused). Then another thread wakes the event loop,
+   which waits with no time limit and draws nothing of its own: 20 user
+   events through `EventLoopProxy` (each must arrive, in order) and a
+   `request_redraw` (its `RedrawRequested` must come).
+3. Played by the test as a person would, while a second thread of the
+   program calls the window library nonstop: Enter, the right arrow
+   held, Space twice, the pointer across the window, a click, Super+Up
+   (maximize: the program checks it got bigger), F2 and Alt+F4. On F2
+   the program shows a picture whose every pixel says where it is in the
+   window; the test reads it back from the framebuffer around the
+   screen's middle, so a copy with a wrong offset or stride fails. On
+   Alt+F4 the program closes its last window inside the event loop, runs
+   300 ms with none, opens a new one, shows a frame in it and ends with
+   exit code 0. The exit code's bits say what was missed; the summary
+   line counts frames, wake-test events and the other thread's calls.
+
+A screenshot of a test: `TEST_MONITOR=PATH make test-one KTEST=...` puts
+QEMU's monitor on a Unix socket; the test logs `rust_window_test:
+glowmoth is playing` while the maximized game runs, and a `screendump
+FILE.ppm` sent to the socket then takes the picture.
+
+**Sizes** (Rust 1.97.0, `opt-level=2`): glowmoth is 7,665,120 bytes as
+linked with `-g`, 1,088,968 shipped (`strip --strip-debug`) and 887,152
+with `strip --strip-all` - about 380 KB more than `rusthello` stripped
+the same way, for winit, softbuffer, the game, its self-test and the window client.
+
+**Licences** (`cargo metadata` on the program; nothing GPL, LGPL, AGPL or
+MPL): winit Apache-2.0; softbuffer, bitflags, smol_str MIT OR Apache-2.0;
+raw-window-handle, cursor-icon MIT OR Apache-2.0 OR Zlib; dpi Apache-2.0
+AND MIT; tracing, tracing-core, cfg_aliases MIT; pin-project-lite
+Apache-2.0 OR MIT; kovalen-window and glowmoth MIT. Kovalen's changes to
+the three patched crates are under each crate's own licence. glowmoth is
+a test program, so no stick carries these yet; the first Rust program
+with a window that ships adds their notices (`tools/rust_notices.sh`) and
+`/res/licenses` entries.
+
+### 8.3 What is open
+
+- **egui** (the step after this, PLAN.md Rust step 4): egui with a
+  processor renderer (egui's shapes into the softbuffer picture) on top
+  of this back end, then our clipboard and file dialogs - the way to
+  WordCraft (K610).
+- **The clipboard, drag and drop, IME and text input fields** are not in
+  the flat interface yet (winit has no clipboard of its own; egui will
+  need ours; K611).
+- **One window per program in the test**: the back end handles several
+  (up to Kovalen's 8 per program), but only one is tested.
+- **The starvation test is weak** (K614): it runs a thread calling the
+  library nonstop during play, but the old code passed it too.
+- **Building the test images fetches crates** from crates.io when
+  cargo's cache lacks them (K613).
+- **Not on the Legion yet**; frame pacing and the picture's copy cost are
+  measured there first (K612).
+

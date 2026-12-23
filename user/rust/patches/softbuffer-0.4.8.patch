@@ -1,0 +1,168 @@
+# softbuffer-0.4.8 for Kovalen: the Kovalen back end's hooks into upstream files (the
+# back end itself is in user/rust/patches/softbuffer-0.4.8/). Applied by
+# tools/fetch_rust_crates.sh to the crate from crates.io (SHA-256 pinned).
+# Licence: the crate's own; these changes are under the same terms.
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -124,28 +124,28 @@
+ [dev-dependencies.winit]
+ version = "0.30.0"
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.as-raw-xcb-connection]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.as-raw-xcb-connection]
+ version = "1.0.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.bytemuck]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.bytemuck]
+ version = "1.12.3"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.drm]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.drm]
+ version = "0.14.1"
+ optional = true
+ default-features = false
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.fastrand]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.fastrand]
+ version = "2.0.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.memmap2]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.memmap2]
+ version = "0.9.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.rustix]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.rustix]
+ version = "1.0.1"
+ features = [
+     "fs",
+@@ -156,24 +156,24 @@
+ optional = true
+ default-features = false
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.tiny-xlib]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.tiny-xlib]
+ version = "0.2.1"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-backend]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-backend]
+ version = "0.3.0"
+ features = ["client_system"]
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-client]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-client]
+ version = "0.31.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-sys]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-sys]
+ version = "0.31.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.x11rb]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.x11rb]
+ version = "0.13.0"
+ features = [
+     "allow-unsafe-code",
+@@ -181,7 +181,7 @@
+ ]
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dev-dependencies.rustix]
++[target.'cfg(not(any(kovalen, target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dev-dependencies.rustix]
+ version = "1.0.1"
+ features = ["event"]
+ 
+@@ -223,6 +223,11 @@
+ version = "0.30.0"
+ features = ["android-native-activity"]
+ 
++[target.'cfg(kovalen)'.dependencies.kovalen-window]
++# Kovalen's patch: the Kovalen back end's window library, from the Kovalen
++# repository this crate was unpacked into (build/rust/crates/).
++path = "../../../../user/rust/lib/kovalen-window"
++
+ [target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
+ version = "0.5"
+ 
+@@ -280,3 +285,7 @@
+     "CATransaction",
+ ]
+ default-features = false
++
++# Kovalen's patch: --cfg kovalen is Kovalen's (docs/RUST.md section 8).
++[lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kovalen)"] }
+--- a/src/backend_dispatch.rs
++++ b/src/backend_dispatch.rs
+@@ -236,6 +236,7 @@
+     #[cfg(all(
+         feature = "x11",
+         not(any(
++            kovalen,
+             target_os = "android",
+             target_vendor = "apple",
+             target_os = "redox",
+@@ -247,6 +248,7 @@
+     #[cfg(all(
+         feature = "wayland",
+         not(any(
++            kovalen,
+             target_os = "android",
+             target_vendor = "apple",
+             target_os = "redox",
+@@ -258,6 +260,7 @@
+     #[cfg(all(
+         feature = "kms",
+         not(any(
++            kovalen,
+             target_os = "android",
+             target_vendor = "apple",
+             target_os = "redox",
+@@ -272,6 +275,8 @@
+     CoreGraphics(D, backends::cg::CGImpl<D, W>, backends::cg::BufferImpl<'a, D, W>),
+     #[cfg(target_family = "wasm")]
+     Web(backends::web::WebDisplayImpl<D>, backends::web::WebImpl<D, W>, backends::web::BufferImpl<'a, D, W>),
++    #[cfg(kovalen)]
++    Kovalen(D, backends::kovalen::KovalenImpl<D, W>, backends::kovalen::BufferImpl<'a, D, W>),
+     #[cfg(target_os = "redox")]
+     Orbital(D, backends::orbital::OrbitalImpl<D, W>, backends::orbital::BufferImpl<'a, D, W>),
+ }
+--- a/src/backends/mod.rs
++++ b/src/backends/mod.rs
+@@ -8,6 +8,7 @@
+ #[cfg(all(
+     feature = "kms",
+     not(any(
++        kovalen,
+         target_os = "android",
+         target_vendor = "apple",
+         target_os = "redox",
+@@ -16,11 +17,14 @@
+     ))
+ ))]
+ pub(crate) mod kms;
++#[cfg(kovalen)]
++pub(crate) mod kovalen;
+ #[cfg(target_os = "redox")]
+ pub(crate) mod orbital;
+ #[cfg(all(
+     feature = "wayland",
+     not(any(
++        kovalen,
+         target_os = "android",
+         target_vendor = "apple",
+         target_os = "redox",
+@@ -36,6 +40,7 @@
+ #[cfg(all(
+     feature = "x11",
+     not(any(
++        kovalen,
+         target_os = "android",
+         target_vendor = "apple",
+         target_os = "redox",

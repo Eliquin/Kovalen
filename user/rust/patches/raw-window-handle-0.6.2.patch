@@ -1,0 +1,63 @@
+# raw-window-handle-0.6.2 for Kovalen: the Kovalen back end's hooks into upstream files (the
+# back end itself is in user/rust/patches/raw-window-handle-0.6.2/). Applied by
+# tools/fetch_rust_crates.sh to the crate from crates.io (SHA-256 pinned).
+# Licence: the crate's own; these changes are under the same terms.
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -37,6 +37,7 @@
+ mod appkit;
+ mod borrowed;
+ mod haiku;
++mod kovalen;
+ mod ohos;
+ mod redox;
+ mod uikit;
+@@ -48,6 +49,7 @@
+ pub use appkit::{AppKitDisplayHandle, AppKitWindowHandle};
+ pub use borrowed::{DisplayHandle, HasDisplayHandle, HasWindowHandle, WindowHandle};
+ pub use haiku::{HaikuDisplayHandle, HaikuWindowHandle};
++pub use kovalen::{KovalenDisplayHandle, KovalenWindowHandle};
+ pub use ohos::{OhosDisplayHandle, OhosNdkWindowHandle};
+ pub use redox::{OrbitalDisplayHandle, OrbitalWindowHandle};
+ pub use uikit::{UiKitDisplayHandle, UiKitWindowHandle};
+@@ -132,6 +134,12 @@
+     /// This variant is used by the Orbital Windowing System in the Redox
+     /// operating system.
+     Orbital(OrbitalWindowHandle),
++    /// A raw window handle for Kovalen (added by Kovalen's patch).
++    ///
++    /// ## Availability Hints
++    /// This variant is used on Kovalen (its Rust programs are built for
++    /// `x86_64-unknown-linux-musl` with `--cfg kovalen`).
++    Kovalen(KovalenWindowHandle),
+     /// A raw window handle for the OpenHarmony OS NDK
+     ///
+     /// ## Availability Hints
+@@ -285,6 +293,11 @@
+     /// This variant is used by the Orbital Windowing System in the Redox
+     /// operating system.
+     Orbital(OrbitalDisplayHandle),
++    /// A raw display handle for Kovalen (added by Kovalen's patch).
++    ///
++    /// ## Availability Hints
++    /// This variant is used on Kovalen.
++    Kovalen(KovalenDisplayHandle),
+     /// A raw display handle for OpenHarmony OS NDK
+     ///
+     /// ## Availability Hints
+@@ -403,6 +416,7 @@
+ from_impl!(RawDisplayHandle, UiKit, UiKitDisplayHandle);
+ from_impl!(RawDisplayHandle, AppKit, AppKitDisplayHandle);
+ from_impl!(RawDisplayHandle, Orbital, OrbitalDisplayHandle);
++from_impl!(RawDisplayHandle, Kovalen, KovalenDisplayHandle);
+ from_impl!(RawDisplayHandle, Ohos, OhosDisplayHandle);
+ from_impl!(RawDisplayHandle, Xlib, XlibDisplayHandle);
+ from_impl!(RawDisplayHandle, Xcb, XcbDisplayHandle);
+@@ -417,6 +431,7 @@
+ from_impl!(RawWindowHandle, UiKit, UiKitWindowHandle);
+ from_impl!(RawWindowHandle, AppKit, AppKitWindowHandle);
+ from_impl!(RawWindowHandle, Orbital, OrbitalWindowHandle);
++from_impl!(RawWindowHandle, Kovalen, KovalenWindowHandle);
+ from_impl!(RawWindowHandle, OhosNdk, OhosNdkWindowHandle);
+ from_impl!(RawWindowHandle, Xlib, XlibWindowHandle);
+ from_impl!(RawWindowHandle, Xcb, XcbWindowHandle);
