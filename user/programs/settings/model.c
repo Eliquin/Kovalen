@@ -1335,3 +1335,39 @@ void randomness_status_text(const struct hwinfo_random *r, char *out, size_t siz
         snprintf(out, size, "Ready: seeded by the processor's timing at startup");
     }
 }
+
+/* ------------------------------------------------------------- devices -- */
+
+const char *usb_kind_text(uint32_t kinds, uint8_t device_class)
+{
+    if (kinds & HWINFO_USB_KEYBOARD)
+        return "Keyboard";
+    if (kinds & HWINFO_USB_MOUSE)
+        return "Mouse";
+    if (kinds & HWINFO_USB_STORAGE)
+        return "Storage";
+    if (kinds & HWINFO_USB_HID_OTHER)
+        return "Input device";
+    switch (device_class) {
+    case 0x01: return "Audio";
+    case 0x02: return "Communications";
+    case 0x06: return "Camera or scanner";
+    case 0x07: return "Printer";
+    case 0x09: return "Hub";
+    case 0x0E: return "Video";
+    case 0xE0: return "Wireless (Bluetooth)";
+    default:   return "Device";
+    }
+}
+
+const char *usb_speed_text(uint8_t speed)
+{
+    switch (speed) {
+    case 1:  return "Full speed, 12 Mbit/s";
+    case 2:  return "Low speed, 1.5 Mbit/s";
+    case 3:  return "High speed, 480 Mbit/s";
+    case 4:  return "SuperSpeed, 5 Gbit/s";
+    case 5:  return "SuperSpeed+, 10 Gbit/s";
+    default: return "Speed unknown";
+    }
+}

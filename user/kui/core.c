@@ -3274,6 +3274,16 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out)
     return true;
 }
 
+int kui_reveal(kui_ui *ui, kui_id id)
+{
+    int32_t i = node_of(ui, id);
+    if (i == KUI_NONE)
+        return -ENOENT;
+    if (reveal(ui, i))
+        diff_more(ui);
+    return 0;
+}
+
 kui_id kui_focused(const kui_ui *ui)
 {
     return ui->focus;

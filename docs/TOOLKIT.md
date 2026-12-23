@@ -861,9 +861,16 @@ sight as the keys bring one; a double-click on a splitter sends
 `KUI_WHAT_ACTIVATE` (fit the column); a text control's message sent by
 a key carries its modifiers (Ctrl+Enter); and Ctrl+C or Ctrl+X in a
 text box with nothing chosen, or with Shift, is left to the program
-(Search copies the chosen file's path). Still to come: 4 (drag
-and drop), 6 (the document element, the owner's design first) and 7's
-opening animation.
+(Search copies the chosen file's path). For Settings: `kui_ask_root`
+asks the system's root dialog for one of its root jobs (install or
+uninstall an app, create or delete an account; wm/protocol.h "ROOT
+WORK"), the person types root's password in the system's window, never
+the app's, and the answer comes as the message with `KUI_WHAT_CHOSEN`,
+`.x` `WM_CHOOSE_ROOT`, `.last` the request and `.value` the status alone;
+`kui_reveal` scrolls the scroll areas around an element of the last
+frame until it is in sight, the keyboard left where it was (a search
+result's row). Still to come: 4 (drag and drop), 6 (the document
+element, the owner's design first) and 7's opening animation.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

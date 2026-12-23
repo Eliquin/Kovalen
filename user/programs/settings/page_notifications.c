@@ -37,64 +37,43 @@ static uint32_t toast_seconds(void)
                                                 PREFS_TOAST_SECONDS_DEFAULT));
 }
 
-static void enter(void)
+static void view(kui_ui *ui)
 {
-}
-
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
-{
-    int32_t x = area.x, w = area.w, y = area.y;
     bool quiet = dnd();
     bool can_save = app.desktop != NULL;
 
-    y = draw_hero(s, x, y, w, ICON_NOTIFICATIONS,
-                  quiet ? "Do Not Disturb is on" : "Notifications are on",
-                  quiet ? "New notifications go only into the bell's list on the panel"
-                        : "New notifications pop up in the corner of the screen",
-                  quiet ? COLOR_WARNING : COLOR_GOOD);
-    y += GAP_SECTION - GAP_AFTER_CARD;
+    part_hero(ui, ICON_NOTIFICATIONS, quiet ? "Do Not Disturb is on" : "Notifications are on",
+              quiet ? "New notifications go only into the bell's list on the panel"
+                    : "New notifications pop up in the corner of the screen",
+              quiet ? DOT_WARNING : DOT_GOOD);
 
-    y = draw_heading(s, x, y, w, "Behaviour");
-    struct gfx_rect card = gfx_rect_make(x, y, w, 2 * 56);
-    draw_card(s, card);
-    struct gfx_rect row = gfx_rect_make(x, y, w, 56);
-    draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Do Not Disturb",
-             "Don't show toasts; keep every notification in the bell's list", NULL);
-    anchor_add("Do Not Disturb", row);
-    ui_switch(s, x + w - CARD_PAD, y + 28, ID_DND, quiet, can_save);
-    y += 56;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-
+    part_heading(ui, "Behaviour");
+    part_card_open(ui, "behaviour");
+    part_switch(ui, "Do Not Disturb",
+                "Don't show toasts; keep every notification in the bell's list", ID_DND, quiet,
+                can_save);
+    part_line(ui);
     static const char *const labels[PREFS_TOAST_CHOICE_COUNT] = { "4 s", "6 s", "10 s" };
     int choice = choice_index(prefs_toast_choices, PREFS_TOAST_CHOICE_COUNT, toast_seconds());
-    int32_t seg_w = segmented_width(labels, PREFS_TOAST_CHOICE_COUNT);
     char detail[64];
     if (choice < 0)
         snprintf(detail, sizeof detail, "Now %u seconds (set elsewhere)", toast_seconds());
     else
         strlcpy(detail, "How long a toast stays in the corner", sizeof detail);
-    draw_row(s, gfx_rect_make(x, y, w - seg_w - 20, 56), "Show toasts for", detail, NULL);
-    anchor_add("Show toasts for", gfx_rect_make(x, y, w, 56));
-    ui_segmented(s, x + w - CARD_PAD, y + 28, ID_DURATION, labels, PREFS_TOAST_CHOICE_COUNT,
+    part_choices(ui, "Show toasts for", detail, ID_DURATION, labels, PREFS_TOAST_CHOICE_COUNT,
                  choice, can_save);
-    y += 56 + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "A click on a toast sends it away sooner. Opening the bell shows every "
-                  "notification, newest first; clicking one there forgets it.") + GAP_SECTION;
+    part_close(ui);
+    part_note(ui, "A click on a toast sends it away sooner. Opening the bell shows every "
+                  "notification, newest first; clicking one there forgets it.");
 
-    y = draw_heading(s, x, y, w, "Try it");
-    int32_t bw = button_width("Send Test Notification");
-    ui_button(s, gfx_rect_make(x, y, bw, LOOK_BUTTON_H), ID_TEST, 0, "Send Test Notification",
-              BUTTON_NORMAL, !wm_standalone());
-    anchor_add("Send Test Notification", gfx_rect_make(x, y, bw, LOOK_BUTTON_H));
-    y += LOOK_BUTTON_H + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  wm_standalone()
-                      ? "The desktop is not running, so nothing can show a notification now."
-                      : "It is sent the way any program sends one - in a terminal, 'notify' "
-                        "does the same. The desktop picks up a changed setting within two "
-                        "seconds.");
-    return y - area.y;
+    part_heading(ui, "Try it");
+    part_card_open(ui, "try");
+    part_action(ui, "Send Test Notification",
+                wm_standalone() ? "The desktop is not running, so nothing can show one now"
+                                : "Sent the way any program sends one ('notify' in a terminal)",
+                "Send", ID_TEST, 0, PART_NORMAL, !wm_standalone());
+    part_close(ui);
+    part_note(ui, "The desktop picks up a changed setting within two seconds.");
 }
 
 static void send_test(void)
@@ -114,18 +93,20 @@ static void send_test(void)
         app_toast(false, "Sent: it shows in the corner of the screen.");
 }
 
-static void activate(int id, int value)
+static void update(int id, int choice, const struct kui_msg *m)
 {
     switch (id) {
     case ID_DND:
-        settings_set_bool(app.desktop, "notifications", "do_not_disturb", !dnd());
-        app_save_desktop();
+        if ((m->value != 0) != dnd()) {
+            settings_set_bool(app.desktop, "notifications", "do_not_disturb", m->value != 0);
+            app_save_desktop();
+        }
         break;
     case ID_DURATION:
-        if (value >= 0 && value < PREFS_TOAST_CHOICE_COUNT &&
-            prefs_toast_choices[value] != toast_seconds()) {
+        if (choice >= 0 && choice < PREFS_TOAST_CHOICE_COUNT &&
+            prefs_toast_choices[choice] != toast_seconds()) {
             settings_set_int(app.desktop, "notifications", "toast_seconds",
-                             prefs_toast_choices[value]);
+                             prefs_toast_choices[choice]);
             app_save_desktop();
         }
         break;
@@ -135,7 +116,6 @@ static void activate(int id, int value)
     default:
         break;
     }
-    app_redraw();
 }
 
 const struct page page_notifications = {
@@ -146,8 +126,6 @@ const struct page page_notifications = {
                 "Send Test Notification|Test notification=Send Test Notification|"
                 "Bell=Behaviour|Alerts=Behaviour",
     .icon = ICON_NOTIFICATIONS,
-    .group_end = true,
-    .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
 };

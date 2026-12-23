@@ -17,7 +17,7 @@
  * "desktop" domain, 20-100 per cent; the desktop re-reads its settings
  * every 2 seconds. While the slider is dragged the value is saved now and
  * then (at most every SAVE_EVERY_MS), so the screen follows the hand;
- * letting go saves the final value.
+ * the slider's last value is saved by work() once the hand rests.
  */
 #include "settingsapp.h"
 
@@ -70,15 +70,17 @@ static void aspect_text(uint32_t w, uint32_t h, char *out, size_t size)
 
 /* ------------------------------------------------------- brightness -- */
 
+static bool save_pending;               /* a value not yet saved            */
+
 static int brightness(void)
 {
     return (int)settings_get_int_in(app.desktop, "display", "brightness", BRIGHT_MAX, BRIGHT_MIN,
                                     BRIGHT_MAX);
 }
 
-/* Change it (clamped); saved now if `save`, else at most every
- * SAVE_EVERY_MS. */
-static void set_brightness(int percent, bool save)
+/* Change it (clamped); saved at most every SAVE_EVERY_MS while the slider
+ * moves (work() saves the last value), so the screen follows the hand. */
+static void set_brightness(int percent)
 {
     if (app.desktop == NULL)
         return;
@@ -86,119 +88,97 @@ static void set_brightness(int percent, bool save)
         percent = BRIGHT_MIN;
     if (percent > BRIGHT_MAX)
         percent = BRIGHT_MAX;
-    bool changed = percent != brightness();
-    if (changed)
+    if (percent != brightness())
         settings_set_int(app.desktop, "display", "brightness", percent);
-    uint64_t now = uptime_ms();
-    if (settings_dirty(app.desktop) && (save || now - last_save_ms >= SAVE_EVERY_MS)) {
-        last_save_ms = now;
-        app_save_desktop();
-    }
-}
-
-/* A small sun: rays around a disc (bigger rays for "bright"). */
-static void draw_sun(struct gfx_surface *s, float cx, float cy, float size, uint32_t color)
-{
-    gfx_fill_circle(s, cx, cy, size * 0.42f, color);
-    for (int i = 0; i < 8; i++) {
-        float a = (float)i * 0.7853982f;
-        gfx_draw_line_smooth(s, cx + size * 0.68f * gfx_cos(a), cy + size * 0.68f * gfx_sin(a),
-                             cx + size * 0.95f * gfx_cos(a), cy + size * 0.95f * gfx_sin(a),
-                             1.3f, color);
-    }
-}
-
-/* The card with the slider; returns the y below the note under it. */
-static int32_t draw_brightness(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
-{
-    y = draw_heading(s, x, y, w, "Brightness");
-    struct gfx_rect card = gfx_rect_make(x, y, w, 56);
-    draw_card(s, card);
-    anchor_add("Brightness", card);
-    int percent = brightness();
-    float cy = (float)card.y + (float)card.h / 2.0f;
-    draw_sun(s, (float)x + 24.0f, cy, 5.5f, COLOR_TEXT_3);
-    int32_t value_w = 52;
-    int32_t right = x + w - 14 - value_w - 30;
-    draw_sun(s, (float)right + 16.0f, cy, 8.0f, COLOR_TEXT_2);
-    struct gfx_rect slider = gfx_rect_make(x + 40, card.y + 14, right - 6 - (x + 40), 28);
-    ui_slider(s, slider, ID_BRIGHTNESS,
-              (uint32_t)(percent - BRIGHT_MIN) * 1000 / (BRIGHT_MAX - BRIGHT_MIN),
-              app.desktop != NULL);
-    char text[16];
-    snprintf(text, sizeof text, "%d %%", percent);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + w - 14 - value_w, card.y, value_w, card.h),
-                     text, GFX_ALIGN_RIGHT, COLOR_TEXT);
-    y += card.h + 10;
-    y = draw_note(s, x, y, w,
-                  wm_standalone()
-                      ? "Done in software by the desktop, which is not running now: the "
-                        "setting is kept for when it is."
-                      : "Done in software: Kovalen has no backlight driver, so the desktop "
-                        "darkens its picture. 20 % is the least, so the screen never goes "
-                        "black. The power menu on the panel has the same slider.");
-    return y + 20;
-}
-
-static void slide(int id, uint32_t permille, bool done)
-{
-    if (id != ID_BRIGHTNESS)
+    if (!settings_dirty(app.desktop))
         return;
-    int percent = BRIGHT_MIN + (int)((permille * (BRIGHT_MAX - BRIGHT_MIN) + 500) / 1000);
-    set_brightness(percent, done);
+    uint64_t now = uptime_ms();
+    if (now - last_save_ms >= SAVE_EVERY_MS) {
+        last_save_ms = now;
+        save_pending = false;
+        app_save_desktop();
+    } else {
+        save_pending = true;
+        app_work_soon();
+    }
 }
 
-/* Left / Right (Home / End) on the focused slider: 5 % at a time. */
-static bool key(const struct input_event *e)
+static uint64_t work(uint64_t now)
 {
-    if (!control_focused(ID_BRIGHTNESS, 0) || app.desktop == NULL)
-        return false;
-    int percent = brightness();
-    switch (e->key) {
-    case KEY_LEFT:  percent -= BRIGHT_STEP; break;
-    case KEY_RIGHT: percent += BRIGHT_STEP; break;
-    case KEY_HOME:  percent = BRIGHT_MIN; break;
-    case KEY_END:   percent = BRIGHT_MAX; break;
-    default:        return false;
-    }
-    set_brightness(percent, true);
-    return true;
+    if (!save_pending)
+        return UINT64_MAX;
+    if (now - last_save_ms < SAVE_EVERY_MS)
+        return last_save_ms + SAVE_EVERY_MS;
+    save_pending = false;
+    last_save_ms = now;
+    if (app.desktop != NULL && settings_dirty(app.desktop))
+        app_save_desktop();
+    return UINT64_MAX;
 }
 
 /* ------------------------------------------------------------ the page -- */
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+/* A drawing of the screen, to scale, its size written on it. */
+static void paint_screen(void *user, struct gfx_surface *s, struct gfx_rect r,
+                         const struct kui_theme *theme, uint32_t scale)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
+    (void)user;
+    (void)theme;
     uint32_t sw = have_info ? info.width : (uint32_t)app.screen_w;
     uint32_t sh = have_info ? info.height : (uint32_t)app.screen_h;
-
-    /* A drawing of the screen, to scale, with the windows' area marked. */
-    int32_t pw = w >= 420 ? 260 : w - 40;
+    int32_t pw = r.w * 2 / 3 > (int32_t)(260 * scale / 100) ? (int32_t)(260 * scale / 100)
+                                                             : r.w * 2 / 3;
     int32_t ph = sw > 0 ? (int32_t)((int64_t)pw * sh / sw) : pw * 10 / 16;
-    struct gfx_rect card = gfx_rect_make(x, y, w, ph + 70);
-    draw_card(s, card);
-    struct gfx_rect screen = gfx_rect_make(x + (w - pw) / 2, y + 22, pw, ph);
-    gfx_fill_round_rect(s, gfx_rect_inset(screen, 6), 8, gfx_rgb(0x12, 0x12, 0x12));
-    gfx_draw_round_rect(s, gfx_rect_inset(screen, 6), 8, 1, gfx_rgba(0x80, 0x80, 0x80, 0x60));
+    if (ph > r.h - 30)
+        ph = r.h - 30;
+    struct gfx_rect screen = gfx_rect_make(r.x + (r.w - pw) / 2, r.y + 8, pw, ph);
+    gfx_fill_round_rect(s, gfx_rect_inset(screen, -6), 8, gfx_rgb(0x12, 0x12, 0x12));
+    gfx_draw_round_rect(s, gfx_rect_inset(screen, -6), 8, 1, gfx_rgba(0x80, 0x80, 0x80, 0x60));
     gfx_fill_gradient(s, screen, gfx_rgb(0x1E, 0x3A, 0x6E), gfx_rgb(0x2D, 0x7D, 0xD2),
                       GFX_VERTICAL);
     char size_text[48];
     snprintf(size_text, sizeof size_text, "%u \xC3\x97 %u", sw, sh);
-    gfx_draw_text_in(s, fonts.title, screen, size_text, GFX_ALIGN_CENTER, COLOR_TEXT);
+    gfx_draw_text_in(s, fonts.title, screen, size_text, GFX_ALIGN_CENTER,
+                     gfx_rgb(0xFF, 0xFF, 0xFF));
     gfx_fill_rect(s, gfx_rect_make(screen.x + screen.w / 2 - 12, screen.y + screen.h + 6, 24, 8),
                   gfx_rgb(0x20, 0x20, 0x20));
     gfx_fill_round_rect(s, gfx_rect_make(screen.x + screen.w / 2 - 36, screen.y + screen.h + 13,
                                          72, 5), 2, gfx_rgb(0x20, 0x20, 0x20));
-    y += card.h + 20;
+}
 
-    y = draw_brightness(s, x, y, w);
+static struct kui_painter screen_painter = { .paint = paint_screen };
 
-    y = draw_heading(s, x, y, w, "This screen");
-    char aspect[32], format[64], work[64], pixels[48];
+static void view(kui_ui *ui)
+{
+    uint32_t sw = have_info ? info.width : (uint32_t)app.screen_w;
+    uint32_t sh = have_info ? info.height : (uint32_t)app.screen_h;
+
+    screen_painter.version = (uint64_t)sw << 32 | sh;
+    kui_custom(ui, .painter = &screen_painter, .width = KUI_GROW, .height = KUI_FIXED(200),
+               .background = KUI_TOKEN(KUI_C_CARD), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
+               .radius = 8, .name = "Picture of the screen");
+
+    part_heading(ui, "Brightness");
+    part_card_open(ui, "brightness");
+    char text[16];
+    snprintf(text, sizeof text, "%d %%", brightness());
+    part_slider(ui, "Brightness", text, ID_BRIGHTNESS, brightness(), BRIGHT_MIN, BRIGHT_MAX,
+                BRIGHT_STEP, app.desktop != NULL);
+    part_close(ui);
+    part_note(ui, wm_standalone()
+                      ? "The desktop sets it, and is not running now: the setting is kept for "
+                        "when it is."
+                      : "The screen's own backlight where Kovalen can set it; elsewhere the "
+                        "desktop darkens its picture. 20 % is the least, so the screen never "
+                        "goes black. The power menu on the panel has the same slider.");
+
+    part_heading(ui, "This screen");
+    char size_text[48], aspect[32], format[64], work_text[64], pixels[48];
+    snprintf(size_text, sizeof size_text, "%u \xC3\x97 %u", sw, sh);
     aspect_text(sw, sh, aspect, sizeof aspect);
-    uint32_t count = sw * sh;
-    snprintf(pixels, sizeof pixels, "%u.%u million", count / 1000000, count / 100000 % 10);
+    uint64_t count = (uint64_t)sw * sh;
+    snprintf(pixels, sizeof pixels, "%u.%u million", (unsigned)(count / 1000000),
+             (unsigned)(count / 100000 % 10));
     if (!have_info)
         strlcpy(format, "unknown", sizeof format);
     else if (info.format == DISPLAY_FORMAT_XRGB8888)
@@ -206,44 +186,35 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     else
         snprintf(format, sizeof format, "format %u", info.format);
     if (wm_standalone())
-        strlcpy(work, "all of it (no desktop is running)", sizeof work);
+        strlcpy(work_text, "all of it (no desktop is running)", sizeof work_text);
     else
-        snprintf(work, sizeof work, "%d \xC3\x97 %d (the rest is the panel)", (int)app.screen_w,
-                 (int)app.work_h);
-    const char *labels[] = { "Resolution", "Aspect ratio", "Pixels", "Colours", "Room for windows" };
-    const char *values[] = { size_text, aspect, pixels, format, work };
-    int rows = 5;
-    card = gfx_rect_make(x, y, w, rows * ROW_H);
-    draw_card(s, card);
-    for (int i = 0; i < rows; i++) {
-        if (i > 0)
-            draw_separator(s, x + 14, y + i * ROW_H, w - 28);
-        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
-    }
-    y += card.h + 12;
-    y = draw_note(s, x, y, w,
-                  "Kovalen uses the screen mode chosen when the computer starts; it has no "
-                  "driver that could change it while running. For another resolution, change "
-                  "the virtual machine's display settings (in VMware: Settings, Display) and "
-                  "restart Kovalen.");
-    return y - area.y;
+        snprintf(work_text, sizeof work_text, "%d \xC3\x97 %d (the rest is the panel)",
+                 (int)app.screen_w, (int)app.work_h);
+    const char *const labels[] = { "Resolution", "Aspect ratio", "Pixels", "Colours",
+                                   "Room for windows" };
+    const char *const values[] = { size_text, aspect, pixels, format, work_text };
+    part_table(ui, "screen", labels, values, 5);
+    part_note(ui, "Kovalen uses the screen mode the firmware chose when the computer started; "
+                  "no driver can change it while it runs yet. For another resolution, change "
+                  "it in the firmware (or the virtual machine's display settings) and restart.");
 }
 
-static void activate(int id, int value)
+static void update(int id, int choice, const struct kui_msg *m)
 {
-    (void)id;
-    (void)value;
+    (void)choice;
+    if (id == ID_BRIGHTNESS)
+        set_brightness((int)m->value);
 }
 
 const struct page page_display = {
     .name = "Display",
     .key = "display",
-    .keywords = "Brightness|Dim=Brightness|Resolution|Screen size=Resolution|Monitor=Resolution|"
-                "Aspect ratio|Pixels|Colours|Room for windows",
+    .keywords = "Brightness|Dim=Brightness|Backlight=Brightness|Resolution|"
+                "Screen size=Resolution|Monitor=Resolution|Aspect ratio|Pixels|Colours|"
+                "Room for windows",
     .icon = ICON_DISPLAY,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
-    .key_press = key,
-    .slide = slide,
+    .view = view,
+    .update = update,
+    .work = work,
 };

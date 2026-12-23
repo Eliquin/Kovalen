@@ -1418,6 +1418,10 @@ int  kui_inspect(const kui_ui *ui, kui_id id, char **out, size_t *length);
 kui_id kui_child_id(kui_id parent, uint64_t key);
 /* The rectangle (pixels) of element `id` in the last frame; false if none. */
 bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out);
+/* 1.1 (TK7): scroll the scroll areas around element `id` of the last
+ * frame so it is in sight (a search result's setting; nothing moves if it
+ * already is). The keyboard stays where it was. 0, or -ENOENT. */
+int kui_reveal(kui_ui *ui, kui_id id);
 /* The element with the keyboard, or 0. */
 kui_id kui_focused(const kui_ui *ui);
 /* Elements in the last frame. */
@@ -1546,6 +1550,18 @@ const struct kui_theme *kui_system_theme(bool dark);
 int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, const char *name,
                const char *types);
 int kui_save_finish(kui_app *app, uint32_t request, bool commit);
+/* The system's root dialog (1.1, TK7; Kovalen only, inside kui_run;
+ * wm/protocol.h "ROOT WORK"): one of the system's root jobs - `action`
+ * WM_ROOT_INSTALL_APP (`argument` the .kapp's absolute path),
+ * WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or _DELETE_ACCOUNT (`argument`
+ * the name; `option`: its data or home too). The person types root's
+ * password in the system's window - never in the app. The answer comes
+ * to update as `msg` with KUI_WHAT_CHOSEN, .x WM_CHOOSE_ROOT, .last the
+ * request and .value the status only: 0 done, -ECANCELED the person said
+ * no, -EIO the job failed (the dialog said why), or the desktop's error.
+ * Returns the request (> 0), or -EINVAL, -ENOENT (the main window is
+ * hidden), -EBUSY (two requests open), -ENOSYS (no desktop). */
+int kui_ask_root(kui_app *app, uint32_t msg, unsigned action, const char *argument, bool option);
 
 /*
  * ASKING THE WINDOW (1.1, TK7; TOOLKIT.md 6d). Calls on the UI thread

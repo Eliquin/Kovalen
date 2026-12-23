@@ -24,7 +24,7 @@
  *   Scan              NET_WIFI_SCAN: the results come in over a few
  *                     seconds; a spinner turns meanwhile
  *   Connect           NET_WIFI_CONNECT, with the password typed into a
- *                     sheet (8-63 characters or the 64-digit key, checked
+ *                     dialog's system password box (8-63 characters or the 64-digit key, checked
  *                     here first: wifi_passphrase_problem) and whether to
  *                     remember the network. "Other Network..." does the
  *                     same for a network that hides its name.
@@ -42,12 +42,13 @@
  * in memory, and for a remembered network in a file only root can read
  * (/home/root/Settings/wifi-networks, 0600). It is not written to any
  * log or setting. The page's copies are wiped as soon as the request is
- * made, and when the sheet closes.
+ * made, when the dialog closes and when the page is left; kui wipes its
+ * own copy after each frame (KUI_PASSWORD), and agents can't type in it.
  *
  * NEVER BLOCKING
  * NET_WIFI_CONNECT works out the key before it returns (a fraction of a
  * second), so it is not called from the click: the click closes the
- * sheet and shows "Connecting..."; work() makes the call on the next
+ * dialog and shows "Connecting..."; work() makes the call on the next
  * step of the event loop. Everything after that - associating, the
  * handshake, DHCP - happens in the kernel and netk while the page keeps
  * drawing; tick() notices the outcome and says it in a toast.
@@ -55,10 +56,10 @@
 #include "settingsapp.h"
 
 enum { ID_RADIO = 1, ID_SCAN, ID_JOIN, ID_DISCONNECT, ID_OTHER, ID_FORGET,
-       ID_SHEET_NAME, ID_SHEET_PASSWORD, ID_SHEET_SHOW, ID_SHEET_REMEMBER, ID_SHEET_SECURITY,
+       ID_SHEET_NAME, ID_SHEET_PASSWORD, ID_SHEET_REMEMBER, ID_SHEET_SECURITY,
        ID_SHEET_OK, ID_SHEET_CANCEL,
-       ID_AUTO = 100,                   /* + the saved network's index      */
-       ID_PRIORITY = 200 };             /* + the saved network's index      */
+       ID_AUTO,                         /* choice: the saved network's index */
+       ID_PRIORITY };                   /* choice: its index * 4 + the level */
 
 #define LIST_SHOWN   20                 /* rows of the scan list at most    */
 #define SCAN_RETRY_MS 1000              /* busy connecting: ask again later */
@@ -83,18 +84,17 @@ static char watching[NET_WIFI_SSID_MAX + 1];
 static uint64_t watch_since;
 static bool watch_busy;                 /* it was seen connecting to it     */
 
-/* The Connect sheet. */
+/* The Connect dialog. */
 static struct {
-    bool              open;
-    bool              hidden;           /* "Other Network...": name typed   */
-    char              ssid[NET_WIFI_SSID_MAX + 1];
-    uint32_t          security;         /* NET_WIFI_SEC_OPEN or _WPA2_PSK   */
-    struct look_edit  name, password;   /* on name_text, password_text  */
-    char              name_text[FIELD_MAX], password_text[FIELD_MAX];
-    bool              show, remember;
-    char              error[160];
-} sheet = { .name = LOOK_EDIT_ON(sheet.name_text),
-            .password = LOOK_EDIT_ON(sheet.password_text) };
+    bool     open;
+    bool     hidden;                    /* "Other Network...": name typed   */
+    char     ssid[NET_WIFI_SSID_MAX + 1];
+    uint32_t security;                  /* NET_WIFI_SEC_OPEN or _WPA2_PSK   */
+    char     name_text[NET_WIFI_SSID_MAX + 1];
+    char     password_text[72];         /* 63 characters or the 64-digit key */
+    bool     remember;
+    char     error[160];
+} sheet;
 
 /* Overwrite memory that held a password (`volatile`: the compiler may
  * not leave it out because nothing reads it afterwards). */
@@ -245,7 +245,6 @@ static uint64_t work(uint64_t now)
             say_error(err, "connect");
         }
         read_all();
-        app_redraw();
     }
     if (scan_wanted && now >= scan_retry_at) {
         int err = radio_on() ? wifi_scan() : 0;
@@ -257,7 +256,6 @@ static uint64_t work(uint64_t now)
         if (err < 0 && err != -ENODEV)
             say_error(err, "scan");
         read_status();
-        app_redraw();
     }
     return scan_wanted ? scan_retry_at : UINT64_MAX;
 }
@@ -281,16 +279,41 @@ static void connect_later(const char *ssid, size_t ssid_len, const char *passphr
     app_work_soon();
 }
 
-/* -------------------------------------------------------------- drawing -- */
+/* ----------------------------------------------------------------- view -- */
 
-/* Signal bars: four of them, `bars` lit, bottom-aligned at (x, bottom). */
-static void draw_bars(struct gfx_surface *s, int32_t x, int32_t bottom, int bars, bool dim)
+/* Signal bars: four of them, `bars` lit (a painter; user = bars | dim<<3,
+ * one painter per look so the version never needs to move). */
+static void paint_bars(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
 {
+    unsigned v = (unsigned)(uintptr_t)user;
+    int bars = (int)(v & 7);
+    bool dim = (v & 8) != 0;
+    uint32_t on = kui_theme_color(theme, dim ? KUI_C_TEXT_3 : KUI_C_TEXT);
+    uint32_t off = kui_theme_color(theme, KUI_C_CARD_BORDER);
+    int32_t unit = (int32_t)(scale >= 100 ? scale / 100 : 1);
+    int32_t bw = 3 * unit, step = 5 * unit;
+    int32_t left = r.x + (r.w - (3 * step + bw)) / 2, bottom = r.y + r.h - 3 * unit;
     for (int i = 0; i < 4; i++) {
-        int32_t h = 4 + i * 3;
-        uint32_t c = i < bars ? (dim ? COLOR_TEXT_3 : COLOR_TEXT) : COLOR_DISABLED;
-        gfx_fill_round_rect(s, gfx_rect_make(x + i * 5, bottom - h, 3, h), 1, c);
+        int32_t h = (4 + i * 3) * unit;
+        gfx_fill_round_rect(s, gfx_rect_make(left + i * step, bottom - h, bw, h), 1,
+                            i < bars ? on : off);
     }
+}
+
+static struct kui_painter bar_painters[16];
+
+static void bars(kui_ui *ui, int count, bool dim)
+{
+    unsigned v = (unsigned)(count < 0 ? 0 : count > 4 ? 4 : count) | (dim ? 8u : 0u);
+    struct kui_painter *p = &bar_painters[v];
+    p->paint = paint_bars;
+    p->user = (void *)(uintptr_t)v;
+    p->version = 1;
+    char name[24];
+    snprintf(name, sizeof name, "Signal %u of 4", v & 7);
+    kui_custom(ui, .key = kui_key("bars"), .painter = p, .width = KUI_FIXED(22),
+               .height = KUI_FIXED(18), .name = name);
 }
 
 static const char *state_words(void)
@@ -307,34 +330,39 @@ static const char *state_words(void)
     }
 }
 
-static int32_t draw_missing(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+/* No adapter: the hero and a card saying what each part of the page
+ * would show, so a search for "Scan" or "Known networks" lands on the
+ * reason there is none instead of nowhere. */
+static void view_missing(kui_ui *ui)
 {
-    struct gfx_rect hero = gfx_rect_make(x, y, w, 0);
-    y = draw_hero(s, x, y, w, ICON_WIFI, "No Wi-Fi adapter",
-                  wifi_present_unsupported ? "This computer's Wi-Fi card has no Kovalen driver"
-                                           : "Kovalen found no Wi-Fi card it can drive",
-                  COLOR_TEXT_3);
-    hero.h = y - hero.y;
-    /* The search's words land on the card that says why. */
-    static const char *const words[] = { "Wi-Fi", "Networks nearby", "Known networks",
-                                         "Current network", "Other Network", "Signal",
-                                         "Priority", "Join automatically", "Scan",
-                                         "Disconnect" };
-    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
-        anchor_add(words[i], hero);
-    y = draw_note(s, x, y, w,
-                  "Kovalen drives the Intel Wi-Fi 6 AX201 (open and WPA2-Personal networks). "
-                  "Wired networks are on the Network page.");
-    return y;
+    part_hero(ui, ICON_WIFI, "No Wi-Fi adapter",
+              wifi_present_unsupported ? "This computer's Wi-Fi card has no Kovalen driver"
+                                       : "Kovalen found no Wi-Fi card it can drive", DOT_GREY);
+    static const char *const rows[][2] = {
+        { "Wi-Fi", "Off: there is no card to switch on" },
+        { "Networks nearby", "Heard by the card" },
+        { "Scan", "Looks for networks with the card" },
+        { "Current network", "Joined with the card" },
+        { "Known networks", "Joined by themselves when in range" },
+    };
+    part_card_open(ui, "missing");
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        if (i > 0)
+            part_line(ui);
+        part_value(ui, rows[i][0], rows[i][1], "No adapter");
+    }
+    part_close(ui);
+    part_note(ui, "Kovalen drives the Intel Wi-Fi 6 AX201 (open and WPA2-Personal networks). "
+                  "Wired networks are on the Ethernet page.");
 }
 
-static int32_t draw_current(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+static void view_current(kui_ui *ui)
 {
-    y = draw_heading(s, x, y, w, "Current network");
+    part_heading(ui, "Current network");
     char signal[64], security[48], channel[40], bssid[24], address[24], router[24], dns[24],
          status[64];
-    int bars = wifi_bars(wifi.signal_dbm);
-    snprintf(signal, sizeof signal, "%d dBm, %d of 4 bars (%u %%)", (int)wifi.signal_dbm, bars,
+    int b = wifi_bars(wifi.signal_dbm);
+    snprintf(signal, sizeof signal, "%d dBm, %d of 4 bars (%u %%)", (int)wifi.signal_dbm, b,
              (unsigned)wifi.quality);
     strlcpy(security, wifi_security_text(wifi.security), sizeof security);
     uint32_t mhz = 0;
@@ -356,30 +384,26 @@ static int32_t draw_current(struct gfx_surface *s, int32_t x, int32_t y, int32_t
     else
         strlcpy(status, wifi.state == NET_WIFI_HANDSHAKE ? "Checking the password..."
                                                           : "Connecting...", sizeof status);
-    const char *labels[] = { "Network", "Status", "Signal", "Security", "Channel",
-                             "Access point", "IPv4 address", "Router", "DNS server" };
-    const char *values[] = { wifi.ssid, status, signal, security, channel, bssid, address,
-                             router, dns };
-    y = draw_table(s, x, y, w, labels, values, 9);
-    int32_t bw = button_width("Disconnect") + 8;
-    ui_button(s, gfx_rect_make(x + w - bw, y, bw, LOOK_BUTTON_H), ID_DISCONNECT, 0, "Disconnect",
-              BUTTON_NORMAL, true);
-    anchor_add("Disconnect", gfx_rect_make(x, y, w, LOOK_BUTTON_H));
-    y += LOOK_BUTTON_H + 8;
-    return y + GAP_SECTION - GAP_AFTER_CARD;
+    part_card_open(ui, "current");
+    part_action(ui, wifi.ssid, status, "Disconnect", ID_DISCONNECT, 0, PART_NORMAL, true);
+    part_line(ui);
+    const char *const labels[] = { "Signal", "Security", "Channel", "Access point",
+                                   "IPv4 address", "Router", "DNS server" };
+    const char *const values[] = { signal, security, channel, bssid, address, router, dns };
+    for (int i = 0; i < 7; i++) {
+        if (i > 0)
+            part_line(ui);
+        part_value(ui, labels[i], NULL, values[i]);
+    }
+    part_close(ui);
 }
 
-static int32_t draw_nearby(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+static void view_nearby(kui_ui *ui)
 {
-    y = draw_heading(s, x, y, w, "Networks nearby");
     bool scanning = (wifi.flags & NET_WIFI_FLAG_SCANNING) || scan_wanted;
     int shown = nearby_count < LIST_SHOWN ? nearby_count : LIST_SHOWN;
-    int rows = shown > 0 ? shown : 1;
-    struct gfx_rect card = gfx_rect_make(x, y, w, 48 + rows * ROW_H);
-    draw_card(s, card);
-    anchor_add("Networks nearby", card);
-
-    /* The head: how many, and Scan (a spinner while it looks). */
+    part_heading(ui, "Networks nearby");
+    part_card_open(ui, "nearby");
     char head[64];
     if (!radio_on())
         strlcpy(head, "Switch Wi-Fi on to look for networks", sizeof head);
@@ -388,152 +412,198 @@ static int32_t draw_nearby(struct gfx_surface *s, int32_t x, int32_t y, int32_t 
     else
         snprintf(head, sizeof head, "%d network%s heard", nearby_count,
                  nearby_count == 1 ? "" : "s");
-    int32_t bw = button_width("Scan") + 12;
-    struct gfx_rect button = gfx_rect_make(x + w - CARD_PAD - bw, y + 9, bw, LOOK_BUTTON_H);
-    ui_button(s, button, ID_SCAN, 0, "Scan", BUTTON_NORMAL, radio_on() && !scanning);
-    anchor_add("Scan", gfx_rect_make(x, y, w, 48));
-    int32_t tx = x + CARD_PAD;
-    if (scanning && radio_on()) {
-        draw_spinner(s, (float)tx + 8.0f, (float)y + 24.0f, 7.0f);
-        tx += 24;
-        app_animate();
-    }
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(tx, y, button.x - 8 - tx, 48), head,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    y += 48;
-
-    if (shown == 0) {
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y, w, ROW_H), radio_on() ? "None heard yet" : "Wi-Fi is off",
-                 NULL, NULL);
-        anchor_add("Signal", gfx_rect_make(x, y, w, ROW_H));
-        y += ROW_H;
-    }
+    part_row_open(ui, "Scan", head);
+    if (scanning && radio_on())
+        kui_spinner(ui, .key = kui_key("busy"), .name = "Scanning");
+    kui_button(ui, "Scan", .key = kui_key("ctl"), .msg = PM(ID_SCAN),
+               .flags = radio_on() && !scanning ? 0 : KUI_DISABLED);
+    kui_button(ui, "Other Network...", .key = kui_key("other"), .msg = PM(ID_OTHER),
+               .name = "Join a network that hides its name",
+               .flags = radio_on() ? 0 : KUI_DISABLED);
+    part_close(ui);
     for (int i = 0; i < shown; i++) {
         const struct net_wifi_bss *b = &nearby[i];
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        part_line(ui);
         bool current = (b->flags & NET_WIFI_BSS_CURRENT) != 0;
         bool supported = (b->flags & NET_WIFI_BSS_SUPPORTED) != 0;
-        draw_bars(s, x + CARD_PAD, y + ROW_H / 2 + 7, wifi_bars(b->signal_dbm), !supported);
-        if (i == 0)
-            anchor_add("Signal", gfx_rect_make(x, y, w, ROW_H));
         char detail[96];
         const char *band = wifi_band(b->frequency_mhz);
         snprintf(detail, sizeof detail, "%s%s%s%s%s", wifi_security_text(b->security),
-                 band[0] ? " \xC2\xB7 " : "", band,
-                 (b->flags & NET_WIFI_BSS_SAVED) ? " \xC2\xB7 saved" : "",
-                 current ? " \xC2\xB7 in use" : "");
-        const char *label = current ? "Disconnect" : "Connect";
-        int32_t cw = button_width("Disconnect") + 8;
-        draw_row(s, gfx_rect_make(x + 26, y, w - 26 - cw - 20, ROW_H), b->ssid, detail, NULL);
+                 band[0] ? ", " : "", band, (b->flags & NET_WIFI_BSS_SAVED) ? ", saved" : "",
+                 current ? ", in use" : "");
         bool busy = !current && watching[0] != '\0' && strcmp(watching, b->ssid) == 0 &&
                     wifi.state != NET_WIFI_CONNECTED;
-        struct gfx_rect r = gfx_rect_make(x + w - CARD_PAD - cw, y + (ROW_H - LOOK_BUTTON_H) / 2,
-                                          cw, LOOK_BUTTON_H);
-        if (busy) {
-            draw_spinner(s, (float)(r.x + r.w / 2), (float)(r.y + r.h / 2), 8.0f);
-            app_animate();
-        } else {
-            ui_button(s, r, ID_JOIN, i, label, current ? BUTTON_NORMAL : BUTTON_PRIMARY,
-                      supported || current);
+        /* A network's name can be anything (even empty or repeated):
+         * the row is keyed by its place, its label is what it says. */
+        kui_row(ui, KUI_KEY_N("net", (uint64_t)i), .width = KUI_GROW, .gap = 12,
+                .min_height = 48, .align_y = KUI_CENTER,
+                .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
+                .name = b->ssid[0] ? b->ssid : "A network") {
+            bars(ui, wifi_bars(b->signal_dbm), !supported);
+            kui_column(ui, .width = KUI_GROW, .gap = 2) {
+                kui_text(ui, b->ssid[0] ? b->ssid : "(no name)", .flags = KUI_WRAP,
+                         .width = KUI_GROW);
+                kui_text(ui, detail, .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3), .flags = KUI_WRAP,
+                         .width = KUI_GROW);
+            }
+            if (busy)
+                kui_spinner(ui, .key = kui_key("busy"), .name = "Connecting");
+            else
+                kui_button(ui, current ? "Disconnect" : "Connect", .key = kui_key("ctl"),
+                           .msg = PMC(ID_JOIN, i),
+                           .variant = current ? KUI_BUTTON_NORMAL : KUI_BUTTON_PRIMARY,
+                           .flags = supported || current ? 0 : KUI_DISABLED);
         }
-        y += ROW_H;
     }
-    y = card.y + card.h + GAP_AFTER_CARD;
-    int32_t ow = button_width("Other Network...") + 8;
-    ui_button(s, gfx_rect_make(x + w - ow, y, ow, LOOK_BUTTON_H), ID_OTHER, 0, "Other Network...",
-              BUTTON_NORMAL, radio_on());
-    anchor_add("Other Network", gfx_rect_make(x, y, w, LOOK_BUTTON_H));
-    y += LOOK_BUTTON_H + 8;
+    if (shown == 0) {
+        part_line(ui);
+        part_value(ui, radio_on() ? "None heard yet" : "Wi-Fi is off", NULL, NULL);
+    }
+    part_close(ui);
     if (nearby_count > shown) {
         char more[80];
         snprintf(more, sizeof more, "And %d more with a weaker signal.", nearby_count - shown);
-        y = draw_note(s, x, y, w, more) + 8;
+        part_note(ui, more);
     }
-    return y + GAP_SECTION - GAP_AFTER_CARD;
 }
 
-static int32_t draw_known(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+static void view_known(kui_ui *ui)
 {
     static const char *const priority_names[WIFI_PRIORITY_CHOICES] = { "Low", "Normal", "High" };
-    y = draw_heading(s, x, y, w, "Known networks");
-    int rows = known_count > 0 ? known_count : 1;
-    struct gfx_rect card = gfx_rect_make(x, y, w, 32 + rows * 56);
-    draw_card(s, card);
-    anchor_add("Known networks", card);
-    int32_t fw = button_width("Forget") + 8;
-    int32_t seg_w = segmented_width(priority_names, WIFI_PRIORITY_CHOICES);
-    int32_t right = x + w - CARD_PAD;
-    int32_t forget_x = right - fw;
-    int32_t switch_right = forget_x - 16;
-    int32_t seg_right = switch_right - 40 - 16;
-    /* Column heads. */
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(x + CARD_PAD, y, 200, 32), "Saved network",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(seg_right - seg_w, y, seg_w, 32), "Priority",
-                     GFX_ALIGN_CENTER, COLOR_TEXT_3);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(switch_right - 60, y, 80, 32), "Auto-join",
-                     GFX_ALIGN_CENTER, COLOR_TEXT_3);
-    anchor_add("Priority", gfx_rect_make(x, y, w, 32));
-    anchor_add("Join automatically", gfx_rect_make(x, y, w, 32));
-    y += 32;
-    if (known_count == 0) {
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y + 6, w, ROW_H), "None saved",
-                 "A network is remembered when you connect with \"Remember\" on", NULL);
-        y += 56;
-    }
+    part_heading(ui, "Known networks");
+    part_card_open(ui, "known");
+    if (known_count == 0)
+        part_value(ui, "None saved",
+                   "A network is remembered when you connect with \"Remember\" on", NULL);
     for (int i = 0; i < known_count; i++) {
         const struct net_wifi_known *k = &known[i];
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        if (i > 0)
+            part_line(ui);
         bool in_use = wifi.state >= NET_WIFI_CONNECTING && strcmp(wifi.ssid, k->ssid) == 0;
         bool automatic = !(k->flags & NET_WIFI_KNOWN_NO_AUTO);
         char detail[96];
         snprintf(detail, sizeof detail, "%s%s",
                  (k->flags & NET_WIFI_KNOWN_OPEN) ? "Open" : "WPA2, key saved",
-                 in_use ? " \xC2\xB7 in use" : automatic ? "" : " \xC2\xB7 only when asked");
-        draw_row(s, gfx_rect_make(x, y + 6, seg_right - seg_w - 12 - x, ROW_H), k->ssid, detail,
-                 NULL);
-        int32_t cy = y + 28;
-        ui_segmented(s, seg_right, cy, ID_PRIORITY + i, priority_names, WIFI_PRIORITY_CHOICES,
-                     wifi_priority_choice(NET_WIFI_KNOWN_PRIORITY(k->flags)), true);
-        ui_switch(s, switch_right, cy, ID_AUTO + i, automatic, true);
-        ui_button(s, gfx_rect_make(forget_x, cy - LOOK_BUTTON_H / 2, fw, LOOK_BUTTON_H),
-                  ID_FORGET, i, "Forget", BUTTON_NORMAL, true);
-        y += 56;
+                 in_use ? ", in use" : automatic ? "" : ", only when asked");
+        kui_column(ui, KUI_KEY_N("saved", (uint64_t)i), .width = KUI_GROW, .gap = 6,
+                   .pad = { .left = 14, .right = 14, .top = 8, .bottom = 8 },
+                   .name = k->ssid) {
+            kui_row(ui, .width = KUI_GROW, .gap = 12, .align_y = KUI_CENTER) {
+                kui_column(ui, .width = KUI_GROW, .gap = 2) {
+                    kui_text(ui, k->ssid, .flags = KUI_WRAP, .width = KUI_GROW);
+                    kui_text(ui, detail, .font = KUI_FONT(KUI_F_CAPTION),
+                             .color = KUI_TOKEN(KUI_C_TEXT_3));
+                }
+                kui_button(ui, "Forget", .key = kui_key("forget"), .msg = PMC(ID_FORGET, i));
+            }
+            kui_row(ui, .width = KUI_GROW, .gap = 12, .align_y = KUI_CENTER) {
+                kui_text(ui, "Priority", .color = KUI_TOKEN(KUI_C_TEXT_2));
+                int chosen = wifi_priority_choice(NET_WIFI_KNOWN_PRIORITY(k->flags));
+                kui_segmented(ui, .key = kui_key("priority"), .name = "Priority") {
+                    for (int c = 0; c < WIFI_PRIORITY_CHOICES; c++)
+                        kui_segment(ui, priority_names[c], KUI_KEY_N("seg", (uint64_t)c),
+                                    .checked = c == chosen, .msg = PMC(ID_PRIORITY, i * 4 + c));
+                }
+                kui_box(ui, .width = KUI_GROW);
+                kui_text(ui, "Join automatically", .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_switch(ui, "", .key = kui_key("auto"), .name = "Join automatically",
+                           .checked = automatic, .msg = PMC(ID_AUTO, i));
+            }
+        }
     }
-    y = card.y + card.h + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "Of the saved networks in range, Kovalen joins the one with the highest "
-                  "priority by itself (the strongest signal among equals) - at start-up, "
-                  "and when the connection is lost. Auto-join off: only when you click "
-                  "Connect. A password is kept only as the network key, in a file only "
-                  "root can read; Forget deletes it.") + 8;
-    return y + GAP_SECTION - GAP_AFTER_CARD;
+    part_close(ui);
+    part_note(ui, "Of the saved networks in range, Kovalen joins the one with the highest "
+                  "priority by itself (the strongest signal among equals): at start-up, and "
+                  "when the connection is lost. Join automatically off: only when you click "
+                  "Connect. A password is kept only as the network key, in a file only root "
+                  "can read; Forget deletes it.");
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static void view_sheet(kui_ui *ui)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
-    if (!have_device)
-        return draw_missing(s, x, y, w) - area.y;
+    if (!sheet.open)
+        return;
+    bool secure = sheet.security != NET_WIFI_SEC_OPEN;
+    char title[80];
+    if (sheet.hidden)
+        strlcpy(title, "Join Another Network", sizeof title);
+    else
+        snprintf(title, sizeof title, "Connect to %s", sheet.ssid);
+    kui_dialog_open(ui, KUI_P(.flags = PAGE_DIALOG_FLAGS, .key = kui_key("connect"), .msg = PM(ID_SHEET_CANCEL),
+                              .width = KUI_FIXED(420), .gap = 10), title);
+    if (sheet.hidden) {
+        kui_text(ui, "Network name", .key = kui_key("name-label"),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_field(ui, sheet.name_text, .key = kui_key("name"), .name = "Network name",
+                  .placeholder = "As the router calls it", .msg = PM(ID_SHEET_NAME),
+                  .max_length = NET_WIFI_SSID_MAX, .width = KUI_GROW);
+        static const char *const kinds[] = { "Open", "WPA2-Personal" };
+        kui_row(ui, .key = kui_key("security"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+            kui_text(ui, "Security", .width = KUI_GROW, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_segmented(ui, .key = kui_key("kind"), .name = "Security") {
+                for (int c = 0; c < 2; c++)
+                    kui_segment(ui, kinds[c], KUI_KEY_N("seg", (uint64_t)c),
+                                .checked = (c == 1) == secure,
+                                .msg = PMC(ID_SHEET_SECURITY, c));
+            }
+        }
+    }
+    if (secure) {
+        kui_text(ui, "Password", .key = kui_key("password-label"),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+        /* The system's password box: dots, a hold-to-show eye, never in
+         * the meaning tree, wiped after each frame; agents can't type in
+         * it (KUI_PASSWORD). */
+        kui_password(ui, sheet.password_text, .key = kui_key("password"), .name = "Password",
+                     .placeholder = "8 to 63 characters", .msg = PM(ID_SHEET_PASSWORD),
+                     .max_length = sizeof sheet.password_text - 1, .width = KUI_GROW);
+    } else {
+        kui_text(ui, "An open network: what this computer sends over it can be read by "
+                     "anyone nearby.", .key = kui_key("open-note"), .flags = KUI_WRAP,
+                 .width = KUI_GROW, .color = KUI_TOKEN(KUI_C_WARNING));
+    }
+    kui_row(ui, .key = kui_key("remember"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+        kui_text(ui, "Remember this network", .width = KUI_GROW);
+        kui_switch(ui, "", .key = kui_key("switch"), .name = "Remember this network",
+                   .checked = sheet.remember, .msg = PM(ID_SHEET_REMEMBER));
+    }
+    if (sheet.error[0])
+        part_status(ui, sheet.error, DOT_DANGER);
+    kui_text(ui, secure ? "The password is turned into the network key at once and only the "
+                          "key is kept; remembered, in a file only root can read."
+                        : "Remembered networks are joined by themselves when in range.",
+             .key = kui_key("note"), .flags = KUI_WRAP, .width = KUI_GROW,
+             .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+    kui_row(ui, .key = kui_key("buttons"), .width = KUI_GROW, .gap = 8, .align_x = KUI_END) {
+        kui_button(ui, "Cancel", .key = kui_key("cancel"), .msg = PM(ID_SHEET_CANCEL));
+        kui_button(ui, "Connect", .key = kui_key("ok"), .msg = PM(ID_SHEET_OK),
+                   .variant = KUI_BUTTON_PRIMARY);
+    }
+    kui_close(ui);
+}
 
+static void view(kui_ui *ui)
+{
+    if (!have_device) {
+        view_missing(ui);
+        return;
+    }
     char title[96], line[160];
-    uint32_t dot = COLOR_TEXT_3;
+    enum part_dot dot = DOT_GREY;
     if (wifi.state == NET_WIFI_CONNECTED) {
         snprintf(title, sizeof title, "%s", wifi.ssid);
         char address[24];
         format_ipv4(have_adapter && (adapter.flags & NET_ADAPTER_IPV4) ? adapter.ipv4 : 0,
                     address, sizeof address);
-        snprintf(line, sizeof line, "Connected \xC2\xB7 %s \xC2\xB7 %s",
-                 wifi_security_text(wifi.security),
+        snprintf(line, sizeof line, "Connected, %s, %s", wifi_security_text(wifi.security),
                  (wifi.flags & NET_WIFI_FLAG_ONLINE) ? address : "getting an address...");
-        dot = (wifi.flags & NET_WIFI_FLAG_ONLINE) ? COLOR_GOOD : COLOR_WARNING;
+        dot = (wifi.flags & NET_WIFI_FLAG_ONLINE) ? DOT_GOOD : DOT_WARNING;
     } else if (wifi.state >= NET_WIFI_CONNECTING) {
         snprintf(title, sizeof title, "%s", wifi.ssid);
         snprintf(line, sizeof line, "%s...", wifi.state == NET_WIFI_HANDSHAKE
                                                  ? "Checking the password" : "Connecting");
-        dot = COLOR_WARNING;
+        dot = DOT_WARNING;
     } else {
         strlcpy(title, wifi.state == NET_WIFI_OFF ? "Wi-Fi is off" : "Not connected",
                 sizeof title);
@@ -543,16 +613,11 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         else
             snprintf(line, sizeof line, "%s", wifi.device);
         if (wifi.state == NET_WIFI_UNAVAILABLE)
-            dot = COLOR_DANGER;
+            dot = DOT_DANGER;
     }
-    struct gfx_rect hero = gfx_rect_make(x, y, w, 0);
-    y = draw_hero(s, x, y, w, ICON_WIFI, title, line, dot);
-    hero.h = y - hero.y;
+    part_hero(ui, ICON_WIFI, title, line, dot);
 
     /* The radio. */
-    struct gfx_rect card = gfx_rect_make(x, y, w, 56);
-    draw_card(s, card);
-    anchor_add("Wi-Fi", card);
     char detail[160];
     if (wifi.flags & NET_WIFI_FLAG_RFKILL)
         strlcpy(detail, "Switched off by the computer's Wi-Fi key or airplane-mode switch",
@@ -563,174 +628,75 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     else if (wifi.state >= NET_WIFI_CONNECTING)
         snprintf(detail, sizeof detail, "%s %s", state_words(), wifi.ssid);
     else
-        snprintf(detail, sizeof detail, "%s \xC2\xB7 %s", state_words(), wifi.device);
-    draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Wi-Fi", detail, NULL);
-    bool switchable = wifi.state >= NET_WIFI_OFF;
-    ui_switch(s, x + w - CARD_PAD, y + 28, ID_RADIO, wifi.state != NET_WIFI_OFF, switchable);
-    y += 56 + GAP_AFTER_CARD;
+        snprintf(detail, sizeof detail, "%s, %s", state_words(), wifi.device);
+    part_card_open(ui, "radio");
+    part_switch(ui, "Wi-Fi", detail, ID_RADIO, wifi.state != NET_WIFI_OFF,
+                wifi.state >= NET_WIFI_OFF);
+    part_close(ui);
     if (wifi.flags & NET_WIFI_FLAG_FIRMWARE_MISSING)
-        y = draw_note(s, x, y, w,
-                      "The Wi-Fi firmware is not on the boot medium. On the computer that "
-                      "builds Kovalen, run tools/fetch_firmware.sh and build the ISO again.")
-            + 8;
-    y += GAP_SECTION - GAP_AFTER_CARD;
+        part_status(ui, "The Wi-Fi firmware is not on the boot medium. On the computer that "
+                        "builds Kovalen, run tools/fetch_firmware.sh and build the ISO again.",
+                    DOT_WARNING);
 
     if (wifi.state >= NET_WIFI_CONNECTING)
-        y = draw_current(s, x, y, w);
-    else
-        anchor_add("Current network", hero);
-    anchor_add("Disconnect", hero);     /* (drawn again above when connected) */
-    y = draw_nearby(s, x, y, w);
-    y = draw_known(s, x, y, w);
-    y = draw_note(s, x, y, w,
-                  "Kovalen joins open and WPA2-Personal networks (WPA3-only and enterprise "
+        view_current(ui);
+    view_nearby(ui);
+    view_known(ui);
+    if (have_adapter)
+        part_adapter(ui, &adapter);
+    part_note(ui, "Kovalen joins open and WPA2-Personal networks (WPA3-only and enterprise "
                   "networks are listed, but can't be joined yet). In the Terminal, 'wifi' "
                   "does the same; 'wifi log' shows what the driver did.");
-    return y - area.y;
+    view_sheet(ui);
 }
 
-/* ------------------------------------------------------------ the sheet -- */
+/* ------------------------------------------------------------ the dialog -- */
 
 static void close_sheet(void)
 {
-    field_clear(&sheet.password);
-    field_clear(&sheet.name);
+    wipe(sheet.password_text, sizeof sheet.password_text);
+    wipe(sheet.name_text, sizeof sheet.name_text);
     sheet.open = false;
-    app_redraw();
 }
 
 static void open_sheet(const struct net_wifi_bss *b)
 {
-    field_clear(&sheet.password);
-    field_clear(&sheet.name);
-    memset(&sheet, 0, sizeof sheet);
-    look_edit_init(&sheet.name, sheet.name_text, sizeof sheet.name_text, 0, "");
-    look_edit_init(&sheet.password, sheet.password_text, sizeof sheet.password_text, 0, "");
+    wipe(&sheet, sizeof sheet);
     sheet.open = true;
-    field_secret(&sheet.password, true);
     if (b == NULL) {
         sheet.hidden = true;
         sheet.security = NET_WIFI_SEC_WPA2_PSK;
         sheet.remember = true;
-        control_focus(ID_SHEET_NAME, 0);
     } else {
-        memcpy(sheet.ssid, b->ssid, b->ssid_len);
-        sheet.ssid[b->ssid_len] = '\0';
+        size_t n = b->ssid_len <= NET_WIFI_SSID_MAX ? b->ssid_len : NET_WIFI_SSID_MAX;
+        memcpy(sheet.ssid, b->ssid, n);
+        sheet.ssid[n] = '\0';
         sheet.security = b->security;
         /* Remembering an open network means joining it by itself later:
          * not unless asked for. */
         sheet.remember = b->security != NET_WIFI_SEC_OPEN;
-        if (b->security != NET_WIFI_SEC_OPEN)
-            control_focus(ID_SHEET_PASSWORD, 0);
     }
-}
-
-static bool sheet_is_open(void)
-{
-    return sheet.open;
 }
 
 static void submit_sheet(void)
 {
-    const char *ssid = sheet.hidden ? sheet.name.text : sheet.ssid;
+    const char *ssid = sheet.hidden ? sheet.name_text : sheet.ssid;
     size_t ssid_len = strlen(ssid);
     if (ssid_len == 0 || ssid_len > NET_WIFI_SSID_MAX) {
         strlcpy(sheet.error, "A network name has 1 to 32 characters.", sizeof sheet.error);
-        app_redraw();
         return;
     }
     bool secure = sheet.security != NET_WIFI_SEC_OPEN;
     if (secure) {
-        const char *problem = wifi_passphrase_problem(sheet.password.text, sheet.password.length);
+        const char *problem = wifi_passphrase_problem(sheet.password_text,
+                                                      strlen(sheet.password_text));
         if (problem != NULL) {
             strlcpy(sheet.error, problem, sizeof sheet.error);
-            app_redraw();
             return;
         }
     }
-    connect_later(ssid, ssid_len, secure ? sheet.password.text : NULL, sheet.remember);
+    connect_later(ssid, ssid_len, secure ? sheet.password_text : NULL, sheet.remember);
     close_sheet();
-}
-
-static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
-{
-    bool secure = sheet.security != NET_WIFI_SEC_OPEN;
-    int32_t height = 214 + (sheet.hidden ? 100 : 0) + (secure ? 110 : 40) +
-                     (sheet.error[0] ? 44 : 0);
-    char title[80];
-    if (sheet.hidden)
-        strlcpy(title, "Join Another Network", sizeof title);
-    else
-        snprintf(title, sizeof title, "Connect to %s", sheet.ssid);
-    struct gfx_rect box = draw_sheet_box(s, panel, 440, height, title);
-    int32_t x = box.x + 22, w = box.w - 44, y = box.y + 54;
-    if (sheet.hidden) {
-        gfx_draw_text(s, fonts.normal, x, y, "Network name", COLOR_TEXT_2);
-        y += fonts.normal->line_height + 4;
-        ui_field(s, gfx_rect_make(x, y, w, 32), ID_SHEET_NAME, &sheet.name,
-                 "as the router calls it", true);
-        y += 44;
-        static const char *const kinds[] = { "Open", "WPA2-Personal" };
-        gfx_draw_text(s, fonts.normal, x, y + 6, "Security", COLOR_TEXT_2);
-        ui_segmented(s, x + w, y + 14, ID_SHEET_SECURITY, kinds, 2, secure ? 1 : 0, true);
-        y += 44;
-    }
-    if (secure) {
-        gfx_draw_text(s, fonts.normal, x, y, "Password", COLOR_TEXT_2);
-        y += fonts.normal->line_height + 4;
-        ui_field(s, gfx_rect_make(x, y, w, 32), ID_SHEET_PASSWORD, &sheet.password,
-                 "8 to 63 characters", true);
-        y += 44;
-        gfx_draw_text(s, fonts.normal, x, y + 4, "Show password", COLOR_TEXT_2);
-        ui_switch(s, x + w, y + 12, ID_SHEET_SHOW, sheet.show, true);
-        y += 34;
-    } else {
-        y = draw_note(s, x - 2, y, w + 4,
-                      "An open network: what this computer sends over it can be read by "
-                      "anyone nearby.") + 4;
-    }
-    gfx_draw_text(s, fonts.normal, x, y + 4, "Remember this network", COLOR_TEXT_2);
-    ui_switch(s, x + w, y + 12, ID_SHEET_REMEMBER, sheet.remember, true);
-    y += 34;
-    if (sheet.error[0])
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), sheet.error,
-                                   GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
-    y = draw_note(s, x - 2, y, w + 4,
-                  secure ? "The password is turned into the network key at once and only "
-                           "the key is kept; remembered, in a file only root can read."
-                         : "Remembered networks are joined by themselves when in range.")
-        + 8;
-    int32_t ok_w = button_width("Connect") + 8, cancel_w = button_width("Cancel") + 8;
-    int32_t right = x + w;
-    ui_button(s, gfx_rect_make(right - ok_w, y, ok_w, 32), ID_SHEET_OK, 0, "Connect",
-              BUTTON_PRIMARY, true);
-    ui_button(s, gfx_rect_make(right - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_SHEET_CANCEL,
-              0, "Cancel", BUTTON_NORMAL, true);
-}
-
-static bool key(const struct input_event *e)
-{
-    if (!sheet.open || e->action == KEY_ACTION_RELEASE)
-        return false;
-    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        if (controls.focus_id == ID_SHEET_NAME && sheet.security != NET_WIFI_SEC_OPEN) {
-            control_focus(ID_SHEET_PASSWORD, 0);
-            return true;
-        }
-        if (controls.focus_id == ID_SHEET_NAME || controls.focus_id == ID_SHEET_PASSWORD) {
-            submit_sheet();
-            return true;
-        }
-        return false;
-    }
-    bool used = false;
-    if (controls.focus_id == ID_SHEET_NAME)
-        used = field_key(&sheet.name, e);
-    else if (controls.focus_id == ID_SHEET_PASSWORD)
-        used = field_key(&sheet.password, e);
-    if (used)
-        sheet.error[0] = '\0';
-    return used;
 }
 
 /* ------------------------------------------------------------ the clicks -- */
@@ -766,29 +732,29 @@ static void set_known(int i, uint32_t flags)
     read_known();
 }
 
-static void activate(int id, int value)
+static void update(int id, int value, const struct kui_msg *m)
 {
-    if (id >= ID_PRIORITY && id < ID_PRIORITY + known_count) {
-        int i = id - ID_PRIORITY;
-        if (value >= 0 && value < WIFI_PRIORITY_CHOICES)
-            set_known(i, (known[i].flags & ~NET_WIFI_KNOWN_PRIORITY_MASK) |
-                             wifi_priority_values[value] << NET_WIFI_KNOWN_PRIORITY_SHIFT);
-        app_redraw();
-        return;
-    }
-    if (id >= ID_AUTO && id < ID_AUTO + known_count) {
-        int i = id - ID_AUTO;
-        set_known(i, known[i].flags ^ NET_WIFI_KNOWN_NO_AUTO);
-        app_redraw();
-        return;
-    }
     int err = 0;
     switch (id) {
+    case ID_PRIORITY: {
+        int i = value / 4, c = value % 4;
+        if (i < known_count && c < WIFI_PRIORITY_CHOICES)
+            set_known(i, (known[i].flags & ~NET_WIFI_KNOWN_PRIORITY_MASK) |
+                             wifi_priority_values[c] << NET_WIFI_KNOWN_PRIORITY_SHIFT);
+        return;
+    }
+    case ID_AUTO:
+        if (value >= 0 && value < known_count &&
+            (m->value != 0) != !(known[value].flags & NET_WIFI_KNOWN_NO_AUTO))
+            set_known(value, known[value].flags ^ NET_WIFI_KNOWN_NO_AUTO);
+        return;
     case ID_RADIO:
-        err = wifi_enable(wifi.state == NET_WIFI_OFF);
+        if ((m->value != 0) == (wifi.state != NET_WIFI_OFF))
+            break;
+        err = wifi_enable(m->value != 0);
         if (err < 0)
             say_error(err, "switch Wi-Fi");
-        else if (wifi.state == NET_WIFI_OFF) {
+        else if (m->value != 0) {
             scan_wanted = true;             /* look as soon as it is on */
             scan_retry_at = uptime_ms() + SCAN_RETRY_MS;
             app_work_soon();
@@ -822,17 +788,23 @@ static void activate(int id, int value)
                 app_toast(false, "%s forgotten.", name);
         }
         break;
-    case ID_SHEET_SHOW:
-        sheet.show = !sheet.show;
-        field_secret(&sheet.password, !sheet.show);
-        break;
+    case ID_SHEET_NAME:
+    case ID_SHEET_PASSWORD:
+        if (!sheet.open)
+            return;
+        part_text(m, id == ID_SHEET_NAME ? sheet.name_text : sheet.password_text,
+                  id == ID_SHEET_NAME ? sizeof sheet.name_text : sizeof sheet.password_text);
+        sheet.error[0] = '\0';
+        if (m->value == KUI_EDIT_SUBMIT)
+            submit_sheet();
+        return;
     case ID_SHEET_REMEMBER:
-        sheet.remember = !sheet.remember;
-        break;
+        sheet.remember = m->value != 0;
+        return;
     case ID_SHEET_SECURITY:
         sheet.security = value == 1 ? NET_WIFI_SEC_WPA2_PSK : NET_WIFI_SEC_OPEN;
         sheet.remember = value == 1;
-        break;
+        return;
     case ID_SHEET_OK:
         submit_sheet();
         return;
@@ -843,28 +815,30 @@ static void activate(int id, int value)
         break;
     }
     read_all();
-    app_redraw();
+}
+
+static void leave(void)
+{
+    close_sheet();                      /* a typed password goes with the page */
 }
 
 const struct page page_wifi = {
     .name = "Wi-Fi",
-    .key = "wifi",
+    .key = "network/wifi",
+    .aliases = "wifi|wlan|wireless",
     .keywords = "Wi-Fi|Wireless=Wi-Fi|WLAN=Wi-Fi|Airplane mode=Wi-Fi|Radio=Wi-Fi|"
                 "Networks nearby|Scan|SSID=Networks nearby|Connect=Networks nearby|"
-                "Password=Networks nearby|WPA2=Networks nearby|Signal|"
-                "Current network|Disconnect|Access point=Current network|"
-                "Other Network|Hidden network=Other Network|Known networks|"
-                "Saved networks=Known networks|Forget=Known networks|Priority|"
-                "Join automatically|Auto-join=Join automatically|"
-                "Auto-connect=Join automatically",
+                "Password=Networks nearby|WPA2=Networks nearby|"
+                "Current network|Disconnect=Current network|Access point=Current network|"
+                "Other Network=Scan|Hidden network=Scan|Known networks|"
+                "Saved networks=Known networks|Forget=Known networks|Priority=Known networks|"
+                "Join automatically=Known networks|Auto-join=Known networks|"
+                "Auto-connect=Known networks",
     .icon = ICON_WIFI,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
-    .key_press = key,
+    .view = view,
+    .update = update,
     .tick = tick,
     .work = work,
-    .sheet_open = sheet_is_open,
-    .draw_sheet = draw_sheet,
-    .close_sheet = close_sheet,
+    .leave = leave,    .person_only = true,
 };

@@ -38,12 +38,12 @@
  */
 #include "settingsapp.h"
 
-enum { ID_VOLUME = 1, ID_MUTE, ID_TEST, ID_PROGRAM = 100, ID_PROGRAM_MUTE = 200 };
+enum { ID_VOLUME = 1, ID_MUTE, ID_TEST, ID_PROGRAM, ID_PROGRAM_MUTE };
 
 #define PROGRAMS_SHOWN 8            /* rows in the Programs card            */
 
 #define FEED_MS      50             /* between two AUDIO_PLAY while playing */
-#define VOLUME_STEP  5              /* Left / Right on the slider           */
+#define VOLUME_STEP  1              /* the sliders' step, per cent          */
 
 static struct audio_info info;
 static int info_error;              /* 0, or why AUDIO_INFO failed          */
@@ -132,7 +132,6 @@ static void set_volume(int32_t volume)
         return;
     }
     read_info();
-    app_redraw();
 }
 
 static void set_program_volume(size_t i, int32_t volume, bool muted)
@@ -150,51 +149,6 @@ static void set_program_volume(size_t i, int32_t volume, bool muted)
     else if (err < 0)
         complain(err, "program's volume");
     read_info();
-    app_redraw();
-}
-
-static void slide(int id, uint32_t permille, bool done)
-{
-    (void)done;
-    if (id == ID_VOLUME && have_device())
-        set_volume((int32_t)((permille + 5) / 10));
-    if (id >= ID_PROGRAM && id < ID_PROGRAM + (int)program_count) {
-        size_t i = (size_t)(id - ID_PROGRAM);
-        set_program_volume(i, (int32_t)((permille + 5) / 10),
-                           (programs[i].flags & AUDIO_PROGRAM_MUTED) != 0);
-    }
-}
-
-static bool key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return false;
-    for (size_t i = 0; i < program_count; i++) {
-        if (!control_focused(ID_PROGRAM + (int)i, 0))
-            continue;
-        int32_t v = (int32_t)programs[i].volume;
-        switch (e->key) {
-        case KEY_LEFT:  v -= VOLUME_STEP; break;
-        case KEY_RIGHT: v += VOLUME_STEP; break;
-        case KEY_HOME:  v = 0; break;
-        case KEY_END:   v = AUDIO_VOLUME_MAX; break;
-        default:        return false;
-        }
-        set_program_volume(i, v, (programs[i].flags & AUDIO_PROGRAM_MUTED) != 0);
-        return true;
-    }
-    if (!control_focused(ID_VOLUME, 0) || !have_device())
-        return false;
-    int32_t volume = (int32_t)info.volume;
-    switch (e->key) {
-    case KEY_LEFT:  volume -= VOLUME_STEP; break;
-    case KEY_RIGHT: volume += VOLUME_STEP; break;
-    case KEY_HOME:  volume = 0; break;
-    case KEY_END:   volume = AUDIO_VOLUME_MAX; break;
-    default:        return false;
-    }
-    set_volume(volume);
-    return true;
 }
 
 /* ---- the test sound ---- */
@@ -207,7 +161,6 @@ static void stop_test(void)
             app_toast(true, "The sound could not be stopped: %s.", error_name(err));
     }
     playing = false;
-    app_redraw();
 }
 
 static void start_test(void)
@@ -238,7 +191,6 @@ static uint64_t work(uint64_t now)
         if (taken < 0) {
             playing = false;
             app_toast(true, "The test sound could not be played: %s.", error_name((int)taken));
-            app_redraw();
             return UINT64_MAX;
         }
         fed += (size_t)taken;
@@ -247,134 +199,101 @@ static uint64_t work(uint64_t now)
         if (audio_info(&now_info) < 0 || now_info.queued_bytes == 0) {
             playing = false;
             read_info();
-            app_redraw();
             return UINT64_MAX;
         }
     }
-    app_animate();
     return now + FEED_MS;
 }
 
-/* ---- drawing ---- */
+/* ---- the view ---- */
 
-static int32_t draw_no_device(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+static void view_no_device(kui_ui *ui)
 {
-    int32_t top = y;
-    y = draw_hero(s, x, y, w, ICON_SOUND, "No sound device",
-                  info_error == -ENODEV ? "Kovalen found nothing it can play sound on"
-                                        : "The sound device can't be asked",
-                  COLOR_TEXT_3);
-    /* A search for "volume" lands here, on the card that says why. */
-    static const char *const names[] = { "Volume", "Mute", "Play Test Sound", "Output",
-                                         "Device", "Output device", "Plays through", "Format" };
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        anchor_add(names[i], gfx_rect_make(x, top, w, y - GAP_AFTER_CARD - top));
+    part_hero(ui, ICON_SOUND, "No sound device",
+              info_error == -ENODEV ? "Kovalen found nothing it can play sound on"
+                                    : "The sound device can't be asked", DOT_GREY);
     char text[320];
     if (info_error == -ENODEV)
         snprintf(text, sizeof text,
-                 "Kovalen plays sound through Intel High Definition Audio (HDA) - most "
+                 "Kovalen plays sound through Intel High Definition Audio (HDA): most "
                  "computers since 2004 have it. None was found, or it has no output Kovalen "
                  "can use. In a virtual machine, add a sound card of the 'Intel HDA' kind "
                  "(QEMU: -device intel-hda -device hda-duplex).");
     else
         snprintf(text, sizeof text, "SYS_AUDIO answered %s.", error_name(info_error));
-    return draw_note(s, x, y, w, text);
+    part_note(ui, text);
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static void view(kui_ui *ui)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
-    if (!have_device())
-        return draw_no_device(s, x, y, w) - area.y;
+    if (!have_device()) {
+        view_no_device(ui);
+        return;
+    }
 
     bool muted = (info.flags & AUDIO_FLAG_MUTED) != 0;
     char line[128];
     if (muted)
-        snprintf(line, sizeof line, "%s \xC2\xB7 muted", info.output[0] ? info.output : "Output");
+        snprintf(line, sizeof line, "%s, muted", info.output[0] ? info.output : "Output");
     else
-        snprintf(line, sizeof line, "%s \xC2\xB7 volume %u %%",
+        snprintf(line, sizeof line, "%s, volume %u %%",
                  info.output[0] ? info.output : "Output", info.volume);
-    y = draw_hero(s, x, y, w, ICON_SOUND, info.name[0] ? info.name : "Sound device", line,
-                  muted ? COLOR_WARNING : COLOR_GOOD);
-    y += GAP_SECTION - GAP_AFTER_CARD;
+    part_hero(ui, ICON_SOUND, info.name[0] ? info.name : "Sound device", line,
+              muted ? DOT_WARNING : DOT_GOOD);
 
-    /* Output: volume and mute. */
-    y = draw_heading(s, x, y, w, "Output");
-    struct gfx_rect card = gfx_rect_make(x, y, w, 64 + 56);
-    draw_card(s, card);
-    anchor_add("Volume", gfx_rect_make(x, y, w, 64));
-    gfx_draw_text(s, fonts.normal, x + CARD_PAD, y + 10, "Volume", COLOR_TEXT);
+    /* Output: volume, mute and the test. */
+    part_heading(ui, "Output");
+    part_card_open(ui, "output");
     char value[16];
     snprintf(value, sizeof value, "%u %%", info.volume);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + w - CARD_PAD - 80, y + 10, 80, 18),
-                     value, GFX_ALIGN_RIGHT, muted ? COLOR_TEXT_3 : COLOR_TEXT_2);
-    ui_slider(s, gfx_rect_make(x + CARD_PAD, y + 30, w - 2 * CARD_PAD, 28), ID_VOLUME,
-              info.volume * 10, true);
-    y += 64;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-    draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Mute",
-             "Silence everything; the volume is kept for later", NULL);
-    anchor_add("Mute", gfx_rect_make(x, y, w, 56));
-    ui_switch(s, x + w - CARD_PAD, y + 28, ID_MUTE, muted, true);
-    y += 56 + GAP_AFTER_CARD;
-
-    /* The test. */
-    const char *label = playing ? "Stop" : "Play Test Sound";
-    int32_t bw = button_width("Play Test Sound");
-    card = gfx_rect_make(x, y, w, 60);
-    draw_card(s, card);
-    anchor_add("Play Test Sound", card);
-    struct gfx_rect button = gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H);
-    ui_button(s, button, ID_TEST, 0, label, BUTTON_NORMAL, true);
-    int32_t tx = x + CARD_PAD;
-    if (playing) {
-        draw_spinner(s, (float)tx + 9.0f, (float)y + 30.0f, 8.0f);
-        gfx_draw_text(s, fonts.normal, tx + 26, y + 21, "Playing the chime...", COLOR_TEXT);
-    } else {
-        gfx_draw_text(s, fonts.normal, tx, y + 12, "Test sound", COLOR_TEXT);
-        gfx_draw_text(s, fonts.small, tx, y + 31, "The desktop's chime, about one second",
-                      COLOR_TEXT_3);
-    }
-    y += 60 + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "The panel's speaker icon shows and sets the same volume. Sound from "
-                  "several programs plays at once, mixed.") + GAP_SECTION;
+    part_slider(ui, "Volume", value, ID_VOLUME, (int32_t)info.volume, 0,
+                (int32_t)AUDIO_VOLUME_MAX, VOLUME_STEP, true);
+    part_line(ui);
+    part_switch(ui, "Mute", "Silence everything; the volume is kept for later", ID_MUTE, muted,
+                true);
+    part_line(ui);
+    part_row_open(ui, "Play Test Sound", playing ? "Playing the chime..."
+                                                 : "The desktop's chime, about one second");
+    if (playing)
+        kui_spinner(ui, .key = kui_key("busy"), .name = "Playing");
+    kui_button(ui, playing ? "Stop" : "Play", .key = kui_key("ctl"), .msg = PM(ID_TEST));
+    part_close(ui);
+    part_close(ui);
+    part_note(ui, "The panel's speaker icon shows and sets the same volume. Sound from "
+                  "several programs plays at once, mixed.");
 
     /* Programs: each one's own volume. */
-    y = draw_heading(s, x, y, w, "Programs");
-    anchor_add("Programs", gfx_rect_make(x, y, w, 40));
+    part_heading(ui, "Programs");
     if (program_count == 0) {
-        y = draw_note(s, x, y, w, "No program is making sound right now.") + GAP_SECTION;
+        part_note(ui, "No program is making sound right now.");
     } else {
-        card = gfx_rect_make(x, y, w, (int32_t)program_count * 64);
-        draw_card(s, card);
+        part_card_open(ui, "programs");
         for (size_t i = 0; i < program_count; i++) {
             const struct audio_program *pr = &programs[i];
             bool pm = (pr->flags & AUDIO_PROGRAM_MUTED) != 0;
             if (i > 0)
-                draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-            char name[64];
-            snprintf(name, sizeof name, "%s%s", pr->name[0] ? pr->name : "a program",
-                     (pr->flags & AUDIO_PROGRAM_PLAYING) ? "  \xC2\xB7 playing" : "");
-            gfx_draw_text(s, fonts.normal, x + CARD_PAD, y + 10, name, COLOR_TEXT);
-            char pv[16];
-            snprintf(pv, sizeof pv, pm ? "muted" : "%u %%", pr->volume);
-            gfx_draw_text_in(s, fonts.normal,
-                             gfx_rect_make(x + w - CARD_PAD - 150, y + 10, 80, 18), pv,
-                             GFX_ALIGN_RIGHT, pm ? COLOR_TEXT_3 : COLOR_TEXT_2);
-            ui_slider(s, gfx_rect_make(x + CARD_PAD, y + 30, w - 2 * CARD_PAD - 70, 28),
-                      ID_PROGRAM + (int)i, pr->volume * 10, true);
-            ui_switch(s, x + w - CARD_PAD, y + 32, ID_PROGRAM_MUTE + (int)i, pm, true);
-            y += 64;
+                part_line(ui);
+            char name[64], detail[48];
+            snprintf(name, sizeof name, "%s", pr->name[0] ? pr->name : "A program");
+            snprintf(detail, sizeof detail, "%s%s", pm ? "Muted" : "",
+                     (pr->flags & AUDIO_PROGRAM_PLAYING) ? (pm ? ", playing" : "Playing")
+                                                         : "");
+            part_row_open(ui, name, detail[0] ? detail : NULL);
+            kui_slider(ui, .key = kui_key("ctl"), .name = name, .value = (int32_t)pr->volume,
+                       .min = 0, .max = (int32_t)AUDIO_VOLUME_MAX, .step = VOLUME_STEP,
+                       .msg = PMC(ID_PROGRAM, (int)i), .width = KUI_FIXED(180),
+                       .flags = pm ? KUI_DISABLED : 0);
+            kui_switch(ui, "", .key = kui_key("mute"), .name = "Sound on", .checked = !pm,
+                       .msg = PMC(ID_PROGRAM_MUTE, (int)i));
+            part_close(ui);
         }
-        y += GAP_AFTER_CARD;
-        y = draw_note(s, x, y, w,
-                      "The switch mutes one program. A program's volume is remembered by "
-                      "its name until the computer restarts.") + GAP_SECTION;
+        part_close(ui);
+        part_note(ui, "The switch turns one program's sound off. A program's volume is "
+                      "remembered by its name until the computer restarts.");
     }
 
     /* The device. */
-    y = draw_heading(s, x, y, w, "Device");
+    part_heading(ui, "Device");
     char format[48], volume_kind[48], played[48], buffer[24];
     snprintf(format, sizeof format, "%u Hz, %u-bit, %s", info.sample_rate, info.bits,
              info.channels == 2 ? "stereo" : info.channels == 1 ? "mono" : "several channels");
@@ -385,46 +304,52 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
     uint64_t bytes_per_second = (uint64_t)AUDIO_SAMPLE_RATE * AUDIO_FRAME_BYTES;
     format_duration(info.played_bytes * 1000 / bytes_per_second, played, sizeof played);
     format_size(info.buffer_bytes, buffer, sizeof buffer);
-    const char *labels[] = { "Output device", "Plays through", "Format", "Volume control",
-                             "Buffer", "Played since start-up" };
-    const char *values[] = { info.name[0] ? info.name : "unknown",
-                             info.output[0] ? info.output : "unknown",
-                             format, volume_kind, buffer, played };
-    y = draw_table(s, x, y, w, labels, values, 6);
-    y = draw_note(s, x, y, w,
-                  (info.flags & AUDIO_FLAG_HEADPHONES)
+    const char *const labels[] = { "Output device", "Plays through", "Format",
+                                   "Volume control", "Buffer", "Played since start-up" };
+    const char *const values[] = { info.name[0] ? info.name : "Unknown",
+                                   info.output[0] ? info.output : "Unknown",
+                                   format, volume_kind, buffer, played };
+    part_table(ui, "device", labels, values, 6);
+    part_note(ui, (info.flags & AUDIO_FLAG_HEADPHONES)
                       ? "Headphones are plugged in, so the speakers are off."
                       : "When headphones are plugged in (and the jack can tell), the "
                         "speakers go quiet by themselves.");
-    return y - area.y;
 }
 
-static void activate(int id, int value)
+static void update(int id, int choice, const struct kui_msg *m)
 {
-    (void)value;
     switch (id) {
-    case ID_MUTE: {
-        int err = audio_set_mute(!(info.flags & AUDIO_FLAG_MUTED));
-        if (err < 0)
-            complain(err, "sound");
-        read_info();
+    case ID_VOLUME:
+        if (have_device())
+            set_volume((int32_t)m->value);
         break;
-    }
+    case ID_MUTE:
+        if ((m->value != 0) != ((info.flags & AUDIO_FLAG_MUTED) != 0)) {
+            int err = audio_set_mute(m->value != 0);
+            if (err < 0)
+                complain(err, "sound");
+            read_info();
+        }
+        break;
     case ID_TEST:
         if (playing)
             stop_test();
         else
             start_test();
         break;
+    case ID_PROGRAM:
+        if (choice >= 0 && (size_t)choice < program_count)
+            set_program_volume((size_t)choice, (int32_t)m->value,
+                               (programs[choice].flags & AUDIO_PROGRAM_MUTED) != 0);
+        break;
+    case ID_PROGRAM_MUTE:
+        if (choice >= 0 && (size_t)choice < program_count)
+            set_program_volume((size_t)choice, (int32_t)programs[choice].volume,
+                               m->value == 0);
+        break;
     default:
-        if (id >= ID_PROGRAM_MUTE && id < ID_PROGRAM_MUTE + (int)program_count) {
-            size_t i = (size_t)(id - ID_PROGRAM_MUTE);
-            set_program_volume(i, (int32_t)programs[i].volume,
-                               !(programs[i].flags & AUDIO_PROGRAM_MUTED));
-        }
         break;
     }
-    app_redraw();
 }
 
 const struct page page_sound = {
@@ -435,12 +360,9 @@ const struct page page_sound = {
                 "Headphones=Device|Output device|Audio=Output|Plays through|Format|"
                 "Programs|App volume=Programs|Program volume=Programs",
     .icon = ICON_SOUND,
-    .group_end = true,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
-    .key_press = key,
+    .view = view,
+    .update = update,
     .tick = tick,
     .work = work,
-    .slide = slide,
 };

@@ -42,8 +42,7 @@ static struct input_state state;
 static bool have_state;
 static struct input_config config;
 static bool have_config;
-static char try_text[FIELD_MAX];
-static struct look_edit try_field = LOOK_EDIT_ON(try_text);
+static char try_text[72];
 
 static void read_state(void)
 {
@@ -95,97 +94,66 @@ static void refused(int err, const char *what)
         app_toast(true, "The %s could not be changed: %s.", what, error_name(err));
 }
 
-/* A row with a label, a detail and a segmented control at the right. */
-static void choice_row(struct gfx_surface *s, struct gfx_rect row, const char *label,
-                       const char *detail, int id, const char *const *names, int count,
-                       int selected)
+static void view(kui_ui *ui)
 {
-    int32_t sw = segmented_width(names, count);
-    draw_row(s, gfx_rect_make(row.x, row.y, row.w - sw - 24, row.h), label, detail, NULL);
-    anchor_add(label, row);
-    ui_segmented(s, row.x + row.w - CARD_PAD, row.y + row.h / 2, id, names, count, selected,
-                 have_config);
-}
-
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
-{
-    int32_t x = area.x, w = area.w, y = area.y;
     int now = current_layout();
 
-    y = draw_heading(s, x, y, w, "Keyboard layout");
-    struct gfx_rect card = gfx_rect_make(x, y, w, KEYBOARD_LAYOUT_COUNT * ROW_H);
-    draw_card(s, card);
-    anchor_add("Keyboard layout", card);
+    part_heading(ui, "Keyboard layout");
+    part_card_open(ui, "layouts");
     for (int i = 0; i < KEYBOARD_LAYOUT_COUNT; i++) {
-        struct gfx_rect row = gfx_rect_make(x, y + i * ROW_H, w, ROW_H);
         if (i > 0)
-            draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
-        if (control_hovered(ID_LAYOUT, i))
-            gfx_fill_round_rect(s, gfx_rect_inset(row, -3), 6, COLOR_HOVER);
-        /* A radio dot on the left, filled for the layout in use. */
-        float cx = (float)(row.x + 24), cy = (float)(row.y + ROW_H / 2);
-        if (i == now) {
-            gfx_fill_circle(s, cx, cy, 8.0f, COLOR_ACCENT);
-            gfx_fill_circle(s, cx, cy, 3.0f, gfx_rgb(0xFF, 0xFF, 0xFF));
-        } else {
-            gfx_draw_circle(s, cx, cy, 7.5f, 1.5f, gfx_rgba(0xA0, 0xA0, 0xA0, 0xC0));
-        }
-        char code[8];
+            part_line(ui);
+        char code[INPUT_LAYOUT_NAME_MAX];
         snprintf(code, sizeof code, "%s", keyboard_layouts[i].name);
-        for (char *p = code; *p != '\0'; p++)
-            *p = (char)(*p - 'a' + 'A');
-        draw_row(s, gfx_rect_make(row.x + 26, row.y, row.w - 26, row.h),
-                 keyboard_layouts[i].description, NULL, code);
-        if (control_focused(ID_LAYOUT, i) && controls.focus_visible)
-            draw_focus_ring(s, gfx_rect_inset(row, -3), 6);
-        control_add(row, ID_LAYOUT, i, CONTROL_CHOICE, true);
+        for (char *c = code; *c != '\0'; c++)
+            if (*c >= 'a' && *c <= 'z')
+                *c = (char)(*c - 'a' + 'A');
+        part_row_open(ui, keyboard_layouts[i].description, NULL);
+        kui_text(ui, code, .key = kui_key("code"), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_radio(ui, "", .key = kui_key("ctl"), .name = keyboard_layouts[i].description,
+                  .checked = i == now, .msg = PMC(ID_LAYOUT, i));
+        part_close(ui);
     }
-    y += card.h + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "The layout is used at once, everywhere, and again each time you log in. "
+    part_close(ui);
+    part_note(ui, "The layout is used at once, everywhere, and again each time you log in. "
                   "In the Terminal, 'keymap' switches it for the moment. Accent keys work as "
-                  "in Windows: ^ then e types \xC3\xAA.") + GAP_SECTION;
+                  "in Windows: ^ then e types \xC3\xAA.");
 
-    y = draw_heading(s, x, y, w, "Key repeat");
-    card = gfx_rect_make(x, y, w, 2 * 56 + 60);
-    draw_card(s, card);
+    part_heading(ui, "Key repeat");
+    part_card_open(ui, "repeat");
     uint32_t delay = have_config ? config.repeat_delay_ms : INPUT_REPEAT_DELAY_DEFAULT;
     uint32_t rate = have_config ? config.repeat_rate : INPUT_REPEAT_RATE_DEFAULT;
     char detail[64];
     snprintf(detail, sizeof detail, "How long a key is held before it repeats: %u ms", delay);
-    choice_row(s, gfx_rect_make(x, y, w, 56), "Delay until repeat", detail, ID_DELAY,
-               delay_names, PREFS_REPEAT_DELAY_CHOICE_COUNT,
-               choice_index(prefs_repeat_delay_choices, PREFS_REPEAT_DELAY_CHOICE_COUNT, delay));
-    y += 56;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+    part_choices(ui, "Delay until repeat", detail, ID_DELAY, delay_names,
+                 PREFS_REPEAT_DELAY_CHOICE_COUNT,
+                 choice_index(prefs_repeat_delay_choices, PREFS_REPEAT_DELAY_CHOICE_COUNT, delay),
+                 have_config);
+    part_line(ui);
     snprintf(detail, sizeof detail, "Then %u times a second", rate);
-    choice_row(s, gfx_rect_make(x, y, w, 56), "Repeat rate", detail, ID_RATE, rate_names,
-               PREFS_REPEAT_RATE_CHOICE_COUNT,
-               choice_index(prefs_repeat_rate_choices, PREFS_REPEAT_RATE_CHOICE_COUNT, rate));
-    y += 56;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-    anchor_add("Try it", gfx_rect_make(x, y, w, 60));
-    ui_field(s, gfx_rect_make(x + CARD_PAD, y + 14, w - 2 * CARD_PAD, 32), ID_TRY, &try_field,
-             "Hold a key down here to try it", true);
-    y = card.y + card.h + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "A PS/2 keyboard is told the new timing (it repeats keys itself); a USB "
+    part_choices(ui, "Repeat rate", detail, ID_RATE, rate_names, PREFS_REPEAT_RATE_CHOICE_COUNT,
+                 choice_index(prefs_repeat_rate_choices, PREFS_REPEAT_RATE_CHOICE_COUNT, rate),
+                 have_config);
+    part_line(ui);
+    part_row_open(ui, "Try it", NULL);
+    kui_field(ui, try_text, .key = kui_key("ctl"), .name = "Try it",
+              .placeholder = "Hold a key down here to try it", .msg = PM(ID_TRY),
+              .max_length = sizeof try_text - 1, .width = KUI_FIXED(300));
+    part_close(ui);
+    part_close(ui);
+    part_note(ui, "A PS/2 keyboard is told the new timing (it repeats keys itself); a USB "
                   "keyboard's keys are repeated by Kovalen with the same timing. Kept with "
-                  "your settings, and set again each time you log in.") + GAP_SECTION;
+                  "your settings, and set again each time you log in.");
 
-    y = draw_heading(s, x, y, w, "Keyboard");
-    char keyboard[64], keys[32];
+    part_heading(ui, "Keyboard");
+    char keys[32];
     uint32_t d = have_state ? state.devices : 0;
-    snprintf(keyboard, sizeof keyboard, "%s",
-             (d & INPUT_DEVICE_KEYBOARD) ? "PS/2 keyboard" : "none found");
     format_count(have_state ? state.key_events : 0, keys, sizeof keys);
-    const char *labels[] = { "Connected keyboard", "Key presses since start-up" };
-    const char *values[] = { keyboard, keys };
-    y = draw_table(s, x, y, w, labels, values, 2);
-    y = draw_note(s, x, y, w,
-                  "If a program that took the keyboard stops responding, Ctrl+Alt+Backspace "
+    const char *const labels[] = { "Connected keyboard", "Key presses since start-up" };
+    const char *const values[] = { (d & INPUT_DEVICE_KEYBOARD) ? "Yes" : "None found", keys };
+    part_table(ui, "keyboard", labels, values, 2);
+    part_note(ui, "If a program that took the keyboard stops responding, Ctrl+Alt+Backspace "
                   "takes it back. The mouse has a page of its own.");
-    return y - area.y;
 }
 
 static void choose_layout(int value)
@@ -223,39 +191,39 @@ static void set_repeat(uint32_t delay, uint32_t rate)
     }
 }
 
-static bool key(const struct input_event *e)
-{
-    if (controls.focus_id != ID_TRY || e->action == KEY_ACTION_RELEASE)
-        return false;
-    if (try_field.length + 2 >= FIELD_MAX)
-        field_clear(&try_field);        /* full: start again */
-    return field_key(&try_field, e);
-}
-
-static void activate(int id, int value)
+static void update(int id, int choice, const struct kui_msg *m)
 {
     switch (id) {
     case ID_LAYOUT:
-        if (value >= 0 && value < KEYBOARD_LAYOUT_COUNT && value != current_layout())
-            choose_layout(value);
+        if (choice >= 0 && choice < KEYBOARD_LAYOUT_COUNT && choice != current_layout())
+            choose_layout(choice);
         break;
     case ID_DELAY:
-        if (value >= 0 && value < PREFS_REPEAT_DELAY_CHOICE_COUNT)
-            set_repeat(prefs_repeat_delay_choices[value], config.repeat_rate);
+        if (choice >= 0 && choice < PREFS_REPEAT_DELAY_CHOICE_COUNT)
+            set_repeat(prefs_repeat_delay_choices[choice], config.repeat_rate);
         break;
     case ID_RATE:
-        if (value >= 0 && value < PREFS_REPEAT_RATE_CHOICE_COUNT)
-            set_repeat(config.repeat_delay_ms, prefs_repeat_rate_choices[value]);
+        if (choice >= 0 && choice < PREFS_REPEAT_RATE_CHOICE_COUNT)
+            set_repeat(config.repeat_delay_ms, prefs_repeat_rate_choices[choice]);
         break;
-    default:
-        return;
+    case ID_TRY: {
+        /* a place to try the timing: kept, and emptied when full */
+        size_t n = m->text_len < sizeof try_text - 1 ? m->text_len : sizeof try_text - 1;
+        if (n >= sizeof try_text - 2)
+            n = 0;
+        memcpy(try_text, m->text, n);
+        try_text[n] = '\0';
+        break;
     }
-    app_redraw();
+    default:
+        break;
+    }
 }
 
 const struct page page_keyboard = {
     .name = "Keyboard",
-    .key = "keyboard",
+    .key = "devices/keyboard",
+    .aliases = "keyboard",
     .keywords = "Keyboard layout|Keymap=Keyboard layout|US=Keyboard layout|"
                 "UK=Keyboard layout|German=Keyboard layout|French=Keyboard layout|"
                 "Spanish=Keyboard layout|AZERTY=Keyboard layout|QWERTZ=Keyboard layout|"
@@ -264,8 +232,7 @@ const struct page page_keyboard = {
                 "Ctrl+Alt+Backspace=Keyboard",
     .icon = ICON_KEYBOARD,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
-    .key_press = key,
+    .view = view,
+    .update = update,
     .tick = tick,
 };

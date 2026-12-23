@@ -464,6 +464,31 @@ int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, con
     return (int)request;
 }
 
+int kui_ask_root(kui_app *app, uint32_t msg, unsigned action, const char *argument, bool option)
+{
+    struct runner *r = running;
+    if (r == NULL || app != r->app || msg == 0 || argument == NULL)
+        return -EINVAL;
+    if (r->window == NULL)
+        return -ENOENT;                 /* the main window is hidden */
+    int slot = -1;
+    for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
+        if (r->choosing[i].request == 0 && slot < 0)
+            slot = i;
+    if (slot < 0)
+        return -EBUSY;
+    uint32_t request = ++r->next_request;
+    if (request == 0)
+        request = ++r->next_request;
+    int e = wm_ask_root(r->window, request, action, argument, option);
+    if (e < 0)
+        return e;
+    r->choosing[slot].request = request;
+    r->choosing[slot].msg = msg;
+    r->choosing[slot].saving = false;
+    return (int)request;
+}
+
 int kui_save_finish(kui_app *app, uint32_t request, bool commit)
 {
     struct runner *r = running;
@@ -493,8 +518,8 @@ static void chosen(struct runner *r, const struct wm_event *ev)
                          .source = KUI_SOURCE_PROGRAM, .last = c->request,
                          .what = saved ? KUI_WHAT_SAVED : KUI_WHAT_CHOSEN,
                          .x = (int32_t)c->mode };
-    if (saved) {
-        m.value = c->status;
+    if (saved || c->mode == WM_CHOOSE_ROOT) {
+        m.value = c->status;            /* root work: a status only, no file */
     } else {
         m.value = c->status == 0 ? c->handle : c->status;
         m.text = c->status == 0 ? c->path : "";
@@ -505,7 +530,7 @@ static void chosen(struct runner *r, const struct wm_event *ev)
         r->choosing[slot].saving = true;
     else
         r->choosing[slot].request = 0;
-    if (!kui_app_deliver(r->app, &m) && !saved && c->status == 0) {
+    if (!kui_app_deliver(r->app, &m) && !saved && c->status == 0 && c->mode != WM_CHOOSE_ROOT) {
         /* The app is done: nobody takes the file. A Save is dropped. */
         handle_close(c->handle);
         if (c->mode == WM_CHOOSE_SAVE)

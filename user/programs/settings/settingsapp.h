@@ -442,14 +442,30 @@ const char *randomness_seed_text(uint32_t state);
 /* Where READY came from, in words ("Ready: the processor's generator
  * (RDSEED) seeded it at startup"), from an answer. */
 void randomness_status_text(const struct hwinfo_random *r, char *out, size_t size);
-/* Draw the section ("Your own randomness") at x, y in a column w wide;
- * returns the y below it. Adds its controls and anchors; *area (may be
- * NULL) gets the training area, when there is one (else w = 0). */
-int32_t randomness_draw(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                        const struct randomness_view *v, struct gfx_rect *area);
+/* The section ("Your own randomness") as kui elements (page_security.c;
+ * declared next to the parts, as it needs kui_ui). */
+
+/* A USB device in words, for Devices: what it is ("Keyboard", "Storage",
+ * "Hub", ...) from its kinds (HWINFO_USB_*) and class, and its speed
+ * ("High speed, 480 Mbit/s") from the xHCI speed id. Never NULL. */
+const char *usb_kind_text(uint32_t kinds, uint8_t device_class);
+const char *usb_speed_text(uint8_t speed);
 
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
+/* The pictures Settings keeps across its move to kui (main.c draws them
+ * headless; selftest.c hashes them). */
+enum { SETTINGS_SCENE_APPEARANCE, SETTINGS_SCENE_ACCESSIBILITY, SETTINGS_SCENE_REGION,
+       SETTINGS_SCENE_NOTIFICATIONS, SETTINGS_SCENE_SHORT, SETTINGS_SCENE_SEARCH,
+       SETTINGS_SCENE_COUNT };
+int settings_scene(int which, struct gfx_surface *out);
+/* main.c, for the self-tests: the window without a screen, on `page`,
+ * w x h pixels (0, or an error; *out is the app to end in any case if
+ * not NULL); time passing; the end. */
+struct kui_app;
+int  settings_headless_start(const char *page, int32_t w, int32_t h, struct kui_app **out);
+int  settings_headless_settle(struct kui_app *a, int32_t w, int32_t h, uint32_t ms);
+void settings_headless_end(struct kui_app *a);
 
 /* ------------------------------------------------------------- shell.c -- */
 
@@ -474,8 +490,10 @@ int selftest_run(void);
 typedef void (*root_done_fn)(int status);
 int  root_work_ask(unsigned action, const char *argument, bool option, root_done_fn done);
 bool root_work_busy(void);
-/* WM_EVENT_CHOSEN (main.c). */
-void root_work_answer(const struct wm_choose_info *c);
+/* The dialog's answer to request `request` (main.c). */
+void root_work_answer(uint32_t request, int status);
+/* main.c: ask through kui (kui_ask_root); the request or an error. */
+int  app_ask_root(unsigned action, const char *argument, bool option);
 /* What to tell the person about a status that isn't 0 (NULL for 0). */
 const char *root_work_text(int status);
 
@@ -545,204 +563,195 @@ struct fonts {
 extern struct fonts fonts;
 void fonts_init(void);
 
-/* What a control is, for the keyboard: Enter/Space presses a BUTTON,
- * CHOICE or SWITCH; Left/Right move between the CHOICEs of one id; a
- * FIELD takes typing. A SLIDER is dragged: while the button is held its
- * page's slide() hears the value under the pointer (the page's key()
- * handles Left/Right for it). */
-enum control_kind { CONTROL_BUTTON, CONTROL_CHOICE, CONTROL_SWITCH, CONTROL_FIELD,
-                    CONTROL_SLIDER };
-
-struct control {
-    struct gfx_rect rect;           /* window coordinates, visible part    */
-    struct gfx_rect full;           /* all of it (maybe scrolled away)     */
-    int             id;             /* the page's own numbering            */
-    int             value;          /* which choice (0 for most)           */
-    uint8_t         kind;           /* enum control_kind                   */
-    bool            enabled;
-    struct look_edit *field;        /* a FIELD's text (a click places the
-                                     * caret in it), else NULL             */
-};
-#define MAX_CONTROLS 128
-
-/* The list, and where the pointer and the keyboard are on it (main.c
- * fills `clip`, clears `count` before each draw and reads the rest). */
-struct control_state {
-    struct control  list[MAX_CONTROLS];
-    int             count;
-    struct gfx_rect clip;           /* controls are only clickable here    */
-    int             hover_id, hover_value;      /* -1: none                */
-    int             press_id, press_value;      /* the button held down    */
-    int             focus_id, focus_value;      /* -1: none                */
-    bool            focus_visible;  /* drawn only after Tab (as macOS)     */
-};
-extern struct control_state controls;
-
-/* Add a control to this frame's list (clipped to the visible body). */
-void control_add(struct gfx_rect r, int id, int value, enum control_kind kind, bool enabled);
-/* Is (id, value) under the pointer / being pressed / keyboard-focused? */
-bool control_hovered(int id, int value);
-bool control_pressed(int id, int value);
-bool control_focused(int id, int value);
-/* Focus a control (e.g. the first field of a sheet that just opened). */
-void control_focus(int id, int value);
-
-/* The anchors of this frame (see ANCHORS above): name -> rectangle. The
- * name is copied (cut to SEARCH_TEXT_MAX), so it may be any text. */
-#define MAX_ANCHORS 96
-struct anchor {
-    char            name[SEARCH_TEXT_MAX];
-    struct gfx_rect rect;           /* window coordinates (may be scrolled away) */
-};
-struct anchor_state {
-    struct anchor list[MAX_ANCHORS];
-    int           count;
-};
-extern struct anchor_state anchors;
-void anchor_add(const char *name, struct gfx_rect r);
-/* The anchor called `name` (ignoring case), or NULL. */
-const struct anchor *anchor_find(const char *name);
-
-/* A grouped card (a rounded box) and a separator line inside one. */
-void draw_card(struct gfx_surface *s, struct gfx_rect r);
-void draw_separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w);
-/* A section heading above a card ("Desktop layout"); also an anchor.
- * Returns the y below. */
-int32_t draw_heading(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text);
-/* Grey explanatory text, wrapped; returns the y below it. */
-int32_t draw_note(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text);
-
-/* One row of a card: a label on the left (and a grey detail under it if
- * not NULL), `value` right-aligned (may be NULL). Rows are ROW_H tall.
- * The label is also an anchor. */
-#define ROW_H 44
-void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const char *detail,
-              const char *value);
-/* A card of `count` plain label/value rows with separators; returns the
- * y below it (and the gap after a card). */
-int32_t draw_table(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                   const char *const *labels, const char *const *values, int count);
-
-/* The controls. Each draws itself AND joins the control list. */
-void ui_switch(struct gfx_surface *s, int32_t right, int32_t cy, int id, bool on, bool enabled);
-/* A segmented control of `count` labels; `selected` is lit. Returns its
- * rectangle (x is where it starts: right-aligned at `right`). */
-struct gfx_rect ui_segmented(struct gfx_surface *s, int32_t right, int32_t cy, int id,
-                             const char *const *labels, int count, int selected, bool enabled);
-int32_t segmented_width(const char *const *labels, int count);
-enum button_style { BUTTON_NORMAL, BUTTON_PRIMARY, BUTTON_DANGER };
-void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, const char *label,
-               enum button_style style, bool enabled);
-/* Width a button needs for its label. */
-int32_t button_width(const char *label);
-
-/* A text field: the shared one-line editing (look/edit.h) on a buffer
- * of FIELD_MAX bytes - LOOK_EDIT_ON(buffer) in a static initializer, or
- * look_edit_init after a memset. It takes printable ASCII only (the text
- * goes to the shell: account names, passwords); a password's field has
- * LOOK_EDIT_SECRET (field_secret): dots, and it is never copied out. A
- * click places the caret, a drag selects (main.c). */
-#define FIELD_MAX 72                    /* a Wi-Fi key: 64 hex digits */
-void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, struct look_edit *f,
-              const char *placeholder, bool enabled);
-/* A key for a focused field: true if used. The field's own keys are used
- * even when they change nothing (Backspace when it is empty, Left at the
- * start), so they never reach the page around it. */
-bool field_key(struct look_edit *f, const struct input_event *e);
-void field_clear(struct look_edit *f);      /* also wipes the old text  */
-void field_set(struct look_edit *f, const char *text);
-void field_secret(struct look_edit *f, bool secret);
-
-/* A slider across r (give it ~28 px of height: all of r takes clicks),
- * at `permille` (0-1000). Dragging it calls the page's slide(). */
-void ui_slider(struct gfx_surface *s, struct gfx_rect r, int id, uint32_t permille,
-               bool enabled);
-
-/* A horizontal usage bar (0-1000), green / orange / red as it fills. */
-void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille);
-
-/* A focus ring around r (keyboard focus). */
-void draw_focus_ring(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
-
-/* A spinner (something is being done) of radius r at (cx, cy): eight
- * dots, the bright one going round. It moves only while the page keeps
- * asking to be drawn again (app_animate). */
-void draw_spinner(struct gfx_surface *s, float cx, float cy, float r);
-/* A small status dot: green for good news, orange for a warning, grey. */
-void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color);
-
 /* The sidebar's category icons: a coloured rounded square with a white
  * symbol, size x size at (x, y). */
 enum icon_kind {
     ICON_APPEARANCE, ICON_WALLPAPER, ICON_DISPLAY, ICON_NOTIFICATIONS, ICON_NETWORK,
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
     ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
-    ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS,
+    ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS, ICON_ETHERNET, ICON_DEVICES,
+    ICON_STARTUP, ICON_SOFTWARE, ICON_HARDWARE, ICON_FIREWALL,
+    ICON_COUNT
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
                         enum icon_kind kind);
-/* A small check mark in a circle (selected radio cards, success). */
-void draw_check_badge(struct gfx_surface *s, float cx, float cy, float r);
 /* A round avatar with a person, for accounts (accent: the current one). */
 void draw_avatar(struct gfx_surface *s, float cx, float cy, float r, const char *name,
                  bool highlighted);
-/* The magnifier of search fields. */
-void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
 
-/* A page's "hero" card: a big icon, a title and a line under it, with a
- * coloured status dot before the line (color 0: none). Returns the y
- * below the card. Used by Network, Sound and the others that open with
- * one big fact. */
-int32_t draw_hero(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, enum icon_kind icon,
-                  const char *title, const char *line, uint32_t dot);
+/* -------------------------------------------------------------- parts.c -- */
+
+/*
+ * THE PAGES ON KUI (TK7). A page is described, not drawn: its view()
+ * adds kui elements for what is true now (the declarative toolkit,
+ * docs/TOOLKIT.md), and the toolkit draws them, moves the keyboard,
+ * scrolls, and lists every control in the meaning tree, so a screen
+ * reader or an agent finds "Reduce motion" by name.
+ *
+ * MESSAGES. A control of a page sends page_msg(id, choice): main.c's
+ * update hands it back to that page's update() with the page's own id
+ * and choice (a segmented control's part, a list's button). The
+ * message also says who acted (m->source: the person, an agent, the
+ * program) and the new value or text.
+ *
+ * THE PARTS. Settings' look - headings, cards of rows with a label, a
+ * grey line under it and a control at the right, notes, the hero card
+ * that opens a page - is the part_* functions below, so every page looks
+ * the same and a change of look is made once. Each row and heading is
+ * named after its label: the search's ANCHORS. A search result opens its
+ * page, scrolls to the row of that name and lights it for a moment.
+ * Containers that hold anchored rows are opened with part_* (they are
+ * keyed, so the row's id is known before the frame is laid out).
+ */
+#include "kui/kui.h"
+
+#define PAGE_MSG_BASE 0x01000000u       /* page messages: base | page<<16 |
+                                           id<<8 | choice                  */
+#define PAGE_ID_MAX   255
+#define PAGE_CHOICE_MAX 255
+/* The message of control `id` (1-255) of the page being described, with
+ * `choice` (0-255). */
+uint32_t page_msg(int id, int choice);
+#define PM(id)       page_msg((id), 0)
+#define PMC(id, c)   page_msg((id), (c))
+
+enum part_style { PART_NORMAL, PART_PRIMARY, PART_DANGER };
+enum part_dot { DOT_NONE, DOT_GOOD, DOT_WARNING, DOT_DANGER, DOT_GREY };
+
+/* Called by main.c around a page's view: `column` is the id of the
+ * page's keyed column; `flash` the anchor to light ("" none). */
+void parts_begin(kui_ui *ui, kui_id column, const char *flash);
+void parts_end(void);
+/* The id of the row or heading called `name` (ignoring case) in the
+ * frame just described, or 0. */
+kui_id parts_anchor(const char *name);
+/* The control at its right (the row's "ctl"), for the keyboard. */
+kui_id parts_anchor_control(const char *name);
+
+/* A section heading above a card ("Colours"). */
+void part_heading(kui_ui *ui, const char *text);
+/* A card of rows (close with part_close); `key` distinguishes cards of
+ * a page without a heading of their own (NULL: numbered). */
+void part_card_open(kui_ui *ui, const char *key);
+/* A row: the label (an anchor) and `detail` in grey under it, at the
+ * left; what the caller adds next goes at the right (give the control
+ * KUI_KEY("ctl")). Close with part_close. */
+void part_row_open(kui_ui *ui, const char *label, const char *detail);
+void part_close(kui_ui *ui);
+/* A line between two rows of a card. */
+void part_line(kui_ui *ui);
+/* Whole rows. */
+void part_value(kui_ui *ui, const char *label, const char *detail, const char *value);
+void part_switch(kui_ui *ui, const char *label, const char *detail, int id, bool on,
+                 bool enabled);
+void part_choices(kui_ui *ui, const char *label, const char *detail, int id,
+                  const char *const *labels, int count, int chosen, bool enabled);
+void part_slider(kui_ui *ui, const char *label, const char *detail, int id, int32_t value,
+                 int32_t min, int32_t max, int32_t step, bool enabled);
+/* A row whose right side is one button. */
+void part_action(kui_ui *ui, const char *label, const char *detail, const char *button,
+                 int id, int choice, enum part_style style, bool enabled);
+/* A card of plain label/value rows. */
+void part_table(kui_ui *ui, const char *key, const char *const *labels,
+                const char *const *values, int count);
+/* Grey explanatory text, wrapped. */
+void part_note(kui_ui *ui, const char *text);
+/* A line of text in a status colour (an error under a field). */
+void part_status(kui_ui *ui, const char *text, enum part_dot dot);
+/* A button (no row). */
+void part_button(kui_ui *ui, const char *label, int id, int choice, enum part_style style,
+                 bool enabled);
+/* The card that opens a page: a big icon, a title, a line under it with
+ * a status dot. */
+void part_hero(kui_ui *ui, enum icon_kind icon, const char *title, const char *line,
+               enum part_dot dot);
+/* A text control's message: its text into out (NUL-ended, cut to fit;
+ * false if it was cut). The text is only valid during update. */
+bool part_text(const struct kui_msg *m, char *out, size_t size);
+/* The key for a container of the page's own making that a search should
+ * find as `name` (an anchor): give it as the container's .key. */
+uint64_t part_anchor_key(const char *name);
+/* A category icon of `points` as an image element (drawn once per size). */
+void part_icon(kui_ui *ui, enum icon_kind icon, int32_t points);
+/* A status dot as a small element. */
+void part_dot(kui_ui *ui, enum part_dot dot);
+/* A row of buttons at the right (a card's or a dialog's): open, add
+ * part_button()s, part_close. */
+void part_buttons_open(kui_ui *ui);
+/* page_security.c: the "Your own randomness" section from a view of
+ * plain numbers (so the self-test can check its picture); its training
+ * area sends `area_id` (pointer moves, raw keys). */
+struct randomness_view;
+void randomness_view_section(kui_ui *ui, const struct randomness_view *v, int area_id);
+/* page_ethernet.c: an adapter's table (Ethernet and Wi-Fi show it). */
+void part_adapter(kui_ui *ui, const struct net_adapter_info *a);
+/* The icons' pictures, freed at exit. */
+void parts_free(void);
 
 /* ------------------------------------------------------------ the app -- */
 
 /*
- * A category. `draw` paints the page's body into the panel's scrolling
- * area: `area` is the full column it may use (its y already includes the
- * scroll offset), and it returns the height it used. `sheet_open` and
- * `draw_sheet` are for a modal box over the page (Users' "Change
- * password"); while one is open only its controls exist.
+ * A category: one page of the window. The sidebar's tree, the stable
+ * keys and the search come from the one table in categories.c. Each
+ * function may be NULL except view.
  */
 struct page {
     const char    *name;
-    const char    *key;             /* "sound": `settings sound`, view.page */
+    const char    *key;             /* stable: "network/wifi" (`settings
+                                       network/wifi`, view.page, agents)   */
+    const char    *aliases;         /* older keys that still open it:
+                                       "wifi|wlan" ('|' between)           */
     const char    *keywords;        /* for the search (see search_page)    */
     enum icon_kind icon;
-    bool           group_end;       /* a gap after it in the sidebar       */
     void    (*enter)(void);         /* shown: refresh what it shows        */
-    int32_t (*draw)(struct gfx_surface *s, struct gfx_rect area);
-    void    (*activate)(int id, int value);
-    bool    (*key_press)(const struct input_event *e);  /* may be NULL     */
-    /* Once a second while shown: true = something changed, draw again.
-     * May be NULL. */
+    /* Describe the page's body (and its dialog, when one is open: a
+     * kui_dialog_open layer, which sends its .msg with KUI_WHAT_CLOSE
+     * when Esc or a click outside dismisses it). */
+    void    (*view)(kui_ui *ui);
+    void    (*update)(int id, int choice, const struct kui_msg *m);
+    /* Once a second while shown: true = something changed. */
     bool    (*tick)(void);
-    /* Background work, shown or not (may be NULL): do ONE short step if
-     * there is something to do, and return the uptime (ms) at which to
-     * be called again - UINT64_MAX when there is nothing to do. */
+    /* Background work, shown or not: do ONE short step if there is
+     * something to do, and return the uptime (ms) at which to be called
+     * again - UINT64_MAX when there is nothing to do. */
     uint64_t (*work)(uint64_t now);
-    bool    (*sheet_open)(void);                        /* may be NULL     */
-    void    (*draw_sheet)(struct gfx_surface *s, struct gfx_rect panel);
-    void    (*close_sheet)(void);                       /* Esc             */
-    /* A slider of the page is being dragged to `permille` (0-1000);
-     * `done`: the button was let go. May be NULL (no sliders). */
-    void    (*slide)(int id, uint32_t permille, bool done);
-    /* The pointer moved (window coordinates), while no sheet is open:
-     * for a page that draws where it goes (Security's training area).
-     * May be NULL. */
-    void    (*pointer)(int32_t x, int32_t y);
+    /* Another page was opened: close any dialog of this one. */
+    void    (*leave)(void);
+    /* The person's alone (KUI_PERSON_ONLY on the page and its dialogs):
+     * agents may read it in the meaning tree but not act on it. For the
+     * pages that widen what agents may do or weaken the computer's
+     * defences: AI and agents, Firewall, Privacy & Security, Accounts,
+     * Sign-in & Lock, Apps, Startup apps, Network and Wi-Fi (TK8a; the
+     * page's dialogs carry PAGE_DIALOG_FLAGS, as a layer's parent is the
+     * window, not the page). */
+    bool     person_only;
 };
+/* A dialog's flags on a person-only page. */
+#define PAGE_DIALOG_FLAGS KUI_PERSON_ONLY
 
 extern const struct page page_appearance, page_wallpaper, page_display, page_notifications,
-                         page_network, page_wifi, page_sound, page_keyboard, page_mouse, page_users,
-                         page_lock, page_security, page_power, page_datetime, page_storage,
-                         page_apps, page_about, page_accessibility, page_region,
-                         page_agents;
+                         page_network, page_wifi, page_ethernet, page_sound, page_devices,
+                         page_keyboard, page_mouse, page_users, page_lock, page_security,
+                         page_firewall, page_power, page_datetime, page_storage, page_apps,
+                         page_startup, page_about, page_software, page_hardware,
+                         page_accessibility, page_region, page_agents;
+
+/* categories.c: the sidebar's tree, in order. */
+struct category {
+    const struct page *page;
+    int                parent;          /* index of its parent, or -1       */
+};
+extern const struct category categories[];
+extern const int category_count;
+/* The category whose key or one of whose aliases is `key` (ignoring
+ * case), or -1. */
+int category_find(const char *key);
+/* Does category i have sub-pages? */
+bool category_has_children(int i);
 
 /* The app's shared state (main.c). */
 struct app_state {
-    struct wm_window *window;
+    kui_app          *kui;          /* NULL headless before the app exists */
     struct settings  *desktop;      /* domain "desktop": what we change     */
     struct settings  *own;          /* domain "settings": page, window size */
     struct settings  *system;       /* domain "system": the system-wide
@@ -751,15 +760,12 @@ struct app_state {
 };
 extern struct app_state app;
 
-/* Something on the page changed: draw it again. */
+/* Something on the page changed outside an update (kept for clarity:
+ * kui describes the view again after every message anyway). */
 void app_redraw(void);
-/* Draw the page again in a moment (a spinner turning): the event loop
- * wakes up for it, about 12 times a second, while this keeps being
- * asked for. */
-void app_animate(void);
 /* A page started background work: call every page's work() at once. */
 void app_work_soon(void);
-/* Show a short line of feedback at the bottom of the page panel. */
+/* Show a short line of feedback at the bottom of the window. */
 void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
  * reports a failure as a toast. True if saved. */
@@ -769,17 +775,18 @@ bool app_save_desktop(void);
  * a toast, and false. */
 void app_system_prefs(struct system_prefs *p);
 bool app_save_system(const struct system_prefs *p);
-/* Show another page (by its key, "wifi"). */
+/* Show another page (by its key or an alias). */
 void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports
  * a failure as a toast; true if started. */
 bool app_launch(const char *program);
 /* The same with one argument (Notepad and a file to open). */
 bool app_launch_with(const char *program, const char *argument);
-
-/* Helpers shared by the pages: a centred sheet (modal box) of w x h in
- * the panel, drawn over a dimmed page. Returns the box. */
-struct gfx_rect draw_sheet_box(struct gfx_surface *s, struct gfx_rect panel, int32_t w,
-                               int32_t h, const char *title);
+/* Ask the person to choose a file in the system's chooser (TK5a): the
+ * answer comes to the page's update as its `id` with KUI_WHAT_CHOSEN.
+ * The request (> 0) or an error. */
+int app_choose(int id, unsigned mode, const char *start, const char *types);
+/* Is the window being drawn without a screen (a self-test's scene)? */
+bool app_headless(void);
 
 #endif

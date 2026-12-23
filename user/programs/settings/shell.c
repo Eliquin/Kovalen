@@ -41,7 +41,7 @@
 
 #define JOB_TIMEOUT_MS   20000      /* a wrong password takes ~2 s; plenty */
 #define TRANSCRIPT_MAX   4096
-#define SECRET_MAX       (FIELD_MAX + 1)
+#define SECRET_MAX       130        /* a password (128) and its newline  */
 #define COMMAND_MAX      SHELL_COMMAND_MAX   /* a command line, with its NUL */
 /* The longest line typed into the shell: a command or a secret. */
 #define TYPED_MAX        (COMMAND_MAX > SECRET_MAX ? COMMAND_MAX : SECRET_MAX)

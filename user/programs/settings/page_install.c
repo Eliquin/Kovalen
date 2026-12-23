@@ -23,6 +23,9 @@
  * would refuse is said so at once, with the reason, and can't be
  * installed from here.
  *
+ * THE WINDOW is a kui app of its own (TK7): one column, the buttons at the
+ * bottom right; Esc closes it except while installing.
+ *
  * HOW IT INSTALLS: root (the window's own, or the kernel's job below)
  * runs `install` in the hidden shell (shell.c). Anyone else asks the
  * system's root dialog (TK5c, wm/protocol.h "ROOT WORK"): this window
@@ -63,11 +66,10 @@
 
 #define WINDOW_W        540
 #define WINDOW_H        480
-#define PAD             22
 #define IDLE_MS         (5 * 60 * 1000)     /* the installer said nothing */
-#define FRAME_MS        80                  /* the spinner's next frame   */
+#define POLL_MS         100                 /* the shell, while it works   */
 
-enum { ID_INSTALL = 1, ID_CANCEL, ID_CLOSE };
+enum { MSG_INSTALL = 1, MSG_CLOSE, MSG_SHELL, MSG_TICK, MSG_ROOT };
 
 enum state {
     STATE_CANT,             /* the package can't be installed: Close     */
@@ -98,10 +100,10 @@ static struct {
     char       path_file[64];               /* "" when none is there        */
     enum install_result result;
     int        exit_code;
-    /* The window. */
-    struct wm_window *window;
-    bool       dirty, quit, visible;
-    uint64_t   next_frame;
+    /* The window (kui). */
+    kui_app   *app;
+    int        tick_timer;                  /* the shell's deadline         */
+    bool       watching;                    /* the shell's terminal         */
 } w;
 
 /* ----------------------------------------------------------- the package -- */
@@ -130,7 +132,6 @@ static void say(bool error, const char *format, ...)
     vsnprintf(w.message, sizeof w.message, format, args);
     va_end(args);
     w.message_error = error;
-    w.dirty = true;
 }
 
 /* Read and judge the package; the state it leaves the window in. */
@@ -285,44 +286,40 @@ static void job_done(bool finished, const char *answer)
 /* Root's dialog answered: 0 when `settings --install-app PATH
  * --no-window` ran as root and said it worked. Its own words were in the
  * dialog; the kernel's list says whether the app really is there. */
-static void root_answer(const struct wm_choose_info *c)
+static void root_answer(uint32_t request, int status)
 {
-    if (c->mode != WM_CHOOSE_ROOT || w.root_request == 0 || c->request != w.root_request)
+    if (w.root_request == 0 || request != w.root_request)
         return;                             /* not ours */
     w.root_request = 0;
     char now[APPCONF_VERSION_MAX + 1];
     kapp_installed_version(w.conf.name, now, sizeof now);
-    if (c->status == 0 && strcmp(now, w.conf.version) == 0) {
+    if (status == 0 && strcmp(now, w.conf.version) == 0) {
         w.state = STATE_OVER;
         w.exit_code = 0;
         say(false, "%s %s was %s. Start it from the menu%s.", w.conf.title, w.conf.version,
             w.old[0] ? "updated" : "installed", w.old[0] ? "; people's data of it is kept" : "");
-    } else if (c->status == 0) {
+    } else if (status == 0) {
         w.state = STATE_READY;
         say(true, "It was not installed: the list of installed apps doesn't show it.");
     } else {
         w.state = STATE_READY;
-        say(true, "%s", root_work_text(c->status));
+        say(true, "%s", root_work_text(status));
     }
 }
 
 /* Not root: ask the system's root dialog (see the top). */
 static void start_by_dialog(void)
 {
-    static uint32_t next = 1;
     if (w.path[0] != '/') {
         say(true, "The package's whole path is needed (it starts with '/').");
         return;
     }
-    uint32_t request = next++;
-    if (next == 0)
-        next = 1;
-    int err = wm_ask_root(w.window, request, WM_ROOT_INSTALL_APP, w.path, false);
-    if (err < 0) {
-        say(true, "%s", root_work_text(err));
+    int request = kui_ask_root(w.app, MSG_ROOT, WM_ROOT_INSTALL_APP, w.path, false);
+    if (request <= 0) {
+        say(true, "%s", root_work_text(request < 0 ? request : -EIO));
         return;
     }
-    w.root_request = request;
+    w.root_request = (uint32_t)request;
     w.state = STATE_WORKING;
     w.stage[0] = '\0';
     w.percent = -1;
@@ -386,247 +383,165 @@ static void follow_progress(void)
     }
 }
 
-/* ------------------------------------------------------------ drawing -- */
+/* ------------------------------------------------------------- the view -- */
 
-static void draw(void)
+static void table_row(kui_ui *ui, const char *key, const char *label, const char *detail,
+                      const char *value)
 {
-    struct gfx_surface *s = wm_window_surface(w.window);
-    if (s == NULL)
-        return;
-    gfx_reset_clip(s);
-    gfx_fill_rect(s, gfx_rect_make(0, 0, s->width, s->height), COLOR_CONTENT);
-    controls.count = 0;
-    controls.clip = gfx_rect_make(0, 0, s->width, s->height);
-    int32_t x = PAD, width = s->width - 2 * PAD, y = PAD;
-    char text[FILE_PATH_MAX + 64];
-
-    draw_category_icon(s, x, y, 48, ICON_APPS);
-    int32_t tx = x + 64, tw = width - 64;
-    if (w.loaded) {
-        gfx_draw_text_fit(s, fonts.title, tx, y, w.conf.title, tw, COLOR_TEXT);
-        snprintf(text, sizeof text, "%s \xC2\xB7 version %s", w.conf.name, w.conf.version);
-        gfx_draw_text_fit(s, fonts.normal, tx, y + 30, text, tw, COLOR_TEXT_2);
-    } else {
-        gfx_draw_text_fit(s, fonts.title, tx, y, "Install App", tw, COLOR_TEXT);
-        gfx_draw_text_fit(s, fonts.normal, tx, y + 30, last_part(w.shown), tw,
-                          COLOR_TEXT_2);
+    kui_row(ui, .key = kui_key(key), .width = KUI_GROW, .gap = 12, .min_height = 44,
+            .align_y = KUI_CENTER, .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
+            .name = label) {
+        kui_column(ui, .width = KUI_GROW, .gap = 2) {
+            kui_text(ui, label);
+            if (detail != NULL)
+                kui_text(ui, detail, .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3), .flags = KUI_WRAP,
+                         .width = KUI_GROW);
+        }
+        if (value != NULL)
+            kui_text(ui, value, .color = KUI_TOKEN(KUI_C_TEXT_2));
     }
-    y += 64;
-    if (w.loaded && w.conf.description[0] != '\0')
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, width, 60),
-                                   w.conf.description, GFX_ALIGN_LEFT, COLOR_TEXT) + 12;
-
-    if (w.loaded) {
-        char size[24], replaces[160];
-        format_size(w.bytes, size, sizeof size);
-        snprintf(text, sizeof text, "%s in %lu file%s", size, (unsigned long)w.files,
-                 w.files == 1 ? "" : "s");
-        install_replaces_text(w.old, w.conf.version, replaces, sizeof replaces);
-        struct gfx_rect card = gfx_rect_make(x, y, width, 3 * ROW_H);
-        draw_card(s, card);
-        draw_row(s, gfx_rect_make(x, y, width, ROW_H), "Size", NULL, text);
-        draw_separator(s, x + CARD_PAD, y + ROW_H, width - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y + ROW_H, width, ROW_H), "Replaces", replaces, NULL);
-        draw_separator(s, x + CARD_PAD, y + 2 * ROW_H, width - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y + 2 * ROW_H, width, ROW_H), "Package", w.shown, NULL);
-        y += card.h + 14;
-    } else {
-        y = draw_note(s, x, y, width, w.shown) + 8;
-    }
-
-    if (!w.root && w.state == STATE_READY)
-        y = draw_note(s, x, y, width, "Only the administrator may install apps: the system "
-                      "asks for root's password in a window of its own.") + 8;
-
-    if (w.state == STATE_WORKING && w.root_request == 0) {
-        /* The bar: the installer's percent, or full and pale while the
-         * kernel hashes (it says no percent then). */
-        struct gfx_rect bar = gfx_rect_make(x, y, width, 8);
-        gfx_fill_round_rect(s, bar, 4, COLOR_FIELD);
-        int32_t done = w.percent >= 0 ? (int32_t)((int64_t)width * w.percent / 100) : width;
-        if (done > 0)
-            gfx_fill_round_rect(s, gfx_rect_make(x, y, done, 8), 4,
-                                w.percent >= 0 ? COLOR_ACCENT : COLOR_TEXT_3);
-        y += 16;
-    }
-    if (w.message[0] != '\0')
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, width, 80), w.message,
-                                   GFX_ALIGN_LEFT,
-                                   w.message_error ? COLOR_DANGER
-                                   : w.state == STATE_OVER ? COLOR_GOOD : COLOR_TEXT) + 8;
-
-    /* The buttons, at the bottom right. */
-    int32_t by = s->height - PAD - 32, right = s->width - PAD;
-    if (w.state == STATE_READY || w.state == STATE_WORKING) {
-        bool working = w.state == STATE_WORKING;
-        const char *label = working ? "Installing..." : w.old[0] ? "Update" : "Install";
-        int32_t ok_w = button_width(label) + 8, cancel_w = button_width("Cancel") + 8;
-        ui_button(s, gfx_rect_make(right - ok_w, by, ok_w, 32), ID_INSTALL, 0, label,
-                  BUTTON_PRIMARY, !working);
-        ui_button(s, gfx_rect_make(right - ok_w - 10 - cancel_w, by, cancel_w, 32), ID_CANCEL,
-                  0, "Cancel", BUTTON_NORMAL, !working);
-        if (working)
-            draw_spinner(s, (float)(right - ok_w - 10 - cancel_w - 22), (float)by + 16.0f, 9.0f);
-    } else {
-        int32_t close_w = button_width("Close") + 8;
-        ui_button(s, gfx_rect_make(right - close_w, by, close_w, 32), ID_CLOSE, 0, "Close",
-                  w.state == STATE_OVER && !w.message_error ? BUTTON_PRIMARY : BUTTON_NORMAL,
-                  true);
-    }
-    if (wm_window_present(w.window, NULL, 0) == -EPIPE)
-        w.quit = true;
-    w.dirty = false;
 }
 
-/* ------------------------------------------------------------ the input -- */
-
-static void activate(int id)
+static void view(kui_ui *ui, const void *state, void *user)
 {
-    switch (id) {
-    case ID_INSTALL:
+    (void)state;
+    (void)user;
+    char text[FILE_PATH_MAX + 64];
+    bool working = w.state == STATE_WORKING;
+    kui_column(ui, .key = kui_key("page"), .width = KUI_GROW, .height = KUI_GROW, .gap = 12,
+               .background = KUI_TOKEN(KUI_C_WINDOW),
+               .pad = { .left = 22, .right = 22, .top = 22, .bottom = 22 }) {
+        kui_row(ui, .key = kui_key("head"), .width = KUI_GROW, .gap = 16,
+                .align_y = KUI_CENTER) {
+            part_icon(ui, ICON_APPS, 48);
+            kui_column(ui, .width = KUI_GROW, .gap = 4) {
+                if (w.loaded) {
+                    kui_text(ui, w.conf.title, .font = KUI_FONT(KUI_F_TITLE));
+                    snprintf(text, sizeof text, "%s, version %s", w.conf.name,
+                             w.conf.version);
+                } else {
+                    kui_text(ui, "Install App", .font = KUI_FONT(KUI_F_TITLE));
+                    strlcpy(text, last_part(w.shown), sizeof text);
+                }
+                kui_text(ui, text, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
+        if (w.loaded && w.conf.description[0] != '\0')
+            kui_text(ui, w.conf.description, .key = kui_key("description"), .flags = KUI_WRAP,
+                     .width = KUI_GROW);
+        if (w.loaded) {
+            char size[24], replaces[160];
+            format_size(w.bytes, size, sizeof size);
+            snprintf(text, sizeof text, "%s in %lu file%s", size, (unsigned long)w.files,
+                     w.files == 1 ? "" : "s");
+            install_replaces_text(w.old, w.conf.version, replaces, sizeof replaces);
+            kui_column(ui, .key = kui_key("facts"), .width = KUI_GROW,
+                       .background = KUI_TOKEN(KUI_C_CARD),
+                       .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8) {
+                table_row(ui, "size", "Size", NULL, text);
+                kui_separator(ui);
+                table_row(ui, "replaces", "Replaces", replaces, NULL);
+                kui_separator(ui);
+                table_row(ui, "package", "Package", w.shown, NULL);
+            }
+        } else {
+            kui_text(ui, w.shown, .key = kui_key("path"), .flags = KUI_WRAP,
+                     .width = KUI_GROW, .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        if (!w.root && w.state == STATE_READY)
+            kui_text(ui, "Only the administrator may install apps: the system asks for root's "
+                         "password in a window of its own.", .key = kui_key("root-note"),
+                     .flags = KUI_WRAP, .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        if (working && w.root_request == 0 && w.percent >= 0)
+            /* The installer's percent; while the kernel hashes it says
+             * none, and the spinner and the message say it works. */
+            kui_progress(ui, .key = kui_key("bar"), .value = w.percent, .min = 0, .max = 100,
+                         .width = KUI_GROW, .name = "Installed so far");
+        if (w.message[0] != '\0')
+            kui_text(ui, w.message, .key = kui_key("message"), .flags = KUI_WRAP,
+                     .width = KUI_GROW,
+                     .color = KUI_TOKEN(w.message_error ? KUI_C_DANGER
+                                        : w.state == STATE_OVER ? KUI_C_GOOD : KUI_C_TEXT));
+        kui_box(ui, .key = kui_key("space"), .height = KUI_GROW);
+        kui_row(ui, .key = kui_key("buttons"), .width = KUI_GROW, .gap = 8,
+                .align_x = KUI_END, .align_y = KUI_CENTER) {
+            if (w.state == STATE_READY || working) {
+                if (working)
+                    kui_spinner(ui, .key = kui_key("busy"), .name = "Installing");
+                kui_button(ui, "Cancel", .key = kui_key("cancel"), .msg = MSG_CLOSE,
+                           .flags = working ? KUI_DISABLED : 0);
+                kui_button(ui, working ? "Installing..." : w.old[0] ? "Update" : "Install",
+                           .key = kui_key("ok"), .msg = MSG_INSTALL,
+                           .variant = KUI_BUTTON_PRIMARY, .flags = working ? KUI_DISABLED : 0);
+            } else {
+                kui_button(ui, "Close", .key = kui_key("close"), .msg = MSG_CLOSE,
+                           .variant = w.state == STATE_OVER && !w.message_error
+                                      ? KUI_BUTTON_PRIMARY : KUI_BUTTON_NORMAL);
+            }
+        }
+    }
+    /* Esc closes (not while installing: the shell would be hung up
+     * halfway - the kernel keeps the app whole either way, but the
+     * window would not know how it ended); Enter is the default button. */
+    kui_command(ui, .name = "Close", .shortcut = KUI_SHORTCUT(0, KUI_KEY_ESCAPE),
+                .msg = MSG_CLOSE, .key = kui_key("cmd-close"));
+}
+
+/* The shell's deadline (and its terminal) looked after while it works. */
+static void schedule(kui_app *a)
+{
+    bool busy = shell_busy();
+    int handle = shell_handle();
+    if (busy && handle >= 0 && !w.watching && kui_watch(a, handle, MSG_SHELL) == 0)
+        w.watching = true;
+    if (!busy)
+        w.watching = false;
+    if (busy && w.tick_timer <= 0)
+        w.tick_timer = kui_timer_start(a, MSG_TICK, POLL_MS, true);
+    else if (!busy && w.tick_timer > 0) {
+        kui_timer_stop(a, w.tick_timer);
+        w.tick_timer = 0;
+    }
+}
+
+static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)state;
+    (void)user;
+    switch (m->msg) {
+    case MSG_INSTALL:
         start();
         break;
-    case ID_CANCEL:
-    case ID_CLOSE:
+    case MSG_CLOSE:
         if (w.state != STATE_WORKING)
-            w.quit = true;
+            kui_quit(a, 0);
+        break;
+    case MSG_SHELL:
+        w.watching = false;
+        shell_poll();
+        break;
+    case MSG_TICK:
+        if (shell_busy() && uptime_ms() >= shell_deadline())
+            shell_poll();
+        break;
+    case MSG_ROOT:
+        if (m->what == KUI_WHAT_CHOSEN)
+            root_answer((uint32_t)m->last, (int)m->value);
         break;
     default:
         break;
     }
-    w.dirty = true;
+    if (shell_busy())
+        follow_progress();
+    schedule(a);
 }
 
-static const struct control *control_under(int32_t x, int32_t y)
+static int setup(kui_app *a, void *user)
 {
-    for (int i = controls.count - 1; i >= 0; i--)
-        if (gfx_rect_contains(controls.list[i].rect, x, y))
-            return &controls.list[i];
-    return NULL;
-}
-
-static void on_pointer(const struct input_event *e)
-{
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    const struct control *c = control_under(e->x, e->y);
-    int id = c != NULL && c->enabled ? c->id : -1;
-    if (id != controls.hover_id) {
-        controls.hover_id = id;
-        controls.hover_value = 0;
-        w.dirty = true;
-    }
-    if (pressed && id >= 0) {
-        controls.press_id = id;
-        controls.press_value = 0;
-        control_focus(id, 0);
-        w.dirty = true;
-    }
-    if (released && controls.press_id >= 0) {
-        int held = controls.press_id;
-        controls.press_id = -1;
-        if (id == held)
-            activate(held);
-        w.dirty = true;
-    }
-}
-
-static void on_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0, alt = (e->modifiers & MOD_ALT) != 0;
-    if (e->key == KEY_ESCAPE || (ctrl && e->key == KEY_Q) || (alt && e->key == KEY_F4)) {
-        if (w.state != STATE_WORKING)
-            w.quit = true;
-        return;
-    }
-    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        activate(w.state == STATE_READY ? ID_INSTALL : w.state == STATE_WORKING ? -1
-                                                                               : ID_CLOSE);
-        return;
-    }
-}
-
-/* ------------------------------------------------------------- the loop -- */
-
-static int window_loop(void)
-{
-    w.dirty = true;
-    w.visible = true;
-    while (!w.quit) {
-        uint64_t now = uptime_ms();
-        if (shell_busy() && now >= shell_deadline())
-            shell_poll();
-        if (w.state == STATE_WORKING && now >= w.next_frame) {
-            w.next_frame = now + FRAME_MS;      /* the spinner turns */
-            w.dirty = true;
-        }
-        if (w.dirty && w.visible)
-            draw();
-        if (w.quit)
-            break;
-        now = uptime_ms();
-        uint64_t wake = UINT64_MAX;
-        if (w.state == STATE_WORKING)
-            wake = w.next_frame;
-        if (shell_busy() && shell_deadline() < wake)
-            wake = shell_deadline();
-        uint64_t timeout = wake == UINT64_MAX ? TIMEOUT_FOREVER : wake > now ? wake - now : 0;
-        struct wm_event e;
-        int r;
-        int shell = shell_handle();
-        if (shell >= 0 && !wm_standalone()) {
-            uint32_t ready = 0;
-            r = wm_wait_event_or(&e, timeout, shell, &ready);
-        } else {
-            r = wm_wait_event(&e, shell >= 0 && timeout > 100 ? 100 : timeout);
-            if (shell >= 0)
-                shell_poll();
-        }
-        if (r < 0)
-            return r;
-        if (r == 2) {
-            shell_poll();
-            if (shell_busy())
-                follow_progress();
-            continue;
-        }
-        if (shell_busy())
-            follow_progress();
-        if (r == 0)
-            continue;
-        switch (e.type) {
-        case WM_EVENT_KEY:
-            on_key(&e.input);
-            break;
-        case WM_EVENT_POINTER:
-            on_pointer(&e.input);
-            break;
-        case WM_EVENT_RESIZE:
-            w.dirty = true;
-            break;
-        case WM_EVENT_VISIBLE:
-            w.visible = e.on;
-            w.dirty = w.dirty || e.on;
-            break;
-        case WM_EVENT_CHOSEN:
-            root_answer(&e.choose);
-            w.dirty = true;
-            break;
-        case WM_EVENT_CLOSE:
-            /* Not while installing: the shell would be hung up halfway
-             * (the kernel keeps the app whole either way, but the window
-             * would not know how it ended). */
-            if (w.state != STATE_WORKING)
-                w.quit = true;
-            break;
-        case WM_EVENT_GONE:
-            return -EPIPE;
-        default:
-            break;
-        }
-    }
+    (void)user;
+    w.app = a;
     return 0;
 }
 
@@ -699,18 +614,16 @@ int install_app_main(int argc, char **argv)
         return no_window();
 
     fonts_init();
-    int err = 0;
-    w.window = wm_window_open("Install App", WINDOW_W, WINDOW_H, 0, "settings", &err);
-    if (w.window == NULL) {
-        printf("settings: can't open a window: %s\n", error_name(err));
-        return 1;
-    }
-    controls.hover_id = controls.press_id = controls.focus_id = -1;
-    int status = window_loop();
+    struct kui_app_def def = {
+        .size = sizeof def, .title = "Install App", .icon = "settings",
+        .width = WINDOW_W, .height = WINDOW_H, .resizable = true,
+        .view = view, .update = update, .setup = setup, .close_msg = MSG_CLOSE,
+    };
+    int status = kui_run_app(&def);
     drop_path_file();
-    wm_window_close(w.window);
-    if (status == -EPIPE && wm_standalone())
-        printf("settings: the screen was taken back (Ctrl+Alt+Backspace)\n");
+    parts_free();
+    if (status < 0)
+        printf("settings: can't open a window: %s\n", error_name(status));
     /* The window said how it went; whoever started it (Files) would
      * only say again that something didn't work. */
     return 0;

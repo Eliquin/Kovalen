@@ -18,7 +18,7 @@
  * A USB stick or a slow disk may take a moment to answer SYS_FS_INFO, so
  * the folders are asked ONE PER STEP of the event loop (work()), into a
  * second list; only when all have answered does it replace the list on
- * the screen (and the page is drawn again only if a number changed). The
+ * the screen (kui repaints only what changed). The
  * first scan shows a spinner; after that the numbers are refreshed every
  * REFRESH_MS while the page is shown, without one.
  *
@@ -106,7 +106,6 @@ static void keep_look(void)
     if (known != keep_known || memcmp(&now, &keep, sizeof now) != 0) {
         keep = now;
         keep_known = known;
-        app_redraw();
     }
 }
 
@@ -122,21 +121,17 @@ static void scan_start(void)
     app_work_soon();
 }
 
-/* The scan is over: show its list - drawing again only if it differs. */
+/* The scan is over: show its list (kui's diff repaints only what moved). */
 static void scan_finish(void)
 {
     if (scan_dir >= 0)
         handle_close(scan_dir);
     scan_dir = -1;
     scan_running = false;
-    bool changed = !scanned || scan_count != volume_count ||
-                   memcmp(scanning, volumes, (size_t)scan_count * sizeof volumes[0]) != 0;
     memcpy(volumes, scanning, (size_t)scan_count * sizeof volumes[0]);
     volume_count = scan_count;
     scanned = true;
     next_scan = uptime_ms() + REFRESH_MS;
-    if (changed)
-        app_redraw();
 }
 
 /* One step: "/" itself, then one folder of it. */
@@ -166,8 +161,6 @@ static uint64_t work(uint64_t now)
         char path[FILE_PATH_MAX];
         snprintf(path, sizeof path, "/%s", entry.name);
         add(path);
-        if (!scanned)
-            app_animate();          /* the first scan's spinner        */
         return now;
     }
 }
@@ -181,7 +174,7 @@ static void enter(void)
 
 /* Once a second while the page is shown: time for fresh numbers? (So
  * the refresh stops by itself when another page is chosen.) The redraw
- * comes from scan_finish, if anything changed. */
+ * comes from scan_finish. */
 static bool tick(void)
 {
     if (!scan_running && uptime_ms() >= next_scan)
@@ -208,168 +201,145 @@ static const char *describe(const struct volume *v)
     return "A volume";
 }
 
-/* The section about keeping files on the boot stick; returns the y below. */
-static int32_t draw_keep(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+/* The section about keeping files on the boot stick. */
+static void view_keep(kui_ui *ui)
 {
     if (!keep_known)
-        return y;
-    y = draw_heading(s, x, y, w, "Keep files on this stick");
+        return;
+    part_heading(ui, "Keep files on this stick");
     char line[200], detail[200], size_text[32];
     const char *button = NULL;
     switch (keep.state) {
     case DISK_KEEP_FREE:
         format_size(keep.free_sectors * 512, size_text, sizeof size_text);
-        snprintf(line, sizeof line, "Not kept: everything is gone when Kovalen restarts");
-        snprintf(detail, sizeof detail, "%s free on %s after Kovalen's own partitions, for "
-                 "an encrypted space", size_text, keep.disk);
+        strlcpy(line, "Not kept: everything is gone when Kovalen restarts", sizeof line);
+        snprintf(detail, sizeof detail, "%s free on %.*s after Kovalen's own partitions, for "
+                 "an encrypted space", size_text, (int)sizeof keep.disk, keep.disk);
         button = "Set up...";
         break;
     case DISK_KEEP_EXISTING:
         format_size(keep.existing_sectors * 512, size_text, sizeof size_text);
-        snprintf(line, sizeof line, "%s", (keep.flags & DISK_KEEP_UNFINISHED)
-                 ? "A setup was cut short" : "Not kept: everything is gone when Kovalen restarts");
-        snprintf(detail, sizeof detail, "Use the existing partition: %s (%s, %s)", keep.device,
-                 size_text, keep.existing_what);
+        strlcpy(line, (keep.flags & DISK_KEEP_UNFINISHED)
+                ? "A setup was cut short" : "Not kept: everything is gone when Kovalen restarts",
+                sizeof line);
+        snprintf(detail, sizeof detail, "Use the existing partition: %.*s (%s, %.*s)",
+                 (int)sizeof keep.device, keep.device, size_text,
+                 (int)sizeof keep.existing_what, keep.existing_what);
         button = (keep.flags & DISK_KEEP_UNFINISHED) ? "Finish..." : "Use it...";
         break;
     case DISK_KEEP_DONE:
-        snprintf(line, sizeof line, "Kept: files, settings and accounts stay on this stick");
-        snprintf(detail, sizeof detail, "%s", keep.why);
+        strlcpy(line, "Kept: files, settings and accounts stay on this stick", sizeof line);
+        snprintf(detail, sizeof detail, "%.*s", (int)sizeof keep.why, keep.why);
         break;
     default:
-        snprintf(line, sizeof line, "Files can't be kept on a stick here");
-        snprintf(detail, sizeof detail, "%s", keep.why);
+        strlcpy(line, "Files can't be kept on a stick here", sizeof line);
+        snprintf(detail, sizeof detail, "%.*s", (int)sizeof keep.why, keep.why);
         break;
     }
     if ((keep.flags & DISK_KEEP_READ_ONLY) && button != NULL) {
-        snprintf(detail, sizeof detail, "%s", keep.why);
+        snprintf(detail, sizeof detail, "%.*s", (int)sizeof keep.why, keep.why);
         button = NULL;
     }
     if (keep.flags & DISK_KEEP_RUNNING)
         button = "Show...";
     bool ask_again = button != NULL && (keep.flags & DISK_KEEP_DECLINED);
-    int32_t bw = button != NULL ? button_width(button) : 0;
-    int32_t text_w = w - 2 * CARD_PAD - (bw > 0 ? bw + CARD_PAD : 0);
-    int32_t detail_h = gfx_text_wrapped_height(fonts.small, detail, text_w);
-    int32_t h = 34 + detail_h + 14 + (ask_again ? 40 : 0);
-    if (h < 60)
-        h = 60;
-    struct gfx_rect card = gfx_rect_make(x, y, w, h);
-    draw_card(s, card);
-    gfx_draw_text_fit(s, fonts.normal, x + CARD_PAD, y + 12, line, text_w, COLOR_TEXT);
-    gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + CARD_PAD, y + 31, text_w, detail_h),
-                          detail, GFX_ALIGN_LEFT, COLOR_TEXT_3);
+
+    part_card_open(ui, "keep");
     if (button != NULL)
-        ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H), ID_KEEP,
-                  0, button, BUTTON_NORMAL, keep_root && !wm_standalone());
+        part_action(ui, line, detail, button, ID_KEEP, 0, PART_NORMAL,
+                    keep_root && !wm_standalone());
+    else
+        part_value(ui, line, detail, NULL);
     if (ask_again) {
-        int32_t aw = button_width("Ask at login again");
-        gfx_draw_text_fit(s, fonts.small, x + CARD_PAD, y + h - 32,
-                          "Root's login doesn't offer it (\"Don't ask again\")",
-                          w - 3 * CARD_PAD - aw, COLOR_TEXT_3);
-        ui_button(s, gfx_rect_make(x + w - CARD_PAD - aw, y + h - 40, aw, LOOK_BUTTON_H),
-                  ID_KEEP_ASK_AGAIN, 0, "Ask at login again", BUTTON_NORMAL, keep_root);
+        part_line(ui);
+        part_action(ui, "Ask at login again", "Root's login doesn't offer it (\"Don't ask "
+                    "again\")", "Ask Again", ID_KEEP_ASK_AGAIN, 0, PART_NORMAL, keep_root);
     }
-    anchor_add("Keep files on this stick", card);
-    y += card.h + GAP_AFTER_CARD;
+    part_close(ui);
     if (!keep_root && button != NULL)
-        y = draw_note(s, x, y, w, "Only root can set this up.");
-    return y + GAP_SECTION;
+        part_note(ui, "Only root can set this up.");
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+/* A volume's card: what it is, where, how full. */
+static void view_volume(kui_ui *ui, const struct volume *v)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
+    const struct fs_info *f = &v->info;
+    char detail[320];
+    size_t n = (size_t)snprintf(detail, sizeof detail, "%s, %s", v->path, f->type);
+    if (f->label[0] != '\0' && n < sizeof detail)
+        n += (size_t)snprintf(detail + n, sizeof detail - n, ", \"%s\"", f->label);
+    if (f->read_only && n < sizeof detail)
+        n += (size_t)snprintf(detail + n, sizeof detail - n, ", read-only");
+    if (v->also[0] != '\0' && n < sizeof detail)
+        snprintf(detail + n, sizeof detail - n, ". Also at %s", v->also);
 
-    y = draw_keep(s, x, y, w);
-    y = draw_heading(s, x, y, w, "Volumes");
+    char size_text[32], used_text[32], free_text[32], value[64], line[96];
+    format_size(f->total_bytes, size_text, sizeof size_text);
+    part_card_open(ui, v->path);
+    if (f->read_only || f->total_bytes == 0) {
+        snprintf(value, sizeof value, f->total_bytes > 0 ? "%s, nothing can be added"
+                                                         : "Size not known", size_text);
+        part_value(ui, describe(v), detail, value);
+    } else {
+        uint64_t free = f->free_bytes > f->total_bytes ? f->total_bytes : f->free_bytes;
+        format_size(f->total_bytes - free, used_text, sizeof used_text);
+        format_size(free, free_text, sizeof free_text);
+        snprintf(value, sizeof value, "%s free", free_text);
+        part_value(ui, describe(v), detail, value);
+        uint32_t permille = usage_permille(f->total_bytes, f->free_bytes);
+        snprintf(line, sizeof line, "%s used of %s", used_text, size_text);
+        kui_column(ui, .key = kui_key("usage"), .width = KUI_GROW, .gap = 4,
+                   .pad = { .left = 14, .right = 14, .bottom = 12 }) {
+            /* Nearly full turns the bar amber at 90 %, red at 97 %. */
+            kui_progress(ui, .name = line, .value = (int32_t)permille, .min = 0, .max = 1000,
+                         .warn_at = 900, .danger_at = 970, .width = KUI_GROW);
+            kui_text(ui, line, .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+    }
+    part_close(ui);
+}
+
+static void view(kui_ui *ui)
+{
+    view_keep(ui);
+
+    part_heading(ui, "Volumes");
     if (!scanned) {
         /* The first scan: a spinner until every folder has answered. */
-        struct gfx_rect card = gfx_rect_make(x, y, w, 60);
-        draw_card(s, card);
-        draw_spinner(s, (float)(x + CARD_PAD + 9), (float)(y + 30), 8.0f);
-        gfx_draw_text(s, fonts.normal, x + CARD_PAD + 26, y + 21, "Looking at the volumes...",
-                      COLOR_TEXT_2);
-        app_animate();
-        y += card.h + GAP_AFTER_CARD;
-    }
-    for (int i = 0; i < volume_count; i++) {
-        const struct volume *v = &volumes[i];
-        const struct fs_info *f = &v->info;
-        int32_t h = f->total_bytes > 0 && !f->read_only ? 112 : 76;
-        struct gfx_rect card = gfx_rect_make(x, y, w, h);
-        draw_card(s, card);
-        draw_category_icon(s, x + 16, y + 18, 36, ICON_STORAGE);
-        anchor_add(describe(v), card);
-
-        char title[FILE_PATH_MAX + 64];
-        snprintf(title, sizeof title, "%s", describe(v));
-        int32_t tx = x + 66, tw = w - 82;
-        gfx_draw_text_fit(s, fonts.bold, tx, y + 16, title, tw, COLOR_TEXT);
-        char detail[320];
-        size_t n = (size_t)snprintf(detail, sizeof detail, "%s \xC2\xB7 %s", v->path, f->type);
-        if (f->label[0] != '\0')
-            n += (size_t)snprintf(detail + n, sizeof detail - n, " \xC2\xB7 \"%s\"", f->label);
-        if (f->read_only)
-            n += (size_t)snprintf(detail + n, sizeof detail - n, " \xC2\xB7 read-only");
-        if (v->also[0] != '\0')
-            snprintf(detail + n, sizeof detail - n, " \xC2\xB7 also at %s", v->also);
-        gfx_draw_text_fit(s, fonts.small, tx, y + 16 + fonts.bold->line_height + 2, detail, tw,
-                          COLOR_TEXT_3);
-
-        char size_text[32], used_text[32], free_text[32], line[96];
-        format_size(f->total_bytes, size_text, sizeof size_text);
-        if (f->read_only || f->total_bytes == 0) {
-            snprintf(line, sizeof line, f->total_bytes > 0 ? "%s, nothing can be added"
-                                                           : "Its size isn't known",
-                     size_text);
-            gfx_draw_text_fit(s, fonts.normal, tx, y + 50, line, tw, COLOR_TEXT_2);
-        } else {
-            uint32_t permille = usage_permille(f->total_bytes, f->free_bytes);
-            draw_usage_bar(s, gfx_rect_make(tx, y + 56, tw, 10), permille);
-            format_size(f->total_bytes - (f->free_bytes > f->total_bytes ? f->total_bytes
-                                                                          : f->free_bytes),
-                        used_text, sizeof used_text);
-            format_size(f->free_bytes, free_text, sizeof free_text);
-            snprintf(line, sizeof line, "%s used of %s", used_text, size_text);
-            gfx_draw_text_fit(s, fonts.normal, tx, y + 76, line, tw / 2, COLOR_TEXT_2);
-            snprintf(line, sizeof line, "%s free", free_text);
-            gfx_draw_text_in(s, fonts.bold, gfx_rect_make(tx + tw / 2, y + 76, tw / 2, 18), line,
-                             GFX_ALIGN_RIGHT, COLOR_TEXT);
+        part_card_open(ui, "scanning");
+        kui_row(ui, .key = kui_key("busy"), .width = KUI_GROW, .gap = 10,
+                .align_y = KUI_CENTER, .pad = { .left = 14, .right = 14, .top = 14,
+                                                .bottom = 14 }) {
+            kui_spinner(ui, .name = "Looking at the volumes");
+            kui_text(ui, "Looking at the volumes...", .color = KUI_TOKEN(KUI_C_TEXT_2));
         }
-        y += h + GAP_AFTER_CARD;
+        part_close(ui);
     }
+    for (int i = 0; i < volume_count; i++)
+        view_volume(ui, &volumes[i]);
     if (scanned && volume_count == 0) {
-        draw_card(s, gfx_rect_make(x, y, w, ROW_H));
-        draw_row(s, gfx_rect_make(x, y, w, ROW_H), "No volumes could be read", NULL, NULL);
-        y += ROW_H + GAP_AFTER_CARD;
+        part_card_open(ui, "none");
+        part_value(ui, "No volumes could be read", NULL, NULL);
+        part_close(ui);
     }
-    y = draw_note(s, x, y, w,
-                  "What is in memory (a \"ramfs\" volume, such as /tmp) is gone when Kovalen "
+    part_note(ui, "What is in memory (a \"ramfs\" volume, such as /tmp) is gone when Kovalen "
                   "shuts down; a FAT32 disk keeps its files, and Windows and Linux can read "
                   "it too. In the Terminal: 'df' lists the volumes, 'sudo fsck' checks a "
-                  "disk.") + GAP_SECTION;
+                  "disk.");
 
     /* The disks themselves: the Disks app. */
-    y = draw_heading(s, x, y, w, "Disks");
-    int32_t bw = button_width("Open Disks");
-    struct gfx_rect card = gfx_rect_make(x, y, w, 60);
-    draw_card(s, card);
-    gfx_draw_text_fit(s, fonts.normal, x + CARD_PAD, y + 12, "Partitions, formatting, checking",
-                      w - 3 * CARD_PAD - bw, COLOR_TEXT);
-    gfx_draw_text_fit(s, fonts.small, x + CARD_PAD, y + 31,
-                      "The disks themselves, and what is on them", w - 3 * CARD_PAD - bw,
-                      COLOR_TEXT_3);
-    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, y + 15, bw, LOOK_BUTTON_H), ID_DISKS, 0,
-              "Open Disks", BUTTON_NORMAL, !wm_standalone());
-    anchor_add("Open Disks", card);
-    y += card.h + GAP_AFTER_CARD;
-    return y - area.y;
+    part_heading(ui, "Disks");
+    part_card_open(ui, "disks");
+    part_action(ui, "Open Disks", "Partitions, formatting, checking: the disks themselves",
+                "Open Disks", ID_DISKS, 0, PART_NORMAL, !wm_standalone());
+    part_close(ui);
 }
 
-static void activate(int id, int value)
+static void update(int id, int value, const struct kui_msg *m)
 {
     (void)value;
+    (void)m;
     if (id == ID_DISKS && app_launch("disks"))
         app_toast(false, "Disks is starting in a window of its own.");
     if (id == ID_KEEP && app_launch("keepfiles"))
@@ -382,7 +352,6 @@ static void activate(int id, int value)
             app_toast(false, "Root's next login offers it again.");
         keep_look();
     }
-    app_redraw();
 }
 
 const struct page page_storage = {
@@ -395,8 +364,8 @@ const struct page page_storage = {
                 "Format=Open Disks|Disks=Open Disks",
     .icon = ICON_STORAGE,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
     .tick = tick,
     .work = work,
 };
