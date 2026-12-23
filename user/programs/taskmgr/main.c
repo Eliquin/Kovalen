@@ -536,13 +536,18 @@ int64_t app_run_command(const char *command, char *why, size_t size)
         return err;
     }
     reap_children();
+    if (child_count == CHILDREN_MAX) {
+        /* No room to collect its exit: it would stay a zombie until Task
+         * Manager ends. Refused, as for Files (open_in_files). */
+        snprintf(why, size, "too many programs started from here are still running");
+        return -EBUSY;
+    }
     int64_t pid = spawn(path, argv, argc);
     if (pid < 0) {
         snprintf(why, size, "%s could not be started: %s", path, error_name((int)pid));
         return pid;
     }
-    if (!keep_child(pid))
-        app_message(false, "Started %s (PID %ld).", e.program, (long)pid);
+    keep_child(pid);                    /* room checked above */
     app.selected_pid = pid;             /* the new line is chosen when it shows */
     app_sample_soon();
     return pid;

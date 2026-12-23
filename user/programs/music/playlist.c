@@ -247,8 +247,14 @@ int playlists_parse(struct playlists *pl, char *text, size_t size, size_t *skipp
     struct playlist *into = NULL;
     for (char *line = nl + 1; line < end;) {
         char *stop = memchr(line, '\n', (size_t)(end - line));
-        if (stop == NULL)
-            stop = end;                     /* the last line, without \n */
+        if (stop == NULL) {
+            /* The writer ends every line with \n (and saves atomically),
+             * so a last line without one was cut: "song\t/disk0/Mus"
+             * would be a wrong path. Left out and counted. */
+            if (skipped != NULL)
+                (*skipped)++;
+            break;
+        }
         *stop = '\0';
         size_t length = (size_t)(stop - line);
         char *next = stop + 1;
@@ -311,7 +317,15 @@ int playlists_load(struct playlists *pl, const char *path, size_t *skipped)
         return -ENOMEM;
     }
     size_t size = mr_read(&r, text, (size_t)r.size);
+    int read_error = r.error;
+    uint64_t expected = r.size;             /* mr_close clears the reader */
     mr_close(&r);
+    if (read_error < 0 || size != expected) {
+        /* Half a file parsed as a whole would be saved back without the
+         * rest: refused, and the file is kept (playlists_start). */
+        free(text);
+        return read_error < 0 ? read_error : -EIO;
+    }
     text[size] = '\0';
     err = playlists_parse(pl, text, size, skipped);
     free(text);

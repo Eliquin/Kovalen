@@ -305,6 +305,8 @@ struct app {
     /* Playlists (listcmds.c): the lists, the file they are kept in. */
     struct playlists playlists;
     bool      playlists_dirty;          /* changed since saved               */
+    bool      playlists_unreadable;     /* the file couldn't be read: only a
+                                           person's edit may replace it     */
     uint32_t  groups_lists_version;     /* playlists.version the tiles show  */
     uint32_t  rows_lists_version;       /* ...and the rows                   */
     enum name_for name_for;             /* the name dialog                   */

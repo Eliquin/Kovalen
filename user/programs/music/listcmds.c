@@ -32,7 +32,9 @@ void playlists_start(void)
         app_message(true, "%zu line%s of the playlists file %s damaged and left out.", skipped,
                     skipped == 1 ? "" : "s", skipped == 1 ? "was" : "were");
     /* A file that couldn't be read is not overwritten by an empty list
-     * until the person changes one (then theirs is what counts). */
+     * until the person changes one (then theirs is what counts): the
+     * queue kept at exit alone doesn't save over it. */
+    app.playlists_unreadable = err < 0 && err != -ENOENT;
     app.playlists_dirty = false;
 }
 
@@ -46,6 +48,7 @@ void playlists_store(void)
         return;                             /* dirty: tried again next change */
     }
     app.playlists_dirty = false;
+    app.playlists_unreadable = false;       /* the file is the person's lists now */
 }
 
 /* The queue as paths, in its order, for next time. */
@@ -65,8 +68,8 @@ void playlists_keep_queue(void)
     bool had = app.playlists.has_queue;
     app.playlists.has_queue = q->count > 0;
     app.playlists.queue_current = current;
-    if (had || app.playlists.has_queue)
-        app.playlists_dirty = true;
+    if ((had || app.playlists.has_queue) && !app.playlists_unreadable)
+        app.playlists_dirty = true;     /* never over a file not read */
 }
 
 /* At start: the saved queue, when its current song is the one to resume. */

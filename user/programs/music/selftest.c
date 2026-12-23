@@ -1762,6 +1762,12 @@ static bool test_playlists(void)
     CHECK(back.has_queue && back.queue.count == 1 && back.queue_current == 0);
     CHECK(skipped == 11);
 
+    /* a cut last line (no \n: the writer always ends one) is damage, not
+     * a song with a shorter path (review, 23 December 2026) */
+    char cut[] = "kovalen-music-playlists 1\nplaylist\tB\nsong\t/a/1.mp3\nsong\t/disk0/Mus";
+    CHECK(playlists_parse(&back, cut, sizeof cut - 1, &skipped) == 0);
+    CHECK(back.count == 1 && back.lists[0].count == 1 && skipped == 1);
+
     /* the limits: more lists and songs than allowed are refused */
     size_t cap = (PLAYLISTS_MAX + 5) * 16 + (PLAYLIST_SONGS_MAX + 5) * 12 + 64;
     char *many = malloc(cap);
@@ -2282,6 +2288,15 @@ static bool test_window(void)
     bool was_shuffle = app.queue.shuffle;
     app.queue.shuffle = false;
     CHECK(queue_set(&app.queue, keep_ids, 3, 1) == 0);
+    /* a playlists file that couldn't be read is never saved over by the
+     * queue alone (review, 23 December 2026): only a person's edit may */
+    bool was_dirty = app.playlists_dirty;
+    app.playlists_dirty = false;
+    app.playlists_unreadable = true;
+    playlists_keep_queue();
+    CHECK(!app.playlists_dirty);
+    app.playlists_unreadable = false;
+    app.playlists_dirty = was_dirty;
     playlists_keep_queue();
     CHECK(app.playlists.has_queue && app.playlists.queue.count == 3 &&
           app.playlists.queue_current == 1);
