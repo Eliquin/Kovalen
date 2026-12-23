@@ -27,7 +27,7 @@
 # (libkovalen-musl.a), so every crate is built after it, and the check is
 # told that its functions are Kovalen's own.
 #
-#   make rust          build every Rust program
+#   make rust          build every Rust program (wordcraft-cli: wordcraft.mk)
 # =============================================================================
 RUST_DIR      := build/rust
 RUST_TOOLS    := tools/kovalen-rustc tools/kovalen-cargo tools/kovalen-rust-env.sh \
@@ -48,10 +48,16 @@ RUST_CRATE_PROGRAMS  := $(patsubst user/rust/%/Cargo.toml,%,$(wildcard user/rust
 RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
                           $(patsubst user/rust/%/main.rs,%,$(wildcard user/rust/*/main.rs)))
 
-# The GNUmakefile names the programs (RUST_PROGRAMS, which it needs
-# before this file is read); the folders must say the same.
-ifneq ($(sort $(RUST_PROGRAMS)),$(sort $(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)))
-$(error rust.mk: RUST_PROGRAMS ($(RUST_PROGRAMS)) and the folders of user/rust ($(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)) differ)
+# Programs built from fetched sources, each by a file of its own here:
+# wordcraft-cli (wordcraft.mk, Rust step 3; on an image of its own,
+# WORDCRAFT_PROGRAMS in the GNUmakefile).
+RUST_FETCHED_PROGRAMS := wordcraft-cli
+
+# The GNUmakefile names the programs (RUST_PROGRAMS and WORDCRAFT_PROGRAMS,
+# which it needs before this file is read); the folders and the fetched
+# list must say the same.
+ifneq ($(sort $(RUST_PROGRAMS) $(WORDCRAFT_PROGRAMS)),$(sort $(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS)))
+$(error rust.mk: RUST_PROGRAMS and WORDCRAFT_PROGRAMS ($(RUST_PROGRAMS) $(WORDCRAFT_PROGRAMS)) and the folders of user/rust ($(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)) with $(RUST_FETCHED_PROGRAMS) differ)
 endif
 
 # The tool chain (rustc -vV), rewritten only when it changes: a new
@@ -63,7 +69,7 @@ $(RUST_DIR)/toolchain.txt: FORCE
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 .PHONY: rust
-rust: $(addprefix $(RUST_DIR)/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS))
+rust: $(addprefix $(RUST_DIR)/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS))
 
 # One file: rustc alone, edition 2021, optimised, warnings are errors.
 $(addprefix $(RUST_DIR)/bin/,$(RUST_SINGLE_PROGRAMS)): $(RUST_DIR)/bin/%: user/rust/%/main.rs $(RUST_DEPS)
@@ -99,8 +105,10 @@ $(RUST_DIR)/bin/$(1): $(shell find user/rust/$(1) -path user/rust/$(1)/target -p
 endef
 $(foreach p,$(RUST_CRATE_PROGRAMS),$(eval $(call rust_crate,$(p))))
 
+include user/rust/wordcraft.mk
+
 # Into build/user/bin/, where the shipping rules take programs from.
-$(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)): build/user/bin/%: $(RUST_DIR)/bin/%
+$(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS)): build/user/bin/%: $(RUST_DIR)/bin/%
 	@mkdir -p $(dir $@)
 	@cp $< $@
 

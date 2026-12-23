@@ -9,6 +9,9 @@ Status (December 2026): **step 1 done** - Rust's stock
 `x86_64-unknown-linux-musl` standard library, cross-compiled on the PC,
 linked against Kovalen's own musl and marked as a Kovalen program. No new
 Rust target, no Linux ABI in the kernel, nothing of Rust in the kernel.
+**Step 3 done** (section 9): WordCraft's command line, `wordcraft-cli`,
+a real program of about 340 crates, built from its own sources unchanged,
+converts .docx to text, PDF and PNG on Kovalen.
 
 ## 1. The idea
 
@@ -127,7 +130,8 @@ argument) - so `make` (kovalen.iso) and `make release`, whose list of
 hashes names every program in `PROGRAMS`, never need Rust installed. The
 test images, and so `make test`, do: without rustc or the musl target the
 build stops with a message saying what to install (from
-`tools/kovalen-rust-env.sh`).
+`tools/kovalen-rust-env.sh`). `wordcraft-cli`, built from WordCraft's
+fetched sources, has an image of its own (section 9).
 
 ### 2.4 Apps outside this repository
 
@@ -406,8 +410,9 @@ there.
   (`/etc/hosts`, then DNS): reported by `rusttests net`, not checked.
 - **IPv6** (`[::1]`): Kovalen has no IPv6; std returns the error.
 
-Next (PLAN.md): the Redox survey (Rust step 2), `wordcraft-cli` (step 3),
-then egui (section 8).
+Next (PLAN.md): the Redox survey (Rust step 2), then egui over the
+window back end (step 4's second half, section 8). `wordcraft-cli`
+(step 3) is section 9.
 
 ## 8. Windows: winit and softbuffer (Rust step 4)
 
@@ -555,3 +560,172 @@ with a window that ships adds their notices (`tools/rust_notices.sh`) and
 - **Not on the Legion yet**; frame pacing and the picture's copy cost are
   measured there first (K612).
 
+## 9. WordCraft's command line: `wordcraft-cli` (Rust step 3)
+
+[WordCraft](https://github.com/storytold/wordcraft) is a word processor
+written in Rust (MIT OR Apache-2.0). Its command line, `wordcraft-cli`,
+drives the same document engine as the app without a window: it reads
+and writes .docx (and Markdown, HTML, text, ODT, RTF...), lays pages out,
+and draws them to PDF and PNG on the processor. It is the first real Rust
+program on Kovalen: about 340 crates (XML, ZIP, DEFLATE, text shaping
+with harfrust, ICU, page layout, a PDF writer, a rasteriser, PNG), built
+from WordCraft's sources **unchanged**, with no patch and no feature
+changed, for the stock `x86_64-unknown-linux-musl` target on Kovalen's
+musl (sections 1-3). Nothing in Kovalen's musl or kernel needed a Rust
+or WordCraft special case; the one kernel change is the size cap on a
+program file (`PROGRAM_FILE_MAX`, 16 to 128 MiB: the pages are mapped on
+first touch from the file's page cache, so a big file costs no memory by
+itself).
+
+### 9.1 How it is built
+
+`user/rust/wordcraft.mk` (included by `rust.mk`; `make
+build/rust/bin/wordcraft-cli`):
+
+1. `tools/fetch_wordcraft.sh` downloads GitHub's archive of commit
+   `c2505f8a` (WordCraft 0.22.0) into `external/` and checks its SHA-256
+   (compared file by file with a git clone at that commit when the hash
+   was taken). It is unpacked into `build/wordcraft/src-COMMIT/`.
+2. `tools/fetch_wordcraft.sh --crates` runs `cargo fetch --locked` for
+   Kovalen's target and the PC's (build scripts): the crates
+   WordCraft's `Cargo.lock` names, every crates.io one checked against
+   the SHA-256 in the lock file, the git ones (WordCraft's craft-libs,
+   craft-ai-integrations, its egui and winit forks) at the full commit the
+   lock file names. They go into `build/wordcraft/cargo-home` (CARGO_HOME;
+   about 1.1 GB with the unpacked sources), never into git.
+3. `tools/rust_licence_check.py` lists every crate the program links
+   (`cargo tree`, normal dependencies without procedural macros) with its
+   licence into `build/wordcraft/licences.txt` and stops the build on
+   anything not permissive (section 9.4).
+4. `tools/kovalen-cargo rustc --release --locked --offline -p
+   wordcraft-cli -- -C link-arg=-Wl,-z,stack-size=8388608`: WordCraft's
+   own release profile (opt-level 3, thin LTO), nothing fetched, the lock
+   file unchanged. The one flag of ours goes to the final link only (no
+   crate is rebuilt for it): an 8 MiB main stack as on Linux (Kovalen's
+   default is 256 KiB, docs/MUSL.md 4.6).
+5. `tools/rust_check_program.sh` (section 3.3) passes: the Kovalen mark,
+   static at 0x400000, W^X, and no `syscall` instruction outside musl -
+   in 45 MB of code from 340 crates, including `ring`'s C and assembly,
+   `rustix` (through libc, `rustix_use_libc`), `getrandom`, `mio` and
+   `notify`/`inotify`.
+
+The first build takes about 17 minutes on the build machine's 4
+processors and needs about 3 GB of disk (the crates, cargo's 1.6 GB
+build folder); later builds only relink.
+
+### 9.2 What works, and the tests
+
+The program is on an image of its own, `build/kovalen-wordcraft.iso`
+(`make test-wordcraft`, part of `make test`; `REPEAT=N`, `TEST_SMP=4`):
+74 MB as shipped, and boot files stay in RAM, so on the usual test images
+it would take 74 of the test machine's 256 MiB from every test (it did:
+`rusttests threads` stopped fitting its threads). The image carries
+everything the test image does plus `wordcraft-cli`, and runs only the
+seven KTESTs of `src/proc/wordcraft_test.c` (on the other test images
+they say the program is not there; on an image that asks for them its
+absence fails them):
+
+| KTEST | What it checks |
+|---|---|
+| `wordcraft_cli_turns_markdown_into_a_word_file` | A Markdown sample the test writes (a title, sections, a list with bold and italic, a table, 60 long paragraphs) becomes a .docx made by WordCraft itself: a ZIP with `word/document.xml` and `[Content_Types].xml` |
+| `wordcraft_cli_reads_the_text_of_a_word_file` | `text`: every line comes back, the formatting marks gone |
+| `wordcraft_cli_says_what_a_word_file_holds` | `info`: JSON with 6 pages, 2049 words, 75 paragraphs; `inspect`: the structure as JSON with the text in it |
+| `wordcraft_cli_writes_a_pdf` | `convert` to PDF: the `%PDF-` header, `%%EOF` at the end, `startxref` pointing at the cross-reference table, and as many page objects as `info` counts pages (6) |
+| `wordcraft_cli_renders_a_page_as_png` | `render --page 1 --scale 1`: a PNG of 596 x 842 pixels (A4), the same bytes every run on 1 and 4 processors (its BLAKE2b is in the test); with the host disk there, it and a scale-2 render go to `build/golden/wordcraft-page1*.png` |
+| `wordcraft_cli_refuses_broken_word_files_cleanly` | `text` and `convert` to PDF of an empty file, 8 KiB of garbage, the sample cut in half, without its last 100 bytes, a ZIP whose directory lies, without its first third: exit 1 with WordCraft's message ("not a valid zip package: ..."), nothing written, in about 0.3 s; the sample with 1 KiB overwritten: read as far as it goes (exit 0) or refused; afterwards the program still works |
+| `wordcraft_cli_answers_version_and_usage_errors` | `--version`, a usage error (exit 2), a missing file (exit 1) |
+
+Runs (23 December 2026, QEMU without KVM, 256 MiB, `make test-wordcraft
+REPEAT=2`, each test twice in one boot): 1 processor 14/14, 4 processors
+14/14, the page's hash the same in every run. On the usual test image the
+seven say the program is not there, and the Rust tests pass as before
+(`KTEST=rust_,a_rust,answers_version`, 15/15).
+
+The environment is fixed for the tests (`WORDCRAFT_REGION=en-GB`: A4 paper
+whatever the locale), so the page hash does not depend on the machine's
+region.
+
+### 9.3 Measurements
+
+(23 December 2026, QEMU 8.2.2 without KVM on the build machine's Xeon,
+1 processor, 256 MiB; one run each, two rounds agreed within 10 %. The
+Legion will differ and is not measured yet.)
+
+**Size** (bytes): as linked 73,728,488 (WordCraft's release profile has
+no debug information, so this is the symbol table: crash reports name
+functions); shipped (`strip --strip-debug`, as every program)
+73,597,112; `strip --strip-all` 60,563,384. Of the stripped 60.7 MB:
+code 45.5 MB, constants 11.2 MB (the 19 bundled fonts are 5.6 MB of
+it), unwind tables 3.5 MB. The command line links
+all of WordCraft's engine: the MCP server, Zotero, the network client
+for downloadable fonts (`ureq`, `rustls`, `ring`), every picture codec,
+ICU (K621).
+
+**Time** (from spawn to exit, the sample's 6 pages):
+
+| | |
+|---|---|
+| `--version` (start-up of a 74 MB program) | 150 ms |
+| refusing a broken file | 250-350 ms |
+| Markdown to .docx | 1.7-1.8 s |
+| `text` of the .docx | 1.6-1.8 s |
+| `info` / `inspect` | 2.7 s / 3.0 s |
+| .docx to PDF (6 pages) | 3.0 s |
+| page 1 to PNG at scale 1 / scale 2 | 3.0 s / 3.7 s |
+
+Opening a document costs about 1.4 s more than starting the program; not
+broken down (K624).
+
+**Memory** (sampled every 10 ms by the test): to PDF at most 15 MiB
+promised and 5.2 MiB of private pages in RAM; to PNG at most 26 MiB
+promised and 14 MiB in RAM. The program's code and constants are shared
+pages of the file's page cache (section 1 of docs/MUSL.md), not counted
+there.
+
+### 9.4 Licences
+
+WordCraft is MIT OR Apache-2.0 (Kovalen takes it under MIT).
+`tools/rust_licence_check.py` checks every crate it links at every
+build; `build/wordcraft/licences.txt` is the full list (343 crates). By
+licence (each crate counted once, a choice like "MIT OR Apache-2.0"
+under its first):
+
+- MIT and/or Apache-2.0 (with or without LLVM-exception, or a Zlib or
+  0BSD choice): the great majority, WordCraft's own crates and its
+  craft-libs among them.
+- Unicode-3.0: ICU's crates and data (`icu_*`, `zerovec`, `tinystr`...),
+  `unicode-ident` - as in Rust's own std.
+- BSD-2/3-Clause, ISC, Zlib: `brotli`, `subtle`, `tiny-skia-path`,
+  `exr`, `rustls-webpki`, `untrusted`, `zlib-rs`, `foldhash`...
+- Others, permissive (outside PLAN.md section 7's list; the checker
+  names each with why, K622): `xxhash-rust` (BSL-1.0), `notify` (CC0-1.0),
+  `jpeg-encoder` (MIT OR Apache-2.0, AND IJG), `webpki-roots`
+  (CDLA-Permissive-2.0, Mozilla's CA list as data), `memchr`, `walkdir`,
+  `same-file`, `aho-corasick` (Unlicense OR MIT).
+- **MPL-2.0: `option-ext` 0.2.0** (through `dirs` 7, used by
+  craft-ai-agents for the user's folders). File-level copyleft: linking
+  the unchanged file is allowed, its source stays available. On the test
+  image only; the owner decides before anything that ships links it
+  (K620).
+- The fonts WordCraft embeds (19 files, 5.6 MB): Source Sans 3 and Source
+  Serif 4 (Adobe), Inter and JetBrains Mono, all SIL OFL 1.1 in
+  WordCraft's copies (their texts are in its `assets/fonts/`). OFL allows
+  bundling fonts with software; the fonts may not be sold alone.
+
+Nothing GPL, LGPL or AGPL is linked (`self_cell`, "Apache-2.0 OR
+GPL-2.0-only", is not in the program). `fontconfig` is not linked either:
+the crate that would use it loads it with `dlopen` at run time, which a
+static Kovalen program cannot do, and WordCraft falls back to its bundled
+fonts. wordcraft-cli is on a test image only: no stick carries it, so
+`/res/licenses` has no entry for it yet.
+
+### 9.5 Not done, and open
+
+- Not tested on Kovalen: the MCP server (`mcp`), Zotero, `run` scripts,
+  password-protected files, formats other than Markdown, .docx, text,
+  JSON, PDF and PNG; the network (downloadable fonts) - K623.
+- Hostile input beyond the seven broken files above is not covered: no
+  ZIP bomb, no fuzzing of the .docx reader on Kovalen (WordCraft fuzzes
+  its own parsers upstream) - K623.
+- Size (K621) and the time to open a document (K624).
+- On the Legion: not run yet.

@@ -185,6 +185,14 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # installed. The test image needs it (rustup, and `rustup target add
 # x86_64-unknown-linux-musl`); tools/kovalen-rust-env.sh says so if not.
 RUST_PROGRAMS := glowmoth rusthello rusttests
+# WordCraft's command line (Rust step 3, user/rust/wordcraft.mk; docs/
+# RUST.md section 9), built from its fetched sources (the first build
+# fetches its crates and takes about 17 minutes). 74 MB as shipped: boot
+# files stay in RAM, so on every test image it would take 74 of the test
+# machine's 256 MiB from every other test (rusttests' threads stopped
+# fitting). It goes on an image of its own instead, build/kovalen-
+# wordcraft.iso: `make test-wordcraft`, part of `make test`.
+WORDCRAFT_PROGRAMS := wordcraft-cli
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
@@ -541,6 +549,7 @@ endef
 SHIP_KERNEL   := build/ship/kernel.elf
 SHIP_PROGRAMS := $(addprefix build/ship/bin/,$(PROGRAMS))
 SHIP_RUST_PROGRAMS := $(addprefix build/ship/bin/,$(RUST_PROGRAMS))
+SHIP_WORDCRAFT_PROGRAMS := $(addprefix build/ship/bin/,$(WORDCRAFT_PROGRAMS))
 
 $(SHIP_KERNEL): build/kernel.elf
 	@mkdir -p $(dir $@)
@@ -604,6 +613,14 @@ build/test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS)
 
 build/test/hashes.b2: $(SHIP_KERNEL) build/test/files.b2
 	$(call make_hashes,$(SHIP_KERNEL),build/test/files.b2)
+
+# WordCraft's image (test-wordcraft): the test image's files and
+# wordcraft-cli.
+build/wordcraft-test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS))
+
+build/wordcraft-test/hashes.b2: $(SHIP_KERNEL) build/wordcraft-test/files.b2
+	$(call make_hashes,$(SHIP_KERNEL),build/wordcraft-test/files.b2)
 
 # A release stick's list names only what is on it: no test programs.
 build/release/files.b2: $(HASHED_FILES)
@@ -682,7 +699,8 @@ build/signing.list: FORCE
 # fifth give the release kernel and hash list; only that release stick is
 # signed (signs_iso), unless SIGN_DEVELOPMENT=1. Its sixth, when given,
 # marks an image made from build/limine-test.conf: the Rust test programs
-# go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS).
+# go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS); "wordcraft"
+# there adds wordcraft-cli (its list of hashes is the fifth argument).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
 signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
 
@@ -692,7 +710,8 @@ define make_iso
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp $(if $(4),$(4),$(SHIP_KERNEL)) $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
-	    $(if $(6),$(SHIP_RUST_PROGRAMS)) $(call iso_root_of,$(2))/boot/bin/
+	    $(if $(6),$(SHIP_RUST_PROGRAMS)) $(if $(filter wordcraft,$(6)),$(SHIP_WORDCRAFT_PROGRAMS)) \
+	    $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
@@ -1438,6 +1457,26 @@ test-noaml: build/kovalen-noaml.iso build/kondensar-archives/.made \
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-noaml.iso
 .PHONY: test-noaml
 test: test-noaml
+
+# WordCraft's command line on Kovalen (Rust step 3; src/proc/
+# wordcraft_test.c, docs/RUST.md section 9): the test image with
+# wordcraft-cli added, running only its tests (ONE_TEST, as test-one).
+# REPEAT=N runs them N times over in one boot; TEST_SMP=4 on 4 CPUs. The
+# page it draws is left in build/golden/ (wordcraft-page1*.png).
+build/limine-wordcraft.conf: tests/limine-test.conf GNUmakefile build/wordcraft-test/hashes.b2 \
+                             tools/secureboot/add_hashes.sh FORCE
+	$(call make_conf,tests/limine-test.conf,$@.base,$(TEST_IMAGE_PROGRAMS) $(WORDCRAFT_PROGRAMS),\
+	    build/wordcraft-test/hashes.b2)
+	@sed 's|^\( *cmdline: selftest\)|\1 ktest=wordcraft_cli ktest.repeat=$(REPEAT)|' $@.base > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+build/kovalen-wordcraft.iso: build/limine-wordcraft.conf $(TEST_ISO_INPUTS) \
+                             build/wordcraft-test/hashes.b2 $(SHIP_WORDCRAFT_PROGRAMS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-wordcraft.conf,$@,test,,build/wordcraft-test/hashes.b2,wordcraft)
+test-wordcraft: build/kovalen-wordcraft.iso \
+                | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu test-noaml)
+	ONE_TEST=1 tests/run-tests.sh build/kovalen-wordcraft.iso
+.PHONY: test-wordcraft
+test: test-wordcraft
 
 # The parts of `make test` that cover what changed since the last full
 # test that passed (tests/quick-test.sh): for work in progress and merges.
