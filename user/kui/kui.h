@@ -433,8 +433,17 @@ enum kui_button_style {
 #define KUI_TELL_SIZE  (1u << 8)        /* 1.1 (TK7): a custom element with a
                                            .msg hears its laid-out size
                                            (KUI_WHAT_SIZE) */
+#define KUI_ASKS_MENU  (1u << 9)        /* 1.1 (TK7): a control with a .msg (a
+                                           table's header, a button) asks for
+                                           a menu about itself, as a list's
+                                           item does: a right-click on it, the
+                                           Menu key or Shift+F10 while it has
+                                           the keys, or kui_act MENU send its
+                                           .msg with KUI_WHAT_MENU (.value its
+                                           .value; .x, .y in the window). Task
+                                           Manager's column chooser */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x1FFu       /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x3FFu       /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1078,6 +1087,8 @@ enum kui_key {
     KUI_KEY_ALT,                        /* Alt pressed and let go alone: the
                                            menu bar takes the keys (as F10)   */
     KUI_KEY_MENU,                       /* TK4c: the Menu (application) key   */
+    KUI_KEY_INSERT,                     /* 1.1 (TK7): Insert (Task Manager's
+                                           "add a startup app")               */
     /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z';
      * 1.1: with Ctrl or Alt also a digit '0'-'9' and '=', '+', '-', ','
      * (Terminal's Ctrl+1..9 and Ctrl+=) */

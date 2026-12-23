@@ -861,7 +861,14 @@ sight as the keys bring one; a double-click on a splitter sends
 `KUI_WHAT_ACTIVATE` (fit the column); a text control's message sent by
 a key carries its modifiers (Ctrl+Enter); and Ctrl+C or Ctrl+X in a
 text box with nothing chosen, or with Shift, is left to the program
-(Search copies the chosen file's path). Still to come: 4 (drag
+(Search copies the chosen file's path). For Task Manager: a control
+with a message and `KUI_ASKS_MENU` asks for a menu about itself as a
+list's item does (`KUI_WHAT_MENU`, .value its .value, .x and .y in the
+window) - by a right-click, the Menu key or Shift+F10 while it has the
+keys, or `kui_act` MENU - so a right-click on a table's header opens the
+column chooser; and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
+"add a startup app"). Opt-in and new: no 1.0 app's element asks. Still
+to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

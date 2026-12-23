@@ -4988,6 +4988,77 @@ static void test_tell_size(void)
     kui_app_destroy(app);
 }
 
+/* TK7 (1.1): KUI_ASKS_MENU. A control with a message and the flag asks for
+ * a menu about itself (Task Manager's headers: the column chooser) by a
+ * right-click, the Menu key, Shift+F10 and kui_act MENU; one without the
+ * flag, or without a message, asks nothing - as in 1.0. And Insert is a
+ * key with a name (a shortcut). */
+static void test_asks_menu(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 400, 200);
+    kui_row(ui, KUI_KEY("r"), .gap = 4) {
+        kui_header(ui, "Name", KUI_KEY("h1"), .width = KUI_FIXED(100), .msg = 7, .value = 2,
+                   .flags = KUI_ASKS_MENU);
+        kui_header(ui, "PID", KUI_KEY("h2"), .width = KUI_FIXED(60), .msg = 8);
+        kui_text(ui, "label", KUI_KEY("t"), .flags = KUI_ASKS_MENU);
+    }
+    CHECK(kui_end(ui) == 0, "asks: frame");
+    kui_id row = kui_child_id(root_id(), kui_key("r"));
+    kui_id h1 = kui_child_id(row, kui_key("h1")), h2 = kui_child_id(row, kui_key("h2"));
+    kui_id t = kui_child_id(row, kui_key("t"));
+    struct gfx_rect r1 = rect_of(ui, h1), r2 = rect_of(ui, h2);
+    struct kui_msg m;
+    while (kui_message(ui, &m))
+        ;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 3,
+                           .x = r1.x + 7, .y = r1.y + 5 };
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.msg == 7 && m.what == KUI_WHAT_MENU && m.value == 2 &&
+          m.element == h1 && m.x == r1.x + 7 && m.y == r1.y + 5 &&
+          m.source == KUI_SOURCE_PERSON, "asks: a right-click on the header");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 3,
+                            .x = r2.x + 5, .y = r2.y + 5 };
+    kui_event(ui, &e);
+    bool asked = false;
+    while (kui_message(ui, &m))
+        asked |= m.what == KUI_WHAT_MENU;
+    CHECK(!asked, "asks: not a header without the flag (1.0's)");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    CHECK(kui_act(ui, h1, KUI_ACT_MENU, KUI_SOURCE_AGENT, 9) == 0 && kui_message(ui, &m) &&
+          m.msg == 7 && m.what == KUI_WHAT_MENU && m.agent == 9 &&
+          m.x == r1.x && m.y == r1.y + r1.h, "asks: kui_act MENU, at its bottom left");
+    CHECK(kui_act(ui, h2, KUI_ACT_MENU, KUI_SOURCE_AGENT, 9) == -ENOSYS,
+          "asks: kui_act MENU on one that doesn't ask");
+    CHECK(kui_act(ui, t, KUI_ACT_MENU, KUI_SOURCE_PROGRAM, 0) == -ENOSYS,
+          "asks: no message, no menu");
+    CHECK(kui_act(ui, h1, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0) == 0, "asks: focus");
+    while (kui_message(ui, &m))
+        ;
+    struct kui_event k = { .size = sizeof k, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_MENU };
+    kui_event(ui, &k);
+    CHECK(kui_message(ui, &m) && m.msg == 7 && m.what == KUI_WHAT_MENU &&
+          m.y == r1.y + r1.h, "asks: the Menu key");
+    k.key = KUI_KEY_F10;
+    k.modifiers = KUI_MOD_SHIFT;
+    kui_event(ui, &k);
+    CHECK(kui_message(ui, &m) && m.msg == 7 && m.what == KUI_WHAT_MENU, "asks: Shift+F10");
+    kui_destroy(ui);
+
+    char out[32];
+    uint32_t back = 0;
+    CHECK(kui_shortcut_name(KUI_SHORTCUT(0, KUI_KEY_INSERT), out, sizeof out) > 0 &&
+          strcmp(out, "Insert") == 0 && kui_shortcut_parse(out, strlen(out), &back) &&
+          back == KUI_SHORTCUT(0, KUI_KEY_INSERT), "Insert: a key with a name");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -5047,6 +5118,7 @@ int main(int argc, char **argv)
     test_raw_keys();
     test_middle_and_modifiers();
     test_tell_size();
+    test_asks_menu();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

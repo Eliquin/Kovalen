@@ -157,6 +157,7 @@ static uint32_t kui_key_of(uint32_t key)
     case KEY_F11:       return KUI_KEY_F11;
     case KEY_F12:       return KUI_KEY_F12;
     case KEY_MENU:      return KUI_KEY_MENU;
+    case KEY_INSERT:    return KUI_KEY_INSERT;
     default:            return 0;
     }
 }

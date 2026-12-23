@@ -503,6 +503,10 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
         n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS | KUI_TELL_SIZE);  /* only a custom
                                                                        with a message */
+    if (n->p.msg == 0 || n->kind == KUI_LIST || n->kind == KUI_SHAREBAR || n->kind == KUI_ITEM ||
+        n->kind == KUI_SHARE || n->kind == KUI_LAYER)
+        n->p.flags &= ~KUI_ASKS_MENU;   /* 1.1: a control with a message (these
+                                           ask already, or are no control) */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -1744,6 +1748,9 @@ static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
         m.element = ui->nodes[n->parent].id;
     } else if (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK)) {
         m.msg = n->p.msg;
+    } else if (n->p.flags & KUI_ASKS_MENU) {
+        m.msg = n->p.msg;               /* 1.1: a control that asks */
+        m.value = n->p.value;
     }
     if (m.msg == 0 || (n->p.flags & KUI_DISABLED))
         return false;
@@ -1756,6 +1763,8 @@ static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
 static bool menu_key(struct kui_ui *ui, int32_t f, enum kui_source source, uint32_t agent)
 {
     const struct kui_node *n = &ui->nodes[f];
+    if ((n->p.flags & KUI_ASKS_MENU) && n->kind != KUI_LIST && n->kind != KUI_SHAREBAR)
+        return menu_request(ui, f, n->r.x, n->r.y + n->r.h, source, agent);   /* 1.1 */
     if ((n->kind != KUI_LIST && n->kind != KUI_SHAREBAR) || n->p.msg == 0)
         return false;
     struct gfx_rect at = n->r;
@@ -3101,7 +3110,8 @@ static int act_inner(kui_ui *ui, kui_id id, enum kui_action action, enum kui_sou
             return ui->msg_count > before ? 0 : -ENOSPC;
         }
         bool asks = n->kind == KUI_ITEM || n->kind == KUI_SHARE ||
-                    (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK));
+                    (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK)) ||
+                    (n->p.flags & KUI_ASKS_MENU) != 0;
         if (!asks)
             return -ENOSYS;
         if (menu_request(ui, i, n->r.x, n->r.y + n->r.h, source, agent))
