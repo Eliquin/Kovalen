@@ -503,6 +503,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
         n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS | KUI_TELL_SIZE);  /* only a custom
                                                                        with a message */
+    if (n->kind != KUI_LIST || (n->p.flags & KUI_MULTI))
+        n->p.flags &= ~KUI_ARROWS_OUT;  /* 1.1: a list choosing one */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -2880,6 +2882,12 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             if (ui->nodes[f].p.msg != 0)
                 press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);
             result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && (ui->nodes[f].p.flags & KUI_ARROWS_OUT) &&
+                   e->modifiers == 0 &&
+                   ((e->key >= KUI_KEY_UP && e->key <= KUI_KEY_DOWN) ||
+                    e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT ||
+                    e->key == KUI_KEY_SPACE)) {
+            /* 1.1: the program's (keys_msg), not the list's nor a scroll */
         } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_LIST && list_key(ui, f, e, &moved)) {
             ui->focus_visible = true;
             result |= KUI_HANDLED;

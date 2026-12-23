@@ -4965,6 +4965,77 @@ static void size_update(kui_app *app, void *state, const struct kui_msg *m, void
     }
 }
 
+/* TK7: KUI_ARROWS_OUT. A song list leaves the plain arrows and Space to
+ * the program (Music: seek and volume), keeps PgDn and Enter, and the flag
+ * means nothing on a several-at-once list (or anything else). */
+static uint32_t arrows_key(kui_ui *ui, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    return kui_event(ui, &e);
+}
+
+static void arrows_view(kui_ui *ui, uint32_t flags, int32_t value)
+{
+    kui_begin(ui, 300, 200);
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("l"), .width = KUI_GROW, .height = KUI_GROW, .count = 50,
+             .value = value, .msg = 3, .flags = flags)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i), .checked = (int32_t)i == value)
+                kui_text(ui, "row", KUI_KEY("t"));
+    kui_end(ui);
+}
+
+static void test_arrows_out(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id list = kui_child_id(root_id(), kui_key("l"));
+    arrows_view(ui, KUI_ARROWS_OUT, 5);
+    CHECK(kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "arrows: focus");
+    struct kui_msg m;
+    while (kui_message(ui, &m)) {
+    }
+    static const uint32_t out[] = { KUI_KEY_UP, KUI_KEY_DOWN, KUI_KEY_LEFT, KUI_KEY_RIGHT,
+                                    KUI_KEY_SPACE };
+    for (size_t k = 0; k < sizeof out / sizeof out[0]; k++) {
+        uint32_t r = arrows_key(ui, out[k], 0);
+        CHECK(!(r & KUI_HANDLED) && !kui_message(ui, &m), "arrows: key %u left to the program",
+              out[k]);
+    }
+    arrows_key(ui, KUI_KEY_PAGE_DOWN, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.value > 5, "arrows: PgDn is the list's");
+    while (kui_message(ui, &m)) {
+    }
+    arrows_key(ui, KUI_KEY_ENTER, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.what == KUI_WHAT_ACTIVATE && m.value == 5,
+          "arrows: Enter is the list's");
+    while (kui_message(ui, &m)) {
+    }
+    CHECK(!(arrows_key(ui, KUI_KEY_DOWN, KUI_MOD_SHIFT) & KUI_HANDLED),
+          "arrows: Shift+Down (not the list's) too");
+    kui_destroy(ui);
+
+    /* without the flag, the list's as in 1.0 */
+    ui = new_ui();
+    arrows_view(ui, 0, 5);
+    kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    while (kui_message(ui, &m)) {
+    }
+    CHECK((arrows_key(ui, KUI_KEY_DOWN, 0) & KUI_HANDLED) && kui_message(ui, &m) &&
+          m.msg == 3 && m.value == 6, "arrows: without the flag Down chooses");
+    kui_destroy(ui);
+
+    /* on a several-at-once list the flag is dropped */
+    ui = new_ui();
+    arrows_view(ui, KUI_ARROWS_OUT | KUI_MULTI, 5);
+    kui_act(ui, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    while (kui_message(ui, &m)) {
+    }
+    CHECK(arrows_key(ui, KUI_KEY_DOWN, 0) & KUI_HANDLED, "arrows: not on a multi list");
+    kui_destroy(ui);
+}
+
 static void test_tell_size(void)
 {
     static struct size_state st;
@@ -5047,6 +5118,7 @@ int main(int argc, char **argv)
     test_raw_keys();
     test_middle_and_modifiers();
     test_tell_size();
+    test_arrows_out();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

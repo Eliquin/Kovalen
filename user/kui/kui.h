@@ -433,8 +433,16 @@ enum kui_button_style {
 #define KUI_TELL_SIZE  (1u << 8)        /* 1.1 (TK7): a custom element with a
                                            .msg hears its laid-out size
                                            (KUI_WHAT_SIZE) */
+#define KUI_ARROWS_OUT (1u << 10)       /* 1.1 (TK7): a list (not a several-at-
+                                           once one) leaves the plain arrow
+                                           keys and Space to the program
+                                           (keys_msg): a player whose arrows
+                                           seek and set the volume. PgUp,
+                                           PgDn, Home, End and Enter, and the
+                                           pointer, still work the list.
+                                           Music's song table */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x1FFu       /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x5FFu       /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
