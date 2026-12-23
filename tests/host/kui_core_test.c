@@ -4512,6 +4512,9 @@ static void test_notepad_needs(void)
     CHECK(!(kui_event(ui, &e) & KUI_HANDLED), "a sideways wheel leaves kui's own scroll area");
     e.button = 0;
     CHECK(kui_event(ui, &e) & KUI_HANDLED, "the plain wheel scrolls it");
+    e.button = 1;                       /* (1.0 programs: any button number) */
+    e.delta = -3;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "a wheel with .button 1 is still up and down");
     while (kui_message(ui, &m))
         ;
 

@@ -1460,8 +1460,10 @@ kui_id kui_focused(const kui_ui *ui);
 int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
 /* 1.1 (TK7): a sideways wheel (kui_event .button with KUI_EV_WHEEL, and
  * KUI_WHAT_WHEEL's .last): .delta lines, + right. kui's own boxes scroll
- * up and down only and leave it; a KUI_TRACK element gets it. */
-#define KUI_WHEEL_SIDEWAYS 1
+ * up and down only and leave it; a KUI_TRACK element gets it. Not a mouse
+ * button's number: in 1.0 a wheel's .button meant nothing, and programs
+ * that put 1 there (a left button) keep an up-and-down wheel. */
+#define KUI_WHEEL_SIDEWAYS 0x100u
 /* Elements in the last frame. */
 uint32_t kui_element_count(const kui_ui *ui);
 /* The frame's size in points (TK4): for a view whose layout depends on
