@@ -205,9 +205,9 @@ int shell_scene(void)
         uint64_t expected;
     } shape_shots[] = {
         { "shell-bottom", "apps", "bottom", 28, false, 4, 0x98fb228f3cc1e503ull },
-        { "shell-left", "apps", "left", 56, false, 4, 0x32e2af484c24720dull },
-        { "shell-left-calendar", "clock", "left", 56, false, 4, 0x2d7163682b60bdc1ull },
-        { "shell-right", "windows", "right", 56, false, 4, 0xf8ac4114192534f4ull },
+        { "shell-left", "apps", "left", 56, false, 4, 0xa7a711afa08ef884ull },
+        { "shell-left-calendar", "clock", "left", 56, false, 4, 0xd962c62ce4e48a0bull },
+        { "shell-right", "windows", "right", 56, false, 4, 0x5cf2d2978f1c5515ull },
         { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
         { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
         { "shell-gap0", "apps", "top", 28, false, 0, 0xf6dc916fbe07aa22ull },

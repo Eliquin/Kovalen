@@ -759,7 +759,8 @@ static void draw_apps_glyph(struct gfx_surface *s, float cx, float cy, uint32_t 
 
 /* The clock down a narrow side panel, one short line under another so
  * the panel stays narrow (the owner, 23 December 2026): the time split
- * at its colons - "15", ":", "42" (":", "07" with seconds; "PM" after
+ * at its colons - "15", "··", "42" (the colon drawn on its side;
+ * "··", "07" with seconds; "PM" after
  * on a 12-hour clock) - then, with the date on, the day, its number and
  * the month - "Wed", "23", "Dec". */
 #define CLOCK_LINES     10
@@ -838,6 +839,15 @@ static void draw_clock_column(struct gfx_surface *s, struct gfx_rect r)
     for (int i = 0; i < n; i++) {
         if (i > 0 && lines[i].date && !lines[i - 1].date)
             y += CLOCK_PAD;
+        if (strcmp(lines[i].text, ":") == 0) {
+            /* The colon turned on its side, two dots across: an upright
+             * one looks wrong between stacked numbers (the owner). */
+            float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)y + (float)lines[i].h / 2.0f;
+            gfx_fill_circle(s, cx - 3.0f, cy, 1.4f, FLAT_TEXT);
+            gfx_fill_circle(s, cx + 3.0f, cy, 1.4f, FLAT_TEXT);
+            y += lines[i].h;
+            continue;
+        }
         const struct gfx_font *f = lines[i].date ? desktop.font_small : desktop.font_bold;
         gfx_draw_text_in(s, f, gfx_rect_make(r.x, y, r.w, lines[i].h), lines[i].text,
                          GFX_ALIGN_CENTER, lines[i].date ? FLAT_TEXT_DIM : FLAT_TEXT);
