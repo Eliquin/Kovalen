@@ -1124,6 +1124,11 @@ needs. The order:
    software OpenGL...: what each needed from the system). The result is
    a list of what to take, each with its licence checked (section 7);
    their kernel and drivers are a different design, ideas only.
+   **The survey is written (docs/REDOX_SURVEY.md, 23 December 2026).**
+   Top 3 picks: SDL2 with a Kovalen backend (zlib), a Kovalen backend
+   for winit + softbuffer (Apache-2.0 / MIT) to carry egui and iced,
+   and NetSurf as the browser (GPL-2.0, so only as a separate app: the
+   owner decides). Five owner decisions are listed there.
 3. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
    documents - the proof that the engine runs here.
 4. **An egui backend for Kovalen**: our window protocol's input in,
