@@ -9,7 +9,8 @@
  * fill against a reference on random pictures, undo and redo of strokes,
  * crops and resizes, the zoom coordinate maps at every zoom, BMP round
  * trips, a save failing at each step, out of memory at every allocation,
- * and the speed of drawing a big picture (see
+ * the speed of drawing a big picture, and the window on Kovalen UI driven
+ * headless - by keys, clicks and agents - with its golden pictures (see
  * user/programs/paint/selftest.c for the full list).
  *
  * Here we only start it and check its exit code. It also checks, for
@@ -20,6 +21,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "test/ktest.h"
+#include "fs/vfs.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
  * the exit code, or the spawn error (which are all > -100). The same
@@ -50,7 +52,12 @@ KTEST(paint_program_is_installed)
 
 KTEST(paint_picture_core_passes_its_self_test)
 {
-    KCHECK_EQ(RUN("paint", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("paint", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("paint", "--selftest"), 0);
 }
 
 KTEST(paint_refuses_unknown_arguments)

@@ -803,7 +803,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Photos | (imgview) | **its title changed**; the window's **opening animation** (`wm_window_animate`) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | nothing new beyond its title: the canvas is a custom element with `track`, in a scroll; the file chooser it already uses |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: only the left button is tracked (K571), a templated segment keeps kui's hairline (K572) |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys |
 | Kondensar | 1,400 | its title |
 | The desktop's dialogs | - | moved (23 December 2026): each dialog a headless kui app painted into the window's own surface (dialogs.c); the rename field on the wallpaper is still look_edit (K568) |

@@ -157,7 +157,9 @@ laptop.
   selection to move, copy, resize, rotate, flip, crop and paste; zoom
   from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
   tiles a change touched; opens BMP, PNG, JPEG and GIF pictures; BMP
-  files saved safely), **Photos** (`imgview`, after the Windows 10 Photos
+  files saved safely; on Kovalen UI with Paste from, drag and drop, a
+  right-click menu, recent files and what agents may do said and
+  undoable), **Photos** (`imgview`, after the Windows 10 Photos
   app: a dark window that is all picture, a tool bar that hides itself,
   arrows at the edges and the arrow keys for the folder's other pictures,
   sorted as in Files and preloaded; smooth zoom at the pointer with the
@@ -982,7 +984,7 @@ Read the files in the order the computer runs them:
 | 111 | `user/programs/calendar/calapp.h`, `model.c`, `views.c`, `editor.c`, `main.c`, `selftest.c` | **Calendar:** month, week and day views drawn from one list of hit targets, dragging in a time grid, an editor that validates before it saves; `calendar --selftest` checks the whole library |
 | 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
 | 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
-| 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
+| 114 | `user/programs/paint/view.c`, `tools.c`, `ui.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable; the window on kui (the view and the update), with what agents may and may not do |
 | 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded, refuses overlaps and options, and allocates outside its interrupts-off lock (handing out its own buffer: no copy), 0.0.0.0 refused but for a DHCP answer, rate-limited ICMP errors; loopback and the "inet" thread; the lock order. `ip_bench.c`: what each costs |
 | 116 | `src/abi/socket.h`, `src/net/socket.c` | **Sockets:** one system call, handles that `handle_wait` understands, two lifetimes (the program's handle and TCP's own), ports and who may bind them, timeouts and non-blocking mode, never trusting a user pointer |
 | 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, RFC 7323 timestamps (TSval and TSecr), the windows we advertise, Nagle, the congestion window, retransmission timing |

@@ -28,9 +28,19 @@
  *   - out of memory at every allocation of the operations: always an
  *     error and an unchanged picture, never a crash;
  *   - speed: rendering a 2000 x 1500 picture's visible part, filling it,
- *     and an undo of the fill (`paint --selftest big`: 4000 x 3000).
+ *     and an undo of the fill (`paint --selftest big`: 4000 x 3000);
+ *   - THE WINDOW, headless (main.c's scenes), driven as a person and an
+ *     agent drive it: drawing with the pointer and undoing it, the tools,
+ *     colours and zoom by clicks and keys, the menus by keys, the
+ *     dialogs' errors (numbers that aren't, sizes too big, a skew out of
+ *     range), the unsaved-changes question, the file chooser played by
+ *     the test (refused, failed, a hostile file, a .png name, a good
+ *     save), Paste from, a dropped picture, full screen, and what agents
+ *     may and may not do (refusals: -EACCES; allowed: undoable, and said);
+ *   - the golden pictures of the window, dark and light (golden.h).
  */
 #include "paint.h"
+#include "golden.h"
 
 #define TEST_DIR "/tmp/paint-selftest"
 
@@ -935,11 +945,600 @@ static int save_only(const char *path, const char *number)
     return err < 0 ? 1 : 0;
 }
 
+
+/* ------------------------------------------------------------ the window -- */
+
+/*
+ * THE WINDOW, headless (main.c's scenes): the same app kui_run shows,
+ * driven the way a person and an agent drive it - the platform's key
+ * events (the canvas takes them raw, as kui_run hands them over), kui's
+ * pointer events at the elements' places, and kui_act from an agent.
+ */
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    /* two frames a millisecond apart, as kui_run gives them (a focus asked
+     * for before its element was laid out lands in the second) */
+    win_time += 1;
+    paint_scene_step(a, win_time);
+    win_time += 1;
+    paint_scene_step(a, win_time);
+}
+
+static void win_key_event(kui_app *a, uint32_t key, uint32_t codepoint, uint32_t mods,
+                          uint32_t action)
+{
+    win_time += 5;
+    struct input_event in = { .type = INPUT_EVENT_KEY, .action = (uint8_t)action, .key = key,
+                              .codepoint = codepoint, .modifiers = (uint16_t)mods,
+                              .time_ms = win_time };
+    if (!kui_app_raw_key(a, &in, sizeof in) && action != KEY_ACTION_RELEASE) {
+        uint32_t kmods = 0;
+        uint32_t k = kui_key_of_event(&in, sizeof in, &kmods);
+        if (k != 0) {
+            struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = k,
+                                   .modifiers = kmods, .time_ms = win_time };
+            kui_app_event(a, &e);
+        }
+        if (codepoint >= 0x20 && !(mods & (MOD_CTRL | MOD_LEFT_ALT))) {
+            char bytes[8];
+            size_t n = gfx_utf8_encode(codepoint, bytes);
+            struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = bytes,
+                                   .text_len = (uint32_t)n, .time_ms = win_time };
+            kui_app_event(a, &t);
+        }
+    }
+    win_step(a);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    win_key_event(a, key, 0, mods, KEY_ACTION_PRESS);
+}
+
+static void win_chord(kui_app *a, char letter, uint32_t mods)
+{
+    win_key_event(a, (uint32_t)(KEY_A + (letter - 'a')), (uint32_t)letter, mods,
+                  KEY_ACTION_PRESS);
+}
+
+static void win_type(kui_app *a, const char *text)
+{
+    for (const char *p = text; *p != '\0'; p++)
+        win_key_event(a, *p >= 'a' && *p <= 'z' ? (uint32_t)(KEY_A + (*p - 'a')) : 0,
+                      (uint8_t)*p, 0, KEY_ACTION_PRESS);
+}
+
+static void win_pointer(kui_app *a, uint32_t kind, int32_t x, int32_t y, uint32_t button,
+                        int32_t delta, uint32_t mods, uint64_t gap)
+{
+    win_time += gap;
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = button,
+                           .delta = delta, .modifiers = mods, .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_click_at(kui_app *a, int32_t x, int32_t y, uint32_t button)
+{
+    win_pointer(a, KUI_EV_POINTER_MOVE, x, y, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x, y, button, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_UP, x, y, button, 0, 0, 1);
+}
+
+static bool win_click_button(kui_app *a, kui_id id, uint32_t button)
+{
+    struct gfx_rect r = { 0 };
+    if (!kui_rect_of(kui_app_ui(a), id, &r) || r.w <= 0 || r.h <= 0)
+        return false;
+    win_click_at(a, r.x + r.w / 2, r.y + r.h / 2, button);
+    return true;
+}
+
+static bool win_click(kui_app *a, kui_id id)
+{
+    return win_click_button(a, id, 1);
+}
+
+static int win_act(kui_app *a, kui_id id, enum kui_action what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    return r;
+}
+
+/* Set a field's text as the person would have typed it. */
+static int win_field(kui_app *a, kui_id id, const char *text)
+{
+    int r = kui_act_text(kui_app_ui(a), id, text, strlen(text), KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+static bool win_meaning_has(kui_app *a, const char *what)
+{
+    static char meaning[256 * 1024];
+    size_t n = kui_meaning(kui_app_ui(a), meaning, sizeof meaning);
+    if (n == 0 || n >= sizeof meaning)
+        return false;
+    meaning[n] = '\0';
+    return strstr(meaning, what) != NULL;
+}
+
+/* Where picture pixel (x, y) is in the window. */
+static bool picture_point(kui_app *a, int32_t x, int32_t y, int32_t *wx, int32_t *wy)
+{
+    struct gfx_rect r;
+    if (!kui_rect_of(kui_app_ui(a), ui_canvas_id(), &r))
+        return false;
+    *wx = r.x + view_from_canvas_x(x) + app.view.zoom / 16;
+    *wy = r.y + view_from_canvas_y(y) + app.view.zoom / 16;
+    return true;
+}
+
+/* The chooser's answer, as the desktop gives it. */
+static bool win_chosen(kui_app *a, int handle_or_error, const char *path)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_CHOOSER, .source = KUI_SOURCE_PROGRAM,
+                         .what = KUI_WHAT_CHOSEN, .value = handle_or_error,
+                         .last = app.scene_requests, .text = path,
+                         .text_len = path != NULL ? (uint32_t)strlen(path) : 0 };
+    bool ok = kui_app_deliver(a, &m);
+    win_step(a);
+    return ok;
+}
+
+static bool win_saved(kui_app *a, int status)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_CHOOSER, .source = KUI_SOURCE_PROGRAM,
+                         .what = KUI_WHAT_SAVED, .value = status, .last = app.scene_requests };
+    bool ok = kui_app_deliver(a, &m);
+    win_step(a);
+    return ok;
+}
+
+static bool win_drop(kui_app *a, uint32_t phase, const char *path)
+{
+    const char *paths[1] = { path };
+    struct wm_drag_info d = { .id = 5, .x = 300, .y = 300, .actions = WM_DRAG_COPY,
+                              .action = WM_DRAG_COPY, .count = 1, .paths = paths };
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_DROP, .source = KUI_SOURCE_PERSON,
+                         .what = KUI_WHAT_DROP, .last = phase, .value = 5, .raw = &d,
+                         .raw_size = sizeof d };
+    bool ok = kui_app_deliver(a, &m);
+    win_step(a);
+    return ok;
+}
+
+/* A small picture on the test folder (for the chooser and drops). */
+static bool write_picture(const char *path, int32_t w, int32_t h, uint32_t color)
+{
+    struct gfx_surface img;
+    char detail[200];
+    if (image_new(&img, w, h, color) < 0)
+        return false;
+    int err = picture_save(&img, path, 24, detail, sizeof detail);
+    gfx_surface_free(&img);
+    return err == 0;
+}
+
+static bool test_window(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    kui_ui *ui = kui_app_ui(a);
+    win_step(a);
+
+    /* The canvas has the keys; the title and the meaning tree say what
+     * the picture is. */
+    CHECK(kui_focused(ui) == ui_canvas_id());
+    CHECK(strcmp(kui_app_title(a), "Untitled - Paint") == 0);
+    CHECK(win_meaning_has(a, "Untitled, 800 \xC3\x97 500 pixels"));
+    CHECK(win_meaning_has(a, "tool Pencil"));
+    CHECK(win_meaning_has(a, "Nothing selected"));
+
+    /* Drawing with the pointer: a pencil line, then Ctrl+Z takes it back. */
+    int32_t x0, y0, x1, y1;
+    CHECK(picture_point(a, 100, 100, &x0, &y0) && picture_point(a, 200, 120, &x1, &y1));
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 1, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x1, y1, 0, 0, 0, 5);
+    win_pointer(a, KUI_EV_POINTER_UP, x1, y1, 1, 0, 0, 5);
+    CHECK(history_modified(&app.hist));
+    CHECK(gfx_get_pixel(&app.img, 150, 110) == gfx_rgb(0, 0, 0) ||
+          gfx_get_pixel(&app.img, 150, 109) == gfx_rgb(0, 0, 0) ||
+          gfx_get_pixel(&app.img, 150, 111) == gfx_rgb(0, 0, 0));
+    CHECK(strcmp(kui_app_title(a), "*Untitled - Paint") == 0);
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(!history_modified(&app.hist));
+    win_chord(a, 'y', MOD_LEFT_CTRL);
+    CHECK(history_modified(&app.hist));
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+
+    /* The tools by a click (the keys come back to the picture), the
+     * colours by the palette: the chosen slot, a right-click colour 2. */
+    CHECK(win_click(a, ui_tool_id(TOOL_FILL)) && app.tool == TOOL_FILL);
+    CHECK(kui_focused(ui) == ui_canvas_id() || kui_focused(ui) == ui_tool_id(TOOL_FILL));
+    CHECK(win_click(a, ui_swatch_id(3)) && app.color[0] == (palette[3] & 0xFFFFFFu));
+    CHECK(win_click_button(a, ui_swatch_id(5), 3) && app.color[1] == (palette[5] & 0xFFFFFFu));
+    CHECK(win_click(a, ui_slot_id(1)) && app.active_color == 1);
+    CHECK(win_click(a, ui_swatch_id(0)) && app.color[1] == (palette[0] & 0xFFFFFFu));
+    CHECK(win_click(a, ui_slot_id(0)) && app.active_color == 0);
+    /* X swaps them; the fill's right-click fills with colour 2. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    uint32_t c1 = app.color[0], c2 = app.color[1];
+    win_key_event(a, KEY_X, 'x', 0, KEY_ACTION_PRESS);
+    CHECK(app.color[0] == c2 && app.color[1] == c1);
+    win_key_event(a, KEY_X, 'x', 0, KEY_ACTION_PRESS);
+    CHECK(picture_point(a, 700, 470, &x0, &y0));
+    win_click_at(a, x0, y0, 3);
+    CHECK(gfx_get_pixel(&app.img, 700, 470) == (app.color[1] | 0xFF000000u) ||
+          (gfx_get_pixel(&app.img, 700, 470) & 0xFFFFFFu) == app.color[1]);
+    CHECK(!app.context_open);
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    /* With the pencil, a right-click is the picture's menu. */
+    CHECK(win_click(a, ui_tool_id(TOOL_PENCIL)) && app.tool == TOOL_PENCIL);
+    win_click_at(a, x0, y0, 3);
+    CHECK(app.context_open);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(!app.context_open);
+
+    /* Zoom by keys and the slider's buttons. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_key_event(a, KEY_EQUAL, '=', MOD_LEFT_CTRL, KEY_ACTION_PRESS);
+    CHECK(app.view.zoom > ZOOM_ONE);
+    win_key_event(a, KEY_0, '0', MOD_LEFT_CTRL, KEY_ACTION_PRESS);
+    CHECK(app.view.zoom == ZOOM_ONE);
+    CHECK(win_act(a, kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                               kui_key("paint")), kui_key("status")),
+                  KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) <= 0);
+    CHECK(win_meaning_has(a, "Zoom"));
+
+    /* The menus by keys: Alt+I from the picture, Esc back. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'i', MOD_LEFT_ALT);
+    CHECK(app.menu_open == 3);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.menu_open == -1);
+    win_key(a, KEY_F10, 0);
+    CHECK(app.menu_open == 0);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.menu_open == -1);
+
+    /* AGENTS: they may open a menu but not the File menu's items, Undo,
+     * the clipboard or Delete; they may rotate, and the person is told. */
+    CHECK(win_act(a, ui_menu_title_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.menu_open == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_NEW), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_SAVE_AS), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_EXIT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(!kui_app_done(a, NULL));
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.menu_open == -1);
+    CHECK(win_act(a, ui_menu_title_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.menu_open == 1);
+    CHECK(win_act(a, ui_menu_item_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_PASTE_FROM), KUI_ACT_PRESS, KUI_SOURCE_AGENT) ==
+          -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_SELECT_ALL), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(tools_has_selection());
+    CHECK(win_meaning_has(a, "Selection at 0, 0: 800 \xC3\x97 500 pixels"));
+    CHECK(win_act(a, ui_menu_title_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_DELETE), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_COPY), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(tools_cancel() || true);
+    tools_commit();
+    selection_free(&app.sel);
+    app.sel.active = false;
+    paint_scene_poke(a);
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_ROTATE_RIGHT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.img.width == 500 && app.img.height == 800);
+    CHECK(strstr(app.status, "An agent rotated the picture") != NULL);
+    CHECK(win_meaning_has(a, "An agent rotated the picture"));
+    /* (the person takes it back) */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(app.img.width == 800 && app.img.height == 500);
+    /* Agents may choose a tool and a colour. */
+    CHECK(win_act(a, ui_tool_id(TOOL_ERASER), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.tool == TOOL_ERASER);
+    CHECK(win_act(a, ui_swatch_id(7), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.color[0] == (palette[7] & 0xFFFFFFu));
+
+    /* RESIZE: numbers that aren't, a skew out of range, a size too big;
+     * then 50% (the ratio kept), one undo step. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'w', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_RESIZE);
+    CHECK(kui_focused(ui) == ui_form_field_id(FF_HORIZONTAL));
+    CHECK(win_field(a, ui_form_field_id(FF_HORIZONTAL), "abc") == 0);
+    CHECK(win_click(a, ui_dialog_button_id(0)));
+    CHECK(app.dialog.kind == DIALOG_RESIZE);
+    CHECK(strcmp(app.dialog.error, "Type the new size as whole numbers.") == 0);
+    CHECK(win_meaning_has(a, "Type the new size as whole numbers."));
+    CHECK(win_field(a, ui_form_field_id(FF_HORIZONTAL), "50") == 0);
+    CHECK(strcmp(app.dialog.form[FF_VERTICAL], "50") == 0);
+    CHECK(app.dialog.error[0] == '\0');
+    CHECK(win_field(a, ui_form_field_id(FF_SKEW_H), "95") == 0);
+    CHECK(win_click(a, ui_dialog_button_id(0)));
+    CHECK(strcmp(app.dialog.error, "The skew must be between -89 and 89 degrees.") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_SKEW_H), "0") == 0);
+    CHECK(win_click(a, ui_form_option_id(OPT_PIXELS)) && !app.dialog.percent);
+    CHECK(strcmp(app.dialog.form[FF_HORIZONTAL], "800") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_HORIZONTAL), "90000") == 0);
+    CHECK(win_click(a, ui_dialog_button_id(0)));
+    CHECK(strncmp(app.dialog.error, "That is too big", 15) == 0);
+    CHECK(win_click(a, ui_form_option_id(OPT_PERCENT)) && app.dialog.percent);
+    CHECK(win_field(a, ui_form_field_id(FF_HORIZONTAL), "50") == 0);
+    CHECK(win_click(a, ui_dialog_button_id(0)));
+    CHECK(app.dialog.kind == DIALOG_NONE);
+    CHECK(app.img.width == 400 && app.img.height == 250);
+    CHECK(kui_focused(ui) == ui_canvas_id());
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(app.img.width == 800 && app.img.height == 500);
+
+    /* PROPERTIES: 0 and too big refused; an agent may change the size,
+     * and the person is told. */
+    win_chord(a, 'e', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_PROPERTIES);
+    CHECK(win_field(a, ui_form_field_id(FF_WIDTH), "0") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(strcmp(app.dialog.error, "The width and height must be at least 1 pixel.") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_WIDTH), "9000") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(strncmp(app.dialog.error, "That is too big", 15) == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_WIDTH), "-") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(strcmp(app.dialog.error, "Type the width and height as whole numbers.") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_WIDTH), "640") == 0);
+    CHECK(win_act(a, ui_dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 640);
+    CHECK(strstr(app.status, "An agent changed the picture's size") != NULL);
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(app.img.width == 800);
+
+    /* EDIT COLOURS: a hex typed, OK: colour 1; a bad hex changes nothing. */
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_EDIT_COLORS), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(app.dialog.kind == DIALOG_COLORS && app.dialog.which == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_HEX), "#zz0000") == 0);
+    CHECK(app.dialog.rgb == app.color[0]);
+    CHECK(win_field(a, ui_form_field_id(FF_HEX), "#FF8000") == 0);
+    CHECK(app.dialog.rgb == 0xFF8000u);
+    CHECK(strcmp(app.dialog.form[FF_RED], "255") == 0 &&
+          strcmp(app.dialog.form[FF_GREEN], "128") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_RED), "300") == 0);   /* out of range: kept */
+    CHECK(app.dialog.rgb == 0xFF8000u);
+    CHECK(win_click(a, ui_dialog_button_id(0)));
+    CHECK(app.dialog.kind == DIALOG_NONE && app.color[0] == 0xFF8000u);
+    /* The square: a click picks saturation and value. */
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_EDIT_COLORS), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    struct gfx_rect sq;
+    CHECK(kui_rect_of(ui, ui_color_square_id(), &sq));
+    win_click_at(a, sq.x + 1, sq.y + 1, 1);       /* top-left: (nearly) white */
+    if ((app.dialog.rgb & 0xF0F0F0u) != 0xF0F0F0u)
+        printf("paint selftest: the square's corner gave %06x\n", app.dialog.rgb);
+    CHECK((app.dialog.rgb & 0xF0F0F0u) == 0xF0F0F0u);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.dialog.kind == DIALOG_NONE && app.color[0] == 0xFF8000u);
+
+    /* UNSAVED CHANGES: the question is the person's alone. */
+    tools_select_all();
+    tools_delete_selection();
+    paint_scene_poke(a);
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'n', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && app.dialog.purpose == PURPOSE_ASK_SAVE);
+    CHECK(win_act(a, ui_dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE);
+    win_type(a, "c");                       /* C: Cancel */
+    CHECK(app.dialog.kind == DIALOG_NONE && history_modified(&app.hist));
+    /* The window's X: the same question, which stays. */
+    struct kui_msg close = { .size = sizeof close, .msg = MSG_CLOSE,
+                             .source = KUI_SOURCE_PERSON };
+    CHECK(kui_app_deliver(a, &close));
+    win_step(a);
+    CHECK(app.dialog.purpose == PURPOSE_ASK_SAVE && !kui_app_done(a, NULL));
+    win_type(a, "c");
+
+    /* THE FILE CHOOSER, played by the test. Refused: a notice. */
+    app.scene_chooser = true;
+    app.scene_chooser_error = -EIO;
+    win_chord(a, 'n', MOD_LEFT_CTRL);
+    win_type(a, "d");                       /* Don't save: a new picture */
+    CHECK(app.dialog.kind == DIALOG_NONE && !history_modified(&app.hist));
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && app.dialog.purpose == PURPOSE_NOTICE);
+    CHECK(strncmp(app.dialog.text, "The file chooser can't be shown", 31) == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(app.dialog.kind == DIALOG_NONE);
+    /* It failed: a notice; the person cancelled: nothing. */
+    app.scene_chooser_error = 0;
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    CHECK(strncmp(app.scene_log, "choose open", 11) == 0);
+    CHECK(win_chosen(a, -EIO, NULL));
+    CHECK(app.dialog.purpose == PURPOSE_NOTICE &&
+          strncmp(app.dialog.text, "The file chooser failed", 23) == 0);
+    win_key(a, KEY_ENTER, 0);
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    CHECK(win_chosen(a, -ECANCELED, NULL));
+    CHECK(app.dialog.kind == DIALOG_NONE);
+    /* A file that isn't a picture (hostile bytes): a notice, the picture
+     * stays. */
+    static const char junk[] = "BM this is not a bitmap at all";
+    int jh = file_open(TEST_DIR "/junk.bmp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(jh >= 0);
+    CHECK(file_write(jh, junk, sizeof junk - 1) == (long)(sizeof junk - 1));
+    handle_close(jh);
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    int h = file_open(TEST_DIR "/junk.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/junk.bmp"));
+    CHECK(app.dialog.purpose == PURPOSE_NOTICE && app.img.width == 800);
+    win_key(a, KEY_ENTER, 0);
+    /* A good one opens. */
+    CHECK(write_picture(TEST_DIR "/small.bmp", 30, 20, gfx_rgb(0x10, 0x20, 0x30)));
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    h = file_open(TEST_DIR "/small.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/small.bmp"));
+    CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 30 && app.img.height == 20);
+    CHECK(strcmp(kui_app_title(a), "small.bmp - Paint") == 0);
+    /* Save as under a .png name: dropped, said, the file untouched. */
+    win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0 && strstr(app.scene_log, "small.bmp"));
+    h = file_open(TEST_DIR "/out.png", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/out.png"));
+    CHECK(strcmp(app.scene_log, "save finish drop") == 0);
+    CHECK(win_saved(a, -EINVAL));
+    CHECK(app.dialog.purpose == PURPOSE_NOTICE && strstr(app.dialog.text, "BMP pictures only"));
+    win_key(a, KEY_ENTER, 0);
+    /* A good Save as: written, committed, then the picture has its name. */
+    win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    file_delete(TEST_DIR "/out.bmp");
+    h = file_open(TEST_DIR "/out.bmp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/out.bmp"));
+    CHECK(strcmp(app.scene_log, "save finish commit") == 0);
+    CHECK(win_saved(a, 0));
+    CHECK(strcmp(app.path, TEST_DIR "/out.bmp") == 0);
+    CHECK(strcmp(kui_app_title(a), "out.bmp - Paint") == 0);
+    struct gfx_surface back;
+    int bits;
+    uint64_t size;
+    char detail[200];
+    CHECK(picture_load(TEST_DIR "/out.bmp", &back, &bits, &size, detail, sizeof detail) == 0);
+    CHECK(back.width == 30 && back.height == 20);
+    gfx_surface_free(&back);
+    /* A stale answer (another request) is ignored. */
+    h = file_open(TEST_DIR "/small.bmp", FILE_READ);
+    CHECK(h >= 0);
+    struct kui_msg stale = { .size = sizeof stale, .msg = MSG_CHOOSER,
+                             .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_CHOSEN,
+                             .value = h, .last = 99, .text = "/x.bmp", .text_len = 6 };
+    CHECK(kui_app_deliver(a, &stale));
+    CHECK(strcmp(app.path, TEST_DIR "/out.bmp") == 0);
+
+    /* PASTE FROM: the picture comes as a selection (the person's only). */
+    CHECK(win_act(a, ui_menu_title_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_PASTE_FROM), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    h = file_open(TEST_DIR "/small.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/small.bmp"));
+    CHECK(tools_has_selection());
+    tools_commit();
+
+    /* A DROPPED picture opens; a text file is refused. */
+    CHECK(write_picture(TEST_DIR "/dropped.bmp", 12, 34, gfx_rgb(0xFF, 0, 0)));
+    CHECK(win_drop(a, KUI_DROP_ENTER, TEST_DIR "/notes.txt"));
+    CHECK(strstr(app.status, "one picture at a time") != NULL);
+    CHECK(win_drop(a, KUI_DROP_DROP, TEST_DIR "/notes.txt"));
+    CHECK(app.img.width == 30);
+    CHECK(win_drop(a, KUI_DROP_ENTER, TEST_DIR "/dropped.bmp"));
+    CHECK(win_drop(a, KUI_DROP_DROP, TEST_DIR "/dropped.bmp"));
+    if (app.dialog.purpose == PURPOSE_ASK_SAVE)
+        win_type(a, "d");
+    CHECK(app.img.width == 12 && app.img.height == 34);
+
+    /* FULL SCREEN: F11, and any key ends it. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_key(a, KEY_F11, 0);
+    CHECK(app.full_screen);
+    win_key(a, KEY_A, 0);
+    CHECK(!app.full_screen);
+
+    /* Exit (nothing unsaved): done. */
+    win_chord(a, 'q', MOD_LEFT_CTRL);
+    CHECK(kui_app_done(a, NULL));
+    paint_scene_close(a);
+    file_delete(TEST_DIR "/junk.bmp");
+    file_delete(TEST_DIR "/small.bmp");
+    file_delete(TEST_DIR "/out.png");
+    file_delete(TEST_DIR "/out.bmp");
+    file_delete(TEST_DIR "/dropped.bmp");
+    return true;
+}
+
+static bool test_recent_label(void)
+{
+    char out[RECENT_LABEL_MAX];
+    recent_label(out, sizeof out, 1, "/disk/a.bmp");
+    CHECK(strcmp(out, "1  /disk/a.bmp") == 0);
+    char path[300];
+    memset(path, 'x', sizeof path - 1);
+    path[sizeof path - 1] = '\0';
+    memcpy(path + sizeof path - 7, "/e.bmp", 6);
+    recent_label(out, sizeof out, 2, path);
+    CHECK(strlen(out) < sizeof out);
+    CHECK(strncmp(out, "2  \xE2\x80\xA6", 6) == 0);
+    CHECK(strcmp(out + strlen(out) - 6, "/e.bmp") == 0);
+    int64_t v;
+    CHECK(parse_number(" 12 ", &v) && v == 12);
+    CHECK(parse_number("-5", &v) && v == -5);
+    CHECK(!parse_number("", &v) && !parse_number("1 2", &v) && !parse_number("12a", &v));
+    CHECK(!parse_number("99999999999", &v));
+    char error[160];
+    CHECK(!check_size(0, 5, error, sizeof error) && strstr(error, "at least 1"));
+    CHECK(!check_size(PAINT_MAX_SIDE + 1, 5, error, sizeof error) && strstr(error, "too big"));
+    CHECK(check_size(800, 500, error, sizeof error));
+    return true;
+}
+
+/* The window drawn headless, its pixels hashed: the golden pictures
+ * (golden.h). A changed hash is printed with the new number; the picture
+ * is looked at (--golden-out) before the number here changes. */
+static bool test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[PAINT_SCENE_COUNT] = {
+        [PAINT_SCENE_MAIN]       = { "main", 0xfa1e8be1b247c41d },
+        [PAINT_SCENE_MAIN_LIGHT] = { "main-light", 0xd4a5a7ea03042800 },
+        [PAINT_SCENE_MENU]       = { "menu-image", 0xa9c8705066b5c6b1 },
+        [PAINT_SCENE_TEXT_TOOL]  = { "text-tool", 0xac852b8481a826ed },
+        [PAINT_SCENE_RESIZE]     = { "resize", 0xcb6ad379a919b55f },
+        [PAINT_SCENE_PROPERTIES] = { "properties", 0x46240a90605d9c7b },
+        [PAINT_SCENE_COLORS]     = { "colours", 0xa18fe726d9efe7b1 },
+        [PAINT_SCENE_SAVE]       = { "save", 0xdad29cf6f7e2ee52 },
+        [PAINT_SCENE_SAVE_LIGHT] = { "save-light", 0x33e7b24fc8945a30 },
+        [PAINT_SCENE_NARROW]     = { "narrow", 0x1c2964ee9c7848c1 },
+    };
+    bool ok = true;
+    for (int i = 0; i < PAINT_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = paint_scene((enum paint_scene)i, &s);
+        checks++;
+        if (r < 0) {
+            printf("paint selftest: scene %s: %s\n", scenes[i].name, error_name(-r));
+            ok = false;
+            continue;
+        }
+        checks++;
+        if (golden_check("paint", scenes[i].name, &s, scenes[i].expected) < 0)
+            ok = false;
+        gfx_surface_free(&s);
+    }
+    return ok;
+}
+
 int paint_selftest(int argc, char **argv)
 {
     if (argc == 5 && strcmp(argv[2], "save") == 0)
         return save_only(argv[3], argv[4]);
-    bool big = argc >= 3 && strcmp(argv[2], "big") == 0;
+    /* --selftest [big] [--golden-out DIR] */
+    bool big = false;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "big") == 0)
+            big = true;
+        else if (!golden_option(argc, argv, &i)) {
+            printf("paint selftest: unknown argument %s\n", argv[i]);
+            return 2;
+        }
+    }
     dir_create(TEST_DIR);
     struct {
         const char *name;
@@ -954,6 +1553,9 @@ int paint_selftest(int argc, char **argv)
         { "zoom", test_zoom },
         { "files", test_files },
         { "out of memory", test_out_of_memory },
+        { "recent files and numbers", test_recent_label },
+        { "the window", test_window },
+        { "pictures", test_pictures },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++)
