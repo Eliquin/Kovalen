@@ -400,13 +400,13 @@ static void draw_toolbar(struct gfx_surface *s)
                          gfx_rect_make(first.x - w - 10, p.y, w, HEADER_H),
                          tool_names[lc.over_index], GFX_ALIGN_RIGHT, FLAT_TEXT_DIM);
     }
-    gfx_draw_hline(s, p.x + 1, p.y + HEADER_H - 1, p.w - 2, shell_tint(0x18));
+    gfx_draw_hline(s, p.x + 1, p.y + HEADER_H - 1, p.w - 2, shell_line(0x18));
 }
 
 static void draw_pinned(struct gfx_surface *s)
 {
     struct gfx_rect r = pinned_rect();
-    gfx_draw_vline(s, r.x, r.y + 12, r.h - 24, shell_tint(0x18));
+    gfx_draw_vline(s, r.x, r.y + 12, r.h - 24, shell_line(0x18));
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(r.x + 18, r.y + 14, r.w - 36, 24),
                      "Pinned", GFX_ALIGN_LEFT, FLAT_TEXT);
     if (lc.pin_count == 0) {
@@ -439,7 +439,7 @@ static void draw_pinned(struct gfx_surface *s)
 static void draw_stack_icon(struct gfx_surface *s, int32_t x, int32_t y, const struct stack *k)
 {
     gfx_fill_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, shell_tint(0x26));
-    gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_tint(0x40));
+    gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_line(0x40));
     for (int j = 0; j < k->count && j < 4; j++) {
         const struct icon *icon = icon_get(apps[k->apps[j]].icon);
         gfx_blend(s, x + 6 + (j % 2) * 20, y + 6 + (j / 2) * 20, &icon->small,
@@ -533,7 +533,7 @@ static void launcher_draw(struct gfx_surface *s)
         int32_t y = top + (int32_t)((int64_t)(h - bar) * lc.scroll /
                                     (lc.count - visible_rows()));
         gfx_fill_round_rect(s, gfx_rect_make(b.x + b.w - 8, y, 3, bar > 12 ? bar : 12), 1,
-                            shell_tint(0x40));
+                            look.high_contrast ? look.text : shell_tint(0x40));  /* the thumb */
     }
     if (lc.dragging) {
         const struct icon *icon = icon_get(apps[lc.drag_app].icon);

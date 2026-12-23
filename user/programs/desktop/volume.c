@@ -249,7 +249,7 @@ static void draw_row(struct gfx_surface *s, int row)
     struct gfx_rect t = track_rect(row);
     int shown = is_muted ? 0 : (int)v;
     int32_t fill = (int32_t)((int64_t)shown * t.w / 100);
-    gfx_fill_round_rect(s, t, 3, shell_tint(0x30));
+    gfx_fill_round_rect(s, t, 3, shell_track(0x30));
     gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, fill > 6 ? fill : 6, t.h), 3,
                         is_muted ? shell_tint(0x60) : look.accent);
     float kx = (float)(t.x + fill), ky = (float)t.y + 3.0f;
@@ -279,7 +279,7 @@ static void volume_draw(struct gfx_surface *s)
     if (vol.program_count > 0) {
         int32_t line = p.y + ROWS_TOP;
         gfx_fill_rect(s, gfx_rect_make(p.x + PAD, line, p.w - 2 * PAD, 1),
-                      shell_tint(0x28));
+                      shell_line(0x28));
         for (int i = 0; i < vol.program_count; i++) {
             const struct audio_program *a = &vol.programs[i];
             int32_t y = line + 6 + i * ROW_H;

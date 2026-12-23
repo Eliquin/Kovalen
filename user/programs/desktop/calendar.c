@@ -303,7 +303,10 @@ static struct palette colors(void)
         p.ink = FLAT_TEXT;
         p.plain = FLAT_TEXT;
         p.dim = FLAT_TEXT_DIM;
-        p.faded = look.dark ? gfx_rgb(0x70, 0x70, 0x70) : shell_tint(0x60);
+        /* high contrast: other months' days in the disabled green, as Windows'
+         * GrayText (grey on black would read under 7:1) */
+        p.faded = look.high_contrast ? look.disabled
+                : look.dark ? gfx_rgb(0x70, 0x70, 0x70) : shell_tint(0x60);
         p.line = look.field_border;
         p.arrow = FLAT_TEXT_DIM;
     } else {

@@ -720,10 +720,10 @@ static void draw_part_background(struct gfx_surface *s, enum part p)
             gfx_fill_rect(s, r, shell_tint(pressed == p ? 0x3A : 0x26));
         uint32_t shade = look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel;
         if (vertical()) {
-            gfx_draw_hline(s, r.x + 4, r.y, r.w - 8, shell_tint(0x30));
+            gfx_draw_hline(s, r.x + 4, r.y, r.w - 8, shell_line(0x30));
             gfx_draw_hline(s, r.x + 4, r.y - 1, r.w - 8, shade);
         } else {
-            gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, shell_tint(0x30));
+            gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, shell_line(0x30));
             gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, shade);
         }
         return;
@@ -1137,7 +1137,8 @@ static void wl_draw(struct gfx_surface *s)
         struct gfx_rect b = wl_mode_button(m);
         bool current = (m == 2) == wl.icons_only;
         if (current)
-            gfx_fill_round_rect(s, b, 5, look.dark ? gfx_rgba(0, 0, 0, 0x50) : shell_tint(0x14));
+            gfx_fill_round_rect(s, b, 5, look.high_contrast ? look.hover
+                                         : look.dark ? gfx_rgba(0, 0, 0, 0x50) : shell_tint(0x14));
         if (wl.hover_mode == m)
             draw_flat_hover(s, b, 5, false);
         uint32_t c = current ? FLAT_TEXT : FLAT_TEXT_DIM;

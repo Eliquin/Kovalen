@@ -20,6 +20,12 @@
  * background" (the pill under the pointer, a pressed button, a faint
  * line). shell_tint(alpha) is that: white over dark, near-black over
  * light, whatever the theme's text is.
+ *
+ * High contrast (TK9, Settings > Accessibility): the person's kui theme
+ * is "High contrast black" (kui_app_follow picks it, whatever dark or
+ * light says), and the tints become solid: shell_tint a solid hover face
+ * or the text colour, shell_line the white separator, shell_track the
+ * 3:1 grey track - nothing faint, nothing see-through.
  */
 #include "desktop.h"
 #include "kui/kui.h"
@@ -63,6 +69,8 @@ static void fill(const struct kui_theme *t)
     C(window_shadow, WINDOW_SHADOW);
     C(window_shadow_away, WINDOW_SHADOW_AWAY);
     C(toolbar_line, TOOLBAR_LINE);
+    C(disabled, DISABLED);
+    C(hover, HOVER);
 #undef C
     look.ink = look.text | 0xFF000000u;
 }
@@ -85,7 +93,8 @@ static void look_update(kui_app *app, void *state, const struct kui_msg *m, void
 void shell_look_refresh(void)
 {
     const struct system_choices *s = &desktop.choices;
-    look.dark = s->dark != 0;
+    look.dark = s->dark != 0 || s->high_contrast != 0;   /* high contrast: a black ground */
+    look.high_contrast = s->high_contrast != 0;
     if (!look_tried) {
         look_tried = true;
         static const struct kui_app_def def = { .size = sizeof def, .title = "shell look",
@@ -97,7 +106,8 @@ void shell_look_refresh(void)
     }
     if (look_app == NULL) {
         look.dark = true;
-        fill(kui_theme_builtin());
+        /* the person who needs high contrast keeps it even here */
+        fill(look.high_contrast ? kui_theme_builtin_high_contrast() : kui_theme_builtin());
         return;
     }
     struct kui_choices k = {
@@ -105,10 +115,11 @@ void shell_look_refresh(void)
         .text_size = 100, .reduce_motion = s->reduce_motion != 0,
         .focus_always = s->focus_always != 0, .week_start = s->week_start,
         .date_format = s->date_format, .temperature = s->temperature,
+        .high_contrast = look.high_contrast,
     };
     if (kui_app_follow(look_app, &k, kui_system_theme(k.dark)) < 0) {
         look.dark = true;
-        fill(kui_theme_builtin());
+        fill(look.high_contrast ? kui_theme_builtin_high_contrast() : kui_theme_builtin());
         return;
     }
     fill(kui_get_theme(kui_app_ui(look_app)));
@@ -116,5 +127,17 @@ void shell_look_refresh(void)
 
 uint32_t shell_tint(uint32_t alpha)
 {
+    if (look.high_contrast)
+        return (alpha & 0xFFu) < 0x60 ? (look.hover | 0xFF000000u) : look.ink;
     return (look.ink & 0x00FFFFFFu) | ((alpha & 0xFFu) << 24);
+}
+
+uint32_t shell_line(uint32_t alpha)
+{
+    return look.high_contrast ? (look.separator | 0xFF000000u) : shell_tint(alpha);
+}
+
+uint32_t shell_track(uint32_t alpha)
+{
+    return look.high_contrast ? (look.slider_track | 0xFF000000u) : shell_tint(alpha);
 }

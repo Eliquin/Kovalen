@@ -995,6 +995,8 @@ void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
  * one) and accent: the panel, the drop-downs, the title bars. */
 struct shell_look {
     bool     dark;                      /* the theme is a dark one          */
+    bool     high_contrast;             /* TK9: "High contrast black": solid
+                                           faces, no glass, no soft tints    */
     uint32_t text, text_2, text_3;      /* body, secondary, faint text      */
     uint32_t ink;                       /* the text colour, opaque: tints    */
     uint32_t accent, accent_hover, on_accent, link;
@@ -1004,13 +1006,22 @@ struct shell_look {
     uint32_t panel, panel_edge, panel_pill;
     uint32_t title_bar, title_bar_away, window_edge, window_edge_away;
     uint32_t window_shadow, window_shadow_away, toolbar_line;
+    uint32_t disabled, hover;           /* TK9: faded text; a solid hover face */
 };
 extern struct shell_look look;
 /* Read the colours again (at start, and when desktop.choices change). */
 void shell_look_refresh(void);
 /* The text colour at this alpha (0-255): a hover, a faint line - white
- * on a dark theme, dark on a light one. */
+ * on a dark theme, dark on a light one. In high contrast nothing is
+ * see-through: a faint tint (below 0x60) is the solid hover face, a
+ * stronger one (dim text, a mark) the text colour. */
 uint32_t shell_tint(uint32_t alpha);
+/* A faint dividing line at this alpha; in high contrast the theme's
+ * solid separator. */
+uint32_t shell_line(uint32_t alpha);
+/* A track (a slider's, a switch that is off) at this alpha; in high
+ * contrast the theme's slider track (3:1 on black). */
+uint32_t shell_track(uint32_t alpha);
 
 /* ------------------------------------------------------------- ui.c -- */
 

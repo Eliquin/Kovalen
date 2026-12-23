@@ -1010,6 +1010,7 @@ static void follow(struct dialog *d)
         .text_size = s->text_size, .reduce_motion = s->reduce_motion != 0,
         .focus_always = s->focus_always != 0, .week_start = s->week_start,
         .date_format = s->date_format, .temperature = s->temperature,
+        .high_contrast = s->high_contrast != 0,
     };
     (void)kui_app_follow(d->app, &k, kui_system_theme(k.dark));  /* checked choices */
 }

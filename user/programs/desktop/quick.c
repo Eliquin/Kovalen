@@ -281,7 +281,7 @@ static void quick_draw(struct gfx_surface *s)
     struct gfx_rect t = track_rect();
     draw_sun(s, (float)(p.x + PAD + 10), (float)t.y + 3.0f, FLAT_TEXT);
     int32_t fill = (int32_t)((int64_t)(brightness - BRIGHT_MIN) * t.w / (BRIGHT_MAX - BRIGHT_MIN));
-    gfx_fill_round_rect(s, t, 3, shell_tint(0x30));
+    gfx_fill_round_rect(s, t, 3, shell_track(0x30));
     gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, fill > 6 ? fill : 6, t.h), 3, look.accent);
     float kx = (float)(t.x + fill), ky = (float)t.y + 3.0f;
     bool knob_hot = q.hover == T_SLIDER || q.dragging;

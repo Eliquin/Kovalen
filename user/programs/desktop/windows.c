@@ -1121,7 +1121,8 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
     }
     gfx_set_clip(s, saved);
     /* A faint light line along the top, the edge, a line under the bar. */
-    if (look.dark)                      /* (a light bar needs no shine) */
+    if (look.dark && !look.high_contrast)   /* (a light bar needs no shine; high
+                                               contrast has none) */
         gfx_draw_hline(s, f.x + radius, f.y + 1, f.w - 2 * radius,
                        shell_tint(active ? 0x1C : 0x10));
     if (!w->maximized)

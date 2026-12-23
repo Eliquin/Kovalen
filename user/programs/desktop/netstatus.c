@@ -148,7 +148,7 @@ static void draw_lock(struct gfx_surface *s, float cx, float cy, uint32_t color)
 static void draw_wifi_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     const struct net_wifi_status *w = &ns.wifi;
-    uint32_t dim = shell_tint(0x40);
+    uint32_t dim = shell_track(0x40);           /* the bars not lit */
     bool connected = w->state == NET_WIFI_CONNECTED;
     int lit = !connected ? 0 : w->quality >= 75 ? 4 : w->quality >= 50 ? 3
                              : w->quality >= 25 ? 2 : 1;
@@ -419,7 +419,7 @@ static void layout_selected(struct gfx_surface *s, int32_t *y, const struct net_
         if (s != NULL) {
             gfx_fill_round_rect(s, f, 6, shell_tint(0x22));
             gfx_draw_round_rect(s, f, 6, 1, wf.field_focus ? FLAT_ACCENT
-                                                           : shell_tint(0x50));
+                                                           : shell_line(0x50));
             struct gfx_rect t = gfx_rect_make(f.x + 8, f.y, f.w - 16, f.h);
             if (wf.password.length == 0) {
                 gfx_draw_text_in(s, desktop.font, t, "Password", GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
@@ -464,7 +464,7 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
         gfx_draw_text_in(s, desktop.font_small,
                          gfx_rect_make(P.x + 66, *y + 1, sc.x - P.x - 70, 26), w->device,
                          GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
-        gfx_fill_round_rect(s, sw, 10, on ? look.accent : shell_tint(0x30));
+        gfx_fill_round_rect(s, sw, 10, on ? look.accent : shell_track(0x30));
         gfx_fill_circle(s, on ? (float)(sw.x + sw.w - 10) : (float)(sw.x + 10),
                         (float)sw.y + 10.0f, 7.0f, FLAT_TEXT);
         if (can_scan) {
@@ -514,7 +514,7 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
                 draw_flat_hover(s, r, 6, false);
             float mid = (float)r.y + (float)r.h / 2.0f;
             draw_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
-                           shell_tint(0x40));
+                           shell_track(0x40));
             if (b->security != NET_WIFI_SEC_OPEN)
                 draw_lock(s, (float)r.x + 34.0f, mid, FLAT_TEXT_DIM);
             const char *note = is_current(b) ? wifi_state_text(w)
