@@ -6,6 +6,10 @@
  *                       with "Set up", "Not now" and "Don't ask again";
  *                       otherwise exits at once, without a window
  *   keepfiles           from Settings > Storage: the same, with "Cancel"
+ *   keepfiles --selftest [--golden-out DIR]
+ *                       the reference pictures (TK7): every screen drawn
+ *                       headless from made-up facts, hashed (golden.h);
+ *                       nothing is asked of the kernel
  *
  * Kovalen keeps nothing between restarts while the homes are in memory.
  * This window offers the cure: an encrypted space (`homes setup`) in a new
@@ -28,6 +32,8 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "look/look.h"
+#include "golden.h"
+#include "gfx/system.h"             /* gfx_surface_alloc */
 
 #define WINDOW_W    560
 #define WINDOW_H    460
@@ -59,6 +65,7 @@ static struct {
     struct gfx_rect rect[T_COUNT];  /* where each control was drawn         */
     bool shown[T_COUNT];
     uint64_t next_poll;
+    int spinner_lead;               /* the reference pictures: fixed (>= 0) */
 } app;
 
 static const struct gfx_font *font(enum look_font f)
@@ -169,7 +176,7 @@ static void draw_spinner(struct gfx_surface *s, float cx, float cy, float r)
         { 0.0f, -1.0f }, { 0.7071f, -0.7071f }, { 1.0f, 0.0f }, { 0.7071f, 0.7071f },
         { 0.0f, 1.0f }, { -0.7071f, 0.7071f }, { -1.0f, 0.0f }, { -0.7071f, -0.7071f },
     };
-    int lead = (int)(uptime_ms() / 90 % 8);
+    int lead = app.spinner_lead >= 0 ? app.spinner_lead : (int)(uptime_ms() / 90 % 8);
     float dot = r / 4.0f;
     for (int i = 0; i < 8; i++) {
         int behind = (lead - i + 8) % 8;
@@ -362,11 +369,8 @@ static void draw_cant(struct gfx_surface *s)
     buttons(s, ts, labels, st, 1);
 }
 
-static void draw(void)
+static void paint(struct gfx_surface *s)
 {
-    if (app.gone)
-        return;
-    struct gfx_surface *s = wm_window_surface(app.window);
     gfx_fill_rect(s, gfx_surface_rect(s), LOOK_WINDOW);
     memset(app.shown, 0, sizeof app.shown);
     switch (app.screen) {
@@ -378,6 +382,13 @@ static void draw(void)
     case S_FAILED:   draw_failed(s); break;
     case S_CANT:     draw_cant(s); break;
     }
+}
+
+static void draw(void)
+{
+    if (app.gone)
+        return;
+    paint(wm_window_surface(app.window));
     if (wm_window_present(app.window, NULL, 0) == -EPIPE)
         app.gone = true;
 }
@@ -633,13 +644,160 @@ static void on_pointer(const struct input_event *e)
     }
 }
 
+/* ------------------------------------------------- reference pictures -- */
+
+/* Every screen in a fixed state, drawn headless by the code above from
+ * made-up facts (nothing is asked of the kernel) and hashed: the pictures
+ * the window must keep when it moves to kui (TK7). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+#define GOLDEN_KF_ASK       0xebb972bb9bc780abull
+#define GOLDEN_KF_SLIDER    0xa0ca9146b3cd66c9ull
+#define GOLDEN_KF_EXISTING  0x4dff3d2955f9bb29ull
+#define GOLDEN_KF_FINISH    0x7eafd8300fc7f071ull
+#define GOLDEN_KF_PASSWORD  0xc263b68b7fff47eaull
+#define GOLDEN_KF_WORKING   0xf41bf4760273277bull
+#define GOLDEN_KF_KEY       0x24f78f8a86d506b9ull
+#define GOLDEN_KF_DONE      0xd9a367cf181cfd9full
+#define GOLDEN_KF_FAILED    0x8be7340f713136aaull
+#define GOLDEN_KF_CANT      0x1452862a5b239b26ull
+
+/* A 32 GB stick with 28.5 GB free after Kovalen's partitions. */
+static void scene_stick(void)
+{
+    memset(&app, 0, sizeof app);
+    app.spinner_lead = 3;
+    app.info.state = DISK_KEEP_FREE;
+    app.info.flags = DISK_KEEP_ASK;
+    strlcpy(app.info.disk, "usb0", sizeof app.info.disk);
+    app.info.disk_sectors = 32768ull * MIB;
+    app.info.free_start = 1024ull * MIB;
+    app.info.free_sectors = 29184ull * MIB;
+    app.info.min_sectors = 1024ull * MIB;
+    app.size = app.info.free_sectors;
+}
+
+static int scene(int n)
+{
+    scene_stick();
+    switch (n) {
+    case 0:                             /* root's login offers it */
+        app.login = true;
+        go(S_ASK, T_SET_UP);
+        break;
+    case 1:                             /* from Settings, the size chosen */
+        go(S_ASK, T_SLIDER);
+        set_size((int64_t)(12288ull * MIB));
+        app.hover = T_SET_UP;
+        break;
+    case 2:                             /* a partition is there already */
+        app.login = true;
+        app.info.state = DISK_KEEP_EXISTING;
+        strlcpy(app.info.device, "usb0p3", sizeof app.info.device);
+        app.info.existing_sectors = 14848ull * MIB;
+        strlcpy(app.info.existing_what, "exFAT \"DATA\"", sizeof app.info.existing_what);
+        go(S_ASK, T_SET_UP);
+        break;
+    case 3:                             /* a setup cut short */
+        app.info.state = DISK_KEEP_EXISTING;
+        app.info.flags |= DISK_KEEP_UNFINISHED;
+        strlcpy(app.info.device, "usb0p3", sizeof app.info.device);
+        app.info.existing_sectors = 29184ull * MIB;
+        go(S_ASK, T_SET_UP);
+        break;
+    case 4:                             /* the password, a wrong one before */
+        go(S_PASSWORD, T_FIELD);
+        strlcpy(app.password, "secret", sizeof app.password);
+        app.length = 6;
+        snprintf(app.error, sizeof app.error, "That is not root's password.");
+        break;
+    case 5:                             /* the second step */
+        go(S_WORKING, T_NONE);
+        app.status.state = DISK_KEEP_WORKING;
+        app.status.step = 2;
+        strlcpy(app.status.phase, "Copying the files of /home (412 of 1630)",
+                sizeof app.status.phase);
+        break;
+    case 6:
+        go(S_KEY, T_WROTE);
+        strlcpy(app.key, "K7QF-2MXD-9RTA-HB4C-WL8N-3ZEP", sizeof app.key);
+        break;
+    case 7:
+        go(S_DONE, T_CLOSE);
+        strlcpy(app.status.message, "Your files are now kept on usb0p3 (28.5 GB), "
+                "encrypted.", sizeof app.status.message);
+        break;
+    case 8:
+        go(S_FAILED, T_CLOSE);
+        strlcpy(app.status.message, "The stick refused a write at 2.1 GB (I/O error). "
+                "Nothing of Kovalen's own changed.", sizeof app.status.message);
+        break;
+    case 9:                             /* "Don't ask again" was chosen */
+        app.info.state = DISK_KEEP_FREE;
+        app.info.flags = DISK_KEEP_DECLINED;
+        strlcpy(app.info.why, "Root's login doesn't offer to keep your files on this "
+                "stick any more. You can still set it up here.", sizeof app.info.why);
+        go(S_CANT, T_CLOSE);
+        break;
+    default:
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int selftest(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[] = {
+        { "ask", GOLDEN_KF_ASK },         { "slider", GOLDEN_KF_SLIDER },
+        { "existing", GOLDEN_KF_EXISTING }, { "finish", GOLDEN_KF_FINISH },
+        { "password", GOLDEN_KF_PASSWORD }, { "working", GOLDEN_KF_WORKING },
+        { "key", GOLDEN_KF_KEY },         { "done", GOLDEN_KF_DONE },
+        { "failed", GOLDEN_KF_FAILED },   { "cant", GOLDEN_KF_CANT },
+    };
+    int checks = 0, failures = 0;
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, WINDOW_W, WINDOW_H) < 0) {
+        printf("keepfiles selftest: no memory for the pictures\n");
+        return 1;
+    }
+    for (int i = 0; i < (int)(sizeof scenes / sizeof scenes[0]); i++) {
+        checks++;
+        if (scene(i) < 0) {
+            printf("keepfiles selftest: no scene %s\n", scenes[i].name);
+            failures++;
+            continue;
+        }
+        paint(&s);
+        if (golden_check("keepfiles", scenes[i].name, &s, scenes[i].expected) < 0)
+            failures++;
+    }
+    gfx_surface_free(&s);
+    wipe(app.password, sizeof app.password);
+    wipe(app.key, sizeof app.key);
+    if (failures == 0) {
+        printf("keepfiles selftest: all %d checks passed\n", checks);
+        return 0;
+    }
+    printf("keepfiles selftest: %d of %d checks FAILED\n", failures, checks);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ main -- */
 
 int main(int argc, char **argv)
 {
+    app.spinner_lead = -1;
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        for (int i = 2; i < argc; i++)
+            if (!golden_option(argc, argv, &i)) {
+                printf("usage: keepfiles --selftest [--golden-out DIR]\n");
+                return 2;
+            }
+        return selftest();
+    }
     app.login = argc == 2 && strcmp(argv[1], "--login") == 0;
     if (argc > 2 || (argc == 2 && !app.login)) {
-        printf("usage: keepfiles [--login]\n");
+        printf("usage: keepfiles [--login | --selftest [--golden-out DIR]]\n");
         return 2;
     }
     struct account_entry me;
