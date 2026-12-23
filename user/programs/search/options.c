@@ -76,6 +76,7 @@ static struct {
     int     hit_count;
     int32_t px, py;
     int     pressed;                /* the hit pressed, -1 none           */
+    bool    headless;               /* drawing a reference scene (o.s)    */
 } o = { .pressed = -1 };
 
 bool options_is_open(void)
@@ -213,7 +214,7 @@ static int32_t draw_list(struct gfx_surface *s, int32_t y, char list[][SEARCH_PL
 
 static void draw(void)
 {
-    if (o.window == NULL)
+    if (o.window == NULL && !o.headless)
         return;
     struct gfx_surface *s = o.s;
     o.hit_count = 0;
@@ -238,7 +239,8 @@ static void draw(void)
         draw_list(s, y, o.p->skip, o.p->skip_count, PREFS_SKIP_MAX, "Folders to leave out",
                   "Never indexed. Settings, other homes and the index itself never are.",
                   "Nothing besides the built-in places");
-    wm_window_present(o.window, NULL, 0);
+    if (o.window != NULL)
+        wm_window_present(o.window, NULL, 0);
 }
 
 void options_refresh(void)
@@ -544,6 +546,36 @@ void options_open(struct search_prefs *p, struct settings *s, const struct optio
     o.start_in_tray = prefs_start_in_tray();
     field_clear();
     draw();
+}
+
+/* The window drawn headless on `page` (0 General, 1 Folders) into a new
+ * surface `out` (its pixels the caller's to free): main.c's scenes. */
+int options_scene(int page, struct search_prefs *p, const struct options_hooks *hooks,
+                  struct gfx_surface *out)
+{
+    uint32_t *pixels = malloc((size_t)WIN_W * WIN_H * 4);
+    if (pixels == NULL)
+        return -ENOMEM;
+    gfx_surface_init(out, pixels, WIN_W, WIN_H, WIN_W);
+    o.window = NULL;
+    o.s = out;
+    o.w = WIN_W;
+    o.h = WIN_H;
+    o.focused = true;
+    o.p = p;
+    o.settings = NULL;
+    o.hooks = *hooks;
+    o.page = page == 1 ? PAGE_FOLDERS : PAGE_GENERAL;
+    o.pressed = -1;
+    o.message[0] = '\0';
+    o.start_in_tray = false;
+    o.px = o.py = -1;
+    field_clear();
+    o.headless = true;
+    draw();
+    o.headless = false;
+    o.s = NULL;
+    return 0;
 }
 
 void options_close(void)

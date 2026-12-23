@@ -8,6 +8,7 @@
 #include "app.h"
 #include "lib/crc32.h"
 #include "startup.h"
+#include "golden.h"
 
 static int checks, failed;
 
@@ -673,6 +674,31 @@ static void test_format(void)
     CHECK(strlen(t) < 4, "cut: %s", t);
 }
 
+/* The window drawn headless (main.c's scenes), its pixels hashed: the
+ * pictures Search keeps when it moves to kui (TK7). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static void test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[SEARCH_SCENE_COUNT] = {
+        [SEARCH_SCENE_RESULTS] = { "results", 0x590ba8c59d9f0461ull },
+        [SEARCH_SCENE_MENU]    = { "menu", 0x0a34e53439243235ull },
+        [SEARCH_SCENE_EMPTY]   = { "empty", 0x959ecf0dd9a3c9e1ull },
+        [SEARCH_SCENE_OPTIONS] = { "settings", 0x4004a5c20cdf8be2ull },
+        [SEARCH_SCENE_FOLDERS] = { "folders", 0xaa5b44ca0c904be6ull },
+    };
+    for (int i = 0; i < SEARCH_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = search_scene(i, &s);
+        CHECK(r == 0, "scene %s drawn: %d", scenes[i].name, r);
+        if (r < 0)
+            continue;
+        CHECK(golden_check("search", scenes[i].name, &s, scenes[i].expected) == 0,
+              "the picture %s", scenes[i].name);
+        free(s.pixels);
+    }
+}
+
 int search_selftest(void)
 {
     printf("search self-test\n");
@@ -688,6 +714,7 @@ int search_selftest(void)
     test_columns();
     test_tray_and_shortcut();
     test_format();
+    test_pictures();
     printf("  %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }

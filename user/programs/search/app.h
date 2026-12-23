@@ -102,5 +102,15 @@ bool options_is_open(void);
 bool options_event(const struct wm_event *e);
 /* Redraw if open (the status line changes while indexing). */
 void options_refresh(void);
+/* The settings window drawn headless (page 0 General, 1 Folders) into a
+ * new surface whose pixels the caller frees. */
+int  options_scene(int page, struct search_prefs *p, const struct options_hooks *hooks,
+                   struct gfx_surface *out);
+
+/* main.c: the window drawn headless for the reference pictures, into a
+ * new surface whose pixels the caller frees. 0, or -ENOMEM. */
+enum { SEARCH_SCENE_RESULTS, SEARCH_SCENE_MENU, SEARCH_SCENE_EMPTY, SEARCH_SCENE_OPTIONS,
+       SEARCH_SCENE_FOLDERS, SEARCH_SCENE_COUNT };
+int  search_scene(int which, struct gfx_surface *out);
 
 #endif

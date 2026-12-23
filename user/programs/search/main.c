@@ -33,6 +33,7 @@
 #include "clipboard.h"
 #include "fileops/fileops.h"
 #include "gfx/system.h"
+#include "golden.h"
 
 #define TOP_H        46
 #define HEADER_H     26
@@ -100,6 +101,7 @@ static struct {
     char     tray_status[WM_TRAY_LABEL_MAX];
     bool     tray_busy;
 
+    bool     headless;              /* drawing a reference scene (app.s)    */
     struct gfx_surface icon_folder, icon_file, icon_gear;
     uint32_t icon_pixels[3][ICON_SIZE * ICON_SIZE];
 } app;
@@ -458,7 +460,7 @@ static void draw_menu(struct gfx_surface *s)
 
 static void draw(void)
 {
-    if (app.window == NULL)
+    if (app.window == NULL && !app.headless)
         return;
     struct gfx_surface *s = app.s;
     gfx_fill_rect(s, gfx_surface_rect(s), LOOK_WINDOW);
@@ -498,7 +500,8 @@ static void draw(void)
 
     draw_status(s);
     draw_menu(s);
-    wm_window_present(app.window, NULL, 0);
+    if (app.window != NULL)
+        wm_window_present(app.window, NULL, 0);
 }
 
 /* ---------------------------------------------------------- actions -- */
@@ -1283,6 +1286,149 @@ static uint64_t next_timeout(void)
     return (uint64_t)left * 1000;
 }
 
+/* -------------------------------------------------- reference scenes -- */
+
+/* The window drawn headless from a made-up index, for the pictures
+ * Search keeps when it moves to kui (TK7; selftest.c hashes them). The
+ * index's age is two hours by the clock, so the status line reads the
+ * same in every run. */
+#define SCENE_W 900
+#define SCENE_H 520
+
+static const struct scene_file {
+    const char *name;
+    int parent;                     /* index in this table; -1 the root   */
+    uint64_t size;                  /* 0 with dir                          */
+    bool dir;
+} scene_files[] = {
+    { "home", -1, 0, true },                        /* 0 */
+    { "ana", 0, 0, true },                          /* 1 */
+    { "docs", 1, 0, true },                         /* 2 */
+    { "reports", 2, 0, true },                      /* 3 */
+    { "report.txt", 2, 12345, false },
+    { "report-2025.pdf", 3, 2480000, false },
+    { "report-2026.pdf", 3, 3150000, false },
+    { "quarterly report.odt", 3, 88000, false },
+    { "notes.md", 2, 2100, false },
+    { "photos", 1, 0, true },                       /* 9 */
+    { "beach.png", 9, 4200000, false },
+    { "reports from the trip", 9, 0, true },
+    { "music", 1, 0, true },                        /* 12 */
+    { "song.flac", 12, 31000000, false },
+    { "bin", -1, 0, true },                         /* 14 */
+    { "reportk", 14, 182000, false },
+};
+#define SCENE_FILES (sizeof scene_files / sizeof scene_files[0])
+
+static bool scene_index(struct index *ix)
+{
+    index_init(ix);
+    uint32_t ids[SCENE_FILES];
+    uint32_t root = index_add(ix, "", SEARCH_NO_PARENT, 0, 0, true);
+    if (root == SEARCH_NO_PARENT)
+        return false;
+    for (size_t i = 0; i < SCENE_FILES; i++) {
+        const struct scene_file *f = &scene_files[i];
+        uint32_t parent = f->parent < 0 ? root : ids[f->parent];
+        /* fixed dates, a day and some minutes apart */
+        int64_t modified = 1796000000 + (int64_t)i * 86520;
+        ids[i] = index_add(ix, f->name, parent, f->size, modified, f->dir);
+        if (ids[i] == SEARCH_NO_PARENT)
+            return false;
+    }
+    if (!index_finish(ix))
+        return false;
+    ix->built_at = clock_now() - 2 * 3600;
+    return true;
+}
+
+static void scene_query(const char *text)
+{
+    strlcpy(app.text, text, sizeof app.text);
+    app.length = app.cursor = app.anchor = strlen(app.text);
+    text_changed();
+}
+
+static void options_status(char *out, size_t size)
+{
+    index_status(out, size);
+}
+
+static bool options_never_busy(void)
+{
+    return false;
+}
+
+int search_scene(int which, struct gfx_surface *out)
+{
+    memset(out, 0, sizeof *out);
+    memset(&app, 0, sizeof app);
+    app.selected = app.resizing = app.last_click_row = app.last_edge = -1;
+    app.px = app.py = -1;
+    prefs_defaults(&app.prefs);
+    search_state_init(&app.st);
+    int result = -ENOMEM;
+    if (!scene_index(&app.index))
+        goto done;
+    app.have = true;
+    app.cur = &app.index;
+    load_icon(&app.icon_folder, app.icon_pixels[0], "/res/folder.bmp");
+    load_icon(&app.icon_file, app.icon_pixels[1], "/res/file.bmp");
+    load_icon(&app.icon_gear, app.icon_pixels[2], "/res/settings.bmp");
+
+    if (which == SEARCH_SCENE_OPTIONS || which == SEARCH_SCENE_FOLDERS) {
+        prefs_list_add(app.prefs.folders, &app.prefs.folder_count, SEARCH_PLACES_MAX,
+                       "/home/ana");
+        prefs_list_add(app.prefs.skip, &app.prefs.skip_count, PREFS_SKIP_MAX,
+                       "/home/ana/music");
+        static const struct options_hooks hooks = {
+            .status = options_status, .indexing = options_never_busy,
+        };
+        result = options_scene(which == SEARCH_SCENE_FOLDERS ? 1 : 0, &app.prefs, &hooks, out);
+        goto done;
+    }
+
+    uint32_t *pixels = malloc((size_t)SCENE_W * SCENE_H * 4);
+    if (pixels == NULL)
+        goto done;
+    gfx_surface_init(out, pixels, SCENE_W, SCENE_H, SCENE_W);
+    app.s = out;
+    app.w = SCENE_W;
+    app.h = SCENE_H;
+    app.focused = true;
+    app.headless = true;
+    fit_columns();
+    switch (which) {
+    case SEARCH_SCENE_RESULTS:
+        scene_query("report");
+        move_selection(2);                      /* the second row chosen */
+        app.px = 300;                           /* the pointer on the fourth */
+        app.py = list_y() + 3 * ROW_H + 5;
+        break;
+    case SEARCH_SCENE_MENU:
+        scene_query("re");
+        app.selected = 1;
+        menu_show(220, list_y() + 2 * ROW_H);
+        app.menu_hot = 2;
+        break;
+    default:                                    /* SEARCH_SCENE_EMPTY */
+        scene_query("zebra");
+        break;
+    }
+    draw();
+    result = 0;
+done:
+    if (app.have)
+        index_free(&app.index);
+    search_state_free(&app.st);
+    memset(&app, 0, sizeof app);
+    if (result < 0 && out->pixels != NULL) {
+        free(out->pixels);
+        memset(out, 0, sizeof *out);
+    }
+    return result;
+}
+
 /* --------------------------------------------------------------- main -- */
 
 static int usage(void)
@@ -1291,7 +1437,8 @@ static int usage(void)
            "       search --tray     start in the tray (at login)\n"
            "       search --print [--in DIR] [--sort name|size|date|path] WORDS...\n"
            "                         print them (the console's 'search')\n"
-           "       search --selftest check the search rules\n"
+           "       search --selftest [--golden-out DIR]\n"
+           "                         check the search rules (and save the pictures)\n"
            "       search --bench [N] time the index and the searches\n");
     return 2;
 }
@@ -1300,6 +1447,10 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return search_selftest();
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "--golden-out") == 0) {
+        golden_set_output(argv[3]);
+        return search_selftest();
+    }
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return search_save_only(argv[3], argv[4]);
     if (argc >= 2 && strcmp(argv[1], "--bench") == 0)
