@@ -1023,7 +1023,8 @@ static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum
         gfx_fill_circle(s, cx, cy, 11.0f, pressed ? gfx_rgb(0xA0, 0x28, 0x1C)
                                                   : gfx_rgb(0xD8, 0x3B, 0x2B));
     else if (hot)
-        gfx_fill_circle(s, cx, cy, 11.0f, shell_tint(pressed ? 0x3A : 0x22));
+        gfx_fill_circle(s, cx, cy, 11.0f,
+                        shell_state_face(shell_state_of(true, pressed), pressed ? 0x3A : 0x22));
     /* The glyph: a soft white on dark (as before), the theme's text on
      * a light one; white on the red close. */
     uint32_t c = look.dark ? (active || hot ? gfx_rgb(0xEC, 0xEC, 0xEC) : gfx_rgb(0x8A, 0x8A, 0x8A))

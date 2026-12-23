@@ -97,8 +97,9 @@ int  kui_create(const struct kui_config *cfg, kui_ui **out);
 void kui_destroy(kui_ui *ui);
 
 /* The theme to draw with (copied; everything is redrawn). 1.5: while the
- * person's choices (kui_set_choices) have high_contrast on, only a
- * high-contrast theme is taken; any other is ignored. */
+ * person's choices (kui_set_choices) have high_contrast on, kui draws with
+ * High contrast black's colours whatever theme is set (its sizes, fonts and
+ * motion are kept); kui_get_theme gives what is drawn. */
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme);
 const struct kui_theme *kui_get_theme(const kui_ui *ui);
 /* Pixels per 100 points: 100 to 400 (others are clamped). The last frame

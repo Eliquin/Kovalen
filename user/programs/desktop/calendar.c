@@ -292,6 +292,9 @@ struct palette {
     uint32_t plain;         /* days, titles                                */
     uint32_t dim;           /* weekends, initials, secondary text          */
     uint32_t faded;         /* the days of other months                    */
+    uint32_t quiet;         /* week numbers, weekend initials: faded, but
+                               in high contrast white (green there means
+                               "not available", which they are not)      */
     uint32_t line;
     uint32_t arrow;
 };
@@ -307,6 +310,7 @@ static struct palette colors(void)
          * GrayText (grey on black would read under 7:1) */
         p.faded = look.high_contrast ? look.disabled
                 : look.dark ? gfx_rgb(0x70, 0x70, 0x70) : shell_tint(0x60);
+        p.quiet = look.high_contrast ? look.text : p.faded;
         p.line = look.field_border;
         p.arrow = FLAT_TEXT_DIM;
     } else {
@@ -314,6 +318,7 @@ static struct palette colors(void)
         p.plain = TEXT_DARK;
         p.dim = TEXT_GREY;
         p.faded = gfx_rgb(0xAA, 0xAA, 0xAA);
+        p.quiet = p.faded;
         p.line = gfx_rgb(0xD6, 0xE5, 0xF5);
         p.arrow = gfx_rgb(0x3C, 0x5A, 0x80);
     }
@@ -378,7 +383,7 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         struct gfx_rect wh = weeknum_header();
         if (hovered(P_WEEKNUM, 0))
             hover_back(s, wh, false);
-        gfx_draw_text_in(s, desktop.font_small, wh, "Wk", GFX_ALIGN_CENTER, pal->faded);
+        gfx_draw_text_in(s, desktop.font_small, wh, "Wk", GFX_ALIGN_CENTER, pal->quiet);
     }
     for (int i = 0; i < 7; i++) {
         struct gfx_rect r = cell_rect(i);
@@ -387,7 +392,7 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         unsigned weekday = system_column_weekday((unsigned)i, desktop.choices.week_start);
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(r.x, grid_top(), r.w, DAYS_H),
                          initials[weekday - 1], GFX_ALIGN_CENTER,
-                         weekday >= 6 ? pal->faded : pal->dim);
+                         weekday >= 6 ? pal->quiet : pal->dim);
     }
     for (int i = 0; i < GRID_ROWS * 7; i++) {
         int64_t day = first + i;
@@ -402,35 +407,44 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
             snprintf(wk, sizeof wk, "%d", cal_iso_week(thursday, NULL));
             gfx_draw_text_in(s, desktop.font_small,
                              gfx_rect_make(content().x + 8, r.y, WEEKNUM_W, r.h - 4), wk,
-                             GFX_ALIGN_CENTER, pal->faded);
+                             GFX_ALIGN_CENTER, pal->quiet);
         }
         bool this_month = d.month == cp.month;
         bool is_today = day == today_day;
         struct gfx_rect dot = gfx_rect_make(r.x + (r.w - 28) / 2, r.y + 1, 28, 28);
-        if (is_today && flat()) {
+        /* high contrast: today is a cyan ring, a chosen day a cyan face
+         * with black digits - both cyan faces would be alike */
+        bool today_ring = is_today && flat() && look.high_contrast && day != sel_day;
+        if (today_ring) {
+            gfx_draw_circle(s, (float)dot.x + 14.0f, (float)dot.y + 14.0f, 13.0f, 2.0f,
+                            look.accent);
+        } else if (is_today && flat()) {
             gfx_fill_round_rect(s, dot, 14, look.accent);
         } else if (is_today) {
             gfx_fill_round_rect(s, gfx_rect_inset(r, -1), 3, gfx_rgb(0xDC, 0xEB, 0xFC));
             gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 3, 1, gfx_rgb(0x3C, 0x7F, 0xB1));
         } else if (day == sel_day) {
             if (flat())
-                gfx_fill_round_rect(s, dot, 14, shell_tint(0x30));
+                gfx_fill_round_rect(s, dot, 14, shell_state_face(SHELL_SELECTED, 0x30));
             else
                 draw_selection(s, gfx_rect_inset(r, -1));
         } else if (hovered(P_CELL, i)) {
             if (flat())
-                gfx_fill_round_rect(s, dot, 14, shell_tint(0x18));
+                gfx_fill_round_rect(s, dot, 14, shell_state_face(SHELL_HOVER, 0x18));
             else
                 draw_glass_hover(s, gfx_rect_inset(r, -1), false);
         }
         if (day == sel_day && cp.ring) {
             if (flat())
                 gfx_draw_circle(s, (float)dot.x + 14.0f, (float)dot.y + 14.0f, 14.5f, 1.5f,
-                                is_today ? look.on_accent : FLAT_ACCENT);
+                                look.high_contrast ? look.link   /* the yellow focus */
+                                : is_today ? look.on_accent : FLAT_ACCENT);
             else
                 gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 3, 1, gfx_rgb(0x2C, 0x62, 0x8B));
         }
-        uint32_t ink = is_today && flat() ? look.on_accent
+        bool on_cyan = flat() && ((is_today && !today_ring) ||
+                                  (look.high_contrast && day == sel_day));
+        uint32_t ink = on_cyan ? look.on_accent
                      : !this_month ? pal->faded
                      : cal_weekday_of_day(day) >= 6 ? pal->dim : pal->plain;
         char num[4];
@@ -438,7 +452,7 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         gfx_draw_text_in(s, is_today ? desktop.font_bold : desktop.font,
                          gfx_rect_make(r.x, r.y, r.w, r.h - 4), num, GFX_ALIGN_CENTER, ink);
         if (cp.busy[i]) {
-            uint32_t dc = is_today && flat() ? look.on_accent : this_month ? look.accent
+            uint32_t dc = on_cyan ? look.on_accent : this_month ? look.accent
                                                                       : gfx_with_alpha(look.accent, 0x80);
             gfx_fill_circle(s, (float)r.x + (float)r.w / 2.0f, (float)r.y + (float)r.h - 6.0f,
                             2.0f, dc);

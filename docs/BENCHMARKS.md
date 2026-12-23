@@ -137,7 +137,10 @@ and `kuibench` on Kovalen (on the stick; about 30 s), whose KBENCH lines
 a person copies from the Legion for the numbers that matter there. The
 host checks run the host one with `--selftest` (tiny rounds, every result
 measured) and the kernel test `the_toolkit_benchmarks_run_on_kovalen`
-runs `kuibench --selftest`.
+runs `kuibench --selftest`. `build/host/kui_bench res/fonts/fonts.kfp
+--contrast` measures every scene under the person's high contrast (TK9:
+forced colours; on the build machine a frame took 3-15 % longer than
+without it, paint the same, 23 December 2026).
 
 Each result is a time per operation at 100 % and 200 % scale (`_100`,
 `_200`):

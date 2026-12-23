@@ -4132,6 +4132,12 @@ static void contrast_scene(kui_ui *ui)
                 kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i), .checked = i == 1)
                     kui_text(ui, "row", KUI_KEY("label"));
         kui_field(ui, "typed", KUI_KEY("field"));
+        kui_sharebar(ui, KUI_KEY("bar"), .width = KUI_GROW, .height = KUI_FIXED(20)) {
+            kui_share(ui, KUI_KEY_N("s", 0), .share = 1, .color = KUI_ARGB(0xFF3366CCu),
+                      .name = "one");
+            kui_share(ui, KUI_KEY_N("s", 1), .share = 1, .color = KUI_ARGB(0xFFCC8833u),
+                      .name = "two");
+        }
     }
     kui_end(ui);
 }
@@ -4153,13 +4159,38 @@ static void test_high_contrast(const struct kui_theme *dark)
     CHECK(kui_set_choices(ui, &c) == -EINVAL, "a size between: refused");
     c.size = sizeof c;
     CHECK(kui_set_choices(ui, &c) == 0 && kui_get_choices(ui)->high_contrast, "1.5's: on");
-    /* the person's need wins: no other theme while it is on */
+    /* the person's need wins: only High contrast black's colours while it
+     * is on, whatever theme the program sets (review: an app's own
+     * "contrast = high" theme used to replace it) */
+    CHECK(kui_high_contrast(ui) && kui_get_theme(ui)->color[KUI_C_WINDOW] ==
+                                       hc->color[KUI_C_WINDOW],
+          "drawn in high contrast as soon as the person turns it on");
+    struct kui_theme big = *dark;
+    big.size[0] = (uint16_t)(dark->size[0] + 3);
+    kui_set_theme(ui, &big);
+    CHECK(kui_high_contrast(ui) &&
+          memcmp(kui_get_theme(ui)->color, hc->color, sizeof hc->color) == 0 &&
+          kui_get_theme(ui)->size[0] == big.size[0],
+          "another theme: its sizes, High contrast black's colours");
+    struct kui_theme mine = *hc;
+    mine.color[KUI_C_ACCENT] = 0xFF00FF00u;
+    mine.color[KUI_C_WINDOW] = 0xFF202020u;
+    kui_set_theme(ui, &mine);
+    CHECK(memcmp(kui_get_theme(ui)->color, hc->color, sizeof hc->color) == 0,
+          "an app's own high-contrast theme doesn't replace High contrast black");
+    c.high_contrast = false;
+    CHECK(kui_set_choices(ui, &c) == 0 &&
+          kui_get_theme(ui)->color[KUI_C_ACCENT] == 0xFF00FF00u,
+          "turned off: the program's own theme is back");
+    char line[256];
+    kui_begin(ui, 40, 20);
+    kui_end(ui);
+    kui_meaning(ui, line, sizeof line);
+    CHECK(kui_high_contrast(ui) && strstr(line, "contrast=") == NULL,
+          "an app's own contrast theme: the meaning line says nothing (not the person's)");
     kui_set_theme(ui, dark);
-    CHECK(!kui_high_contrast(ui), "not yet drawn in high contrast (nothing set the theme)");
-    kui_set_theme(ui, hc);
-    CHECK(kui_high_contrast(ui), "high contrast taken");
-    kui_set_theme(ui, dark);
-    CHECK(kui_high_contrast(ui), "another theme refused while the person has it on");
+    c.high_contrast = true;
+    CHECK(kui_set_choices(ui, &c) == 0 && kui_high_contrast(ui), "on again");
 
     /* forced colours */
     contrast_scene(ui);
@@ -4196,6 +4227,17 @@ static void test_high_contrast(const struct kui_theme *dark)
         kui__visual(ui, label, &v);
         CHECK(v.color == hc->color[KUI_C_DISABLED], "disabled: green text (%08x)", v.color);
     }
+    /* the grounds kept in a pass are the ones worked out alone */
+    uint32_t alone[512];
+    uint32_t count = ui->node_count < 512 ? ui->node_count : 512;
+    for (uint32_t i = 1; i < count; i++)
+        alone[i] = kui__ground(ui, (int32_t)i);
+    kui__ground_pass(ui);
+    bool same = true;
+    for (uint32_t i = count; i-- > 1;)  /* children first: no order is assumed */
+        same &= kui__ground(ui, (int32_t)i) == alone[i];
+    kui__ground_pass_end(ui);
+    CHECK(same && count > 20, "kept grounds agree (%u elements)", count);
     /* swatches are content */
     bool well = false;
     for (uint32_t i = 0; i < ui->node_count; i++)
@@ -4204,6 +4246,12 @@ static void test_high_contrast(const struct kui_theme *dark)
             well |= v.background == 0xFFFF0000u || v.background == 0xFF00FF00u;
         }
     CHECK(well, "a swatch keeps its colour");
+    /* a share's colour is its legend (review: Disks' partitions all grey) */
+    kui_id bar = kui_child_id(col, kui_key("bar"));
+    kui__visual(ui, node_of(ui, kui_child_id(bar, kui_key_n("s", 0))), &v);
+    CHECK(v.color == 0xFF3366CCu, "a share keeps its colour (%08x)", v.color);
+    kui__visual(ui, node_of(ui, kui_child_id(bar, kui_key_n("s", 1))), &v);
+    CHECK(v.color == 0xFFCC8833u, "and the next its own (%08x)", v.color);
     /* text on the chosen row: black on the cyan */
     kui_id list = kui_child_id(col, kui_key("list"));
     int32_t row_label = node_of(ui, kui_child_id(kui_child_id(list, kui_key_n("i", 1)),
@@ -4239,6 +4287,19 @@ static void test_high_contrast(const struct kui_theme *dark)
         for (int32_t dy = 1; dy <= 5 && fr.y - dy >= 0; dy++)
             ringed |= (cv.pixels[(fr.y - dy) * 400 + x] & 0xFFFFFFu) == ring;
     CHECK(ringed, "the focus ring round the text box");
+    /* the caret on the cyan selection is black (review: white at 1.3:1) */
+    key(ui, KUI_KEY_END, 0);
+    key(ui, KUI_KEY_HOME, KUI_MOD_SHIFT);   /* chosen, the caret at its start */
+    ui->caret_off = false;
+    kui_paint(ui, &cv.s, true);
+    int32_t box = node_of(ui, field);
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (ui->nodes[i].owner == f && ui->nodes[i].kind == KUI_EDITOR)
+            box = (int32_t)i;
+    struct gfx_rect br = ui->nodes[box].r;
+    uint32_t mid = cv.pixels[(br.y + br.h / 2) * 400 + br.x] & 0xFFFFFFu;
+    CHECK(mid == (hc->color[KUI_C_ON_ACCENT] & 0xFFFFFFu),
+          "the caret over the selection: black (%06x)", mid);
     char meaning[4096];
     kui_meaning(ui, meaning, sizeof meaning);
     CHECK(strstr(meaning, " contrast=high\n") != NULL, "the meaning tree says contrast=high");

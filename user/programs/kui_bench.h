@@ -208,10 +208,24 @@ static void kui_bench_custom_view(kui_ui *ui)
 
 /* ----------------------------------------------------------- the runs -- */
 
+/* TK9: measure under the person's high contrast (forced colours: every
+ * text and mark finds the ground it sits on); the host bench's
+ * --contrast. Off: the results as before. */
+static bool kui_bench_contrast;
+
 static bool kui_bench_scene(struct kui_bench_ctx *c, uint32_t scale, int32_t w, int32_t h)
 {
     if (kui_create(NULL, &c->ui) != 0)
         return false;
+    if (kui_bench_contrast) {
+        struct kui_choices k = *kui_get_choices(NULL);
+        k.high_contrast = true;
+        if (kui_set_choices(c->ui, &k) != 0) {
+            kui_destroy(c->ui);
+            c->ui = NULL;
+            return false;
+        }
+    }
     kui_set_scale(c->ui, scale);
     c->scale = scale;
     c->width = w * (int32_t)scale / 100;

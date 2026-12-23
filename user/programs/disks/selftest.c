@@ -610,6 +610,9 @@ static void test_ext4(void)
 #define GOLDEN_DISKS_LAYOUT     0x8e488a0493ec336dull
 #define GOLDEN_DISKS_LAYOUT_LIGHT 0x8602a1f33a2154abull
 #define GOLDEN_DISKS_LAYOUT_150   0x0ccc98b2af201430ull
+/* TK9: High contrast black; the partitions keep their colours (a share's
+ * colour is its legend), the tool bar's Delete its danger colour */
+#define GOLDEN_DISKS_LAYOUT_CONTRAST 0x9e0ddb6af210ba4aull
 
 /* The person's choices the pictures are drawn with (K481); NULL: the
  * defaults. The window is 980 x 640 points at their scale. */
@@ -656,6 +659,10 @@ static void test_pictures(void)
     big.scale = 150;
     shown_choices = &big;
     picture("layout-150", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT_150);
+    struct kui_choices contrast = *kui_get_choices(NULL);
+    contrast.high_contrast = true;
+    shown_choices = &contrast;
+    picture("layout-contrast", disks, 2, &layout, 0, GOLDEN_DISKS_LAYOUT_CONTRAST);
     shown_choices = NULL;
 }
 

@@ -76,6 +76,9 @@ struct kui_node {
     struct gfx_rect r;                  /* where it is                        */
     struct gfx_rect clip;               /* what its ancestors let it show     */
     struct gfx_rect vis;                /* r within clip                      */
+    /* 1.5: what its children are drawn on (kui__ground), kept for one pass
+     * (diff, paint) while ground_stamp is the ui's */
+    uint32_t ground_in, ground_stamp;
 };
 
 /* A text control's editing state (edit.c), kept by id like a scroll
@@ -132,7 +135,14 @@ struct kui_table {
 };
 
 struct kui_ui {
-    struct kui_theme theme;
+    struct kui_theme theme;             /* what is drawn (kui_get_theme)      */
+    /* 1.5: the grounds kept during one pass over the tree (kui__ground_pass):
+     * 0 outside a pass, when nothing is kept */
+    uint32_t ground_stamp, ground_next;
+    struct kui_theme given;             /* 1.5: what the program last set;
+                                           theme is it, with High contrast
+                                           black's colours while the person
+                                           has high contrast on (drawn_theme) */
     uint32_t scale;                     /* percent                            */
     uint32_t max_elements, text_bytes;
 
@@ -297,6 +307,13 @@ bool kui__checkable(uint8_t kind);       /* .checked means something       */
  * control's. */
 uint32_t kui__state(const struct kui_ui *ui, int32_t i);
 void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v);
+/* 1.5: a pass over the tree in which nothing's state or look changes (the
+ * diff, a paint): what each element is drawn on is worked out once in it,
+ * not once per text inside it. end after the pass. */
+void kui__ground_pass(struct kui_ui *ui);
+void kui__ground_pass_end(struct kui_ui *ui);
+/* The same without the forced colours: for its font and radius only. */
+void kui__visual_shape(const struct kui_ui *ui, int32_t i, struct kui_visual *v);
 /* 1.5 forced colours (style.c): is the theme a high-contrast one; what
  * node i is drawn on (opaque); `ink`, or the theme's text or on-accent
  * colour if it contrasts less than tenths / 10 : 1 with `ground`. */
@@ -455,15 +472,37 @@ enum {
     /* 1.1 (K532): after the part-only ones, so no property's number (a
      * bit of kui_cat_element.props) moves */
     KUI__P_CURSOR,
+    /* 1.5 (TK9): past 1.0's 64-bit mask (kui_cat_element.props); kui's own
+     * sets are two words (kui__props) */
+    KUI__P_CONTENT_COLORS,
     KUI__P_TOTAL
 };
+/* A bit of the first 64 properties' mask (1.0's kui_cat_element.props). */
 #define KUI__BIT(p) (1ull << (p))
-/* Every property's bit (valid for 1 to 64 properties: no shift by 64). */
-#define KUI__ALL_PROPS (~0ull >> (64 - KUI__P_TOTAL))
-/* Property sets are 64-bit masks, and all 64 are used now: the next
- * property needs wider masks inside kui. Programs read an element's
- * properties with kui_catalog_has, which doesn't depend on the mask. */
-_Static_assert(KUI__P_TOTAL <= 64, "kui property masks are 64 bits");
+/* Every one of the first 64 properties. */
+#define KUI__ALL_PROPS (~0ull)
+_Static_assert(KUI__P_CONTENT_COLORS == 64, "1.0's 64 properties come first");
+_Static_assert(KUI__P_TOTAL <= 128, "kui property sets are two 64-bit words");
+
+/* A set of properties: lo the first 64 (as kui_cat_element.props), hi the
+ * later ones (property 64 + i is hi's bit i). */
+struct kui__props {
+    uint64_t lo, hi;
+};
+static inline bool kui__props_has(struct kui__props s, uint32_t p)
+{
+    return p < 64 ? ((s.lo >> p) & 1) != 0 : p < KUI__P_TOTAL && ((s.hi >> (p - 64)) & 1) != 0;
+}
+static inline void kui__props_add(struct kui__props *s, uint32_t p)
+{
+    if (p < 64)
+        s->lo |= KUI__BIT(p);
+    else if (p < KUI__P_TOTAL)
+        s->hi |= KUI__BIT(p - 64);
+}
+struct kui_cat_element;
+/* Every property element e takes (catalog.c; kui_catalog_has reads it). */
+struct kui__props kui__element_props(const struct kui_cat_element *e);
 /* The colour tokens infobar's status may name, in its words' order. */
 extern const uint8_t kui__status_tokens[4];
 /* Word number `index` of a space-separated list (NULL if there are fewer),

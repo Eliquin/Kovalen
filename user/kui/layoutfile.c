@@ -52,8 +52,8 @@ struct lnode {
     uint8_t  depth;                     /* the view's (or template's) root: 0 */
     uint32_t at;                        /* byte offset in the file            */
     uint32_t end;                       /* view: one past its subtree         */
-    uint64_t given;                     /* properties the file wrote          */
-    uint64_t bound;                     /* ... as "{name}"                    */
+    struct kui__props given;            /* properties the file wrote          */
+    struct kui__props bound;            /* ... as "{name}"                    */
     struct kui_props p;                 /* the values (no strings in it)      */
     uint32_t str[KUI__P_TOTAL];         /* pool offset + 1 of a string value
                                            or a binding's name; 0: none      */
@@ -260,6 +260,7 @@ static int64_t num_get(const struct lnode *n, uint32_t prop)
     case KUI__P_TRACK:       return (p->flags & KUI_TRACK) != 0;
     case KUI__P_PERSON_ONLY: return (p->flags & KUI_PERSON_ONLY) != 0;
     case KUI__P_CURSOR:      return p->cursor;
+    case KUI__P_CONTENT_COLORS: return (p->flags & KUI_CONTENT_COLORS) != 0;
     case KUI__P_SHARE:       return p->share > (uint64_t)INT64_MAX ? INT64_MAX
                                                                    : (int64_t)p->share;
     case KUI__P_SOURCE:      /* the words: none label detail (text is text=) */
@@ -321,6 +322,7 @@ static void num_set(struct lnode *n, uint32_t prop, int64_t v)
     case KUI__P_TRACK:       flag(p, KUI_TRACK, v); break;
     case KUI__P_PERSON_ONLY: flag(p, KUI_PERSON_ONLY, v); break;
     case KUI__P_CURSOR:      p->cursor = (uint8_t)v; break;
+    case KUI__P_CONTENT_COLORS: flag(p, KUI_CONTENT_COLORS, v); break;
     case KUI__P_SHARE:       p->share = v < 0 ? 0 : (uint64_t)v; break;
     case KUI__P_SOURCE:      n->source = v == 2 ? KUI_SRC_DETAIL : (uint8_t)v; break;
     case KUI__P_PART:        n->part = (uint8_t)v; break;
@@ -665,16 +667,16 @@ static bool take_value(struct loader *ld, struct lnode *n, const struct kui_cat_
                        uint32_t prop, uint32_t value, uint32_t at)
 {
     const struct kui_cat_prop *cp = &kui_catalog_props(NULL)[prop];
-    if (n->given & KUI__BIT(prop)) {
+    if (kui__props_has(n->given, prop)) {
         refuse(ld, at, -EINVAL, "<%s>: \"%s\" given twice", e->name, cp->name);
         return false;
     }
-    n->given |= KUI__BIT(prop);
+    kui__props_add(&n->given, prop);
     uint32_t name = UINT32_MAX, literal = value;
     if ((cp->flags & KUI_CAT_BINDABLE) && !binding_of(ld, value, at, &name, &literal))
         return false;
     if (name != UINT32_MAX) {
-        n->bound |= KUI__BIT(prop);
+        kui__props_add(&n->bound, prop);
         n->str[prop] = name + 1;
         ld->l->has_bindings = true;
         return true;
@@ -714,6 +716,13 @@ static int32_t prop_by_name(const char *name)
 #define PART_ONLY (KUI__BIT(KUI__P_SOURCE) | KUI__BIT(KUI__P_PART) | KUI__BIT(KUI__P_BIND) |      \
                    KUI__BIT(KUI__P_FILL) | KUI__BIT(KUI__P_SHOW))
 
+/* What a part of element e's kind may have. None of the later properties:
+ * content-colors is the control's (high contrast asks the part's owner). */
+static struct kui__props part_props(const struct kui_cat_element *e)
+{
+    return (struct kui__props){ .lo = (e->props & PART_PROPS) | PART_ONLY, .hi = 0 };
+}
+
 /* An element (view or part) from XML node xi: its attributes and text. */
 static bool take_element(struct loader *ld, uint32_t xi, struct lnode *n, bool part)
 {
@@ -733,20 +742,20 @@ static bool take_element(struct loader *ld, uint32_t xi, struct lnode *n, bool p
     n->anchor_slot = -1;
     n->own_slot = -1;
     n->template_index = -1;
-    uint64_t allowed;
+    struct kui__props allowed;
     if (part) {
         if (!(e->flags & KUI_CAT_IS_PART)) {
             refuse(ld, xn->at, -EINVAL, "<%s> can't be a template's part", e->name);
             return false;
         }
-        allowed = (e->props & PART_PROPS) | PART_ONLY;
+        allowed = part_props(e);
     } else {
         if (!(e->flags & KUI_CAT_IN_FILES)) {
             refuse(ld, xn->at, -EINVAL,
                    "<%s> needs the program's data: put a <slot> where it goes", e->name);
             return false;
         }
-        allowed = e->props;
+        allowed = kui__element_props(e);
         for (uint32_t c = 1; c < C_COUNT; c++)
             if (strcmp(comp_names[c], e->name) == 0)
                 n->comp = (uint8_t)c;
@@ -754,7 +763,7 @@ static bool take_element(struct loader *ld, uint32_t xi, struct lnode *n, bool p
     for (uint32_t k = 0; k < xn->attr_count; k++) {
         const struct kui__xml_attr *a = &ld->x->attrs[xn->attr_first + k];
         int32_t prop = prop_by_name(xstr(ld, a->name));
-        if (prop < 0 || !(allowed & KUI__BIT(prop))) {
+        if (prop < 0 || !kui__props_has(allowed, (uint32_t)prop)) {
             refuse(ld, a->at, -EINVAL, "<%s> has no property \"%.40s\"", e->name,
                    xstr(ld, a->name));
             return false;
@@ -771,16 +780,16 @@ static bool take_element(struct loader *ld, uint32_t xi, struct lnode *n, bool p
         if (!take_value(ld, n, e, KUI__P_TEXT, text, xn->at))
             return false;
     }
-    if (part && (n->bound & KUI__BIT(KUI__P_TEXT))) {
+    if (part && kui__props_has(n->bound, KUI__P_TEXT)) {
         refuse(ld, xn->at, -EINVAL, "a template's text can't be bound (source=\"label\" shows "
                "the control's)");
         return false;
     }
-    if (part && n->bound != 0) {
+    if (part && (n->bound.lo | n->bound.hi) != 0) {
         refuse(ld, xn->at, -EINVAL, "a template's parts take no bindings");
         return false;
     }
-    if (part && (n->given & KUI__BIT(KUI__P_TEXT)) && n->source != KUI_SRC_NONE) {
+    if (part && kui__props_has(n->given, KUI__P_TEXT) && n->source != KUI_SRC_NONE) {
         refuse(ld, xn->at, -EINVAL, "<%s>: text and source given together", e->name);
         return false;
     }
@@ -1521,7 +1530,7 @@ static void put_value(struct out *o, const struct lnode *n, const struct kui_cat
                       uint32_t prop, const char *const *strs)
 {
     const struct kui_cat_prop *cp = &kui_catalog_props(NULL)[prop];
-    if (n->bound & KUI__BIT(prop)) {
+    if (kui__props_has(n->bound, prop)) {
         put(o, "{", 1);
         puts_(o, strs[prop]);
         put(o, "}", 1);
@@ -1641,17 +1650,18 @@ static bool put_open(struct out *o, const struct lnode *n, const char *const *st
                      uint32_t depth)
 {
     const struct kui_cat_element *e = &kui_catalog(NULL)[n->elem];
-    uint64_t mask = part ? (e->props & PART_PROPS) | PART_ONLY : e->props;
+    struct kui__props mask = part ? part_props(e) : kui__element_props(e);
     indent(o, depth);
     put(o, "<", 1);
     puts_(o, e->name);
     bool text_as_content = setter_count == 0 && !children && e->content == KUI_CAT_LABEL &&
-                           ((n->bound & KUI__BIT(KUI__P_TEXT)) ||
+                           (kui__props_has(n->bound, KUI__P_TEXT) ||
                             (strs[KUI__P_TEXT] != NULL && content_form(strs[KUI__P_TEXT])));
     for (uint32_t prop = 0; prop < KUI__P_TOTAL; prop++) {
-        if (!(mask & KUI__BIT(prop)) || (prop == KUI__P_TEXT && text_as_content))
+        if (!kui__props_has(mask, prop) || (prop == KUI__P_TEXT && text_as_content))
             continue;
-        if (!(n->given & KUI__BIT(prop)) && !(n->bound & KUI__BIT(prop)) && !has_value(n, prop))
+        if (!kui__props_has(n->given, prop) && !kui__props_has(n->bound, prop) &&
+            !has_value(n, prop))
             continue;
         put(o, " ", 1);
         puts_(o, kui_catalog_props(NULL)[prop].name);
@@ -1661,7 +1671,7 @@ static bool put_open(struct out *o, const struct lnode *n, const char *const *st
     }
     if (text_as_content) {
         put(o, ">", 1);
-        if (n->bound & KUI__BIT(KUI__P_TEXT)) {    /* {name} as the content */
+        if (kui__props_has(n->bound, KUI__P_TEXT)) {   /* {name} as the content */
             put(o, "{", 1);
             puts_(o, strs[KUI__P_TEXT]);
             put(o, "}", 1);
@@ -1967,8 +1977,9 @@ static void props_for(struct viewer *v, const struct lnode *given, struct lnode 
     p->placeholder = strs[KUI__P_PLACEHOLDER];
     p->detail = strs[KUI__P_DETAIL];
     p->tooltip = strs[KUI__P_TOOLTIP];
-    for (uint64_t bits = n->bound; bits != 0; bits &= bits - 1) {
-        uint32_t prop = (uint32_t)__builtin_ctzll(bits);
+    for (uint32_t prop = 0; prop < KUI__P_TOTAL; prop++) {
+        if (!kui__props_has(n->bound, prop))
+            continue;
         const struct kui_cat_prop *cp = &kui_catalog_props(NULL)[prop];
         if (cp->type != KUI_CAT_TEXT) {
             bound_number(v, n, prop);
@@ -2055,7 +2066,7 @@ static enum close_kind place(kui_ui *ui, const struct kui_cat_element *e, struct
     case C_MENUBAR:
     case C_TOOLBAR:
     case C_STATUSBAR: {
-        bool gap = (n->given & KUI__BIT(KUI__P_GAP)) != 0;
+        bool gap = kui__props_has(n->given, KUI__P_GAP);
         struct kui_props q = { .size = sizeof q, .key = p->key, .width = KUI_GROW,
                                .align_y = KUI_CENTER, .gap = p->gap };
         if (n->comp == C_MENUBAR) {
@@ -2077,11 +2088,11 @@ static enum close_kind place(kui_ui *ui, const struct kui_cat_element *e, struct
         return CLOSE_KUI;
     }
     case C_TAB_PAGE:
-        if (!(n->given & KUI__BIT(KUI__P_WIDTH)))
+        if (!kui__props_has(n->given, KUI__P_WIDTH))
             p->width = KUI_GROW;
-        if (!(n->given & KUI__BIT(KUI__P_HEIGHT)))
+        if (!kui__props_has(n->given, KUI__P_HEIGHT))
             p->height = KUI_GROW;
-        if (!(n->given & KUI__BIT(KUI__P_PAD)))
+        if (!kui__props_has(n->given, KUI__P_PAD))
             p->pad = KUI_EDGES(12);
         p->radius = 6;
         p->background = KUI_TOKEN(KUI_C_CARD);
@@ -2285,15 +2296,15 @@ int kui_element(kui_ui *ui, const char *element, const struct kui_attr *attrs, u
                      e->name);
             return -EINVAL;
         }
-        if (prop < 0 || !(e->props & KUI__BIT(prop))) {
+        if (prop < 0 || !kui_catalog_has(e, (uint32_t)prop)) {
             snprintf(why, why_size, "<%s> has no property \"%.40s\"", e->name, name);
             return -EINVAL;
         }
-        if (n.given & KUI__BIT(prop)) {
+        if (kui__props_has(n.given, (uint32_t)prop)) {
             snprintf(why, why_size, "<%s>: \"%s\" given twice", e->name, name);
             return -EINVAL;
         }
-        n.given |= KUI__BIT(prop);
+        kui__props_add(&n.given, (uint32_t)prop);
         if (strlen(value) >= KUI_LAYOUT_VALUE_MAX) {
             snprintf(why, why_size, "<%s> %s: at most %u bytes", e->name, name,
                      (unsigned)KUI_LAYOUT_VALUE_MAX - 1);
@@ -2458,7 +2469,7 @@ int kui_inspect(const kui_ui *ui, kui_id id, char **out, size_t *length)
         ln.open = n->p.checked;
         const struct kui_cat_prop *props = kui_catalog_props(NULL);
         for (uint32_t k = 0; k < KUI__P_TOTAL; k++) {
-            if (!(e->props & KUI__BIT(k)))
+            if (!kui_catalog_has(e, k))
                 continue;
             uint8_t type = props[k].type;
             if (type == KUI_CAT_NAME)

@@ -78,7 +78,8 @@ void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
 /* The faint white pill under the pointer on the panel and in flyouts. */
 void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed)
 {
-    gfx_fill_round_rect(s, r, radius, shell_tint(pressed ? 0x3A : 0x26));
+    gfx_fill_round_rect(s, r, radius,
+                        shell_state_face(shell_state_of(true, pressed), pressed ? 0x3A : 0x26));
 }
 
 void draw_selection(struct gfx_surface *s, struct gfx_rect r)

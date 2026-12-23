@@ -717,8 +717,11 @@ static void draw_part_background(struct gfx_surface *s, enum part p)
         if (vertical())
             r = gfx_rect_make(full_rect().x, r.y, full_rect().w, r.h);  /* edge to edge */
         if (hover == p)
-            gfx_fill_rect(s, r, shell_tint(pressed == p ? 0x3A : 0x26));
-        uint32_t shade = look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel;
+            gfx_fill_rect(s, r, shell_state_face(shell_state_of(true, pressed == p),
+                                                 pressed == p ? 0x3A : 0x26));
+        /* the groove's dark half; high contrast has only the solid line */
+        uint32_t shade = look.high_contrast ? look.panel
+                       : look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel;
         if (vertical()) {
             gfx_draw_hline(s, r.x + 4, r.y, r.w - 8, shell_line(0x30));
             gfx_draw_hline(s, r.x + 4, r.y - 1, r.w - 8, shade);
@@ -1136,11 +1139,14 @@ static void wl_draw(struct gfx_surface *s)
     for (int m = 1; m <= 2; m++) {
         struct gfx_rect b = wl_mode_button(m);
         bool current = (m == 2) == wl.icons_only;
-        if (current)
-            gfx_fill_round_rect(s, b, 5, look.high_contrast ? look.hover
-                                         : look.dark ? gfx_rgba(0, 0, 0, 0x50) : shell_tint(0x14));
+        /* high contrast: the mode that is on has a white edge, the one
+         * under the pointer the hover face (both a face would be alike) */
+        if (current && !look.high_contrast)
+            gfx_fill_round_rect(s, b, 5, look.dark ? gfx_rgba(0, 0, 0, 0x50) : shell_tint(0x14));
         if (wl.hover_mode == m)
             draw_flat_hover(s, b, 5, false);
+        if (current && look.high_contrast)
+            gfx_draw_round_rect(s, b, 5, 2, look.text);
         uint32_t c = current ? FLAT_TEXT : FLAT_TEXT_DIM;
         int32_t cx = b.x + b.w / 2, cy = b.y + b.h / 2;
         if (m == 1) {

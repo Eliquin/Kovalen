@@ -26,7 +26,7 @@
 const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node *n)
 {
     struct kui_visual v;
-    kui__visual(ui, (int32_t)(n - ui->nodes), &v);
+    kui__visual_shape(ui, (int32_t)(n - ui->nodes), &v);   /* the font only */
     enum kui_font_token t = v.font != 0 && v.font <= KUI_FONT_COUNT
                           ? (enum kui_font_token)(v.font - 1) : KUI_F_BODY;
     const struct kui_font_spec *spec = &ui->theme.font[t];
@@ -822,6 +822,8 @@ void kui__paint_area(struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect a
     area = gfx_rect_intersect(area, gfx_rect_make(0, 0, s->width, s->height));
     if (gfx_rect_empty(area) || ui->node_count == 0)
         return;
+    kui__ground_pass(ui);               /* painting changes no state */
     paint_node(ui, s, 0, area);
+    kui__ground_pass_end(ui);
     gfx_reset_clip(s);
 }

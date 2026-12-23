@@ -1009,10 +1009,13 @@ reserved byte), and kui takes it as `kui_choices.high_contrast`, a new
 field at the struct's end: 1.0's 36-byte struct is still taken, as
 "off". While it is on:
 
-- **It wins.** `kui_app_follow` uses the high-contrast theme whatever
-  the dark or light choice, the accent and the app's own theme, and
-  `kui_set_theme` keeps it (a theme that is not a high-contrast one is
-  ignored until it goes off); text size and reduced motion still apply.
+- **It wins.** kui draws with High contrast black's colours whatever
+  the dark or light choice, the accent and the app's own theme say:
+  `kui_set_choices` switches them in at once, and any theme set while it
+  is on (`kui_set_theme`, even an app's own one that says `contrast =
+  high`) keeps only its sizes, fonts and motion; when it goes off the
+  program's last theme is back. `kui_get_theme` gives what is drawn.
+  Text size and reduced motion still apply.
 - **Forced colours.** An app's literal colours (`KUI_ARGB`, in props,
   classes, templates' part setters) give way to the role's token: text
   to `TEXT`, an edge to `CARD_BORDER`, a face to `WINDOW` (or
@@ -1027,7 +1030,12 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
   text box is redrawn in black on cyan. Images are not recoloured.
   `KUI_CONTENT_COLORS` (new flag, bit 14) marks an element whose colours
   are its content - a colour swatch, a chart's own series - and keeps
-  them; colour swatches are exempt without it.
+  them (`content-colors="true"` in a layout file and `content_colors =
+  true` in Lua: the catalogue's 65th property, past 1.0's 64-bit
+  `kui_cat_element.props`, so read with `kui_catalog_has`; it goes with
+  every element that has a colour property, not a template's parts); colour swatches and
+  shares are exempt without it (a share's colour is its legend: Disks'
+  partitions). In a text box the caret on the selection is black too.
 - **The focus ring always shows**, after a click too (as
   `focus_always`), and on elements whose template said `NO_RING` (a
   list item, a tab): the ring is how a person who can't tell faces apart
@@ -1035,7 +1043,9 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
 - `kui_high_contrast(ui)` says it is on, for a custom painter that draws
   its own colours (it should then draw with the theme's tokens and solid
   edges, no shadows). The meaning tree's first line ends in
-  ` contrast=high`, so an agent sees it too; an agent cannot turn it on
+  ` contrast=high` while the person has it on (not for an app's own
+  high-contrast theme: that is its look, not the person's setting), so
+  an agent sees it too; an agent cannot turn it on
   or off (the High contrast switch is person-only, docs/AI.md 3.1).
 
 Every system surface follows, as they are kui windows: the file

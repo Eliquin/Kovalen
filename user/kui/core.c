@@ -210,6 +210,7 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
     if (ui == NULL)
         return -ENOMEM;
     ui->theme = *kui_theme_builtin();
+    ui->given = ui->theme;
     ui->scale = 100;
     ui->max_elements = elements;
     ui->text_bytes = text;
@@ -304,18 +305,30 @@ static void restyled(struct kui_ui *ui)
     }
 }
 
+/* 1.5: the theme drawn with. While the person has high contrast on
+ * (kui_set_choices), only High contrast black's colours are used, whatever
+ * the program set - its own theme, even one of its own that says
+ * "contrast = high", keeps only its sizes, fonts and motion: the person's
+ * need wins over every look (TOOLKIT.md "Built in 1.5"). */
+static void drawn_theme(struct kui_ui *ui)
+{
+    ui->theme = ui->given;
+    if (ui->choices.high_contrast) {
+        const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+        memcpy(ui->theme.color, hc->color, sizeof ui->theme.color);
+        memcpy(ui->theme.name, hc->name, sizeof ui->theme.name);
+        ui->theme.flags = hc->flags;
+    }
+    restyled(ui);                       /* fonts may have changed size */
+    gfx_damage_all(&ui->damage);
+}
+
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme)
 {
     if (theme == NULL)
         theme = kui_theme_builtin();
-    /* 1.5: while the person has high contrast on (kui_set_choices), a
-     * program can't put another look over it; kui_app_follow gives the
-     * high-contrast theme, which passes */
-    if (ui->choices.high_contrast && !kui_theme_is_high_contrast(theme))
-        return;
-    ui->theme = *theme;
-    restyled(ui);                       /* fonts may have changed size */
-    gfx_damage_all(&ui->damage);
+    ui->given = *theme;
+    drawn_theme(ui);
 }
 
 const struct kui_theme *kui_get_theme(const kui_ui *ui)
@@ -370,7 +383,11 @@ int kui_set_choices(kui_ui *ui, const struct kui_choices *c)
         k.text_size > 200 || k.week_start < 1 || k.week_start > 7 ||
         k.date_format > KUI_DATE_YMD || k.temperature > KUI_TEMP_FAHRENHEIT)
         return -EINVAL;
+    bool contrast = ui->choices.high_contrast != k.high_contrast;
     ui->choices = k;
+    if (contrast)
+        drawn_theme(ui);                /* on: High contrast black's colours;
+                                           off: the program's own again */
     /* high contrast always shows where the keys are (TOOLKIT.md 6b) */
     kui_set_focus_always(ui, k.focus_always || k.high_contrast);
     return 0;
@@ -1326,6 +1343,7 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
 {
     struct gfx_damage *d = &ui->damage;
     gfx_damage_init(d, gfx_rect_make(0, 0, ui->width, ui->height));
+    kui__ground_pass(ui);               /* nothing changes in the loop */
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
         struct kui_record *r = kui__record(ui, n);
@@ -1344,6 +1362,7 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
         r->version = n->painter.version;
         r->shown = shown;
     }
+    kui__ground_pass_end(ui);
     if (old != NULL)
         for (uint32_t i = 0; i < old->capacity; i++)
             if (old->slots[i].id != 0 && !old->slots[i].matched)

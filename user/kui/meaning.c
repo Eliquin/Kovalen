@@ -26,8 +26,10 @@
  * TK3c added, last on a line: tip= (the tooltip, quoted) and shortcut=
  * (the keys that press it, "Ctrl+S"); the role command; the state
  * multiple (a list where several can be chosen). 1.5 added, last on the
- * first line: contrast=high while the window is drawn in high contrast
- * (the person's choice; left out otherwise).
+ * first line: contrast=high while the person has high contrast on (the
+ * window is then drawn in High contrast black's colours, kui_set_theme);
+ * left out otherwise, also when an app draws a high-contrast theme of its
+ * own - that is its look, not the person's setting.
  */
 #include "kui/internal.h"
 
@@ -182,7 +184,7 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
     static const char *const agents[] = { "on", "paused", "off" };
     addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u agents=%s%s\n",
          (unsigned)count, (int)ui->width, (int)ui->height, (unsigned)ui->scale,
-         agents[ui->agents], kui__forced(ui) ? " contrast=high" : "");
+         agents[ui->agents], ui->choices.high_contrast ? " contrast=high" : "");
     /* the tree's order (a pop-up is listed under the window, after what
      * came before it), not the array's */
     for (int32_t i = total > 0 ? 0 : KUI_NONE; i != KUI_NONE; i = next_in_tree(ui, i)) {

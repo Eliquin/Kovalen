@@ -1,13 +1,14 @@
 /*
  * kui_bench.c - Kovalen UI's benchmarks on the build machine (TK8s).
  *
- *   build/host/kui_bench FONTS.kfp [--selftest]
+ *   build/host/kui_bench FONTS.kfp [--selftest | --contrast]
  *
  * The scenes and results are user/programs/kui_bench.h's, shared with
  * kuibench on Kovalen. Built with -O2 and no sanitizers (`make kui-bench`
  * runs it and keeps the results for tools/bench_compare.py); --selftest
  * makes tiny rounds and only checks that every result was measured (a
- * host check). The output is KBENCH lines after a HOST-HEADER line.
+ * host check); --contrast measures every scene under high contrast (TK9).
+ * The output is KBENCH lines after a HOST-HEADER line.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -36,8 +37,10 @@ int main(int argc, char **argv)
     struct kui_bench b = { 0 };
     if (argc == 3 && strcmp(argv[2], "--selftest") == 0)
         b.quick = true;
+    else if (argc == 3 && strcmp(argv[2], "--contrast") == 0)
+        kui_bench_contrast = true;
     else if (argc != 2) {
-        fprintf(stderr, "usage: kui_bench FONTS.kfp [--selftest]\n");
+        fprintf(stderr, "usage: kui_bench FONTS.kfp [--selftest | --contrast]\n");
         return 2;
     }
     if (!kui_host_fonts(argv[1]))

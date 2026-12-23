@@ -88,9 +88,9 @@ struct shot {
     uint64_t contrast;                  /* high contrast's (TK9)             */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull, 0xec91cde1b016c37aull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x63d9f72d1c4511f5ull },
-    { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x0bd882f7fca710c0ull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x2004626b16bb924cull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0xf1724388ee2a47e6ull },
-    { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull, 0xf68695d3351505fcull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0x6bbb947441216383ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull, 0x8d1ed77781033869ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
+    { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x19af1cd6eb5777ffull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x66fa9501b0ffc025ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0x566c3034d5d000caull },
+    { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull, 0x4136a27da31f14e7ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
 };
 
 static void open_for(const char *name)
@@ -359,6 +359,28 @@ int shell_scene(void)
                 failures++;
         }
     }
+    /* TK9 review: the calendar's states in high contrast, each its own -
+     * today a cyan ring, the chosen day (the 24th, by the Right key) cyan
+     * with black digits and the yellow focus ring, the 26th under the
+     * pointer the hover face (where the scene's fixed layout draws it) */
+    popup_close();
+    open_for("shell-calendar");
+    if (popup.kind == POPUP_CALENDAR && popup.pointer != NULL && popup.key != NULL) {
+        struct input_event over = { .type = INPUT_EVENT_POINTER, .x = 725, .y = 268 };
+        struct input_event right = { .type = INPUT_EVENT_KEY, .key = KEY_RIGHT,
+                                     .action = KEY_ACTION_PRESS };
+        popup.key(&right);
+        popup.pointer(&over);
+        gfx_reset_clip(&screen);
+        compose_scene(&screen);
+        if (golden_check("desktop", "shell-calendar-chosen-contrast", &screen,
+                         0xa24ea12e6a96f862ull) < 0)
+            failures++;
+    } else {
+        printf("desktop shell scene: the calendar didn't open\n");
+        failures++;
+    }
+    popup_close();
     desktop.choices.high_contrast = 0;
     /* Shell stage 2: the items rearranged - the clock at the end, the
      * bell and the sound hidden, the open apps in the centre - in the

@@ -323,8 +323,9 @@ static void draw_toggle(struct gfx_surface *s)
 {
     struct gfx_rect r = toggle_rect();
     bool hot = lc.over == T_TOGGLE;
-    gfx_fill_round_rect(s, r, 8, shell_tint(hot ? (lc.held == T_TOGGLE ? 0x30 : 0x22)
-                                                            : 0x12));
+    bool down = hot && lc.held == T_TOGGLE;
+    shell_round_state(s, r, 8, shell_state_of(hot, down), hot ? (down ? 0x30 : 0x22) : 0x12,
+                      true);
     float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
     if (!lc.list) {
         for (int k = 0; k < 4; k++)
@@ -368,7 +369,10 @@ static void draw_toolbar(struct gfx_surface *s)
     struct gfx_rect p = popup.rect;
     /* You: the round picture and your name. */
     float ax = (float)(p.x + MARGIN + 20), ay = (float)(p.y + HEADER_H / 2);
-    gfx_fill_circle(s, ax, ay, 20.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
+    if (look.high_contrast)             /* no grey disc: an edge round the picture */
+        gfx_draw_circle(s, ax, ay, 19.5f, 1.0f, look.flyout_edge);
+    else
+        gfx_fill_circle(s, ax, ay, 20.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
     const struct icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 14, (int32_t)ay - 14, 28, 28), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -438,7 +442,7 @@ static void draw_pinned(struct gfx_surface *s)
 /* A stack: a rounded square with its first four icons. */
 static void draw_stack_icon(struct gfx_surface *s, int32_t x, int32_t y, const struct stack *k)
 {
-    gfx_fill_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, shell_tint(0x26));
+    shell_round_state(s, gfx_rect_make(x, y, 48, 48), 10, SHELL_REST, 0x26, false);
     gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_line(0x40));
     for (int j = 0; j < k->count && j < 4; j++) {
         const struct icon *icon = icon_get(apps[k->apps[j]].icon);

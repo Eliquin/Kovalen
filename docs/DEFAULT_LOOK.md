@@ -278,8 +278,12 @@ kui forces colours (an app's literal colours give way to the role's,
 a control whose face went gets an edge, a disabled control is a green
 outline with green text, text and marks keep at least 7:1 and 3:1 on
 what is under them), and the focus ring always shows. Images and an
-element's content colours (`KUI_CONTENT_COLORS`, colour swatches) are
-kept.
+element's content colours (`KUI_CONTENT_COLORS`, colour swatches,
+shares) are kept. The desktop gives each state its own solid face: at
+rest none (a button has a white edge), under the pointer the hover face
+(#063B40), held the pressed face (#0A5A60); a chosen calendar day is
+cyan with black digits and today a cyan ring; a chosen network or
+window-list mode has a white edge.
 
 Decided with the owner (23 December 2026), all as first built: good is
 white (green would read as disabled); warning stays the yellow of the

@@ -1019,7 +1019,13 @@ void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t par
             }
             if (focused && !ui->caret_off && e->caret >= start && e->caret <= end) {
                 int32_t cx = x0 + x_of(ui, f, c, e, e->caret);
-                gfx_draw_vline(s, cx, y + 1, lh - 2, ui->theme.color[KUI_C_TEXT]);
+                /* 1.5: on the selection under high contrast the caret takes
+                 * the ink that contrasts with it (black on the cyan, not
+                 * white at 1.3:1); a mark, so 3:1 */
+                uint32_t caret = ui->theme.color[KUI_C_TEXT];
+                if (kui__forced(ui) && cx >= chosen.x && cx < chosen.x + chosen.w)
+                    caret = kui__ink_on(ui, caret, sel, 30);
+                gfx_draw_vline(s, cx, y + 1, lh - 2, caret);
             }
         }
         if (!lines || end >= e->len)

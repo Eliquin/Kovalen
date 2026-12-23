@@ -25,7 +25,10 @@
  * is "High contrast black" (kui_app_follow picks it, whatever dark or
  * light says), and the tints become solid: shell_tint a solid hover face
  * or the text colour, shell_line the white separator, shell_track the
- * 3:1 grey track - nothing faint, nothing see-through.
+ * 3:1 grey track - nothing faint, nothing see-through. Where faint tints
+ * told states apart (rest, hover, pressed, chosen), shell_state_face gives
+ * each its own solid token instead: one solid colour for every tint below
+ * 0x60 would make them all alike (review of TK9).
  */
 #include "desktop.h"
 #include "kui/kui.h"
@@ -71,6 +74,8 @@ static void fill(const struct kui_theme *t)
     C(toolbar_line, TOOLBAR_LINE);
     C(disabled, DISABLED);
     C(hover, HOVER);
+    C(pressed, PRESSED);
+    C(selected, ROW_SELECTED);
 #undef C
     look.ink = look.text | 0xFF000000u;
 }
@@ -140,4 +145,47 @@ uint32_t shell_line(uint32_t alpha)
 uint32_t shell_track(uint32_t alpha)
 {
     return look.high_contrast ? (look.slider_track | 0xFF000000u) : shell_tint(alpha);
+}
+
+enum shell_state shell_state_of(bool hot, bool down)
+{
+    return hot ? (down ? SHELL_PRESSED : SHELL_HOVER) : SHELL_REST;
+}
+
+uint32_t shell_state_face(enum shell_state st, uint32_t alpha)
+{
+    if (!look.high_contrast)
+        return shell_tint(alpha);
+    switch (st) {
+    case SHELL_HOVER:    return look.hover | 0xFF000000u;
+    case SHELL_PRESSED:  return look.pressed | 0xFF000000u;
+    case SHELL_SELECTED: return look.selected | 0xFF000000u;
+    case SHELL_REST:     break;
+    }
+    return 0;
+}
+
+uint32_t shell_state_ink(enum shell_state st, uint32_t ink)
+{
+    return look.high_contrast && st == SHELL_SELECTED ? look.on_accent : ink;
+}
+
+void shell_round_state(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
+                       enum shell_state st, uint32_t alpha, bool edged)
+{
+    uint32_t face = shell_state_face(st, alpha);
+    if ((face >> 24) != 0)
+        gfx_fill_round_rect(s, r, radius, face);
+    else if (edged && look.high_contrast)
+        gfx_draw_round_rect(s, r, radius, 1, look.flyout_edge | 0xFF000000u);
+}
+
+void shell_circle_state(struct gfx_surface *s, float cx, float cy, float radius,
+                        enum shell_state st, uint32_t alpha, bool edged)
+{
+    uint32_t face = shell_state_face(st, alpha);
+    if ((face >> 24) != 0)
+        gfx_fill_circle(s, cx, cy, radius, face);
+    else if (edged && look.high_contrast)
+        gfx_draw_circle(s, cx, cy, radius - 0.5f, 1.0f, look.flyout_edge | 0xFF000000u);
 }

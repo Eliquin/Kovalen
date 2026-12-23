@@ -1007,6 +1007,8 @@ struct shell_look {
     uint32_t title_bar, title_bar_away, window_edge, window_edge_away;
     uint32_t window_shadow, window_shadow_away, toolbar_line;
     uint32_t disabled, hover;           /* TK9: faded text; a solid hover face */
+    uint32_t pressed, selected;         /* TK9: the pressed face; a chosen
+                                           day's (ROW_SELECTED, ON_ACCENT ink) */
 };
 extern struct shell_look look;
 /* Read the colours again (at start, and when desktop.choices change). */
@@ -1022,6 +1024,26 @@ uint32_t shell_line(uint32_t alpha);
 /* A track (a slider's, a switch that is off) at this alpha; in high
  * contrast the theme's slider track (3:1 on black). */
 uint32_t shell_track(uint32_t alpha);
+/* TK9: a button's or a day's state, each with its own face in high
+ * contrast (where a faint tint per state would all be one solid colour):
+ * at rest no face (an edge where it is a button), under the pointer the
+ * hover face, held the pressed face, chosen the selection with
+ * ON_ACCENT ink (shell_state_ink). Elsewhere the text colour at `alpha`,
+ * as before. */
+enum shell_state { SHELL_REST, SHELL_HOVER, SHELL_PRESSED, SHELL_SELECTED };
+/* The state of something under the pointer (hot) and held (down). */
+enum shell_state shell_state_of(bool hot, bool down);
+/* The face in state st (0 - none - at rest in high contrast). */
+uint32_t shell_state_face(enum shell_state st, uint32_t alpha);
+/* Text or a mark on that face: ON_ACCENT on a chosen face in high
+ * contrast, else `ink`. */
+uint32_t shell_state_ink(enum shell_state st, uint32_t ink);
+/* The face filled; in high contrast at rest an `edged` button gets a
+ * 1-point edge instead, so it still reads as a button. */
+void shell_round_state(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
+                       enum shell_state st, uint32_t alpha, bool edged);
+void shell_circle_state(struct gfx_surface *s, float cx, float cy, float radius,
+                        enum shell_state st, uint32_t alpha, bool edged);
 
 /* ------------------------------------------------------------- ui.c -- */
 

@@ -228,6 +228,47 @@ static void refused(const char *name, const char *source, const char *expect)
 
 #define VIEW(body) "local app = {} function app.view(ui, s) " body " end return app"
 
+/* TK9: content_colors passes through Lua (content-colors, the 65th
+ * property): under high contrast the marked box keeps its red, the other
+ * gives way to the window; a separator has none to keep. */
+static void test_content_colors(void)
+{
+    char why[512];
+    int r;
+    kuilua *k = load_text(VIEW("ui:row({ key = 'r' }, function() "
+                               "ui:box({ key = 'kept', width = 20, height = 10, "
+                               "background = '#FFFF0000', content_colors = true }) "
+                               "ui:box({ key = 'gone', width = 20, height = 10, "
+                               "background = '#FFFF0000' }) end)"),
+                          0, 500, why, sizeof why, &r);
+    CHECK(r == 0 && k != NULL, "content_colors: loads (%s)", why);
+    if (k == NULL)
+        return;
+    struct kui_app_def def;
+    kuilua_app_def(k, &def);
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "content_colors: starts");
+    if (app != NULL) {
+        struct kui_choices c = *kui_get_choices(NULL);
+        c.high_contrast = true;
+        CHECK(kui_app_follow(app, &c, NULL) > 0, "high contrast followed");
+        CHECK(kui_app_frame(app, 60, 20) == 0 && kuilua_failure(k) == NULL,
+              "content_colors: drawn (%s)", kuilua_failure(k) ? kuilua_failure(k) : "");
+        static uint32_t px[60 * 20];
+        struct gfx_surface sf;
+        gfx_surface_init(&sf, px, 60, 20, 60);
+        kui_paint(kui_app_ui(app), &sf, true);
+        uint32_t window = kui_get_theme(kui_app_ui(app))->color[KUI_C_WINDOW] & 0xFFFFFFu;
+        CHECK((px[5 * 60 + 10] & 0xFFFFFFu) == 0xFF0000u && (px[5 * 60 + 30] & 0xFFFFFFu) == window,
+              "content_colors kept the red (%06x), the other gave way (%06x)",
+              px[5 * 60 + 10] & 0xFFFFFFu, px[5 * 60 + 30] & 0xFFFFFFu);
+        kui_app_destroy(app);
+    }
+    kuilua_free(k);
+    runs_and_fails("content_colors on a separator",
+                   VIEW("ui:separator({ content_colors = true })"), "no property", 0, 500);
+}
+
 static void test_hostile(void)
 {
     refused("syntax", "local x = = 1", "unexpected symbol");
@@ -765,6 +806,7 @@ int main(int argc, char **argv)
         if (strstr(argv[i], "lua-counter") != NULL)
             test_counter_pixels(argv[i], &dark);
     test_hostile();
+    test_content_colors();
     test_undo();
     test_styles();
     test_review();

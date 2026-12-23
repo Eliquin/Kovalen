@@ -419,9 +419,11 @@ static void tool_bar(kui_ui *ui, int32_t w)
         needed += label_w(ui, action_names[toolbar[i]]) + 40 + 4;
     bool labels = x0 + needed <= right;
     /* A destructive tool's icon: a light red on the dark tool bar, the
-     * danger colour on the light one. */
-    struct kui_color danger = kui_get_choices(ui)->dark ? KUI_ARGB(0xFFF28B8B)
-                                                        : KUI_TOKEN(KUI_C_DANGER);
+     * danger colour on the light one and under high contrast (a literal
+     * colour would turn white there, like every other icon). */
+    struct kui_color danger = kui_get_choices(ui)->dark && !kui_high_contrast(ui)
+                                  ? KUI_ARGB(0xFFF28B8B)
+                                  : KUI_TOKEN(KUI_C_DANGER);
     kui_stack(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
               .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
         kui_column(ui, .width = KUI_GROW, .height = KUI_GROW) {
@@ -525,6 +527,14 @@ static struct kui_painter banner_painters[4];
 
 _Static_assert(KUI_COLOR_COUNT <= 0x100, "a banner's token fits under BANNER_LOCK");
 
+/* A banner's or message's edge: its colour, faint; under high contrast the
+ * token itself, solid, so a warning still reads as one there (a literal
+ * edge would become the plain card edge). */
+static struct kui_color edge_of(kui_ui *ui, enum kui_color_token token, uint32_t color)
+{
+    return kui_high_contrast(ui) ? KUI_TOKEN(token) : KUI_ARGB(gfx_with_alpha(color, 0x90));
+}
+
 static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
                    const char *text, bool buttons)
 {
@@ -537,7 +547,7 @@ static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
             .height = KUI_FIXED(BANNER_H + 6), .pad = { .left = 16, .right = 16, .bottom = 6 }) {
         kui_row(ui, KUI_KEY("card"), .width = KUI_GROW, .height = KUI_GROW,
                 .background = KUI_ARGB(gfx_with_alpha(color, 0x30)),
-                .border = KUI_ARGB(gfx_with_alpha(color, 0x90)), .radius = LOOK_CARD_RADIUS,
+                .border = edge_of(ui, token, color), .radius = LOOK_CARD_RADIUS,
                 .align_y = KUI_CENTER, .pad = { .right = 6 }) {
             kui_custom(ui, KUI_KEY("sign"), .width = KUI_FIXED(36), .height = KUI_GROW,
                        .painter = &banner_painters[index]);
@@ -604,7 +614,8 @@ static void message_box(kui_ui *ui)
             .pad = { .left = 16, .right = 16, .bottom = 6 }) {
         kui_row(ui, KUI_KEY("card"), .width = KUI_GROW, .height = KUI_GROW,
                 .background = KUI_ARGB(gfx_with_alpha(color, 0x30)),
-                .border = KUI_ARGB(gfx_with_alpha(color, 0x90)), .radius = LOOK_CARD_RADIUS) {
+                .border = edge_of(ui, app.message_error ? KUI_C_DANGER : KUI_C_ACCENT, color),
+                .radius = LOOK_CARD_RADIUS) {
             kui_custom(ui, KUI_KEY("badge"), .width = KUI_FIXED(38), .height = KUI_GROW,
                        .painter = &badge, .name = app.message_error ? "Error" : "Information");
             kui_text(ui, app.message, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,

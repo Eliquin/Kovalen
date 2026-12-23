@@ -195,6 +195,9 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
     [KUI__P_CURSOR] = PROP("cursor", KUI_CAT_CHOICE, 0, "arrow text resize-lr resize-ud",
         "arrow", "the pointer's shape over it while it takes the pointer (a control, a "
         "list's item, a custom element with a msg); arrow: the toolkit's own"),
+    [KUI__P_CONTENT_COLORS] = PROP("content-colors", KUI_CAT_BOOL, 0, NULL, "false",
+        "its colours are its content (a colour sample, a chart's series): high contrast "
+        "keeps them"),
 };
 
 const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
@@ -276,6 +279,7 @@ static const struct kui_cat_hint hints[KUI__P_TOTAL] = {
     [KUI__P_FILL]        = H(PART, CHOICE, 0, NULL),
     [KUI__P_SHOW]        = H(PART, WORDS, 0, NULL),
     [KUI__P_CURSOR]      = H(LOOK, CHOICE, 0, NULL),
+    [KUI__P_CONTENT_COLORS] = H(LOOK, TOGGLE, 0, NULL),
 };
 
 const struct kui_cat_hint *kui_catalog_hints(uint32_t *count)
@@ -586,13 +590,22 @@ const struct kui_cat_element *kui_catalog(uint32_t *count)
     return elements;
 }
 
+/* The properties past 1.0's mask follow from the element's others:
+ * content-colors goes with any colour property (background, border or
+ * color), on every element that has one. */
+struct kui__props kui__element_props(const struct kui_cat_element *e)
+{
+    struct kui__props s = { .lo = e->props, .hi = 0 };
+    if (e->props & (B(BACKGROUND) | B(BORDER) | B(COLOR)))
+        kui__props_add(&s, KUI__P_CONTENT_COLORS);
+    return s;
+}
+
 bool kui_catalog_has(const struct kui_cat_element *e, uint32_t prop)
 {
     if (e == NULL || prop >= KUI__P_TOTAL)
         return false;
-    /* every property fits the 64-bit mask today (internal.h's assert);
-     * a 65th will be answered from kui's own wider sets here */
-    return ((e->props >> prop) & 1) != 0;
+    return kui__props_has(kui__element_props(e), prop);
 }
 
 const struct kui_cat_element *kui_catalog_find(const char *name)

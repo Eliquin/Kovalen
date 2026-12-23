@@ -364,9 +364,12 @@ static void pill_button(struct gfx_surface *s, struct gfx_rect r, const char *la
     if (s == NULL)
         return;
     bool hover = hovered(kind, 0);
-    uint32_t fill = primary ? (hover ? gfx_mix(look.accent, gfx_rgb(255, 255, 255), 85) : look.accent)
-                            : shell_tint(hover ? 0x40 : 0x24);
-    gfx_fill_round_rect(s, r, r.h / 2, fill);
+    if (primary)
+        gfx_fill_round_rect(s, r, r.h / 2,
+                            hover ? gfx_mix(look.accent, gfx_rgb(255, 255, 255), 85) : look.accent);
+    else
+        shell_round_state(s, r, r.h / 2, hover ? SHELL_HOVER : SHELL_REST, hover ? 0x40 : 0x24,
+                          true);
     gfx_draw_text_in(s, desktop.font, r, label, GFX_ALIGN_CENTER,
                      primary ? look.on_accent : FLAT_TEXT);
 }
@@ -417,7 +420,7 @@ static void layout_selected(struct gfx_surface *s, int32_t *y, const struct net_
         struct gfx_rect f = gfx_rect_make(x, *y + 2, w - 96, 26);
         add_hit(HIT_FIELD, 0, f);
         if (s != NULL) {
-            gfx_fill_round_rect(s, f, 6, shell_tint(0x22));
+            gfx_fill_round_rect(s, f, 6, look.high_contrast ? look.field : shell_tint(0x22));
             gfx_draw_round_rect(s, f, 6, 1, wf.field_focus ? FLAT_ACCENT
                                                            : shell_line(0x50));
             struct gfx_rect t = gfx_rect_make(f.x + 8, f.y, f.w - 16, f.h);
@@ -508,10 +511,17 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
         struct gfx_rect r = gfx_rect_make(P.x + 8, *y, P.w - 16, LIST_ROW);
         add_hit(HIT_ROW, i, r);
         if (s != NULL) {
-            if (i == wf.selected)
+            /* high contrast: the chosen network has a white edge (its
+             * row keeps white marks), the hovered one the hover face */
+            if (i == wf.selected && look.high_contrast) {
+                if (hovered(HIT_ROW, i))
+                    draw_flat_hover(s, r, 6, false);
+                gfx_draw_round_rect(s, r, 6, 2, look.text);
+            } else if (i == wf.selected) {
                 gfx_fill_round_rect(s, r, 6, shell_tint(0x18));
-            else if (hovered(HIT_ROW, i))
+            } else if (hovered(HIT_ROW, i)) {
                 draw_flat_hover(s, r, 6, false);
+            }
             float mid = (float)r.y + (float)r.h / 2.0f;
             draw_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
                            shell_track(0x40));

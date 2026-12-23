@@ -348,7 +348,10 @@ with green text, and text always reads at 7:1 on what is under it. Name
 colours by token (`KUI_TOK(KUI_C_...)`) and they keep their meaning
 there. What is truly content - a colour swatch, a chart's series, a
 label's own colour that means something - takes `KUI_CONTENT_COLORS`
-and keeps its colours; pictures are never recoloured. A custom painter
+(`content-colors="true"` in a layout file) and keeps its colours;
+swatches, shares and pictures are never recoloured. An app's own theme
+can't replace High contrast black while the person has it on: only its
+sizes and fonts are used. A custom painter
 (`kui_custom`) draws its own pixels, so it asks `kui_high_contrast(ui)`
 and, when true, draws with the theme's tokens (`kui_get_theme`), solid
 edges and no shadows or see-through fills. Test it: draw a scene after

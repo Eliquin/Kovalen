@@ -1112,7 +1112,7 @@ static const struct sample_contrast_golden sample_contrast_goldens[] = {
     { "kui-sample-contrast-150",      SAMPLE_SCENE_SAMPLE,   0, 150, 0xf8b13602ffe7efb2ULL },
     { "kui-controls-contrast-100",    SAMPLE_SCENE_CONTROLS, 0, 100, 0xbe1026e2d79ea762ULL },
     { "kui-widgets-contrast-100",     SAMPLE_SCENE_WIDGETS,  0, 100, 0x75ee5cfe7971b421ULL },
-    { "kui-text-contrast-100",        SAMPLE_SCENE_TEXT,     0, 100, 0xd9717c794efecb24ULL },
+    { "kui-text-contrast-100",        SAMPLE_SCENE_TEXT,     0, 100, 0xa149f39b4822eda5ULL },
     { "kui-lists-contrast-100",       SAMPLE_SCENE_LISTS,    0, 100, 0x1ac68e6a3115504dULL },
     { "kui-shell-menu-contrast-100",  SAMPLE_SCENE_SHELL,    0, 100, 0xc312328818c3e670ULL },
     { "kui-shell-dialog-contrast-100", SAMPLE_SCENE_SHELL,   1, 100, 0xf049063802d14053ULL },

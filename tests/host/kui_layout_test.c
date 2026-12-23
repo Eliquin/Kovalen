@@ -204,7 +204,7 @@ static void catalog_doc(FILE *f)
         fprintf(f, "- Properties:");
         bool first = true;
         for (uint32_t k = 0; k < pc; k++)
-            if (e->props & (1ull << k)) {
+            if (kui_catalog_has(e, k)) {
                 fprintf(f, "%s `%s`", first ? "" : ",", props[k].name);
                 first = false;
             }
@@ -276,7 +276,7 @@ static void test_catalogue(const char *doc_path)
     }
     CHECK(at == mc, "%u messages belong to no element", mc - at);
     CHECK(kui_catalog_messages("nosuch", &mc) == NULL && mc == 0, "no such element");
-    CHECK(pc <= 64, "%u properties: more than one bit mask holds", pc);
+    CHECK(pc <= 128, "%u properties: more than kui's two-word sets hold", pc);
     for (uint32_t i = 0; i < pc; i++) {
         CHECK(props[i].name != NULL && props[i].summary != NULL && props[i].fallback != NULL,
               "property %u is incomplete", i);
@@ -1234,6 +1234,73 @@ static void test_person_only(void)
 }
 
 
+/* TK9: content-colors in a file and through kui_element (the Lua path):
+ * the 65th property, past 1.0's mask. Read, saved back byte for byte, and
+ * under high contrast the marked box keeps its red while the other gives
+ * way; refused where an element has no colours and on a template's part. */
+static void test_content_colors(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <row key=\"r\">\n"
+        "    <box key=\"kept\" width=\"20\" height=\"10\" background=\"#FFFF0000\" content-colors=\"true\"/>\n"
+        "    <box key=\"gone\" width=\"20\" height=\"10\" background=\"#FFFF0000\"/>\n"
+        "  </row>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    kui_ui *ui = new_ui();
+    struct kui_choices c = *kui_get_choices(NULL);
+    c.high_contrast = true;
+    CHECK(kui_set_choices(ui, &c) == 0, "high contrast on");
+    struct kui_layout_binding b = { .size = sizeof b };
+    kui_begin(ui, 60, 20);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    struct canvas cv;
+    canvas_init(&cv, 60, 20);
+    kui_paint(ui, &cv.s, true);
+    CHECK((cv.pixels[5 * 60 + 10] & 0xFFFFFFu) == 0xFF0000u, "content-colors: still red (%06x)",
+          cv.pixels[5 * 60 + 10] & 0xFFFFFFu);
+    uint32_t window = kui_get_theme(ui)->color[KUI_C_WINDOW] & 0xFFFFFFu;
+    CHECK((cv.pixels[5 * 60 + 30] & 0xFFFFFFu) == window, "the other: the window (%06x)",
+          cv.pixels[5 * 60 + 30] & 0xFFFFFFu);
+    free(cv.pixels);
+    /* kui_element, as Lua's ui:box{...} passes it */
+    char why[160];
+    kui_begin(ui, 60, 20);
+    struct kui_attr yes[] = { { "key", "k" }, { "background", "#00FF00" },
+                              { "content-colors", "true" } };
+    CHECK(kui_element(ui, "box", yes, 3, 0, NULL, why, sizeof why) == 0, "kui_element: %s", why);
+    struct kui_attr no[] = { { "content-colors", "true" } };
+    CHECK(kui_element(ui, "separator", no, 1, 0, NULL, why, sizeof why) == -EINVAL &&
+          strstr(why, "no property") != NULL, "a separator has no colours: %s", why);
+    kui_end(ui);
+    kui_destroy(ui);
+    kui_layout_free(l);
+    REFUSED(HEAD "<separator content-colors=\"true\"/></kui-layout>", 2, "no property");
+    REFUSED(HEAD "<template name=\"t\"><stack content-colors=\"true\"/></template></kui-layout>",
+            2, "no property");
+    REFUSED(HEAD "<box content-colors=\"maybe\"/></kui-layout>", 2, "");
+    const struct kui_cat_element *box = kui_catalog_find("box");
+    uint32_t pc = 0;
+    const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    CHECK(pc == 65 && strcmp(props[64].name, "content-colors") == 0 &&
+          kui_catalog_has(box, 64) && !kui_catalog_has(kui_catalog_find("separator"), 64),
+          "the catalogue lists it, past the 64-bit mask");
+}
+
 /* K532: an element's pointer shape in a file (the 64th property, after
  * the part-only ones): read, saved back byte for byte, shown over the
  * element; an unknown shape refused; and kui_catalog_has answers as the
@@ -1296,11 +1363,16 @@ static void test_cursor_in_files(void)
     for (uint32_t i = 0; i < pc; i++)
         if (strcmp(props[i].name, "cursor") == 0)
             cursor = i;
-    CHECK(cursor == pc - 1, "cursor is the last property (%u of %u)", cursor, pc);
+    CHECK(cursor == 63, "cursor is the 1.0 mask's last property (%u of %u)", cursor, pc);
     for (uint32_t i = 0; i < ec; i++) {
-        for (uint32_t p = 0; p < pc; p++)
+        for (uint32_t p = 0; p < pc && p < 64; p++)
             CHECK(kui_catalog_has(&els[i], p) == (((els[i].props >> p) & 1) != 0),
                   "%s, %s: the call and the mask agree", els[i].name, props[p].name);
+        /* past the mask: content-colors goes with a colour property */
+        uint64_t colours = (1ull << KUI__P_BACKGROUND) | (1ull << KUI__P_BORDER) |
+                           (1ull << KUI__P_COLOR);
+        CHECK(kui_catalog_has(&els[i], KUI__P_CONTENT_COLORS) == ((els[i].props & colours) != 0),
+              "%s: content-colors with its colours", els[i].name);
         CHECK(!kui_catalog_has(&els[i], pc) && !kui_catalog_has(&els[i], UINT32_MAX),
               "%s: past the catalogue", els[i].name);
     }
@@ -1696,6 +1768,7 @@ int main(int argc, char **argv)
     test_install_all_or_nothing();
     test_install_many();
     test_person_only();
+    test_content_colors();
     test_cursor_in_files();
     test_messages_listed();
     if (failures != 0) {

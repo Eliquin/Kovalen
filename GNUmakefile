@@ -1452,10 +1452,13 @@ KTEST_CMDLINE ?=
 build/limine-ktest.conf: build/limine-test.conf FORCE
 	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
 	@# The kernel keeps 255 characters of its command line and drops a word
-	@# cut at the end (boot_cmdline_copy): a long KTEST would vanish and the
-	@# run would be every test, for an hour. Refuse it instead.
+	@# cut at the end (boot_cmdline_copy). A long line loses its last words
+	@# first - the test image's options (sata=rw, usbdisk=rw ...), so tests
+	@# would run without them - and a ktest= word reaching past character
+	@# 255 is dropped whole, so the run would be every test, for an hour.
+	@# Refuse any line that long instead.
 	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
-	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would run every test. Split KTEST into shorter runs."; exit 1; }
+	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
 build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)

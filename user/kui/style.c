@@ -219,8 +219,10 @@ static bool applies(const struct kui_setter *s, uint32_t state)
  *     cyan selection, white on black;
  *   - a disabled control is drawn as disabled: no face, the disabled
  *     colour for its edge and its ink (green on black, never a dim fill);
- *   - KUI_CONTENT_COLORS and swatches keep their colours (they are the
- *     content, like a picture; pictures are never recoloured).
+ *   - KUI_CONTENT_COLORS, swatches and shares keep their colours (they
+ *     are the content, like a picture; pictures are never recoloured): a
+ *     share's colour is its legend (Disks' partition map), so every
+ *     app's share bar keeps telling its parts apart.
  * Only under such a theme: the dark and light looks are untouched.
  */
 
@@ -232,7 +234,8 @@ bool kui__forced(const struct kui_ui *ui)
 /* Is node n's colour its content (kept under forced colours)? */
 static bool content_colors(const struct kui_node *n)
 {
-    return (n->p.flags & KUI_CONTENT_COLORS) != 0 || n->kind == KUI_SWATCH;
+    return (n->p.flags & KUI_CONTENT_COLORS) != 0 || n->kind == KUI_SWATCH ||
+           n->kind == KUI_SHARE;
 }
 
 /* A program's literal colour for property `prop` under forced colours. */
@@ -315,38 +318,58 @@ uint32_t kui__ink_on(const struct kui_ui *ui, uint32_t ink, uint32_t ground, uin
     return tn * dd >= dn * td ? text : dark;
 }
 
+void kui__ground_pass(struct kui_ui *ui)
+{
+    if (++ui->ground_next == 0) {       /* wrapped: no old stamp may match */
+        for (uint32_t i = 0; i < ui->node_count; i++)
+            ui->nodes[i].ground_stamp = 0;
+        ui->ground_next = 1;
+    }
+    ui->ground_stamp = ui->ground_next;
+}
+
+void kui__ground_pass_end(struct kui_ui *ui)
+{
+    ui->ground_stamp = 0;
+}
+
+/* What node j's children are drawn on: its own face over its ancestors',
+ * as paint_node lays them; a control's parts draw its face, so a control
+ * adds none. Kept on the node during a pass (kui__ground_pass), so a
+ * frame costs one look per container, not one per text times its depth
+ * (review of TK9). `depth` bounds the walk. */
+static uint32_t ground_inside(const struct kui_ui *ui, int32_t j, int depth)
+{
+    uint32_t base = ui->theme.color[KUI_C_WINDOW] | 0xFF000000u;
+    if (j == KUI_NONE || j == 0 || depth > KUI_MAX_DEPTH + 1)
+        return base;                    /* the window */
+    struct kui_node *a = &ui->nodes[j];  /* (the nodes are not the ui's own
+                                           bytes: the cache is writable) */
+    if (ui->ground_stamp != 0 && a->ground_stamp == ui->ground_stamp)
+        return a->ground_in;
+    uint32_t face = 0;
+    if (a->kind == KUI_LAYER) {
+        face = ui->theme.color[a->p.variant == KUI_LAYER_DIALOG ? KUI_C_DIALOG : KUI_C_FLYOUT];
+    } else if (!kui__is_control(a->kind)) {
+        struct kui_visual av;
+        kui__visual(ui, j, &av);        /* forced too: a disabled face is gone */
+        face = av.visible ? av.background : 0;
+    }
+    uint32_t g = (face >> 24) == 0xFF ? face
+               : (face >> 24) == 0    ? ground_inside(ui, a->parent, depth + 1)
+                                      : over(ground_inside(ui, a->parent, depth + 1), face);
+    if (ui->ground_stamp != 0) {
+        a->ground_in = g;
+        a->ground_stamp = ui->ground_stamp;
+    }
+    return g;
+}
+
 /* What node i is drawn on: its ancestors' faces, from the nearest opaque
- * one (or the window) in, as paint_node lays them (not i's own face). */
+ * one (or the window) in (not i's own face). */
 uint32_t kui__ground(const struct kui_ui *ui, int32_t i)
 {
-    uint32_t faces[KUI_MAX_DEPTH + 2];
-    int count = 0;
-    uint32_t base = ui->theme.color[KUI_C_WINDOW] | 0xFF000000u;
-    for (int32_t j = ui->nodes[i].parent; j != KUI_NONE && count < KUI_MAX_DEPTH + 2;
-         j = ui->nodes[j].parent) {
-        const struct kui_node *a = &ui->nodes[j];
-        uint32_t face;
-        if (j == 0) {
-            break;                      /* the window: the base */
-        } else if (a->kind == KUI_LAYER) {
-            face = ui->theme.color[a->p.variant == KUI_LAYER_DIALOG ? KUI_C_DIALOG : KUI_C_FLYOUT];
-        } else if (kui__is_control(a->kind)) {
-            continue;                   /* its parts draw its face */
-        } else {
-            struct kui_visual av;
-            kui__visual(ui, j, &av);    /* forced too: a disabled face is gone */
-            face = av.visible ? av.background : 0;
-        }
-        if ((face >> 24) == 0)
-            continue;
-        faces[count++] = face;
-        if ((face >> 24) == 0xFF)
-            break;
-    }
-    uint32_t ground = base;
-    while (count > 0)
-        ground = over(ground, faces[--count]);
-    return ground;
+    return ground_inside(ui, ui->nodes[i].parent, 0);
 }
 
 /* The forced colours' last word on node i's look (see above). */
@@ -535,6 +558,15 @@ static void visual_face(const struct kui_ui *ui, int32_t i, struct kui_visual *v
     program_style(ui, n, v, state, ~0u);
     if (inked && (state & KUI_ST_DISABLED))
         v->color = ui->theme.color[KUI_C_DISABLED];
+}
+
+/* Only its font, size and radius are read (kui__font, in every layout):
+ * the forced colours change colours only, so their ground walk is not
+ * paid for there (review of TK9: a frame cost 40-57% more under high
+ * contrast, kui_bench --contrast). */
+void kui__visual_shape(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
+{
+    visual_face(ui, i, v);
 }
 
 void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)

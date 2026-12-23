@@ -251,7 +251,10 @@ static void quick_draw(struct gfx_surface *s)
 
     /* You: a round picture, your name, how long it has been up. */
     float ax = (float)(p.x + PAD + 22), ay = (float)(header_y() + 32);
-    gfx_fill_circle(s, ax, ay, 22.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
+    if (look.high_contrast)             /* no grey disc: an edge round the picture */
+        gfx_draw_circle(s, ax, ay, 21.5f, 1.0f, look.flyout_edge);
+    else
+        gfx_fill_circle(s, ax, ay, 22.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
     const struct icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 15, (int32_t)ay - 15, 30, 30), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -269,9 +272,9 @@ static void quick_draw(struct gfx_surface *s)
                      GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
     struct gfx_rect g = search_rect();
     float gx = (float)g.x + 16.0f, gy = (float)g.y + 16.0f;
-    gfx_fill_circle(s, gx, gy, 16.0f,
-                    shell_tint(q.hover == T_SEARCH ? (q.pressed == T_SEARCH ? 0x3A : 0x26)
-                                                              : 0x12));
+    shell_circle_state(s, gx, gy, 16.0f,
+                       shell_state_of(q.hover == T_SEARCH, q.pressed == T_SEARCH),
+                       q.hover == T_SEARCH ? (q.pressed == T_SEARCH ? 0x3A : 0x26) : 0x12, true);
     draw_magnifier(s, gx, gy, FLAT_TEXT);
     separator(s, bright_y());
 
@@ -298,9 +301,9 @@ static void quick_draw(struct gfx_surface *s)
         struct gfx_rect r = tile_rect(i);
         bool hot = (int)q.hover == T_TILE0 + i;
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + 22.0f;
-        gfx_fill_circle(s, cx, cy, 20.0f,
-                        shell_tint(hot ? ((int)q.pressed == T_TILE0 + i ? 0x3A : 0x26)
-                                                    : 0x12));
+        bool down = hot && (int)q.pressed == T_TILE0 + i;
+        shell_circle_state(s, cx, cy, 20.0f, shell_state_of(hot, down),
+                           hot ? (down ? 0x3A : 0x26) : 0x12, true);
         const struct icon *icon = tile_programs[i] != NULL
                                       ? (app_by_program(tile_programs[i]) >= 0
                                              ? icon_get(apps[app_by_program(tile_programs[i])].icon)
@@ -321,10 +324,12 @@ static void quick_draw(struct gfx_surface *s)
         enum target me = (enum target)(T_LOCK + i);
         bool hot = q.hover == me, down = hot && q.pressed == me;
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + 22.0f;
-        uint32_t back = shell_tint(hot ? (down ? 0x3A : 0x26) : 0x12);
         if (hot && i == 3)
-            back = down ? gfx_rgb(0xA0, 0x28, 0x1C) : gfx_rgb(0xD8, 0x3B, 0x2B);
-        gfx_fill_circle(s, cx, cy, 20.0f, back);
+            gfx_fill_circle(s, cx, cy, 20.0f,
+                            down ? gfx_rgb(0xA0, 0x28, 0x1C) : gfx_rgb(0xD8, 0x3B, 0x2B));
+        else
+            shell_circle_state(s, cx, cy, 20.0f, shell_state_of(hot, down),
+                               hot ? (down ? 0x3A : 0x26) : 0x12, true);
         if (i == 0)
             draw_padlock(s, cx, cy, FLAT_TEXT);
         else if (i == 1)
