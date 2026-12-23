@@ -143,6 +143,39 @@ static uint32_t kui_key_of(uint32_t key)
     }
 }
 
+uint32_t kui_key_of_event(const void *event, size_t size, uint32_t *modifiers)
+{
+    if (modifiers != NULL)
+        *modifiers = 0;
+    if (event == NULL || size != sizeof(struct input_event))
+        return 0;
+    const struct input_event *in = event;
+    uint32_t mods = kui_modifiers(in->modifiers);
+    if (modifiers != NULL)
+        *modifiers = mods;
+    uint32_t key = kui_key_of(in->key);
+    if (key != 0 || !(mods & (KUI_MOD_CTRL | KUI_MOD_ALT)))
+        return key;
+    /* Ctrl (or Alt) with a letter: a shortcut, by the key's plain letter */
+    if (in->codepoint >= 'a' && in->codepoint <= 'z')
+        return in->codepoint;
+    if (in->codepoint >= 'A' && in->codepoint <= 'Z')
+        return in->codepoint - 'A' + 'a';
+    /* 1.1: ... or a digit or = - + , (Terminal's Ctrl+1..9, Ctrl+=), by
+     * the key (Shift or the layout may change the character) */
+    if (in->key >= KEY_1 && in->key <= KEY_9)
+        return '1' + (in->key - KEY_1);
+    switch (in->key) {
+    case KEY_0:        return '0';
+    case KEY_EQUAL:    return '=';
+    case KEY_KP_PLUS:  return '+';
+    case KEY_MINUS:
+    case KEY_KP_MINUS: return '-';
+    case KEY_COMMA:    return ',';
+    default:           return 0;
+    }
+}
+
 static size_t utf8_put(uint32_t c, char out[4])
 {
     if (c < 0x80) {
@@ -229,16 +262,9 @@ static void key_event(struct runner *r, const struct input_event *in)
     if (in->action == KEY_ACTION_RELEASE)
         return;
     r->alt_alone = false;               /* Alt with another key: not alone */
-    uint32_t mods = kui_modifiers(in->modifiers);
-    uint32_t key = kui_key_of(in->key);
+    uint32_t mods;
+    uint32_t key = kui_key_of_event(in, sizeof *in, &mods);
     uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
-    /* Ctrl (or Alt) with a letter: a shortcut, by the key's plain letter */
-    if (key == 0 && (mods & (KUI_MOD_CTRL | KUI_MOD_ALT)) && in->codepoint >= 'a' &&
-        in->codepoint <= 'z')
-        key = in->codepoint;
-    if (key == 0 && (mods & (KUI_MOD_CTRL | KUI_MOD_ALT)) && in->codepoint >= 'A' &&
-        in->codepoint <= 'Z')
-        key = in->codepoint - 'A' + 'a';
     if (key != 0) {
         struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
                                .modifiers = mods, .time_ms = time };

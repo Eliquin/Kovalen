@@ -552,6 +552,8 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     n->ring = index;
     n->in_layer = kind == KUI_LAYER ? index : up->in_layer;
     take_props(n, p);
+    if (n->p.flags & KUI_RAW_KEYS)      /* (a custom: take_props) its own cursor */
+        n->ring = KUI_NONE;             /* shows it has the keys, not a ring    */
     uint64_t key = part_key != 0 ? part_key : n->p.key;
     if (key == 0)                       /* by kind and place among siblings */
         key = mix(POSITIONAL_TAG ^ ((uint64_t)kind << 32 | up->children));

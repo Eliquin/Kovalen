@@ -826,7 +826,12 @@ while it has the keys and no menu or dialog does, kui_run hands every
 platform key event to update untouched (`KUI_WHAT_RAW_KEY`,
 `kui_msg.raw`; `kui_app_raw_key` for a self-test) - no Tab focus moves,
 access keys, shortcuts or undo; the program offers its own keys out.
-Only the person's keys: agents still act through kui_act. Pointer
+Only the person's keys: agents still act through kui_act. Such an
+element draws no focus ring (its own cursor shows the focus), and
+`kui_key_of_event` reads a raw event as kui would (the key, the
+character, the modifiers; with Ctrl or Alt held also the digits, `=`,
+`+`, `-` and `,`, for shortcuts like Ctrl+= ), so the program's own
+shortcuts match kui's. Pointer
 messages of a `KUI_TRACK` element carry the modifiers held
 (`kui_msg.modifiers`: Terminal's Shift+click), the middle button on an
 element with a message sends `KUI_WHAT_MIDDLE` (a tab closes so), and

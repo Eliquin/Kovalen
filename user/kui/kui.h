@@ -423,7 +423,9 @@ enum kui_button_style {
                                            struct input_event; KUI_WHAT_RAW_KEY,
                                            kui_msg.raw): no focus moves with
                                            Tab, no access keys, no shortcuts,
-                                           no undo. For a terminal; the program
+                                           no undo, and no focus ring (its own
+                                           cursor shows it has the keys). For a
+                                           terminal; the program
                                            offers its own keys to get out (a
                                            tab switch, a menu key). Only the
                                            person's keys: agents act through
@@ -1076,7 +1078,9 @@ enum kui_key {
     KUI_KEY_ALT,                        /* Alt pressed and let go alone: the
                                            menu bar takes the keys (as F10)   */
     KUI_KEY_MENU,                       /* TK4c: the Menu (application) key   */
-    /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z' */
+    /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z';
+     * 1.1: with Ctrl or Alt also a digit '0'-'9' and '=', '+', '-', ','
+     * (Terminal's Ctrl+1..9 and Ctrl+=) */
 };
 #define KUI_MOD_SHIFT (1u << 0)
 #define KUI_MOD_CTRL  (1u << 1)
@@ -1717,6 +1721,11 @@ bool     kui_app_deliver(kui_app *app, const struct kui_msg *m);
  * returned: give kui nothing more for it. Else false: translate it into
  * kui_events as usual. kui_run calls it for every key; a self-test may. */
 bool     kui_app_raw_key(kui_app *app, const void *event, size_t size);
+/* 1.1 (TK7; Kovalen only): the kui_key kui_run makes of a platform key
+ * event (0: none - a character typed, a modifier), and its KUI_MOD_...
+ * in *modifiers (NULL: not wanted). So a program that takes raw keys
+ * checks its shortcuts once, the same way for both. */
+uint32_t kui_key_of_event(const void *event, size_t size, uint32_t *modifiers);
 /* Quitting (kui_quit or closed): true and its code. */
 bool     kui_app_done(const kui_app *app, int *code);
 /* Called (from any thread) when kui_post queued a message, so a sleeping
