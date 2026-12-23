@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 1             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 2             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1182,6 +1182,8 @@ enum kui_cursor {
     KUI_CURSOR_TEXT,                    /* over a text box's text             */
     KUI_CURSOR_RESIZE_LR,               /* a splitter between columns         */
     KUI_CURSOR_RESIZE_UD,               /* ... between rows                   */
+    KUI_CURSOR_NONE,                    /* 1.2: no pointer (a film playing in
+                                           full screen, the pointer still)   */
 };
 enum kui_cursor kui_cursor(const kui_ui *ui);
 
@@ -1287,6 +1289,9 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 enum kui_drop_phase {
     KUI_DROP_ENTER = 1, KUI_DROP_OVER, KUI_DROP_LEAVE, KUI_DROP_DROP, KUI_DROP_DONE,
 };
+/* 1.2: a frame is coming (kui_frames): source PROGRAM, .value the
+ * monotonic nanoseconds at which the frame drawn now reaches the screen. */
+#define KUI_WHAT_FRAME     31
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1752,6 +1757,29 @@ int kui_tray_menu(kui_app *app, uint32_t id, const struct kui_tray_item *items, 
 int kui_tray_remove(kui_app *app, uint32_t id);
 /* Whether icon `id` is set, and with which message (0: not). */
 uint32_t kui_app_tray(const kui_app *app, uint32_t id);
+
+/* 1.2: FRAMES AND FULL SCREEN (a film, a game).
+ *
+ * kui_frames: while `msg` is not 0, update gets `msg` (KUI_WHAT_FRAME)
+ * once for every frame the desktop composes, just before the main window
+ * is drawn for it, with .value the time that frame is shown - so a film
+ * picks the picture due then, and a game moves to where it is then. One
+ * refresh, one message: nothing is queued up while the app is slow. 0
+ * stops them; a still window costs nothing. Headless (a self-test)
+ * nothing sends it - the test sends its own (kui_app_deliver).
+ * kui_app_frames: the message asked for (0: none).
+ *
+ * kui_full_screen: the main window covers the whole screen (true), or
+ * goes back to where it was (false); the new size comes as usual (a
+ * KUI_TELL_SIZE element, kui_frame_points). The desktop may refuse:
+ * then kui_app_full_screen says false again on the next turn.
+ * kui_app_full_screen: what is asked now (headless: what was asked).
+ * Both 0, or -EINVAL (no app). Neither is an element: no agent action
+ * reaches them, only the program's own code. */
+int      kui_frames(kui_app *app, uint32_t msg);
+uint32_t kui_app_frames(const kui_app *app);
+int      kui_full_screen(kui_app *app, bool on);
+bool     kui_app_full_screen(const kui_app *app);
 
 /*
  * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app

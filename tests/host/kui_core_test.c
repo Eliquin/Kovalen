@@ -4912,6 +4912,16 @@ static void test_window_asks(void)
     CHECK(!kui__app_take_front(app) && kui_bring_to_front(app) == 0 && kui__app_take_front(app) &&
           !kui__app_take_front(app), "to the front, once");
 
+    /* 1.2: frames and full screen are asks, read back headless */
+    CHECK(kui_frames(NULL, 5) == -EINVAL && kui_full_screen(NULL, true) == -EINVAL &&
+          kui_app_frames(NULL) == 0 && !kui_app_full_screen(NULL), "no app");
+    CHECK(kui_app_frames(app) == 0 && kui_frames(app, 77) == 0 && kui_app_frames(app) == 77 &&
+          kui_frames(app, 0) == 0 && kui_app_frames(app) == 0, "frames on and off");
+    CHECK(!kui_app_full_screen(app) && kui_full_screen(app, true) == 0 &&
+          kui_app_full_screen(app) && kui_full_screen(app, false) == 0 &&
+          !kui_app_full_screen(app), "full screen asked and taken back");
+    CHECK(kui_version_minor() == 2, "1.2");
+
     /* watching handles: once each, then again only when asked */
     CHECK(kui_watch(app, -1, 5) == -EINVAL && kui_watch(app, 3, 0) == -EINVAL, "bad watches");
     CHECK(kui_watch(app, 3, 5) == 0 && kui_app_watching(app, 3) == 5, "watch 3");

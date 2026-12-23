@@ -111,6 +111,8 @@ struct kui_app {
     /* 1.1: what the app asked of its window (kui_run looks each turn) */
     uint32_t title_serial;
     bool     front;
+    uint32_t frames_msg;                /* 1.2: kui_frames                    */
+    bool     full_screen;               /* 1.2: kui_full_screen, as asked     */
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
     struct kui__tray tray[KUI_TRAY_MAX];
@@ -867,6 +869,32 @@ bool kui__app_take_front(kui_app *app)
     bool front = app->front;
     app->front = false;
     return front;
+}
+
+int kui_frames(kui_app *app, uint32_t msg)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->frames_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_frames(const kui_app *app)
+{
+    return app != NULL ? app->frames_msg : 0;
+}
+
+int kui_full_screen(kui_app *app, bool on)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->full_screen = on;
+    return 0;
+}
+
+bool kui_app_full_screen(const kui_app *app)
+{
+    return app != NULL && app->full_screen;
 }
 
 int kui_watch(kui_app *app, int handle, uint32_t msg)

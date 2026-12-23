@@ -952,6 +952,21 @@ top. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 
+**Built in 1.2 (23 December 2026, for the Video Player):** frames paced
+by the screen and full screen. `kui_frames(app, msg)` asks for a
+message before every frame the desktop composes (`KUI_WHAT_FRAME`,
+source PROGRAM, `.value` the monotonic nanoseconds at which the frame
+drawn now reaches the screen; 0 stops them; kui_run asks the desktop
+with `wm_window_animate`, and a desktop that refuses sends none, so a
+program keeps its own timer as the fallback, as the player's 40 ms tick
+does; a hidden or minimized window gets no frames either).
+`kui_full_screen(app, on)` asks for the whole screen; a desktop that
+refuses takes the ask back, so `kui_app_full_screen` always says what
+is so. `KUI_CURSOR_NONE` hides the pointer over an element (a film
+playing). Each is the program's own call - not an element, so no agent
+reaches it - and a self-test reads them back headless (`kui_app_frames`,
+`kui_app_full_screen`). `kui_version_minor()` is 2.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

@@ -60,6 +60,9 @@ struct runner {
      * for once, right after it), the window is shown and it is active. */
     uint32_t shown_msg;
     bool frame_asked, on_screen, visible, active, in_front;
+    /* 1.2: kui_frames (the desktop sends a frame callback per refresh
+     * while animating) and kui_full_screen, as last told to the desktop */
+    bool animating, full_screen;
     /* 1.1: what the app asked for, carried out (asks()). */
     uint32_t title_serial;
     uint32_t tray_serial[KUI_TRAY_MAX];
@@ -381,6 +384,7 @@ static void set_cursor(struct wm_window *window, kui_ui *ui, uint32_t *now)
     static const uint32_t shapes[] = {
         [KUI_CURSOR_ARROW] = WM_CURSOR_ARROW, [KUI_CURSOR_TEXT] = WM_CURSOR_TEXT,
         [KUI_CURSOR_RESIZE_LR] = WM_CURSOR_RESIZE_LR, [KUI_CURSOR_RESIZE_UD] = WM_CURSOR_RESIZE_UD,
+        [KUI_CURSOR_NONE] = WM_CURSOR_NONE,
     };
     enum kui_cursor c = kui_cursor(ui);
     uint32_t shape = (unsigned)c < sizeof shapes / sizeof shapes[0] ? shapes[c] : WM_CURSOR_ARROW;
@@ -640,6 +644,19 @@ static void asks(struct runner *r)
     }
     if (kui__app_take_front(r->app) && r->window != NULL)
         (void)wm_window_control(wm_window_id(r->window), WM_ACTION_ACTIVATE);
+    /* 1.2: frames per refresh while the app wants them; full screen. A
+     * refused full screen is taken back in the app, so it can say so. */
+    bool animate = kui_app_frames(r->app) != 0 && r->window != NULL;
+    if (animate != r->animating && r->window != NULL &&
+        wm_window_animate(r->window, animate) == 0)
+        r->animating = animate;         /* refused: tried again next turn */
+    bool full = kui_app_full_screen(r->app);
+    if (full != r->full_screen && r->window != NULL) {
+        if (wm_window_set_fullscreen(r->window, full) == 0)
+            r->full_screen = full;
+        else
+            (void)kui_full_screen(r->app, r->full_screen);
+    }
     for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
         struct extra *x = &r->extra[i];
         struct kui__window_info info;
@@ -922,6 +939,13 @@ static void window_event(struct runner *r, uint32_t win, const struct wm_event *
         if (win == 0 && r->frame_asked) {
             r->frame_asked = false;
             r->on_screen = true;
+        }
+        if (win == 0 && r->animating && kui_app_frames(r->app) != 0) {
+            /* 1.2: the picture due at this refresh; drawn right after */
+            struct kui_msg m = { .size = sizeof m, .msg = kui_app_frames(r->app),
+                                 .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_FRAME,
+                                 .value = (int64_t)ev->frame.next_ns };
+            (void)kui_app_deliver(r->app, &m);
         }
         break;
     case WM_EVENT_RESIZE:
