@@ -326,6 +326,38 @@ static void build_inventory(void)
     }
 }
 
+/* Two sensors that left their range and came back, and one report from
+ * the kernel watchdog: for the Events page only (after diagnose, so the
+ * other pages stay as the old code's pictures have them). */
+void scene_events(void)
+{
+    struct snapshot *s = &scene_snap;
+    static const struct { uint64_t at; uint8_t from, to, unit; int64_t value; const char *name; }
+        list[] = {
+        { 21000, STATUS_OK, STATUS_WARN, UNIT_CELSIUS, 91000, "Processor: Core 3" },
+        { 24000, STATUS_WARN, STATUS_OK, UNIT_CELSIUS, 78000, "Processor: Core 3" },
+        { 52000, STATUS_OK, STATUS_BAD, UNIT_PERCENT, 2000, "Battery: Charge" },
+    };
+    for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
+        struct event *e = &s->events[s->event_count++];
+        e->uptime_ms = list[i].at;
+        e->unix_time = s->unix_time - (int64_t)((s->uptime_ms - list[i].at) / 1000);
+        e->from = list[i].from;
+        e->to = list[i].to;
+        e->unit = list[i].unit;
+        e->value = list[i].value;
+        strlcpy(e->name, list[i].name, sizeof e->name);
+    }
+    s->events_total = s->event_count;
+    s->wd_valid = true;
+    struct wd_event *w = &s->wd_events[s->wd_count++];
+    w->uptime_ms = 40000;
+    w->kind = HWINFO_WD_STORM;
+    w->cpu = 2;
+    w->value = 18000;
+    strlcpy(w->text, "IRQ 9 (ACPI SCI): 18000 a second for 2 s", sizeof w->text);
+}
+
 void scene_build(void)
 {
     memset(&scene_snap, 0, sizeof scene_snap);

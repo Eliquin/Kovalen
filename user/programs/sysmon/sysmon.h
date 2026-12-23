@@ -58,7 +58,7 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "settings.h"
-#include "look/look.h"
+#include "kui/kui.h"
 #include "lib/time.h"
 #include "init_client.h"
 
@@ -473,7 +473,7 @@ const struct hwinfo_thermal_sensor *thermal_sensor_of(const struct snapshot *sna
 struct info_row {
     char     label[32];
     char     value[160];
-    uint32_t color;
+    enum kui_color_token color;     /* the value's (KUI_C_DISABLED: unavailable) */
 };
 size_t power_battery_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
 size_t power_policy_rows(const struct snapshot *snap, struct info_row *rows, size_t max);
@@ -725,6 +725,7 @@ int selftest_run(void);
 /* The reference pictures from scene.c's made-up machine (main.c);
  * returns the number that differ. */
 void scene_build(void);
+void scene_events(void);            /* the Events page's events, added */
 /* While the pictures are drawn, the sensors' histories are the scene's
  * (two minutes from a formula), not the sampler's. */
 extern bool scene_active;
@@ -733,136 +734,177 @@ int  sysmon_pictures(void);
 
 /* ---------------------------------------------------------------- ui ---- */
 
+/*
+ * THE WINDOW is a kui app (view.c and the view_*.c pages): the view is a
+ * function of `app` and the held snapshot, described again for every
+ * message; kui keeps the scroll positions, the keyboard's place and the
+ * focus. The sampler thread does the system calls and publishes
+ * snapshots; a timer on the UI thread (MSG_TICK) looks for a newer one
+ * at the refresh rate and only then is the view described again.
+ */
 enum page { PAGE_SUMMARY, PAGE_SENSORS, PAGE_THERMAL, PAGE_POWER, PAGE_DEVICES,
             PAGE_FIRMWARE, PAGE_DIAGNOSTICS, PAGE_EVENTS, PAGE_DRIVERS, PAGE_SERVICES,
             PAGE_COUNT };
+extern const char *const page_names[PAGE_COUNT];
+extern const char *const page_keys[PAGE_COUNT];   /* "summary", ... (settings) */
 
-struct fonts {
-    const struct gfx_font *small, *normal, *bold, *medium, *title, *mono;
+enum msg {
+    MSG_NONE,
+    MSG_CLOSE, MSG_QUIT, MSG_KEYS, MSG_CHOICES,
+    MSG_TICK,                       /* look for a new snapshot              */
+    MSG_MESSAGE_END, MSG_MESSAGE_CLOSE,
+    MSG_NAV_MENU,                   /* the hamburger: names on the rail     */
+    MSG_RESET, MSG_COPY, MSG_SAVE, MSG_INVENTORY, MSG_COPY_SELECTED, MSG_FIND,
+    MSG_PAGE_NEXT, MSG_PAGE_PREVIOUS,
+    MSG_SENSOR_ROWS,                /* the sensor tree (a list)             */
+    MSG_MARGIN,                     /* .value: the new amber margin         */
+    MSG_SENSOR_FILTER,              /* the sensors' search field            */
+    MSG_DEVICE_SEARCH, MSG_DEVICE_ROWS,
+    MSG_SERVICE_ROWS,
+    MSG_FOCUS_LATER,                /* give a field the keyboard, next frame */
+    MSG_PAGE_0 = 64,                /* + page                               */
+    MSG_RATE_0 = 80,                /* + index into rate_ms (a segment)     */
+    MSG_GROUP_0 = 96,               /* + group: its chevron, value: open    */
 };
-extern struct fonts fonts;
-void ui_init(void);
-
-#define COLOR_BACKGROUND    LOOK_SIDEBAR
-#define COLOR_PANEL         LOOK_WINDOW
-#define COLOR_GRAPH         gfx_rgb(0x1E, 0x1E, 0x1E)
-#define COLOR_SELECTED      gfx_rgba(0x2D, 0x7D, 0xD2, 0x70)
-#define COLOR_NONE          gfx_rgb(0x80, 0x80, 0x80)
-
-uint32_t status_color(enum status s);
-uint32_t severity_color(enum severity s);
-void draw_status_dot(struct gfx_surface *s, int32_t cx, int32_t cy, enum status st);
-void draw_sparkline(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
-                    uint32_t count, uint32_t color);
-/* A history graph with its range drawn as bands; values oldest first. */
-void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
-                  uint32_t count, const struct range *range, enum unit u, uint32_t color);
-void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t size,
-               uint32_t color);
-void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_search(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_chevron_right(struct gfx_surface *s, int32_t x, int32_t y, bool open, uint32_t color);
-void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
-                           uint32_t fill, uint32_t stroke);
-
-/* The window's layout (main.c). */
-#define TOP_HEIGHT  48
-struct layout {
-    struct gfx_rect all, top, nav, content, header, body;
-    struct gfx_rect close;                          /* standalone only    */
-    struct gfx_rect nav_items[PAGE_COUNT];
-    bool nav_labels;
-    struct gfx_rect rates[RATE_COUNT];              /* the refresh choice */
-    struct gfx_rect reset, save, copy;              /* top bar buttons    */
-    struct gfx_rect message;
-};
-void layout_compute(const struct gfx_surface *s, struct layout *l);
-
-#define DIRTY_TOP      (1u << 0)
-#define DIRTY_NAV      (1u << 1)
-#define DIRTY_CONTENT  (1u << 2)
-#define DIRTY_ALL      (DIRTY_TOP | DIRTY_NAV | DIRTY_CONTENT)
 
 /* What the UI thread keeps (main.c). */
+#define SENSOR_FILTER_MAX 48
+#define DEVICE_SEARCH_MAX 48
 struct app {
-    struct wm_window *window;
-    bool     quit, visible;
+    kui_app *kui;
+    bool     scene;                 /* the reference pictures: no sampler    */
     enum page page;
     unsigned rate;                  /* index into rate_ms                    */
     unsigned margin;                /* amber within this many per cent       */
-    const struct snapshot *snap;    /* the one being drawn (held)            */
+    const struct snapshot *snap;    /* the one being shown (held)            */
     const struct inventory *inv;    /* held                                  */
-    int      hover_nav, hover_rate, hover_button;
-    char     message[160];
+    uint64_t shown_seq, shown_inv;
+    int      tick_timer, message_timer;
+    char     message[200];
     bool     message_error;
-    uint64_t message_until;
-    uint64_t draw_cost_us;
+    bool     nav_expanded;          /* the rail shows the pages' names       */
+    int32_t  width, height;         /* the window, points (the last frame)   */
     /* Sensors page. */
-    int64_t  sensor_scroll;         /* pixels                                */
     char     sensor_selected[32];   /* key of the selected sensor, "" none   */
+    int      group_selected;        /* a group's header selected, -1 none    */
     uint32_t collapsed;             /* bit = group index folded              */
-    int      sensor_hover;          /* visible row index, -1                 */
-    bool     dragging;
-    int32_t  drag_offset;
-    struct look_scrollbar scrollbar;
-    int      hover_margin;
+    char     sensor_filter[SENSOR_FILTER_MAX];
     /* Devices page. */
-    char     search[48];
-    bool     search_focused;
-    int64_t  device_scroll;
-    int      device_selected;       /* row index in the filtered list, -1    */
-    int      device_hover;
-    /* Diagnostics / Events / Summary pages. */
-    int64_t  diag_scroll, events_scroll, summary_scroll;
-    /* Drivers page. */
-    int64_t  drivers_scroll;
-    /* Thermal, Power and Firmware pages. */
-    int64_t  thermal_scroll, power_scroll, firmware_scroll;
+    char     search[DEVICE_SEARCH_MAX];
+    int      device_selected;       /* row in the filtered list, -1          */
     /* Services page. */
-    int64_t  services_scroll;
     char     service_selected[INIT_SERVICE_NAME_SIZE];  /* "" none            */
-    int      service_hover;         /* row index, -1                         */
 };
 extern struct app app;
-void app_invalidate(unsigned what);
 void app_message(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
+void app_set_page(enum page p);
+/* The report of what is shown now (the Copy and Save buttons, --report). */
+size_t app_report(char *out, size_t size);
 
-/* The pages. Each draws into l->body and takes the pointer and keys;
- * pointer/key return true when the page changed (redraw). */
-void summary_draw(struct gfx_surface *s, const struct layout *l);
-bool summary_pointer(const struct layout *l, const struct input_event *e);
-void sensors_draw(struct gfx_surface *s, const struct layout *l);
-bool sensors_pointer(const struct layout *l, const struct input_event *e);
-bool sensors_key(const struct layout *l, const struct input_event *e);
-void devices_draw(struct gfx_surface *s, const struct layout *l);
-bool devices_pointer(const struct layout *l, const struct input_event *e);
-bool devices_key(const struct layout *l, const struct input_event *e);
-void diagnostics_draw(struct gfx_surface *s, const struct layout *l);
-bool diagnostics_pointer(const struct layout *l, const struct input_event *e);
-void events_draw(struct gfx_surface *s, const struct layout *l);
-bool events_pointer(const struct layout *l, const struct input_event *e);
-void drivers_draw(struct gfx_surface *s, const struct layout *l);
-bool drivers_pointer(const struct layout *l, const struct input_event *e);
-void services_draw(struct gfx_surface *s, const struct layout *l);
-bool services_pointer(const struct layout *l, const struct input_event *e);
-bool services_key(const struct layout *l, const struct input_event *e);
-void thermal_draw(struct gfx_surface *s, const struct layout *l);
-bool thermal_pointer(const struct layout *l, const struct input_event *e);
-void power_draw(struct gfx_surface *s, const struct layout *l);
-bool power_pointer(const struct layout *l, const struct input_event *e);
-void firmware_draw(struct gfx_surface *s, const struct layout *l);
-bool firmware_pointer(const struct layout *l, const struct input_event *e);
-/* Scroll helper the list pages share: wheel and keys on a pixel offset. */
-bool scroll_by(int64_t *scroll, int64_t delta, int64_t total, int64_t visible);
-/* The height a wrapped paragraph needs at this width. */
-int32_t text_height(const struct gfx_font *font, int32_t width, const char *text);
-/* "Label      value" on one line: the label grey in label_w pixels. */
-void draw_key_value(struct gfx_surface *s, int32_t x, int32_t y, int32_t label_w, int32_t w,
-                    const char *label, const char *value, uint32_t value_color);
-/* The wheel and the keys on a page that only scrolls (Summary,
- * Diagnostics, Events); `total` is what the page measured last time. */
-bool page_scroll_pointer(int64_t *scroll, int64_t total, const struct layout *l,
-                         const struct input_event *e);
+/* view.c: the window, its frame and the shared pieces of the pages. */
+void sysmon_view(kui_ui *ui, const void *state, void *user);
+int  view_setup(kui_ui *ui);        /* templates, classes (kui_app_def.setup) */
+kui_id view_root_id(void);
+kui_id view_id(const char *const *path, size_t count);
+enum kui_color_token status_token(enum status s);
+enum kui_color_token severity_token(enum severity s);
+enum kui_color_token verdict_token(enum verdict v);
+/* A status dot (9 points) in a row. */
+void view_dot(kui_ui *ui, uint64_t key, enum kui_color_token color);
+/* A theme colour with another alpha (a tint behind a pill), and a pill:
+ * a caption on a rounded tint (width 0: as wide as its text). */
+uint32_t view_tint(kui_ui *ui, enum kui_color_token token, uint32_t alpha);
+void view_pill(kui_ui *ui, uint64_t key, const char *text, uint32_t argb, int32_t width);
+/* A card (kui_card's colours, edge and corners) with padding of its own
+ * (kui_card's is fixed at 12 points): give it .pad. */
+#define view_card(ui, ...)                                                     \
+    kui_column(ui, .background = KUI_TOKEN(KUI_C_CARD),                        \
+               .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8, __VA_ARGS__)
+/* "Measuring..." or a reason, centred on the page. */
+void view_note(kui_ui *ui, const char *text);
+/* A section's title on a page ("Processor", "Right now"). */
+void view_heading(kui_ui *ui, uint64_t key, const char *text);
+/* A card with a title (and an optional line under it) holding
+ * "label  value" rows; label_w points for the labels. */
+void view_kv_card(kui_ui *ui, uint64_t key, const char *title, const char *subtitle,
+                  const struct info_row *rows, size_t n, int32_t width);
+/* One "label  value" row (the value wraps). */
+void view_kv(kui_ui *ui, uint64_t key, int32_t label_w, const char *label, const char *value,
+             enum kui_color_token color);
+/* The page's box in points (from the last frame's size). */
+int32_t view_page_width(void);
+int32_t view_page_height(void);
+/* The text width of a font token at the window's scale, in points. */
+int32_t view_text_width(kui_ui *ui, enum kui_font_token f, const char *text);
+
+/* Painters (ui.c). Each keeps what it draws in its struct, so the struct
+ * must stay alive (static) until the next view: kui draws later. */
+struct spark_paint {
+    struct kui_painter painter;
+    const int64_t *values;          /* the held snapshot's                    */
+    uint32_t count;
+    enum kui_color_token color;
+};
+void spark_painter(struct spark_paint *p, const int64_t *values, uint32_t count,
+                   enum kui_color_token color, uint64_t version);
+struct history_paint {
+    struct kui_painter painter;
+    char     key[32];               /* the sensor's (sensor_history)         */
+    struct range range;
+    enum unit unit;
+    enum kui_color_token color;
+};
+void history_painter(struct history_paint *p, const char *key, const struct range *range,
+                     enum unit u, enum kui_color_token color, uint64_t version);
+/* The Summary's verdict mark and Diagnostics' finding marks. */
+struct mark_paint {
+    struct kui_painter painter;
+    int      kind;                  /* enum verdict, or 10 + enum severity   */
+};
+void verdict_painter(struct mark_paint *p, enum verdict v);
+void severity_painter(struct mark_paint *p, enum severity s);
+/* The pages' icons (white shapes the rail tints), drawn at `scale`. */
+void icons_draw(uint32_t scale);
+const struct gfx_surface *page_icon(enum page p);
+const struct gfx_surface *menu_icon(void);
+
+/* The pages (view_*.c): each describes itself into the page's box; the
+ * ones with input take their messages (true: it was theirs). */
+void summary_view(kui_ui *ui);
+void sensors_view(kui_ui *ui);
+bool sensors_update(const struct kui_msg *m);
+void sensors_copy(void);            /* Ctrl+C: the selected sensor         */
+bool sensors_key(int32_t key, uint32_t mods);
+void thermal_view(kui_ui *ui);
+void power_view(kui_ui *ui);
+void devices_view(kui_ui *ui);
+bool devices_update(const struct kui_msg *m);
+void devices_copy(void);
+kui_id devices_search_id(void);
+void devices_forget(void);          /* the cached rows (a new scene)       */
+kui_id sensors_filter_id(void);
+void firmware_view(kui_ui *ui);
+void diagnostics_view(kui_ui *ui);
+void diagnostics_copy(void);
+void events_view(kui_ui *ui);
+void drivers_view(kui_ui *ui);
+void services_view(kui_ui *ui);
+bool services_update(const struct kui_msg *m);
+void services_copy(void);
+/* Case-insensitive "needle in haystack" (ASCII; other bytes as they are). */
+bool text_contains(const char *hay, const char *needle);
+/* Put text on the clipboard and say so (or why not). */
+void app_copy_text(const char *what, const char *text, size_t length);
+/* `sysmon --json`: what the System Monitor sees, for programs and agents
+ * (json.c), in the /bin commands' JSON shape (command.h). */
+struct command;
+int  sysmon_json_cli(int argc, char **argv);
+void sysmon_json_write(struct command *c, const struct snapshot *snap);
+/* main.c: the app's definition, and the app headless on scene.c's
+ * machine as a person would leave `page` (the selftest's window checks). */
+struct kui_app_def sysmon_app_def(int32_t width, int32_t height);
+int  scene_open(enum page page, kui_app **out);
+void scene_close(kui_app *a);
 
 /* The device list (view_devices.c builds it from the inventory; also
  * the report's inventory section). */

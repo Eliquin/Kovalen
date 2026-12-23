@@ -1,22 +1,29 @@
 /*
  * view_sensors.c - the Sensors page: every sensor in a tree by device.
  *
- *   Sensor | Current | Min | Max | Average | Expected range | Status | (sparkline)
+ *   [o 41 in range  o 2 near a limit ...]  [Filter sensors]   Amber within [10 ^v] %
+ *   Sensor | Current | Min | Max | Average | Expected range | Status | Last minute
+ *   v Processor  Intel Core i7 . 9
+ *       Package temperature   61.0 C ...
  *
- * A group header folds its sensors (click it, or Left/Right). Click a
- * sensor (or Up/Down) to select it: a panel below shows its 10-minute
- * history with the range drawn as bands, and where the range comes from.
- * A sensor that cannot be read says why across its value columns, in
- * grey. Narrow windows drop columns, least important first (sparkline,
- * average, minimum, range). The amber band ("near a limit") is set at the
- * top right, in per cent of the range.
+ * The tree is a kui list (one Tab stop; Up/Down, Page Up/Down, Home/End
+ * move the selection, and kui keeps it in view). A group's chevron, Enter
+ * on its header, or Left/Right fold and unfold it; Left on a sensor goes
+ * to its group. The selected sensor's 10-minute history, with its range
+ * drawn as bands and where the range comes from, is in the panel under
+ * the table when the window is tall enough. A sensor that cannot be read
+ * says why across its value columns, in grey. Narrow windows drop
+ * columns, least important first (sparkline, average, minimum, range,
+ * maximum).
  *
- * Scrolling is by pixels (wheel, scroll bar, keys), so it moves smoothly
- * and the selected row stays put while new values arrive.
+ * The filter (Ctrl+F) keeps the sensors whose name, key or group holds
+ * the typed text, with their groups open; Esc in it clears it. Ctrl+C
+ * copies the selected sensor's values as text. The amber margin ("near
+ * a limit", in per cent of the range) is the sampler's: it applies from
+ * the next sample and is remembered (sample.margin).
  */
 #include "sysmon.h"
 
-#define TOOL_H     36
 #define HEAD_H     28
 #define ROW_H      28
 #define PANEL_H    220
@@ -32,7 +39,7 @@ static const int32_t column_widths[COL_COUNT] = { 0, 92, 80, 80, 84, 140, 108, 7
 static const enum column drop_order[] = { COL_SPARK, COL_AVG, COL_MIN, COL_RANGE, COL_MAX };
 
 struct columns {
-    int32_t x[COL_COUNT], w[COL_COUNT];
+    int32_t w[COL_COUNT];
     bool on[COL_COUNT];
 };
 
@@ -41,18 +48,14 @@ struct vrow {
     int16_t sensor;                     /* -1: the group's header */
 };
 
-struct sensor_layout {
-    struct gfx_rect tool, head, table, panel;
-    struct gfx_rect minus, plus;        /* the amber margin */
-    struct columns cols;
-};
-
 static struct vrow vrows[ROWS_MAX];
 static size_t vrow_count;
+static struct spark_paint sparks[ROWS_MAX];
+static struct history_paint panel_history;
 
-/* --------------------------------------------------------- the layout -- */
+/* ------------------------------------------------------------- the rows -- */
 
-static void columns_compute(int32_t x, int32_t w, struct columns *c)
+static void columns_compute(int32_t w, struct columns *c)
 {
     for (int i = 0; i < COL_COUNT; i++)
         c->on[i] = true;
@@ -64,35 +67,17 @@ static void columns_compute(int32_t x, int32_t w, struct columns *c)
         fixed -= column_widths[drop_order[k]];
     }
     c->w[COL_NAME] = w - fixed > 120 ? w - fixed : 120;
-    int32_t at = x;
-    for (int i = 0; i < COL_COUNT; i++) {
-        c->x[i] = at;
-        if (i != COL_NAME)
-            c->w[i] = c->on[i] ? column_widths[i] : 0;
-        at += c->w[i];
-    }
+    for (int i = 1; i < COL_COUNT; i++)
+        c->w[i] = c->on[i] ? column_widths[i] : 0;
 }
 
-static bool panel_shown(const struct layout *l)
+static bool matches(const struct snapshot *s, const struct sensor *sen)
 {
-    return app.sensor_selected[0] != '\0' && l->body.h >= TOOL_H + HEAD_H + 3 * ROW_H + PANEL_H;
-}
-
-static void sensor_layout(const struct layout *l, struct sensor_layout *sl)
-{
-    struct gfx_rect b = l->body;
-    sl->tool = gfx_rect_make(b.x + 12, b.y, b.w - 24, TOOL_H);
-    int32_t pw = 28;
-    sl->plus = gfx_rect_make(sl->tool.x + sl->tool.w - pw, sl->tool.y + 4, pw, 26);
-    sl->minus = gfx_rect_make(sl->plus.x - 54 - pw, sl->tool.y + 4, pw, 26);
-    int32_t panel_h = panel_shown(l) ? PANEL_H : 0;
-    sl->head = gfx_rect_make(b.x, b.y + TOOL_H + 2, b.w, HEAD_H);
-    int32_t top = sl->head.y + HEAD_H;
-    int32_t th = b.y + b.h - top - (panel_h > 0 ? panel_h + 10 : 0);
-    sl->table = gfx_rect_make(b.x, top, b.w, th > 0 ? th : 0);
-    sl->panel = panel_h > 0 ? gfx_rect_make(b.x, b.y + b.h - panel_h, b.w, panel_h)
-                            : gfx_rect_make(0, 0, 0, 0);
-    columns_compute(b.x + 12, b.w - 24 - LOOK_SCROLLBAR_SIZE, &sl->cols);
+    const char *f = app.sensor_filter;
+    if (f[0] == '\0')
+        return true;
+    return text_contains(sen->name, f) || text_contains(sen->key, f) ||
+           (sen->group < s->group_count && text_contains(s->groups[sen->group].name, f));
 }
 
 static void build_rows(void)
@@ -101,471 +86,486 @@ static void build_rows(void)
     const struct snapshot *s = app.snap;
     if (s == NULL)
         return;
+    bool filtering = app.sensor_filter[0] != '\0';
     for (uint32_t g = 0; g < s->group_count && g < GROUPS_MAX; g++) {
+        size_t header = vrow_count;
         vrows[vrow_count++] = (struct vrow){ (int16_t)g, -1 };
-        if (app.collapsed & (1u << g))
-            continue;
-        for (uint32_t i = 0; i < s->sensor_count && i < SENSORS_MAX; i++)
-            if (s->sensors[i].group == g && vrow_count < ROWS_MAX)
+        size_t members = 0;
+        /* Filtering opens every group with a match, folded or not. */
+        bool open = filtering || !(app.collapsed & (1u << g));
+        for (uint32_t i = 0; i < s->sensor_count && i < SENSORS_MAX; i++) {
+            if (s->sensors[i].group != g || !matches(s, &s->sensors[i]))
+                continue;
+            members++;
+            if (open && vrow_count < ROWS_MAX)
                 vrows[vrow_count++] = (struct vrow){ (int16_t)g, (int16_t)i };
+        }
+        if (filtering && members == 0)
+            vrow_count = header;        /* a group with nothing to show */
     }
 }
 
-static const struct sensor *selected_sensor(int *row)
+/* The selected row in vrows (-1 none), and the selected sensor (NULL
+ * none) even when its group is folded. */
+static int selected_row(void)
 {
-    if (row != NULL)
-        *row = -1;
+    for (size_t r = 0; r < vrow_count; r++) {
+        if (vrows[r].sensor < 0) {
+            if (app.sensor_selected[0] == '\0' && vrows[r].group == app.group_selected)
+                return (int)r;
+            continue;
+        }
+        if (strcmp(app.snap->sensors[vrows[r].sensor].key, app.sensor_selected) == 0)
+            return (int)r;
+    }
+    return -1;
+}
+
+static const struct sensor *selected_sensor(void)
+{
     if (app.snap == NULL || app.sensor_selected[0] == '\0')
         return NULL;
-    for (size_t r = 0; r < vrow_count; r++) {
-        if (vrows[r].sensor < 0)
-            continue;
-        const struct sensor *sen = &app.snap->sensors[vrows[r].sensor];
-        if (strcmp(sen->key, app.sensor_selected) == 0) {
-            if (row != NULL)
-                *row = (int)r;
-            return sen;
-        }
-    }
-    /* Folded away or gone: still show its panel if it exists. */
     for (uint32_t i = 0; i < app.snap->sensor_count; i++)
         if (strcmp(app.snap->sensors[i].key, app.sensor_selected) == 0)
             return &app.snap->sensors[i];
     return NULL;
 }
 
-/* ----------------------------------------------------------- drawing -- */
+/* ---------------------------------------------------------------- view -- */
 
-static void draw_toolbar(struct gfx_surface *s, const struct sensor_layout *sl)
+static void cell(kui_ui *ui, uint64_t key, const char *text, int32_t w, enum kui_align align,
+                 enum kui_font_token font, enum kui_color_token color)
+{
+    kui_text(ui, text, .key = key, .width = KUI_FIXED(w), .height = KUI_GROW,
+             .text_align = align, .pad = { .left = 6, .right = 8 }, .font = KUI_FONT(font),
+             .color = KUI_TOKEN(color));
+}
+
+static void toolbar(kui_ui *ui, int32_t w)
 {
     const struct snapshot *snap = app.snap;
-    unsigned ok = 0, warn = 0, bad = 0, na = 0, nolimit = 0;
-    for (uint32_t i = 0; snap != NULL && i < snap->sensor_count; i++) {
+    unsigned ok = 0, warn = 0, bad = 0, other = 0;
+    for (uint32_t i = 0; i < snap->sensor_count; i++) {
         const struct sensor *sen = &snap->sensors[i];
-        if (!sen->valid) na++;
+        if (!sen->valid) other++;
         else if (sen->status == STATUS_OK) ok++;
         else if (sen->status == STATUS_WARN) warn++;
         else if (sen->status == STATUS_BAD) bad++;
-        else nolimit++;
+        else other++;
     }
-    int32_t x = sl->tool.x;
-    struct { unsigned n; enum status st; const char *label; } parts[] = {
-        { ok, STATUS_OK, "in range" }, { warn, STATUS_WARN, "near a limit" },
-        { bad, STATUS_BAD, "out of range" }, { na + nolimit, STATUS_NONE, "no limit / not readable" },
+    struct { unsigned n; enum status st; const char *label, *brief; } parts[] = {
+        { ok, STATUS_OK, "in range", "in range" }, { warn, STATUS_WARN, "near a limit", "near" },
+        { bad, STATUS_BAD, "out of range", "out" },
+        { other, STATUS_NONE, "no limit / not readable", "no limit" },
     };
-    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-        char text[64];
-        snprintf(text, sizeof text, "%u %s", parts[i].n, parts[i].label);
-        draw_status_dot(s, x + 5, sl->tool.y + TOOL_H / 2 - 1, parts[i].st);
-        x += 14;
-        x = gfx_draw_text(s, fonts.normal, x, sl->tool.y + (TOOL_H - fonts.normal->line_height) / 2 - 1,
-                          text, LOOK_TEXT_2) + 18;
-    }
-    /* The amber margin: [-] 10 % [+] */
-    char text[32];
-    snprintf(text, sizeof text, "%u %%", app.margin);
-    int32_t label_w = gfx_text_width(fonts.normal, "Amber within");
-    if (sl->minus.x - label_w - 10 > x) {
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(sl->minus.x - label_w - 10, sl->tool.y,
-                                                        label_w, TOOL_H - 2),
-                         "Amber within", GFX_ALIGN_LEFT, LOOK_TEXT_3);
-    }
-    look_button(s, sl->minus, "\xE2\x88\x92", LOOK_BUTTON_NORMAL,
-                (app.hover_margin == 0 ? LOOK_HOT : 0) | (app.margin <= 1 ? LOOK_OFF : 0));
-    look_button(s, sl->plus, "+", LOOK_BUTTON_NORMAL,
-                (app.hover_margin == 1 ? LOOK_HOT : 0) | (app.margin >= 50 ? LOOK_OFF : 0));
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(sl->minus.x + sl->minus.w, sl->tool.y,
-                                                  sl->plus.x - sl->minus.x - sl->minus.w,
-                                                  TOOL_H - 2),
-                     text, GFX_ALIGN_CENTER, LOOK_TEXT);
-}
-
-static void draw_head(struct gfx_surface *s, const struct sensor_layout *sl)
-{
-    const struct columns *c = &sl->cols;
-    look_separator(s, sl->head.x + 8, sl->head.y + HEAD_H - 1, sl->head.w - 16);
-    for (int i = 0; i < COL_COUNT; i++) {
-        if (!c->on[i] || c->w[i] == 0)
-            continue;
-        bool right = i >= COL_CURRENT && i <= COL_AVG;
-        struct gfx_rect r = gfx_rect_make(c->x[i] + 6, sl->head.y, c->w[i] - 14, HEAD_H - 2);
-        gfx_draw_text_in(s, fonts.small, r, column_names[i],
-                         right ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT, LOOK_TEXT_3);
+    /* The counts in words when there is room, in brief (the full words
+     * in the tooltip and the name) in a middling window, none narrower. */
+    bool counts = w >= 760, brief = w < 1020;
+    kui_row(ui, KUI_KEY("tools"), .width = KUI_GROW, .height = KUI_FIXED(36),
+            .align_y = KUI_CENTER, .gap = 8, .pad = { .left = 4 }) {
+        if (counts) {
+            for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+                char text[64], shown[48];
+                snprintf(text, sizeof text, "%u %s", parts[i].n, parts[i].label);
+                snprintf(shown, sizeof shown, "%u %s", parts[i].n,
+                         brief ? parts[i].brief : parts[i].label);
+                kui_row(ui, KUI_KEY_N("count", i), .align_y = KUI_CENTER, .gap = 6,
+                        .pad = { .right = brief ? 4 : 8 }, .name = text, .tooltip = text) {
+                    view_dot(ui, kui_key("dot"), status_token(parts[i].st));
+                    kui_text(ui, shown, KUI_KEY("text"), .color = KUI_TOKEN(KUI_C_TEXT_2));
+                }
+            }
+        }
+        kui_field(ui, app.sensor_filter, KUI_KEY("filter"), .variant = KUI_FIELD_SEARCH,
+                  .width = KUI_FIXED(counts ? 200 : 240), .height = KUI_FIXED(30),
+                  .msg = MSG_SENSOR_FILTER, .max_length = SENSOR_FILTER_MAX - 1,
+                  .name = "Filter the sensors", .placeholder = "Filter sensors (Ctrl+F)");
+        kui_box(ui, .width = KUI_GROW);
+        /* The amber band: a spin box (typed, the arrows or its chevrons),
+         * 1 to 50 per cent of the range before a limit. */
+        if (w >= 560)
+            kui_text(ui, "Amber within", KUI_KEY("margin-label"),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_spinbox(ui, KUI_KEY("margin"), .value = (int32_t)app.margin, .min = 1, .max = 50,
+                    .msg = MSG_MARGIN, .width = KUI_FIXED(84),
+                    .name = "Amber within, per cent of the range",
+                    .tooltip = "Amber this near a limit, in per cent of the range");
+        kui_text(ui, "%", KUI_KEY("margin-unit"), .color = KUI_TOKEN(KUI_C_TEXT_3));
     }
 }
 
-static void draw_sensor_row(struct gfx_surface *s, const struct sensor_layout *sl, int32_t y,
-                            const struct sensor *sen)
+static void headings(kui_ui *ui, const struct columns *c)
 {
-    const struct columns *c = &sl->cols;
-    char text[96];
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(c->x[COL_NAME] + 32, y,
-                                                    c->w[COL_NAME] - 38, ROW_H),
-                     sen->name, GFX_ALIGN_LEFT, LOOK_TEXT);
-    enum unit u = (enum unit)sen->unit;
-    if (!sen->valid) {
-        /* "unavailable (reason)" across the value columns. */
-        int32_t x0 = c->x[COL_CURRENT] + 6;
-        int32_t x1 = c->on[COL_RANGE] ? c->x[COL_RANGE] + c->w[COL_RANGE]
-                                       : c->x[COL_STATUS];
-        snprintf(text, sizeof text, "unavailable (%s)", sen->reason[0] ? sen->reason : "no reading");
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x0, y, x1 - x0 - 8, ROW_H), text,
-                         GFX_ALIGN_LEFT, COLOR_NONE);
-    } else {
-        struct { enum column col; int64_t v; bool show; } values[] = {
-            { COL_CURRENT, sen->value, true },
-            { COL_MIN, sen->min, sen->has_stats },
-            { COL_MAX, sen->max, sen->has_stats },
-            { COL_AVG, sen->avg, sen->has_stats && u != UNIT_FLAG },
-        };
-        for (size_t k = 0; k < sizeof values / sizeof values[0]; k++) {
-            enum column col = values[k].col;
-            if (!c->on[col])
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(HEAD_H - 1),
+            .pad = { .left = 6 }) {
+        for (int i = 0; i < COL_COUNT; i++) {
+            if (!c->on[i])
                 continue;
-            if (values[k].show)
-                format_value(u, values[k].v, text, sizeof text);
-            else
-                snprintf(text, sizeof text, "\xE2\x80\x94");
-            gfx_draw_text_in(s, col == COL_CURRENT ? fonts.bold : fonts.normal,
-                             gfx_rect_make(c->x[col] + 6, y, c->w[col] - 14, ROW_H), text,
-                             GFX_ALIGN_RIGHT, col == COL_CURRENT ? LOOK_TEXT : LOOK_TEXT_2);
-        }
-        if (c->on[COL_RANGE]) {
-            format_range(&sen->range, u, text, sizeof text);
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(c->x[COL_RANGE] + 6, y,
-                                                            c->w[COL_RANGE] - 10, ROW_H),
-                             text[0] ? text : "\xE2\x80\x94", GFX_ALIGN_LEFT,
-                             text[0] ? LOOK_TEXT_2 : LOOK_TEXT_3);
+            bool right = i >= COL_CURRENT && i <= COL_AVG;
+            cell(ui, kui_key_n("col", (uint64_t)i), column_names[i], c->w[i],
+                 right ? KUI_END : KUI_START, KUI_F_CAPTION, KUI_C_TEXT_3);
         }
     }
-    enum status st = sen->valid ? (enum status)sen->status : STATUS_NONE;
-    draw_status_dot(s, c->x[COL_STATUS] + 12, y + ROW_H / 2 - 1, st);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(c->x[COL_STATUS] + 22, y,
-                                                    c->w[COL_STATUS] - 24, ROW_H),
-                     sen->valid ? status_name(st) : "Not available", GFX_ALIGN_LEFT,
-                     sen->valid && st != STATUS_NONE ? status_color(st) : COLOR_NONE);
-    if (c->on[COL_SPARK] && sen->spark_count >= 2)
-        draw_sparkline(s, gfx_rect_make(c->x[COL_SPARK] + 6, y + 5, c->w[COL_SPARK] - 12,
-                                        ROW_H - 10),
-                       sen->spark, sen->spark_count,
-                       st == STATUS_NONE ? LOOK_ACCENT_HOVER : status_color(st));
+    kui_separator(ui);
 }
 
-static void draw_group_row(struct gfx_surface *s, const struct sensor_layout *sl, int32_t y,
-                           int g)
+static void group_row(kui_ui *ui, size_t r, int g, const struct columns *c, bool chosen)
 {
-    const struct group *grp = &app.snap->groups[g];
-    const struct columns *c = &sl->cols;
-    bool open = !(app.collapsed & (1u << g));
-    icon_chevron_right(s, c->x[COL_NAME] + 10, y + ROW_H / 2, open, LOOK_TEXT_2);
-    int32_t x = gfx_draw_text(s, fonts.bold, c->x[COL_NAME] + 24,
-                              y + (ROW_H - fonts.bold->line_height) / 2, grp->name, LOOK_TEXT);
+    const struct snapshot *snap = app.snap;
+    const struct group *grp = &snap->groups[g];
+    bool open = app.sensor_filter[0] != '\0' || !(app.collapsed & (1u << g));
     /* The worst status in the group, so a folded group still shows it. */
     enum status worst = STATUS_NONE;
     unsigned count = 0;
-    for (uint32_t i = 0; i < app.snap->sensor_count; i++) {
-        const struct sensor *sen = &app.snap->sensors[i];
+    for (uint32_t i = 0; i < snap->sensor_count; i++) {
+        const struct sensor *sen = &snap->sensors[i];
         if (sen->group != g)
             continue;
         count++;
         if (sen->valid && sen->status > worst && sen->status <= STATUS_BAD)
             worst = (enum status)sen->status;
     }
-    char text[128];
+    char detail[128], name[200];
     if (grp->detail[0] != '\0')
-        snprintf(text, sizeof text, "%s \xC2\xB7 %u", grp->detail, count);
+        snprintf(detail, sizeof detail, "%s \xC2\xB7 %u", grp->detail, count);
     else
-        snprintf(text, sizeof text, "%u", count);
-    int32_t end = c->x[COL_STATUS] - 8;
-    if (end > x + 20)
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + 12, y, end - x - 12, ROW_H), text,
-                         GFX_ALIGN_LEFT, LOOK_TEXT_3);
-    if (worst != STATUS_NONE && !open) {
-        draw_status_dot(s, c->x[COL_STATUS] + 12, y + ROW_H / 2 - 1, worst);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(c->x[COL_STATUS] + 22, y,
-                                                        c->w[COL_STATUS] - 24, ROW_H),
-                         status_name(worst), GFX_ALIGN_LEFT, status_color(worst));
-    }
-}
-
-static void draw_panel(struct gfx_surface *s, struct gfx_rect r, const struct sensor *sen)
-{
-    look_card(s, r);
-    if (sen == NULL)
-        return;
-    enum unit u = (enum unit)sen->unit;
-    int32_t info_w = r.w >= 760 ? 300 : r.w / 3;
-    struct gfx_rect info = gfx_rect_make(r.x + 16, r.y + 12, info_w - 16, r.h - 24);
-    struct gfx_rect graph = gfx_rect_make(r.x + info_w + 8, r.y + 12, r.w - info_w - 24,
-                                          r.h - 24);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, info);
-    char title[128], text[160], a[48], b[48], c[48];
-    snprintf(title, sizeof title, "%s", app.snap->groups[sen->group].name);
-    gfx_draw_text(s, fonts.small, info.x, info.y, title, LOOK_TEXT_3);
-    gfx_draw_text_fit(s, fonts.medium, info.x, info.y + 16, sen->name, info.w, LOOK_TEXT);
-    int32_t y = info.y + 42;
-    if (sen->valid) {
-        format_value(u, sen->value, a, sizeof a);
-        gfx_draw_text(s, fonts.title, info.x, y, a, status_color(sen->status));
-        y += 32;
-        if (sen->has_stats) {
-            format_value(u, sen->min, a, sizeof a);
-            format_value(u, sen->max, b, sizeof b);
-            format_value(u, sen->avg, c, sizeof c);
-            snprintf(text, sizeof text, "min %s \xC2\xB7 max %s", a, b);
-            gfx_draw_text_fit(s, fonts.normal, info.x, y, text, info.w, LOOK_TEXT_2);
-            y += 20;
-            if (u != UNIT_FLAG) {
-                snprintf(text, sizeof text, "average %s", c);
-                gfx_draw_text_fit(s, fonts.normal, info.x, y, text, info.w, LOOK_TEXT_2);
-                y += 20;
+        snprintf(detail, sizeof detail, "%u", count);
+    snprintf(name, sizeof name, "%s, %u sensors, %s%s%s", grp->name, count,
+             open ? "open" : "folded", worst != STATUS_NONE ? ", worst " : "",
+             worst != STATUS_NONE ? status_name(worst) : "");
+    int32_t status_x = c->w[COL_NAME];
+    for (int i = COL_CURRENT; i < COL_STATUS; i++)
+        status_x += c->w[i];
+    int32_t name_w = view_text_width(ui, KUI_F_STRONG, grp->name);
+    kui_item(ui, .value = (int32_t)r, KUI_KEY_N("group", (uint64_t)g), .checked = chosen,
+             .name = name) {
+        kui_row(ui, KUI_KEY("in"), .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 6 }) {
+            kui_disclosure(ui, KUI_KEY("fold"), .checked = open, .msg = MSG_GROUP_0 + (uint32_t)g,
+                           .width = KUI_FIXED(20), .height = KUI_FIXED(20),
+                           .name = open ? "Fold" : "Unfold",
+                           .flags = app.sensor_filter[0] != '\0' ? KUI_DISABLED : 0);
+            kui_text(ui, grp->name, KUI_KEY("name"), .width = KUI_FIXED(name_w + 14),
+                     .pad = { .left = 4 }, .font = KUI_FONT(KUI_F_STRONG));
+            int32_t detail_w = status_x - 26 - name_w - 14 - 8;
+            if (detail_w > 20)
+                kui_text(ui, detail, KUI_KEY("detail"), .width = KUI_FIXED(detail_w),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+            if (worst != STATUS_NONE && !open) {
+                kui_row(ui, KUI_KEY("worst"), .width = KUI_FIXED(c->w[COL_STATUS]),
+                        .align_y = KUI_CENTER, .gap = 8, .pad = { .left = 8 }) {
+                    view_dot(ui, kui_key("dot"), status_token(worst));
+                    kui_text(ui, status_name(worst), KUI_KEY("text"),
+                             .color = KUI_TOKEN(status_token(worst)));
+                }
             }
         }
-    } else {
-        snprintf(text, sizeof text, "unavailable (%s)", sen->reason[0] ? sen->reason : "no reading");
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(info.x, y, info.w, 60), text,
-                                   GFX_ALIGN_LEFT, COLOR_NONE) + 6;
     }
-    y += 6;
-    format_range(&sen->range, u, a, sizeof a);
-    snprintf(text, sizeof text, "Expected: %s", a[0] ? a : "no limit known");
-    gfx_draw_text_fit(s, fonts.normal, info.x, y, text, info.w, LOOK_TEXT);
-    y += 20;
-    snprintf(text, sizeof text, "Source: %s", sen->range.source[0] ? sen->range.source
-                                              : "none (shown for information)");
-    y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(info.x, y, info.w,
-                                                              info.y + info.h - y),
-                               text, GFX_ALIGN_LEFT, LOOK_TEXT_3) + 4;
-    snprintf(text, sizeof text, "Key: %s", sen->key);
-    gfx_draw_text_fit(s, fonts.small, info.x, info.y + info.h - 16, text, info.w, LOOK_TEXT_3);
-    s->clip = saved;
-
-    static int64_t history[RING_LENGTH];
-    uint32_t n = sensor_history(sen->key, history, RING_LENGTH);
-    draw_history(s, graph, history, n, &sen->range, u,
-                 sen->valid && sen->status != STATUS_NONE ? status_color(sen->status)
-                                                          : LOOK_ACCENT_HOVER);
-    uint32_t readings = 0;
-    for (uint32_t i = 0; i < n; i++)
-        readings += history[i] != VALUE_INVALID;
-    if (readings == 0)
-        return;                         /* the graph says "No readings yet" */
-    uint64_t seconds = (uint64_t)n * (app.snap->interval_ms ? app.snap->interval_ms : 1000) / 1000;
-    snprintf(text, sizeof text, "%lu min %02lu s of history", (unsigned long)(seconds / 60),
-             (unsigned long)(seconds % 60));
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(graph.x, graph.y + 4, graph.w - 8, 16), text,
-                     GFX_ALIGN_RIGHT, LOOK_TEXT_3);
 }
 
-void sensors_draw(struct gfx_surface *s, const struct layout *l)
+static void sensor_row(kui_ui *ui, size_t r, const struct sensor *sen, const struct columns *c,
+                       bool chosen)
+{
+    char text[96], name[240];
+    enum unit u = (enum unit)sen->unit;
+    enum status st = sen->valid ? (enum status)sen->status : STATUS_NONE;
+    if (sen->valid)
+        format_value(u, sen->value, text, sizeof text);
+    else
+        snprintf(text, sizeof text, "unavailable (%s)", sen->reason[0] ? sen->reason
+                                                                       : "no reading");
+    snprintf(name, sizeof name, "%s: %s, %s", sen->name, text,
+             sen->valid ? status_name(st) : "not available");
+    kui_item(ui, .value = (int32_t)r, KUI_KEY_N("sensor", (uint64_t)r), .checked = chosen,
+             .name = name, .level = 1) {
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 6 }) {
+            cell(ui, kui_key("name"), sen->name, c->w[COL_NAME] - 18, KUI_START, KUI_F_BODY,
+                 KUI_C_TEXT);
+            if (!sen->valid) {
+                /* "unavailable (reason)" across the value columns. */
+                int32_t span = 0;
+                for (int i = COL_CURRENT; i < COL_STATUS; i++)
+                    span += c->w[i];
+                cell(ui, kui_key("why"), text, span, KUI_START, KUI_F_BODY, KUI_C_DISABLED);
+            } else {
+                struct { enum column col; int64_t v; bool show; } values[] = {
+                    { COL_CURRENT, sen->value, true },
+                    { COL_MIN, sen->min, sen->has_stats },
+                    { COL_MAX, sen->max, sen->has_stats },
+                    { COL_AVG, sen->avg, sen->has_stats && u != UNIT_FLAG },
+                };
+                for (size_t k = 0; k < sizeof values / sizeof values[0]; k++) {
+                    enum column col = values[k].col;
+                    if (!c->on[col])
+                        continue;
+                    char v[48];
+                    if (values[k].show)
+                        format_value(u, values[k].v, v, sizeof v);
+                    else
+                        strlcpy(v, "\xE2\x80\x94", sizeof v);
+                    cell(ui, kui_key_n("v", (uint64_t)col), v, c->w[col], KUI_END,
+                         col == COL_CURRENT ? KUI_F_STRONG : KUI_F_BODY,
+                         col == COL_CURRENT ? KUI_C_TEXT : KUI_C_TEXT_2);
+                }
+                if (c->on[COL_RANGE]) {
+                    char v[96];
+                    format_range(&sen->range, u, v, sizeof v);
+                    cell(ui, kui_key("range"), v[0] ? v : "\xE2\x80\x94", c->w[COL_RANGE],
+                         KUI_START, KUI_F_BODY, v[0] ? KUI_C_TEXT_2 : KUI_C_TEXT_3);
+                }
+            }
+            kui_row(ui, KUI_KEY("status"), .width = KUI_FIXED(c->w[COL_STATUS]),
+                    .height = KUI_GROW, .align_y = KUI_CENTER, .gap = 8, .pad = { .left = 8 }) {
+                view_dot(ui, kui_key("dot"), status_token(st));
+                kui_text(ui, sen->valid ? status_name(st) : "Not available", KUI_KEY("text"),
+                         .width = KUI_GROW,
+                         .color = KUI_TOKEN(sen->valid && st != STATUS_NONE ? status_token(st)
+                                                                            : KUI_C_DISABLED));
+            }
+            if (c->on[COL_SPARK] && sen->spark_count >= 2) {
+                spark_painter(&sparks[r], sen->spark, sen->spark_count,
+                              st == STATUS_NONE ? KUI_C_ACCENT_HOVER : status_token(st),
+                              app.snap->seq);
+                kui_custom(ui, KUI_KEY("spark"), .width = KUI_FIXED(c->w[COL_SPARK] - 12),
+                           .height = KUI_FIXED(ROW_H - 10), .painter = &sparks[r].painter);
+            }
+        }
+    }
+}
+
+static void panel(kui_ui *ui, const struct sensor *sen, int32_t w)
+{
+    enum unit u = (enum unit)sen->unit;
+    int32_t info_w = w >= 760 ? 300 : w / 3;
+    char text[200], a[48], b[48], c[48];
+    enum kui_color_token color = sen->valid && sen->status != STATUS_NONE
+                                 ? status_token(sen->status) : KUI_C_ACCENT_HOVER;
+    history_painter(&panel_history, sen->key, &sen->range, u, color, app.snap->seq);
+    view_card(ui, KUI_KEY("panel"), .width = KUI_GROW, .height = KUI_FIXED(PANEL_H),
+             .name = sen->name, .pad = { .left = 16, .right = 16, .top = 12, .bottom = 12 }) {
+        kui_row(ui, KUI_KEY("in"), .width = KUI_GROW, .height = KUI_GROW, .gap = 16) {
+            kui_column(ui, KUI_KEY("info"), .width = KUI_FIXED(info_w - 16),
+                       .height = KUI_GROW, .gap = 2) {
+                kui_text(ui, app.snap->groups[sen->group].name, KUI_KEY("group"),
+                         .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+                kui_text(ui, sen->name, KUI_KEY("name"), .width = KUI_GROW,
+                         .font = KUI_FONT(KUI_F_SUBTITLE));
+                if (sen->valid) {
+                    format_value(u, sen->value, a, sizeof a);
+                    kui_text(ui, a, KUI_KEY("value"), .width = KUI_GROW,
+                             .height = KUI_FIXED(32), .font = KUI_FONT(KUI_F_TITLE),
+                             .color = KUI_TOKEN(sen->status == STATUS_NONE
+                                                ? KUI_C_TEXT : status_token(sen->status)));
+                    if (sen->has_stats) {
+                        format_value(u, sen->min, a, sizeof a);
+                        format_value(u, sen->max, b, sizeof b);
+                        format_value(u, sen->avg, c, sizeof c);
+                        if (u != UNIT_FLAG)
+                            snprintf(text, sizeof text, "min %s \xC2\xB7 max %s \xC2\xB7 "
+                                     "average %s", a, b, c);
+                        else
+                            snprintf(text, sizeof text, "min %s \xC2\xB7 max %s", a, b);
+                        kui_text(ui, text, KUI_KEY("stats"), .width = KUI_GROW,
+                                 .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                    }
+                } else {
+                    snprintf(text, sizeof text, "unavailable (%s)",
+                             sen->reason[0] ? sen->reason : "no reading");
+                    kui_text(ui, text, KUI_KEY("why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                             .color = KUI_TOKEN(KUI_C_DISABLED));
+                }
+                format_range(&sen->range, u, a, sizeof a);
+                snprintf(text, sizeof text, "Expected: %s", a[0] ? a : "no limit known");
+                kui_text(ui, text, KUI_KEY("expected"), .width = KUI_GROW, .pad = { .top = 4 });
+                snprintf(text, sizeof text, "Source: %s",
+                         sen->range.source[0] ? sen->range.source
+                                              : "none (shown for information)");
+                kui_text(ui, text, KUI_KEY("source"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+                kui_box(ui, .height = KUI_GROW);
+                snprintf(text, sizeof text, "Key: %s", sen->key);
+                kui_text(ui, text, KUI_KEY("key"), .width = KUI_GROW,
+                         .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+            }
+            kui_custom(ui, KUI_KEY("history"), .width = KUI_GROW, .height = KUI_GROW,
+                       .painter = &panel_history.painter, .name = "Ten minutes of history");
+        }
+    }
+}
+
+kui_id sensors_filter_id(void)
+{
+    static const char *const path[] = { "sm", "body", "content", "page", "sensors", "tools",
+                                        "filter" };
+    return view_id(path, 7);
+}
+
+void sensors_view(kui_ui *ui)
 {
     if (app.snap == NULL) {
-        gfx_draw_text_in(s, fonts.normal, l->body, "Measuring...", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        view_note(ui, "Measuring...");
         return;
     }
     build_rows();
-    struct sensor_layout sl;
-    sensor_layout(l, &sl);
-    draw_toolbar(s, &sl);
-    draw_head(s, &sl);
-    int64_t total = (int64_t)vrow_count * ROW_H;
-    scroll_by(&app.sensor_scroll, 0, total, sl.table.h);
-    int sel_row = -1;
-    const struct sensor *sel = selected_sensor(&sel_row);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, sl.table);
-    size_t first = (size_t)(app.sensor_scroll / ROW_H);
-    for (size_t r = first; r < vrow_count; r++) {
-        int32_t y = sl.table.y + (int32_t)((int64_t)r * ROW_H - app.sensor_scroll);
-        if (y >= sl.table.y + sl.table.h)
-            break;
-        struct gfx_rect rr = gfx_rect_make(sl.table.x + 6, y + 1,
-                                           sl.table.w - 12 - LOOK_SCROLLBAR_SIZE, ROW_H - 2);
-        if ((int)r == sel_row)
-            gfx_fill_round_rect(s, rr, 5, COLOR_SELECTED);
-        else if ((int)r == app.sensor_hover)
-            gfx_fill_round_rect(s, rr, 5, LOOK_HOVER);
-        if (vrows[r].sensor < 0)
-            draw_group_row(s, &sl, y, vrows[r].group);
-        else
-            draw_sensor_row(s, &sl, y, &app.snap->sensors[vrows[r].sensor]);
-    }
-    s->clip = saved;
-    app.scrollbar.rect = gfx_rect_make(sl.table.x + sl.table.w - LOOK_SCROLLBAR_SIZE - 2,
-                                       sl.table.y, LOOK_SCROLLBAR_SIZE, sl.table.h);
-    app.scrollbar.vertical = true;
-    app.scrollbar.total = total;
-    app.scrollbar.visible = sl.table.h;
-    app.scrollbar.position = app.sensor_scroll;
-    look_scrollbar_draw(s, &app.scrollbar);
-    if (sl.panel.w > 0)
-        draw_panel(s, sl.panel, sel);
-}
-
-/* ------------------------------------------------------------- input -- */
-
-static void ensure_visible(const struct sensor_layout *sl, int row)
-{
-    if (row < 0)
-        return;
-    int64_t top = (int64_t)row * ROW_H;
-    if (top < app.sensor_scroll)
-        app.sensor_scroll = top;
-    else if (top + ROW_H > app.sensor_scroll + sl->table.h)
-        app.sensor_scroll = top + ROW_H - sl->table.h;
-    if (app.sensor_scroll < 0)
-        app.sensor_scroll = 0;
-}
-
-static void set_margin(int delta)
-{
-    int m = (int)app.margin + delta;
-    if (m < 1) m = 1;
-    if (m > 50) m = 50;
-    if ((unsigned)m == app.margin)
-        return;
-    app.margin = (unsigned)m;
-    sampler_set_margin(app.margin);
-}
-
-bool sensors_pointer(const struct layout *l, const struct input_event *e)
-{
-    if (app.snap == NULL)
-        return false;
-    build_rows();
-    struct sensor_layout sl;
-    sensor_layout(l, &sl);
-    int64_t total = (int64_t)vrow_count * ROW_H;
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    bool changed = false;
-    if (app.dragging) {
-        if (released) {
-            app.dragging = false;
-            app.scrollbar.pressed = false;
-            return true;
-        }
-        int64_t pos = look_scrollbar_position_at(&app.scrollbar, e->y - app.drag_offset);
-        return scroll_by(&app.sensor_scroll, pos - app.sensor_scroll, total, sl.table.h);
-    }
-    if (e->wheel != 0 && gfx_rect_contains(sl.table, e->x, e->y))
-        changed |= scroll_by(&app.sensor_scroll, -(int64_t)e->wheel * ROW_H * 3, total,
-                             sl.table.h);
-    int margin = gfx_rect_contains(sl.minus, e->x, e->y) ? 0
-               : gfx_rect_contains(sl.plus, e->x, e->y) ? 1 : -1;
-    if (margin != app.hover_margin) {
-        app.hover_margin = margin;
-        changed = true;
-    }
-    enum look_scroll_part part = look_scrollbar_hit(&app.scrollbar, e->x, e->y);
-    if (part != app.scrollbar.hot) {
-        app.scrollbar.hot = part;
-        changed = true;
-    }
-    int hover = -1;
-    if (part == LOOK_SCROLL_NONE && gfx_rect_contains(sl.table, e->x, e->y)) {
-        int64_t at = (int64_t)(e->y - sl.table.y) + app.sensor_scroll;
-        if (at >= 0 && at / ROW_H < (int64_t)vrow_count)
-            hover = (int)(at / ROW_H);
-    }
-    if (hover != app.sensor_hover) {
-        app.sensor_hover = hover;
-        changed = true;
-    }
-    if (!pressed)
-        return changed;
-    if (margin >= 0) {
-        set_margin(margin == 0 ? -1 : 1);
-        return true;
-    }
-    if (part != LOOK_SCROLL_NONE) {
-        if (part == LOOK_SCROLL_THUMB) {
-            app.dragging = true;
-            app.scrollbar.pressed = true;
-            app.drag_offset = e->y - look_scrollbar_thumb(&app.scrollbar).y;
+    int32_t w = view_page_width(), h = view_page_height();
+    struct columns c;
+    columns_compute(w - 12, &c);
+    const struct sensor *sel = selected_sensor();
+    bool show_panel = sel != NULL && h >= 36 + HEAD_H + 3 * ROW_H + PANEL_H + 10;
+    int chosen = selected_row();
+    kui_column(ui, KUI_KEY("sensors"), .width = KUI_GROW, .height = KUI_GROW, .gap = 2) {
+        toolbar(ui, w);
+        headings(ui, &c);
+        if (vrow_count == 0) {
+            view_note(ui, app.sensor_filter[0] != '\0' ? "No sensor matches the filter."
+                                                       : "No sensors.");
         } else {
-            scroll_by(&app.sensor_scroll, part == LOOK_SCROLL_PAGE_BACK ? -sl.table.h : sl.table.h,
-                      total, sl.table.h);
+            struct kui_range in;
+            kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                     .count = (uint32_t)vrow_count, .item_height = ROW_H, .value = chosen,
+                     .msg = MSG_SENSOR_ROWS, .name = "Sensors") {
+                for (uint32_t r = in.first; r < in.first + in.count && r < vrow_count; r++) {
+                    if (vrows[r].sensor < 0)
+                        group_row(ui, r, vrows[r].group, &c, (int)r == chosen);
+                    else
+                        sensor_row(ui, r, &app.snap->sensors[vrows[r].sensor], &c,
+                                   (int)r == chosen);
+                }
+            }
         }
-        return true;
-    }
-    if (hover >= 0) {
-        const struct vrow *v = &vrows[hover];
-        if (v->sensor < 0) {
-            app.collapsed ^= 1u << v->group;
-        } else {
-            const char *key = app.snap->sensors[v->sensor].key;
-            if (strcmp(app.sensor_selected, key) == 0)
-                app.sensor_selected[0] = '\0';
-            else
-                strlcpy(app.sensor_selected, key, sizeof app.sensor_selected);
-            /* The panel takes room: keep the clicked row in view. */
-            struct sensor_layout after;
-            sensor_layout(l, &after);
-            ensure_visible(&after, hover);
+        if (show_panel) {
+            kui_box(ui, .height = KUI_FIXED(8));
+            panel(ui, sel, w);
         }
-        return true;
     }
-    return changed;
 }
 
-bool sensors_key(const struct layout *l, const struct input_event *e)
+/* -------------------------------------------------------------- input -- */
+
+static void select_row(size_t r)
 {
-    if (app.snap == NULL)
-        return false;
-    build_rows();
-    struct sensor_layout sl;
-    sensor_layout(l, &sl);
-    int64_t total = (int64_t)vrow_count * ROW_H;
-    int row = -1;
-    const struct sensor *sel = selected_sensor(&row);
-    int step = 0;
-    switch (e->key) {
-    case KEY_DOWN: step = 1; break;
-    case KEY_UP:   step = -1; break;
-    case KEY_PAGE_DOWN: return scroll_by(&app.sensor_scroll, sl.table.h - ROW_H, total, sl.table.h);
-    case KEY_PAGE_UP:   return scroll_by(&app.sensor_scroll, ROW_H - sl.table.h, total, sl.table.h);
-    case KEY_HOME:      return scroll_by(&app.sensor_scroll, -total, total, sl.table.h);
-    case KEY_END:       return scroll_by(&app.sensor_scroll, total, total, sl.table.h);
-    case KEY_ESCAPE:
-        if (app.sensor_selected[0] == '\0')
-            return false;
+    if (r >= vrow_count)
+        return;
+    if (vrows[r].sensor < 0) {
         app.sensor_selected[0] = '\0';
-        return true;
-    case KEY_LEFT:
-    case KEY_RIGHT: {
-        if (sel == NULL)
-            return false;
-        uint32_t bit = 1u << sel->group;
-        bool fold = e->key == KEY_LEFT;
-        if (((app.collapsed & bit) != 0) == fold)
-            return false;
-        app.collapsed ^= bit;
+        app.group_selected = vrows[r].group;
+    } else {
+        strlcpy(app.sensor_selected, app.snap->sensors[vrows[r].sensor].key,
+                sizeof app.sensor_selected);
+        app.group_selected = -1;
+    }
+}
+
+static void fold(int group, bool open)
+{
+    if (group < 0 || group >= GROUPS_MAX || app.sensor_filter[0] != '\0')
+        return;
+    if (open)
+        app.collapsed &= ~(1u << group);
+    else
+        app.collapsed |= 1u << group;
+}
+
+bool sensors_update(const struct kui_msg *m)
+{
+    if (m->msg >= MSG_GROUP_0 && m->msg < MSG_GROUP_0 + GROUPS_MAX) {
+        fold((int)(m->msg - MSG_GROUP_0), m->value != 0);
         return true;
     }
-    case KEY_MINUS:
-        set_margin(-1);
+    switch (m->msg) {
+    case MSG_SENSOR_ROWS: {
+        if (app.snap == NULL)
+            return true;
+        build_rows();
+        if (m->value < 0 || (size_t)m->value >= vrow_count)
+            return true;
+        const struct vrow *v = &vrows[m->value];
+        switch (m->what) {
+        case KUI_WHAT_ACTIVATE:         /* Enter, a double-click: fold a group */
+            select_row((size_t)m->value);
+            if (v->sensor < 0)
+                fold(v->group, (app.collapsed & (1u << v->group)) != 0);
+            break;
+        case KUI_WHAT_EXPAND:
+            fold(v->group, true);
+            break;
+        case KUI_WHAT_COLLAPSE:         /* on a sensor: to its group */
+            if (v->sensor < 0) {
+                fold(v->group, false);
+            } else {
+                app.sensor_selected[0] = '\0';
+                app.group_selected = v->group;
+            }
+            break;
+        default:
+            select_row((size_t)m->value);
+            break;
+        }
         return true;
-    case KEY_EQUAL:
-        set_margin(1);
+    }
+    case MSG_MARGIN:
+        if (m->value >= 1 && m->value <= 50 && (unsigned)m->value != app.margin) {
+            app.margin = (unsigned)m->value;
+            if (!app.scene)
+                sampler_set_margin(app.margin);
+        }
         return true;
+    case MSG_SENSOR_FILTER: {
+        /* Printable ASCII only: sensor names and keys are ASCII. */
+        size_t n = 0;
+        for (size_t i = 0; m->text != NULL && i < m->text_len &&
+                           n + 1 < sizeof app.sensor_filter; i++)
+            if ((unsigned char)m->text[i] >= 0x20 && (unsigned char)m->text[i] < 0x7F)
+                app.sensor_filter[n++] = m->text[i];
+        app.sensor_filter[n] = '\0';
+        return true;
+    }
     default:
         return false;
     }
-    /* Up/Down: the next sensor row, skipping headers. */
-    int r = row;
-    if (r < 0)
-        r = step > 0 ? -1 : (int)vrow_count;
-    do {
-        r += step;
-    } while (r >= 0 && r < (int)vrow_count && vrows[r].sensor < 0);
-    if (r < 0 || r >= (int)vrow_count)
-        return false;
-    strlcpy(app.sensor_selected, app.snap->sensors[vrows[r].sensor].key,
-            sizeof app.sensor_selected);
-    struct sensor_layout after;
-    sensor_layout(l, &after);
-    ensure_visible(&after, r);
-    return true;
+}
+
+bool sensors_key(int32_t key, uint32_t mods)
+{
+    /* Esc on the page (in the filter kui clears the field instead): no
+     * sensor selected. */
+    if (mods == 0 && key == KUI_KEY_ESCAPE &&
+        (app.sensor_selected[0] != '\0' || app.group_selected >= 0)) {
+        app.sensor_selected[0] = '\0';
+        app.group_selected = -1;
+        return true;
+    }
+    return false;
+}
+
+void sensors_copy(void)
+{
+    const struct sensor *sen = selected_sensor();
+    if (sen == NULL) {
+        app_message(true, "Select a sensor to copy its values.");
+        return;
+    }
+    enum unit u = (enum unit)sen->unit;
+    char text[640], v[48], lo[48], hi[48], avg[48], range[96];
+    format_value(u, sen->value, v, sizeof v);
+    format_value(u, sen->min, lo, sizeof lo);
+    format_value(u, sen->max, hi, sizeof hi);
+    format_value(u, sen->avg, avg, sizeof avg);
+    format_range(&sen->range, u, range, sizeof range);
+    int n;
+    if (!sen->valid)
+        n = snprintf(text, sizeof text, "%s (%s): unavailable (%s)\n", sen->name, sen->key,
+                     sen->reason[0] ? sen->reason : "no reading");
+    else
+        n = snprintf(text, sizeof text,
+                     "%s (%s): %s, %s\nmin %s, max %s, average %s\nexpected %s (%s)\n",
+                     sen->name, sen->key, v, status_name((enum status)sen->status),
+                     sen->has_stats ? lo : "-", sen->has_stats ? hi : "-",
+                     sen->has_stats ? avg : "-", range[0] ? range : "no limit known",
+                     sen->range.source[0] ? sen->range.source : "no source");
+    if (n < 0)
+        return;
+    app_copy_text(sen->name, text, (size_t)n < sizeof text ? (size_t)n : sizeof text - 1);
 }

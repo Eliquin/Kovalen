@@ -5,8 +5,6 @@
  */
 #include "sysmon.h"
 
-static int64_t summary_total;           /* the page's height, last drawn */
-
 static const struct sensor *find_sensor(const char *key)
 {
     for (uint32_t i = 0; app.snap != NULL && i < app.snap->sensor_count; i++)
@@ -17,7 +15,9 @@ static const struct sensor *find_sensor(const char *key)
 
 /* ----------------------------------------------------------- verdict -- */
 
-static int32_t draw_verdict(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static struct mark_paint verdict_mark;
+
+static void verdict_card(kui_ui *ui)
 {
     const struct snapshot *snap = app.snap;
     unsigned counts[SEV_UNCHECKED + 1] = { 0 };
@@ -30,65 +30,53 @@ static int32_t draw_verdict(struct gfx_surface *s, int32_t x, int32_t y, int32_t
         red += snap->sensors[i].status == STATUS_BAD;
         amber += snap->sensors[i].status == STATUS_WARN;
     }
-    int32_t text_w = w - 76;
-    int32_t h = 20 + 30 + 22 + 10;
-    for (uint32_t i = 0; i < snap->finding_count; i++) {
-        const struct finding *f = &snap->findings[i];
-        if (f->severity != SEV_PROBLEM && f->severity != SEV_ATTENTION)
-            continue;
-        h += 22 + text_height(fonts.normal, text_w - 22, f->detail) + 8;
-    }
-    if (counts[SEV_PROBLEM] + counts[SEV_ATTENTION] == 0)
-        h += 24;
-    h += 12;
-    if (!draw)
-        return h;
-    struct gfx_rect card = gfx_rect_make(x, y, w, h);
-    look_card(s, card);
     enum verdict v = (enum verdict)snap->verdict;
-    uint32_t color = v == VERDICT_PROBLEM ? LOOK_DANGER
-                   : v == VERDICT_ATTENTION ? LOOK_WARNING : LOOK_GOOD;
-    gfx_fill_circle(s, (float)x + 36.5f, (float)y + 42.5f, 16.0f, color);
-    if (v == VERDICT_HEALTHY) {
-        gfx_draw_line_smooth(s, (float)x + 29, (float)y + 43, (float)x + 34.5f, (float)y + 48.5f,
-                             2.2f, LOOK_TEXT);
-        gfx_draw_line_smooth(s, (float)x + 34.5f, (float)y + 48.5f, (float)x + 44.5f,
-                             (float)y + 36.5f, 2.2f, LOOK_TEXT);
-    } else {
-        gfx_draw_line_smooth(s, (float)x + 36.5f, (float)y + 33, (float)x + 36.5f, (float)y + 45,
-                             2.4f, LOOK_TEXT);
-        gfx_fill_circle(s, (float)x + 36.5f, (float)y + 50.5f, 1.6f, LOOK_TEXT);
-    }
-    int32_t tx = x + 68;
-    gfx_draw_text(s, fonts.title, tx, y + 18, verdict_name(v), LOOK_TEXT);
-    char line[200];
+    verdict_painter(&verdict_mark, v);
+    char line[240];
     snprintf(line, sizeof line,
              "%u problem%s \xC2\xB7 %u need%s attention \xC2\xB7 %u check%s passed \xC2\xB7 "
              "%u cannot be checked yet \xC2\xB7 sensors: %u red, %u amber",
              counts[SEV_PROBLEM], counts[SEV_PROBLEM] == 1 ? "" : "s", counts[SEV_ATTENTION],
              counts[SEV_ATTENTION] == 1 ? "s" : "", counts[SEV_OK] + counts[SEV_INFO],
              counts[SEV_OK] + counts[SEV_INFO] == 1 ? "" : "s", counts[SEV_UNCHECKED], red, amber);
-    gfx_draw_text_fit(s, fonts.normal, tx, y + 50, line, text_w, LOOK_TEXT_2);
-    int32_t ry = y + 82;
-    for (int pass = 0; pass < 2; pass++) {          /* problems first */
-        enum severity want = pass == 0 ? SEV_PROBLEM : SEV_ATTENTION;
-        for (uint32_t i = 0; i < snap->finding_count; i++) {
-            const struct finding *f = &snap->findings[i];
-            if (f->severity != want)
-                continue;
-            gfx_fill_circle(s, (float)tx + 5.5f, (float)ry + 9.5f, 4.5f, severity_color(want));
-            snprintf(line, sizeof line, "%s: %s", f->area, f->title);
-            gfx_draw_text_fit(s, fonts.bold, tx + 18, ry, line, text_w - 18, LOOK_TEXT);
-            ry += 22;
-            ry += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(tx + 18, ry, text_w - 22,
-                                                                       400),
-                                        f->detail, GFX_ALIGN_LEFT, LOOK_TEXT_2) + 8;
+    char name[64];
+    snprintf(name, sizeof name, "Verdict: %s", verdict_name(v));
+    view_card(ui, KUI_KEY("verdict"), .width = KUI_GROW, .name = name,
+             .pad = { .left = 20, .right = 16, .top = 18, .bottom = 14 }) {
+        kui_row(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 20) {
+            kui_custom(ui, KUI_KEY("mark"), .width = KUI_FIXED(34), .height = KUI_FIXED(34),
+                       .painter = &verdict_mark.painter, .name = verdict_name(v));
+            kui_column(ui, KUI_KEY("text"), .width = KUI_GROW, .gap = 2) {
+                kui_text(ui, verdict_name(v), KUI_KEY("word"), .width = KUI_GROW,
+                         .height = KUI_FIXED(28), .font = KUI_FONT(KUI_F_TITLE));
+                kui_text(ui, line, KUI_KEY("counts"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .pad = { .bottom = 8 }, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                /* The reasons, problems first. */
+                for (int pass = 0; pass < 2; pass++) {
+                    enum severity want = pass == 0 ? SEV_PROBLEM : SEV_ATTENTION;
+                    for (uint32_t i = 0; i < snap->finding_count; i++) {
+                        const struct finding *f = &snap->findings[i];
+                        if (f->severity != want)
+                            continue;
+                        snprintf(line, sizeof line, "%s: %s", f->area, f->title);
+                        kui_row(ui, KUI_KEY_N("reason", i), .width = KUI_GROW,
+                                .align_y = KUI_CENTER, .gap = 9, .pad = { .top = 2 }) {
+                            view_dot(ui, kui_key("dot"), severity_token(want));
+                            kui_text(ui, line, KUI_KEY("title"), .width = KUI_GROW,
+                                     .font = KUI_FONT(KUI_F_STRONG));
+                        }
+                        kui_text(ui, f->detail, KUI_KEY_N("detail", i), .width = KUI_GROW,
+                                 .flags = KUI_WRAP, .pad = { .left = 18, .bottom = 6 },
+                                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+                    }
+                }
+                if (counts[SEV_PROBLEM] + counts[SEV_ATTENTION] == 0)
+                    kui_text(ui, "Every check that can be made passed. See Diagnostics for the "
+                             "full list.", KUI_KEY("all-good"), .width = KUI_GROW,
+                             .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
         }
     }
-    if (counts[SEV_PROBLEM] + counts[SEV_ATTENTION] == 0)
-        gfx_draw_text(s, fonts.normal, tx, ry, "Every check that can be made passed. "
-                      "See Diagnostics for the full list.", LOOK_TEXT_2);
-    return h;
 }
 
 /* ---------------------------------------------------------- identity -- */
@@ -210,22 +198,21 @@ static size_t identity_rows(struct kv *rows, size_t max)
     return n;
 }
 
-static int32_t draw_identity(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static void identity_card(kui_ui *ui, int32_t width)
 {
     static struct kv rows[32];
     size_t n = identity_rows(rows, 32);
-    int32_t h = 48 + (int32_t)n * 24 + 10;
-    if (!draw)
-        return h;
-    look_card(s, gfx_rect_make(x, y, w, h));
-    gfx_draw_text(s, fonts.medium, x + 16, y + 14, "This computer", LOOK_TEXT);
-    int32_t label_w = w > 480 ? 130 : 110;
-    for (size_t i = 0; i < n; i++) {
-        bool na = strncmp(rows[i].value, "unavailable", 11) == 0;
-        draw_key_value(s, x + 16, y + 48 + (int32_t)i * 24, label_w, w - 32, rows[i].label,
-                       rows[i].value, na ? COLOR_NONE : LOOK_TEXT);
+    int32_t label_w = width > 480 ? 130 : 110;
+    view_card(ui, KUI_KEY("computer"), .width = KUI_GROW, .gap = 0, .name = "This computer",
+             .pad = { .left = 16, .right = 16, .top = 12, .bottom = 12 }) {
+        kui_text(ui, "This computer", KUI_KEY("title"), .width = KUI_GROW,
+                 .height = KUI_FIXED(32), .font = KUI_FONT(KUI_F_SUBTITLE));
+        for (size_t i = 0; i < n; i++) {
+            bool na = strncmp(rows[i].value, "unavailable", 11) == 0;
+            view_kv(ui, kui_key_n("row", i), label_w, rows[i].label, rows[i].value,
+                    na ? KUI_C_DISABLED : KUI_C_TEXT);
+        }
     }
-    return h;
 }
 
 /* ------------------------------------------------------------- tiles -- */
@@ -247,84 +234,89 @@ static const struct tile tiles[] = {
     { "Wi-Fi signal", "wifi.signal", NULL },
 };
 
-static int32_t draw_tiles(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static struct spark_paint tile_sparks[sizeof tiles / sizeof tiles[0]];
+
+static void tile(kui_ui *ui, size_t i)
 {
-    int32_t cols = w >= 640 ? 4 : w >= 320 ? 2 : 1;
-    int32_t gap = 10, tw = (w - gap * (cols - 1)) / cols, th = 92;
-    size_t count = sizeof tiles / sizeof tiles[0];
-    int32_t rows = (int32_t)((count + (size_t)cols - 1) / (size_t)cols);
-    int32_t h = 34 + rows * (th + gap);
-    if (!draw)
-        return h;
-    gfx_draw_text(s, fonts.medium, x + 2, y + 4, "Right now", LOOK_TEXT);
-    for (size_t i = 0; i < count; i++) {
-        int32_t cx = x + (int32_t)(i % (size_t)cols) * (tw + gap);
-        int32_t cy = y + 34 + (int32_t)(i / (size_t)cols) * (th + gap);
-        struct gfx_rect r = gfx_rect_make(cx, cy, tw, th);
-        look_card(s, r);
-        const struct sensor *sen = find_sensor(tiles[i].key);
-        if (sen == NULL && tiles[i].alternative != NULL)
-            sen = find_sensor(tiles[i].alternative);
-        gfx_draw_text_fit(s, fonts.normal, cx + 14, cy + 10, tiles[i].label, tw - 40, LOOK_TEXT_2);
-        char text[96];
-        if (sen == NULL) {
-            gfx_draw_text_fit(s, fonts.normal, cx + 14, cy + 38, "not present here", tw - 28,
-                              COLOR_NONE);
-            continue;
+    const struct sensor *sen = find_sensor(tiles[i].key);
+    if (sen == NULL && tiles[i].alternative != NULL)
+        sen = find_sensor(tiles[i].alternative);
+    char value[96], name[160];
+    enum status st = sen != NULL && sen->valid ? (enum status)sen->status : STATUS_NONE;
+    if (sen == NULL)
+        strlcpy(value, "not present here", sizeof value);
+    else if (sen->valid)
+        format_value((enum unit)sen->unit, sen->value, value, sizeof value);
+    else
+        snprintf(value, sizeof value, "unavailable (%s)", sen->reason);
+    snprintf(name, sizeof name, "%s: %s%s%s", tiles[i].label, value,
+             st != STATUS_NONE ? ", " : "", st != STATUS_NONE ? status_name(st) : "");
+    view_card(ui, KUI_KEY_N("tile", i), .width = KUI_GROW, .height = KUI_FIXED(92), .gap = 2,
+             .name = name, .pad = { .left = 14, .right = 14, .top = 10, .bottom = 10 }) {
+        kui_row(ui, KUI_KEY("top"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+            kui_text(ui, tiles[i].label, KUI_KEY("label"), .width = KUI_GROW,
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+            if (sen != NULL && sen->valid)
+                view_dot(ui, kui_key("dot"), status_token(st));
         }
-        enum status st = sen->valid ? (enum status)sen->status : STATUS_NONE;
-        draw_status_dot(s, cx + tw - 18, cy + 18, st);
-        if (sen->valid) {
-            format_value((enum unit)sen->unit, sen->value, text, sizeof text);
-            gfx_draw_text_fit(s, fonts.title, cx + 14, cy + 32, text, tw - 28, LOOK_TEXT);
-            if (sen->spark_count >= 2)
-                draw_sparkline(s, gfx_rect_make(cx + 14, cy + 62, tw - 28, 20), sen->spark,
-                               sen->spark_count,
-                               st == STATUS_NONE ? LOOK_ACCENT_HOVER : status_color(st));
+        if (sen == NULL || !sen->valid) {
+            kui_text(ui, value, KUI_KEY("value"), .width = KUI_GROW, .flags = KUI_WRAP,
+                     .pad = { .top = 6 },
+                     .font = KUI_FONT(sen == NULL ? KUI_F_BODY : KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_DISABLED));
         } else {
-            snprintf(text, sizeof text, "unavailable (%s)", sen->reason);
-            gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(cx + 14, cy + 36, tw - 28, 50),
-                                  text, GFX_ALIGN_LEFT, COLOR_NONE);
+            kui_text(ui, value, KUI_KEY("value"), .width = KUI_GROW, .height = KUI_FIXED(30),
+                     .font = KUI_FONT(KUI_F_TITLE));
+            if (sen->spark_count >= 2) {
+                spark_painter(&tile_sparks[i], sen->spark, sen->spark_count,
+                              st == STATUS_NONE ? KUI_C_ACCENT_HOVER : status_token(st),
+                              app.snap->seq);
+                kui_custom(ui, KUI_KEY("spark"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                           .painter = &tile_sparks[i].painter);
+            }
         }
     }
-    return h;
+}
+
+static void tiles_block(kui_ui *ui, int32_t width)
+{
+    int32_t cols = width >= 640 ? 4 : width >= 320 ? 2 : 1;
+    size_t count = sizeof tiles / sizeof tiles[0];
+    kui_column(ui, KUI_KEY("now"), .width = KUI_GROW, .gap = 0, .name = "Right now") {
+        view_heading(ui, kui_key("title"), "Right now");
+        kui_grid(ui, KUI_KEY("tiles"), .width = KUI_GROW, .columns = (uint8_t)cols, .gap = 10) {
+            for (size_t i = 0; i < count; i++)
+                tile(ui, i);
+        }
+    }
 }
 
 /* -------------------------------------------------------------- page -- */
 
-void summary_draw(struct gfx_surface *s, const struct layout *l)
+void summary_view(kui_ui *ui)
 {
     if (app.snap == NULL) {
-        gfx_draw_text_in(s, fonts.normal, l->body, "Measuring...", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        view_note(ui, "Measuring...");
         return;
     }
-    struct gfx_rect b = l->body;
-    int32_t x = b.x + 12, w = b.w - 24;
+    int32_t w = view_page_width();
     bool wide = w >= 980;
     int32_t left_w = wide ? (w - 12) * 52 / 100 : w;
     int32_t right_w = wide ? w - left_w - 12 : w;
-    int32_t verdict_h = draw_verdict(s, x, 0, w, false);
-    int32_t id_h = draw_identity(s, x, 0, left_w, false);
-    int32_t tiles_h = draw_tiles(s, x, 0, right_w, false);
-    summary_total = verdict_h + 12 + (wide ? (id_h > tiles_h ? id_h : tiles_h)
-                                           : tiles_h + 12 + id_h) + 8;
-    scroll_by(&app.summary_scroll, 0, summary_total, b.h);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, b);
-    int32_t y = b.y - (int32_t)app.summary_scroll;
-    draw_verdict(s, x, y, w, true);
-    y += verdict_h + 12;
-    if (wide) {
-        draw_identity(s, x, y, left_w, true);
-        draw_tiles(s, x + left_w + 12, y, right_w, true);
-    } else {
-        draw_tiles(s, x, y, w, true);
-        draw_identity(s, x, y + tiles_h + 12, w, true);
+    kui_scroll(ui, KUI_KEY("summary"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_column(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 12, .pad = { .right = 12, .bottom = 8 }) {
+            verdict_card(ui);
+            if (wide) {
+                kui_row(ui, KUI_KEY("two"), .width = KUI_GROW, .gap = 12) {
+                    kui_column(ui, KUI_KEY("left"), .width = KUI_FIXED(left_w))
+                        identity_card(ui, left_w);
+                    kui_column(ui, KUI_KEY("right"), .width = KUI_GROW)
+                        tiles_block(ui, right_w);
+                }
+            } else {
+                tiles_block(ui, w);
+                identity_card(ui, w);
+            }
+        }
     }
-    s->clip = saved;
-}
-
-bool summary_pointer(const struct layout *l, const struct input_event *e)
-{
-    return page_scroll_pointer(&app.summary_scroll, summary_total, l, e);
 }

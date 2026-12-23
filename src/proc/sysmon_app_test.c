@@ -54,6 +54,14 @@ KTEST(the_sysmon_app_refuses_unknown_arguments)
 {
     KCHECK_EQ(RUN("sysmon", "--no-such-option"), 2);
     KCHECK_EQ(RUN("sysmon", "--report", "/tmp/a", "extra"), 2);
+    KCHECK_EQ(RUN("sysmon", "--json", "extra"), 2);
+}
+
+/* `sysmon --json`: what it sees for programs and agents (two samples a
+ * second apart, then one object in the /bin commands' shape). */
+KTEST(the_sysmon_app_gives_json)
+{
+    KCHECK_EQ(RUN("sysmon", "--json"), 0);
 }
 
 KTEST(the_sysmon_app_writes_a_report)
