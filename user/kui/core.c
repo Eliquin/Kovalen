@@ -2523,12 +2523,40 @@ static bool bar_title(const struct kui_node *n)
     return n->kind == KUI_MENU_TITLE && n->in_layer == KUI_NONE && n->part == NULL;
 }
 
+/* The window's menu bar: the first one in the window (the owner, 23
+ * December 2026: a large app may have a second or third bar - a tool
+ * pane's, a document's - and only the first goes to the panel; the others
+ * stay in the window as they are). A bar is a row outside the pop-ups
+ * whose first child is a menu title (kui_menubar). The nodes are in tree
+ * order, so the first found is the topmost in the description; the walk
+ * stops there, early in the tree. */
+static bool bar_row(const struct kui_ui *ui, const struct kui_node *n)
+{
+    return n->in_layer == KUI_NONE && n->kind == KUI_ROW && n->first != KUI_NONE &&
+           bar_title(&ui->nodes[n->first]);
+}
+
+static int32_t window_bar(const struct kui_ui *ui)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (bar_row(ui, &ui->nodes[i]))
+            return (int32_t)i;
+    return KUI_NONE;
+}
+
+/* A title of the window's menu bar (the one the panel shows). */
+static bool window_title(int32_t bar, const struct kui_node *n)
+{
+    return bar != KUI_NONE && bar_title(n) && n->parent == bar;
+}
+
 uint32_t kui__menubar(const struct kui_ui *ui, struct kui__bar_title out[KUI__BAR_MAX])
 {
     uint32_t count = 0;
+    int32_t bar = window_bar(ui);
     for (uint32_t i = 0; i < ui->node_count && count < KUI__BAR_MAX; i++) {
         const struct kui_node *n = &ui->nodes[i];
-        if (!bar_title(n))
+        if (!window_title(bar, n))
             continue;
         out[count++] = (struct kui__bar_title){
             .text = kui__text(ui, n), .len = n->text_len,
@@ -2554,17 +2582,21 @@ void kui__menubar_host(struct kui_ui *ui, uint32_t count, const int32_t *x, int3
 
 bool kui__bar_hosted(const struct kui_ui *ui, const struct kui_node *n)
 {
-    return ui->hosted_count > 0 && n->in_layer == KUI_NONE && n->kind == KUI_ROW &&
-           n->first != KUI_NONE && bar_title(&ui->nodes[n->first]);
+    /* only the window's bar: the others stay (the cheap test first, so the
+     * walk runs only for the few bar rows) */
+    return ui->hosted_count > 0 && bar_row(ui, n) && window_bar(ui) == (int32_t)(n - ui->nodes);
 }
 
 int32_t kui__bar_index(const struct kui_ui *ui, int32_t t)
 {
-    if (ui->hosted_count == 0 || t == KUI_NONE || !bar_title(&ui->nodes[t]))
+    if (ui->hosted_count == 0 || t == KUI_NONE)
         return -1;
+    int32_t bar = window_bar(ui);
+    if (!window_title(bar, &ui->nodes[t]))
+        return -1;                      /* a title of another bar: in the window */
     int32_t index = 0;
     for (int32_t i = 0; i < t; i++)
-        if (bar_title(&ui->nodes[i]))
+        if (window_title(bar, &ui->nodes[i]))
             index++;
     return index < (int32_t)ui->hosted_count ? index : -1;
 }
@@ -2583,9 +2615,10 @@ bool kui__menubar_open(struct kui_ui *ui, int32_t index)
         return any;
     }
     int32_t seen = 0;
+    int32_t bar = window_bar(ui);
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
-        if (!bar_title(n) || seen++ != index)
+        if (!window_title(bar, n) || seen++ != index)
             continue;
         if ((n->p.flags & KUI_DISABLED) || n->p.msg == 0 || n->p.checked)
             return false;               /* can't, or open already */

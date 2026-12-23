@@ -948,7 +948,10 @@ desktop do it, wm/protocol.h "KOVALEN LOOK"): every kui app's menu bar
 paint; while the panel shows it, the row takes no room, a title the
 panel clicks is pressed as the person's (the app's own handler opens
 its menu, as for a click) and that menu hangs at the panel's x and
-top. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
+top. Only the window's first menu bar goes to the panel (owner, 23
+December 2026): a large app's second or third bar (a pane's, a
+document's) stays in the window as it is, keeps its room and opens its
+menus under its own titles. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

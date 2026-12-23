@@ -4575,6 +4575,81 @@ static void test_kovalen_look(void)
     kui_destroy(ui);
 }
 
+/* Two menu bars (a large app: the window's and a pane's). Only the first
+ * goes to the panel (owner, 23 December 2026); the second stays in the
+ * window, takes its room and opens its menus under its own titles. */
+static int tb_open;                     /* the pane's menu down: 0, -1 none */
+
+static void tb_frame(kui_ui *ui)
+{
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("w"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_menubar(ui, KUI_KEY("bar")) {
+            kui_menu_title(ui, "&File", KUI_KEY_N("t", 0), .msg = 11);
+            kui_menu_title(ui, "&Edit", KUI_KEY_N("t", 1), .msg = 11);
+        }
+        kui_row(ui, KUI_KEY("pane"), .width = KUI_GROW, .height = KUI_GROW) {
+            kui_column(ui, KUI_KEY("tools"), .width = KUI_FIXED(150), .height = KUI_GROW) {
+                kui_menubar(ui, KUI_KEY("bar2")) {
+                    kui_menu_title(ui, "Layers", KUI_KEY_N("t", 0), .msg = 21,
+                                   .checked = tb_open == 0);
+                    kui_menu_title(ui, "Brushes", KUI_KEY_N("t", 1), .msg = 21);
+                    kui_menu_title(ui, "Colours", KUI_KEY_N("t", 2), .msg = 21);
+                }
+                kui_text(ui, "tools", KUI_KEY("label"));
+            }
+        }
+    }
+    if (tb_open == 0) {
+        kui_id title = kui_child_id(kui_child_id(kui_child_id(kui_child_id(kui_child_id(
+            root_id(), kui_key("w")), kui_key("pane")), kui_key("tools")), kui_key("bar2")),
+            kui_key_n("t", 0));
+        kui_menu(ui, .key = kui_key("menu2"), .anchor = title, .msg = 22)
+            kui_menu_item(ui, "New layer", KUI_KEY("one"), .msg = 23);
+    }
+    kui_end(ui);
+}
+
+static void test_kovalen_look_two_bars(void)
+{
+    kui_ui *ui = NULL;
+    struct kui_config config = { .size = sizeof config };
+    CHECK(kui_create(&config, &ui) == 0, "two bars: kui_create");
+    tb_open = -1;
+    tb_frame(ui);
+    tb_frame(ui);
+    kui_id tools = kui_child_id(kui_child_id(kui_child_id(root_id(), kui_key("w")),
+                                             kui_key("pane")), kui_key("tools"));
+    kui_id bar2 = kui_child_id(tools, kui_key("bar2"));
+    kui_id label = kui_child_id(tools, kui_key("label"));
+    struct kui__bar_title t[KUI__BAR_MAX];
+    CHECK(kui__menubar(ui, t) == 2 && t[0].len == 4 && memcmp(t[0].text, "File", 4) == 0 &&
+          t[1].len == 4 && memcmp(t[1].text, "Edit", 4) == 0,
+          "two bars: the panel gets the first bar's two titles only");
+    struct gfx_rect bar2_before, bar2_after, label_before, label_after, menu, title;
+    CHECK(kui_rect_of(ui, bar2, &bar2_before) && kui_rect_of(ui, label, &label_before),
+          "two bars: the pane's bar is there");
+
+    const int32_t x[2] = { 100, 150 };
+    kui__menubar_host(ui, 2, x, 5);
+    tb_frame(ui);
+    CHECK(kui_rect_of(ui, bar2, &bar2_after) && bar2_after.h == bar2_before.h &&
+          bar2_after.h > 0 && kui_rect_of(ui, label, &label_after) &&
+          label_after.y - bar2_after.y == label_before.y - bar2_before.y,
+          "two bars: hosted, the pane's bar keeps its room (only the first went)");
+    CHECK(kui__menubar(ui, t) == 2, "two bars: still two titles in the panel");
+    CHECK(!kui__menubar_open(ui, 2), "two bars: the panel can't reach the pane's titles");
+    tb_open = 0;
+    tb_frame(ui);
+    CHECK(kui_rect_of(ui, kui_child_id(root_id(), kui_key("menu2")), &menu) &&
+          kui_rect_of(ui, kui_child_id(bar2, kui_key_n("t", 0)), &title) &&
+          menu.x == title.x && menu.y >= title.y + title.h,
+          "two bars: the pane's menu opens under its own title, in the window");
+    CHECK(kui__menubar(ui, t) == 2 && !t[0].open && !t[1].open,
+          "two bars: the pane's open menu isn't shown as open in the panel");
+    kui_destroy(ui);
+}
+
 static void test_notepad_needs(void)
 {
     kui_ui *ui = NULL;
@@ -5858,6 +5933,7 @@ int main(int argc, char **argv)
     test_list_reveal();
     test_tile_gap_and_nav_detail();
     test_kovalen_look();
+    test_kovalen_look_two_bars();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;
