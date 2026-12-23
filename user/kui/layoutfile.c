@@ -259,6 +259,7 @@ static int64_t num_get(const struct lnode *n, uint32_t prop)
     case KUI__P_FONT_SIZE:   return p->font_size;
     case KUI__P_TRACK:       return (p->flags & KUI_TRACK) != 0;
     case KUI__P_PERSON_ONLY: return (p->flags & KUI_PERSON_ONLY) != 0;
+    case KUI__P_CURSOR:      return p->cursor;
     case KUI__P_SHARE:       return p->share > (uint64_t)INT64_MAX ? INT64_MAX
                                                                    : (int64_t)p->share;
     case KUI__P_SOURCE:      /* the words: none label detail (text is text=) */
@@ -319,6 +320,7 @@ static void num_set(struct lnode *n, uint32_t prop, int64_t v)
     case KUI__P_FONT_SIZE:   p->font_size = (uint16_t)v; break;
     case KUI__P_TRACK:       flag(p, KUI_TRACK, v); break;
     case KUI__P_PERSON_ONLY: flag(p, KUI_PERSON_ONLY, v); break;
+    case KUI__P_CURSOR:      p->cursor = (uint8_t)v; break;
     case KUI__P_SHARE:       p->share = v < 0 ? 0 : (uint64_t)v; break;
     case KUI__P_SOURCE:      n->source = v == 2 ? KUI_SRC_DETAIL : (uint8_t)v; break;
     case KUI__P_PART:        n->part = (uint8_t)v; break;
@@ -706,8 +708,8 @@ static int32_t prop_by_name(const char *name)
                       KUI__BIT(KUI__P_VARIANT) | KUI__BIT(KUI__P_TOOLTIP) |                     \
                       KUI__BIT(KUI__P_SHORTCUT) | KUI__BIT(KUI__P_MULTI) |      \
                       KUI__BIT(KUI__P_TRACK) | KUI__BIT(KUI__P_SHARE) |                         \
-                      KUI__BIT(KUI__P_PERSON_ONLY)) &                                                 \
-                    (KUI__BIT(KUI__P_TOTAL) - 1))
+                      KUI__BIT(KUI__P_PERSON_ONLY) | KUI__BIT(KUI__P_CURSOR)) &                 \
+                    KUI__ALL_PROPS)
 
 #define PART_ONLY (KUI__BIT(KUI__P_SOURCE) | KUI__BIT(KUI__P_PART) | KUI__BIT(KUI__P_BIND) |      \
                    KUI__BIT(KUI__P_FILL) | KUI__BIT(KUI__P_SHOW))

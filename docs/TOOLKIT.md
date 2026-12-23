@@ -813,7 +813,8 @@ without it kui_run brings the window to the front itself) and
 and kui_run carries it out on its next turn, so a self-test checks them
 headless (`kui_app_title`, `kui_app_watching`, `kui_app_tray`). None of
 them is an element, so no agent action reaches them: only the
-program's own code. `cursor` is not in layout files yet (K532). Still
+program's own code. `cursor` is in layout files, the catalogue and
+the Lua binding too (K532: the 64th property). Still
 to come: 2 (several windows), 4 (drag and drop), 6 (the document
 element, the owner's design first) and 7's opening animation.
 
@@ -920,8 +921,10 @@ a shared library (option B, section 11a), two things need doing (K531).
 The readers must take a 1.0-sized struct and treat the fields it lacks
 as zero. And `kui_part` holds a `kui_props` by value, in arrays, so a
 template must say the size of its parts. **The catalogue's property
-mask** (`kui_cat_element.props`, 64 bits, frozen) has one bit left, so a
-property beyond that needs a new call to read the catalogue (K532).
+mask** (`kui_cat_element.props`, 64 bits, frozen) is full since 1.1's
+`cursor` took the last bit; programs read an element's properties with
+`kui_catalog_has(element, property)`, which a 65th property won't need
+changing (K532). Inside kui the masks then grow wider.
 
 The freeze is for the C interface (`kui/kui.h`, `kui/theme.h`,
 `kui/tokens.h`). The Lua scripts' interface (`kuilua.h`) and the layout

@@ -373,10 +373,17 @@ enum {
     KUI__P_PERSON_ONLY,                                 /* TK8a */
     /* a template's parts only */
     KUI__P_SOURCE, KUI__P_PART, KUI__P_BIND, KUI__P_FILL, KUI__P_SHOW,
+    /* 1.1 (K532): after the part-only ones, so no property's number (a
+     * bit of kui_cat_element.props) moves */
+    KUI__P_CURSOR,
     KUI__P_TOTAL
 };
 #define KUI__BIT(p) (1ull << (p))
-/* Property sets are 64-bit masks: one property left before they grow. */
+/* Every property's bit (valid for 1 to 64 properties: no shift by 64). */
+#define KUI__ALL_PROPS (~0ull >> (64 - KUI__P_TOTAL))
+/* Property sets are 64-bit masks, and all 64 are used now: the next
+ * property needs wider masks inside kui. Programs read an element's
+ * properties with kui_catalog_has, which doesn't depend on the mask. */
 _Static_assert(KUI__P_TOTAL <= 64, "kui property masks are 64 bits");
 /* The colour tokens infobar's status may name, in its words' order. */
 extern const uint8_t kui__status_tokens[4];

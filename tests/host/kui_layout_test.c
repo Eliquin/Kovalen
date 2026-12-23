@@ -312,7 +312,7 @@ static void test_catalogue(const char *doc_path)
     for (uint32_t i = 0; i < ec; i++) {
         const struct kui_cat_element *e = &els[i];
         CHECK(kui_catalog_find(e->name) == e, "%s twice, or not found", e->name);
-        CHECK((e->props >> pc) == 0, "%s: a property past the list", e->name);
+        CHECK(pc >= 64 || (e->props >> pc) == 0, "%s: a property past the list", e->name);
         CHECK(e->variants == NULL || (e->props & (1ull << 4)), "%s: variants without variant",
               e->name);
         CHECK(e->summary != NULL && e->role != NULL, "%s is incomplete", e->name);
@@ -1234,6 +1234,82 @@ static void test_person_only(void)
 }
 
 
+/* K532: an element's pointer shape in a file (the 64th property, after
+ * the part-only ones): read, saved back byte for byte, shown over the
+ * element; an unknown shape refused; and kui_catalog_has answers as the
+ * 1.0 mask does for every element and property. */
+static void test_cursor_in_files(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <row key=\"r\">\n"
+        "    <button key=\"grip\" msg=\"m\" cursor=\"resize-lr\">Grip</button>\n"
+        "    <button key=\"plain\" msg=\"m\">Plain</button>\n"
+        "  </row>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    static const struct kui_layout_msg msgs[] = { { "m", 5 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 100);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    kui_id row = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("r"));
+    struct gfx_rect grip = { 0 }, plain = { 0 };
+    CHECK(kui_rect_of(ui, kui_child_id(row, kui_key("grip")), &grip) &&
+          kui_rect_of(ui, kui_child_id(row, kui_key("plain")), &plain), "both buttons");
+    struct kui_event m = { .size = sizeof m, .kind = KUI_EV_POINTER_MOVE, .x = grip.x + 5,
+                           .y = grip.y + 5 };
+    kui_event(ui, &m);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_RESIZE_LR, "over the grip: %d", (int)kui_cursor(ui));
+    m.x = plain.x + 5;
+    m.y = plain.y + 5;
+    kui_event(ui, &m);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_ARROW, "over the plain button");
+    kui_destroy(ui);
+    kui_layout_free(l);
+
+    static const char bad[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <box cursor=\"sideways\"/>\n"
+        "</kui-layout>\n";
+    CHECK(kui_layout_load(bad, strlen(bad), &l, &e) == -EINVAL && l == NULL,
+          "an unknown shape is refused");
+
+    uint32_t pc = 0, ec = 0;
+    const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    const struct kui_cat_element *els = kui_catalog(&ec);
+    uint32_t cursor = pc;
+    for (uint32_t i = 0; i < pc; i++)
+        if (strcmp(props[i].name, "cursor") == 0)
+            cursor = i;
+    CHECK(cursor == pc - 1, "cursor is the last property (%u of %u)", cursor, pc);
+    for (uint32_t i = 0; i < ec; i++) {
+        for (uint32_t p = 0; p < pc; p++)
+            CHECK(kui_catalog_has(&els[i], p) == (((els[i].props >> p) & 1) != 0),
+                  "%s, %s: the call and the mask agree", els[i].name, props[p].name);
+        CHECK(!kui_catalog_has(&els[i], pc) && !kui_catalog_has(&els[i], UINT32_MAX),
+              "%s: past the catalogue", els[i].name);
+    }
+    CHECK(!kui_catalog_has(NULL, 0), "no element");
+    const struct kui_cat_element *button = kui_catalog_find("button");
+    CHECK(kui_catalog_has(button, cursor), "a button takes a cursor");
+}
+
+
 /* TK8a: what elements really send is what the catalogue lists. Each input
  * element a file may hold, alone in a column with a msg, is pressed (as
  * the program would, kui_act) and its message's what looked up in the
@@ -1620,6 +1696,7 @@ int main(int argc, char **argv)
     test_install_all_or_nothing();
     test_install_many();
     test_person_only();
+    test_cursor_in_files();
     test_messages_listed();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);

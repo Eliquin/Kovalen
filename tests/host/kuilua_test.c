@@ -266,6 +266,9 @@ static void test_hostile(void)
     runs_and_fails("bad word", VIEW("ui:button('x', { variant = 'loud' })"), "one of", 0, 500);
     runs_and_fails("unknown property", VIEW("ui:button('x', { colour = 'red' })"),
                    "no property", 0, 500);
+    /* K532: cursor is a property Lua knows (its shapes are checked) */
+    runs_and_fails("bad cursor", VIEW("ui:button('x', { cursor = 'sideways' })"), "one of", 0,
+                   500);
     runs_and_fails("fraction", VIEW("ui:column({ gap = 1.5 })"), "whole number", 0, 500);
     runs_and_fails("msg number", VIEW("ui:button('x', { msg = 3 })"), "message's name", 0, 500);
     runs_and_fails("template", VIEW("ui:button('x', { template = 'mine' })"), "template", 0, 500);

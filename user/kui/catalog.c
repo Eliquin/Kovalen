@@ -192,6 +192,9 @@ static const struct kui_cat_prop props[KUI__P_TOTAL] = {
         "follows the control's value: as wide as its share, or placed along"),
     [KUI__P_SHOW] = PROP("show", KUI_CAT_WORDS, KUI_CAT_PART, "mark image", "",
         "shows the control's mark or image"),
+    [KUI__P_CURSOR] = PROP("cursor", KUI_CAT_CHOICE, 0, "arrow text resize-lr resize-ud",
+        "arrow", "the pointer's shape over it while it takes the pointer (a control, a "
+        "list's item, a custom element with a msg); arrow: the toolkit's own"),
 };
 
 const struct kui_cat_prop *kui_catalog_props(uint32_t *count)
@@ -272,6 +275,7 @@ static const struct kui_cat_hint hints[KUI__P_TOTAL] = {
     [KUI__P_BIND]        = H(PART, WORDS, 0, NULL),
     [KUI__P_FILL]        = H(PART, CHOICE, 0, NULL),
     [KUI__P_SHOW]        = H(PART, WORDS, 0, NULL),
+    [KUI__P_CURSOR]      = H(LOOK, CHOICE, 0, NULL),
 };
 
 const struct kui_cat_hint *kui_catalog_hints(uint32_t *count)
@@ -368,7 +372,7 @@ const struct kui_cat_message *kui_catalog_messages(const char *element, uint32_t
 /* -------------------------------------------------------- the elements -- */
 
 #define SIZE   (B(WIDTH) | B(HEIGHT) | B(MIN_WIDTH) | B(MAX_WIDTH) | B(MIN_HEIGHT) | B(MAX_HEIGHT))
-#define ID     (B(KEY) | B(NAME) | B(DISABLED) | B(TOOLTIP) | B(PERSON_ONLY))
+#define ID     (B(KEY) | B(NAME) | B(DISABLED) | B(TOOLTIP) | B(PERSON_ONLY) | B(CURSOR))
 #define STYLED (B(CLASSES))
 #define BOXL   (B(PAD) | B(GAP) | B(ALIGN_X) | B(ALIGN_Y) | B(BACKGROUND) | B(BORDER) | \
                 B(RADIUS) | B(CLIP))
@@ -580,6 +584,15 @@ const struct kui_cat_element *kui_catalog(uint32_t *count)
     if (count != NULL)
         *count = (uint32_t)ELEMENT_COUNT;
     return elements;
+}
+
+bool kui_catalog_has(const struct kui_cat_element *e, uint32_t prop)
+{
+    if (e == NULL || prop >= KUI__P_TOTAL)
+        return false;
+    /* every property fits the 64-bit mask today (internal.h's assert);
+     * a 65th will be answered from kui's own wider sets here */
+    return ((e->props >> prop) & 1) != 0;
 }
 
 const struct kui_cat_element *kui_catalog_find(const char *name)

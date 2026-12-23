@@ -599,10 +599,12 @@ struct kui_props {
     uint64_t          share;            /* KUI_SHARE: its size, any unit (0
                                            counts as 1)                      */
     /* 1.1 (TK7) */
-    uint8_t           cursor;           /* the pointer's shape over it (enum
-                                           kui_cursor); 0, the arrow: the
-                                           toolkit's own (a text box's I-beam,
-                                           a splitter's arrows)              */
+    uint8_t           cursor;           /* the pointer's shape over it while
+                                           it takes the pointer (a control, a
+                                           list's item, a custom element with
+                                           a msg; enum kui_cursor); 0, the
+                                           arrow: the toolkit's own (a text
+                                           box's I-beam, a splitter's arrows) */
 };
 /* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
@@ -1808,6 +1810,12 @@ const struct kui_cat_message *kui_catalog_messages(const char *element, uint32_t
 const struct kui_cat_prop *kui_catalog_props(uint32_t *count);
 /* By name, or NULL. */
 const struct kui_cat_element *kui_catalog_find(const char *name);
+/* 1.1 (K532): whether element `e` (from kui_catalog or kui_catalog_find)
+ * takes property `prop` (an index into kui_catalog_props). Read it this
+ * way rather than from .props: 1.0's mask is 64 bits and full, so later
+ * properties are known only here. false for NULL or a number past the
+ * catalogue's. */
+bool kui_catalog_has(const struct kui_cat_element *e, uint32_t prop);
 /* The names of the state bits (KUI_ST_...), in bit order, space-separated. */
 const char *kui_catalog_states(void);
 
