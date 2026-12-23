@@ -840,9 +840,24 @@ element with a message sends `KUI_WHAT_MIDDLE` (a tab closes so), and
 and .last height in pixels) when it is new or changes; kui_app_frame
 takes that message at once and describes the frame again, so Terminal's
 grid fits before anything is drawn. Opt-in, because 1.0 apps use a
-custom element with a message as a button (Disks' close). Still
-to come: 2 (several windows), 4 (drag and drop), 6 (the document
-element, the owner's design first) and 7's opening animation.
+custom element with a message as a button (Disks' close). **Several
+windows (addition 2; the owner chose it over making Search's settings a
+dialog, 23 December 2026):** `kui_window_open` gives an app up to
+`KUI_WINDOWS_MAX` (4) windows besides its main one, each with its own
+elements and view, all from the app's one state and with its one
+update, timers, tasks and undo (Ctrl+Z in any window). A message from
+window n's elements says `.window = n`; numbers are never given twice
+while the app runs; every update describes every window again. A window
+closed from inside an update keeps its memory until the next tick, so
+the message being handled stays good. The main window can be hidden
+(`kui_app_show`) for an app that lives in the tray, and the person's
+minimize comes as `kui_app_def.minimize_msg` (`KUI_WHAT_MINIMIZE`).
+kui_run makes the desktop's windows match each turn and sends each
+event to its own window; headless, `kui_window_frame` and
+`kui_window_event` drive a window as kui_app_frame and kui_app_event do
+the main one. Raw keys stay the main window's. Still to come: 4 (drag
+and drop), 6 (the document element, the owner's design first) and 7's
+opening animation.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

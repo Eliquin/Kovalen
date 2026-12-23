@@ -303,6 +303,19 @@ bool     kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t v
 /* The person summoned the program: true if update took summon_msg (then
  * the app decides), false if there is none (kui_run fronts the window). */
 bool     kui__app_summon(kui_app *app);
+/* 1.1: several windows (app.c), for kui_run. Slot i's window (0 ..
+ * KUI_WINDOWS_MAX - 1): false if the slot holds no open window. */
+struct kui__window_info {
+    uint32_t    id;
+    const char *title, *icon;           /* valid until the next update        */
+    int32_t     width, height;          /* points                             */
+    bool        resizable;
+    uint32_t    title_serial;
+};
+bool     kui__app_window_info(const kui_app *app, uint32_t slot, struct kui__window_info *out);
+bool     kui__app_window_take_front(kui_app *app, uint32_t window);
+/* The main window minimized by the person: minimize_msg to update. */
+bool     kui__app_minimized(kui_app *app);
 bool kui__person_only(const struct kui_ui *ui, int32_t i);
 int  kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
                    enum kui_source source, uint32_t agent);

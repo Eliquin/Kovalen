@@ -26,6 +26,13 @@
  * is asked for its new size in pixels when the scale changed, so it
  * keeps its size in points. Standalone, they are read from the settings
  * file once (system_choices_load).
+ *
+ * SEVERAL WINDOWS (1.1): each turn the desktop's windows are made to
+ * match the app's (kui_window_open / _close, kui_app_show): a new one is
+ * opened at its size in points, a closed one closed, the hidden main
+ * window closed (its size kept) and opened again when shown. Each event
+ * goes to the window it came for; each window is framed, painted and
+ * given its pointer shape on its own.
  */
 #include "kui/internal.h"
 #include "wm/wm.h"
@@ -57,6 +64,17 @@ struct runner {
     uint32_t title_serial;
     uint32_t tray_serial[KUI_TRAY_MAX];
     bool     tray_shown[KUI_TRAY_MAX];
+    /* the main window's size (pixels; points while hidden, to open again) */
+    int32_t  w, h, hidden_w, hidden_h;
+    bool     all;                       /* the next paint: all of it          */
+    /* 1.1: the other windows, by the app's number */
+    struct extra {
+        uint32_t id;                    /* 0: none                            */
+        struct wm_window *window;
+        int32_t  w, h;
+        bool     all;
+        uint32_t cursor, title_serial;
+    } extra[KUI_WINDOWS_MAX];
 };
 
 /* The one kui_run of this program (kui_choose needs its window). */
@@ -204,7 +222,16 @@ static size_t utf8_put(uint32_t c, char out[4])
     return 4;
 }
 
-static void type_char(kui_app *app, uint32_t c, uint64_t time)
+/* An event for window `win` (0 the main one). */
+static void send(kui_app *app, uint32_t win, const struct kui_event *e)
+{
+    if (win == 0)
+        kui_app_event(app, e);
+    else
+        kui_window_event(app, win, e);
+}
+
+static void type_char(kui_app *app, uint32_t win, uint32_t c, uint64_t time)
 {
     char text[4];
     size_t n = utf8_put(c, text);
@@ -212,14 +239,14 @@ static void type_char(kui_app *app, uint32_t c, uint64_t time)
         return;
     struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
                            .text_len = (uint32_t)n, .time_ms = time };
-    kui_app_event(app, &e);
+    send(app, win, &e);
 }
 
 /* Shift, Ctrl or Alt itself (TK3c): the toolkit hears the modifiers
  * change (Alt held underlines the menus' access keys), and left Alt
  * pressed and let go with nothing between is KUI_KEY_ALT (the menu bar;
  * right Alt is AltGr on many layouts, for typing). */
-static bool modifier_event(struct runner *r, const struct input_event *in)
+static bool modifier_event(struct runner *r, uint32_t win, const struct input_event *in)
 {
     uint32_t bit;
     switch (in->key) {
@@ -235,29 +262,29 @@ static bool modifier_event(struct runner *r, const struct input_event *in)
     uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
     struct kui_event e = { .size = sizeof e, .kind = KUI_EV_MODIFIERS, .modifiers = mods,
                            .time_ms = time };
-    kui_app_event(r->app, &e);
+    send(r->app, win, &e);
     if (in->key == KEY_LEFT_ALT && down && in->action != KEY_ACTION_REPEAT)
         r->alt_alone = mods == KUI_MOD_ALT;
     else if (in->key == KEY_LEFT_ALT && !down && r->alt_alone) {
         r->alt_alone = false;
         struct kui_event tap = { .size = sizeof tap, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_ALT,
                                  .time_ms = time };
-        kui_app_event(r->app, &tap);
+        send(r->app, win, &tap);
     } else if (in->key != KEY_LEFT_ALT) {
         r->alt_alone = false;
     }
     return true;
 }
 
-static void key_event(struct runner *r, const struct input_event *in)
+static void key_event(struct runner *r, uint32_t win, const struct input_event *in)
 {
     /* 1.1: an element that takes the keyboard raw (a terminal) gets the
-     * event untouched, releases and modifiers included */
-    if (kui_app_raw_key(r->app, in, sizeof *in)) {
+     * event untouched, releases and modifiers included (the main window) */
+    if (win == 0 && kui_app_raw_key(r->app, in, sizeof *in)) {
         r->alt_alone = false;
         return;
     }
-    if (modifier_event(r, in))
+    if (modifier_event(r, win, in))
         return;
     if (in->action == KEY_ACTION_RELEASE)
         return;
@@ -268,25 +295,25 @@ static void key_event(struct runner *r, const struct input_event *in)
     if (key != 0) {
         struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
                                .modifiers = mods, .time_ms = time };
-        kui_app_event(r->app, &e);
+        send(r->app, win, &e);
         return;
     }
     if (mods & (KUI_MOD_CTRL | KUI_MOD_ALT))
         return;                         /* no character is typed with them */
     if (in->accent >= 0x20)
-        type_char(r->app, in->accent, time);
+        type_char(r->app, win, in->accent, time);
     if (in->codepoint >= 0x20 && in->codepoint != 0x7F)
-        type_char(r->app, in->codepoint, time);
+        type_char(r->app, win, in->codepoint, time);
 }
 
-static void pointer_event(struct runner *r, const struct input_event *in)
+static void pointer_event(struct runner *r, uint32_t win, const struct input_event *in)
 {
     uint64_t time = in->time_ms != 0 ? in->time_ms : uptime_ms();
     struct kui_event e = { .size = sizeof e, .x = in->x, .y = in->y,
                            .modifiers = kui_modifiers(in->modifiers), .time_ms = time };
     if (in->dx != 0 || in->dy != 0 || in->changed == 0) {
         e.kind = KUI_EV_POINTER_MOVE;
-        kui_app_event(r->app, &e);
+        send(r->app, win, &e);
     }
     static const struct { uint32_t bit, button; } buttons[] = {
         { BUTTON_LEFT, 1 }, { BUTTON_MIDDLE, 2 }, { BUTTON_RIGHT, 3 },
@@ -298,21 +325,20 @@ static void pointer_event(struct runner *r, const struct input_event *in)
             continue;
         e.kind = (in->buttons & buttons[b].bit) ? KUI_EV_POINTER_DOWN : KUI_EV_POINTER_UP;
         e.button = buttons[b].button;
-        kui_app_event(r->app, &e);
+        send(r->app, win, &e);
     }
     if (in->wheel != 0) {
         e.kind = KUI_EV_WHEEL;
         e.delta = -in->wheel;           /* the toolkit's + is down */
-        kui_app_event(r->app, &e);
+        send(r->app, win, &e);
     }
 }
 
 /* Paint what changed and present those rectangles (all of it after a
  * resize). */
-static int paint(struct runner *r, bool all)
+static int paint(struct wm_window *window, kui_ui *ui, bool all)
 {
-    struct gfx_surface *s = wm_window_surface(r->window);
-    kui_ui *ui = kui_app_ui(r->app);
+    struct gfx_surface *s = wm_window_surface(window);
     const struct gfx_damage *d = kui_damage(ui);
     if (!all && gfx_damage_empty(d))
         return 0;
@@ -322,19 +348,19 @@ static int paint(struct runner *r, bool all)
         for (uint32_t i = 0; i < d->count && count < GFX_DAMAGE_MAX; i++)
             rects[count++] = d->rects[i];
     kui_paint(ui, s, all);
-    return wm_window_present(r->window, all ? NULL : rects, count);
+    return wm_window_present(window, all ? NULL : rects, count);
 }
 
-static void set_cursor(struct runner *r)
+static void set_cursor(struct wm_window *window, kui_ui *ui, uint32_t *now)
 {
     static const uint32_t shapes[] = {
         [KUI_CURSOR_ARROW] = WM_CURSOR_ARROW, [KUI_CURSOR_TEXT] = WM_CURSOR_TEXT,
         [KUI_CURSOR_RESIZE_LR] = WM_CURSOR_RESIZE_LR, [KUI_CURSOR_RESIZE_UD] = WM_CURSOR_RESIZE_UD,
     };
-    enum kui_cursor c = kui_cursor(kui_app_ui(r->app));
+    enum kui_cursor c = kui_cursor(ui);
     uint32_t shape = (unsigned)c < sizeof shapes / sizeof shapes[0] ? shapes[c] : WM_CURSOR_ARROW;
-    if (shape != r->cursor && wm_window_set_cursor(r->window, shape) == 0)
-        r->cursor = shape;
+    if (shape != *now && wm_window_set_cursor(window, shape) == 0)
+        *now = shape;
 }
 
 /* ------------------------------------------------- the person's choices -- */
@@ -417,6 +443,8 @@ int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, con
     struct runner *r = running;
     if (r == NULL || app != r->app || msg == 0)
         return -EINVAL;
+    if (r->window == NULL)
+        return -ENOENT;                 /* the main window is hidden */
     int slot = -1;
     for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
         if (r->choosing[i].request == 0 && slot < 0)
@@ -495,12 +523,24 @@ static void chosen(struct runner *r, const struct wm_event *ev)
 static void asks(struct runner *r)
 {
     uint32_t serial = kui__app_title_serial(r->app);
-    if (serial != r->title_serial) {
+    if (serial != r->title_serial && r->window != NULL) {
         (void)wm_window_set_title(r->window, kui_app_title(r->app));
         r->title_serial = serial;
     }
-    if (kui__app_take_front(r->app))
+    if (kui__app_take_front(r->app) && r->window != NULL)
         (void)wm_window_control(wm_window_id(r->window), WM_ACTION_ACTIVATE);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct extra *x = &r->extra[i];
+        struct kui__window_info info;
+        if (x->id == 0 || !kui__app_window_info(r->app, (uint32_t)i, &info) || info.id != x->id)
+            continue;
+        if (info.title_serial != x->title_serial) {
+            (void)wm_window_set_title(x->window, info.title);
+            x->title_serial = info.title_serial;
+        }
+        if (kui__app_window_take_front(r->app, x->id))
+            (void)wm_window_control(wm_window_id(x->window), WM_ACTION_ACTIVATE);
+    }
     for (uint32_t id = 0; id < KUI_TRAY_MAX; id++) {
         const struct kui__tray *t = kui__app_tray_of(r->app, id);
         if (t->serial == r->tray_serial[id])
@@ -578,11 +618,196 @@ static int wait_for(struct runner *r, struct wm_event *ev, uint64_t timeout)
  * action can send. If the queue is full, the next change tries again. */
 static void in_front_changed(struct runner *r)
 {
-    bool now = r->on_screen && r->visible && r->active;
+    bool now = r->window != NULL && r->on_screen && r->visible && r->active;
     if (r->shown_msg == 0 || now == r->in_front)
         return;
     if (kui_post(r->app, r->shown_msg, now ? 1 : 0) == 0)
         r->in_front = now;
+}
+
+static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
+
+/* A window of w x h points at the app's scale: its size in pixels. */
+static int32_t pixels(int32_t points, uint32_t scale)
+{
+    int64_t p = (int64_t)points * (scale != 0 ? scale : 100) / 100;
+    return p < WM_WINDOW_MIN_SIDE ? WM_WINDOW_MIN_SIDE
+         : p > WM_WINDOW_MAX_SIDE ? WM_WINDOW_MAX_SIDE : (int32_t)p;
+}
+
+static void main_sized(struct runner *r)
+{
+    struct gfx_surface *s = wm_window_surface(r->window);
+    r->w = s->width;
+    r->h = s->height;
+    r->all = true;
+}
+
+/* 1.1: make the desktop's windows what the app has: the main one hidden
+ * or shown, the others opened and closed. A window the desktop refuses
+ * is tried again on the next turn (the app keeps it open meanwhile). */
+static void match_windows(struct runner *r, const struct kui_app_def *def)
+{
+    bool shown = kui_app_shown(r->app);
+    if (!shown && r->window != NULL) {
+        uint32_t scale = r->scale != 0 ? r->scale : 100;
+        r->hidden_w = (int32_t)((int64_t)r->w * 100 / scale);
+        r->hidden_h = (int32_t)((int64_t)r->h * 100 / scale);
+        wm_window_close(r->window);
+        r->window = NULL;
+        r->on_screen = r->frame_asked = r->active = false;
+    } else if (shown && r->window == NULL) {
+        int e = 0;
+        r->window = wm_window_open(kui_app_title(r->app), pixels(r->hidden_w, r->scale),
+                                   pixels(r->hidden_h, r->scale),
+                                   def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
+        if (r->window != NULL) {
+            r->title_serial = kui__app_title_serial(r->app);
+            r->cursor = WM_CURSOR_ARROW;
+            r->visible = true;
+            main_sized(r);
+        }
+    }
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct extra *x = &r->extra[i];
+        struct kui__window_info info;
+        bool open = kui__app_window_info(r->app, (uint32_t)i, &info);
+        if (x->id != 0 && (!open || info.id != x->id)) {
+            wm_window_close(x->window);
+            memset(x, 0, sizeof *x);
+        }
+        if (open && x->id == 0) {
+            int e = 0;
+            struct wm_window *win = wm_window_open(info.title, pixels(info.width, r->scale),
+                                                   pixels(info.height, r->scale),
+                                                   info.resizable ? WM_FLAG_RESIZABLE : 0,
+                                                   info.icon[0] != '\0' ? info.icon : def->icon,
+                                                   &e);
+            if (win == NULL)
+                continue;
+            struct gfx_surface *s = wm_window_surface(win);
+            *x = (struct extra){ .id = info.id, .window = win, .w = s->width, .h = s->height,
+                                 .all = true, .cursor = WM_CURSOR_ARROW,
+                                 .title_serial = info.title_serial };
+            kui_set_clipboard(kui_window_ui(r->app, info.id), &clipboard);
+        }
+    }
+}
+
+/* Which window an event is for: 0 the main one, n another, -1 none. */
+static int64_t window_of(const struct runner *r, const struct wm_window *w)
+{
+    if (w == NULL)
+        return -1;
+    if (w == r->window)
+        return 0;
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (r->extra[i].id != 0 && r->extra[i].window == w)
+            return r->extra[i].id;
+    return -1;
+}
+
+static struct extra *extra_of(struct runner *r, uint32_t id)
+{
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (r->extra[i].id == id && id != 0)
+            return &r->extra[i];
+    return NULL;
+}
+
+/* Frame and paint every window that is open. False: stop (an error the
+ * frame can't be drawn after, or the desktop is gone). */
+static bool draw_all(struct runner *r)
+{
+    if (r->window != NULL) {
+        int e = kui_app_frame(r->app, r->w, r->h);
+        if (e < 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL &&
+            e != -ENOENT)
+            return false;               /* kui_end's errors leave a usable frame */
+    }
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct extra *x = &r->extra[i];
+        if (x->id != 0 && kui_window_is_open(r->app, x->id))
+            (void)kui_window_frame(r->app, x->id, x->w, x->h);
+    }
+    if (kui_app_done(r->app, NULL))
+        return true;
+    if (r->window != NULL) {
+        if (paint(r->window, kui_app_ui(r->app), r->all) == -EPIPE)
+            return false;               /* the desktop is gone */
+        r->all = false;
+        /* K486: our first frame is presented; the next frame the desktop
+         * composes holds it. One callback says when (only if asked for). */
+        if (r->shown_msg != 0 && !r->on_screen && !r->frame_asked &&
+            wm_window_request_frame(r->window) == 0)
+            r->frame_asked = true;
+        set_cursor(r->window, kui_app_ui(r->app), &r->cursor);
+    }
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct extra *x = &r->extra[i];
+        kui_ui *ui = x->id != 0 ? kui_window_ui(r->app, x->id) : NULL;
+        if (ui == NULL)
+            continue;
+        if (paint(x->window, ui, x->all) == -EPIPE)
+            return false;
+        x->all = false;
+        set_cursor(x->window, ui, &x->cursor);
+    }
+    return true;
+}
+
+/* An event for one of the windows (`win` 0 the main one). */
+static void window_event(struct runner *r, uint32_t win, const struct wm_event *ev)
+{
+    struct extra *x = win != 0 ? extra_of(r, win) : NULL;
+    switch (ev->type) {
+    case WM_EVENT_KEY:
+        key_event(r, win, &ev->input);
+        break;
+    case WM_EVENT_POINTER:
+        pointer_event(r, win, &ev->input);
+        break;
+    case WM_EVENT_FOCUS:
+        if (win == 0)
+            r->active = ev->on;
+        if (!ev->on) {
+            struct kui_event f = { .size = sizeof f, .kind = KUI_EV_FOCUS_LOST,
+                                   .time_ms = uptime_ms() };
+            send(r->app, win, &f);
+        }
+        break;
+    case WM_EVENT_VISIBLE:
+        if (win == 0) {
+            r->visible = ev->on;
+            if (!ev->on)
+                (void)kui__app_minimized(r->app);
+        }
+        break;
+    case WM_EVENT_FRAME:
+        if (win == 0 && r->frame_asked) {
+            r->frame_asked = false;
+            r->on_screen = true;
+        }
+        break;
+    case WM_EVENT_RESIZE:
+        if (win == 0) {
+            main_sized(r);
+        } else if (x != NULL) {
+            struct gfx_surface *s = wm_window_surface(x->window);
+            x->w = s->width;
+            x->h = s->height;
+            x->all = true;
+        }
+        break;
+    case WM_EVENT_CLOSE:
+        if (win == 0)
+            kui_app_close(r->app);
+        else
+            kui_window_closed_by_person(r->app, win);
+        break;
+    default:
+        break;
+    }
 }
 
 int kui_run_app(const struct kui_app_def *def)
@@ -602,29 +827,31 @@ int kui_run_app(const struct kui_app_def *def)
         return e;
     }
     follow(&r, true);
-    int32_t w = (def->width > 0 ? def->width : 640) * (int32_t)r.scale / 100;
-    int32_t h = (def->height > 0 ? def->height : 400) * (int32_t)r.scale / 100;
-    r.window = wm_window_open(def->title != NULL ? def->title : "", w, h,
-                              def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
-    if (r.window == NULL) {
-        kui_app_destroy(r.app);
-        return e < 0 ? e : -EIO;
+    r.hidden_w = def->width > 0 ? def->width : 640;
+    r.hidden_h = def->height > 0 ? def->height : 400;
+    /* An app that starts hidden (Search at login, in the tray) opens no
+     * window until it is shown. */
+    if (kui_app_shown(r.app)) {
+        r.window = wm_window_open(def->title != NULL ? def->title : "",
+                                  pixels(r.hidden_w, r.scale), pixels(r.hidden_h, r.scale),
+                                  def->resizable ? WM_FLAG_RESIZABLE : 0, def->icon, &e);
+        if (r.window == NULL) {
+            kui_app_destroy(r.app);
+            return e < 0 ? e : -EIO;
+        }
+        main_sized(&r);
     }
     e = pipe_create(r.wake_pipe, PIPE_NONBLOCK);
     if (e < 0) {
-        wm_window_close(r.window);
+        if (r.window != NULL)
+            wm_window_close(r.window);
         kui_app_destroy(r.app);
         return e;
     }
     kui_app_set_wake(r.app, wake, &r);
     r.title_serial = kui__app_title_serial(r.app);  /* the window has it */
     running = &r;
-    static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
     kui_set_clipboard(kui_app_ui(r.app), &clipboard);
-    struct gfx_surface *s = wm_window_surface(r.window);
-    w = s->width;
-    h = s->height;
-    bool all = true;                    /* the first frame, a resize: all of it */
     int code = 0;
     for (;;) {
         /* Each round, before the app's messages are handled: a change the
@@ -633,21 +860,9 @@ int kui_run_app(const struct kui_app_def *def)
         uint32_t wait = kui_app_tick(r.app, uptime_ms());
         if (kui_app_done(r.app, &code))
             break;
-        e = kui_app_frame(r.app, w, h);
-        if (e < 0 && e != -E2BIG && e != -ENOSPC && e != -EEXIST && e != -EINVAL &&
-            e != -ENOENT)
-            break;                      /* kui_end's errors leave a usable frame */
-        if (kui_app_done(r.app, &code))
+        match_windows(&r, def);
+        if (!draw_all(&r) || kui_app_done(r.app, &code))
             break;
-        if (paint(&r, all) == -EPIPE)
-            break;                      /* the desktop is gone */
-        all = false;
-        /* K486: our first frame is presented; the next frame the desktop
-         * composes holds it. One callback says when (only if asked for). */
-        if (r.shown_msg != 0 && !r.on_screen && !r.frame_asked &&
-            wm_window_request_frame(r.window) == 0)
-            r.frame_asked = true;
-        set_cursor(&r);
         asks(&r);
         uint64_t timeout = wait == UINT32_MAX ? TIMEOUT_FOREVER : wait;
         if (wm_standalone() && timeout > STANDALONE_NAP_MS)
@@ -658,49 +873,18 @@ int kui_run_app(const struct kui_app_def *def)
             break;
         if (wm_standalone())
             drain_wakes(&r);            /* never watched there: keep it empty */
-        if (got == 2)
-            continue;
-        if (got == 0)
+        if (got == 2 || got == 0)
             continue;
         switch (ev.type) {
-        case WM_EVENT_KEY:
-            key_event(&r, &ev.input);
-            break;
-        case WM_EVENT_POINTER:
-            pointer_event(&r, &ev.input);
-            break;
-        case WM_EVENT_FOCUS:
-            r.active = ev.on;
-            if (!ev.on) {
-                struct kui_event f = { .size = sizeof f, .kind = KUI_EV_FOCUS_LOST,
-                                       .time_ms = uptime_ms() };
-                kui_app_event(r.app, &f);
-            }
-            break;
-        case WM_EVENT_VISIBLE:
-            r.visible = ev.on;
-            break;
-        case WM_EVENT_FRAME:
-            if (r.frame_asked) {
-                r.frame_asked = false;
-                r.on_screen = true;
-            }
-            break;
-        case WM_EVENT_RESIZE:
-            s = wm_window_surface(r.window);
-            w = s->width;
-            h = s->height;
-            all = true;
-            break;
-        case WM_EVENT_CLOSE:
-            kui_app_close(r.app);
-            break;
         case WM_EVENT_GONE:
             kui_quit(r.app, 0);
             break;
         case WM_EVENT_SETTINGS:
-            if (follow(&r, false))
-                all = true;
+            if (follow(&r, false)) {
+                r.all = true;
+                for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+                    r.extra[i].all = true;
+            }
             break;
         case WM_EVENT_CHOSEN:
         case WM_EVENT_SAVED:
@@ -713,11 +897,15 @@ int kui_run_app(const struct kui_app_def *def)
             (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
             break;
         case WM_EVENT_SUMMON:
-            if (!kui__app_summon(r.app))
+            if (!kui__app_summon(r.app) && r.window != NULL)
                 (void)wm_window_control(wm_window_id(r.window), WM_ACTION_ACTIVATE);
             break;
-        default:
+        default: {
+            int64_t win = window_of(&r, ev.window);
+            if (win >= 0)
+                window_event(&r, (uint32_t)win, &ev);
             break;
+        }
         }
     }
     kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
@@ -732,7 +920,11 @@ int kui_run_app(const struct kui_app_def *def)
             (void)wm_tray_remove(id);   /* the app is over: so are its icons */
     handle_close(r.wake_pipe[0]);
     handle_close(r.wake_pipe[1]);
-    wm_window_close(r.window);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (r.extra[i].id != 0)
+            wm_window_close(r.extra[i].window);
+    if (r.window != NULL)
+        wm_window_close(r.window);
     kui_app_destroy(r.app);
     return code;
 }

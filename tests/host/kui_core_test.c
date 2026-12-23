@@ -4305,6 +4305,160 @@ static void asks_update(kui_app *app, void *state, const struct kui_msg *m, void
     s->x = m->x;
 }
 
+/* 1.1: several windows (Search's settings) - one state, one update, each
+ * window its own elements and view; messages say which window; undo is
+ * the app's; a closed window's memory goes outside any update. */
+struct windows_state {
+    bool     on;
+    uint32_t opened, last_window, last_msg, last_what, count, closes;
+};
+static void windows_main_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_column(ui) {
+        kui_button(ui, "Settings", KUI_KEY("open"), .msg = 1);
+    }
+}
+static void windows_second_view(kui_ui *ui, const void *state, void *user)
+{
+    const struct windows_state *s = state;
+    (void)user;
+    kui_column(ui) {
+        kui_switch(ui, "Hidden files", KUI_KEY("on"), .checked = s->on, .msg = 2);
+        kui_button(ui, "Close", KUI_KEY("close"), .msg = 3);
+    }
+}
+static void windows_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    struct windows_state *s = state;
+    (void)user;
+    s->count++;
+    s->last_window = m->window;
+    s->last_msg = m->msg;
+    s->last_what = m->what;
+    if (m->msg == 1) {
+        struct kui_window_def def = { .size = sizeof def, .title = "Search settings",
+                                      .width = 300, .height = 200, .view = windows_second_view,
+                                      .close_msg = 4 };
+        int id = kui_window_open(app, &def);
+        s->opened = id > 0 ? (uint32_t)id : 0;
+    } else if (m->msg == 2) {
+        s->on = m->value != 0;
+        kui_undoable(app);
+    } else if (m->msg == 3 || m->msg == 4) {
+        s->closes++;
+        kui_window_close(app, m->window);
+    }
+}
+
+static void test_several_windows(void)
+{
+    static struct windows_state s;
+    memset(&s, 0, sizeof s);
+    struct kui_app_def def = { .size = sizeof def, .title = "Search", .state = &s,
+                               .state_size = sizeof s, .view = windows_main_view,
+                               .update = windows_update, .minimize_msg = 9 };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "windows: kui_app_create");
+    struct kui_event none = { .size = sizeof none };
+    kui_app_frame(app, 300, 120);
+
+    /* bad windows */
+    struct kui_window_def bad = { .size = sizeof bad, .view = NULL };
+    CHECK(kui_window_open(app, &bad) == -EINVAL, "a window without a view");
+    bad.view = windows_second_view;
+    bad.title = "two\nlines";
+    CHECK(kui_window_open(app, &bad) == -EINVAL, "a bad title");
+    bad.title = "x";
+    bad.size = 4;
+    CHECK(kui_window_open(app, &bad) == -EINVAL && kui_window_open(NULL, &bad) == -EINVAL,
+          "a short def, no app");
+    CHECK(!kui_window_is_open(app, 0) && kui_window_ui(app, 0) == kui_app_ui(app) &&
+          kui_window_ui(app, 1) == NULL && kui_window_close(app, 1) == -ENOENT &&
+          kui_window_frame(app, 1, 10, 10) == -ENOENT, "nothing open yet");
+
+    /* the main window's button opens one (from inside update) */
+    kui_id open = find_by_name(kui_app_ui(app), "button", "Settings");
+    CHECK(open != 0 && kui_act(kui_app_ui(app), open, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0,
+          "press Settings");
+    kui_app_event(app, &none);
+    uint32_t w = s.opened;
+    CHECK(w == 1 && kui_window_is_open(app, w) && s.last_window == 0, "window 1 opened");
+    struct kui__window_info info;
+    CHECK(kui__app_window_info(app, 0, &info) && info.id == w && info.width == 300 &&
+          info.height == 200 && strcmp(info.title, "Search settings") == 0 && !info.resizable,
+          "the runner sees it");
+    CHECK(kui_window_frame(app, w, 300, 200) == 0, "its first frame");
+
+    /* its switch: the message says window 1; the main view is described again */
+    kui_ui *ui = kui_window_ui(app, w);
+    kui_id sw = find_by_name(ui, "switch", "Hidden files");
+    CHECK(sw != 0 && find_by_name(kui_app_ui(app), "switch", "Hidden files") == 0,
+          "each window its own elements");
+    CHECK(kui_act(ui, sw, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == 0, "an agent flips it");
+    kui_window_event(app, w, &none);
+    CHECK(s.on && s.last_window == w && s.last_msg == 2, "its message, from window 1");
+    CHECK(kui_app_frame(app, 300, 120) == 0 && kui_window_frame(app, w, 300, 200) == 0,
+          "both described again");
+
+    /* the app's undo, from the second window's keys */
+    struct kui_event z = { .size = sizeof z, .kind = KUI_EV_KEY_DOWN, .key = 'z',
+                           .modifiers = KUI_MOD_CTRL };
+    kui_window_event(app, w, &z);
+    CHECK(!s.on, "Ctrl+Z in window 1 undoes its change");
+
+    /* titles, front, and the person's choices reach it */
+    CHECK(kui_window_set_title(app, w, "Settings - Search") == 0 &&
+          kui__app_window_info(app, 0, &info) && strcmp(info.title, "Settings - Search") == 0 &&
+          info.title_serial == 2, "a new title");
+    CHECK(kui_window_set_title(app, w, "a\tb") == -EINVAL &&
+          kui_window_set_title(app, 77, "x") == -ENOENT, "bad titles");
+    CHECK(!kui__app_window_take_front(app, w) && kui_window_to_front(app, w) == 0 &&
+          kui__app_window_take_front(app, w) && !kui__app_window_take_front(app, w),
+          "to the front, once");
+    struct kui_choices c = { .size = sizeof c, .dark = true, .scale = 150, .text_size = 100,
+                             .week_start = 1 };
+    CHECK(kui_app_follow(app, &c, NULL) == 150 && kui_scale(ui) == 150, "it follows the scale");
+
+    /* the person closes it: its close_msg, then update closes it */
+    kui_window_closed_by_person(app, w);
+    CHECK(s.last_msg == 4 && s.last_what == KUI_WHAT_CLOSE && s.last_window == w &&
+          !kui_window_is_open(app, w) && kui_window_ui(app, w) == NULL, "closed by the person");
+    kui_window_event(app, w, &z);           /* nothing: it isn't open */
+    kui_app_tick(app, 10);
+    CHECK(!kui__app_window_info(app, 0, &info), "its slot freed on the tick");
+
+    /* closed from its own button, inside the update taking its message */
+    kui_act(kui_app_ui(app), open, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    kui_app_event(app, &none);
+    w = s.opened;
+    CHECK(w == 2, "a new number, never 1 again");
+    kui_window_frame(app, w, 300, 200);
+    ui = kui_window_ui(app, w);
+    kui_act(ui, find_by_name(ui, "button", "Close"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    kui_window_event(app, w, &none);
+    CHECK(!kui_window_is_open(app, w) && s.closes == 2, "its own Close button");
+    kui_app_tick(app, 20);
+
+    /* at most KUI_WINDOWS_MAX */
+    struct kui_window_def plain = { .size = sizeof plain, .view = windows_second_view };
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        CHECK(kui_window_open(app, &plain) > 0, "window %d", i);
+    CHECK(kui_window_open(app, &plain) == -ENOSPC, "the limit");
+    CHECK(kui__app_window_info(app, 1, &info) && info.width == 480 && info.height == 360,
+          "the default size");
+    kui_window_closed_by_person(app, info.id);   /* no close_msg: kui closes it */
+    CHECK(!kui_window_is_open(app, info.id), "closed without a message");
+
+    /* the main window hidden and shown; minimized */
+    CHECK(kui_app_shown(app) && kui_app_show(app, false) == 0 && !kui_app_shown(app) &&
+          kui_app_show(app, true) == 0 && kui_app_shown(app), "hidden, shown");
+    CHECK(kui__app_minimized(app) && s.last_msg == 9 && s.last_what == KUI_WHAT_MINIMIZE &&
+          s.last_window == 0, "minimized: its message");
+    kui_app_destroy(app);                   /* with three windows open: freed */
+}
+
 static void test_window_asks(void)
 {
     static struct asks_state s;
@@ -4740,6 +4894,7 @@ int main(int argc, char **argv)
     CHECK(kui_version() == KUI_VERSION, "version");
     CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
     test_window_asks();
+    test_several_windows();
     test_line_clip();
     test_layout();
     test_ids();

@@ -1215,6 +1215,9 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * PROGRAM; kui_app_frame takes it at once and describes the frame again,
  * so the first picture drawn already has the new size. */
 #define KUI_WHAT_SIZE      28
+/* 1.1 (TK7): the person minimized the main window (kui_app_def's
+ * minimize_msg; source PERSON): Search goes into the tray then. */
+#define KUI_WHAT_MINIMIZE  29
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1268,6 +1271,10 @@ struct kui_msg {
     uint32_t modifiers;                 /* KUI_MOD_... when the button went
                                            down: a KUI_TRACK element's
                                            messages and KUI_WHAT_MIDDLE      */
+    uint32_t window;                    /* the window whose element sent it
+                                           (kui_window_open's number; 0 the
+                                           main window, and every message
+                                           not from an element)              */
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
 bool kui_message(kui_ui *ui, struct kui_msg *out);
@@ -1500,6 +1507,10 @@ struct kui_app_def {
      * window and kui_bring_to_front. 0: none (the window is brought to
      * the front by kui_run itself). */
     uint32_t      summon_msg;
+    /* 1.1 (TK7): the person minimized the main window: update gets this
+     * message (source PERSON, what KUI_WHAT_MINIMIZE), and may hide the
+     * window (kui_app_show) to live in the tray. 0: none. kui_run only. */
+    uint32_t      minimize_msg;
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if
@@ -1597,6 +1608,62 @@ int kui_tray_menu(kui_app *app, uint32_t id, const struct kui_tray_item *items, 
 int kui_tray_remove(kui_app *app, uint32_t id);
 /* Whether icon `id` is set, and with which message (0: not). */
 uint32_t kui_app_tray(const kui_app *app, uint32_t id);
+
+/*
+ * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app
+ * can open more windows than its main one (Search's settings): each has
+ * its own elements, described by its own view from the app's one state,
+ * and the same update, timers, posts, tasks and undo. A message from an
+ * element of window n has .window = n. Every update describes every
+ * window again (the state is shared; the diff keeps it cheap). Windows
+ * are numbered from 1 and a number is never given twice while the app
+ * runs. kui_run opens and closes the desktop's windows to match on its
+ * next turn; headless (a self-test) the same calls work and
+ * kui_window_frame / kui_window_event drive a window as kui_app_frame /
+ * kui_app_event drive the main one.
+ *
+ * The main window can be hidden (kui_app_show(app, false)): it closes on
+ * the desktop and the app runs on - with a tray icon, so the person can
+ * bring it back - until kui_quit; shown again, it opens at its last size.
+ * Its elements stay as they were.
+ */
+#define KUI_WINDOWS_MAX 4               /* besides the main window            */
+struct kui_window_def {
+    uint32_t    size;                   /* sizeof(struct kui_window_def)      */
+    const char *title;                  /* UTF-8 (copied); NULL: ""           */
+    const char *icon;                   /* /res picture (copied); NULL: the
+                                           app's                              */
+    int32_t     width, height;          /* points; 0: 480 x 360               */
+    bool        resizable;
+    kui_view_fn view;                   /* describes this window (required)   */
+    /* The person closed it (its close button, Alt+F4): update gets this
+     * (source PERSON, what KUI_WHAT_CLOSE, .window its number) and closes
+     * it with kui_window_close, or not. 0: kui closes it. */
+    uint32_t    close_msg;
+};
+/* Open a window: its number (1 or more), -EINVAL (no view, a bad title or
+ * icon), -ENAMETOOLONG, -ENOSPC (KUI_WINDOWS_MAX open), -ENOMEM. It takes
+ * the main window's theme, scale and the person's choices. */
+int  kui_window_open(kui_app *app, const struct kui_window_def *def);
+/* Close it: 0, or -ENOENT. Its elements go after the current update. */
+int  kui_window_close(kui_app *app, uint32_t window);
+bool kui_window_is_open(const kui_app *app, uint32_t window);
+/* A window's elements (for kui_act, kui_rect_of, the meaning tree): 0 is
+ * the main window's (kui_app_ui); NULL if it isn't open. */
+kui_ui *kui_window_ui(kui_app *app, uint32_t window);
+/* Its title while it runs, as kui_set_title; and to the front, as
+ * kui_bring_to_front. 0, -ENOENT, or kui_set_title's errors. */
+int  kui_window_set_title(kui_app *app, uint32_t window, const char *title);
+int  kui_window_to_front(kui_app *app, uint32_t window);
+/* The main window hidden (false) or shown (true): 0, or -EINVAL. */
+int  kui_app_show(kui_app *app, bool shown);
+bool kui_app_shown(const kui_app *app);
+/* Headless: a frame of window n (as kui_app_frame), an event for it (as
+ * kui_app_event), and the person's close (as kui_app_close). -ENOENT /
+ * 0 / nothing when it isn't open. */
+int      kui_window_frame(kui_app *app, uint32_t window, int32_t width, int32_t height);
+uint32_t kui_window_event(kui_app *app, uint32_t window, const struct kui_event *e);
+void     kui_window_closed_by_person(kui_app *app, uint32_t window);
 
 /*
  * Follow the person's choices (K481; kui_run calls it, and tests do):
