@@ -4461,7 +4461,7 @@ static void test_several_windows(void)
     memset(&s, 0, sizeof s);
     struct kui_app_def def = { .size = sizeof def, .title = "Search", .state = &s,
                                .state_size = sizeof s, .view = windows_main_view,
-                               .update = windows_update, .minimize_msg = 9 };
+                               .update = windows_update, .minimize_msg = 9, .keys_msg = 5 };
     kui_app *app = NULL;
     CHECK(kui_app_create(&def, &app) == 0, "windows: kui_app_create");
     struct kui_event none = { .size = sizeof none };
@@ -4510,6 +4510,11 @@ static void test_several_windows(void)
                            .modifiers = KUI_MOD_CTRL };
     kui_window_event(app, w, &z);
     CHECK(!s.on, "Ctrl+Z in window 1 undoes its change");
+    struct kui_event esc = { .size = sizeof esc, .kind = KUI_EV_KEY_DOWN, .key = KUI_KEY_ESCAPE };
+    kui_window_event(app, w, &esc);
+    CHECK(s.last_msg == 5 && s.last_what == KUI_WHAT_KEY && s.last_window == w,
+          "a key no element used: keys_msg, from window 1 (msg %u window %u)", s.last_msg,
+          s.last_window);
 
     /* titles, front, and the person's choices reach it */
     CHECK(kui_window_set_title(app, w, "Settings - Search") == 0 &&

@@ -423,24 +423,16 @@ static uint32_t undo_keys(kui_app *app, const struct kui_event *e, uint32_t r)
     return r;
 }
 
-uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
+/* TK4: a key or typing no element used, to an app that wants it (a
+ * calculator takes digits wherever the keyboard is); 1.1: from another
+ * window too, with .window its number. */
+static uint32_t unused_key(kui_app *app, const struct kui_event *e, uint32_t r, uint32_t window)
 {
-    /* the app's clock only moves forward (K525): an old or out-of-order
-     * event must not move timers' deadlines back, as kui_app_tick's rule */
-    if (e != NULL && e->size >= sizeof *e && e->time_ms > app->now)
-        app->now = e->time_ms;
-    uint32_t r = kui_event(app->ui, e);
-    if (r & KUI_REBUILD)
-        app->dirty = true;
-    r = undo_keys(app, e, r);
-    take_messages(app);
-    /* TK4: a key or typing no element used, to an app that wants it (a
-     * calculator takes digits wherever the keyboard is) */
     if (!(r & KUI_HANDLED) && app->def.keys_msg != 0 && e != NULL && e->size >= sizeof *e &&
         !app->done && (e->kind == KUI_EV_KEY_DOWN || (e->kind == KUI_EV_TEXT && e->text != NULL &&
                                                       e->text_len > 0))) {
         struct kui_msg m = { .size = sizeof m, .msg = app->def.keys_msg,
-                             .source = KUI_SOURCE_PERSON };
+                             .source = KUI_SOURCE_PERSON, .window = window };
         if (e->kind == KUI_EV_KEY_DOWN) {
             m.what = KUI_WHAT_KEY;
             m.value = e->key;
@@ -454,6 +446,20 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
         r |= KUI_HANDLED;
     }
     return r;
+}
+
+uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
+{
+    /* the app's clock only moves forward (K525): an old or out-of-order
+     * event must not move timers' deadlines back, as kui_app_tick's rule */
+    if (e != NULL && e->size >= sizeof *e && e->time_ms > app->now)
+        app->now = e->time_ms;
+    uint32_t r = kui_event(app->ui, e);
+    if (r & KUI_REBUILD)
+        app->dirty = true;
+    r = undo_keys(app, e, r);
+    take_messages(app);
+    return unused_key(app, e, r, 0);
 }
 
 bool kui_app_raw_key(kui_app *app, const void *event, size_t size)
@@ -1200,7 +1206,7 @@ uint32_t kui_window_event(kui_app *app, uint32_t window, const struct kui_event 
         w->dirty = true;
     r = undo_keys(app, e, r);
     take_messages(app);
-    return r;
+    return unused_key(app, e, r, window);
 }
 
 void kui_window_closed_by_person(kui_app *app, uint32_t window)

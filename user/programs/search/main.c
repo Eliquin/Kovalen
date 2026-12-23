@@ -1,33 +1,34 @@
 /*
- * main.c - Search's window (search.h says what it does).
- *
- *   +-----------------------------------------------------------+
- *   | [ search box ......................................... ]  |
- *   | Name          | Path              | Size  | Date modified |
- *   | notes.txt     | /home/alice       | 2 KB  | 2026-12-01 .. |
- *   | ...                                                       |
- *   | 1,234 objects       Indexed 2 hours ago - 98,765, 2.3 MB [*]|
- *   +-----------------------------------------------------------+
+ * main.c - Search on kui (TK7; search.h says what it does): the state's
+ * update and the program's life. ui.c describes the main window from
+ * `app` (app.h), options.c the settings window - a second window of the
+ * same program (kui 1.1's several windows), sharing this state.
  *
  * The keyboard stays in the search box: typing searches at once, the
- * arrow keys and Page Up/Down move the selection in the list, Enter
- * opens it, Ctrl+Enter opens the folder it is in, Ctrl+Shift+C copies
- * its full path, Esc clears the box (and closes when it is empty), F5
- * indexes again. A click selects, a double click opens, a right click
- * has a menu. Column headers sort (again: the other way round); their
- * edges can be dragged, and a double click on one fits the column to
- * what it shows. [*] opens the settings (options.c).
+ * arrow keys and Page Up/Down move the choice in the list (the box
+ * leaves them unhandled; they come here as MSG_KEYS), Enter opens it,
+ * Ctrl+Enter opens the folder it is in, Ctrl+Shift+C (or Ctrl+C with no
+ * text chosen) copies its full path, Esc clears the box (and closes when
+ * it is empty), F5 indexes again. A click chooses, a double click opens,
+ * a right click has a menu. Column headers sort (again: the other way
+ * round); the splitters between them size the columns, and a double
+ * click on one fits the column to what it shows. The gear opens the
+ * settings.
  *
  * The slow work - loading the saved index, walking the disks - is done
- * by worker.c on a thread of its own, so the window always answers. The
- * loop below waits for events with a timeout: short while the worker
- * runs (to show its progress and pick up its result), otherwise until
- * the next refresh is due (or a minute, to keep "2 hours ago" true).
+ * by worker.c on a thread of its own, so the window always answers. A
+ * one-shot kui timer (MSG_TICK) looks at it: every 200 ms while it
+ * works (its progress, its result), otherwise when the next refresh is
+ * due (or every minute, to keep "2 hours ago" true).
  *
- * The index the window searches (cur) is app.index once there is one.
+ * The index searched and shown (app.cur) is app.index once there is one.
  * The very first time there is none: then it is the one being walked,
  * read under the worker's lock (worker_view_begin) for exactly the time
- * one event is handled and the window drawn.
+ * one update or one view takes (view_begin / view_end, which nest).
+ *
+ * Minimized (with [window] tray on), Search hides its window
+ * (kui_app_show) and lives in the tray (tray.c) with everything it
+ * knows; Ctrl+Space or the icon brings it back.
  */
 #include "app.h"
 #include "clipboard.h"
@@ -35,105 +36,48 @@
 #include "gfx/system.h"
 #include "golden.h"
 
-#define TOP_H        46
-#define HEADER_H     26
-#define ROW_H        22
-#define STATUS_H     26
-#define ICON_SIZE    16
-#define QUERY_MAX    256
-#define DOUBLE_MS    450
 #define REFRESH_MS   700     /* re-run the search this often while walking live */
 #define BUSY_TICK_MS 200     /* look at the worker this often while it works   */
 #define IDLE_TICK_MS 60000   /* and this often otherwise ("2 hours ago")       */
 #define FIT_ROWS     4000    /* a double-click fit measures this many rows     */
+#define LIST_EXTRA   (3 * 8 + 12)   /* the splitters' gaps and the scroll bar  */
 
-enum menu_item { MENU_OPEN, MENU_OPEN_FOLDER, MENU_COPY_PATH, MENU_COPY_NAME,
-                 MENU_PROPERTIES, MENU_COUNT };
-static const char *const menu_labels[MENU_COUNT] = {
-    "Open", "Open folder", "Copy full path", "Copy name", "Properties",
-};
-static const char *const menu_keys[MENU_COUNT] = {
-    "Enter", "Ctrl+Enter", "Ctrl+Shift+C", NULL, NULL,
-};
-
-static struct {
-    struct wm_window  *window;      /* NULL: in the tray                   */
-    struct gfx_surface *s;
-    int32_t  w, h;
-    bool     focused, gone;
-
-    struct settings *settings;
-    struct search_prefs prefs;
-
-    struct index index;             /* the finished index, if `have`       */
-    bool     have;
-    uint32_t index_hash;            /* the options it was walked with      */
-    const struct index *cur;        /* what is searched and shown now      */
-    bool     viewing;               /* cur is the worker's (lock held)     */
-    char     problem[160];          /* the last load or walk trouble       */
-    int      save_error;
-    bool     want_walk;             /* index (again) when the worker is free */
-    bool     restart_walk;          /* ...stopping the walk that runs      */
-
-    char     text[QUERY_MAX];
-    size_t   length, cursor, anchor;
-    struct search_state st;
-    uint64_t last_search;
-
-    long     selected;              /* index into results, -1 none         */
-    int64_t  scroll;                /* first row's pixel offset             */
-
-    struct look_scrollbar bar;
-    int64_t  drag_from;             /* scroll bar drag: offset in the thumb */
-    int      resizing;              /* column edge being dragged, -1 none   */
-    int32_t  resize_x0;
-    int32_t  resize_start[COL_COUNT];
-    long     last_click_row;
-    uint64_t last_click_ms;
-    int      last_edge;             /* for a double click on an edge        */
-    uint64_t last_edge_ms;
-
-    bool     menu_open;
-    struct gfx_rect menu_rect;
-    int      menu_hot;
-    int32_t  px, py;                /* the pointer                          */
-
-    char     tray_status[WM_TRAY_LABEL_MAX];
-    bool     tray_busy;
-
-    bool     headless;              /* drawing a reference scene (app.s)    */
-    struct gfx_surface icon_folder, icon_file, icon_gear;
-    uint32_t icon_pixels[3][ICON_SIZE * ICON_SIZE];
-} app;
+struct search_app app;
 
 /* ------------------------------------------------------------ the index -- */
 
+static int view_depth;
+
 /* Make cur the index to show: ours, the one being walked (its lock held
- * until view_end), or none. */
+ * until the matching view_end), or none. */
 static void view_begin(void)
 {
+    if (view_depth++ > 0)
+        return;
     if (app.have) {
         app.cur = &app.index;
         return;
     }
-    app.cur = worker_view_begin();
+    app.cur = app.scene ? NULL : worker_view_begin();
     app.viewing = app.cur != NULL;
 }
 
 static void view_end(void)
 {
+    if (view_depth == 0 || --view_depth > 0)
+        return;
     if (app.viewing)
         worker_view_end();
     app.viewing = false;
     app.cur = NULL;
 }
 
-static bool results_valid(void)
+bool results_valid(void)
 {
     return app.cur != NULL && app.st.valid && app.st.ix == app.cur;
 }
 
-static size_t result_count(void)
+size_t result_count(void)
 {
     return results_valid() ? app.st.count : 0;
 }
@@ -147,7 +91,14 @@ static bool walking_live(void)
  * the view held, asking would wait for the lock we hold. */
 static enum worker_phase phase(void)
 {
+    if (app.scene)
+        return WORKER_IDLE;
     return app.viewing ? WORKER_WALKING : worker_phase();
+}
+
+bool search_indexing(void)
+{
+    return !app.scene && (app.viewing || worker_busy());
 }
 
 /* How many entries the worker has found so far (never with the view
@@ -165,11 +116,17 @@ static size_t found_so_far(char *now, size_t size)
     return found;
 }
 
+static int64_t clock_now(void)
+{
+    int64_t now = 0;
+    unix_time(&now);
+    return now;
+}
+
 /* One line: what the index is doing or how old it is. */
-static void index_status(char *out, size_t size)
+void index_status(char *out, size_t size)
 {
     char count[32];
-    int64_t now = 0;
     switch (phase()) {
     case WORKER_LOADING:
         snprintf(out, size, "Loading the index...");
@@ -192,18 +149,56 @@ static void index_status(char *out, size_t size)
         return;
     }
     char age[32];
-    unix_time(&now);
-    search_format_age(now - app.index.built_at, age, sizeof age);
+    search_format_age(clock_now() - app.index.built_at, age, sizeof age);
     snprintf(out, size, "Indexed %s", age);
 }
 
-/* Index again when the worker is free; `restart`: stop a walk that is
- * running (the folders changed under it). */
-static void request_walk(bool restart)
+static uint32_t selected_entry(void)
 {
-    app.want_walk = true;
-    if (restart)
-        app.restart_walk = true;
+    if (app.selected < 0 || (size_t)app.selected >= result_count())
+        return SEARCH_NO_PARENT;
+    return app.st.results[app.selected];
+}
+
+void status_left(char *out, size_t size)
+{
+    char count[32];
+    search_format_count(result_count(), count, sizeof count);
+    snprintf(out, size, "%s object%s", count, result_count() == 1 ? "" : "s");
+    uint32_t sel = selected_entry();
+    if (sel != SEARCH_NO_PARENT && !entry_is_dir(&app.cur->entries[sel])) {
+        char bytes[32];
+        search_format_size(app.cur->entries[sel].size, bytes, sizeof bytes);
+        size_t n = strlen(out);
+        snprintf(out + n, size - n, "  -  1 selected, %s", bytes);
+    }
+}
+
+/* Right: what the index is doing, or its age, size and count. */
+void status_right(char *out, size_t size)
+{
+    char count[32];
+    enum worker_phase now_phase = phase();
+    if (now_phase == WORKER_WALKING) {
+        char now[SEARCH_PATH_MAX];
+        search_format_count(found_so_far(now, sizeof now), count, sizeof count);
+        snprintf(out, size, "%s %s found  -  %s",
+                 app.have ? "Indexing again..." : "Indexing...", count, now);
+    } else if (now_phase != WORKER_IDLE || !app.have) {
+        index_status(out, size);
+        if (now_phase == WORKER_IDLE && app.problem[0] != '\0') {
+            size_t n = strlen(out);
+            snprintf(out + n, size - n, " (%s)", app.problem);
+        }
+    } else {
+        char age[48], memory[32];
+        index_status(age, sizeof age);
+        search_format_count(app.index.files + app.index.folders, count, sizeof count);
+        search_format_size(index_memory(&app.index), memory, sizeof memory);
+        snprintf(out, size, "%s  -  %s objects, %s%s%s", age, count, memory,
+                 app.index.unreadable ? "  -  some folders could not be read" : "",
+                 app.save_error ? "  -  not saved" : "");
+    }
 }
 
 static void start_walk(void)
@@ -216,67 +211,11 @@ static void start_walk(void)
     }
 }
 
-static int64_t clock_now(void)
-{
-    int64_t now = 0;
-    unix_time(&now);
-    return now;
-}
-
 static bool options_differ(void)
 {
     struct index_options o;
     prefs_index_options(&app.prefs, &o);
     return index_options_hash(&o) != app.index_hash;
-}
-
-/* ------------------------------------------------------------ layout -- */
-
-static struct gfx_rect field_rect(void) { return gfx_rect_make(10, 8, app.w - 20, LOOK_FIELD_H); }
-static int32_t header_y(void) { return TOP_H; }
-static int32_t list_y(void) { return TOP_H + HEADER_H; }
-static int32_t list_h(void) { int32_t h = app.h - list_y() - STATUS_H; return h > 0 ? h : 0; }
-static int32_t list_w(void) { return app.w - LOOK_SCROLLBAR_SIZE; }
-static int64_t content_h(void) { return (int64_t)result_count() * ROW_H; }
-static int32_t *widths(void) { return app.prefs.widths; }
-static int32_t column_x(int c) { return columns_x(widths(), c); }
-
-static struct gfx_rect gear_rect(void)
-{
-    return gfx_rect_make(app.w - 6 - 26, app.h - STATUS_H + 2, 26, STATUS_H - 4);
-}
-
-static void fit_columns(void)
-{
-    columns_fit(widths(), list_w());
-}
-
-static void clamp_scroll(void)
-{
-    int64_t max = content_h() - list_h();
-    if (app.scroll > max)
-        app.scroll = max;
-    if (app.scroll < 0)
-        app.scroll = 0;
-}
-
-static void reveal(long row)
-{
-    if (row < 0)
-        return;
-    int64_t top = (int64_t)row * ROW_H;
-    if (top < app.scroll)
-        app.scroll = top;
-    else if (top + ROW_H > app.scroll + list_h())
-        app.scroll = top + ROW_H - list_h();
-    clamp_scroll();
-}
-
-static uint32_t selected_entry(void)
-{
-    if (app.selected < 0 || (size_t)app.selected >= result_count())
-        return SEARCH_NO_PARENT;
-    return app.st.results[app.selected];
 }
 
 /* ----------------------------------------------------------- search -- */
@@ -291,20 +230,25 @@ static long find_result(uint32_t entry)
     return -1;
 }
 
+/* The list brings row `row` into sight, as the keys would (kui 1.1). */
+static void reveal(long row)
+{
+    if (row >= 0 && app.kui != NULL)
+        (void)kui_act_value(kui_app_ui(app.kui), ui_list_id(), row, KUI_SOURCE_PROGRAM, 0);
+}
+
 /* Run the search again (new text, new sort, a new index). `keep`: the
- * entry to keep selected if it is still found. */
+ * entry to keep chosen if it is still found. */
 static void search_keeping(uint32_t keep)
 {
     if (app.cur == NULL)
         return;
-    app.text[app.length] = '\0';
     if (!search_state_run(&app.st, app.cur, app.text, app.prefs.sort, app.prefs.descending))
         search_state_reset(&app.st);
     app.last_search = uptime_ms();
     app.selected = find_result(keep);
-    if (app.selected < 0 && result_count() > 0 && app.length > 0)
+    if (app.selected < 0 && result_count() > 0 && app.text[0] != '\0')
         app.selected = 0;
-    clamp_scroll();
 }
 
 static void search(void)
@@ -314,194 +258,9 @@ static void search(void)
 
 static void text_changed(void)
 {
-    app.scroll = 0;
     app.selected = -1;
     search_keeping(SEARCH_NO_PARENT);
-}
-
-/* --------------------------------------------------------- drawing -- */
-
-static void draw_header(struct gfx_surface *s)
-{
-    static const char *const titles[COL_COUNT] = { "Name", "Path", "Size", "Date modified" };
-    const struct gfx_font *font = look_font(LOOK_FONT_SMALL);
-    gfx_fill_rect(s, gfx_rect_make(0, header_y(), app.w, HEADER_H), LOOK_TOOLBAR);
-    int edge = app.resizing >= 0 ? app.resizing
-             : app.py >= header_y() && app.py < list_y() ? columns_edge_at(widths(), app.px) : -1;
-    for (int c = 0; c < COL_COUNT; c++) {
-        int32_t x = column_x(c), w = widths()[c];
-        struct gfx_rect r = gfx_rect_make(x, header_y(), w, HEADER_H);
-        if (gfx_rect_contains(r, app.px, app.py) && edge < 0 && !app.menu_open)
-            gfx_fill_rect(s, r, LOOK_HOVER);
-        gfx_draw_text_in(s, font, gfx_rect_make(x + 8, header_y(), w - 24, HEADER_H), titles[c],
-                         c == COL_SIZE ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
-                         app.prefs.sort == (enum column)c ? LOOK_TEXT : LOOK_TEXT_2);
-        if (app.prefs.sort == (enum column)c)
-            look_chevron(s, (float)(x + w - 10), (float)header_y() + HEADER_H / 2.0f,
-                         app.prefs.descending ? 1 : 0, LOOK_TEXT_2);
-        if (c == edge)      /* the edge under the pointer, or dragged */
-            gfx_fill_rect(s, gfx_rect_make(x + w - 2, header_y() + 3, 3, HEADER_H - 6),
-                          LOOK_ACCENT);
-        else
-            look_separator_v(s, x + w - 1, header_y() + 5, HEADER_H - 10);
-    }
-    look_separator(s, 0, list_y() - 1, app.w);
-}
-
-static void draw_row(struct gfx_surface *s, long row, int32_t y)
-{
-    const struct index *ix = app.cur;
-    uint32_t i = app.st.results[row];
-    const struct entry *e = &ix->entries[i];
-    const struct gfx_font *font = look_font(LOOK_FONT_NORMAL);
-    struct gfx_rect band = gfx_rect_make(0, y, list_w(), ROW_H);
-    if (row == app.selected)
-        gfx_fill_rect(s, band, app.focused ? LOOK_ACCENT : LOOK_SELECTION_DIM);
-    else if (gfx_rect_contains(band, app.px, app.py) && !app.menu_open && app.py >= list_y() &&
-             app.resizing < 0)
-        gfx_fill_rect(s, band, LOOK_HOVER);
-    int32_t text_y = y + (ROW_H - 17) / 2;
-
-    /* Name: icon, then the name with the matched part highlighted. */
-    const char *name = index_name(ix, i);
-    struct gfx_surface *icon = entry_is_dir(e) ? &app.icon_folder : &app.icon_file;
-    gfx_blend(s, 6, y + (ROW_H - ICON_SIZE) / 2, icon, gfx_surface_rect(icon), 255);
-    int32_t nx = 6 + ICON_SIZE + 6, nw = widths()[COL_NAME] - (nx + 6);
-    size_t hs, hl;
-    if (row != app.selected && query_highlight(&app.st.query, name, &hs, &hl)) {
-        int32_t a = gfx_text_width_n(font, name, hs);
-        int32_t b = gfx_text_width_n(font, name + hs, hl);
-        if (a < nw) {
-            int32_t bw = a + b > nw ? nw - a : b;
-            gfx_fill_rect(s, gfx_rect_make(nx + a, y + 3, bw, ROW_H - 6),
-                          gfx_rgba(0x2D, 0x7D, 0xD2, 0x70));
-        }
-    }
-    gfx_draw_text_fit(s, font, nx, text_y, name, nw, LOOK_TEXT);
-
-    char text[SEARCH_PATH_MAX];
-    uint32_t dim = row == app.selected ? LOOK_TEXT : LOOK_TEXT_2;
-    int32_t x = column_x(COL_PATH);
-    if (index_folder(ix, i, text, sizeof text))
-        gfx_draw_text_fit(s, font, x + 8, text_y, text, widths()[COL_PATH] - 16, dim);
-    x = column_x(COL_SIZE);
-    if (!entry_is_dir(e)) {
-        search_format_size(e->size, text, sizeof text);
-        gfx_draw_text_in(s, font, gfx_rect_make(x + 8, y, widths()[COL_SIZE] - 24, ROW_H),
-                         text, GFX_ALIGN_RIGHT, dim);
-    }
-    x = column_x(COL_DATE);
-    search_format_date(e->modified, text, sizeof text);
-    gfx_draw_text_fit(s, font, x + 8, text_y, text, widths()[COL_DATE] - 16, dim);
-}
-
-static void draw_status(struct gfx_surface *s)
-{
-    const struct gfx_font *font = look_font(LOOK_FONT_SMALL);
-    int32_t y = app.h - STATUS_H;
-    gfx_fill_rect(s, gfx_rect_make(0, y, app.w, STATUS_H), LOOK_TOOLBAR);
-    look_separator(s, 0, y, app.w);
-    char count[32], left[96], right[SEARCH_PATH_MAX + 160];
-    search_format_count(result_count(), count, sizeof count);
-    snprintf(left, sizeof left, "%s object%s", count, result_count() == 1 ? "" : "s");
-    uint32_t sel = selected_entry();
-    if (sel != SEARCH_NO_PARENT && !entry_is_dir(&app.cur->entries[sel])) {
-        char size[32];
-        search_format_size(app.cur->entries[sel].size, size, sizeof size);
-        size_t n = strlen(left);
-        snprintf(left + n, sizeof left - n, "  -  1 selected, %s", size);
-    }
-
-    /* Right: what the index is doing, or its age, size and count. */
-    enum worker_phase now_phase = phase();
-    if (now_phase == WORKER_WALKING) {
-        char now[SEARCH_PATH_MAX];
-        search_format_count(found_so_far(now, sizeof now), count, sizeof count);
-        snprintf(right, sizeof right, "%s %s found  -  %s",
-                 app.have ? "Indexing again..." : "Indexing...", count, now);
-    } else if (now_phase != WORKER_IDLE || !app.have) {
-        index_status(right, sizeof right);
-        if (now_phase == WORKER_IDLE && app.problem[0] != '\0') {
-            size_t n = strlen(right);
-            snprintf(right + n, sizeof right - n, " (%s)", app.problem);
-        }
-    } else {
-        char age[48], memory[32];
-        index_status(age, sizeof age);
-        search_format_count(app.index.files + app.index.folders, count, sizeof count);
-        search_format_size(index_memory(&app.index), memory, sizeof memory);
-        snprintf(right, sizeof right, "%s  -  %s objects, %s%s%s", age, count, memory,
-                 app.index.unreadable ? "  -  some folders could not be read" : "",
-                 app.save_error ? "  -  not saved" : "");
-    }
-    struct gfx_rect gear = gear_rect();
-    int32_t lw = gfx_text_width(font, left) + 16;
-    gfx_draw_text_in(s, font, gfx_rect_make(10, y, lw, STATUS_H), left, GFX_ALIGN_LEFT,
-                     LOOK_TEXT_2);
-    gfx_draw_text_in(s, font, gfx_rect_make(10 + lw, y, gear.x - 8 - (10 + lw), STATUS_H),
-                     right, GFX_ALIGN_RIGHT, LOOK_TEXT_3);
-    look_hover(s, gear, 4, gfx_rect_contains(gear, app.px, app.py) && !app.menu_open
-                           ? LOOK_HOT : 0);
-    gfx_blend(s, gear.x + (gear.w - ICON_SIZE) / 2, gear.y + (gear.h - ICON_SIZE) / 2,
-              &app.icon_gear, gfx_surface_rect(&app.icon_gear), 255);
-}
-
-static void draw_menu(struct gfx_surface *s)
-{
-    if (!app.menu_open)
-        return;
-    look_menu(s, app.menu_rect);
-    for (int i = 0; i < MENU_COUNT; i++) {
-        struct gfx_rect row = gfx_rect_make(app.menu_rect.x, app.menu_rect.y + LOOK_MENU_PAD +
-                                            i * LOOK_MENU_ROW, app.menu_rect.w, LOOK_MENU_ROW);
-        look_menu_item(s, row, menu_labels[i], menu_keys[i], app.menu_hot == i ? LOOK_HOT : 0);
-    }
-}
-
-static void draw(void)
-{
-    if (app.window == NULL && !app.headless)
-        return;
-    struct gfx_surface *s = app.s;
-    gfx_fill_rect(s, gfx_surface_rect(s), LOOK_WINDOW);
-    look_field(s, field_rect(), app.text, app.length, app.cursor, app.anchor,
-               "Search files and folders  (words, !not, a|b, *.txt, ext:png, path:)",
-               app.focused ? LOOK_FOCUS : 0);
-    draw_header(s);
-
-    struct gfx_rect list = gfx_rect_make(0, list_y(), app.w, list_h());
-    gfx_fill_rect(s, list, LOOK_EDITOR);
-    struct gfx_surface clip = *s;
-    gfx_set_clip(&clip, list);
-    size_t count = result_count();
-    long first = (long)(app.scroll / ROW_H);
-    for (long row = first; row < (long)count; row++) {
-        int32_t y = list_y() + (int32_t)((int64_t)row * ROW_H - app.scroll);
-        if (y >= list_y() + list_h())
-            break;
-        draw_row(&clip, row, y);
-    }
-    if (count == 0) {
-        enum worker_phase now_phase = phase();
-        const char *msg = now_phase == WORKER_LOADING ? "Loading the index..."
-                        : now_phase == WORKER_FINISHING ? "Putting the index in order..."
-                        : !app.have && now_phase != WORKER_IDLE ? "Looking..."
-                        : "Nothing found";
-        gfx_draw_text_in(&clip, look_font(LOOK_FONT_NORMAL),
-                         gfx_rect_make(0, list_y() + 20, app.w, 24), msg, GFX_ALIGN_CENTER,
-                         LOOK_TEXT_3);
-    }
-    app.bar.rect = gfx_rect_make(list_w(), list_y(), LOOK_SCROLLBAR_SIZE, list_h());
-    app.bar.vertical = true;
-    app.bar.total = content_h();
-    app.bar.visible = list_h();
-    app.bar.position = app.scroll;
-    look_scrollbar_draw(&clip, &app.bar);
-
-    draw_status(s);
-    draw_menu(s);
-    if (app.window != NULL)
-        wm_window_present(app.window, NULL, 0);
+    reveal(app.selected >= 0 ? app.selected : 0);
 }
 
 /* ---------------------------------------------------------- actions -- */
@@ -523,8 +282,15 @@ static bool has_extension(const char *name, const char *const *list)
     return false;
 }
 
+/* Start a program on a file. In a scene (the self-test) nothing starts:
+ * what would have is written down. */
 static void launch(const char *program, const char *a, const char *b)
 {
+    app.launches++;
+    snprintf(app.launched, sizeof app.launched, "%s %s%s%s", program, a != NULL ? a : "",
+             b != NULL ? " " : "", b != NULL ? b : "");
+    if (app.scene)
+        return;
     const char *argv[3] = { program, a, b };
     size_t argc = a == NULL ? 1 : b == NULL ? 2 : 3;
     spawn(program, argv, argc);
@@ -563,7 +329,7 @@ static void open_selected(void)
         launch("music", path, NULL);
     else if (has_extension(name, video) || (has_extension(name, ts) && mpeg_ts_file(path)))
         launch("video", path, NULL);
-    else if (is_program(path))
+    else if (!app.scene && is_program(path))
         launch(path, NULL, NULL);
     else
         launch("notepad", path, NULL);
@@ -583,7 +349,10 @@ static void copy_selected(bool whole_path)
     if (!selected_path(path, sizeof path))
         return;
     const char *text = whole_path ? path : index_name(app.cur, selected_entry());
-    clipboard_put_text(text, strlen(text));
+    if (app.scene)
+        snprintf(app.launched, sizeof app.launched, "copied %s", text);
+    else
+        (void)clipboard_put_text(text, strlen(text));
 }
 
 static void menu_do(int item)
@@ -605,14 +374,10 @@ static void menu_do(int item)
 
 static void menu_show(int32_t x, int32_t y)
 {
-    int32_t w = 280, h = 2 * LOOK_MENU_PAD + MENU_COUNT * LOOK_MENU_ROW;
-    if (x + w > app.w)
-        x = app.w - w;
-    if (y + h > app.h)
-        y = app.h - h;
-    app.menu_rect = gfx_rect_make(x < 0 ? 0 : x, y < 0 ? 0 : y, w, h);
     app.menu_open = true;
-    app.menu_hot = -1;
+    app.menu_x = x;
+    app.menu_y = y;
+    app.menu_generation++;          /* a new menu: its first item hot again */
 }
 
 static void move_selection(long by)
@@ -630,9 +395,25 @@ static void move_selection(long by)
     reveal(at);
 }
 
+/* The list's rows in sight, less one (a Page key's step). */
+static long page_rows(void)
+{
+    struct gfx_rect r;
+    long page = 10;
+    if (app.kui != NULL && kui_rect_of(kui_app_ui(app.kui), ui_list_id(), &r)) {
+        uint32_t scale = kui_scale(kui_app_ui(app.kui));
+        page = r.h / (kui_scaled(ROW_H, scale) > 0 ? kui_scaled(ROW_H, scale) : 1) - 1;
+    }
+    return page < 1 ? 1 : page;
+}
+
 static void save_prefs(void)
 {
-    prefs_save(app.settings, &app.prefs);
+    if (app.scene)
+        return;
+    int err = prefs_save(app.settings, &app.prefs);
+    if (err < 0)
+        app.save_error = err;
 }
 
 static void sort_by(enum column c)
@@ -648,13 +429,21 @@ static void sort_by(enum column c)
     save_prefs();
 }
 
+/* The room the columns share: the list less the gaps and the bar. */
+static int32_t column_room(void)
+{
+    int32_t room = app.list_w - LIST_EXTRA;
+    return room > 0 ? room : 0;
+}
+
 /* The widest thing column c shows (among the first FIT_ROWS results and
- * its title), for a double click on its edge. */
+ * its title), for a double click on its splitter. */
 static int32_t content_width(int c)
 {
     static const char *const titles[COL_COUNT] = { "Name", "Path", "Size", "Date modified" };
-    const struct gfx_font *font = look_font(LOOK_FONT_NORMAL);
-    int32_t widest = gfx_text_width(look_font(LOOK_FONT_SMALL), titles[c]) + 24;
+    const struct kui_theme *theme = kui_get_theme(kui_app_ui(app.kui));
+    const struct gfx_font *font = kui_theme_font(theme, KUI_F_BODY, 100);
+    int32_t widest = gfx_text_width(font, titles[c]) + 24;
     size_t n = result_count();
     if (n > FIT_ROWS)
         n = FIT_ROWS;
@@ -669,17 +458,17 @@ static int32_t content_width(int c)
             break;
         case COL_PATH:
             if (index_folder(app.cur, i, text, sizeof text))
-                w = gfx_text_width(font, text) + 18;
+                w = gfx_text_width(font, text) + 10;
             break;
         case COL_SIZE:
             if (!entry_is_dir(e)) {
                 search_format_size(e->size, text, sizeof text);
-                w = gfx_text_width(font, text) + 26;
+                w = gfx_text_width(font, text) + 18;
             }
             break;
         default:
             search_format_date(e->modified, text, sizeof text);
-            w = gfx_text_width(font, text) + 18;
+            w = gfx_text_width(font, text) + 10;
             break;
         }
         if (w > widest)
@@ -690,523 +479,108 @@ static int32_t content_width(int c)
 
 static void fit_edge(int edge)
 {
-    columns_fit_to(widths(), edge, content_width(edge), list_w());
+    columns_fit_to(app.prefs.widths, edge, content_width(edge), column_room());
     save_prefs();
 }
 
-/* ------------------------------------------------------- text field -- */
-
-static void field_delete_selection(void)
+/* A splitter moved: the column before it is `width` wide now (the one
+ * after Path moves Size the other way, columns_drag's rule). */
+static void drag_edge(int edge, int64_t width)
 {
-    size_t a = app.cursor < app.anchor ? app.cursor : app.anchor;
-    size_t b = app.cursor < app.anchor ? app.anchor : app.cursor;
-    memmove(app.text + a, app.text + b, app.length - b);
-    app.length -= b - a;
-    app.cursor = app.anchor = a;
-    app.text[app.length] = '\0';
-}
-
-static void field_insert(const char *bytes, size_t n)
-{
-    if (app.cursor != app.anchor)
-        field_delete_selection();
-    if (app.length + n >= QUERY_MAX)
+    int32_t start[COL_COUNT];
+    memcpy(start, app.prefs.widths, sizeof start);
+    int64_t dx = width - start[edge];
+    if (dx < -100000 || dx > 100000)
         return;
-    memmove(app.text + app.cursor + n, app.text + app.cursor, app.length - app.cursor);
-    memcpy(app.text + app.cursor, bytes, n);
-    app.length += n;
-    app.cursor = app.anchor = app.cursor + n;
-    app.text[app.length] = '\0';
-}
-
-static size_t prev_char(size_t at)
-{
-    while (at > 0 && ((unsigned char)app.text[--at] & 0xC0) == 0x80)
-        ;
-    return at;
-}
-
-static size_t next_char(size_t at)
-{
-    if (at < app.length)
-        at++;
-    while (at < app.length && ((unsigned char)app.text[at] & 0xC0) == 0x80)
-        at++;
-    return at;
-}
-
-static void open_options(void);
-
-/* Handle a key; false means quit. */
-static bool on_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return true;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0, shift = (e->modifiers & MOD_SHIFT) != 0;
-    if ((e->modifiers & MOD_ALT) && e->key == KEY_F4)
-        return false;
-    if (app.menu_open && e->key == KEY_ESCAPE) {
-        app.menu_open = false;
-        return true;
-    }
-    app.menu_open = false;
-    long page = list_h() / ROW_H - 1;
-    if (page < 1)
-        page = 1;
-    switch (e->key) {
-    case KEY_ESCAPE:
-        if (app.length == 0)
-            return false;
-        app.length = app.cursor = app.anchor = 0;
-        app.text[0] = '\0';
-        text_changed();
-        return true;
-    case KEY_ENTER: case KEY_KP_ENTER:
-        if (app.selected < 0)
-            move_selection(1);
-        if (ctrl)
-            open_folder();
-        else
-            open_selected();
-        return true;
-    case KEY_UP:        move_selection(-1); return true;
-    case KEY_DOWN:      move_selection(1); return true;
-    case KEY_PAGE_UP:   move_selection(-page); return true;
-    case KEY_PAGE_DOWN: move_selection(page); return true;
-    case KEY_F5:        request_walk(false); return true;
-    case KEY_MENU:
-        if (app.selected >= 0) {
-            int32_t y = list_y() + (int32_t)((int64_t)app.selected * ROW_H - app.scroll) + ROW_H;
-            menu_show(40, y);
-        }
-        return true;
-    case KEY_HOME:
-        if (ctrl) { app.selected = result_count() > 0 ? 0 : -1; reveal(0); }
-        else { app.cursor = 0; if (!shift) app.anchor = 0; }
-        return true;
-    case KEY_END:
-        if (ctrl) { move_selection((long)result_count()); }
-        else { app.cursor = app.length; if (!shift) app.anchor = app.cursor; }
-        return true;
-    case KEY_LEFT:
-        app.cursor = prev_char(app.cursor);
-        if (!shift)
-            app.anchor = app.cursor;
-        return true;
-    case KEY_RIGHT:
-        app.cursor = next_char(app.cursor);
-        if (!shift)
-            app.anchor = app.cursor;
-        return true;
-    case KEY_BACKSPACE:
-        if (app.cursor == app.anchor) {
-            size_t to = app.cursor;
-            if (ctrl) {             /* the word before the cursor */
-                while (to > 0 && app.text[to - 1] == ' ')
-                    to--;
-                while (to > 0 && app.text[to - 1] != ' ')
-                    to--;
-            } else {
-                to = prev_char(app.cursor);
-            }
-            app.anchor = to;
-        }
-        field_delete_selection();
-        text_changed();
-        return true;
-    case KEY_DELETE:
-        if (app.cursor == app.anchor)
-            app.anchor = next_char(app.cursor);
-        field_delete_selection();
-        text_changed();
-        return true;
-    default:
-        break;
-    }
-    if (ctrl) {
-        if (e->key == KEY_A) {
-            app.anchor = 0;
-            app.cursor = app.length;
-        } else if (e->key == KEY_C && shift) {
-            copy_selected(true);
-        } else if (e->key == KEY_C) {
-            size_t a = app.cursor < app.anchor ? app.cursor : app.anchor;
-            size_t b = app.cursor < app.anchor ? app.anchor : app.cursor;
-            if (b > a)
-                clipboard_put_text(app.text + a, b - a);
-            else
-                copy_selected(true);
-        } else if (e->key == KEY_V) {
-            size_t n;
-            int err;
-            char *t = clipboard_get_text(&n, &err);
-            if (t != NULL) {
-                for (size_t i = 0; i < n; i++)
-                    if (t[i] == '\n' || t[i] == '\r' || t[i] == '\t')
-                        t[i] = ' ';
-                field_insert(t, n);
-                free(t);
-                text_changed();
-            }
-        } else if (e->key == KEY_F || e->key == KEY_L) {
-            app.anchor = 0;
-            app.cursor = app.length;
-        } else if (e->key == KEY_O && shift) {
-            open_folder();
-        } else if (e->key == KEY_COMMA) {
-            open_options();
-        } else if (e->key >= KEY_1 && e->key <= KEY_4) {
-            sort_by((enum column)(e->key - KEY_1));     /* Ctrl+1..4: sort */
-        }
-        return true;
-    }
-    if (e->modifiers & MOD_LEFT_ALT)
-        return true;
-    char utf8[8];
-    size_t n = 0;
-    if (e->accent >= 0x20)
-        n += gfx_utf8_encode(e->accent, utf8);
-    if (e->codepoint >= 0x20 && e->codepoint != 0x7F)
-        n += gfx_utf8_encode(e->codepoint, utf8 + n);
-    if (n > 0) {
-        field_insert(utf8, n);
-        text_changed();
-    }
-    return true;
-}
-
-/* ---------------------------------------------------------- pointer -- */
-
-static long row_at(int32_t y)
-{
-    if (y < list_y() || y >= list_y() + list_h())
-        return -1;
-    int64_t row = (app.scroll + (y - list_y())) / ROW_H;
-    return row < (int64_t)result_count() ? (long)row : -1;
-}
-
-static int header_edge_at(int32_t x, int32_t y)
-{
-    if (y < header_y() || y >= list_y())
-        return -1;
-    return columns_edge_at(widths(), x);
-}
-
-static void set_cursor(int32_t x, int32_t y)
-{
-    uint32_t c = WM_CURSOR_ARROW;
-    if (app.resizing >= 0 || header_edge_at(x, y) >= 0)
-        c = WM_CURSOR_RESIZE_LR;
-    else if (gfx_rect_contains(field_rect(), x, y) && !app.menu_open)
-        c = WM_CURSOR_TEXT;
-    wm_window_set_cursor(app.window, c);
-}
-
-static void on_pointer(const struct input_event *e)
-{
-    app.px = e->x;
-    app.py = e->y;
-    bool left_down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool left_up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    bool right_down = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
-    set_cursor(e->x, e->y);
-
-    if (app.menu_open) {
-        app.menu_hot = -1;
-        if (gfx_rect_contains(app.menu_rect, e->x, e->y)) {
-            int i = (e->y - app.menu_rect.y - LOOK_MENU_PAD) / LOOK_MENU_ROW;
-            if (i >= 0 && i < MENU_COUNT)
-                app.menu_hot = i;
-        }
-        if (left_up && app.menu_hot >= 0)
-            menu_do(app.menu_hot);
-        else if ((left_down || right_down) && app.menu_hot < 0)
-            app.menu_open = false;
-        return;
-    }
-
-    /* Dragging a column edge, or the scroll bar's thumb. */
-    if (app.resizing >= 0) {
-        if (e->buttons & BUTTON_LEFT) {
-            columns_drag(widths(), app.resize_start, app.resizing, e->x - app.resize_x0,
-                         list_w());
-        } else {
-            app.resizing = -1;
-            save_prefs();
-            set_cursor(e->x, e->y);
-        }
-        return;
-    }
-    if (app.bar.pressed) {
-        if (e->buttons & BUTTON_LEFT) {
-            app.scroll = look_scrollbar_position_at(&app.bar, e->y - (int32_t)app.drag_from);
-            clamp_scroll();
-        } else {
-            app.bar.pressed = false;
-        }
-        return;
-    }
-    app.bar.hot = look_scrollbar_hit(&app.bar, e->x, e->y);
-
-    if (e->wheel != 0) {
-        app.scroll -= (int64_t)e->wheel * ROW_H * 3;
-        clamp_scroll();
-        return;
-    }
-
-    if (left_down) {
-        uint64_t now = uptime_ms();
-        if (gfx_rect_contains(field_rect(), e->x, e->y)) {
-            app.cursor = look_field_offset(field_rect(), app.text, app.length, app.cursor, e->x);
-            if (!(e->modifiers & MOD_SHIFT))
-                app.anchor = app.cursor;
-            return;
-        }
-        if (gfx_rect_contains(gear_rect(), e->x, e->y)) {
-            open_options();
-            return;
-        }
-        if (app.bar.hot != LOOK_SCROLL_NONE) {
-            if (app.bar.hot == LOOK_SCROLL_THUMB) {
-                app.bar.pressed = true;
-                app.drag_from = e->y - look_scrollbar_thumb(&app.bar).y;
-            } else {
-                app.scroll += app.bar.hot == LOOK_SCROLL_PAGE_BACK ? -list_h() : list_h();
-                clamp_scroll();
-            }
-            return;
-        }
-        if (e->y >= header_y() && e->y < list_y()) {
-            int edge = header_edge_at(e->x, e->y);
-            if (edge >= 0) {
-                if (edge == app.last_edge && now - app.last_edge_ms < DOUBLE_MS) {
-                    fit_edge(edge);             /* a double click: fit */
-                    app.last_edge = -1;
-                    return;
-                }
-                app.last_edge = edge;
-                app.last_edge_ms = now;
-                app.resizing = edge;
-                app.resize_x0 = e->x;
-                memcpy(app.resize_start, widths(), sizeof app.resize_start);
-                return;
-            }
-            for (int c = 0; c < COL_COUNT; c++)
-                if (e->x >= column_x(c) && e->x < column_x(c) + widths()[c]) {
-                    sort_by((enum column)c);
-                    break;
-                }
-            return;
-        }
-        long row = row_at(e->y);
-        if (row >= 0) {
-            app.selected = row;
-            if (row == app.last_click_row && now - app.last_click_ms < DOUBLE_MS) {
-                open_selected();
-                app.last_click_ms = 0;
-            } else {
-                app.last_click_row = row;
-                app.last_click_ms = now;
-            }
-        }
-        return;
-    }
-    if (right_down) {
-        long row = row_at(e->y);
-        if (row >= 0) {
-            app.selected = row;
-            menu_show(e->x, e->y);
-        }
-    }
-}
-
-/* ------------------------------------------------------------- icons -- */
-
-static void load_icon(struct gfx_surface *out, uint32_t *pixels, const char *path)
-{
-    gfx_surface_init(out, pixels, ICON_SIZE, ICON_SIZE, ICON_SIZE);
-    memset(pixels, 0, ICON_SIZE * ICON_SIZE * 4);
-    struct gfx_surface big;
-    const char *detail;
-    if (gfx_image_load(path, &big, &detail) == 0) {
-        gfx_blit_scaled(out, gfx_surface_rect(out), &big, gfx_surface_rect(&big),
-                        GFX_SCALE_SMOOTH);
-        gfx_surface_free(&big);
-    }
+    columns_drag(app.prefs.widths, start, edge, (int32_t)dx, column_room());
+    app.prefs_dirty = true;
 }
 
 /* ------------------------------------------- the window and the tray -- */
 
+/* The main window's size now, in points (kept for the next start). */
+static void remember_size(void)
+{
+    struct gfx_rect r;
+    kui_ui *ui = kui_app_ui(app.kui);
+    if (app.in_tray || !kui_rect_of(ui, kui_child_id(0, kui_key("kui-root")), &r))
+        return;
+    uint32_t scale = kui_scale(ui) != 0 ? kui_scale(ui) : 100;
+    int32_t w = (int32_t)((int64_t)r.w * 100 / scale), h = (int32_t)((int64_t)r.h * 100 / scale);
+    if (w > 0 && h > 0 && (w != app.prefs.width || h != app.prefs.height)) {
+        app.prefs.width = w;
+        app.prefs.height = h;
+        app.prefs_dirty = true;
+    }
+}
+
+static void flush_prefs(void)
+{
+    if (app.prefs_dirty) {
+        app.prefs_dirty = false;
+        save_prefs();
+    }
+}
+
 static void tray_update(bool force)
 {
-    if (!tray_shown())
+    if (!app.in_tray)
         return;
-    char status[WM_TRAY_LABEL_MAX];
+    char status[KUI_TRAY_LABEL_MAX];
     index_status(status, sizeof status);
-    bool busy = worker_busy();
+    bool busy = search_indexing();
     if (!force && busy == app.tray_busy && strcmp(status, app.tray_status) == 0)
         return;
     strlcpy(app.tray_status, status, sizeof app.tray_status);
     app.tray_busy = busy;
-    char tip[96];
+    char tip[KUI_TRAY_TIP_MAX];
     snprintf(tip, sizeof tip, "Search - %s", status);
-    tray_show(tip, busy, status);
+    (void)tray_show(app.kui, tip, busy, status);
 }
 
-static void window_sized(void)
-{
-    app.s = wm_window_surface(app.window);
-    app.w = app.s->width;
-    app.h = app.s->height;
-    fit_columns();
-    clamp_scroll();
-}
-
-static bool open_window(void)
-{
-    int err = 0;
-    app.window = wm_window_open("Search", app.prefs.width, app.prefs.height, WM_FLAG_RESIZABLE,
-                                "search", &err);
-    if (app.window == NULL) {
-        printf("search: can't open a window: %s\n", error_name(err));
-        return false;
-    }
-    app.focused = true;
-    app.resizing = -1;
-    app.menu_open = false;
-    window_sized();
-    return true;
-}
-
-/* Minimized: into the tray (the window closes; everything else stays). */
+/* Minimized: into the tray (the window hides; everything else stays). */
 static void to_tray(void)
 {
-    app.prefs.width = app.w;
-    app.prefs.height = app.h;
-    save_prefs();
-    char status[WM_TRAY_LABEL_MAX];
+    remember_size();
+    flush_prefs();
+    char status[KUI_TRAY_LABEL_MAX];
     index_status(status, sizeof status);
-    if (tray_show("Search", worker_busy(), status) < 0)
+    if (tray_show(app.kui, "Search", search_indexing(), status) < 0)
         return;                         /* no tray after all: stay minimized */
+    app.in_tray = true;
+    app.menu_open = false;
     tray_update(true);
-    wm_window_close(app.window);
-    app.window = NULL;
-    app.s = NULL;
+    (void)kui_app_show(app.kui, false);
 }
 
 /* Out of the tray (or to the front), the search box ready for typing. */
-static void show_window(bool select_all)
+static void show_window(void)
 {
-    if (app.window == NULL) {
-        if (!open_window()) {
-            app.gone = !tray_shown();
-            return;
-        }
-        tray_hide();
-    } else {
-        wm_window_control(wm_window_id(app.window), WM_ACTION_ACTIVATE);
+    if (app.in_tray) {
+        app.in_tray = false;
+        tray_hide(app.kui);
+        (void)kui_app_show(app.kui, true);
     }
-    if (select_all) {
-        app.anchor = 0;
-        app.cursor = app.length;
-    }
+    (void)kui_bring_to_front(app.kui);
+    app.focused_once = false;           /* the box takes the keys again */
 }
 
-/* The settings window's hooks. */
-static void options_changed(bool index_changed)
+static void focus_field(void)
 {
-    if (index_changed)
-        request_walk(true);
-}
-
-static void options_index_now(void)
-{
-    request_walk(false);
-}
-
-static bool options_indexing(void)
-{
-    return worker_busy();
-}
-
-static void open_options(void)
-{
-    static const struct options_hooks hooks = {
-        .changed = options_changed,
-        .index_now = options_index_now,
-        .status = index_status,
-        .indexing = options_indexing,
-    };
-    options_open(&app.prefs, app.settings, &hooks);
-}
-
-/* Handle one event (with the view held); true: redraw. */
-static bool on_event(const struct wm_event *e)
-{
-    if (options_event(e))
-        return false;
-    switch (e->type) {
-    case WM_EVENT_GONE:
-        app.gone = true;
-        return false;
-    case WM_EVENT_TRAY:
-        if (e->button == BUTTON_LEFT || e->button == BUTTON_MIDDLE)
-            show_window(false);
-        return true;
-    case WM_EVENT_TRAY_MENU:
-        switch (e->item) {
-        case TRAY_SHOW:      show_window(false); return true;
-        case TRAY_INDEX_NOW: request_walk(false); return true;
-        case TRAY_SETTINGS:  open_options(); return false;
-        case TRAY_QUIT:      app.gone = true; return false;
-        default:             return false;
-        }
-    case WM_EVENT_SUMMON:
-        show_window(true);
-        return true;
-    default:
-        break;
-    }
-    if (e->window == NULL || e->window != app.window)
-        return false;
-    switch (e->type) {
-    case WM_EVENT_CLOSE:
-        app.gone = true;
-        return false;
-    case WM_EVENT_KEY:
-        if (!on_key(&e->input))
-            app.gone = true;
-        return true;
-    case WM_EVENT_POINTER:
-        on_pointer(&e->input);
-        return true;
-    case WM_EVENT_RESIZE:
-        window_sized();
-        return true;
-    case WM_EVENT_FOCUS:
-        app.focused = e->on;
-        return true;
-    case WM_EVENT_VISIBLE:
-        if (!e->on && app.prefs.tray && tray_available()) {
-            to_tray();
-            return false;
-        }
-        return e->on;
-    default:
-        return false;
-    }
+    if (kui_act(kui_app_ui(app.kui), ui_field_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0) == 0)
+        app.focused_once = true;
 }
 
 /* ------------------------------------------------------------ the worker -- */
 
-/* Take what the worker finished; true: the window changed. Never with
- * the view held (the thread is joined). */
-static bool worker_finished(void)
+/* Take what the worker finished. Never with the view held (the thread
+ * is joined). */
+static void worker_finished(void)
 {
     struct index fresh;
     struct worker_result r;
     if (!worker_take(&fresh, &r))
-        return false;
+        return;
     if (r.job == WORKER_LOADING) {
         if (r.error == 0) {
             app.index = fresh;
@@ -1215,16 +589,16 @@ static bool worker_finished(void)
             app.problem[0] = '\0';
             if (search_prefs_refresh_due(app.index.built_at, clock_now(),
                                          app.prefs.refresh_hours) || options_differ())
-                request_walk(false);
+                app.want_walk = true;
         } else {
             if (r.error != -ENOENT)
                 snprintf(app.problem, sizeof app.problem, "the saved index %s: built again",
                          r.why);
-            request_walk(false);
+            app.want_walk = true;
         }
     } else if (r.error == 0) {
-        /* The new index takes the old one's place; the selection stays
-         * if the same path is still there. */
+        /* The new index takes the old one's place; the choice stays if
+         * the same path is still there. */
         char path[SEARCH_PATH_MAX];
         app.cur = app.have ? &app.index : NULL;
         bool had = app.have && selected_path(path, sizeof path);
@@ -1242,20 +616,20 @@ static bool worker_finished(void)
         search_state_reset(&app.st);
         app.cur = &app.index;
         search_keeping(had ? index_find_path(&app.index, path) : SEARCH_NO_PARENT);
-        if (app.selected >= 0)
-            reveal(app.selected);
+        reveal(app.selected);
         app.cur = NULL;
     } else if (r.error != -EINTR) {
         snprintf(app.problem, sizeof app.problem, "indexing failed: %s", r.why);
     }
     if (!app.have)
         search_state_reset(&app.st);    /* its results were the walk's */
-    return true;
 }
 
 /* Start what is wanted; when nothing runs, a walk when one is due. */
 static void schedule(void)
 {
+    if (app.scene)
+        return;
     if (app.restart_walk && worker_job() == WORKER_WALKING) {
         worker_cancel();
         if (!app.have)
@@ -1270,8 +644,8 @@ static void schedule(void)
         start_walk();
 }
 
-/* How long to wait for the next event. */
-static uint64_t next_timeout(void)
+/* How long until the next look. */
+static uint32_t next_tick(void)
 {
     if (worker_busy())
         return BUSY_TICK_MS;
@@ -1283,17 +657,334 @@ static uint64_t next_timeout(void)
         return 1;
     if (left > IDLE_TICK_MS / 1000)
         return IDLE_TICK_MS;
-    return (uint64_t)left * 1000;
+    return (uint32_t)left * 1000;
+}
+
+static void arm_tick(void)
+{
+    if (app.scene)
+        return;
+    uint32_t ms = next_tick();
+    if (app.tick_timer > 0 && ms == app.tick_ms)
+        return;
+    if (app.tick_timer > 0)
+        kui_timer_stop(app.kui, app.tick_timer);
+    app.tick_timer = kui_timer_start(app.kui, MSG_TICK, ms, false);
+    app.tick_ms = ms;
+    if (app.tick_timer < 0)
+        app.tick_timer = 0;             /* (32 timers: not reached) the next update tries */
+}
+
+/* ------------------------------------------------------------ update -- */
+
+static void on_query(const struct kui_msg *m)
+{
+    if (m->text != NULL) {
+        size_t n = m->text_len < QUERY_MAX - 1 ? m->text_len : QUERY_MAX - 1;
+        if (n != strlen(app.text) || memcmp(app.text, m->text, n) != 0) {
+            memcpy(app.text, m->text, n);
+            app.text[n] = '\0';
+            text_changed();
+        }
+    }
+    if (m->value == KUI_EDIT_SUBMIT) {
+        if (app.selected < 0)
+            move_selection(1);
+        if (m->modifiers & KUI_MOD_CTRL)
+            open_folder();
+        else
+            open_selected();
+    }
+}
+
+static void on_pick(const struct kui_msg *m)
+{
+    long row = m->value >= 0 && (uint64_t)m->value < result_count() ? (long)m->value : -1;
+    switch (m->what) {
+    case KUI_WHAT_PRESS:
+    case KUI_WHAT_CURRENT:
+        if (row >= 0)
+            app.selected = row;
+        break;
+    case KUI_WHAT_ACTIVATE:
+        if (row >= 0) {
+            app.selected = row;
+            open_selected();
+        }
+        break;
+    case KUI_WHAT_MENU:
+        if (row >= 0) {
+            app.selected = row;
+            menu_show(m->x, m->y);
+        }
+        break;
+    case KUI_WHAT_TEXT:
+        break;
+    default:
+        break;
+    }
+}
+
+/* A key or typing no element used. From the main window: the list's
+ * keys while the box has them, the program's shortcuts, and typing that
+ * went to the list (back into the box). */
+static void on_keys(const struct kui_msg *m)
+{
+    if (m->window != 0) {
+        (void)options_update(m);
+        return;
+    }
+    if (m->what == KUI_WHAT_TEXT) {
+        size_t have = strlen(app.text);
+        size_t n = m->text_len;
+        if (m->text != NULL && have + n < QUERY_MAX) {
+            memcpy(app.text + have, m->text, n);
+            app.text[have + n] = '\0';
+            text_changed();
+        }
+        focus_field();
+        return;
+    }
+    bool ctrl = (m->last & KUI_MOD_CTRL) != 0, shift = (m->last & KUI_MOD_SHIFT) != 0;
+    switch (m->value) {
+    case KUI_KEY_ESCAPE:
+        /* the box was empty already (it clears itself otherwise) */
+        if (!ctrl && !shift) {
+            remember_size();
+            kui_quit(app.kui, 0);
+        }
+        return;
+    case KUI_KEY_UP:        move_selection(-1); return;
+    case KUI_KEY_DOWN:      move_selection(1); return;
+    case KUI_KEY_PAGE_UP:   move_selection(-page_rows()); return;
+    case KUI_KEY_PAGE_DOWN: move_selection(page_rows()); return;
+    case KUI_KEY_F5:        app.want_walk = true; return;
+    case KUI_KEY_MENU:
+        if (app.selected >= 0)
+            (void)kui_act(kui_app_ui(app.kui), ui_list_id(), KUI_ACT_MENU, KUI_SOURCE_PERSON, 0);
+        return;
+    case KUI_KEY_ENTER:
+        /* the list had the keys (the box sends its own) */
+        if (ctrl)
+            open_folder();
+        else
+            open_selected();
+        return;
+    default:
+        break;
+    }
+    if (!ctrl)
+        return;
+    switch (m->value) {
+    case 'c':
+        copy_selected(true);            /* nothing chosen in the box, or Shift */
+        return;
+    case 'f': case 'l':
+        focus_field();
+        return;
+    case 'o':
+        if (shift)
+            open_folder();
+        return;
+    case ',':
+        options_open();
+        return;
+    case KUI_KEY_HOME:
+        if (result_count() > 0) {
+            app.selected = 0;
+            reveal(0);
+        }
+        return;
+    case KUI_KEY_END:
+        move_selection((long)result_count());
+        return;
+    default:
+        if (m->value >= '1' && m->value <= '4')
+            sort_by((enum column)(m->value - '1'));     /* Ctrl+1..4: sort */
+        return;
+    }
+}
+
+static void on_tray(const struct kui_msg *m)
+{
+    if (m->what == KUI_WHAT_TRAY) {
+        if (m->x == 1 || m->x == 3)     /* left or middle: back */
+            show_window();
+        return;
+    }
+    if (m->what != KUI_WHAT_TRAY_MENU)
+        return;
+    switch (m->last) {
+    case TRAY_SHOW:      show_window(); break;
+    case TRAY_INDEX_NOW: app.want_walk = true; break;
+    case TRAY_SETTINGS:  options_open(); break;
+    case TRAY_QUIT:      kui_quit(app.kui, 0); break;
+    default:             break;
+    }
+}
+
+static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)a;
+    (void)state;
+    (void)user;
+    if (m->msg == MSG_TICK) {
+        app.tick_timer = 0;
+        if (!app.scene && worker_done())
+            worker_finished();
+        flush_prefs();
+    }
+    schedule();
+    view_begin();
+    if (m->msg >= MSG_SORT_0 && m->msg < MSG_SORT_0 + COL_COUNT) {
+        sort_by((enum column)(m->msg - MSG_SORT_0));
+    } else if (m->msg >= MSG_EDGE_0 && m->msg < MSG_EDGE_0 + COL_COUNT - 1) {
+        if (m->what == KUI_WHAT_ACTIVATE)
+            fit_edge((int)(m->msg - MSG_EDGE_0));
+        else
+            drag_edge((int)(m->msg - MSG_EDGE_0), m->value);
+    } else if (!options_update(m)) {
+        switch (m->msg) {
+        case MSG_QUERY:   on_query(m); break;
+        case MSG_PICK:    on_pick(m); break;
+        case MSG_KEYS:    on_keys(m); break;
+        case MSG_MENU:    app.menu_open = false; break;
+        case MSG_COMMAND: menu_do((int)m->value); break;
+        case MSG_GEAR:    options_open(); break;
+        case MSG_TRAY:    on_tray(m); break;
+        case MSG_SUMMON:  show_window(); break;
+        case MSG_MINIMIZE:
+            if (app.prefs.tray && tray_available())
+                to_tray();
+            break;
+        case MSG_CLOSE:
+            remember_size();
+            kui_quit(app.kui, 0);
+            break;
+        case MSG_WIDTH: {
+            /* the list's width, in points: the columns share it */
+            uint32_t scale = kui_scale(kui_app_ui(app.kui));
+            int32_t w = (int32_t)(m->value * 100 / (scale != 0 ? scale : 100));
+            if (w != app.list_w) {
+                app.list_w = w;
+                columns_fit(app.prefs.widths, column_room());
+            }
+            if (!app.focused_once)
+                focus_field();
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    /* Results that no longer fit the index (it was swapped), or new
+     * entries in a walk shown live. */
+    if (app.cur != NULL && !results_valid())
+        search();
+    else if (walking_live() && app.cur->version != app.st.version &&
+             uptime_ms() - app.last_search >= REFRESH_MS)
+        search();
+    view_end();
+    if (m->msg == MSG_TICK)
+        tray_update(false);
+    arm_tick();
+}
+
+/* The view, under the worker's lock while the index is the walk's. */
+static void view(kui_ui *ui, const void *state, void *user)
+{
+    view_begin();
+    search_view(ui, state, user);
+    view_end();
+}
+
+/* ------------------------------------------------------------- icons -- */
+
+static void load_icon(struct gfx_surface *out, uint32_t *pixels, const char *path)
+{
+    gfx_surface_init(out, pixels, ICON_SIZE, ICON_SIZE, ICON_SIZE);
+    memset(pixels, 0, ICON_SIZE * ICON_SIZE * 4);
+    struct gfx_surface big;
+    const char *detail;
+    if (gfx_image_load(path, &big, &detail) == 0) {
+        gfx_blit_scaled(out, gfx_surface_rect(out), &big, gfx_surface_rect(&big),
+                        GFX_SCALE_SMOOTH);
+        gfx_surface_free(&big);
+    }
+}
+
+static void load_icons(void)
+{
+    load_icon(&app.icon_folder, app.icon_pixels[0], "/res/folder.bmp");
+    load_icon(&app.icon_file, app.icon_pixels[1], "/res/file.bmp");
+    load_icon(&app.icon_gear, app.icon_pixels[2], "/res/settings.bmp");
+}
+
+/* ------------------------------------------------------------- the app -- */
+
+static bool start_hidden;           /* search --tray */
+
+static int setup(kui_app *a, void *user)
+{
+    (void)user;
+    app.kui = a;
+    if (start_hidden && tray_available()) {
+        char status[KUI_TRAY_LABEL_MAX];
+        index_status(status, sizeof status);
+        if (tray_show(a, "Search", false, status) == 0) {
+            app.in_tray = true;
+            (void)kui_app_show(a, false);
+        }
+    }
+    arm_tick();
+    return 0;
+}
+
+static struct kui_app_def app_def(void)
+{
+    return (struct kui_app_def){
+        .size = sizeof(struct kui_app_def), .title = "Search", .icon = "search",
+        .width = app.prefs.width, .height = app.prefs.height, .resizable = true,
+        .view = view, .update = update, .close_msg = MSG_CLOSE, .keys_msg = MSG_KEYS,
+        .setup = setup, .summon_msg = MSG_SUMMON, .minimize_msg = MSG_MINIMIZE,
+        .max_elements = 4096,
+    };
+}
+
+static void app_reset(void)
+{
+    memset(&app, 0, sizeof app);
+    view_depth = 0;
+    app.selected = -1;
+    prefs_defaults(&app.prefs);
+    search_state_init(&app.st);
+    index_init(&app.index);
+}
+
+static void app_free(void)
+{
+    if (app.have)
+        index_free(&app.index);
+    search_state_free(&app.st);
+    memset(&app, 0, sizeof app);
 }
 
 /* -------------------------------------------------- reference scenes -- */
 
 /* The window drawn headless from a made-up index, for the pictures
- * Search keeps when it moves to kui (TK7; selftest.c hashes them). The
- * index's age is two hours by the clock, so the status line reads the
- * same in every run. */
+ * Search keeps on kui (TK7; selftest.c hashes them). The index's age is
+ * two hours by the clock, so the status line reads the same in every
+ * run; kui's clock stands still, so the box's caret does too. */
 #define SCENE_W 900
 #define SCENE_H 520
+#define OPTIONS_W 540
+#define OPTIONS_H 560
+#define SCENE_CLOCK_MS 1000
+
+/* The scenes' clock: 2 ms a frame, so a timer of the program's (the
+ * settings' focus) comes, while the box's caret, which blinks every
+ * half second, stays as it is in every picture. */
+static uint64_t scene_clock = SCENE_CLOCK_MS;
 
 static const struct scene_file {
     const char *name;
@@ -1342,91 +1033,340 @@ static bool scene_index(struct index *ix)
     return true;
 }
 
-static void scene_query(const char *text)
+/* A headless app on the made-up index: 0 and *out, or an error. */
+static int scene_start(kui_app **out)
 {
-    strlcpy(app.text, text, sizeof app.text);
-    app.length = app.cursor = app.anchor = strlen(app.text);
-    text_changed();
+    app_reset();
+    scene_clock = SCENE_CLOCK_MS;
+    app.scene = true;
+    if (!scene_index(&app.index)) {
+        app_free();
+        return -ENOMEM;
+    }
+    app.have = true;
+    load_icons();
+    struct kui_app_def def = app_def();
+    int r = kui_app_create(&def, out);
+    if (r < 0) {
+        app_free();
+        return r;
+    }
+    app.kui = *out;
+    return 0;
 }
 
-static void options_status(char *out, size_t size)
+static void scene_end(kui_app *a)
 {
-    index_status(out, size);
+    kui_app_destroy(a);
+    app_free();
 }
 
-static bool options_never_busy(void)
+/* Take the messages queued (kui_act's, posts) and describe the frames. */
+static int settle(kui_app *a)
 {
-    return false;
+    scene_clock += 2;
+    struct kui_event none = { .size = sizeof none, .time_ms = scene_clock };
+    kui_app_event(a, &none);
+    kui_app_tick(a, scene_clock);
+    int r = kui_app_frame(a, SCENE_W, SCENE_H);
+    if (r == 0 && app.options_window != 0)
+        r = kui_window_frame(a, app.options_window, OPTIONS_W, OPTIONS_H);
+    return r;
+}
+
+static void deliver(kui_app *a, uint32_t msg, uint32_t what, int64_t value)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .what = what, .value = value,
+                         .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &m);
+}
+
+static void press_key(kui_app *a, uint32_t window, int32_t key, uint32_t mods);
+
+/* Type into the search box as a person would: all of it chosen, then the
+ * new text over it (none: Backspace). */
+static void type_query(kui_app *a, const char *text)
+{
+    focus_field();
+    press_key(a, 0, 'a', KUI_MOD_CTRL);
+    if (text[0] == '\0') {
+        press_key(a, 0, KUI_KEY_BACKSPACE, 0);
+        return;
+    }
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text), .time_ms = scene_clock };
+    kui_app_event(a, &e);
+}
+
+static void press_key(kui_app *a, uint32_t window, int32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods, .time_ms = scene_clock };
+    if (window == 0)
+        kui_app_event(a, &e);
+    else
+        kui_window_event(a, window, &e);
 }
 
 int search_scene(int which, struct gfx_surface *out)
 {
     memset(out, 0, sizeof *out);
-    memset(&app, 0, sizeof app);
-    app.selected = app.resizing = app.last_click_row = app.last_edge = -1;
-    app.px = app.py = -1;
-    prefs_defaults(&app.prefs);
-    search_state_init(&app.st);
-    int result = -ENOMEM;
-    if (!scene_index(&app.index))
-        goto done;
-    app.have = true;
-    app.cur = &app.index;
-    load_icon(&app.icon_folder, app.icon_pixels[0], "/res/folder.bmp");
-    load_icon(&app.icon_file, app.icon_pixels[1], "/res/file.bmp");
-    load_icon(&app.icon_gear, app.icon_pixels[2], "/res/settings.bmp");
-
-    if (which == SEARCH_SCENE_OPTIONS || which == SEARCH_SCENE_FOLDERS) {
+    bool options = which == SEARCH_SCENE_OPTIONS || which == SEARCH_SCENE_FOLDERS;
+    int32_t w = options ? OPTIONS_W : SCENE_W, h = options ? OPTIONS_H : SCENE_H;
+    uint32_t *pixels = calloc((size_t)w * h, sizeof *pixels);
+    if (pixels == NULL || !gfx_surface_init(out, pixels, w, h, w)) {
+        free(pixels);
+        memset(out, 0, sizeof *out);
+        return -ENOMEM;
+    }
+    kui_app *a = NULL;
+    int r = scene_start(&a);
+    if (r < 0) {
+        free(pixels);
+        memset(out, 0, sizeof *out);
+        return r;
+    }
+    r = settle(a);
+    switch (which) {
+    case SEARCH_SCENE_RESULTS:
+        type_query(a, "report");
+        if (r == 0)
+            r = settle(a);
+        press_key(a, 0, KUI_KEY_DOWN, 0);
+        press_key(a, 0, KUI_KEY_DOWN, 0);       /* the third row chosen */
+        if (r == 0)
+            r = settle(a);
+        if (r == 0) {
+            /* the pointer on the fourth row */
+            struct gfx_rect lr;
+            if (kui_rect_of(kui_app_ui(a), ui_list_id(), &lr)) {
+                struct kui_event mv = { .size = sizeof mv, .kind = KUI_EV_POINTER_MOVE, .x = 300,
+                                        .y = lr.y + 3 * ROW_H + 5, .time_ms = scene_clock };
+                kui_app_event(a, &mv);
+            }
+        }
+        break;
+    case SEARCH_SCENE_MENU: {
+        type_query(a, "re");
+        if (r == 0)
+            r = settle(a);
+        struct kui_msg m = { .size = sizeof m, .msg = MSG_PICK, .what = KUI_WHAT_MENU,
+                             .value = 1, .x = 220, .y = 116, .source = KUI_SOURCE_PERSON };
+        kui_app_deliver(a, &m);
+        if (r == 0)
+            r = settle(a);
+        press_key(a, 0, KUI_KEY_DOWN, 0);       /* the third item hot */
+        press_key(a, 0, KUI_KEY_DOWN, 0);
+        break;
+    }
+    case SEARCH_SCENE_EMPTY:
+        type_query(a, "zebra");
+        break;
+    default:
         prefs_list_add(app.prefs.folders, &app.prefs.folder_count, SEARCH_PLACES_MAX,
                        "/home/ana");
         prefs_list_add(app.prefs.skip, &app.prefs.skip_count, PREFS_SKIP_MAX,
                        "/home/ana/music");
-        static const struct options_hooks hooks = {
-            .status = options_status, .indexing = options_never_busy,
-        };
-        result = options_scene(which == SEARCH_SCENE_FOLDERS ? 1 : 0, &app.prefs, &hooks, out);
-        goto done;
-    }
-
-    uint32_t *pixels = malloc((size_t)SCENE_W * SCENE_H * 4);
-    if (pixels == NULL)
-        goto done;
-    gfx_surface_init(out, pixels, SCENE_W, SCENE_H, SCENE_W);
-    app.s = out;
-    app.w = SCENE_W;
-    app.h = SCENE_H;
-    app.focused = true;
-    app.headless = true;
-    fit_columns();
-    switch (which) {
-    case SEARCH_SCENE_RESULTS:
-        scene_query("report");
-        move_selection(2);                      /* the second row chosen */
-        app.px = 300;                           /* the pointer on the fourth */
-        app.py = list_y() + 3 * ROW_H + 5;
-        break;
-    case SEARCH_SCENE_MENU:
-        scene_query("re");
-        app.selected = 1;
-        menu_show(220, list_y() + 2 * ROW_H);
-        app.menu_hot = 2;
-        break;
-    default:                                    /* SEARCH_SCENE_EMPTY */
-        scene_query("zebra");
+        deliver(a, MSG_GEAR, KUI_WHAT_PRESS, 0);
+        if (r == 0)
+            r = settle(a);
+        if (which == SEARCH_SCENE_FOLDERS)
+            deliver(a, MSG_OPT_PAGE_0 + 1, KUI_WHAT_PRESS, 0);
         break;
     }
-    draw();
-    result = 0;
-done:
-    if (app.have)
-        index_free(&app.index);
-    search_state_free(&app.st);
-    memset(&app, 0, sizeof app);
-    if (result < 0 && out->pixels != NULL) {
-        free(out->pixels);
+    if (r == 0)
+        r = settle(a);
+    if (r == 0)
+        r = settle(a);
+    if (r == 0) {
+        kui_ui *ui = options ? kui_window_ui(a, app.options_window) : kui_app_ui(a);
+        if (ui == NULL)
+            r = -ENOENT;
+        else
+            kui_paint(ui, out, true);
+    }
+    scene_end(a);
+    if (r < 0) {
+        free(pixels);
         memset(out, 0, sizeof *out);
     }
-    return result;
+    return r < 0 ? r : 0;
+}
+
+/* --------------------------------------------- the window, headless -- */
+
+static int window_failed;
+
+static void expect(bool ok, const char *what)
+{
+    if (!ok) {
+        printf("  FAILED: window: %s\n", what);
+        window_failed++;
+    }
+}
+
+/* What a person does with the window, headless on the made-up index:
+ * the keys stay in the box, the list follows, Enter opens, the shortcuts,
+ * sorting, the column splitters, the menu, the settings window and its
+ * keys, minimizing, and Esc. The count of failures. */
+int search_window_selftest(void)
+{
+    window_failed = 0;
+    kui_app *a = NULL;
+    if (scene_start(&a) < 0) {
+        expect(false, "a headless Search");
+        return window_failed;
+    }
+    expect(settle(a) == 0, "the first frame");
+    kui_ui *ui = kui_app_ui(a);
+    expect(app.list_w > 0 && app.focused_once, "the list's width known; the box has the keys");
+
+    type_query(a, "report");
+    settle(a);
+    size_t found = result_count();
+    view_begin();
+    found = result_count();
+    view_end();
+    expect(found >= 5 && app.selected == 0, "typing searches, the first one chosen");
+    press_key(a, 0, KUI_KEY_DOWN, 0);
+    settle(a);
+    expect(app.selected == 1, "Down from the box moves the choice");
+    press_key(a, 0, KUI_KEY_PAGE_DOWN, 0);
+    settle(a);
+    expect(app.selected == (long)found - 1, "Page Down to the last");
+    press_key(a, 0, KUI_KEY_HOME, KUI_MOD_CTRL);
+    settle(a);
+    expect(app.selected == 0 || app.selected == (long)found - 1,
+           "Ctrl+Home (the box may keep it)");
+    for (size_t i = 0; i <= found; i++)
+        press_key(a, 0, KUI_KEY_UP, 0);
+    settle(a);
+    expect(app.selected == 0, "Up to the first");
+
+    app.launches = 0;
+    press_key(a, 0, KUI_KEY_ENTER, 0);
+    settle(a);
+    expect(app.launches == 1 && strstr(app.launched, "report") != NULL, "Enter opens it");
+    press_key(a, 0, KUI_KEY_ENTER, KUI_MOD_CTRL);
+    settle(a);
+    expect(app.launches == 2 && strncmp(app.launched, "files /", 7) == 0,
+           "Ctrl+Enter opens its folder");
+    press_key(a, 0, 'c', KUI_MOD_CTRL | KUI_MOD_SHIFT);
+    settle(a);
+    expect(strncmp(app.launched, "copied /", 8) == 0, "Ctrl+Shift+C copies its path");
+
+    /* sorting: the header, then Ctrl+2 */
+    enum column was = app.prefs.sort;
+    deliver(a, MSG_SORT_0 + COL_SIZE, KUI_WHAT_PRESS, 0);
+    settle(a);
+    expect(app.prefs.sort == COL_SIZE && app.prefs.descending && was != COL_SIZE,
+           "a header sorts (Size: biggest first)");
+    deliver(a, MSG_SORT_0 + COL_SIZE, KUI_WHAT_PRESS, 0);
+    settle(a);
+    expect(!app.prefs.descending, "again: the other way round");
+    press_key(a, 0, '1', KUI_MOD_CTRL);
+    settle(a);
+    expect(app.prefs.sort == COL_NAME, "Ctrl+1: by name");
+
+    /* the splitters: dragged, then a double-click fits */
+    int32_t name_w = app.prefs.widths[COL_NAME];
+    deliver(a, MSG_EDGE_0 + COL_NAME, KUI_WHAT_PRESS, name_w + 40);
+    settle(a);
+    expect(app.prefs.widths[COL_NAME] == name_w + 40, "the Name splitter widens Name");
+    int32_t total = 0;
+    for (int c = 0; c < COL_COUNT; c++)
+        total += app.prefs.widths[c];
+    expect(total == column_room(), "the columns still fill the room");
+    deliver(a, MSG_EDGE_0 + COL_NAME, KUI_WHAT_ACTIVATE, 0);
+    settle(a);
+    expect(app.prefs.widths[COL_NAME] < name_w + 40, "a double-click fits Name to its names");
+
+    /* the menu: right-click a row, then Copy name */
+    struct kui_msg menu = { .size = sizeof menu, .msg = MSG_PICK, .what = KUI_WHAT_MENU,
+                            .value = 1, .x = 200, .y = 120, .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &menu);
+    settle(a);
+    expect(app.menu_open && app.selected == 1, "a right-click: its menu, it chosen");
+    deliver(a, MSG_COMMAND, KUI_WHAT_PRESS, MENU_COPY_NAME);
+    settle(a);
+    expect(!app.menu_open && strncmp(app.launched, "copied ", 7) == 0 &&
+           strchr(app.launched + 7, '/') == NULL, "Copy name");
+
+    /* the settings window: the gear, a switch, Ctrl+Tab, Esc */
+    deliver(a, MSG_GEAR, KUI_WHAT_PRESS, 0);
+    settle(a);
+    uint32_t w = app.options_window;
+    expect(w != 0 && kui_window_is_open(a, w), "the gear opens the settings window");
+    kui_ui *ow = kui_window_ui(a, w);
+    bool hidden = app.prefs.hidden;
+    app.want_walk = false;
+    struct kui_msg flip = { .size = sizeof flip, .msg = MSG_OPT_SWITCH_0 + 1, .value = !hidden,
+                            .window = w, .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &flip);
+    settle(a);
+    expect(app.prefs.hidden != hidden && app.want_walk, "Hidden files: on, and index again");
+    expect(ow != NULL, "its elements");
+    press_key(a, w, KUI_KEY_TAB, KUI_MOD_CTRL);
+    settle(a);
+    deliver(a, MSG_OPT_ADD, KUI_WHAT_PRESS, 0);         /* nothing typed: nothing */
+    settle(a);
+    struct kui_msg add = { .size = sizeof add, .msg = MSG_OPT_FIELD, .value = KUI_EDIT_SUBMIT,
+                           .text = "nowhere", .text_len = 7, .window = w,
+                           .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &add);
+    settle(a);
+    size_t folders = app.prefs.folder_count;
+    expect(folders == 1, "Ctrl+Tab to Folders; a relative path is refused");
+    ow = kui_window_ui(a, w);
+    struct kui_event slash = { .size = sizeof slash, .kind = KUI_EV_TEXT, .text = "/res",
+                               .text_len = 4, .time_ms = scene_clock };
+    press_key(a, w, 'a', KUI_MOD_CTRL);                 /* over "nowhere" */
+    kui_window_event(a, w, &slash);
+    press_key(a, w, KUI_KEY_ENTER, 0);
+    settle(a);
+    expect(app.prefs.folder_count == 2 && strcmp(app.prefs.folders[1], "/res") == 0,
+           "its box had the keys: /res typed and added with Enter");
+    press_key(a, w, KUI_KEY_ESCAPE, 0);
+    settle(a);
+    expect(!kui_window_is_open(a, w) && app.options_window == 0, "Esc closes it");
+    press_key(a, 0, ',', KUI_MOD_CTRL);
+    settle(a);
+    expect(app.options_window != 0, "Ctrl+, opens it again");
+    kui_window_closed_by_person(a, app.options_window);
+    settle(a);
+    expect(app.options_window == 0, "its close button");
+
+    /* minimizing: into the tray only where there is one */
+    deliver(a, MSG_MINIMIZE, KUI_WHAT_MINIMIZE, 0);
+    settle(a);
+    expect(app.in_tray == (app.prefs.tray && tray_available()) &&
+           kui_app_shown(a) == !app.in_tray, "minimized: the tray if there is one");
+    if (app.in_tray) {
+        expect(kui_app_tray(a, 0) == MSG_TRAY, "its tray icon");
+        deliver(a, MSG_SUMMON, KUI_WHAT_SUMMON, 0);
+        settle(a);
+        expect(!app.in_tray && kui_app_shown(a) && kui_app_tray(a, 0) == 0,
+               "Ctrl+Space brings it back");
+    }
+
+    /* typing while the list has the keys goes back to the box */
+    kui_act(ui, ui_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = "s", .text_len = 1,
+                           .time_ms = scene_clock };
+    kui_app_event(a, &t);
+    settle(a);
+    expect(strcmp(app.text, "reports") == 0, "typing in the list: into the box");
+
+    /* Esc: clears the box (the box's own), then closes */
+    type_query(a, "");
+    settle(a);
+    expect(app.text[0] == '\0', "the box cleared");
+    focus_field();
+    press_key(a, 0, KUI_KEY_ESCAPE, 0);
+    int code = -1;
+    expect(kui_app_done(a, &code) && code == 0, "Esc in an empty box closes Search");
+    scene_end(a);
+    return window_failed;
 }
 
 /* --------------------------------------------------------------- main -- */
@@ -1457,87 +1397,26 @@ int main(int argc, char **argv)
         return search_bench(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--print") == 0)
         return search_print(argc, argv);
-    bool start_in_tray = argc == 2 && strcmp(argv[1], "--tray") == 0;
-    if (!start_in_tray && (argc > 2 || (argc == 2 && argv[1][0] == '-')))
+    start_hidden = argc == 2 && strcmp(argv[1], "--tray") == 0;
+    if (!start_hidden && (argc > 2 || (argc == 2 && argv[1][0] == '-')))
         return usage();
-    if (argc == 2 && !start_in_tray) {
+    app_reset();
+    if (argc == 2 && !start_hidden)
         strlcpy(app.text, argv[1], sizeof app.text);
-        app.length = app.cursor = app.anchor = strlen(app.text);
-    }
-    app.selected = -1;
-    app.resizing = -1;
-    app.last_click_row = -1;
-    app.last_edge = -1;
     app.settings = settings_open(SEARCH_PREFS_DOMAIN);
     prefs_load(app.settings, &app.prefs);
-    search_state_init(&app.st);
-    index_init(&app.index);
-    load_icon(&app.icon_folder, app.icon_pixels[0], "/res/folder.bmp");
-    load_icon(&app.icon_file, app.icon_pixels[1], "/res/file.bmp");
-    load_icon(&app.icon_gear, app.icon_pixels[2], "/res/settings.bmp");
-
-    if (start_in_tray && tray_available()) {
-        char status[WM_TRAY_LABEL_MAX];
-        index_status(status, sizeof status);
-        if (tray_show("Search", false, status) < 0 && !open_window())
-            return 1;
-    } else if (!open_window()) {
-        return 1;
-    }
+    load_icons();
     if (!worker_load())
-        request_walk(false);
+        app.want_walk = true;
 
-    view_begin();
-    draw();
-    view_end();
-    while (!app.gone) {
-        struct wm_event e;
-        int r = wm_wait_event(&e, next_timeout());
-        if (r < 0)
-            break;
-        bool redraw = r == 0;           /* a tick: progress, the age */
-        if (worker_done())
-            redraw |= worker_finished();
-        schedule();
-
-        view_begin();
-        if (r > 0)
-            redraw |= on_event(&e);
-        if (app.gone) {
-            view_end();
-            break;
-        }
-        /* Results that no longer fit the index (it was swapped), or new
-         * entries in a walk shown live. */
-        uint64_t now = uptime_ms();
-        if (app.cur != NULL && !results_valid()) {
-            search();
-            redraw = true;
-        } else if (walking_live() && app.cur->version != app.st.version &&
-                   now - app.last_search >= REFRESH_MS) {
-            search();
-            redraw = true;
-        }
-        if (redraw)
-            draw();
-        view_end();
-        if (r == 0) {
-            tray_update(false);
-            options_refresh();
-        }
-    }
-    if (app.window != NULL) {
-        app.prefs.width = app.w;
-        app.prefs.height = app.h;
-        save_prefs();
-        wm_window_close(app.window);
-    }
-    options_close();
-    tray_hide();
+    struct kui_app_def def = app_def();
+    int code = kui_run_app(&def);
+    if (code < 0)
+        printf("search: can't open a window: %s\n", error_name(code));
+    flush_prefs();
     worker_cancel();
-    if (app.have)
-        index_free(&app.index);
-    search_state_free(&app.st);
-    settings_close(app.settings);
-    return 0;
+    struct settings *s = app.settings;
+    app_free();
+    settings_close(s);
+    return code < 0 ? 1 : code;
 }

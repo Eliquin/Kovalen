@@ -1483,7 +1483,8 @@ struct kui_app_def {
     uint32_t      text_bytes;
     uint32_t      keys_msg;             /* TK4: keys and typing no element used
                                            come to update as this message
-                                           (KUI_WHAT_KEY, KUI_WHAT_TEXT); 0:
+                                           (KUI_WHAT_KEY, KUI_WHAT_TEXT; 1.1:
+                                           .window says which window); 0:
                                            they are dropped                 */
     /* TK4: called once before the first frame, to add the app's style
      * classes and templates (kui_app_ui), install layout files and start
