@@ -610,6 +610,14 @@ extern const char *recovery_dir;
 /* ------------------------------------------- self-test (selftest.c) -- */
 
 int  notepad_selftest(void);
+/* The golden pictures (selftest.c checks their hashes): Notepad drawn as
+ * the window shows it, into a new surface (freed by the caller), with a
+ * made-up document and nothing read from the machine. 0 or -errno. */
+enum {
+    NOTEPAD_SCENE_TEXT, NOTEPAD_SCENE_MENU, NOTEPAD_SCENE_FIND, NOTEPAD_SCENE_SAVE,
+    NOTEPAD_SCENE_WRAP, NOTEPAD_SCENE_COUNT
+};
+int  notepad_scene(int which, struct gfx_surface *out);
 /* `notepad --selftest save PATH N`: a text made from N saved to PATH with
  * doc_save (the power-cut test, src/proc/safe_save_test.c). 0 or 1. */
 int  notepad_save_only(const char *path, const char *number);
@@ -793,6 +801,8 @@ struct app {
     int32_t         text_size;          /* the document font's size (zoom)  */
     bool            auto_indent;        /* Enter keeps the indentation      */
     bool            insert_spaces;      /* Tab types spaces                 */
+    bool            scene;              /* drawing a golden picture: no window,
+                                         * no clipboard, no full screen      */
 };
 extern struct app app;
 

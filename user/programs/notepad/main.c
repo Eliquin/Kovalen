@@ -5,6 +5,7 @@
  *   notepad FILE            edit FILE (created when saved if it doesn't exist)
  *   notepad FILE:LINE       ...with the caret on that line
  *   notepad --selftest      test the editing core and exit (0 = all passed)
+ *   notepad --selftest --golden-out DIR   ...and save the golden pictures
  *
  * On the desktop it is a normal resizable window; from the console (no
  * desktop running) it takes the whole screen. Keys, Windows style:
@@ -37,6 +38,8 @@
  * line, writing the recovery file, noticing the file changed on the disk.
  */
 #include "notepad.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 struct app app;
 static struct wm_window *window;
@@ -351,7 +354,8 @@ static void update_title(void)
     if (strcmp(title, title_shown) == 0)
         return;
     strlcpy(title_shown, title, sizeof title_shown);
-    wm_window_set_title(window, title);
+    if (window != NULL)                 /* (a scene has none) */
+        wm_window_set_title(window, title);
     view_damage(&app.view, app.view.menu_bar);  /* full screen, the title is there */
 }
 
@@ -2244,10 +2248,145 @@ static void saved(const struct wm_choose_info *c)
 
 /* -------------------------------------------------------------- start -- */
 
+
+/* ---------------------------------------------------- the golden pictures -- */
+
+/*
+ * notepad_scene: the window as it looks, drawn into a surface of its own
+ * size with a made-up document, so selftest.c can hash it (golden.h) and
+ * `--golden-out` can save it. Nothing comes from the machine: no
+ * settings, no clipboard (Paste is shown enabled), no full-screen title,
+ * no window. Each scene starts from nothing and leaves nothing behind.
+ */
+static const char scene_text[] =
+    "Shopping list\n"
+    "\tbread, butter and two kinds of cheese\n"
+    "\tcoffee (the dark roast), tea\n"
+    "\n"
+    "Notes from the meeting:\n"
+    "- the release moves to Friday; the café booking stays\n"
+    "- ask about the new printer on the third floor\n"
+    "- the design review is after lunch\n"
+    "\n"
+    "Ideas: 1. a garden by the window  2. the old bike repaired\n";
+
+static const char scene_wrap_text[] =
+    "Word wrap breaks a long line at the window's edge, between words where it can, "
+    "so a paragraph written as one line reads like a page. The caret moves through the "
+    "rows the way the eye does, and Home and End go to the row's start and end.\n"
+    "\n"
+    "A second paragraph, shorter, to show the gap between them.\n"
+    "\n"
+    "averyveryverylongwordwithoutanyspacesatallthatcannotbebrokenbetweenwordssoitisbroken"
+    "wherever_the_row_is_full_and_goes_on_to_the_next_row\n";
+
+static void scene_reset(void)
+{
+    doc_free(&app.doc);
+    memset(&app, 0, sizeof app);
+    memset(&mouse, 0, sizeof mouse);
+    pending = ACTION_NONE;
+    title_shown[0] = '\0';
+    menu_set_recent(NULL, 0);
+}
+
+int notepad_scene(int which, struct gfx_surface *out)
+{
+    if (which < 0 || which >= NOTEPAD_SCENE_COUNT)
+        return -EINVAL;
+    enum { W = WINDOW_W_DEFAULT, H = WINDOW_H_DEFAULT };
+    int alloc = gfx_surface_alloc(out, W, H);
+    if (alloc < 0)
+        return alloc;
+    scene_reset();
+    app.scene = true;
+    fonts.ui = gfx_font_get(GFX_FONT_SANS, 13);
+    fonts.ui_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
+    app.text_size = fonts_set_text_size(ZOOM_DEFAULT_SIZE);
+    app.auto_indent = true;
+    app.find.wrap = true;
+    app.find.focus = FIND_NONE;
+    app.find.hover = app.find.pressed = FIND_NONE;
+    look_edit_init(&app.find.find, app.find.find_text, sizeof app.find.find_text, FIND_MAX, "");
+    look_edit_init(&app.find.with, app.find.with_text, sizeof app.find.with_text, FIND_MAX, "");
+    doc_init(&app.doc);
+    app.menu_open = app.menu_hover = app.menu_bar_hover = -1;
+    struct view *v = &app.view;
+    v->doc = &app.doc;
+    v->surface = out;
+    v->width = W;
+    v->height = H;
+    v->focused = v->visible = true;
+
+    const char *text = which == NOTEPAD_SCENE_WRAP ? scene_wrap_text : scene_text;
+    size_t length = which == NOTEPAD_SCENE_WRAP ? sizeof scene_wrap_text - 1
+                                                : sizeof scene_text - 1;
+    int err = doc_type(&app.doc, text, length);
+    if (err < 0) {
+        scene_reset();
+        gfx_surface_free(out);
+        return err;
+    }
+    strlcpy(app.doc.path, which == NOTEPAD_SCENE_WRAP ? "/home/kovi/wrap.txt"
+                                                      : "/home/kovi/notes.txt",
+            sizeof app.doc.path);
+    if (which != NOTEPAD_SCENE_SAVE)
+        doc_mark_saved(&app.doc);
+    if (which == NOTEPAD_SCENE_WRAP)
+        view_set_wrap(v, &app.doc, true);
+    update_layout();
+
+    switch (which) {
+    case NOTEPAD_SCENE_TEXT: {
+        /* "coffee ... tea" and the start of the next lines selected */
+        size_t a = tb_line_start(&app.doc.text, 2) + 1;
+        size_t b = tb_line_start(&app.doc.text, 5) + 6;
+        doc_select(&app.doc, a, b);
+        break;
+    }
+    case NOTEPAD_SCENE_MENU: {
+        static const char *const files[] = { "/home/kovi/notes.txt", "/home/kovi/todo.txt" };
+        menu_set_recent(files, 2);
+        doc_move(&app.doc, tb_line_start(&app.doc.text, 1) + 1, false, false);
+        menu_open(0, true);
+        break;
+    }
+    case NOTEPAD_SCENE_FIND:
+        doc_move(&app.doc, 0, false, false);
+        find_open(true);
+        look_edit_set(&app.find.find, "the");
+        look_edit_set(&app.find.with, "a");
+        app.find.find.anchor = app.find.find.cursor = app.find.find.length;
+        (void)find_from(0, false, true);
+        break;
+    case NOTEPAD_SCENE_SAVE:
+        doc_move(&app.doc, length, false, false);
+        request(ACTION_EXIT);
+        break;
+    case NOTEPAD_SCENE_WRAP:
+        doc_move(&app.doc, 120, false, false);
+        break;
+    default:
+        break;
+    }
+    update_layout();
+    update_title();
+    update_highlight();
+    view_reveal_caret(v, &app.doc);
+    update_layout();
+    if (app.dialog.kind != DIALOG_NONE)
+        dialog_layout();
+    paint(gfx_rect_make(0, 0, W, H));
+    scene_reset();
+    return 0;
+}
+
 static int usage(void)
 {
     printf("usage: notepad [FILE[:LINE]]   edit a text file (a new one if FILE doesn't exist)\n"
-           "       notepad --selftest      test the editor and exit (0 = passed)\n");
+           "       notepad --selftest [--golden-out DIR]\n"
+           "                               test the editor and exit (0 = passed); with\n"
+           "                               --golden-out, save its pictures in DIR\n");
     return 2;
 }
 
@@ -2293,8 +2432,15 @@ int main(int argc, char **argv)
 {
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return notepad_save_only(argv[3], argv[4]);
-    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        /* --selftest [--golden-out DIR] */
+        int i = 2;
+        if (i < argc && golden_option(argc, argv, &i))
+            i++;
+        if (i != argc)
+            return usage();
         return notepad_selftest();
+    }
     if (argc > 2 || (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)))
         return usage();
 

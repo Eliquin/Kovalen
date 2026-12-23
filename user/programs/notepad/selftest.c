@@ -37,9 +37,13 @@
  *     always an error, never a crash, never a half-changed document;
  *   - performance: a 50 MB file of a million lines and a 10 MB line
  *     loaded, typed in, searched, scrolled and painted, and saved, with
- *     the times printed and bounded.
+ *     the times printed and bounded;
+ *   - the golden pictures: the window drawn headless in five fixed
+ *     states (main.c's notepad_scene), its pixels hashed (golden.h).
  */
 #include "notepad.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 #define TEST_DIR "/tmp/notepad-selftest"
 
@@ -1875,6 +1879,39 @@ static bool test_replace_speed(void)
     return true;
 }
 
+/* ------------------------------------------------------------ pictures -- */
+
+/* The window drawn headless (main.c's notepad_scene), its pixels hashed:
+ * the golden pictures (golden.h). A changed hash is printed with the new
+ * number; the picture is looked at (--golden-out) before the number here
+ * changes. */
+static bool test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[NOTEPAD_SCENE_COUNT] = {
+        [NOTEPAD_SCENE_TEXT] = { "text", 0x0618684da86a33dcull },
+        [NOTEPAD_SCENE_MENU] = { "menu", 0x2aeaa5219655174full },
+        [NOTEPAD_SCENE_FIND] = { "find", 0xd364a6178faa5d92ull },
+        [NOTEPAD_SCENE_SAVE] = { "save", 0xc1a1030dd98df438ull },
+        [NOTEPAD_SCENE_WRAP] = { "wrap", 0x7e0af8ab8e0b36d2ull },
+    };
+    bool ok = true;
+    for (int i = 0; i < NOTEPAD_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = notepad_scene(i, &s);
+        checks++;
+        if (r < 0) {
+            printf("notepad selftest: scene %s: %s\n", scenes[i].name, error_name(r));
+            ok = false;
+            continue;
+        }
+        checks++;
+        if (golden_check("notepad", scenes[i].name, &s, scenes[i].expected) < 0)
+            ok = false;
+        gfx_surface_free(&s);
+    }
+    return ok;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 /* Remove what the tests made (best effort: a failed test may leave more). */
@@ -1926,6 +1963,7 @@ int notepad_selftest(void)
         { "50 MB file",             test_big_file },
         { "10 MB line",             test_long_line },
         { "replace all speed",      test_replace_speed },
+        { "golden pictures",        test_pictures },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

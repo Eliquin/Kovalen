@@ -140,7 +140,7 @@ bool command_enabled(enum command c)
     case CMD_CUT:
     case CMD_DELETE: return doc_has_selection(doc) && !doc->read_only;
     case CMD_COPY:   return doc_has_selection(doc);
-    case CMD_PASTE:  return clipboard_has(CLIPBOARD_TEXT) && !doc->read_only;
+    case CMD_PASTE:  return (app.scene || clipboard_has(CLIPBOARD_TEXT)) && !doc->read_only;
     case CMD_RELOAD: return doc->path[0] != '\0' && doc->disk.known;
     case CMD_FIND_NEXT:
     case CMD_FIND_PREVIOUS: return app.find.find.length > 0;
@@ -374,7 +374,7 @@ void menu_bar_paint(struct gfx_surface *s)
         look_menu_title(s, menu_title_rect(i), menus[i].title, flags);
     }
     /* Full screen there is no title bar: say what is being edited here. */
-    if (wm_standalone()) {
+    if (!app.scene && wm_standalone()) {
         char title[FILE_PATH_MAX + 32];
         snprintf(title, sizeof title, "%s%s - Notepad", doc_modified(&app.doc) ? "*" : "",
                  app.doc.path[0] ? app.doc.path : "Untitled");
