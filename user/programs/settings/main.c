@@ -210,9 +210,15 @@ bool app_save_system(const struct system_prefs *p)
     return true;
 }
 
+/* The high-contrast reference scene (settings_scene): the page shows
+ * the switch on, as the person who turned it on sees it. */
+static bool scene_high_contrast;
+
 void app_system_prefs(struct system_prefs *p)
 {
     system_prefs_read(app.system, p);   /* NULL reads as the defaults */
+    if (st.headless && scene_high_contrast)
+        p->high_contrast = true;
 }
 
 bool app_save_desktop(void)
@@ -796,6 +802,7 @@ int settings_scene(int which, struct gfx_surface *out)
         [SETTINGS_SCENE_SHORT]         = { "personalisation", "", 760, 420 },
         [SETTINGS_SCENE_PANEL]         = { "personalisation/panel", "", 900, 1100 },
         [SETTINGS_SCENE_SEARCH]        = { "personalisation", "dark", 900, 620 },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility", "", 900, 620 },
     };
     memset(out, 0, sizeof *out);
     if (which < 0 || which >= SETTINGS_SCENE_COUNT)
@@ -804,7 +811,15 @@ int settings_scene(int which, struct gfx_surface *out)
     if (gfx_surface_alloc(out, w, h) < 0)
         return -ENOMEM;
     kui_app *a = NULL;
+    scene_high_contrast = which == SETTINGS_SCENE_ACCESSIBILITY_CONTRAST;
     int r = settings_headless_start(scenes[which].page, w, h, &a);
+    if (r == 0 && scene_high_contrast) {
+        /* what the runner does when the desktop says high contrast is on */
+        struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+        k.high_contrast = true;
+        int f = kui_app_follow(a, &k, NULL);   /* the scale it now draws at, or -errno */
+        r = f < 0 ? f : kui_app_frame(a, w, h);
+    }
     if (r == 0 && scenes[which].search[0] != '\0') {
         (void)kui_act(kui_app_ui(a), search_field_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
         const char *q = scenes[which].search;
@@ -818,6 +833,7 @@ int settings_scene(int which, struct gfx_surface *out)
         kui_paint(kui_app_ui(a), out, true);
     if (a != NULL)
         settings_headless_end(a);
+    scene_high_contrast = false;
     if (r < 0) {
         gfx_surface_free(out);
         memset(out, 0, sizeof *out);

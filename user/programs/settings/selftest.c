@@ -448,6 +448,7 @@ static void test_system_prefs(void)
     p.text_size = 150;
     p.reduce_motion = true;
     p.focus_always = true;
+    p.high_contrast = true;
     p.week_start = 7;
     p.date_format = SYSTEM_DATE_YMD;
     p.temperature = SYSTEM_TEMP_FAHRENHEIT;
@@ -481,7 +482,14 @@ static void test_system_prefs(void)
     /* what the desktop makes of it at 22:00 and 12:00 */
     struct system_choices c = { .serial = 9 };
     system_prefs_resolve(&back, 22, &c);
-    CHECK(c.dark && c.serial == 9 && c.accent == 7 && c.scale == 175 && c.week_start == 7);
+    CHECK(c.dark && c.serial == 9 && c.accent == 7 && c.scale == 175 && c.week_start == 7 &&
+          c.high_contrast == 1);
+    CHECK(settings_get_bool(st, "accessibility", "high_contrast", false));
+    struct system_choices hc = c;
+    hc.high_contrast = 2;               /* a bool, 0 or 1 */
+    CHECK(!system_choices_valid(&hc));
+    hc.high_contrast = 0;
+    CHECK(!system_choices_same(&hc, &c));
     system_prefs_resolve(&back, 12, &c);
     CHECK(!c.dark && system_choices_valid(&c));
     settings_close(st);
@@ -818,6 +826,9 @@ static void test_anchors(void)
         { "personalisation/panel", "Hide automatically", -EACCES },
         { "personalisation/panel", "Gap to its menus", -EACCES },
         { "personalisation/panel", "Kovalen Look", -EACCES },
+        /* TK9: how the screen reads is the person's (docs/AI.md 3.1) */
+        { "accessibility", "High contrast", -EACCES },
+        { "accessibility", "Text size", -EACCES },
     };
     for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
         kui_app *a = NULL;
@@ -1351,12 +1362,13 @@ static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
         [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xb6393c01fa07f651ull },
-        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x6a35f81515d7e32cull },
+        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x85e3bac4a25efc70ull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x29aef18edfc5ae9aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x3b1c62a4a8824042ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x45263c544a1edf28ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;

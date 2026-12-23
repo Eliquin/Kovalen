@@ -29,6 +29,11 @@
  *   [accessibility] focus_always   bool   the focus ring shows after a
  *                                         click too, not only after a
  *                                         key                    (false)
+ *   [accessibility] high_contrast  bool   every window and the desktop
+ *                                         in "High contrast black",
+ *                                         whatever theme and accent;
+ *                                         apps' own colours give way
+ *                                         (TK9)                  (false)
  *   [regional]      week_start     monday | sunday | saturday (monday)
  *   [regional]      date_format    dmy | mdy | ymd:
  *                                  21 December 2026 | December 21, 2026 |
@@ -42,13 +47,14 @@
  *
  * RESERVED (written down so the names are not used for anything else;
  * not shown in Settings until something follows them): [appearance]
- * contrast (more contrast), [appearance] font, [accessibility]
+ * contrast (more contrast short of high contrast), [appearance] font, [accessibility]
  * screen_reader, [accessibility] sticky_keys, [regional] language,
  * [regional] number_format, [regional] time_zone, [agents]
  * approval_timeout. A key nothing reads is never shown as a switch.
  *
- * Only kui windows follow the look today; the desktop's own panel and
- * the apps not yet moved to kui keep theirs (PLAN.md K482, K483).
+ * Every app is on kui (K483) and follows the look; the desktop follows
+ * the theme, the accent and high contrast, but not yet the scale or the
+ * text size (PLAN.md K482).
  */
 #ifndef KOVALEN_SYSTEM_PREFS_H
 #define KOVALEN_SYSTEM_PREFS_H
@@ -99,6 +105,7 @@ struct system_prefs {
     uint16_t scale;                 /* 100..200, a multiple of 25        */
     uint16_t text_size;             /* 100, 125 or 150                   */
     bool     reduce_motion, focus_always;
+    bool     high_contrast;         /* TK9                               */
     uint8_t  week_start;            /* ISO weekday 1, 6 or 7             */
     uint8_t  date_format;           /* enum system_date_format           */
     uint8_t  temperature;           /* enum system_temperature           */
@@ -193,6 +200,7 @@ static inline void system_prefs_resolve(const struct system_prefs *p, unsigned h
     out->text_size = system_prefs_text_size(p->text_size);
     out->reduce_motion = p->reduce_motion;
     out->focus_always = p->focus_always;
+    out->high_contrast = p->high_contrast;
     out->week_start = p->week_start == 6 || p->week_start == 7 ? p->week_start : 1;
     out->date_format = p->date_format <= SYSTEM_DATE_YMD ? p->date_format : SYSTEM_DATE_DMY;
     out->temperature = p->temperature <= SYSTEM_TEMP_FAHRENHEIT ? p->temperature
@@ -216,7 +224,8 @@ static inline bool system_choices_same(const struct system_choices *a,
 {
     return a->dark == b->dark && a->accent == b->accent && a->scale == b->scale &&
            a->text_size == b->text_size && a->reduce_motion == b->reduce_motion &&
-           a->focus_always == b->focus_always && a->week_start == b->week_start &&
+           a->focus_always == b->focus_always && a->high_contrast == b->high_contrast &&
+           a->week_start == b->week_start &&
            a->date_format == b->date_format && a->temperature == b->temperature &&
            a->agent_requests == b->agent_requests;
 }
@@ -231,7 +240,8 @@ static inline bool system_choices_valid(const struct system_choices *c)
     return c->dark <= 1 && c->accent < SYSTEM_ACCENT_COUNT &&
            system_prefs_scale(c->scale) == c->scale &&
            system_prefs_text_size(c->text_size) == c->text_size && c->reduce_motion <= 1 &&
-           c->focus_always <= 1 && (c->week_start == 1 || c->week_start == 6 ||
+           c->focus_always <= 1 && c->high_contrast <= 1 &&
+           (c->week_start == 1 || c->week_start == 6 ||
                                     c->week_start == 7) &&
            c->date_format <= SYSTEM_DATE_YMD && c->temperature <= SYSTEM_TEMP_FAHRENHEIT &&
            c->agent_requests <= SYSTEM_AGENTS_NEVER;

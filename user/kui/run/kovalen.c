@@ -428,6 +428,7 @@ static void to_kui(const struct system_choices *s, struct kui_choices *k)
         .text_size = s->text_size, .reduce_motion = s->reduce_motion != 0,
         .focus_always = s->focus_always != 0, .week_start = s->week_start,
         .date_format = s->date_format, .temperature = s->temperature,
+        .high_contrast = s->high_contrast != 0,
     };
 }
 

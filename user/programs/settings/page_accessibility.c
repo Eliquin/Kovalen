@@ -2,8 +2,13 @@
  * page_accessibility.c - Accessibility: what helps a person use the
  * screen (K481).
  *
- * Three system-wide choices of the "system" domain (system_prefs.h,
+ * Four system-wide choices of the "system" domain (system_prefs.h,
  * res/defaults/system.conf):
+ *   High contrast     every window and the desktop in "High contrast
+ *                     black" (TK9; res/themes/high-contrast.theme): black,
+ *                     white text, cyan selection, a yellow focus ring
+ *                     that always shows, green for what is disabled;
+ *                     apps' own colours give way (docs/TOOLKIT.md 1.5)
  *   Text size         100 %, 125 % or 150 %: the text alone grows (the
  *                     fonts are bitmaps, so it comes in steps), the rest
  *                     of a window stays its size
@@ -12,19 +17,32 @@
  *                     after a key, so a person always sees where typing
  *                     goes
  * The desktop reads them again every two seconds and tells every window;
- * windows made with Kovalen UI (kui) follow at once, the others when they
- * move to it (PLAN.md K483). Only settings that something follows are
- * shown: the reserved names in system_prefs.h (a screen reader, sticky
- * keys, more contrast) come with the work that makes them do something.
+ * every app is made with Kovalen UI (kui) and follows at once. Only
+ * settings that something follows are shown: the reserved names in
+ * system_prefs.h (a screen reader, sticky keys) come with the work that
+ * makes them do something.
+ *
+ * The page is person-only (KUI_PERSON_ONLY, docs/AI.md 3.1): how the
+ * screen reads is the person's to choose. An agent that turned high
+ * contrast off, or the text down, could leave someone unable to see
+ * what it does next.
  */
 #include "settingsapp.h"
 
-enum { ID_TEXT_SIZE = 1, ID_REDUCE_MOTION, ID_FOCUS_ALWAYS };
+enum { ID_TEXT_SIZE = 1, ID_REDUCE_MOTION, ID_FOCUS_ALWAYS, ID_HIGH_CONTRAST };
 
 static void view(kui_ui *ui)
 {
     struct system_prefs p;
     app_system_prefs(&p);
+
+    part_heading(ui, "Contrast");
+    part_card_open(ui, "contrast");
+    part_switch(ui, "High contrast",
+                "Black, with white text, cyan for what is chosen and yellow for the focus "
+                "and links. Every window and the desktop; apps' own colours give way",
+                ID_HIGH_CONTRAST, p.high_contrast, true);
+    part_close(ui);
 
     part_heading(ui, "Text");
     part_card_open(ui, "text");
@@ -46,8 +64,7 @@ static void view(kui_ui *ui)
                 "The ring round what typing goes to stays after a click too", ID_FOCUS_ALWAYS,
                 p.focus_always, true);
     part_close(ui);
-    part_note(ui, "Windows made with Kovalen UI change at once. The apps not yet moved to it "
-                  "follow when they are.");
+    part_note(ui, "Every window changes at once; the desktop within two seconds.");
 }
 
 static void update(int id, int choice, const struct kui_msg *m)
@@ -62,6 +79,7 @@ static void update(int id, int choice, const struct kui_msg *m)
         break;
     case ID_REDUCE_MOTION: p.reduce_motion = m->value != 0; break;
     case ID_FOCUS_ALWAYS:  p.focus_always = m->value != 0; break;
+    case ID_HIGH_CONTRAST: p.high_contrast = m->value != 0; break;
     default:
         return;
     }
@@ -72,11 +90,14 @@ static void update(int id, int choice, const struct kui_msg *m)
 const struct page page_accessibility = {
     .name = "Accessibility",
     .key = "accessibility",
-    .keywords = "Text size|Bigger text=Text size|Font size=Text size|Larger=Text size|"
+    .keywords = "High contrast|Contrast=High contrast|Black theme=High contrast|"
+                "Low vision=High contrast|"
+                "Text size|Bigger text=Text size|Font size=Text size|Larger=Text size|"
                 "Reduce motion|Animations=Reduce motion|Motion=Reduce motion|"
                 "Always show the focus|Focus ring=Always show the focus|"
                 "Keyboard focus=Always show the focus",
     .icon = ICON_ACCESSIBILITY,
     .view = view,
     .update = update,
+    .person_only = true,
 };

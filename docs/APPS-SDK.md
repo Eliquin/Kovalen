@@ -134,7 +134,11 @@ Additions keep version 1 (old apps never send or expect them):
 * **`WM_EV_SETTINGS` (126)**, `struct wm_ev_settings`: the person's
   system-wide choices (`struct system_choices`, 20 bytes: theme, accent,
   scale, text size, reduce motion, focus ring, week start, date format,
-  temperature unit, agent requests; K481). The desktop sends it right
+  temperature unit, agent requests; K481; high contrast, in what was the
+  first reserved byte, TK9). An app built before TK9 checked that byte
+  was zero, so while high contrast is on its library refuses the
+  message and the app keeps the choices it had (it would not draw in
+  high contrast anyway); rebuilt against this SDK it follows. The desktop sends it right
   after `WM_EV_WELCOME` and again on every change. A kui app follows it
   without code; another app reads `wm_system_choices()` (after
   `wm_connect()`, or once a window is open) and handles
@@ -331,7 +335,24 @@ it only grows, so an app built against 1.0 keeps building
 watched handles, drag and drop, more windows; 1.2: frames paced by the
 screen, full screen and a hidden pointer, for players and games; 1.3:
 `KUI_ALL_BUTTONS`, right- and middle-button drags on a drawing area,
-`kui_msg.button` saying which).
+`kui_msg.button` saying which; 1.5: high contrast, below).
+
+**High contrast (1.5, TK9).** A person can turn on Settings >
+Accessibility > High contrast. Every kui app then draws in "High
+contrast black" whatever it asked for, with no code of its own: its own
+theme and the accent are set aside, and **its literal colours give
+way** - a `KUI_ARGB` background, edge or text colour (in props, classes,
+templates) is replaced by the theme's colour for that role, a control
+whose face went gets an edge, a disabled control is a green outline
+with green text, and text always reads at 7:1 on what is under it. Name
+colours by token (`KUI_TOK(KUI_C_...)`) and they keep their meaning
+there. What is truly content - a colour swatch, a chart's series, a
+label's own colour that means something - takes `KUI_CONTENT_COLORS`
+and keeps its colours; pictures are never recoloured. A custom painter
+(`kui_custom`) draws its own pixels, so it asks `kui_high_contrast(ui)`
+and, when true, draws with the theme's tokens (`kui_get_theme`), solid
+edges and no shadows or see-through fills. Test it: draw a scene after
+`kui_app_follow` with `.high_contrast = true` and keep its picture.
 
 An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
 compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.

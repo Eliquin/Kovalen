@@ -784,7 +784,8 @@ struct system_choices {
     uint8_t  date_format;           /* 0 dmy, 1 mdy, 2 ymd               */
     uint8_t  temperature;           /* 0 Celsius, 1 Fahrenheit           */
     uint8_t  agent_requests;        /* 0 ask, 1 never                    */
-    uint8_t  reserved[4];
+    uint8_t  high_contrast;         /* 1: "High contrast black" (TK9)    */
+    uint8_t  reserved[3];
 };
 _Static_assert(sizeof(struct system_choices) == 20, "the choices are part of the protocol");
 
