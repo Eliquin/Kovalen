@@ -1156,6 +1156,15 @@ int loader_spawn_count(void)
     return L.spawns;
 }
 
+int loader_kill_helpers(void)
+{
+    int killed = 0;
+    for (int i = 0; i < WORKERS; i++)
+        if (L.worker[i].pid >= 0 && kill(L.worker[i].pid) == 0)
+            killed++;
+    return killed;
+}
+
 /* (Exported for describe_failure.) */
 bool loader_status_crashed(int32_t status)
 {
