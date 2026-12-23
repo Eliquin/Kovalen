@@ -22,6 +22,7 @@
  * after failures. The exit code is the number of failed checks (capped).
  */
 #include "files.h"
+#include "golden.h"
 
 static int checks, failures;
 
@@ -1643,6 +1644,31 @@ static void test_jobs(void)
     CHECK(!exists(at("jobs")), "removed the jobs' tree");
 }
 
+/* The window drawn headless (scene.c), its pixels hashed: the pictures
+ * Files keeps when it moves to kui (TK7). A changed hash is printed with
+ * the new number; the picture is looked at (--golden-out) before the
+ * number here changes. */
+static void test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[FILES_SCENE_COUNT] = {
+        [FILES_SCENE_LIST]       = { "list", 0x64e22d8adb29cb3eull },
+        [FILES_SCENE_ICONS]      = { "icons", 0x387ce42b652baa44ull },
+        [FILES_SCENE_MENU]       = { "menu", 0x56c251a9d99bb693ull },
+        [FILES_SCENE_COMPUTER]   = { "computer", 0x6a5d0c3f8a5eb2bdull },
+        [FILES_SCENE_PROPERTIES] = { "properties", 0x77590a5d9197ebd7ull },
+    };
+    for (int i = 0; i < FILES_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = files_scene(i, &s);
+        CHECK(r == 0, "scene %s: %s", scenes[i].name, error_name(r));
+        if (r < 0)
+            continue;
+        CHECK(golden_check("files", scenes[i].name, &s, scenes[i].expected) == 0,
+              "the picture %s", scenes[i].name);
+        gfx_surface_free(&s);
+    }
+}
+
 int files_selftest(void)
 {
     snprintf(root, sizeof root, "/tmp/files-selftest-%ld", (long)getpid());
@@ -1669,6 +1695,7 @@ int files_selftest(void)
     test_fit();
     test_volumes();
     test_drives();
+    test_pictures();
 
     /* Clean up, whatever happened. */
     struct op_report r;

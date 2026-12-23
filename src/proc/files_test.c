@@ -11,7 +11,10 @@
  * and memtest in proc_test.c.
  *
  * It also checks the self-test cleaned up after itself (nothing left in
- * /tmp or /) and that it leaked no kernel memory.
+ * /tmp or /) and that it leaked no kernel memory. The self-test hashes
+ * the window's reference pictures too; with the host disk there, the
+ * first run saves them for a person to see (user/include/golden.h;
+ * tests/run-tests.sh).
  */
 #include <stdint.h>
 #include "proc/process.h"
@@ -72,7 +75,10 @@ KTEST(the_file_explorer_is_installed)
 
 KTEST(the_file_explorer_selftest_passes)
 {
-    KCHECK_EQ(RUN("files", "--selftest"), 0);
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("files", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("files", "--selftest"), 0);
     /* It removes everything it made, even on failure. */
     KCHECK(!folder_has_prefix("/tmp", "files-selftest-"));
     KCHECK(!folder_has_prefix("/", "files-selftest-"));

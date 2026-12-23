@@ -211,7 +211,7 @@ void layout_compute(struct layout *l, int32_t width, int32_t height)
 
     int32_t ty = (TOOLBAR_H - TOOL_H) / 2;
     int32_t right = w - 10;
-    if (wm_standalone()) {
+    if (files_standalone()) {
         /* Full screen there is no title bar: our own close button. */
         l->close = gfx_rect_make(right - NAV_BUTTON, y, NAV_BUTTON, NAV_BUTTON);
         right = l->close.x - 6;
@@ -284,13 +284,20 @@ void layout_compute(struct layout *l, int32_t width, int32_t height)
     }
 }
 
+struct gfx_surface *view_surface(void)
+{
+    if (ui.scene_surface != NULL)
+        return ui.scene_surface;
+    return ui.window != NULL ? wm_window_surface(ui.window) : NULL;
+}
+
 static void current_layout(struct layout *l)
 {
-    if (ui.window == NULL) {            /* stepped aside for a program */
+    struct gfx_surface *s = view_surface();
+    if (s == NULL) {                    /* stepped aside for a program */
         layout_compute(l, 0, 0);
         return;
     }
-    struct gfx_surface *s = wm_window_surface(ui.window);
     layout_compute(l, s->width, s->height);
 }
 
@@ -1199,6 +1206,31 @@ void invalidate_row(long index)
     dirty_rows[dirty_row_count++] = index;
 }
 
+/* Everything, over whatever was there: a dialog dims it all, a menu or
+ * a tooltip lies over it all. */
+static void draw_all(struct gfx_surface *s, const struct layout *l)
+{
+    if (gfx_rect_empty(l->sidebar))
+        gfx_clear(s, COLOR_CONTENT);
+    draw_sidebar(s, l);
+    draw_toolbar(s, l);
+    draw_list(s, l);
+    draw_status(s, l);
+    draw_drive_tooltip(s, l);
+    menu_draw(s);
+    dialog_draw(s);
+}
+
+void files_picture(struct gfx_surface *s)
+{
+    struct layout l;
+    layout_compute(&l, s->width, s->height);
+    gfx_reset_clip(s);
+    draw_all(s, &l);
+    dirty = 0;
+    dirty_row_count = 0;
+}
+
 void view_flush(void)
 {
     if (ui.window == NULL || !ui.visible)
@@ -1215,15 +1247,7 @@ void view_flush(void)
      * thousand pixels - a millisecond or two). */
     bool tooltip = ui.hover.kind == HIT_PLACE;
     if (dialog_open() || menu_is_open() || tooltip || dirty == DIRTY_ALL) {
-        if (gfx_rect_empty(l.sidebar))
-            gfx_clear(s, COLOR_CONTENT);
-        draw_sidebar(s, &l);
-        draw_toolbar(s, &l);
-        draw_list(s, &l);
-        draw_status(s, &l);
-        draw_drive_tooltip(s, &l);
-        menu_draw(s);
-        dialog_draw(s);
+        draw_all(s, &l);
         dirty = 0;
         dirty_row_count = 0;
         wm_window_present(ui.window, NULL, 0);

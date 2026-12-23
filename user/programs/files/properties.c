@@ -779,6 +779,48 @@ static void count_folder(const char *path, int depth)
     listing_free(&l);
 }
 
+/* --------------------------------------------------------------- scene -- */
+
+/* The window for a made-up notes.txt of alice's (scene.c, the reference
+ * pictures): nothing is read from the disk or the accounts. */
+int properties_scene(struct gfx_surface *out)
+{
+    memset(&p, 0, sizeof p);
+    memset(out, 0, sizeof *out);
+    p.hover = p.pressed = -1;
+    p.focus = C_OK;
+    p.focused = true;
+    ui_init();
+    strlcpy(p.path, "/home/alice/notes.txt", sizeof p.path);
+    strlcpy(p.name, "notes.txt", sizeof p.name);
+    strlcpy(p.location, "/home/alice", sizeof p.location);
+    type_text_for(KIND_TEXT, p.name, p.type, sizeof p.type);
+    p.icon_id = icon_for_kind(KIND_TEXT);
+    p.info.type = FILE_TYPE_FILE;
+    p.info.size = 12697;
+    p.info.uid = 1000;
+    p.info.gid = 1000;
+    p.info.created = 1796379120;        /* 2026-12-04 10:12 */
+    p.info.modified = 1796379300;       /* 2026-12-04 10:15 */
+    p.info.mode = 0644;
+    p.mode = p.saved_mode = 0644;
+    p.have_fs = true;
+    strlcpy(p.fs.type, "ramfs", sizeof p.fs.type);
+    strlcpy(p.owner, "alice", sizeof p.owner);
+    strlcpy(p.group, "users", sizeof p.group);
+    p.can_edit = true;
+    strlcpy(p.note, "You own this, so you may change these.", sizeof p.note);
+    load_big_icon();
+    int32_t height = render(NULL, PROP_W);
+    if (gfx_surface_alloc(out, PROP_W, height) < 0) {
+        memset(out, 0, sizeof *out);
+        return -ENOMEM;
+    }
+    render(out, out->width);
+    draw_controls(out);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 int properties_main(const char *path)

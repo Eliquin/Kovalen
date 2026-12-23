@@ -48,6 +48,7 @@
  * launcher.
  */
 #include "files.h"
+#include "golden.h"
 
 struct explorer ui = {
     .address = LOOK_EDIT_ON(ui.address_text),
@@ -781,12 +782,15 @@ static void install_listing(struct listing *fresh)
     ui.focus = ui.anchor = -1;
     ui.top = 0;
     ui.hover.kind = HIT_NONE;
-    ui.read_only = ui.mode != MODE_FOLDER || folder_write_problem(ui.list.path) != NULL;
+    ui.read_only = ui.mode != MODE_FOLDER ||
+                   (!ui.scene && folder_write_problem(ui.list.path) != NULL);
     if (!ui.address_focused)
         field_set(&ui.address, &ui.address_scroll, ui.mode == MODE_FOLDER ? ui.list.path : "");
     last_load = uptime_ms();
-    watch_remember();
-    files_showing(full.path);
+    if (!ui.scene) {                    /* a made-up folder: nothing to watch */
+        watch_remember();
+        files_showing(full.path);
+    }
     invalidate(DIRTY_ALL);
 }
 
@@ -1137,7 +1141,7 @@ static bool launch_argv(const char *program, const char *const *argv, size_t arg
 {
     char message[DIALOG_TEXT_MAX];
 
-    if (wm_standalone()) {
+    if (files_standalone()) {
         /* The screen is ours: give it to the child until it's done. */
         wm_window_close(ui.window);
         ui.window = NULL;
@@ -1205,7 +1209,7 @@ static void launch(const char *program, const char *argument, const char *target
 static void show_properties(const char *path)
 {
     const char *name = path_is_root(path) ? "/" : path_name(path);
-    if (launch_with("files", "--properties", path, name) && !wm_standalone()) {
+    if (launch_with("files", "--properties", path, name) && !files_standalone()) {
         char message[FILE_NAME_MAX + 48];
         snprintf(message, sizeof message, "Showing the properties of %s.", name);
         set_status(message, false);
@@ -1282,7 +1286,7 @@ static void install_app(void)
     char path[FILE_PATH_MAX];
     if (!primary_path(path))
         return;
-    if (launch_with("settings", "--install-app", path, path_name(path)) && !wm_standalone())
+    if (launch_with("settings", "--install-app", path, path_name(path)) && !files_standalone())
         set_status("Opening the install window.", false);
 }
 
@@ -2754,9 +2758,14 @@ static void sort_by(enum sort_key key, bool flip_if_same)
 
 /* A Terminal window whose shell starts in `folder`. It needs the
  * desktop (standalone, the console is the terminal). */
+bool files_standalone(void)
+{
+    return !ui.scene && wm_standalone();
+}
+
 static bool terminal_possible(const char *folder)
 {
-    return folder[0] == '/' && !wm_standalone();
+    return folder[0] == '/' && !files_standalone();
 }
 
 static void open_terminal(const char *folder)
@@ -2788,7 +2797,7 @@ bool command_enabled(enum command c)
     case CMD_OPEN_PAINT:    return ui.selected == 1 && kind == KIND_IMAGE && !ui.in_trash;
     case CMD_OPEN_MUSIC:    return ui.selected == 1 && kind == KIND_AUDIO && !ui.in_trash;
     case CMD_OPEN_VIDEO:    return ui.selected == 1 && kind == KIND_VIDEO && !ui.in_trash;
-    case CMD_OPEN_WINDOW:   return ui.selected == 1 && kind == KIND_FOLDER && !wm_standalone();
+    case CMD_OPEN_WINDOW:   return ui.selected == 1 && kind == KIND_FOLDER && !files_standalone();
     case CMD_OPEN_LOCATION: return ui.selected == 1 && ui.list.virtual_view;
     case CMD_NEW_FOLDER:
     case CMD_NEW_FILE:      return folder_view && !ui.read_only && !ui.in_trash;
@@ -3423,7 +3432,7 @@ static void open_place_menu(int place, int32_t x, int32_t y)
                                      NULL, 0 };
     if (real) {
         items[n++] = (struct menu_item){ "Open in new window", NULL, ACTION_PLACE_WINDOW,
-                                         !wm_standalone(), false, false, false, NULL, 0 };
+                                         !files_standalone(), false, false, false, NULL, 0 };
         items[n++] = (struct menu_item){ "Open terminal here", NULL, ACTION_PLACE_TERMINAL,
                                          terminal_possible(menu_place), false, false, false,
                                          NULL, 0 };
@@ -3463,7 +3472,7 @@ static void open_card_menu(int card, int32_t x, int32_t y)
     strlcpy(menu_place, v->path, sizeof menu_place);
     struct menu_item items[8] = {
         { "Open", NULL, ACTION_CARD_OPEN, true, true, false, false, NULL, 0 },
-        { "Open in new window", NULL, ACTION_PLACE_WINDOW, !wm_standalone(), false, false,
+        { "Open in new window", NULL, ACTION_PLACE_WINDOW, !files_standalone(), false, false,
           false, NULL, 0 },
         { "Open terminal here", NULL, ACTION_PLACE_TERMINAL, terminal_possible(menu_place),
           false, false, false, NULL, 0 },
@@ -4133,6 +4142,35 @@ static void on_pointer(const struct input_event *e)
         go_history(1);
 }
 
+/* ------------------------------------------------------------- scenes -- */
+
+/* scene.c draws the window from a made-up home (its reference pictures):
+ * these are its only ways into the state above, so a scene goes through
+ * the same code as a real folder - install_listing, the context menu. */
+void files_scene_install(struct listing *fresh)
+{
+    install_listing(fresh);
+}
+
+void files_scene_star(const char *path)
+{
+    if (starred_count < STARRED_MAX)
+        strlcpy(starred[starred_count++], path, sizeof starred[0]);
+}
+
+void files_scene_menu(int32_t x, int32_t y)
+{
+    open_context_menu(x, y);
+}
+
+void files_scene_clear(void)
+{
+    menu_close();
+    listing_free(&ui.list);             /* first: it borrows full's names */
+    listing_free(&full);
+    starred_count = 0;
+}
+
 /* ----------------------------------------------------------- settings -- */
 
 /*
@@ -4371,7 +4409,7 @@ static int run(const char *start, const char *crashed_in)
     listing_free(&full);
     free(clip_paths);
     forget_delete();
-    if (screen_gone && wm_standalone())
+    if (screen_gone && files_standalone())
         printf("files: the screen was taken back (Ctrl+Alt+Backspace)\n");
     return 0;
 }
@@ -4380,6 +4418,10 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return files_selftest();
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "--golden-out") == 0) {
+        golden_set_output(argv[3]);
+        return files_selftest();
+    }
     if (argc == 3 && strcmp(argv[1], "--selftest-crash") == 0)
         return files_selftest_crash(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--selftest-links") == 0)
@@ -4399,7 +4441,9 @@ int main(int argc, char **argv)
         printf("usage: files [FOLDER]        a file explorer (try: files /res)\n"
                "       files --properties PATH  show (and change) what PATH is, its size,\n"
                "                             dates and permissions\n"
-               "       files --selftest      check the copy/move/delete/Trash code in /tmp\n");
+               "       files --selftest [--golden-out DIR]\n"
+               "                             check the copy/move/delete/Trash code in /tmp\n"
+               "                             and the window's pictures\n");
         return 2;
     }
     prefs = settings_open("files");     /* NULL: the built-in defaults */

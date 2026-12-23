@@ -638,6 +638,10 @@ struct explorer {
     bool              read_only;        /* the folder can't be changed     */
     bool              is_root;          /* running as root: may unmount    */
                                         /* fixed disks too                 */
+    /* Drawn headless from a made-up state (scene.c): nothing is asked of
+     * the desktop or the disk, the picture goes to scene_surface. */
+    bool              scene;
+    struct gfx_surface *scene_surface;
 };
 extern struct explorer ui;
 
@@ -689,6 +693,10 @@ void invalidate(unsigned regions);
 void invalidate_row(long index);
 /* Repaint what is dirty and present it. */
 void view_flush(void);
+/* The surface the window is drawn on (the scene's, headless), or NULL. */
+struct gfx_surface *view_surface(void);
+/* The whole window, menu and dialog included, drawn on `s` (scene.c). */
+void files_picture(struct gfx_surface *s);
 /* The listing shown was replaced or filtered: what the view keeps about
  * its items (the Trash's "Original location" texts) is out of date. */
 void view_listing_changed(void);
@@ -707,5 +715,28 @@ void set_status(const char *text, bool error);
 void navigate(const char *path, bool remember);
 /* Is the item at `path` starred? */
 bool is_starred(const char *path);
+/* Full screen, without the desktop (never in a scene). */
+bool files_standalone(void);
+
+/* scene.c's ways in (main.c): show `fresh` as if it had just been read
+ * (taken over), star a path without saving it, open the menu of what is
+ * selected at (x, y), and let go of everything again. */
+void files_scene_install(struct listing *fresh);
+void files_scene_star(const char *path);
+void files_scene_menu(int32_t x, int32_t y);
+void files_scene_clear(void);
+
+/* ============================================================== scene.c */
+
+/* The reference pictures (golden.h): the window in a made-up home. */
+enum files_scene {
+    FILES_SCENE_LIST, FILES_SCENE_ICONS, FILES_SCENE_MENU, FILES_SCENE_COMPUTER,
+    FILES_SCENE_PROPERTIES, FILES_SCENE_COUNT
+};
+/* Draw scene `which` into a fresh `out` (free it with gfx_surface_free).
+ * 0 or -ENOMEM. */
+int  files_scene(int which, struct gfx_surface *out);
+/* The Properties window of a made-up notes.txt (properties.c). */
+int  properties_scene(struct gfx_surface *out);
 
 #endif
