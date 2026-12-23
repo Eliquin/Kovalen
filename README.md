@@ -913,7 +913,7 @@ Read the files in the order the computer runs them:
 | 64 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
-| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes |
+| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c`, `ui.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes; the window as a kui view, the text as one custom element |
 | 68 | `user/programs/files/files.h`, `view.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
@@ -1189,8 +1189,11 @@ Ctrl+H adds Replace (Replace all is one undo step), Ctrl+G goes to a line
 undone a word at a time. Tab and Shift+Tab indent and unindent the
 selected lines, Enter keeps the indentation, Home goes to the first
 non-blank; Ctrl+L selects the line, double- and triple-click a word and a
-line, and dragging past an edge scrolls. View has word wrap (Alt+Z) and
-zoom (Ctrl+Plus / Minus / 0, or Ctrl+wheel); Format shows and changes the
+line, and dragging past an edge scrolls. Format has word wrap (Alt+Z)
+and Font (the size: 12, 14, 16, 20 or 24 points, with a preview; the
+family is JetBrains Mono, since the editor keeps every letter one column
+wide); View has the zoom on top of that size (Ctrl+Plus / Minus / 0, or
+Ctrl+wheel). Format also shows and changes the
 line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
 ones are kept as they are) and the byte order mark. Bytes that are not
 valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
@@ -1202,8 +1205,18 @@ reloaded (or, with unsaved changes, Notepad asks); a deleted one is
 noticed. While there are unsaved changes, Notepad keeps a copy in
 `/config/notepad-recovery` every few seconds of quiet; if it crashes or
 the machine goes off, the next Notepad offers to restore the text. The
-status bar shows the line and column, the size, the line ending,
-encoding and zoom.
+status bar (View > Status bar hides it) shows the line and column, the
+size, the line ending, encoding and zoom. A right click (or Shift+F10, or
+the menu key) opens Undo, Cut, Copy, Paste, Delete, Select all and Find;
+F5 types the time and date. Notepad is made with the toolkit (kui), so
+every menu item, button and field is named for screen readers and
+agents: an agent can read the text on screen, find, go to a line,
+change the text only with Replace and Replace all (each one Ctrl+Z step,
+and the status line says so) and change the view (word wrap, zoom, the
+status bar); New, Open, Save, Reload, Exit, the clipboard, Undo and
+Redo, Delete, Indent, Time/date, line endings and the "save the
+changes?" questions are the person's alone. `notepad --json` prints the settings, the recent files and any
+unsaved texts left behind, without opening a window.
 
 **Kondensar - archives.** `kondensar` opens, tests, unpacks and makes
 archives, at the console and in the rescue console (from the kernel

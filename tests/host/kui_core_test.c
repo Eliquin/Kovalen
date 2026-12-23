@@ -4408,6 +4408,190 @@ static void test_search_needs(void)
     kui_destroy(ui);
 }
 
+/* 1.1 (TK7, Notepad): the program puts a field's selection; a tracked
+ * element's wheel says its own modifiers and a sideways wheel; Left and
+ * Right in a menu of the menu bar open the next menu. */
+static const char *np_field_text = "hello w\xC3\xB6rld";
+static int np_open;                     /* the menu down: title 0..2, -1 none */
+
+static void np_frame(kui_ui *ui)
+{
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("w"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_menubar(ui, KUI_KEY("bar")) {
+            kui_menu_title(ui, "&File", KUI_KEY_N("t", 0), .msg = 11, .checked = np_open == 0);
+            kui_menu_title(ui, "&Edit", KUI_KEY_N("t", 1), .msg = 11, .checked = np_open == 1);
+            kui_menu_title(ui, "&View", KUI_KEY_N("t", 2), .msg = 11, .checked = np_open == 2);
+        }
+        kui_field(ui, np_field_text, KUI_KEY("f"), .msg = 12, .width = KUI_FIXED(200));
+        kui_button(ui, "Go", KUI_KEY("b"), .msg = 13);
+        kui_custom(ui, KUI_KEY("ed"), .msg = 14, .flags = KUI_TRACK | KUI_SIDEWAYS_WHEEL,
+                   .width = KUI_GROW, .height = KUI_GROW);
+        kui_custom(ui, KUI_KEY("old"), .msg = 17, .flags = KUI_TRACK, .width = KUI_GROW,
+                   .height = KUI_FIXED(40));
+        kui_scroll(ui, KUI_KEY("s"), .width = KUI_GROW, .height = KUI_FIXED(40))
+            for (int i = 0; i < 10; i++)
+                kui_textf(ui, KUI_P(.key = kui_key_n("r", (uint64_t)i)), "row %d", i);
+    }
+    if (np_open >= 0) {
+        kui_id title = kui_child_id(kui_child_id(kui_child_id(root_id(), kui_key("w")),
+                                                 kui_key("bar")),
+                                    kui_key_n("t", (uint64_t)np_open));
+        kui_menu(ui, .key = kui_key_n("menu", (uint64_t)np_open), .anchor = title, .msg = 15) {
+            kui_menu_item(ui, "One", KUI_KEY("one"), .msg = 16);
+            kui_menu_item(ui, "Two", KUI_KEY("two"), .msg = 16);
+        }
+    }
+    kui_end(ui);
+}
+
+static void test_notepad_needs(void)
+{
+    kui_ui *ui = NULL;
+    struct kui_config config = { .size = sizeof config };
+    CHECK(kui_create(&config, &ui) == 0, "notepad needs: kui_create");
+    np_open = -1;
+    np_frame(ui);
+    np_frame(ui);
+    kui_id w = kui_child_id(root_id(), kui_key("w"));
+    kui_id f = kui_child_id(w, kui_key("f"));
+    struct kui_msg m;
+
+    /* kui_text_select: typing replaces what the program selected */
+    CHECK(kui_text_select(ui, kui_child_id(w, kui_key("nothing")), 0, 1) == -ENOENT,
+          "select: no such element");
+    CHECK(kui_text_select(ui, kui_child_id(w, kui_key("b")), 0, 1) == -ENOSYS,
+          "select: a button has no text");
+    CHECK(kui_act(ui, f, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0) == 0, "focus the field");
+    CHECK(kui_text_select(ui, f, 0, 5) == 0, "select its first word");
+    CHECK(kui_focused(ui) == f, "the keys stay in the field");
+    type(ui, "J");
+    CHECK(text_msg(ui, f, "J w\xC3\xB6rld", KUI_EDIT_CHANGED), "typing replaced the selection");
+    np_field_text = "J w\xC3\xB6rld";
+    np_frame(ui);
+    CHECK(kui_text_select(ui, f, 4, 4) == 0, "a caret in the middle of a letter");
+    type(ui, "X");
+    CHECK(text_msg(ui, f, "J wX\xC3\xB6rld", KUI_EDIT_CHANGED), "...goes back to its start");
+    np_field_text = "J wX\xC3\xB6rld";
+    np_frame(ui);
+    CHECK(kui_text_select(ui, f, 0, SIZE_MAX) == 0, "everything (SIZE_MAX: the end)");
+    type(ui, "z");
+    CHECK(text_msg(ui, f, "z", KUI_EDIT_CHANGED), "...all replaced");
+    np_field_text = "z";
+    np_frame(ui);
+
+    /* the wheel over a tracked element: its own modifiers, and sideways */
+    struct gfx_rect ed;
+    CHECK(kui_rect_of(ui, kui_child_id(w, kui_key("ed")), &ed), "the custom element is there");
+    int32_t x = ed.x + ed.w / 2, y = ed.y + ed.h / 2;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = x, .y = y,
+                           .time_ms = 100 };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.button = 1;
+    e.modifiers = KUI_MOD_SHIFT;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_WHEEL, .x = x, .y = y, .delta = -2,
+                            .modifiers = KUI_MOD_CTRL, .time_ms = 200 };
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "the wheel is the element's");
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_WHEEL && m.value == -2 && m.last == 0 &&
+          m.modifiers == KUI_MOD_CTRL, "with the wheel's Ctrl, not the press's Shift (%u)",
+          m.modifiers);
+    e.button = KUI_WHEEL_SIDEWAYS;
+    e.delta = 3;
+    e.modifiers = 0;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "a sideways wheel too");
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_WHEEL && m.value == 3 &&
+          m.last == KUI_WHEEL_SIDEWAYS && m.modifiers == 0, "...said as sideways");
+    /* a 1.0 tracked element (no KUI_SIDEWAYS_WHEEL): a sideways wheel
+     * never reaches it, an up-and-down one does */
+    struct gfx_rect old_r;
+    CHECK(kui_rect_of(ui, kui_child_id(w, kui_key("old")), &old_r), "the 1.0 element is there");
+    e.x = old_r.x + 4;
+    e.y = old_r.y + 4;
+    CHECK(!(kui_event(ui, &e) & KUI_HANDLED), "a sideways wheel passes a 1.0 element by");
+    CHECK(!kui_message(ui, &m), "...without a message");
+    e.button = 0;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "the plain wheel is its own");
+    CHECK(kui_message(ui, &m) && m.msg == 17 && m.what == KUI_WHAT_WHEEL && m.last == 0,
+          "...said as up and down");
+    e.button = KUI_WHEEL_SIDEWAYS;
+    struct gfx_rect sc;
+    CHECK(kui_rect_of(ui, kui_child_id(w, kui_key("s")), &sc), "the scroll area is there");
+    e.x = sc.x + 4;
+    e.y = sc.y + 4;
+    CHECK(!(kui_event(ui, &e) & KUI_HANDLED), "a sideways wheel leaves kui's own scroll area");
+    e.button = 0;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "the plain wheel scrolls it");
+    e.button = 1;                       /* (1.0 programs: any button number) */
+    e.delta = -3;
+    CHECK(kui_event(ui, &e) & KUI_HANDLED, "a wheel with .button 1 is still up and down");
+    while (kui_message(ui, &m))
+        ;
+
+    /* Right and Left in a menu bar's menu: the next title is pressed */
+    np_open = 1;
+    np_frame(ui);
+    np_frame(ui);
+    kui_id one = kui_child_id(kui_child_id(root_id(), kui_key_n("menu", 1)), kui_key("one"));
+    CHECK(kui_focused(ui) == one, "the menu took the keys");
+    CHECK(key(ui, KUI_KEY_RIGHT, 0) & KUI_HANDLED, "Right in the menu");
+    kui_id bar = kui_child_id(w, kui_key("bar"));
+    CHECK(kui_message(ui, &m) && m.msg == 11 && m.element == kui_child_id(bar, kui_key_n("t", 2))
+          && m.value == 1, "...presses View to open it (%u %lld)", m.msg, (long long)m.value);
+    CHECK(kui_focused(ui) == one, "the keys stay in the menu");
+    np_open = 2;                        /* the program opens View's menu */
+    np_frame(ui);
+    np_frame(ui);
+    kui_id f2 = kui_child_id(kui_child_id(root_id(), kui_key_n("menu", 2)), kui_key("one"));
+    CHECK(kui_focused(ui) == f2, "View's menu took the keys");
+    CHECK(key(ui, KUI_KEY_LEFT, 0) & KUI_HANDLED, "Left in the menu");
+    CHECK(kui_message(ui, &m) && m.msg == 11 && m.element == kui_child_id(bar, kui_key_n("t", 1)),
+          "...presses Edit");
+    np_open = -1;                       /* closed: the keys back where they were */
+    np_frame(ui);
+    np_frame(ui);
+    CHECK(kui_focused(ui) == f, "back in the field (not on a title)");
+    np_open = 0;
+    np_frame(ui);
+    np_frame(ui);
+    CHECK(key(ui, KUI_KEY_LEFT, 0) & KUI_HANDLED, "Left in the first menu");
+    CHECK(!kui_message(ui, &m) || m.msg != 11, "...goes nowhere (no title before File)");
+    np_open = -1;
+    np_field_text = "hello w\xC3\xB6rld";
+    kui_destroy(ui);
+
+    /* a dialog's field, new: the program selects its text all, typing
+     * replaces it (Notepad's Go to line) */
+    CHECK(kui_create(&config, &ui) == 0, "notepad needs: kui_create 2");
+    for (int round = 0; round < 3; round++) {
+        kui_begin(ui, 400, 300);
+        kui_column(ui, KUI_KEY("w"), .width = KUI_GROW, .height = KUI_GROW)
+            kui_button(ui, "Go", KUI_KEY("b"), .msg = 13);
+        kui_dialog_open(ui, KUI_P(.key = kui_key("d"), .msg = 20, .width = KUI_FIXED(300),
+                                  .height = KUI_FIXED(200)), "Go to line");
+        kui_field(ui, round == 2 ? "5" : "3", KUI_KEY("f"), .msg = 21, .width = KUI_GROW);
+        kui_button(ui, "OK", KUI_KEY("ok"), .msg = 22);
+        kui_close(ui);
+        kui_end(ui);
+        if (round == 0) {
+            kui_id df = kui_child_id(kui_child_id(root_id(), kui_key("d")), kui_key("f"));
+            CHECK(kui_act(ui, df, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0) == 0, "focus it");
+            CHECK(kui_text_select(ui, df, 0, SIZE_MAX) == 0, "select it all");
+        }
+        if (round == 1) {
+            kui_id df = kui_child_id(kui_child_id(root_id(), kui_key("d")), kui_key("f"));
+            type(ui, "5");
+            CHECK(text_msg(ui, df, "5", KUI_EDIT_CHANGED), "the dialog's field: replaced");
+        }
+    }
+    kui_destroy(ui);
+}
+
 /* 1.1: several windows (Search's settings) - one state, one update, each
  * window its own elements and view; messages say which window; undo is
  * the app's; a closed window's memory goes outside any update. */
@@ -5210,6 +5394,7 @@ int main(int argc, char **argv)
     test_window_asks();
     test_several_windows();
     test_search_needs();
+    test_notepad_needs();
     test_line_clip();
     test_layout();
     test_ids();

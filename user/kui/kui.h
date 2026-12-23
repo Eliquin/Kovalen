@@ -450,8 +450,17 @@ enum kui_button_style {
                                            PgDn, Home, End and Enter, and the
                                            pointer, still work the list.
                                            Music's song table */
+/* (bit 11 is Files' 1.1 flag, on its own branch) */
+#define KUI_SIDEWAYS_WHEEL (1u << 12)   /* 1.1 (TK7): a KUI_TRACK element that
+                                           also hears a sideways wheel
+                                           (KUI_WHAT_WHEEL, .last
+                                           KUI_WHEEL_SIDEWAYS). Without it a
+                                           sideways wheel never reaches the
+                                           element (1.0 programs don't read
+                                           .last). Notepad's text */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x7FFu       /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x17FFu      /* 1.1: every flag kui knows (bit 11:
+                                        Files' branch, merged later)       */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1112,7 +1121,9 @@ struct kui_event {
     uint32_t size;                      /* sizeof(struct kui_event)           */
     uint32_t kind;                      /* enum kui_event_kind                */
     int32_t  x, y;                      /* pixels, in the window              */
-    int32_t  delta;                     /* KUI_EV_WHEEL                       */
+    int32_t  delta;                     /* KUI_EV_WHEEL: lines, + down (1.1:
+                                           with .button KUI_WHEEL_SIDEWAYS,
+                                           + right)                          */
     const char *text;                   /* KUI_EV_TEXT: UTF-8, text_len bytes */
     uint32_t text_len;
     uint32_t button;
@@ -1190,7 +1201,10 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
                                            when it didn't move), 0 elsewhere
                                            or when the window lost the keys  */
 #define KUI_WHAT_WHEEL    17            /* the wheel over it: .value lines (+
-                                           down)                              */
+                                           down); 1.1: .last KUI_WHEEL_SIDEWAYS
+                                           for a sideways wheel (+ right), and
+                                           .modifiers the wheel's own (Ctrl:
+                                           zoom, Shift: sideways)            */
 /* TK4c: the person asked for a menu of what this is about (a right-click,
  * the Menu key, Shift+F10). Sent by a list's item (the list's message,
  * .value the item's index), a share (its bar's, .value its place) and a
@@ -1446,6 +1460,20 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out);
 int kui_reveal(kui_ui *ui, kui_id id);
 /* The element with the keyboard, or 0. */
 kui_id kui_focused(const kui_ui *ui);
+/* 1.1 (TK7): put the selection of text control `id` of the last frame
+ * (a field, a text area, a password or spin box): from byte `anchor` to
+ * `caret`, clamped to its text and to the starts of letters (SIZE_MAX:
+ * its end), so the program can select what a find bar or a prompt shows
+ * and typing replaces it. The keyboard stays where it was. 0, -ENOENT
+ * (not in the last frame), -ENOSYS (not a text control), -ENOMEM. */
+int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
+/* 1.1 (TK7): a sideways wheel (kui_event .button with KUI_EV_WHEEL, and
+ * KUI_WHAT_WHEEL's .last): .delta lines, + right. kui's own boxes scroll
+ * up and down only and leave it; a KUI_TRACK element gets it only with
+ * KUI_SIDEWAYS_WHEEL. Not a mouse
+ * button's number: in 1.0 a wheel's .button meant nothing, and programs
+ * that put 1 there (a left button) keep an up-and-down wheel. */
+#define KUI_WHEEL_SIDEWAYS 0x100u
 /* Elements in the last frame. */
 uint32_t kui_element_count(const kui_ui *ui);
 /* The frame's size in points (TK4): for a view whose layout depends on

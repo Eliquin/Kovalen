@@ -862,6 +862,35 @@ int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum k
     return 0;
 }
 
+/* 1.1 (TK7): the program puts a text control's selection (kui.h). */
+int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret)
+{
+    if (ui == NULL)
+        return -EINVAL;
+    int32_t c = kui__node_of(ui, id);
+    if (c == KUI_NONE || ui->building)
+        return -ENOENT;
+    const struct kui_node *n = &ui->nodes[c];
+    if (n->kind != KUI_FIELD && n->kind != KUI_TEXTAREA && n->kind != KUI_PASSWORD &&
+        n->kind != KUI_SPINBOX)
+        return -ENOSYS;
+    struct kui_edit *e = kui__edit_of(ui, c);
+    if (e == NULL)
+        return -ENOMEM;
+    /* clamped to the text, and back to the start of a letter */
+    uint32_t a = anchor < e->len ? (uint32_t)anchor : e->len;
+    uint32_t k = caret < e->len ? (uint32_t)caret : e->len;
+    while (a > 0 && a < e->len && ((uint8_t)e->text[a] & 0xC0) == 0x80)
+        a--;
+    while (k > 0 && k < e->len && ((uint8_t)e->text[k] & 0xC0) == 0x80)
+        k--;
+    e->anchor = a;
+    e->caret = k;
+    e->goal_x = -1;
+    kui__changed(ui);                       /* the box shows it now */
+    return 0;
+}
+
 /* ------------------------------------------------------------ drawing -- */
 
 uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part)

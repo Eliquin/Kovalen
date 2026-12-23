@@ -10,18 +10,20 @@
  * its column count times the cell width. A tab spans to the next multiple
  * of the tab width.
  *
- *     +------------------------------------------+
- *     | menu bar                                  |
- *     +------------------------------------------+
- *     | find bar (when open)                      |
+ * The editor is one kui custom element (ui.c); kui places it under the
+ * menu bar and the find bar and above the status bar, and this file works
+ * in its own pixels, (0,0) its top left:
+ *
  *     +--------------------------------------+---+
  *     | text  (top_line, scroll_x)           | v |
  *     |                                      | b |
  *     +--------------------------------------+---+
- *     | horizontal scrollbar                 |   |  <- corner
+ *     | horizontal scroll bar                |   |  <- corner
  *     +--------------------------------------+---+
- *     | status bar                               |
- *     +------------------------------------------+
+ *
+ * The scroll bars sit in a 12-point gutter of the text's own paper: kui's
+ * thin bars (DEFAULT_LOOK batch 2 B), drawn here because the element is
+ * Notepad's. Points are scaled to pixels with the window (np_px).
  *
  * ROWS
  * Without word wrap a screen row is a line. With word wrap a line takes
@@ -34,10 +36,11 @@
  *
  * DAMAGE
  * Nothing is painted directly in response to input. Code that changes
- * something calls view_damage*() with the area that must change; the main
- * loop then repaints exactly those rectangles (in z-order: text, bars,
- * menus, dialog) and presents only them. Typing a letter repaints one
- * row and the status bar - a few thousand pixels, not the whole window.
+ * something calls view_damage*() with the area that must change; ui.c
+ * hands those rectangles to kui as the element's changed parts, and kui
+ * asks the painter for exactly them. Typing a letter repaints one row
+ * (and kui the status bar's changed texts) - a few thousand pixels, not
+ * the whole window.
  *
  * COST
  * Painting looks only at the characters on the screen: a long line is
@@ -46,6 +49,10 @@
  * fast as a short one.
  */
 #include "notepad.h"
+
+/* The layout's points in pixels at the window's scale. */
+#define PAD_X    np_px(TEXT_PAD_X)
+#define GUTTER   np_px(SCROLLBAR_SIZE)
 
 /* --------------------------------------------------------------- layout -- */
 
@@ -57,7 +64,7 @@ static int32_t line_height(void)
 /* Pixels needed to show the widest line, plus room for the caret after it. */
 static int64_t content_width(const struct document *doc)
 {
-    return TEXT_PAD_X + ((int64_t)doc->widest + 2) * fonts.cell;
+    return PAD_X + ((int64_t)doc->widest + 2) * fonts.cell;
 }
 
 /* One row on the screen. */
@@ -124,7 +131,7 @@ static bool all_visible(const struct view *v, const struct document *doc)
 /* Columns per row with word wrap for a text area this wide. */
 static int32_t wrap_columns(int32_t text_w)
 {
-    int32_t c = (text_w - TEXT_PAD_X - fonts.cell) / fonts.cell;
+    int32_t c = (text_w - PAD_X - fonts.cell) / fonts.cell;
     return c > 8 ? c : 8;
 }
 
@@ -138,13 +145,7 @@ static size_t last_row_of(const struct view *v, const struct document *doc, size
 void view_layout(struct view *v, const struct document *doc)
 {
     int32_t w = v->width, h = v->height;
-    v->menu_bar = gfx_rect_make(0, 0, w, MENU_BAR_H);
-    v->find = gfx_rect_make(0, MENU_BAR_H, w, v->find_h);
-    v->status = gfx_rect_make(0, h - STATUS_H, w, STATUS_H);
-    int32_t top = MENU_BAR_H + v->find_h, bottom = h - STATUS_H;
-    if (bottom < top)
-        bottom = top;
-    int32_t area_h = bottom - top;
+    int32_t top = 0, area_h = h > 0 ? h : 0;
     int64_t lines = (int64_t)tb_lines(&doc->text);
     if (v->top_line >= (size_t)lines) {
         v->top_line = (size_t)lines - 1;
@@ -160,10 +161,10 @@ void view_layout(struct view *v, const struct document *doc)
         /* (all_visible looks at rows only from the very top, without the
          * row cache: trying a width here doesn't throw the cache away.) */
         for (int pass = 0; pass < 2; pass++) {
-            v->wrap_width = wrap_columns(w - (need_v ? SCROLLBAR_SIZE : 0));
-            need_v = !all_visible(v, doc) && w > 2 * SCROLLBAR_SIZE;
+            v->wrap_width = wrap_columns(w - (need_v ? GUTTER : 0));
+            need_v = !all_visible(v, doc) && w > 2 * GUTTER;
         }
-        v->wrap_width = wrap_columns(w - (need_v ? SCROLLBAR_SIZE : 0));
+        v->wrap_width = wrap_columns(w - (need_v ? GUTTER : 0));
         /* The top row may be gone (the text changed, or the width did). */
         if (v->top_row > 0 && doc_wrap_row_start(doc, v->top_line, v->top_row,
                                                  v->wrap_width) == SIZE_MAX)
@@ -173,15 +174,15 @@ void view_layout(struct view *v, const struct document *doc)
          * direction, so decide twice: showing the vertical bar can make
          * the lines too wide, and the horizontal bar too few rows fit. */
         for (int pass = 0; pass < 2; pass++) {
-            int32_t text_w = w - (need_v ? SCROLLBAR_SIZE : 0);
-            int32_t text_h = area_h - (need_h ? SCROLLBAR_SIZE : 0);
-            need_h = content_width(doc) > text_w && area_h > 2 * SCROLLBAR_SIZE;
-            need_v = lines > text_h / line_height() && w > 2 * SCROLLBAR_SIZE;
+            int32_t text_w = w - (need_v ? GUTTER : 0);
+            int32_t text_h = area_h - (need_h ? GUTTER : 0);
+            need_h = content_width(doc) > text_w && area_h > 2 * GUTTER;
+            need_v = lines > text_h / line_height() && w > 2 * GUTTER;
         }
         v->top_row = 0;
     }
-    int32_t text_w = w - (need_v ? SCROLLBAR_SIZE : 0);
-    int32_t text_h = area_h - (need_h ? SCROLLBAR_SIZE : 0);
+    int32_t text_w = w - (need_v ? GUTTER : 0);
+    int32_t text_h = area_h - (need_h ? GUTTER : 0);
     if (text_w < 0) text_w = 0;
     if (text_h < 0) text_h = 0;
     v->text = gfx_rect_make(0, top, text_w, text_h);
@@ -190,17 +191,17 @@ void view_layout(struct view *v, const struct document *doc)
         v->rows = 1;
 
     v->vbar.vertical = true;
-    v->vbar.rect = need_v ? gfx_rect_make(text_w, top, SCROLLBAR_SIZE, text_h)
+    v->vbar.rect = need_v ? gfx_rect_make(text_w, top, GUTTER, text_h)
                           : gfx_rect_make(0, 0, 0, 0);
     v->vbar.total = v->wrap ? lines + v->rows - 1 : lines;
     v->vbar.visible = v->rows;
     v->hbar.vertical = false;
-    v->hbar.rect = need_h ? gfx_rect_make(0, top + text_h, text_w, SCROLLBAR_SIZE)
+    v->hbar.rect = need_h ? gfx_rect_make(0, top + text_h, text_w, GUTTER)
                           : gfx_rect_make(0, 0, 0, 0);
     v->hbar.total = content_width(doc);
     v->hbar.visible = text_w;
-    v->corner = need_v && need_h ? gfx_rect_make(text_w, top + text_h, SCROLLBAR_SIZE,
-                                                 SCROLLBAR_SIZE)
+    v->corner = need_v && need_h ? gfx_rect_make(text_w, top + text_h, GUTTER,
+                                                 GUTTER)
                                  : gfx_rect_make(0, 0, 0, 0);
 
     /* Keep the scroll position valid for the new size. */
@@ -420,11 +421,11 @@ bool view_reveal_caret(struct view *v, const struct document *doc)
     /* Horizontally: when the caret leaves the view, jump by a quarter of
      * the width, so typing at the edge doesn't scroll on every key. */
     int64_t x = v->scroll_x;
-    int64_t caret_x = TEXT_PAD_X + (int64_t)doc_column(doc, doc->caret) * fonts.cell;
+    int64_t caret_x = PAD_X + (int64_t)doc_column(doc, doc->caret) * fonts.cell;
     int64_t width = v->text.w;
     int64_t jump = width / 4 / fonts.cell * fonts.cell;
-    if (caret_x - TEXT_PAD_X < x)
-        x = caret_x - TEXT_PAD_X - jump;
+    if (caret_x - PAD_X < x)
+        x = caret_x - PAD_X - jump;
     else if (caret_x + fonts.cell > x + width)
         x = caret_x + fonts.cell - width + jump;
     if (x < 0)
@@ -502,7 +503,7 @@ size_t view_pos_at(const struct view *v, const struct document *doc, int32_t x, 
 {
     int64_t dy = (int64_t)y - v->text.y;
     int64_t row = dy >= 0 ? dy / line_height() : -((-dy + line_height() - 1) / line_height());
-    int64_t px = (int64_t)x - v->text.x - TEXT_PAD_X + v->scroll_x;
+    int64_t px = (int64_t)x - v->text.x - PAD_X + v->scroll_x;
     int64_t column = px <= 0 ? 0 : (px + fonts.cell / 2) / fonts.cell;
     if (!v->wrap) {
         int64_t line = (int64_t)v->top_line + row;
@@ -605,9 +606,9 @@ static void paint_row(struct view *v, const struct document *doc, const struct v
     const struct text_buffer *tb = &doc->text;
     int32_t h = line_height();
     size_t sel_a = doc_sel_start(doc), sel_b = doc_sel_end(doc);
-    uint32_t sel_color = v->focused ? COLOR_SELECTION : COLOR_SELECTION_DIM;
+    uint32_t sel_color = v->focused || v->searching ? v->selection : v->selection_away;
     int32_t text_y = y + (h - fonts.text->line_height) / 2;     /* the letters, centred */
-    int64_t x0 = (int64_t)v->text.x + TEXT_PAD_X - v->scroll_x;
+    int64_t x0 = (int64_t)v->text.x + PAD_X - v->scroll_x;
     int64_t right = (int64_t)clip.x + clip.w;
     int64_t caret_x = -1;
     size_t tab = doc->tab_width;
@@ -616,7 +617,7 @@ static void paint_row(struct view *v, const struct document *doc, const struct v
      * line scrolled sideways: the column cache finds it at once). */
     size_t pos = r->start, col = 0;
     if (!v->wrap && v->scroll_x > fonts.cell * 2) {
-        size_t first = (size_t)((v->scroll_x - TEXT_PAD_X) / fonts.cell);
+        size_t first = (size_t)((v->scroll_x - PAD_X) / fonts.cell);
         first = first > tab ? first - tab : 0;
         pos = doc_pos_at_column(doc, r->line, first, false);
         col = doc_column(doc, pos);
@@ -640,15 +641,15 @@ static void paint_row(struct view *v, const struct document *doc, const struct v
                 gfx_fill_rect(s, gfx_rect_make(xi, y, (int32_t)width * fonts.cell, h), sel_color);
             else if (match_count > 0 && in_match(pos))
                 gfx_fill_rect(s, gfx_rect_make(xi, y, (int32_t)width * fonts.cell, h),
-                              COLOR_MATCH);
+                              v->match);
             if (c == '\t' || c == ' ') {
                 /* blank */
             } else if (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0)) {
-                draw_control(s, xi, y, selected ? COLOR_TEXT : COLOR_CONTROL_CHAR);
+                draw_control(s, xi, y, selected ? v->ink : v->control);
             } else {
                 char bytes[4];
                 size_t n = gfx_utf8_encode(c, bytes);
-                gfx_draw_text_n(s, fonts.text, xi, text_y, bytes, n, COLOR_TEXT);
+                gfx_draw_text_n(s, fonts.text, xi, text_y, bytes, n, v->ink);
             }
         }
         col += width;
@@ -665,12 +666,14 @@ static void paint_row(struct view *v, const struct document *doc, const struct v
         gfx_fill_rect(s, gfx_rect_make((int32_t)end_x, y, fonts.cell / 2 + 1, h), sel_color);
     /* A wrapped row: a faint mark at the right that the line goes on. */
     if (v->wrap && !r->last && pos >= r->end)
-        gfx_fill_rect(s, gfx_rect_make(v->text.x + v->text.w - 4, y + h / 2 - 1, 3, 2),
-                      COLOR_WRAP_MARK);
+        gfx_fill_rect(s, gfx_rect_make(v->text.x + v->text.w - np_px(4), y + h / 2 - 1, np_px(3),
+                                       np_px(2)),
+                      v->wrap_mark);
     /* The caret: a 2-pixel bar (1 pixel is easy to lose on a big screen),
      * as tall as the letters with a little to spare. */
+    int32_t caret_w = np_px(2) > 2 ? np_px(2) : 2;
     if (v->focused && caret_x >= 0 && caret_x < right)
-        gfx_fill_rect(s, gfx_rect_make((int32_t)caret_x, y + 1, 2, h - 2), COLOR_TEXT);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)caret_x, y + 1, caret_w, h - 2), v->ink);
 }
 
 void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect clip)
@@ -681,7 +684,7 @@ void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect
         return;
     struct gfx_rect saved = s->clip;
     gfx_set_clip(s, clip);
-    gfx_fill_rect(s, clip, COLOR_PAPER);
+    gfx_fill_rect(s, clip, v->paper);
     int32_t h = line_height();
     int32_t first_row = (clip.y - v->text.y) / h;
     int32_t last_row = (clip.y + clip.h - 1 - v->text.y) / h;
@@ -696,15 +699,165 @@ void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect
     s->clip = saved;
 }
 
+/* ---------------------------------------------------------- scroll bars -- */
+
+/* The track: the bar less 2 points at each end. */
+static void track(const struct scrollbar *sb, int32_t *start, int32_t *length)
+{
+    int32_t inset = np_px(2);
+    *start = (sb->vertical ? sb->rect.y : sb->rect.x) + inset;
+    *length = (sb->vertical ? sb->rect.h : sb->rect.w) - 2 * inset;
+}
+
+struct gfx_rect scrollbar_thumb(const struct scrollbar *sb)
+{
+    int32_t start, length;
+    track(sb, &start, &length);
+    if (gfx_rect_empty(sb->rect) || sb->total <= sb->visible || length < 8)
+        return gfx_rect_make(0, 0, 0, 0);   /* nothing to scroll: no thumb */
+    int64_t thumb = (int64_t)length * sb->visible / sb->total;
+    if (thumb < np_px(24))
+        thumb = np_px(24);                  /* always big enough to grab */
+    if (thumb > length)
+        thumb = length;
+    int64_t range = sb->total - sb->visible;
+    int64_t position = sb->position < 0 ? 0 : sb->position > range ? range : sb->position;
+    int32_t at = start + (int32_t)((length - thumb) * position / range);
+    /* The thumb's box is the gutter's whole width (easy to hit); what is
+     * DRAWN in it is the thin pill. */
+    if (sb->vertical)
+        return gfx_rect_make(sb->rect.x, at, sb->rect.w, (int32_t)thumb);
+    return gfx_rect_make(at, sb->rect.y, (int32_t)thumb, sb->rect.h);
+}
+
+enum scroll_part scrollbar_hit(const struct scrollbar *sb, int32_t x, int32_t y)
+{
+    if (gfx_rect_empty(sb->rect) || !gfx_rect_contains(sb->rect, x, y))
+        return SCROLL_NONE;
+    struct gfx_rect thumb = scrollbar_thumb(sb);
+    if (gfx_rect_empty(thumb))
+        return SCROLL_NONE;
+    int32_t at = sb->vertical ? y : x;
+    int32_t t0 = sb->vertical ? thumb.y : thumb.x;
+    int32_t t1 = t0 + (sb->vertical ? thumb.h : thumb.w);
+    return at < t0 ? SCROLL_PAGE_BACK : at >= t1 ? SCROLL_PAGE_FORWARD : SCROLL_THUMB;
+}
+
+int64_t scrollbar_position_at(const struct scrollbar *sb, int32_t at)
+{
+    int32_t start, length;
+    track(sb, &start, &length);
+    struct gfx_rect thumb = scrollbar_thumb(sb);
+    int32_t thumb_length = sb->vertical ? thumb.h : thumb.w;
+    int64_t range = sb->total - sb->visible;
+    if (range <= 0 || length <= thumb_length)
+        return 0;
+    int64_t p = (int64_t)(at - start) * range / (length - thumb_length);
+    return p < 0 ? 0 : p > range ? range : p;
+}
+
+/* One bar in kui's look (paint.c's scroll_bar; DEFAULT_LOOK batch 2 B):
+ * a thumb 4 points thin with round ends along the far edge, 6 points and
+ * a faint track while the pointer is on the bar, brighter held. */
+static void draw_scrollbar(struct gfx_surface *s, const struct view *v,
+                           const struct scrollbar *sb)
+{
+    struct gfx_rect r = sb->rect;
+    if (gfx_rect_empty(r) || gfx_rect_empty(gfx_rect_intersect(r, s->clip)))
+        return;
+    gfx_fill_rect(s, r, v->paper);
+    bool near = sb->hot != SCROLL_NONE || sb->pressed;
+    int32_t inset = np_px(2), thick = np_px(near ? 6 : 4);
+    if (thick < 2)
+        thick = 2;
+    if (near) {
+        struct gfx_rect t = sb->vertical
+            ? gfx_rect_make(r.x + r.w - inset - thick, r.y + inset, thick, r.h - 2 * inset)
+            : gfx_rect_make(r.x + inset, r.y + r.h - inset - thick, r.w - 2 * inset, thick);
+        gfx_fill_round_rect(s, t, thick / 2, v->scroll_track);
+    }
+    struct gfx_rect thumb = scrollbar_thumb(sb);
+    if (gfx_rect_empty(thumb))
+        return;
+    struct gfx_rect pill = sb->vertical
+        ? gfx_rect_make(r.x + r.w - inset - thick, thumb.y, thick, thumb.h)
+        : gfx_rect_make(thumb.x, r.y + r.h - inset - thick, thumb.w, thick);
+    uint32_t color = sb->hot == SCROLL_THUMB && sb->pressed ? v->scroll_drag
+                   : near ? v->scroll_near : v->scroll_thumb;
+    gfx_fill_round_rect(s, pill, thick / 2, color);
+}
+
 void view_paint_scrollbars(struct view *v)
 {
-    /* The slim bars have no track of their own: they sit on the paper. */
-    struct look_scrollbar *bars[2] = { &v->vbar, &v->hbar };
-    for (int i = 0; i < 2; i++)
-        if (!gfx_rect_empty(bars[i]->rect)) {
-            gfx_fill_rect(v->surface, bars[i]->rect, COLOR_PAPER);
-            look_scrollbar_draw(v->surface, bars[i]);
-        }
+    draw_scrollbar(v->surface, v, &v->vbar);
+    draw_scrollbar(v->surface, v, &v->hbar);
     if (!gfx_rect_empty(v->corner))
-        gfx_fill_rect(v->surface, v->corner, COLOR_PAPER);
+        gfx_fill_rect(v->surface, v->corner, v->paper);
+}
+
+/* ------------------------------------------------------------- the theme -- */
+
+void view_set_colors(struct view *v, const struct kui_theme *theme)
+{
+    uint32_t paper = kui_theme_color(theme, KUI_C_EDITOR);
+    uint32_t text = kui_theme_color(theme, KUI_C_TEXT);
+    /* The text a touch softer than the theme's pure text colour (on the
+     * dark editor ground #E8E8E8, as Notepad always had), control
+     * characters and the wrap mark fainter still: mixed from the two, so
+     * a light theme gets the same steps the other way round. */
+    uint32_t colors[] = {
+        paper,
+        gfx_mix(paper, text, 0xE6),
+        gfx_mix(paper, text, 0x5D),
+        kui_theme_color(theme, KUI_C_TEXT_SELECTION),
+        kui_theme_color(theme, KUI_C_TEXT_SELECTION_AWAY),
+        (kui_theme_color(theme, KUI_C_WARNING) & 0x00FFFFFFu) | 0x60000000u,
+        gfx_mix(paper, text, 0x38),
+        kui_theme_color(theme, KUI_C_SCROLL_THUMB),
+        kui_theme_color(theme, KUI_C_SCROLL_THUMB_NEAR),
+        kui_theme_color(theme, KUI_C_SCROLL_THUMB_DRAG),
+        kui_theme_color(theme, KUI_C_SCROLL_TRACK),
+    };
+    uint32_t *mine[] = { &v->paper, &v->ink, &v->control, &v->selection, &v->selection_away,
+                         &v->match, &v->wrap_mark, &v->scroll_thumb, &v->scroll_near,
+                         &v->scroll_drag, &v->scroll_track };
+    /* (no damage: the painter sets them just before painting, and a new
+     * theme repaints the whole window anyway) */
+    for (size_t i = 0; i < sizeof mine / sizeof mine[0]; i++)
+        *mine[i] = colors[i];
+}
+
+/* ------------------------------------------------------ for the meaning -- */
+
+int view_rows_shown(const struct view *v, const struct document *doc, size_t *starts,
+                    size_t *ends, int max)
+{
+    int n = visible_rows(v, doc, max < v->rows ? max : v->rows);
+    for (int i = 0; i < n; i++) {
+        starts[i] = vrows[i].start;
+        ends[i] = vrows[i].end;
+    }
+    return n;
+}
+
+bool view_caret_point(const struct view *v, const struct document *doc, int32_t *x, int32_t *y,
+                      int32_t *h)
+{
+    int n = visible_rows(v, doc, v->rows + 1);
+    for (int i = 0; i < n; i++) {
+        const struct vrow *r = &vrows[i];
+        /* (at a wrapped row's break the caret stands on the next row) */
+        if (doc->caret < r->start || doc->caret > r->end || (doc->caret == r->end && !r->last))
+            continue;
+        int64_t column = v->wrap ? (int64_t)doc_columns_between(doc, r->start, doc->caret, 0)
+                                 : (int64_t)doc_column(doc, doc->caret);
+        int64_t px = (int64_t)v->text.x + PAD_X + column * fonts.cell - v->scroll_x;
+        if (px < v->text.x || px > (int64_t)v->text.x + v->text.w)
+            return false;
+        *x = (int32_t)px;
+        *y = v->text.y + i * line_height();
+        *h = line_height();
+        return true;
+    }
+    return false;
 }
