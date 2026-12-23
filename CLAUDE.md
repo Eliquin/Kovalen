@@ -73,6 +73,14 @@ done"). In practice:
   the time, but about 1-2 points in 6-8 were wrong or stale). Every
   confirmed fix gets a test that would have caught it. When an outside
   review would help and none was given, ask the owner for one.
+- **Mature apps, not ports** (owner, 23 December 2026). Moving an app
+  to kui also matures it: fix bugs and poor code, optimise, and add the
+  features and code quality of the matching modern Windows 11 app, as far
+  as Kovalen can honestly provide them (what it can't becomes a debt row,
+  never a fake). Each app is built with the AI integration in mind
+  (docs/AI.md 3.1): named controls, honest machine-readable state, the
+  person in control of anything destructive. Enterprise level, built for
+  production.
 - **Review before merging.** For larger work, review the diff for
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
