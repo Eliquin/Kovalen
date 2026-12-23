@@ -5,12 +5,13 @@
  * Photos shows the pictures of a folder one at a time, the way the
  * Windows 10 Photos app does: a dark window that is all picture, a tool
  * bar that appears when the mouse moves, arrows at the edges, zoom and
- * pan, rotate, an information pane, a filmstrip and a grid of the whole
- * folder, a slideshow, animated GIFs.
+ * pan, rotate and flip, an information pane, a filmstrip and a grid of
+ * the whole folder (searched, sorted), a slideshow, animated GIFs.
  *
  * HOW IT IS BUILT
- *   folder.c   the folder's pictures, sorted like Files sorts them, and
- *              the navigation rules (next, previous, first, last)
+ *   folder.c   the folder's pictures with their sizes and times, in the
+ *              order chosen (name as Files sorts, date or size), and the
+ *              navigation rules (next, previous, first, last)
  *   view.c     zoom and pan arithmetic: fit, zoom around a point, the
  *              user's rotation and mirroring (no drawing: tested alone)
  *   render.c   draws a decoded picture through the view: a mipmap level
@@ -23,11 +24,15 @@
  *              memory the pictures come back in, the cache of decoded
  *              pictures and thumbnails, preloading the neighbours
  *   anim.c     animated GIF playback
- *   ui.c       drawing the window: tool bar, arrows, info pane,
- *              filmstrip, grid, menus, dialogs
- *   actions.c  copy, open with Paint, set as background, delete, save
- *              the rotation ...
- *   main.c     arguments, settings, the event loop, keys and the mouse
+ *   ui.c       the window described for Kovalen UI (kui): the picture
+ *              as a custom element, tool bar, arrows, info pane,
+ *              filmstrip, grid, menus, menu bar, dialogs, slideshow
+ *              controls, and the window's named commands
+ *   actions.c  copy (the picture, its path), open with Paint, set as
+ *              background, delete (to Files' Trash), save the rotation ...
+ *   main.c     arguments, settings, and update: what every key, click,
+ *              command, agent action, timer and helper's message does
+ *   scene.c    the made-up folder the window's golden pictures show
  *   selftest.c `imgview --selftest` and `imgview --bench`
  */
 #ifndef PHOTOS_H
@@ -44,6 +49,7 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "look/look.h"
+#include "kui/kui.h"
 
 #define APP_NAME "Photos"
 
@@ -54,6 +60,8 @@
 struct folder {
     char   path[FILE_PATH_MAX];     /* "/disk/photos" (no trailing '/')    */
     char **names;                   /* sorted, each malloc'd                */
+    int64_t  *modified;             /* names[i]'s time (0: unknown)         */
+    uint64_t *bytes;                /* ... and size, as the folder said     */
     int    count, capacity;
 };
 
@@ -72,13 +80,21 @@ int  folder_find(const struct folder *f, const char *name);
 void folder_path(const struct folder *f, int i, char *out, size_t size);
 /* Take picture i out of the list (it was deleted). */
 void folder_remove(struct folder *f, int i);
-/* Add `name` in its sorted place (for a picture opened alone); returns
+/* Add `name` in its place by name (for a picture opened alone); returns
  * its index or -1 when out of memory. */
 int  folder_insert(struct folder *f, const char *name);
+/* The same with its time and size. */
+int  folder_insert_entry(struct folder *f, const char *name, int64_t modified, uint64_t bytes);
+enum photo_sort { PHOTO_SORT_NAME, PHOTO_SORT_DATE, PHOTO_SORT_SIZE, PHOTO_SORT_COUNT };
+/* Put the pictures in another order: by name (Files' order), by time or
+ * by size (`key` an enum photo_sort; equal ones by name A to Z), each way.
+ * Stable and n log n. 0, -EINVAL (no such key) or -ENOMEM (the order is
+ * left as it was). */
+int  folder_sort(struct folder *f, int key, bool descending);
 
 /* Split "/a/b/c.png" into "/a/b" and "c.png". false if it has no name. */
 bool path_split(const char *path, char *folder, size_t folder_size, const char **name);
-/* The text after the last '/'. */
+/* The text after the last '/' ("/" for the root): user/fileops/path.c. */
 const char *path_name(const char *path);
 
 /* Where `by` steps from `current` lead in a list of `count`: wrapping
@@ -357,7 +373,22 @@ void loader_thumbs_visible(int first, int last);
 void loader_memory(uint64_t *pictures, uint64_t *thumbs, uint64_t *budget);
 /* For the self-test: how many helpers were (re)started. */
 int  loader_spawn_count(void);
+/* For the self-test: end every helper from outside, as a crash would
+ * (the loader is not told; it must notice). How many were ended. */
+int  loader_kill_helpers(void);
+/* Did a load fail because its helper died (a crash, or killed)? */
+bool loader_status_crashed(int32_t status);
 /* A one-off synchronous decode in this process (self-test, small use). */
+
+/* Scenes (the reference pictures, the window's self-test): no helpers;
+ * the scene puts in decoded pictures, thumbnails and failures itself.
+ * loader_scene_begin replaces loader_init; loader_shutdown ends it. */
+void loader_scene_begin(void);
+int  loader_scene_picture(int index, const struct gfx_surface *src,
+                          const struct gfx_image_info *info, const struct gfx_exif *exif,
+                          uint64_t file_size, int64_t modified);
+int  loader_scene_thumb(int index, const struct gfx_surface *src, bool failed);
+int  loader_scene_fail(int index, int32_t status, uint32_t format);
 
 /* The pure cache rules (selftest.c tests them alone). Which indexes to
  * keep decoded around `current`, nearest first, within `budget` bytes
@@ -417,6 +448,16 @@ int photos_selftest(bool big);
 int photos_save_only(const char *path, const char *number);
 int photos_bench(void);
 
+/* scene.c: the made-up Pictures folder of the reference pictures. */
+int  photos_scene_count(void);
+int  photos_scene_fill(struct folder *f, int current);
+/* main.c: the window drawn headless in scene `which` (PHOTOS_SCENE_...),
+ * in the dark or the light theme, into *out (allocated here; free it).
+ * 0 or -errno. */
+enum { PHOTOS_SCENE_PHOTO, PHOTOS_SCENE_INFO, PHOTOS_SCENE_GRID, PHOTOS_SCENE_MENU,
+       PHOTOS_SCENE_DELETE, PHOTOS_SCENE_MENUBAR, PHOTOS_SCENE_SLIDESHOW, PHOTOS_SCENE_COUNT };
+int  photos_scene(int which, bool dark, struct gfx_surface *out);
+
 /* ============================================================== app == */
 
 /* Settings (res/defaults/imgview.conf). */
@@ -426,10 +467,13 @@ struct photos_settings {
     bool smooth;                    /* filtering (else always nearest)      */
     bool filmstrip;                 /* shown under the picture              */
     bool info_pane;
+    bool menubar;                   /* a menu bar over the picture (and the
+                                       panel's menus in Kovalen Look)       */
     int  slideshow_seconds;
     bool slideshow_shuffle;
-    bool save_turn;                 /* ask to save a rotation (BMP only)    */
     int  toolbar_hide_ms;
+    int  sort;                      /* enum photo_sort: the folder's order    */
+    bool descending;
 };
 
 extern struct photos_settings prefs;
@@ -439,92 +483,110 @@ void settings_save_prefs(void);
 
 /* Is there a Trash to move deleted pictures to (a home folder)? */
 bool action_trash_available(void);
+/* Put the file's path on the clipboard as text. */
+bool action_copy_path(const char *path, char *message, size_t size);
 
 /* ---------------------------------------------------------- commands -- */
 
+/* Everything the window can do. The tool bar's buttons, the menus, the
+ * window's commands (kui_command: their keys, and agents) and the keys
+ * read in update all come down to one of these (main.c's app_command). */
 enum command {
     CMD_NONE,
     CMD_PREV, CMD_NEXT, CMD_FIRST, CMD_LAST,
     CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_FIT, CMD_ACTUAL, CMD_TOGGLE_FIT,
-    CMD_ROTATE_RIGHT, CMD_ROTATE_LEFT, CMD_FLIP, CMD_SAVE_TURN,
-    CMD_COPY, CMD_PAINT, CMD_LOCATION, CMD_BACKGROUND, CMD_DELETE, CMD_PROPERTIES,
-    CMD_INFO, CMD_FILMSTRIP, CMD_GRID, CMD_SLIDESHOW, CMD_IMMERSIVE,
-    CMD_WHEEL_MODE, CMD_PLAY_PAUSE, CMD_MENU, CMD_QUIT,
+    CMD_ROTATE_RIGHT, CMD_ROTATE_LEFT, CMD_FLIP, CMD_FLIP_V, CMD_SAVE_TURN,
+    CMD_COPY, CMD_COPY_PATH, CMD_PAINT, CMD_LOCATION, CMD_BACKGROUND, CMD_DELETE,
+    CMD_PROPERTIES,
+    CMD_INFO, CMD_FILMSTRIP, CMD_GRID, CMD_SEARCH, CMD_SLIDESHOW, CMD_IMMERSIVE,
+    CMD_WHEEL_MODE, CMD_MENUBAR, CMD_PLAY_PAUSE, CMD_MENU, CMD_QUIT,
+    CMD_COUNT
 };
 
-/* Things on screen the pointer can hit (ui.c records them as it draws;
- * main.c asks which one is under the pointer). */
-enum hit_kind {
-    HIT_NONE,
-    HIT_PICTURE,                    /* the picture area                     */
-    HIT_BAR,                        /* a bar's empty part (keeps it shown)  */
-    HIT_COMMAND,                    /* a button: `command`                  */
-    HIT_SLIDER,                     /* the zoom slider                      */
-    HIT_STRIP,                      /* filmstrip thumbnail `index`          */
-    HIT_TILE,                       /* grid tile `index`                    */
-    HIT_MENU_ITEM,                  /* menu row `index`                     */
-    HIT_DIALOG_OK, HIT_DIALOG_CANCEL,
-    HIT_SCROLLBAR,
+/* What a command is called, the keys shown for it and who may give it. */
+struct command_info {
+    const char *label;              /* "Rotate right"                        */
+    const char *keys;               /* shown in menus ("Ctrl+R"), or NULL    */
+    uint32_t    shortcut;           /* KUI_SHORTCUT for its kui_command (0:
+                                       the key is read in update, or none)   */
+    bool        person_only;        /* changes or removes the person's files
+                                       or settings: never an agent's          */
 };
+const struct command_info *command_info(enum command c);
+/* Can it be done now (greyed when not)? Is it on (a check mark)? */
+bool command_enabled(enum command c);
+bool command_checked(enum command c);
 
-struct hit {
-    struct gfx_rect rect;
-    enum hit_kind kind;
-    enum command command;
-    int index;
-};
-
-#define MAX_HITS 400
+/* ------------------------------------------------------------ the app -- */
 
 enum mode { MODE_PHOTO, MODE_GRID };
 enum dialog_kind { DIALOG_NONE, DIALOG_MESSAGE, DIALOG_DELETE };
 
-struct menu_item {
-    const char *label;
-    const char *shortcut;
-    enum command command;
-    bool enabled, checked, separator;
+/* The messages of the window's elements and of the app's own timers and
+ * watches (kui_msg.msg). */
+enum photos_msg {
+    PM_KEYS = 1,                    /* keys and typing no element used       */
+    PM_CLOSE,                       /* the window's X                        */
+    PM_CHOICES,                     /* the person's theme or scale changed   */
+    PM_PICTURE,                     /* the picture: pointer, wheel, its size */
+    PM_COMMAND,                     /* .value an enum command                */
+    PM_MENU,                        /* the menu was dismissed                */
+    PM_MENU_TITLE,                  /* a menu bar title (which: its id)      */
+    PM_DIALOG,                      /* a dialog's button: .value 1 yes, 0 no */
+    PM_STRIP,                       /* a filmstrip thumbnail (.value index)  */
+    PM_TILE,                        /* a grid tile's picture (.value index)  */
+    PM_GRID,                        /* the grid (a list): chosen, opened ... */
+    PM_ZOOM,                        /* the zoom slider: .value per mille     */
+    PM_FILTER,                      /* the grid's search box                 */
+    PM_SORT,                        /* the order drop-down (and its list)    */
+    PM_SORT_PICK,                   /* a row of its list: .value an order    */
+    PM_LOADER,                      /* a helper's port is ready              */
+    PM_TICK,                        /* the timer: something is due           */
+    PM_SCENE,                       /* the scenes: state was set from outside,
+                                       describe the window again           */
 };
 
-#define MENU_MAX 20
+#define FILTER_MAX 64
+#define MENU_TITLES 4               /* File, Edit, View, Go                  */
 
 struct app {
-    struct wm_window *window;
+    kui_app *kui;                   /* the running app (NULL before)        */
     struct folder folder;
     int      current;               /* folder index, -1 none                */
     char     path[FILE_PATH_MAX];   /* of the current picture               */
     bool     single;                /* opened one file only (not listed)    */
 
     struct view view;
-    bool     view_ready;            /* the view has the picture's real size */
     int32_t  view_for_w, view_for_h;
     struct turn turn;
+    int32_t  area_w, area_h;        /* the picture element, pixels (0: not
+                                       laid out yet)                        */
 
     enum mode mode;
     bool     immersive, slideshow;
-    uint64_t slideshow_next;
+    uint64_t slideshow_next;        /* UINT64_MAX: paused                   */
     uint64_t chrome_until;          /* the bars show until then             */
+    bool     pointer_away;          /* on a bar, or out of the window: the
+                                       bars stay                            */
     bool     info_open, filmstrip_open;
 
-    int32_t  mouse_x, mouse_y;
-    bool     dragging, drag_moved;
+    /* the pointer on the picture (pixels in it) */
+    bool     dragging;
     int32_t  drag_x, drag_y;
-    bool     slider_drag, scroll_drag;
-    int32_t  scroll_grab;
-    uint64_t last_click_ms;
-    int32_t  last_click_x, last_click_y;
-    struct hit hover;
 
-    bool     rough;                 /* the last frame used RENDER_FAST      */
+    bool     rough;                 /* draw fast now, smoothly when settled */
     uint64_t refine_at;
     bool     zoom_anim;
     double   zoom_from, zoom_to, zoom_px, zoom_py;
     uint64_t zoom_start;
 
+    /* pop-ups: a new generation each time one opens (kui starts afresh) */
     bool     menu_open;
-    int32_t  menu_x, menu_y;
-    struct menu_item menu[MENU_MAX];
-    int      menu_count;
+    int32_t  menu_x, menu_y;        /* window pixels                        */
+    int      menu_title;            /* the menu bar's open menu, -1 none    */
+    bool     sort_open;
+    kui_id   sort_anchor;
+    unsigned generation;
 
     enum dialog_kind dialog;
     char     dialog_title[64];
@@ -535,36 +597,75 @@ struct app {
     bool     toast_error;
 
     struct anim anim;
-    int32_t  grid_scroll;           /* pixels                               */
-    int      grid_columns;
 
-    /* The picture as last drawn (only redrawn when it changes). */
+    /* the grid: the pictures whose names hold the filter */
+    char     filter[FILTER_MAX];
+    int     *shown;                 /* folder indexes, in the folder's order */
+    int      shown_count, shown_capacity;
+    bool     shown_stale;
+
+    /* the picture as last drawn: only drawn again when it changes */
     struct gfx_surface layer;
     bool     layer_valid;
+    uint64_t picture_version;       /* the picture painter's                */
+    uint64_t thumbs_version;        /* the thumbnails' painters'            */
+    uint32_t loading_phase;         /* the loading bar's moving bit         */
 
-    struct hit hits[MAX_HITS];
-    int      hit_count;
-    bool     quit;
+    int      timer;                 /* the kui timer, 0 none                */
+    uint64_t timer_due;
+    int      watched[4];            /* the loader's handles being watched   */
+    size_t   watched_count;
+    char     title[KUI_TITLE_MAX];  /* the title bar's, as last set         */
+
+    bool     scene;                 /* headless (scene.c, the self-test):
+                                       no helpers, no settings written, a
+                                       fixed clock                          */
+    uint64_t scene_now;
 };
 
 extern struct app app;
 
-/* ui.c */
-void ui_draw(void);
-struct gfx_rect ui_picture_area(void);
-const struct hit *ui_hit_at(int32_t x, int32_t y);
-void ui_menu_build(void);
-struct gfx_rect ui_menu_rect(void);
-int  ui_grid_tile_size(void);
-struct gfx_rect ui_grid_area(void);
-int32_t ui_grid_content_height(void);
-bool ui_chrome_visible(void);
-void ui_free(void);
-
 /* main.c */
+uint64_t app_now(void);
 void app_command(enum command c);
 void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 const struct picture *app_picture(void);
 bool app_has_neighbour(int by);
+/* Are the tool bar and the arrows shown now? */
+bool app_chrome_visible(void);
+/* Is the filmstrip / the info pane shown now? */
+bool app_strip_shown(void);
+bool app_pane_shown(void);
+/* The grid's pictures (app.shown) made again from the folder and filter. */
+void app_shown_update(void);
+/* The app as kui runs it. */
+struct kui_app_def photos_app_def(void);
+
+/* ui.c: the window, described for kui */
+void photos_view(kui_ui *ui, const void *state, void *user);
+/* The templates and the pictures of the buttons (once, and again at a new
+ * scale). 0 or -errno. */
+int  ui_setup(kui_ui *ui);
+int  ui_rescale(uint32_t scale);
+void ui_free(void);
+/* Ids of elements the program points at (focus, menus' anchors). */
+kui_id ui_grid_id(void);
+kui_id ui_filter_id(void);
+kui_id ui_menu_title_id(int title);
+kui_id ui_command_id(enum command c);
+/* The menu's width, points. */
+#define MENU_WIDTH 270
+
+/* The window's first size, points. */
+#define WINDOW_W 960
+#define WINDOW_H 640
+
+/* scenes (main.c): drawn headless for the golden pictures and the
+ * self-test. Open makes the app over the made-up folder (scene.c) with
+ * the theme `dark` or light; step moves its clock and describes the
+ * frame; close ends it. */
+int  photos_scene_open(kui_app **out, bool dark);
+void photos_scene_step(kui_app *a, uint64_t now);
+void photos_scene_close(kui_app *a);
 
 #endif

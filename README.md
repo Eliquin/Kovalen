@@ -164,10 +164,15 @@ laptop.
   wheel, a slider or + and -, fit and 100 % with a double-click, drag to
   pan; rotate and flip, and save that; animated GIFs; an information pane
   with the camera data and place; a filmstrip and a grid of the whole
-  folder; slideshow (F5) and full screen (F11); copy, open in Paint, set
-  as desktop background, move to the Trash. Pictures are decoded by two
-  helper processes into shared memory, so the window never waits and a
-  broken file can only crash a helper), **Music** (MP3, FLAC
+  folder, searched by name and sorted by name, date or size; slideshow
+  (F5, with its own controls) and full screen (F11); copy the picture or
+  its path, open in Paint, set as desktop background, move to the Trash
+  (asked first); a menu bar (File, Edit, View, Go) that can be hidden. Built on
+  Kovalen UI: every button and menu item has a name and keys, it follows
+  the light or dark theme and the scale, and an agent may look around
+  but never delete or overwrite. Pictures are decoded by two helper
+  processes into shared memory, so the window never waits and a broken
+  file can only crash a helper), **Music** (MP3, FLAC
   and WAV with decoders written from scratch - MPEG-1/2/2.5 Layer III with
   LAME/Xing gapless trimming, every FLAC subframe type, PCM up to 32-bit
   and float; songs resampled to 48 kHz and played gaplessly from seconds

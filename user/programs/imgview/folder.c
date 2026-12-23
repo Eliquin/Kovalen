@@ -6,9 +6,12 @@
  * and lower case are the same. Only the files Photos can open are in the
  * list (by extension: .bmp .png .jpg .jpeg .gif).
  *
- * The list is an array of separately allocated names: deleting one only
- * moves pointers. A folder with more than FOLDER_MAX_FILES pictures shows
- * the first ones read.
+ * The list is an array of separately allocated names (with each one's
+ * time and size, as the folder listing gave them, in two arrays beside
+ * it): deleting one only moves pointers. A folder with more than
+ * FOLDER_MAX_FILES pictures shows the first ones read. The grid can put
+ * them in another order (folder_sort: by time or size); the arrows then
+ * follow that order.
  */
 #include "photos.h"
 
@@ -78,12 +81,6 @@ bool photo_extension(const char *name)
     return false;
 }
 
-const char *path_name(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    return slash != NULL ? slash + 1 : path;
-}
-
 bool path_split(const char *path, char *folder, size_t folder_size, const char **name)
 {
     const char *slash = strrchr(path, '/');
@@ -108,7 +105,11 @@ void folder_free(struct folder *f)
     for (int i = 0; i < f->count; i++)
         free(f->names[i]);
     free(f->names);
+    free(f->modified);
+    free(f->bytes);
     f->names = NULL;
+    f->modified = NULL;
+    f->bytes = NULL;
     f->count = f->capacity = 0;
 }
 
@@ -117,10 +118,20 @@ static bool folder_grow(struct folder *f)
     if (f->count < f->capacity)
         return true;
     int capacity = f->capacity == 0 ? 64 : f->capacity * 2;
+    /* Each array is grown on its own; one that grew and one that didn't
+     * still leaves a consistent folder (capacity changes last). */
     char **names = realloc(f->names, (size_t)capacity * sizeof *names);
     if (names == NULL)
         return false;
     f->names = names;
+    int64_t *modified = realloc(f->modified, (size_t)capacity * sizeof *modified);
+    if (modified == NULL)
+        return false;
+    f->modified = modified;
+    uint64_t *bytes = realloc(f->bytes, (size_t)capacity * sizeof *bytes);
+    if (bytes == NULL)
+        return false;
+    f->bytes = bytes;
     f->capacity = capacity;
     return true;
 }
@@ -134,22 +145,78 @@ static char *copy_name(const char *name)
     return copy;
 }
 
-/* Sort the names (a merge sort: stable, n log n for big folders). */
-static void sort_names(char **names, char **tmp, int n)
+/* How two pictures compare under `key` (by name when equal). */
+static int entry_compare(const struct folder *f, int a, int b, int key, bool descending)
+{
+    int c;
+    if (key == PHOTO_SORT_DATE && f->modified[a] != f->modified[b])
+        c = f->modified[a] < f->modified[b] ? -1 : 1;
+    else if (key == PHOTO_SORT_SIZE && f->bytes[a] != f->bytes[b])
+        c = f->bytes[a] < f->bytes[b] ? -1 : 1;
+    else if (key == PHOTO_SORT_NAME)
+        c = photo_name_compare(f->names[a], f->names[b]);
+    else
+        return photo_name_compare(f->names[a], f->names[b]);  /* a tie: A to Z, either way */
+    return descending ? -c : c;
+}
+
+/* Sort the indexes in `order` (a merge sort: stable, n log n for big
+ * folders; `tmp` is as long). */
+static void sort_order(const struct folder *f, int *order, int *tmp, int n, int key,
+                       bool descending)
 {
     if (n < 2)
         return;
     int half = n / 2;
-    sort_names(names, tmp, half);
-    sort_names(names + half, tmp, n - half);
+    sort_order(f, order, tmp, half, key, descending);
+    sort_order(f, order + half, tmp, n - half, key, descending);
     int i = 0, j = half, k = 0;
     while (i < half && j < n)
-        tmp[k++] = photo_name_compare(names[i], names[j]) <= 0 ? names[i++] : names[j++];
+        tmp[k++] = entry_compare(f, order[i], order[j], key, descending) <= 0 ? order[i++]
+                                                                              : order[j++];
     while (i < half)
-        tmp[k++] = names[i++];
+        tmp[k++] = order[i++];
     while (j < n)
-        tmp[k++] = names[j++];
-    memcpy(names, tmp, (size_t)n * sizeof *names);
+        tmp[k++] = order[j++];
+    memcpy(order, tmp, (size_t)n * sizeof *order);
+}
+
+int folder_sort(struct folder *f, int key, bool descending)
+{
+    if (key < 0 || key >= PHOTO_SORT_COUNT)
+        return -EINVAL;
+    if (f->count < 2)
+        return 0;
+    size_t n = (size_t)f->count;
+    int *order = malloc(n * sizeof *order), *tmp = malloc(n * sizeof *tmp);
+    char **names = malloc(n * sizeof *names);
+    int64_t *modified = malloc(n * sizeof *modified);
+    uint64_t *bytes = malloc(n * sizeof *bytes);
+    if (order == NULL || tmp == NULL || names == NULL || modified == NULL || bytes == NULL) {
+        free(order);
+        free(tmp);
+        free(names);
+        free(modified);
+        free(bytes);
+        return -ENOMEM;
+    }
+    for (int i = 0; i < f->count; i++)
+        order[i] = i;
+    sort_order(f, order, tmp, f->count, key, descending);
+    for (int i = 0; i < f->count; i++) {
+        names[i] = f->names[order[i]];
+        modified[i] = f->modified[order[i]];
+        bytes[i] = f->bytes[order[i]];
+    }
+    memcpy(f->names, names, n * sizeof *names);
+    memcpy(f->modified, modified, n * sizeof *modified);
+    memcpy(f->bytes, bytes, n * sizeof *bytes);
+    free(order);
+    free(tmp);
+    free(names);
+    free(modified);
+    free(bytes);
+    return 0;
 }
 
 int folder_read(struct folder *f, const char *path)
@@ -173,17 +240,15 @@ int folder_read(struct folder *f, const char *path)
             err = -ENOMEM;
             break;
         }
-        f->names[f->count++] = name;
+        f->names[f->count] = name;
+        f->modified[f->count] = entry.modified;
+        f->bytes[f->count] = entry.size;
+        f->count++;
     }
     handle_close(dir);
-    if (f->count > 1) {
-        char **tmp = malloc((size_t)f->count * sizeof *tmp);
-        if (tmp == NULL) {
-            folder_free(f);
-            return -ENOMEM;
-        }
-        sort_names(f->names, tmp, f->count);
-        free(tmp);
+    if (folder_sort(f, PHOTO_SORT_NAME, false) < 0) {
+        folder_free(f);
+        return -ENOMEM;
     }
     return err;
 }
@@ -224,11 +289,14 @@ void folder_remove(struct folder *f, int i)
     if (i < 0 || i >= f->count)
         return;
     free(f->names[i]);
-    memmove(&f->names[i], &f->names[i + 1], (size_t)(f->count - i - 1) * sizeof *f->names);
+    size_t after = (size_t)(f->count - i - 1);
+    memmove(&f->names[i], &f->names[i + 1], after * sizeof *f->names);
+    memmove(&f->modified[i], &f->modified[i + 1], after * sizeof *f->modified);
+    memmove(&f->bytes[i], &f->bytes[i + 1], after * sizeof *f->bytes);
     f->count--;
 }
 
-int folder_insert(struct folder *f, const char *name)
+int folder_insert_entry(struct folder *f, const char *name, int64_t modified, uint64_t bytes)
 {
     char *copy = copy_name(name);
     if (copy == NULL || !folder_grow(f)) {
@@ -238,10 +306,20 @@ int folder_insert(struct folder *f, const char *name)
     int at = 0;
     while (at < f->count && photo_name_compare(f->names[at], name) < 0)
         at++;
-    memmove(&f->names[at + 1], &f->names[at], (size_t)(f->count - at) * sizeof *f->names);
+    size_t after = (size_t)(f->count - at);
+    memmove(&f->names[at + 1], &f->names[at], after * sizeof *f->names);
+    memmove(&f->modified[at + 1], &f->modified[at], after * sizeof *f->modified);
+    memmove(&f->bytes[at + 1], &f->bytes[at], after * sizeof *f->bytes);
     f->names[at] = copy;
+    f->modified[at] = modified;
+    f->bytes[at] = bytes;
     f->count++;
     return at;
+}
+
+int folder_insert(struct folder *f, const char *name)
+{
+    return folder_insert_entry(f, name, 0, 0);
 }
 
 int nav_step(int current, int count, int by, bool wrap)

@@ -12,19 +12,22 @@
  *                        desktop then loads a small BMP, not a 12 MB
  *                        JPEG). Two names take turns, because the
  *                        desktop reloads when the setting's path changes.
- *   Delete               to the Trash of Files (~/.Trash, with a note of
- *                        where it came from, so Files can restore it);
+ *   Delete               to the Trash of Files, with Files' own code
+ *                        (user/fileops/trash.c), so Files restores it;
  *                        when there is no Trash (no home folder), for
  *                        good. Clear sentences for a read-only file, a
  *                        read-only drive and missing permission.
  *   Save rotation        a BMP is rewritten turned (safely: a temporary
  *                        file, then renamed); any other format is saved
  *                        as a new BMP next to it - Kovalen writes BMP only.
+ *   Copy file path       the path as text on the clipboard.
  *   Open with Paint, Open file location, Properties: other programs,
  *                        started as our children (collected when done).
  */
 #include "photos.h"
 #include "lib/time.h"
+#include "clipboard.h"
+#include "fileops/fileops.h"
 
 #define MAX_CHILDREN 8
 
@@ -56,8 +59,6 @@ static const char *file_error_text(int err)
     default:       return error_name(err);
     }
 }
-
-bool loader_status_crashed(int32_t status);
 
 void describe_failure(const char *name, int32_t status, uint32_t format, char *out, size_t size)
 {
@@ -181,7 +182,7 @@ bool action_copy_image(const struct picture *p, struct turn t, char *message, si
 
 /* ------------------------------------------------------- background -- */
 
-static int home_folder(char *out, size_t size)
+static int own_home(char *out, size_t size)
 {
     struct account_entry me;
     if (identity(&me) < 0)
@@ -225,7 +226,7 @@ static int cover_copy(const struct picture *p, struct turn t, int32_t sw, int32_
 bool action_set_background(const struct picture *p, struct turn t, char *message, size_t size)
 {
     char folder[FILE_PATH_MAX];
-    if (home_folder(folder, sizeof folder) < 0) {
+    if (own_home(folder, sizeof folder) < 0) {
         snprintf(message, size, "There is no home folder to keep the background picture in.");
         return false;
     }
@@ -272,49 +273,6 @@ bool action_set_background(const struct picture *p, struct turn t, char *message
 
 /* ------------------------------------------------------------- delete -- */
 
-static int write_text(const char *path, const char *text)
-{
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-    if (h < 0)
-        return h;
-    long n = file_write(h, text, strlen(text));
-    int err = handle_close(h);
-    return n < 0 ? (int)n : (size_t)n != strlen(text) ? -ENOSPC : err;
-}
-
-static int copy_file(const char *from, const char *to)
-{
-    int in = file_open(from, FILE_READ);
-    if (in < 0)
-        return in;
-    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
-    if (out < 0) {
-        handle_close(in);
-        return out;
-    }
-    static uint8_t buffer[64 * 1024];
-    int err = 0;
-    for (;;) {
-        long n = file_read(in, buffer, sizeof buffer);
-        if (n <= 0) {
-            err = (int)n;
-            break;
-        }
-        long w = file_write(out, buffer, (size_t)n);
-        if (w != n) {
-            err = w < 0 ? (int)w : -ENOSPC;
-            break;
-        }
-    }
-    handle_close(in);
-    int closed = handle_close(out);
-    if (err == 0)
-        err = closed;
-    if (err < 0)
-        file_delete(to);
-    return err;
-}
-
 /* "name.jpg" -> "name (2).jpg", "name (3).jpg" ... until free in `dir`. */
 static int free_name(const char *dir, const char *name, char *out, size_t size)
 {
@@ -333,51 +291,28 @@ static int free_name(const char *dir, const char *name, char *out, size_t size)
     return -EEXIST;
 }
 
-/* Move to ~/.Trash the way Files does (files/trash.c). */
-static int move_to_trash(const char *path)
+/* Move to the Trash with Files' own code (user/fileops/trash.c: the
+ * same folder, the same note of where it came from, a free name, a copy
+ * and delete across drives), so Files shows and restores it. The reason
+ * of a failure goes to `why` (a sentence; "" when the error says it). */
+static int move_to_trash(const char *path, char *why, size_t why_size)
 {
-    char home[FILE_PATH_MAX], trash[FILE_PATH_MAX], files[FILE_PATH_MAX],
-         info_dir[FILE_PATH_MAX], target[FILE_PATH_MAX], info_path[FILE_PATH_MAX + 16];
-    int err = home_folder(home, sizeof home);
+    char trash[FILE_PATH_MAX];
+    why[0] = '\0';
+    int err = trash_folder(trash);
     if (err < 0)
         return err;
-    snprintf(trash, sizeof trash, "%s/.Trash", home);
-    snprintf(files, sizeof files, "%s/files", trash);
-    snprintf(info_dir, sizeof info_dir, "%s/info", trash);
-    const char *dirs[3] = { trash, files, info_dir };
-    for (int i = 0; i < 3; i++) {
-        err = dir_create(dirs[i]);
-        if (err < 0 && err != -EEXIST)
-            return err;
-    }
-    err = free_name(files, path_name(path), target, sizeof target);
+    const char *problem = trash_put_problem(trash, path, why, why_size);
+    if (problem != NULL)
+        return -EINVAL;
+    err = trash_prepare(trash);
     if (err < 0)
         return err;
-    snprintf(info_path, sizeof info_path, "%s/%s.trashinfo", info_dir, path_name(target));
-    int64_t now = 0;
-    unix_time(&now);
-    struct date_time dt;
-    time_from_unix(now, &dt);
-    char text[FILE_PATH_MAX + 96];
-    snprintf(text, sizeof text, "[Trash Info]\nPath=%s\nDeletionDate=%d-%02u-%02uT%02u:%02u:%02u\n",
-             path, (int)dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
-    err = write_text(info_path, text);
-    if (err < 0) {
-        file_delete(info_path);
-        return err;
-    }
-    err = file_rename(path, target);
-    if (err == -EXDEV) {
-        /* Another drive: copy, then delete the original. */
-        err = copy_file(path, target);
-        if (err == 0) {
-            err = file_delete(path);
-            if (err < 0)
-                file_delete(target);
-        }
-    }
-    if (err < 0)
-        file_delete(info_path);
+    struct op_report r;
+    report_init(&r);
+    err = trash_put(trash, path, NULL, 0, &r, NULL);
+    if (err < 0 && r.failures > 0 && r.lines[0][0] != '\0')
+        strlcpy(why, r.lines[0], why_size);
     return err;
 }
 
@@ -411,13 +346,20 @@ bool action_delete(const char *path, char *message, size_t size)
                  "to delete it.", name);
         return false;
     }
-    if (err == 0)
-        err = move_to_trash(path);
-    bool trashed = err == 0;
-    if (err == -ENOENT && file_stat(path, &info) == 0)
-        err = file_delete(path);        /* no Trash to move it to */
+    char why[REPORT_LINE_MAX];
+    why[0] = '\0';
+    bool trashed = false;
+    if (err == 0 && action_trash_available()) {
+        err = move_to_trash(path, why, sizeof why);
+        trashed = err == 0;
+    } else if (err == 0) {
+        err = file_delete(path);        /* no Trash to move it to: asked first */
+    }
     if (err < 0) {
-        delete_error(name, err, message, size);
+        if (why[0] != '\0')
+            strlcpy(message, why, size);
+        else
+            delete_error(name, err, message, size);
         return false;
     }
     snprintf(message, size, trashed ? "%s was moved to the Trash (restore it from Files)."
@@ -544,5 +486,16 @@ void action_reap_children(void)
 bool action_trash_available(void)
 {
     char home[FILE_PATH_MAX];
-    return home_folder(home, sizeof home) == 0;
+    return own_home(home, sizeof home) == 0;
+}
+
+bool action_copy_path(const char *path, char *message, size_t size)
+{
+    size_t n = strlen(path);
+    int err = n > 0 ? clipboard_put_text(path, n) : -EINVAL;
+    if (err < 0)
+        snprintf(message, size, "The path couldn't be copied: %s.", error_name(err));
+    else
+        snprintf(message, size, "Copied the path of %s.", path_name(path));
+    return err >= 0;
 }
