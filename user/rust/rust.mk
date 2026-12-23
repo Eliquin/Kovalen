@@ -24,7 +24,8 @@
 RUST_DIR      := build/rust
 RUST_TOOLS    := tools/kovalen-rustc tools/kovalen-cargo tools/kovalen-rust-env.sh \
                  tools/rust_check_program.sh
-RUST_DEPS     := $(RUST_TOOLS) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/rust/rust.mk
+RUST_DEPS     := $(RUST_TOOLS) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/rust/rust.mk \
+                 $(RUST_DIR)/toolchain.txt
 RUST_CRATE_PROGRAMS  := $(patsubst user/rust/%/Cargo.toml,%,$(wildcard user/rust/*/Cargo.toml))
 RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
                           $(patsubst user/rust/%/main.rs,%,$(wildcard user/rust/*/main.rs)))
@@ -34,6 +35,14 @@ RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
 ifneq ($(sort $(RUST_PROGRAMS)),$(sort $(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)))
 $(error rust.mk: RUST_PROGRAMS ($(RUST_PROGRAMS)) and the folders of user/rust ($(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)) differ)
 endif
+
+# The tool chain (rustc -vV), rewritten only when it changes: a new
+# rustc rebuilds every Rust program. (No rustc: an empty record, and the
+# wrappers then say what is missing.)
+$(RUST_DIR)/toolchain.txt: FORCE
+	@mkdir -p $(dir $@)
+	@rustc -vV > $@.new 2> /dev/null || : > $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 .PHONY: rust
 rust: $(addprefix $(RUST_DIR)/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS))
@@ -73,14 +82,17 @@ $(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)): bui
 # same program built for Linux by plain rustc (no Kovalen mark). Part of
 # `make test`, which needs Rust anyway (the test images do).
 .PHONY: rust-check-test
-rust-check-test: tests/rust/raw_syscall.rs $(RUST_DEPS)
+rust-check-test: tests/rust/raw_syscall.rs tests/rust/mangle_elf.py $(RUST_DIR)/bin/rusthello \
+                 $(RUST_DEPS)
 	@mkdir -p $(RUST_DIR)/check
 	+@tools/kovalen-rustc --edition 2021 -O -o $(RUST_DIR)/check/raw_syscall $<
 	@if tools/rust_check_program.sh $(RUST_DIR)/check/raw_syscall $(MUSL_LIBC) \
 	        2> $(RUST_DIR)/check/raw_syscall.err; then \
 	    echo "rust-check-test: a raw system call was NOT refused"; exit 1; fi
-	@grep -q '_syscall4main' $(RUST_DIR)/check/raw_syscall.err || \
-	    { cat $(RUST_DIR)/check/raw_syscall.err; echo "rust-check-test: the refusal did not name main"; exit 1; }
+	@for f in _syscall4main via_int80 via_sysenter; do \
+	    grep -q "$$f" $(RUST_DIR)/check/raw_syscall.err || \
+	    { cat $(RUST_DIR)/check/raw_syscall.err; \
+	      echo "rust-check-test: the refusal did not name $$f"; exit 1; }; done
 	+@rustc --edition 2021 -O --target x86_64-unknown-linux-musl -o $(RUST_DIR)/check/linux_hello \
 	    user/rust/rusthello/src/main.rs
 	@if tools/rust_check_program.sh $(RUST_DIR)/check/linux_hello $(MUSL_LIBC) \
@@ -88,4 +100,19 @@ rust-check-test: tests/rust/raw_syscall.rs $(RUST_DEPS)
 	    echo "rust-check-test: a program built for Linux was NOT refused"; exit 1; fi
 	@grep -q 'no Kovalen note' $(RUST_DIR)/check/linux_hello.err || \
 	    { cat $(RUST_DIR)/check/linux_hello.err; echo "rust-check-test: wrong refusal"; exit 1; }
-	@echo "==> rust check: a raw system call and a Linux program are refused"
+	@# rusthello with one thing wrong each: no symbols (so no
+	@# __kv_dispatch to see), a PIE's type, PT_INTERP, a W+X segment.
+	@objcopy --strip-all $(RUST_DIR)/bin/rusthello $(RUST_DIR)/check/stripped
+	@for kind in dyn interp wx; do \
+	    python3 tests/rust/mangle_elf.py $(RUST_DIR)/bin/rusthello $(RUST_DIR)/check/$$kind $$kind \
+	        || exit 1; done
+	@for t in "stripped|no __kv_dispatch" "dyn|not a fixed-address executable" \
+	          "interp|has PT_INTERP" "wx|writable and executable"; do \
+	    kind=`echo "$$t" | cut -d'|' -f1`; want=`echo "$$t" | cut -d'|' -f2`; \
+	    if tools/rust_check_program.sh $(RUST_DIR)/check/$$kind $(MUSL_LIBC) \
+	            2> $(RUST_DIR)/check/$$kind.err; then \
+	        echo "rust-check-test: $$kind was NOT refused"; exit 1; fi; \
+	    grep -q "$$want" $(RUST_DIR)/check/$$kind.err || \
+	        { cat $(RUST_DIR)/check/$$kind.err; echo "rust-check-test: $$kind: wrong refusal"; exit 1; }; \
+	done
+	@echo "==> rust check: raw system calls (syscall, int 0x80, sysenter), a Linux program, no Kovalen musl, a PIE, PT_INTERP and W+X are refused"

@@ -239,11 +239,42 @@ KTEST(rust_tcp_and_udp_work_over_loopback)
 /* K584: a HashMap's keys come from getrandom(GRND_INSECURE); on a
  * generator not yet seeded it waits (as the musl test checks for C)
  * instead of panicking. Then once more with a ready one. */
+/* The 16 hex digits after "hashes to " in r's output, or 0. */
+static uint64_t fixed_hash(const struct rust_run *r)
+{
+    const char *at = r->text != NULL ? strstr(r->text, "hashes to ") : NULL;
+    if (at == NULL)
+        return 0;
+    at += 10;
+    uint64_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        char ch = at[i];
+        int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
+        if (d < 0)
+            return 0;
+        v = v << 4 | (uint64_t)d;
+    }
+    return v;
+}
+
+/* A HashMap's keys wait for the generator (K584) and are really random:
+ * a fixed value hashes differently in two runs (one run's RandomStates
+ * differ only by a counter, so that is no proof). */
 KTEST(rust_hashmap_waits_for_an_unseeded_generator)
 {
     const char *argv[] = { "rusttests", "random" };
     ktest_run_waiting_for_randomness(ktest_ctx, argv, 2);
     run_part(ktest_ctx, argv, 2, 30);
+    struct rust_run a = run_rust(argv, 2, 30), b = run_rust(argv, 2, 30);
+    uint64_t ha = fixed_hash(&a), hb = fixed_hash(&b);
+    if (ha == 0 || hb == 0 || ha == hb) {
+        show("random", &a);
+        show("random", &b);
+    }
+    KCHECK(ha != 0 && hb != 0);
+    KCHECK(ha != hb);
+    kfree(a.text);
+    kfree(b.text);
 }
 
 KTEST(rust_exit_codes_reach_the_parent)

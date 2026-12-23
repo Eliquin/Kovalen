@@ -140,6 +140,8 @@ hidden long __kv_getrandom(void *buffer, long size, long flags)
 {
 	if (flags & ~7L)        /* GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE */
 		return -KE_INVAL;
+	if ((flags & 6L) == 6L) /* GRND_RANDOM | GRND_INSECURE: EINVAL, as Linux */
+		return -KE_INVAL;
 	if (size < 0)
 		return -KE_INVAL;
 	/* Kovalen's generator never runs dry once it is seeded. Until then
@@ -153,7 +155,13 @@ hidden long __kv_getrandom(void *buffer, long size, long flags)
 	 * and its callers count on that (Rust's standard library seeds every
 	 * HashMap with it and panics on EAGAIN; Rust step 1, K584); with
 	 * GRND_NONBLOCK too it says EAGAIN. And a signal does not end the
-	 * wait with EINTR (its handler runs; the wait goes on). */
+	 * wait with EINTR (its handler runs; the wait goes on).
+	 * The price of GRND_INSECURE waiting: where the generator seeds
+	 * slowly (no trusted CPU source, little timing jitter, so it waits
+	 * for input events, docs/MUSL.md), a program calling it at boot -
+	 * a headless Rust service making its first HashMap - waits until
+	 * the generator is ready, possibly until a person types. Never
+	 * unseeded bytes, by choice. */
 	long done = 0;
 	while (done < size) {
 		long n = size - done > (long)SOCKET_RANDOM_MAX ? (long)SOCKET_RANDOM_MAX : size - done;

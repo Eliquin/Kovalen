@@ -138,6 +138,8 @@ int main(int argc, char **argv)
 	CHECK(getrandom(r1, sizeof r1, 0) == sizeof r1);
 	CHECK(getrandom(r2, sizeof r2, 0) == sizeof r2);
 	CHECK(memcmp(r1, r2, sizeof r1) != 0);
+	/* GRND_RANDOM with GRND_INSECURE: EINVAL, as Linux (review of Rust step 1). */
+	CHECK(getrandom(r1, sizeof r1, GRND_RANDOM | GRND_INSECURE) == -1 && errno == EINVAL);
 
 	struct utsname u;
 	CHECK(uname(&u) == 0 && strcmp(u.sysname, "Kovalen") == 0);

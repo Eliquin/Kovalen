@@ -1169,6 +1169,43 @@ avtest,frames,libc_bench`) 28/28 on 1 CPU; `make rust-check-test`;
 `make bench KBENCH=rust` (docs/RUST.md section 5). The full `make test`
 did NOT run.
 
+The outside review of 25a7e78 (a fresh agent, 23 December 2026), each
+point checked against the code: (1) true - `__kv_arena_protected` walked a
+huge mprotect page by page under the arena's spin lock: the range calls
+now walk the chunks the range meets (test: mprotect of 2^50 bytes returns
+at once); (2) true - a failed re-protect still freed the page: now one
+call per run, checked, and a page that fails stays out of circulation
+(test at the region cap); (3) true - an objdump failure passed: checked,
+and no system call found at all is a failure; (4) true in part - prefixed
+forms, `sysenter` and `int $0x80` are found now, and docs/RUST.md says
+it is a lint and what each does at run time (#GP, SIGSEGV); "global
+symbols only" would refuse every program (musl's own static helpers make
+system calls), so local names stay, written down as a gap of the lint;
+(5) true - documented (a slow-seeding boot waits), and
+`GRND_RANDOM | GRND_INSECURE` is EINVAL now, as Linux (muslhello);
+(6) true - the RandomState check proved nothing: the KTEST compares a
+fixed value's hash across two runs now; (7) recorded as K589; (8) true -
+documented, and RUSTFLAGS is no longer glob-expanded (`set -f`); (9) the
+tested version is recorded (`KV_RUST_TESTED`, a note when another runs)
+and `build/rust/toolchain.txt` rebuilds the programs when rustc changes;
+shipped programs pin with rust-toolchain.toml (Kovalen-apps, later);
+(10) done - `make rust-check-test` refuses a stripped program, a PIE's
+type, PT_INTERP and W+X; (11) true, pre-existing - MAP_FIXED over free
+arena pages marked them after the kernel mapped: now before, under the
+lock (tests: a page mapped over is never handed out again; MAP_FIXED over
+the program's own arena pages for 2,000 rounds while another thread maps
+small pages. A first version of that test mapped over a FREE page while
+the other thread allocated - which the other thread can take before the
+call, the program's own race - and failed on 4 CPUs for that reason). Tests for K586 and the review, 23 December 2026, in QEMU: the mm,
+musl, Rust and memory set (`KTEST=memory,maptest,rust_,a_rust,musl,
+system_calls_reject,running_out,commit_accounting,bad_accesses,
+a_fault_under`, 97 tests) twice on 1 CPU: 193/194 (K590, mm_stress;
+3/3 alone); twice on 4 CPUs: 191/194 (K590 again, and the first
+version of the MAP_FIXED race test, both failures its own flaw, see
+above); after that fix, `musl,rust_,a_rust,memory_on_touch` twice:
+78/78 on 1 CPU and 78/78 on 4 CPUs. `make rust-check-test` passes. Not
+run: the full `make test`, the Legion.
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system

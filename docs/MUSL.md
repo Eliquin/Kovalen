@@ -736,7 +736,25 @@ and `process/posix_spawn{,p}.c`.
   read and write again when they are unmapped (K585: a guard page a
   program made inside a small mapping - Rust's std does it for every
   thread's signal stack - came back from the next `mmap` still
-  `PROT_NONE`, and malloc faulted on it).
+  `PROT_NONE`, and malloc faulted on it). If that can't be undone (a
+  split refused at the region cap, the kernel out of memory), the page
+  stays out of circulation and is never handed out protected. Range calls
+  (munmap, `MAP_FIXED`, mprotect) walk the chunks the range meets, not the
+  range page by page under the arena's spin lock; a `MAP_FIXED` over
+  arena pages takes them out of the arena before the kernel maps it, so
+  no other thread is handed one meanwhile.
+* **Thread stacks promised on touch** (K586; `memory.c` and
+  `user/musl/patches/0001-thread-stacks-promised-on-touch.patch`):
+  `MAP_NORESERVE` or `MAP_STACK` on private anonymous memory becomes
+  `MEMORY_ON_TOUCH` (abi/memory.h): its pages are promised one by one as
+  they are touched, not all at the mmap - what Linux's overcommit gives
+  every mapping. musl's `pthread_create` maps every thread stack with
+  `MAP_STACK` (the patch) and maps the top of it (TLS and the thread
+  structure, written at once) again as ordinary memory, so a thread that
+  can't have those fails with `EAGAIN` at its creation. A touch deeper in
+  the stack that can't be promised ends the program (`EXIT_OUT_OF_MEMORY`).
+  Rust's std (2 MiB per thread) went from 81 threads at once on the 256
+  MiB test machine to the 256-thread cap.
 * **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
@@ -843,7 +861,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getgroups` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getpid` | **1 (done)** | `SYS_GETPID`; inline fast path |
-| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584) |
+| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584: a program asking at boot where the generator seeds slowly waits, possibly for a person's input); `GRND_RANDOM \| GRND_INSECURE`: `EINVAL`, as Linux |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |

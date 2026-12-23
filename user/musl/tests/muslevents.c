@@ -528,6 +528,138 @@ static void check_shm(const char *self)
  * than Kovalen's 1024 regions a program, unmapped and mapped again
  * zeroed, a MAP_FIXED mapping laid over some, malloc holding 40 MB in
  * small pieces, and pages given back after an mprotect (K585). */
+static double now_s(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Thread B of the MAP_FIXED race: small mappings in a loop, every byte
+ * written (a page another thread maps over read-only would fault). */
+static volatile int race_stop;
+static void *arena_writer(void *arg)
+{
+	(void)arg;
+	while (!race_stop) {
+		unsigned char *n = mmap(0, 4096, PROT_READ | PROT_WRITE,
+		                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (n == MAP_FAILED)
+			continue;
+		memset(n, 0x33, 4096);
+		munmap(n, 4096);
+	}
+	return 0;
+}
+
+/*
+ * The arena's edges (the outside review of Rust step 1):
+ *  - an mprotect of a huge range starting in the arena returns at once
+ *    (the chunks are walked, not the range page by page under the lock);
+ *  - a protected page that can't be made read and write again at its
+ *    munmap (the program at its region cap) is never handed out
+ *    protected;
+ *  - MAP_FIXED over a free arena page takes it out of the arena before
+ *    the kernel maps it: another thread mapping small pages meanwhile is
+ *    never given it.
+ */
+static void check_arena_edges(void)
+{
+	unsigned char *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(a != MAP_FAILED);
+	if (a == MAP_FAILED)
+		return;
+	double t0 = now_s();
+	CHECK(mprotect(a, 1UL << 50, PROT_READ) != 0);  /* not all mapped: refused */
+	CHECK(now_s() - t0 < 2.0);
+	a[0] = 1;                                       /* still read and write */
+	CHECK(munmap(a, 4096) == 0);
+
+	/* At the region cap. */
+	enum { FILL = 9000 };
+	static void *fill[FILL];
+	unsigned char *g = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+	                        -1, 0);
+	CHECK(g != MAP_FAILED && mprotect(g, 3 * 4096, PROT_NONE) == 0);
+	int filled = 0;
+	while (filled < FILL) {
+		void *f = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (f == MAP_FAILED)
+			break;
+		fill[filled++] = f;
+	}
+	CHECK(filled > 0 && filled < FILL);             /* the cap was reached */
+	/* Each page alone would need a split the cap refuses. */
+	CHECK(munmap(g + 4096, 4096) == 0);
+	CHECK(munmap(g, 4096) == 0);
+	CHECK(munmap(g + 2 * 4096, 4096) == 0);
+	for (int i = 0; i < filled; i++)
+		munmap(fill[i], 4096);
+	/* Three chunks' worth of small mappings, each written whole: one of
+	 * the three pages handed out still PROT_NONE would fault here. */
+	enum { MANY = 1536 };
+	static unsigned char *many[MANY];
+	int got = 0;
+	for (; got < MANY; got++) {
+		many[got] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+		                 -1, 0);
+		if (many[got] == MAP_FAILED)
+			break;
+		memset(many[got], 0x44, 4096);
+	}
+	CHECK(got == MANY);
+	for (int i = 0; i < got; i++)
+		munmap(many[i], 4096);
+
+	/* MAP_FIXED over a free arena page: out of the arena from then on -
+	 * three chunks' worth of small mappings never include it. */
+	int fd = memfd_create("over-free", 0);
+	CHECK(fd >= 0 && ftruncate(fd, 4096) == 0 && pwrite(fd, "fixed", 5, 0) == 5);
+	unsigned char *x = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(x != MAP_FAILED && munmap(x, 4096) == 0);         /* a free arena page */
+	CHECK(mmap(x, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == x);
+	int never = 1;
+	for (got = 0; got < MANY; got++) {
+		many[got] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+		                 -1, 0);
+		if (many[got] == MAP_FAILED)
+			break;
+		never &= many[got] != x;
+		if (many[got] != x)
+			many[got][0] = 1;
+	}
+	CHECK(got == MANY && never);
+	for (int i = 0; i < got; i++)
+		munmap(many[i], 4096);
+	CHECK(memcmp(x, "fixed", 5) == 0 && munmap(x, 4096) == 0);
+
+	/* MAP_FIXED over the program's own arena pages while another thread
+	 * maps and unmaps small pages all the while: the arena's books stay
+	 * right (that thread is never handed such a page; its munmap goes
+	 * to the kernel). (A page the program does not own - a free one -
+	 * may of course be taken by another thread before the MAP_FIXED:
+	 * the program's own race. The arena marks pages before the kernel
+	 * maps, so none is handed out after the call began.) */
+	pthread_t writer;
+	race_stop = 0;
+	CHECK(pthread_create(&writer, 0, arena_writer, 0) == 0);
+	int ok = 1;
+	for (int round = 0; ok && round < 2000; round++) {
+		unsigned char *y = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+		                        -1, 0);
+		if (y == MAP_FAILED ||
+		    mmap(y, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) != y) {
+			ok = 0;
+			break;
+		}
+		ok = memcmp(y, "fixed", 5) == 0 && munmap(y, 4096) == 0;
+	}
+	race_stop = 1;
+	pthread_join(writer, 0);
+	close(fd);
+	CHECK(ok);
+}
+
 static void check_small_mappings(void)
 {
 	enum { COUNT = 3000 };
@@ -626,6 +758,7 @@ static void check_small_mappings(void)
 		ro[1] = 2;
 		CHECK(ro[1] == 2 && munmap(ro, 4096) == 0);
 	}
+	check_arena_edges();
 }
 
 int main(int argc, char **argv)

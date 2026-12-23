@@ -63,6 +63,16 @@ kv_unwind_src=$kv_rust_lib/self-contained/libunwind.a
 [ -f "$kv_unwind_src" ] ||
     kv_rust_fail "no $kv_unwind_src - the $KV_RUST_TARGET standard library looks incomplete; reinstall it with rustup"
 
+# The tool chain Kovalen's Rust programs were last checked with
+# (docs/RUST.md section 2). Another works if its musl target is the same,
+# but is not what the tests ran on: said once per build, not refused.
+# Shipped Rust programs (Kovalen-apps) pin theirs with a rust-toolchain.toml.
+KV_RUST_TESTED=1.97.0
+kv_rust_version=$(rustc --version 2> /dev/null | sed -n 's/^rustc \([0-9.]*\).*/\1/p')
+if [ "$kv_rust_version" != "$KV_RUST_TESTED" ] && [ -z "${KOVALEN_RUST_QUIET:-}" ]; then
+    echo "$kv_rust_tool: note: rustc $kv_rust_version, but Kovalen's Rust tests ran on $KV_RUST_TESTED (docs/RUST.md)" >&2
+fi
+
 # One folder per tool chain (its commit hash), so switching tool chains
 # never links an old libunwind.a. Copied through a temporary name and
 # renamed, so two builds at once never see half a file.

@@ -1204,11 +1204,13 @@ fn random(c: &mut Checks) {
     println!("rusttests random: making a HashMap");
     let map: HashMap<&str, u32> = [("one", 1), ("two", 2)].into_iter().collect();
     c.check(map.get("two") == Some(&2), "a HashMap works");
-    let a = std::collections::hash_map::RandomState::new();
-    let b = std::collections::hash_map::RandomState::new();
+    // The keys themselves: a fixed value's hash under this run's first
+    // keys. Two RandomStates of one run differ only by a counter, so the
+    // kernel test compares this line across two runs instead: random keys
+    // make it differ (src/proc/rust_test.c).
     use std::hash::BuildHasher;
-    c.check(a.hash_one(1u32) != b.hash_one(1u32) || a.hash_one(2u32) != b.hash_one(2u32),
-            "two RandomStates hash differently");
+    let keys = std::collections::hash_map::RandomState::new();
+    println!("rusttests random: a fixed value hashes to {:016x}", keys.hash_one(0x5eed_u64));
 }
 
 // ------------------------------------------------------------- bench --

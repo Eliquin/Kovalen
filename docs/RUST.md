@@ -42,6 +42,14 @@ rustup target add x86_64-unknown-linux-musl
 make musl                 # Kovalen's musl: build/musl/sysroot
 ```
 
+The tests ran on Rust 1.97.0 (`KV_RUST_TESTED` in
+`tools/kovalen-rust-env.sh`). Another version works if its musl target
+is the same; the wrappers then say once that it is not the tested one.
+The repository's make rules record `rustc -vV` (`build/rust/toolchain.txt`)
+and rebuild every Rust program when it changes. Programs that ship
+(Kovalen-apps) pin their tool chain with a `rust-toolchain.toml` in the
+crate, which rustup follows.
+
 ### 2.1 One file: `tools/kovalen-rustc`
 
 ```
@@ -71,9 +79,16 @@ build scripts and procedural macros still run on the PC):
 | `CARGO_PROFILE_DEV_PANIC`, `CARGO_PROFILE_RELEASE_PANIC` | `abort` |
 | `CC_x86_64_unknown_linux_musl`, `AR_...` | `kovalen-musl-gcc`, `ar`: C code a crate builds with the `cc` crate is compiled against Kovalen's musl too |
 
-Crates from crates.io are fetched by cargo on the PC as usual. The same
-settings can go into a crate's `.cargo/config.toml` instead of using the
-wrapper:
+Crates from crates.io are fetched by cargo on the PC as usual.
+
+`CARGO_ENCODED_RUSTFLAGS` takes the place of every other source of
+flags: cargo then ignores the `rustflags` of a crate's
+`.cargo/config.toml` (and `[target...] rustflags`), without a word. Give
+such flags to the wrapper in `RUSTFLAGS` (split on blanks, never expanded
+as file names) or `CARGO_ENCODED_RUSTFLAGS`; it adds them after its own.
+
+The same settings can go into a crate's `.cargo/config.toml` instead of
+using the wrapper:
 
 ```toml
 [build]
@@ -166,8 +181,15 @@ build stops, naming the problem, if:
 3. it is not a fixed-address static executable (`PT_INTERP`, `PT_DYNAMIC`
    or a PIE);
 4. a `PT_LOAD` segment is writable and executable;
-5. any function outside Kovalen's `libc.a` executes a `syscall`
-   instruction.
+5. any function outside Kovalen's `libc.a` executes a `syscall`,
+   `sysenter` or `int $0x80` instruction (or no system call instruction
+   is found at all: the disassembly was not readable).
+
+Check 5 is a **lint**, not a proof. It reads the disassembly and trusts
+symbol names: code made at run time or hidden in data is not seen, and a
+crate's function that happens to share the name of one of musl's own
+local helpers would pass. The guard that holds is the kernel's, where
+every call is checked like any other.
 
 The last one matters: a crate that makes a raw Linux system call itself
 (inline assembly, the `sc` or `syscalls` crates, rustix without
@@ -175,10 +197,21 @@ The last one matters: a crate that makes a raw Linux system call itself
 with a **Linux** number in `rax`. The kernel does not refuse it as foreign
 - it reads it as the Kovalen call with that number (Linux's `getpid` is 39,
 Kovalen's 39 is a different call), with that call's permission checks, so
-nothing is unsafe, but the program would misbehave in confusing ways. So
-it is refused at build time instead. Checked: a program with an inline
-`syscall` is refused, naming its `main`; a program built for Linux by
-plain `rustc --target x86_64-unknown-linux-musl` is refused (no note).
+nothing is unsafe, but the program would misbehave in confusing ways. The older ways in
+end the program: `int $0x80` meets a gate a program may not use (#GP,
+SIGSEGV: only the breakpoint gate is open to ring 3), and `sysenter`
+faults too (#GP on Intel, whose SYSENTER MSRs Kovalen never sets; #UD
+on AMD in 64-bit mode). So all three are refused at build time instead.
+`make rust-check-test` (part of `make test`) shows each refusal: a
+program with an inline `syscall`, `int 0x80` and `sysenter` (all three
+named), a program built for Linux by plain
+`rustc --target x86_64-unknown-linux-musl` (no note), and copies of
+`rusthello` stripped (no `__kv_dispatch`), made a PIE's type, given a
+`PT_INTERP`, and given a W+X segment.
+
+The check runs in the make rules and is in the SDK
+(`KOVALEN_RUST_CHECK`), not inside `kovalen-rustc`/`kovalen-cargo`: the
+wrappers can't tell which of cargo's outputs is the program to ship.
 
 ## 4. What works
 
@@ -198,7 +231,7 @@ check and ends with `rusttests PART: PASS (N checks)`):
 | allocation | a `Vec` grown to 32 MiB one push at a time, 48 MiB zeroed, 200,000 small boxes, `HashMap` and `BTreeMap` of 100,000 and 50,000, alignments up to 64 KiB, `try_reserve` of 1 TiB and of half the address space failing cleanly, 8 threads allocating at once | `rust_allocations_big_small_and_aligned_work` |
 | `std::process` | `Command::output` (stdout, stderr, environment, exit code 7), `status`, piped stdin, `try_wait`, `kill` (the child ends by signal 9), a missing program is `NotFound` (std uses `posix_spawn`) | `rust_command_spawns_waits_pipes_and_kills` |
 | `std::net` | TCP over 127.0.0.1: 10 clients, up to 27 KB each, `set_nodelay`, `shutdown(Write)`; a read time-out (`SO_RCVTIMEO`); `ConnectionRefused`; UDP both ways, `connect`ed; numeric `to_socket_addrs` | `rust_tcp_and_udp_work_over_loopback` |
-| `HashMap`'s keys | `getrandom(GRND_INSECURE)` on a generator not yet seeded waits instead of panicking (K584) | `rust_hashmap_waits_for_an_unseeded_generator` |
+| `HashMap`'s keys | `getrandom(GRND_INSECURE)` on a generator not yet seeded waits instead of panicking (K584); a fixed value hashes differently in two runs | `rust_hashmap_waits_for_an_unseeded_generator` |
 | exit codes | `process::exit(0, 3, 255)`, `ExitCode::from(42)`, `main` returning `Err` (`Error: ...`, exit 1) | `rust_exit_codes_reach_the_parent` |
 | panics | a panic in main or in a thread: std's message (`thread 'doomed' ... panicked at ...`), then SIGABRT; the program goes no further | `a_rust_panic_aborts_with_its_message` |
 | stack overflow | a thread's stack runs into musl's guard page: std's SIGSEGV handler, on its own `sigaltstack`, says `thread 'deep' ... has overflowed its stack` and aborts | `a_rust_threads_stack_overflow_is_reported` |

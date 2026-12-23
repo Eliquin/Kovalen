@@ -100,11 +100,18 @@ hidden long __kv_mmap(long address, long length, long prot, long flags, long fd,
 			return -19;         /* ENODEV: pipes, sockets, the console */
 		r.handle = KV_FD_HANDLE(e);
 	}
-	long got = __kv_err(KV2(SYS_MEMORY, MEMORY_MAP, &r));
-	if (got >= 0 && (r.flags & (MEMORY_FIXED | MEMORY_FIXED_NOREPLACE)) &&
-	    __kv_arena_touches((unsigned long)got, (unsigned long)got + (unsigned long)length))
-		__kv_arena_foreign((unsigned long)got, (unsigned long)got + (unsigned long)length);
-	return got;
+	/* MAP_FIXED over arena pages: they leave the arena first, under its
+	 * lock (arena.c), so no other thread is handed one of them while the
+	 * kernel maps over it. (MAP_FIXED_NOREPLACE can't land on the arena:
+	 * its chunks are mapped.) */
+	if ((r.flags & MEMORY_FIXED) && !(address & (PAGE - 1))) {
+		unsigned long start = (unsigned long)address;
+		unsigned long end = (start + (unsigned long)length + PAGE - 1) &
+		                    ~(unsigned long)(PAGE - 1);
+		if (end > start && __kv_arena_touches(start, end))
+			__kv_arena_foreign(start, end);
+	}
+	return __kv_err(KV2(SYS_MEMORY, MEMORY_MAP, &r));
 }
 
 hidden long __kv_munmap(long address, long length)

@@ -20,6 +20,14 @@
 #      Linux system call itself (inline assembly, the `sc` or `syscalls`
 #      crates, rustix's linux_raw back end) would reach the kernel with a
 #      Linux number and fail in a confusing way, so it is refused here.
+#      The same for `sysenter` and `int $0x80` (both a #GP on Kovalen:
+#      the program ends with SIGSEGV).
+#
+# Check 5 is a LINT, not a proof: it reads the disassembly for the three
+# instructions, attributes each to the function symbol it lies in, and
+# trusts the symbol names. Code that builds a system call at run time, or
+# hides one in data, is not seen; what stops such a program is the kernel,
+# where every call is checked as any other (docs/RUST.md section 3.3).
 # =============================================================================
 set -eu
 prog=${1:?usage: rust_check_program.sh PROGRAM LIBC.A}
@@ -46,14 +54,27 @@ if readelf -lW "$prog" | awk '$1 == "LOAD" && $7 ~ /W/ && $7 ~ /E/ { found = 1 }
     fail "a LOAD segment is writable and executable (W^X)"
 fi
 
+command -v objdump > /dev/null 2>&1 || fail "objdump (binutils) is needed for the system call check"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rust_check.XXXXXX")
-trap 'rm -f "$tmp/libc" "$tmp/callers" "$tmp/foreign"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/libc" "$tmp/disasm" "$tmp/callers" "$tmp/foreign"; rmdir "$tmp"' EXIT
+# The C library's functions, local ones (t) included: musl's own static
+# helpers make system calls (start_thread, do_setxid, ...). So a crate's
+# function that happens to share such a local name would pass: part of
+# why this is a lint.
 nm --defined-only "$libc" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TtWi]$/ { print $3 }' |
     sort -u > "$tmp/libc"
 [ -s "$tmp/libc" ] || fail "no functions read from $libc"
-objdump -d --no-show-raw-insn "$prog" |
-    awk '/^[0-9a-f]+ <.*>:$/ { fn = substr($2, 2, length($2) - 3) } $2 == "syscall" { print fn }' |
-    sort -u > "$tmp/callers"
+objdump -d --no-show-raw-insn "$prog" > "$tmp/disasm" ||
+    fail "objdump could not disassemble it"
+# The instruction is the last field of its line, alone or after a prefix
+# (`rex.W syscall`, `data16 syscall`): "(^|blank)syscall$". int $0x80
+# is written `int    $0x80`.
+awk '/^[0-9a-f]+ <.*>:$/ { fn = substr($2, 2, length($2) - 3); next }
+     /(^|[ \t])(syscall|sysenter)[ \t]*$/ || /[ \t]int[ \t]+\$0x80[ \t]*$/ { print fn }' \
+    "$tmp/disasm" | sort -u > "$tmp/callers"
+# musl itself makes system calls: none found means the disassembly was
+# not what this script expects - refuse rather than pass.
+[ -s "$tmp/callers" ] || fail "no system call instruction found at all: the check could not read the disassembly"
 comm -23 "$tmp/callers" "$tmp/libc" > "$tmp/foreign"
 if [ -s "$tmp/foreign" ]; then
     echo "rust_check_program: $prog: these functions execute a system call themselves, outside Kovalen's musl" >&2
