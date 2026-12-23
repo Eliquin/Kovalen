@@ -645,11 +645,12 @@ static void paint_row(struct view *v, const struct document *doc, const struct v
             if (c == '\t' || c == ' ') {
                 /* blank */
             } else if (c < 0x20 || c == 0x7F || (c >= 0x80 && c < 0xA0)) {
-                draw_control(s, xi, y, selected ? v->ink : v->control);
+                draw_control(s, xi, y, selected ? v->ink_selected : v->control);
             } else {
                 char bytes[4];
                 size_t n = gfx_utf8_encode(c, bytes);
-                gfx_draw_text_n(s, fonts.text, xi, text_y, bytes, n, v->ink);
+                gfx_draw_text_n(s, fonts.text, xi, text_y, bytes, n,
+                                selected ? v->ink_selected : v->ink);
             }
         }
         col += width;
@@ -825,6 +826,11 @@ void view_set_colors(struct view *v, const struct kui_theme *theme)
      * theme repaints the whole window anyway) */
     for (size_t i = 0; i < sizeof mine / sizeof mine[0]; i++)
         *mine[i] = colors[i];
+    /* High contrast (TK9): the selection is cyan (white when away), so
+     * the letters on it are the theme's on-accent black, as kui's own
+     * text boxes draw them; elsewhere they keep the ink. */
+    v->ink_selected = kui_theme_is_high_contrast(theme)
+                    ? kui_theme_color(theme, KUI_C_ON_ACCENT) : v->ink;
 }
 
 /* ------------------------------------------------------ for the meaning -- */

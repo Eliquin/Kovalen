@@ -1594,6 +1594,38 @@ static void paint_all(struct view *v, const struct document *doc)
     view_paint_scrollbars(v);
 }
 
+/* High contrast (TK9): selected letters are the theme's on-accent black
+ * on the cyan selection, never the white ink (1.4:1, unreadable). The
+ * first line is all selected; inside its first letters' cells every
+ * pixel is the selection's cyan or the letters' black and blends - no
+ * white. On the dark theme the ink stays the ink. */
+static bool test_contrast_selection(void)
+{
+    struct document doc;
+    doc_init(&doc);
+    CHECK(doc_type(&doc, "MMMM\nnot chosen", 15) == 0);
+    doc_select(&doc, 0, 4);
+    struct view v;
+    CHECK(view_for(&v, &doc, false));
+    CHECK(v.ink_selected == v.ink);                 /* the dark theme */
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    view_set_colors(&v, hc);
+    uint32_t black = kui_theme_color(hc, KUI_C_ON_ACCENT) | 0xFF000000u;
+    CHECK(v.ink_selected == kui_theme_color(hc, KUI_C_ON_ACCENT));
+    paint_all(&v, &doc);
+    int32_t x0 = v.text.x + np_px(TEXT_PAD_X), y0 = v.text.y;
+    int blacks = 0, whites = 0;
+    for (int32_t y = y0; y < y0 + fonts.text->line_height; y++)
+        for (int32_t x = x0; x < x0 + 4 * fonts.cell; x++) {
+            uint32_t p = gfx_get_pixel(&perf_surface, x, y) | 0xFF000000u;
+            blacks += p == black;
+            whites += p == 0xFFFFFFFFu;
+        }
+    CHECK(blacks > 0 && whites == 0);
+    doc_free(&doc);
+    return true;
+}
+
 #define PERF_LINE_END_NEEDLE "the needle at the very end"
 
 static bool test_big_file(void)
@@ -2497,6 +2529,7 @@ int notepad_selftest(void)
         { "replace all speed",      test_replace_speed },
         { "recent file labels",     test_recent_label },
         { "the window",             test_window },
+        { "high contrast selection", test_contrast_selection },
         { "the window with 5 MB",   test_window_speed },
         { "golden pictures",        test_pictures },
     };

@@ -203,11 +203,20 @@ static void draw_month(struct gfx_surface *s, struct gfx_rect body)
         }
         char num[4];
         snprintf(num, sizeof num, "%u", d.day);
-        struct gfx_rect nr = gfx_rect_make(r.x + PX(6), r.y + PX(5), PX(24), PX(22));
+        /* The number's box is 24 x 22 points, or wider when the person's
+         * text size (Settings > Accessibility) makes "28" wider than that:
+         * a day number is never cut to "..." (TK9). */
+        const struct gfx_font *nf = day == today ? FONT(STRONG) : FONT(BODY);
+        int32_t nw = gfx_text_width(nf, num) + PX(6);
+        if (nw < PX(24))
+            nw = PX(24);
+        if (nw > r.w - PX(8))
+            nw = r.w - PX(8) > 0 ? r.w - PX(8) : 0;
+        struct gfx_rect nr = gfx_rect_make(r.x + PX(6), r.y + PX(5), nw, PX(22));
         if (day == today) {
-            float radius = (float)PX(22) / 2.0f;
-            gfx_fill_circle(s, (float)nr.x + radius + (float)(PX(24) - PX(22)) / 2.0f,
-                            (float)nr.y + radius, radius, INK(ACCENT));
+            float radius = (float)(nw - PX(2) > PX(22) ? nw - PX(2) : PX(22)) / 2.0f;
+            gfx_fill_circle(s, (float)nr.x + (float)nw / 2.0f,
+                            (float)nr.y + (float)PX(22) / 2.0f, radius, INK(ACCENT));
             gfx_draw_text_in(s, FONT(STRONG), nr, num, GFX_ALIGN_CENTER, INK(ON_ACCENT));
         } else {
             uint32_t ink = !this_month ? INK(DISABLED) : weekend(day) ? INK(TEXT_2) : INK(TEXT);

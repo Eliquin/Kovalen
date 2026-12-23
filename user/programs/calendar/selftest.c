@@ -866,6 +866,10 @@ static void test_app_model(void)
 #define GOLDEN_CALENDAR_MONTH_LIGHT  0xf8f6785b469fbf97ull
 #define GOLDEN_CALENDAR_WEEK_150     0x45e27f031c1dc097ull
 #define GOLDEN_CALENDAR_MONTH_SUNDAY 0x8926bbecedfef772ull
+/* TK9: the month at 150% text (its day numbers whole, not "..."), and in
+ * high contrast */
+#define GOLDEN_CALENDAR_MONTH_TEXT_150 0xea73e90653abc1f2ull
+#define GOLDEN_CALENDAR_MONTH_CONTRAST 0xf4d3c73f54f9c74bull
 
 static const char picture_events[] =
     "event id=00000101 date=2026-12-07 time=09:00-10:30 color=blue title=\"Planning\" place=\"Room 2\"\n"
@@ -968,6 +972,14 @@ static void test_pictures(void)
     shown_choices = &us;
     app.view = VIEW_MONTH;
     picture("month-sunday", GOLDEN_CALENDAR_MONTH_SUNDAY);
+    struct kui_choices text = *kui_get_choices(NULL);
+    text.text_size = 150;
+    shown_choices = &text;
+    picture("month-text-150", GOLDEN_CALENDAR_MONTH_TEXT_150);
+    struct kui_choices contrast = *kui_get_choices(NULL);
+    contrast.high_contrast = true;
+    shown_choices = &contrast;
+    picture("month-contrast", GOLDEN_CALENDAR_MONTH_CONTRAST);
     shown_choices = NULL;
     cal_store_free(&app.store);
     app = saved;

@@ -730,6 +730,8 @@ struct view {
 
     /* The theme's colours for the text (view_set_colors). */
     uint32_t paper, ink, control, selection, selection_away, match, wrap_mark;
+    uint32_t ink_selected;              /* the text on a selection: the ink, or
+                                           black on high contrast's cyan (TK9) */
     uint32_t scroll_thumb, scroll_near, scroll_drag, scroll_track;
 
     /* What must be repainted: kui is given these as the element's changed
