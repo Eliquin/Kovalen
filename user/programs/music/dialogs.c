@@ -226,10 +226,13 @@ bool dialog_update(const struct kui_msg *m)
 {
     switch (m->msg) {
     case MSG_DIALOG:
-        if (m->what == KUI_WHAT_CLOSE)
+        if (m->what == KUI_WHAT_CLOSE) {
+            lists_dialog_closed();
             dialog_close();
+        }
         return true;
     case MSG_DLG_DONE:
+        lists_dialog_closed();
         dialog_close();
         return true;
     case MSG_DLG_FIELD:
@@ -288,7 +291,7 @@ bool dialog_update(const struct kui_msg *m)
         add_suggestion((int)(m->msg - MSG_DLG_SUGGEST));
         return true;
     }
-    return false;
+    return lists_dialog_update(m);
 }
 
 /* ---------------------------------------------------------- the views -- */
@@ -446,4 +449,6 @@ void dialog_view(kui_ui *ui, struct art_ref *ref, struct kui_painter *painter)
         properties_view(ui, ref, painter);
     else if (app.dialog == DIALOG_FOLDERS)
         folders_view(ui);
+    else
+        lists_dialog_view(ui);
 }

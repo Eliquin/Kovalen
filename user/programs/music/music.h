@@ -19,6 +19,9 @@
  *               icons, the covers or initials, the playing mark, the
  *               visualiser, the transport buttons
  *   dialogs.c   Properties and Library folders: their state and actions
+ *   listcmds.c  playlists in the window: the Playlists page, New, Rename,
+ *               Delete (asked, person only), Add to playlist, the queue
+ *               kept between runs (the lists' file is playlist.c, core)
  *   scenes.c    the window headless: the reference pictures and the
  *               window self-test (a person's clicks and keys, as messages)
  *
@@ -64,7 +67,8 @@
 #define SCAN_SLICE_PLAYING_MS 8
 #define SCAN_SLICE_MS         30
 
-enum view { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS, VIEW_QUEUE, VIEW_COUNT };
+enum view { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS, VIEW_QUEUE, VIEW_PLAYLISTS,
+            VIEW_COUNT };
 
 /* The song table's columns. */
 enum column { COL_NUMBER, COL_TITLE, COL_ARTIST, COL_ALBUM, COL_YEAR, COL_TIME,
@@ -99,6 +103,11 @@ enum msg {
     MSG_VIEW,                   /* a view in the sidebar (+ enum view)       */
     MSG_FOLDERS_BUTTON = MSG_VIEW + VIEW_COUNT,
     MSG_PLAY_ALL, MSG_SHUFFLE_ALL, MSG_BACK, MSG_CLEAR_QUEUE, MSG_UNDO,
+    MSG_NEW_PLAYLIST, MSG_SAVE_QUEUE,  /* the header's buttons                 */
+    MSG_DLG_NAME,               /* the name box of New/Rename/Save as        */
+    MSG_DLG_OK,                 /* its Save or Create; Add to's Add          */
+    MSG_DLG_LIST,               /* Add to playlist's list (value: index)     */
+    MSG_DLG_DELETE,             /* Delete playlist's Delete (person only)    */
     MSG_SORT,                   /* a column's header (+ enum column)         */
     MSG_PICK = MSG_SORT + COL_COUNT,    /* the list: chosen, opened, menu    */
     MSG_NOW,                    /* the cover and title in the bar            */
@@ -127,6 +136,8 @@ enum action {
     ACT_PLAY, ACT_PLAY_NEXT, ACT_ADD_TO_QUEUE, ACT_OPEN_LOCATION, ACT_PROPERTIES,
     ACT_REMOVE_FROM_QUEUE, ACT_MOVE_UP, ACT_MOVE_DOWN, ACT_CLEAR_QUEUE,
     ACT_PLAY_GROUP, ACT_SHUFFLE_GROUP, ACT_QUEUE_GROUP, ACT_PLAY_GROUP_NEXT,
+    ACT_ADD_TO_PLAYLIST, ACT_ADD_GROUP_TO_PLAYLIST, ACT_REMOVE_FROM_PLAYLIST,
+    ACT_RENAME_PLAYLIST, ACT_DELETE_PLAYLIST,
     ACT_COUNT
 };
 
@@ -157,7 +168,10 @@ struct menu_item {
     bool enabled;
 };
 
-enum dialog_kind { DIALOG_NONE, DIALOG_PROPERTIES, DIALOG_FOLDERS };
+enum dialog_kind { DIALOG_NONE, DIALOG_PROPERTIES, DIALOG_FOLDERS, DIALOG_NAME, DIALOG_ADD_TO,
+                   DIALOG_DELETE };
+/* What the name dialog is for. */
+enum name_for { NAME_NEW, NAME_RENAME, NAME_SAVE_QUEUE };
 #define PROP_LINES   16
 #define SUGGEST_MAX  10
 
@@ -288,6 +302,18 @@ struct app {
     int       suggest_count;
     char      problem[160];
 
+    /* Playlists (listcmds.c): the lists, the file they are kept in. */
+    struct playlists playlists;
+    bool      playlists_dirty;          /* changed since saved               */
+    uint32_t  groups_lists_version;     /* playlists.version the tiles show  */
+    uint32_t  rows_lists_version;       /* ...and the rows                   */
+    enum name_for name_for;             /* the name dialog                   */
+    long      name_target;              /* the playlist renamed or deleted   */
+    char      name_field[PLAYLIST_NAME_MAX];
+    uint32_t *pending_ids;              /* songs for Add to playlist (owned) */
+    size_t    pending_count;
+    long      add_choice;               /* the list chosen in Add to, -1     */
+
     /* Settings remembered. */
     char      last_folder[MUSIC_PATH_MAX];
     char      home[MUSIC_PATH_MAX];
@@ -307,6 +333,26 @@ void  app_count_library(void);
 void  utf8_trim(char *text);
 void  tray_menu_chosen(long index);
 bool  can_undo_clear(void);
+bool  ordered_view(void);         /* rows are places: the queue, a playlist */
+struct playlist *open_playlist(void);
+void  cmd_remove_row(long row);
+void  cmd_row_move(long from, long to);
+/* listcmds.c */
+#define PLAYLISTS_PATH "/config/music-playlists.txt"
+void  playlists_start(void);
+void  playlists_store(void);
+void  playlists_keep_queue(void);
+bool  playlists_restore_queue(const char *resume_path);
+size_t playlist_groups(struct group **out);
+uint32_t *playlist_ids(size_t index, size_t *count);
+void  cmd_new_playlist(void);
+void  cmd_save_queue_as(void);
+void  cmd_add_to_playlist(uint32_t *ids, size_t count);   /* takes ids */
+void  cmd_rename_playlist(long index);
+void  cmd_delete_playlist(long index);
+bool  lists_dialog_update(const struct kui_msg *m);
+void  lists_dialog_view(kui_ui *ui);
+void  lists_dialog_closed(void);
 void  cmd_undo_clear(void);
 bool  showing_tiles(void);
 long  item_count(void);
@@ -362,7 +408,7 @@ int   ui_setup(kui_ui *ui);         /* the app's templates                */
 
 /* art.c */
 enum icon { ICON_PLAY, ICON_PAUSE, ICON_PREV, ICON_NEXT, ICON_SPEAKER, ICON_NOTE, ICON_FOLDER,
-            ICON_PERSON, ICON_DISC, ICON_LIST, ICON_COUNT };
+            ICON_PERSON, ICON_DISC, ICON_LIST, ICON_PLAYLIST, ICON_COUNT };
 void  icon_draw(struct gfx_surface *s, enum icon which, int32_t x, int32_t y, int32_t size,
                 uint32_t color);
 int   icon_surface(enum icon which, int32_t size, struct gfx_surface *out);

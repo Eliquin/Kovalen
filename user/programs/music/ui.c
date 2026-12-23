@@ -37,7 +37,7 @@
 #define TABLE_X      12             /* the table's left, in the main area     */
 
 static const char *const view_names[VIEW_COUNT] = { "Songs", "Albums", "Artists", "Folders",
-                                                    "Queue" };
+                                                    "Queue", "Playlists" };
 static const char *const column_names[COL_COUNT] = { "#", "Title", "Artist", "Album", "Year",
                                                      "Time", "Format" };
 
@@ -357,10 +357,16 @@ static void header_text(char *sub, size_t size, const char **title)
             size_t n = strlen(sub);
             snprintf(sub + n, size - n, "  \xC2\xB7  %u", g->year);
         }
+        if (app.view == VIEW_PLAYLISTS && app.search_length == 0 && app.row_count < g->songs) {
+            size_t n = strlen(sub);
+            snprintf(sub + n, size - n, "  \xC2\xB7  %u not found (kept)",
+                     g->songs - (uint32_t)app.row_count);
+        }
     } else if (showing_tiles()) {
         snprintf(sub, size, "%zu %s", app.tile_count,
                  app.view == VIEW_ALBUMS ? (app.tile_count == 1 ? "album" : "albums")
                  : app.view == VIEW_ARTISTS ? (app.tile_count == 1 ? "artist" : "artists")
+                 : app.view == VIEW_PLAYLISTS ? (app.tile_count == 1 ? "playlist" : "playlists")
                  : (app.tile_count == 1 ? "folder" : "folders"));
     } else {
         char length[24];
@@ -400,11 +406,23 @@ static void header(kui_ui *ui)
         }
         bool any = app.row_count > 0;
         kui_row(ui, KUI_KEY("actions"), .height = KUI_FIXED(42), .gap = 10, .pad = { .top = 10 }) {
-            if (app.view == VIEW_QUEUE) {
+            if (app.view == VIEW_PLAYLISTS && showing_tiles()) {
+                kui_button(ui, "New playlist", KUI_KEY("new-playlist"), .width = KUI_FIXED(132),
+                           .height = KUI_FIXED(32), .variant = KUI_BUTTON_PRIMARY,
+                           .msg = MSG_NEW_PLAYLIST,
+                           .flags = app.playlists.count < PLAYLISTS_MAX ? 0 : KUI_DISABLED,
+                           .tooltip = app.playlists.count < PLAYLISTS_MAX
+                                    ? "Make an empty playlist"
+                                    : "Music keeps at most 100 playlists");
+            } else if (app.view == VIEW_QUEUE) {
                 if (can_undo_clear())
                     kui_button(ui, "Undo", KUI_KEY("undo"), .width = KUI_FIXED(96),
                                .height = KUI_FIXED(32), .msg = MSG_UNDO,
                                .tooltip = "Put back the songs just cleared (Ctrl+Z)");
+                kui_button(ui, "Save as playlist", KUI_KEY("save-queue"), .width = KUI_FIXED(148),
+                           .height = KUI_FIXED(32), .msg = MSG_SAVE_QUEUE,
+                           .flags = app.queue.count ? 0 : KUI_DISABLED,
+                           .tooltip = "Keep these songs, in this order, as a playlist");
                 kui_button(ui, "Clear queue", KUI_KEY("clear"), .width = KUI_FIXED(120),
                            .height = KUI_FIXED(32), .msg = MSG_CLEAR_QUEUE,
                            .flags = app.queue.count ? 0 : KUI_DISABLED,
@@ -433,7 +451,7 @@ static void table_header(kui_ui *ui, const struct columns *c)
     static const enum sort_column by[COL_COUNT] = { SORT_TRACK, SORT_TITLE, SORT_ARTIST,
                                                     SORT_ALBUM, SORT_YEAR, SORT_TIME,
                                                     SORT_FORMAT };
-    bool queue = app.view == VIEW_QUEUE;
+    bool queue = ordered_view();             /* places, not a sort */
     kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(TABLE_HEAD_H),
             .pad = { .left = TABLE_X }) {
         for (int i = 0; i < COL_COUNT; i++) {
@@ -482,7 +500,7 @@ static void song_row(kui_ui *ui, uint32_t row, uint32_t slot, const struct colum
                             : app.player.state == PLAYER_PAUSED ? ", paused" : ", current")
                          : "",
                  playable ? "" : ", can't be played");
-    bool drag = app.view == VIEW_QUEUE && app.search_length == 0;
+    bool drag = ordered_view() && app.search_length == 0;
     kui_item(ui, .value = (int32_t)row, KUI_KEY_N("row", row), .checked = chosen,
              .name = name) {
         kui_stack(ui, KUI_KEY("in"), .width = KUI_GROW, .height = KUI_GROW) {
@@ -506,7 +524,7 @@ static void song_row(kui_ui *ui, uint32_t row, uint32_t slot, const struct colum
                                            .painter = &mark_p);
                                 continue;
                             }
-                            if (app.view == VIEW_QUEUE)
+                            if (ordered_view())
                                 snprintf(text, sizeof text, "%u", app.rows[row] + 1);
                             else if (song->track > 0)
                                 snprintf(text, sizeof text, "%u", song->track);
@@ -614,6 +632,14 @@ static void empty_page(kui_ui *ui)
     if (app.search_length > 0) {
         title = "Nothing matches the search";
         hint = "Search looks in titles, artists, albums and file names. Esc clears it.";
+    } else if (app.view == VIEW_PLAYLISTS && showing_tiles()) {
+        title = "No playlists yet";
+        hint = "Make one with New playlist, or save the queue as a playlist from the Queue "
+               "page. Right-click songs, albums or artists and choose Add to playlist.";
+    } else if (app.view == VIEW_PLAYLISTS) {
+        title = "This playlist is empty";
+        hint = "Right-click songs, albums or artists and choose Add to playlist. Songs whose "
+               "files are gone are kept in the list and come back with their disk.";
     } else if (app.view == VIEW_QUEUE) {
         title = "The queue is empty";
         hint = "Double-click a song to play it with the songs around it, or right-click "

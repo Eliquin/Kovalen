@@ -1,8 +1,9 @@
 /*
  * core.h - the part of Music that has no window: reading files, the
- * decoders, tags, the resampler, the player engine, the library and the
- * queue. `music --selftest` checks all of it (selftest.c), and none of it
- * draws anything - music.h adds the user interface on top.
+ * decoders, tags, the resampler, the player engine, the library, the
+ * queue and the playlists file (playlist.c). `music --selftest` checks
+ * all of it (selftest.c), and none of it draws anything - music.h adds
+ * the user interface on top.
  *
  * THE PATH OF A SAMPLE
  *
@@ -596,6 +597,55 @@ enum group_kind { GROUP_ALBUM, GROUP_ARTIST, GROUP_FOLDER };
 size_t library_groups(const struct library *lib, enum group_kind kind, struct group **out);
 void   library_groups_free(struct group *groups, size_t count);
 bool   song_in_group(const struct song *s, enum group_kind kind, const struct group *g);
+
+/* ============================================================ playlists == */
+/* playlist.c: named lists of song paths, and the queue kept between
+ * runs, in one text file read with every size bounded. */
+
+#define PLAYLISTS_MAX        100
+#define PLAYLIST_NAME_MAX    64          /* bytes with the NUL               */
+#define PLAYLIST_SONGS_MAX   5000
+#define PLAYLIST_LINE_MAX    (MUSIC_PATH_MAX * 2 + 16)
+#define PLAYLISTS_FILE_MAX   (8u << 20)
+
+struct playlist {
+    char    name[PLAYLIST_NAME_MAX];
+    char  **paths;                  /* owned                                 */
+    size_t  count, capacity;
+};
+
+struct playlists {
+    struct playlist *lists;
+    size_t   count, capacity;
+    struct playlist queue;          /* the queue as it was saved (paths)     */
+    bool     has_queue;
+    long     queue_current;         /* -1: none                              */
+    uint32_t version;               /* bumped on every change of the lists   */
+};
+
+/* A name as kept: spaces at the ends trimmed, 1..63 bytes, no control
+ * characters. 0, -EINVAL or -ENAMETOOLONG. */
+int  playlist_name_check(const char *name, char *out, size_t size);
+long playlist_find(const struct playlists *pl, const char *name);
+/* The new list's index, or -EINVAL/-ENAMETOOLONG (the name), -EEXIST,
+ * -ENOSPC (PLAYLISTS_MAX), -ENOMEM. */
+long playlist_create(struct playlists *pl, const char *name);
+int  playlist_rename(struct playlists *pl, size_t index, const char *name);
+int  playlist_delete(struct playlists *pl, size_t index);
+/* An absolute path without control characters: 0, -EINVAL, -ENAMETOOLONG,
+ * -ENOSPC (PLAYLIST_SONGS_MAX), -ENOMEM. */
+int  playlist_add_path(struct playlist *p, const char *path);
+bool playlist_remove_at(struct playlist *p, size_t at);
+bool playlist_move(struct playlist *p, size_t from, size_t to);
+void playlists_free(struct playlists *pl);
+/* Read the file's text (changed in place; text[size] must be '\0'). Lines
+ * that break a rule are skipped and counted. 0, -EINVAL (not this
+ * format), -EFBIG. */
+int  playlists_parse(struct playlists *pl, char *text, size_t size, size_t *skipped);
+int  playlists_load(struct playlists *pl, const char *path, size_t *skipped);
+/* The file's text (malloc'd), or -ENOMEM. */
+int  playlists_text(const struct playlists *pl, char **text, size_t *size);
+int  playlists_save(const struct playlists *pl, const char *path);
 
 /* ============================================================ self-test == */
 

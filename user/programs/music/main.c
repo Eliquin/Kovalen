@@ -33,7 +33,7 @@
  * KEYS
  *   Space play/pause      Ctrl+Left/Right previous/next song
  *   Left/Right seek 5 s   Up/Down volume        M mute
- *   Ctrl+F search         Esc clears it         Ctrl+1..5 the views
+ *   Ctrl+F search         Esc clears it         Ctrl+1..6 the views
  *   S shuffle, R repeat   PgUp/PgDn/Home/End and Shift+Up/Down select
  *   Enter plays the selected song               Alt+Enter Properties
  *   Menu key or Shift+F10 the song's menu       Ctrl+Q quit
@@ -47,6 +47,11 @@
  * The library itself (what was found in the folders, with tags) is a
  * cache in /config/music-library.txt, so Music opens at once and only
  * looks at files that changed.
+ *
+ * PLAYLISTS (the Playlists page, Ctrl+6) and the queue as it was at exit
+ * are kept in /config/music-playlists.txt (playlist.c): saved as each
+ * list changes, the queue at exit; the queue comes back when its song is
+ * the one to resume.
  *
  * ONE THREAD, TIMERS FOR THE REST. The sound engine, the library scan and
  * the window share one thread (music.h). A tick timer feeds the engine
@@ -68,7 +73,7 @@ struct app app;
 #define SEEK_SETTLE_MS   200        /* the seek bar let go (or keys done)     */
 
 static const char *const view_keys[VIEW_COUNT] = { "songs", "albums", "artists", "folders",
-                                                   "queue" };
+                                                   "queue", "playlists" };
 static const char *const sort_keys[SORT_COUNT] = { "track", "title", "artist", "album", "year",
                                                    "time", "format" };
 static const char *const repeat_keys[3] = { "off", "all", "one" };
@@ -173,6 +178,13 @@ static void restore_resume(void)
     const char *path = settings_get_string(app.prefs, "resume", "path", "");
     if (path[0] != '/')
         return;
+    /* the whole queue, kept with the playlists, when its song is this one */
+    if (playlists_restore_queue(path)) {
+        int64_t at = settings_get_int_in(app.prefs, "resume", "position", 0, 0, 24 * 3600 * 1000);
+        app.resume_ms = (uint32_t)at;
+        app.decode_index = app.queue.current;
+        return;
+    }
     struct file_info info;
     if (file_stat(path, &info) < 0)
         return;
@@ -453,7 +465,7 @@ static void on_key(uint32_t key, uint32_t mods)
         (void)kui_act(kui_app_ui(app.kui), ui_search_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
         return;
     }
-    if (ctrl && key >= '1' && key <= '5') {
+    if (ctrl && key >= '1' && key < '1' + VIEW_COUNT) {
         app_set_view((enum view)(key - '1'));
         focus_list_soon();
         return;
@@ -476,7 +488,7 @@ static void on_key(uint32_t key, uint32_t mods)
         return;
     }
     if (alt && (key == KUI_KEY_UP || key == KUI_KEY_DOWN)) {
-        if (app.view == VIEW_QUEUE && app.selected >= 0)
+        if (ordered_view() && app.selected >= 0)
             do_action(key == KUI_KEY_UP ? ACT_MOVE_UP : ACT_MOVE_DOWN, app.selected);
         return;
     }
@@ -515,8 +527,14 @@ static void on_key(uint32_t key, uint32_t mods)
             cmd_play_row(app.selected);
         return;
     case KUI_KEY_DELETE:
-        if (app.view == VIEW_QUEUE && app.selected >= 0)
-            cmd_queue_remove_row(app.selected);
+        if (ordered_view() && app.selected >= 0)
+            cmd_remove_row(app.selected);
+        else if (app.view == VIEW_PLAYLISTS && showing_tiles() && app.selected >= 0)
+            do_action(ACT_DELETE_PLAYLIST, app.selected);     /* asks first */
+        return;
+    case KUI_KEY_F2:
+        if (app.view == VIEW_PLAYLISTS && showing_tiles() && app.selected >= 0)
+            do_action(ACT_RENAME_PLAYLIST, app.selected);
         return;
     case KUI_KEY_BACKSPACE:
         cmd_back();
@@ -591,7 +609,7 @@ static void on_pick(const struct kui_msg *m)
  * song to where it is let go. */
 static void on_grip(const struct kui_msg *m, long row)
 {
-    if (row < 0 || (size_t)row >= app.row_count || app.view != VIEW_QUEUE)
+    if (row < 0 || (size_t)row >= app.row_count || !ordered_view())
         return;
     uint32_t scale = kui_scale(kui_app_ui(app.kui));
     int32_t row_px = kui_scaled(ROW_H, scale);
@@ -624,7 +642,7 @@ static void on_grip(const struct kui_msg *m, long row)
     case KUI_WHAT_UP:
         if (app.dragging && app.drag_row == row && app.drop_row >= 0 && app.drop_row != row &&
             (size_t)app.drop_row < app.row_count)
-            cmd_queue_move((long)app.rows[row], (long)app.rows[app.drop_row]);
+            cmd_row_move((long)app.rows[row], (long)app.rows[app.drop_row]);
         app.drag_row = -1;
         app.dragging = false;
         app.drop_row = -1;
@@ -805,6 +823,12 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         case MSG_UNDO:
             cmd_undo_clear();
             break;
+        case MSG_NEW_PLAYLIST:
+            cmd_new_playlist();
+            break;
+        case MSG_SAVE_QUEUE:
+            cmd_save_queue_as();
+            break;
         case MSG_CLEAR_QUEUE:
             cmd_clear_queue();
             if (person)
@@ -896,6 +920,8 @@ void app_free(void)
     queue_free(&app.queue);
     if (app.undo_kept)
         queue_free(&app.undo_queue);
+    playlists_free(&app.playlists);
+    free(app.pending_ids);
     settings_close(app.prefs);
     memset(&app, 0, sizeof app);
 }
@@ -907,6 +933,8 @@ void app_reset(void)
     app.selected = app.group_open = app.drag_row = app.drop_row = app.menu_target = -1;
     app.decode_index = -1;
     app.tray_menu_playing = -1;
+    app.playlists.queue_current = -1;
+    app.name_target = app.add_choice = -1;
     app.volume = 70;
     app.window_w = WINDOW_W_DEFAULT;
     app.window_h = WINDOW_H_DEFAULT;
@@ -957,6 +985,7 @@ int main(int argc, char **argv)
     else
         strlcpy(app.home, "/", sizeof app.home);
     int loaded = library_load(&app.lib, LIBRARY_CACHE_PATH);
+    playlists_start();
     if (loaded < 0) {
         /* The first time: the home's Music folder (made if missing). */
         char music[MUSIC_PATH_MAX];
@@ -975,6 +1004,8 @@ int main(int argc, char **argv)
         printf("music: can't open the window: %s\n", error_name(-r));
 
     save_settings();
+    playlists_keep_queue();
+    playlists_store();
     if (app.player.state == PLAYER_PLAYING)
         player_pause(&app.player);      /* a gentle fade, no click */
     library_scan_cancel(&app.lib);

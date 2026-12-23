@@ -72,6 +72,12 @@ static const struct shape shapes[ICON_COUNT] = {
                            { 4, { 0.12f, 0.88f, 0.88f, 0.12f }, { 0.45f, 0.45f, 0.55f, 0.55f } },
                            { 4, { 0.12f, 0.66f, 0.66f, 0.12f }, { 0.7f, 0.7f, 0.8f, 0.8f } } },
                       0, {0}, {0}, {0} },
+    /* three lines and a note: a list of songs */
+    [ICON_PLAYLIST] = { 4, { { 4, { 0.1f, 0.62f, 0.62f, 0.1f }, { 0.18f, 0.18f, 0.28f, 0.28f } },
+                             { 4, { 0.1f, 0.62f, 0.62f, 0.1f }, { 0.4f, 0.4f, 0.5f, 0.5f } },
+                             { 4, { 0.1f, 0.42f, 0.42f, 0.1f }, { 0.62f, 0.62f, 0.72f, 0.72f } },
+                             { 4, { 0.78f, 0.88f, 0.88f, 0.78f }, { 0.22f, 0.22f, 0.8f, 0.8f } } },
+                        1, { 0.71f }, { 0.8f }, { 0.15f } },
 };
 
 struct icon_mask {
@@ -222,7 +228,7 @@ static const struct gfx_surface *picture(enum picture which, enum icon icon, int
 const struct gfx_surface *nav_icon(enum view v)
 {
     static const enum icon icons[VIEW_COUNT] = { ICON_NOTE, ICON_DISC, ICON_PERSON, ICON_FOLDER,
-                                                 ICON_LIST };
+                                                 ICON_LIST, ICON_PLAYLIST };
     if ((unsigned)v >= VIEW_COUNT)
         return NULL;
     return picture((enum picture)(PIC_NAV + v), icons[v], 18);

@@ -1667,6 +1667,149 @@ static bool test_fuzz(void)
     return ok;
 }
 
+/* ---------------------------------------------------------- playlists -- */
+
+/* playlist.c: names, edits and their limits, the file written and read
+ * back the same, a power cut while saving, and damaged files - every
+ * byte flipped, cut short, lines too long, too many lists - read without
+ * a crash and within the limits. */
+static bool test_playlists(void)
+{
+    struct playlists pl = { 0 };
+    pl.queue_current = -1;
+    char clean[PLAYLIST_NAME_MAX];
+    CHECK(playlist_name_check("  Road trip ", clean, sizeof clean) == 0 &&
+          strcmp(clean, "Road trip") == 0);
+    CHECK(playlist_name_check("   ", clean, sizeof clean) == -EINVAL);
+    CHECK(playlist_name_check("a\tb", clean, sizeof clean) == -EINVAL);
+    char longname[PLAYLIST_NAME_MAX + 1];
+    memset(longname, 'x', sizeof longname - 1);
+    longname[sizeof longname - 1] = '\0';
+    CHECK(playlist_name_check(longname, clean, sizeof clean) == -ENAMETOOLONG);
+    CHECK(playlist_create(&pl, "Road trip") == 0);
+    CHECK(playlist_create(&pl, "Evening") == 1);
+    CHECK(playlist_create(&pl, "Road trip") == -EEXIST);
+    CHECK(playlist_rename(&pl, 1, "Road trip") == -EEXIST);
+    CHECK(playlist_rename(&pl, 1, "Late \\ night") == 0);
+    CHECK(playlist_rename(&pl, 7, "x") == -ENOENT);
+    CHECK(playlist_add_path(&pl.lists[0], "/disk0/a\tb.mp3") == -EINVAL);
+    CHECK(playlist_add_path(&pl.lists[0], "relative.mp3") == -EINVAL);
+    CHECK(playlist_add_path(&pl.lists[0], "/disk0/one.flac") == 0);
+    CHECK(playlist_add_path(&pl.lists[0], "/disk0/two \\ two.mp3") == 0);
+    CHECK(playlist_add_path(&pl.lists[0], "/disk0/three.wav") == 0);
+    CHECK(playlist_move(&pl.lists[0], 2, 0) && strcmp(pl.lists[0].paths[0], "/disk0/three.wav") == 0);
+    CHECK(!playlist_move(&pl.lists[0], 0, 3));
+    CHECK(playlist_remove_at(&pl.lists[0], 1) && pl.lists[0].count == 2);
+    pl.has_queue = true;
+    pl.queue_current = 1;
+    CHECK(playlist_add_path(&pl.queue, "/disk0/q1.mp3") == 0);
+    CHECK(playlist_add_path(&pl.queue, "/disk0/q2.mp3") == 0);
+
+    /* written and read back: the same text */
+    char *text = NULL, *again = NULL;
+    size_t size = 0, size2 = 0, skipped = 9;
+    CHECK(playlists_text(&pl, &text, &size) == 0);
+    char *copy = malloc(size + 1);
+    CHECK(copy != NULL);
+    memcpy(copy, text, size);
+    copy[size] = '\0';
+    struct playlists back = { 0 };
+    CHECK(playlists_parse(&back, copy, size, &skipped) == 0 && skipped == 0);
+    CHECK(back.count == 2 && strcmp(back.lists[1].name, "Late \\ night") == 0);
+    CHECK(back.lists[0].count == 2 && strcmp(back.lists[0].paths[1], "/disk0/two \\ two.mp3") == 0);
+    CHECK(back.has_queue && back.queue.count == 2 && back.queue_current == 1);
+    CHECK(playlists_text(&back, &again, &size2) == 0);
+    CHECK(size2 == size && memcmp(text, again, size) == 0);
+    free(again);
+    free(copy);
+
+    /* saved on the disk, and a save cut by a power failure keeps the old */
+    const char *path = TEST_DIR "/playlists.txt";
+    remove_tree(TEST_DIR, 0);
+    CHECK(dir_create(TEST_DIR) == 0);
+    CHECK(playlists_save(&pl, path) == 0);
+    CHECK(playlist_delete(&pl, 0) == 0 && pl.count == 1);
+    file_save_fail_step = FILE_SAVE_FAIL_SYNC;
+    CHECK(playlists_save(&pl, path) == -EIO);
+    file_save_fail_step = 0;
+    CHECK(playlists_load(&back, path, &skipped) == 0 && back.count == 2 && skipped == 0);
+
+    /* not this format, and too big */
+    char other[] = "kovalen-music-playlists 9\nplaylist\tx\n";
+    CHECK(playlists_parse(&back, other, sizeof other - 1, &skipped) == -EINVAL);
+    CHECK(playlists_parse(&back, other, PLAYLISTS_FILE_MAX + 1, &skipped) == -EFBIG);
+
+    /* lines that break the rules are skipped and counted */
+    char bad[] = "kovalen-music-playlists 1\r\n"
+                 "song\t/before/any.mp3\n"          /* no list yet           */
+                 "playlist\t\n"                     /* no name               */
+                 "song\t/its/song.mp3\n"            /* ...its songs go too   */
+                 "playlist\tA\n"
+                 "song\tnot/absolute\n"
+                 "song\t/a/1.mp3\textra\n"          /* a field too many      */
+                 "song\t/a/2.mp3\n"
+                 "playlist\tA\n"                    /* the same name again   */
+                 "song\t/dup.mp3\n"
+                 "queue\tnine\n"
+                 "queue\t5\n"                       /* past the end: 0       */
+                 "song\t/q.mp3\n"
+                 "queue\t0\n"                       /* a second queue        */
+                 "whatever\n"
+                 "song\t/a/3.mp3";                  /* no \n at the end      */
+    CHECK(playlists_parse(&back, bad, sizeof bad - 1, &skipped) == 0);
+    CHECK(back.count == 1 && back.lists[0].count == 1 &&
+          strcmp(back.lists[0].paths[0], "/a/2.mp3") == 0);
+    CHECK(back.has_queue && back.queue.count == 1 && back.queue_current == 0);
+    CHECK(skipped == 11);
+
+    /* the limits: more lists and songs than allowed are refused */
+    size_t cap = (PLAYLISTS_MAX + 5) * 16 + (PLAYLIST_SONGS_MAX + 5) * 12 + 64;
+    char *many = malloc(cap);
+    CHECK(many != NULL);
+    size_t at = (size_t)snprintf(many, cap, "kovalen-music-playlists 1\n");
+    at += (size_t)snprintf(many + at, cap - at, "playlist\tL0\n");
+    for (int i = 0; i < PLAYLIST_SONGS_MAX + 5; i++)
+        at += (size_t)snprintf(many + at, cap - at, "song\t/s%d\n", i);
+    for (int i = 1; i < PLAYLISTS_MAX + 5; i++)
+        at += (size_t)snprintf(many + at, cap - at, "playlist\tL%d\n", i);
+    CHECK(at < cap);
+    CHECK(playlists_parse(&back, many, at, &skipped) == 0);
+    CHECK(back.count == PLAYLISTS_MAX && back.lists[0].count == PLAYLIST_SONGS_MAX);
+    CHECK(skipped == 5 + 5);         /* the songs and the lists past the limits */
+    free(many);
+
+    /* damaged copies: a byte changed, cut short, a NUL inside */
+    uint64_t seed = 0x5EED0F11;
+    unsigned rounds = fast ? 300 : 3000;
+    char *damaged = malloc(size + 1);
+    CHECK(damaged != NULL);
+    for (unsigned r = 0; r < rounds; r++) {
+        memcpy(damaged, text, size);
+        size_t n = size - (r % 3 == 0 ? rng_next(&seed) % size : 0);
+        for (int k = 0; k < 1 + (int)(r % 4); k++)
+            damaged[rng_next(&seed) % n] = (char)(rng_next(&seed) & 0xFF);
+        damaged[n] = '\0';
+        if (playlists_parse(&back, damaged, n, &skipped) == 0) {
+            CHECK(back.count <= PLAYLISTS_MAX);
+            for (size_t i = 0; i < back.count; i++) {
+                CHECK(back.lists[i].count <= PLAYLIST_SONGS_MAX);
+                CHECK(strlen(back.lists[i].name) < PLAYLIST_NAME_MAX);
+                for (size_t k = 0; k < back.lists[i].count; k++)
+                    CHECK(back.lists[i].paths[k][0] == '/' &&
+                          strlen(back.lists[i].paths[k]) < MUSIC_PATH_MAX);
+            }
+            CHECK(back.queue_current >= -1 &&
+                  (back.queue_current < 0 || (size_t)back.queue_current < back.queue.count));
+        }
+    }
+    free(damaged);
+    free(text);
+    playlists_free(&back);
+    playlists_free(&pl);
+    remove_tree(TEST_DIR, 0);
+    return true;
+}
+
 /* -------------------------------------------------------------- speed -- */
 
 static bool test_speed(void)
@@ -1724,11 +1867,11 @@ static bool test_speed(void)
 static bool test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[MUSIC_SCENE_COUNT] = {
-        [MUSIC_SCENE_SONGS]      = { "songs", 0x86d7d09482a95e9full },
-        [MUSIC_SCENE_ALBUMS]     = { "albums", 0xbff521508e26c690ull },
-        [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0x4fcc1bb8d3c57322ull },
-        [MUSIC_SCENE_PROPERTIES] = { "properties", 0x455d432556cf25a5ull },
-        [MUSIC_SCENE_FOLDERS]    = { "folders", 0x92ea52373e005325ull },
+        [MUSIC_SCENE_SONGS]      = { "songs", 0x4dd793e49b913ee7ull },
+        [MUSIC_SCENE_ALBUMS]     = { "albums", 0x9bb50f97edf43f24ull },
+        [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0x2a9db59f014cf4b9ull },
+        [MUSIC_SCENE_PROPERTIES] = { "properties", 0x043fd7e648c459abull },
+        [MUSIC_SCENE_FOLDERS]    = { "folders", 0xb9f75fe3e3be9e23ull },
     };
     bool ok = true;
     for (int i = 0; i < MUSIC_SCENE_COUNT; i++) {
@@ -2037,6 +2180,119 @@ static bool test_window(void)
     CHECK(queue_set(&app.queue, kept, 2, 0) == 0);
     scene_step(win_app, &win_clock, NULL);
 
+    /* playlists: the queue saved as one (its name box takes the keys) */
+    kui_id actions = PATH("music", "body", "top", "main", "header", "actions");
+    CHECK(win_act(kui_child_id(actions, kui_key("save-queue")), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NAME && app.name_for == NAME_SAVE_QUEUE &&
+          strcmp(app.name_field, "Queue 1") == 0);
+    win_clock += 5;
+    scene_step(win_app, &win_clock, NULL);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(kui_focused(kui_app_ui(win_app)) == DIALOG("content", "name"));
+    CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "name"), "Road trip", 9,
+                       KUI_SOURCE_AGENT, 7) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(DIALOG("buttons", "ok"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NONE && app.playlists.count == 1 &&
+          strcmp(app.playlists.lists[0].name, "Road trip") == 0 &&
+          app.playlists.lists[0].count == 2);
+    /* the Playlists page (Ctrl+6): its tile opens with Enter, in the list's order */
+    win_key('6', KUI_MOD_CTRL);
+    CHECK(app.view == VIEW_PLAYLISTS && showing_tiles() && app.tile_count == 1);
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_ENTER, 0);
+    CHECK(ordered_view() && open_playlist() != NULL && app.row_count == 2);
+    CHECK(row_song(0)->id == kept[0]);
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_DOWN, KUI_MOD_ALT);            /* moved down */
+    CHECK(row_song(0)->id == kept[1] && row_song(1)->id == kept[0]);
+    win_key(KUI_KEY_DELETE, 0);                     /* the chosen one goes */
+    CHECK(app.playlists.lists[0].count == 1 && app.row_count == 1);
+    win_key(KUI_KEY_BACKSPACE, 0);
+    CHECK(showing_tiles());
+    /* a song added from its menu: Add to playlist..., the list, Add */
+    win_key('1', KUI_MOD_CTRL);
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_MENU, 0);
+    int add_item = -1;
+    for (int i = 0; i < app.menu_count; i++)
+        if (app.menu[i].label != NULL && app.menu[i].action == ACT_ADD_TO_PLAYLIST)
+            add_item = i;
+    CHECK(add_item >= 0);
+    kui_id song_menu = kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                    kui_key_n("menu", app.menu_generation));
+    CHECK(win_act(kui_child_id(song_menu, kui_key_n("item", (uint64_t)add_item)),
+                  KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_ADD_TO && app.pending_count == 1 && app.add_choice == 0);
+    uint32_t first = row_song(0)->id;
+    CHECK(win_act(DIALOG("buttons", "ok"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NONE && app.playlists.lists[0].count == 2 &&
+          app.pending_ids == NULL);
+    CHECK(strcmp(app.playlists.lists[0].paths[1], song_by_id(first)->path) == 0);
+    /* New playlist: a name in use is refused, saying why; Esc leaves */
+    win_key('6', KUI_MOD_CTRL);
+    CHECK(win_act(kui_child_id(actions, kui_key("new-playlist")), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NAME && strcmp(app.name_field, "Playlist 1") == 0);
+    CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "name"), "Road trip", 9,
+                       KUI_SOURCE_PERSON, 0) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(DIALOG("buttons", "ok"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NAME && strstr(app.problem, "that name already") != NULL &&
+          app.playlists.count == 1);
+    CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "name"), "Evening", 7,
+                       KUI_SOURCE_PERSON, 0) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(DIALOG("content", "name"), KUI_ACT_FOCUS) == 0);
+    win_key(KUI_KEY_ENTER, 0);                      /* Enter in the box saves */
+    CHECK(app.dialog == DIALOG_NONE && app.playlists.count == 2 && app.tile_count == 2);
+    CHECK(win_act(kui_child_id(actions, kui_key("new-playlist")), KUI_ACT_PRESS) == 0);
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(app.dialog == DIALOG_NONE && app.playlists.count == 2);
+    /* F2 renames the chosen tile */
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_F2, 0);
+    CHECK(app.dialog == DIALOG_NAME && app.name_for == NAME_RENAME &&
+          strcmp(app.name_field, "Road trip") == 0);
+    CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "name"), "Late night", 10,
+                       KUI_SOURCE_PERSON, 0) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(DIALOG("buttons", "ok"), KUI_ACT_PRESS) == 0);
+    CHECK(strcmp(app.playlists.lists[0].name, "Late night") == 0);
+    /* Delete asks first; an agent can't answer for the person */
+    win_focus_list();
+    win_key(KUI_KEY_END, 0);
+    win_key(KUI_KEY_DELETE, 0);
+    CHECK(app.dialog == DIALOG_DELETE && app.name_target == 1);
+    CHECK(kui_act(kui_app_ui(win_app), DIALOG("buttons", "ok"), KUI_ACT_PRESS, KUI_SOURCE_AGENT,
+                  7) == -EACCES);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.dialog == DIALOG_DELETE && app.playlists.count == 2);
+    CHECK(win_act(DIALOG("buttons", "ok"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NONE && app.playlists.count == 1 && app.tile_count == 1 &&
+          strcmp(app.playlists.lists[0].name, "Late night") == 0);
+    /* the queue kept for next time, and found again by its song */
+    uint32_t keep_ids[3] = { id_of_title("Velvet Static"), id_of_title("Paper Kites"),
+                             id_of_title("Glass Orchard") };
+    CHECK(keep_ids[0] && keep_ids[1] && keep_ids[2]);
+    CHECK(queue_set(&app.queue, keep_ids, 3, 1) == 0);
+    bool was_shuffle = app.queue.shuffle;
+    app.queue.shuffle = false;
+    CHECK(queue_set(&app.queue, keep_ids, 3, 1) == 0);
+    playlists_keep_queue();
+    CHECK(app.playlists.has_queue && app.playlists.queue.count == 3 &&
+          app.playlists.queue_current == 1);
+    queue_clear(&app.queue);
+    CHECK(!playlists_restore_queue(song_by_id(keep_ids[0])->path));   /* not its song */
+    CHECK(playlists_restore_queue(song_by_id(keep_ids[1])->path));
+    CHECK(app.queue.count == 3 && app.queue.current == 1 && app.queue.items[2] == keep_ids[2]);
+    app.queue.shuffle = was_shuffle;
+    scene_changed(win_app);
+    scene_step(win_app, &win_clock, NULL);
+
     /* the right-click menu, by the Menu key; Properties from it; Esc */
     win_key('1', KUI_MOD_CTRL);
     win_focus_list();
@@ -2098,7 +2354,7 @@ int music_selftest(int argc, char **argv)
         { "formats", test_formats }, { "wav", test_wav }, { "flac", test_flac },
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
-        { "fuzz", test_fuzz }, { "speed", test_speed }, { "pictures", test_pictures }, { "window", test_window },
+        { "fuzz", test_fuzz }, { "playlists", test_playlists }, { "speed", test_speed }, { "pictures", test_pictures }, { "window", test_window },
     };
     int failed = 0;
     uint64_t start = uptime_ms();

@@ -127,10 +127,30 @@ uint64_t current_position_ms(void)
     return app.ended ? 0 : app.resume_ms;
 }
 
+/* The rows are places, not songs: the queue's, or the open playlist's
+ * (a song may be in it twice; the order is the list's, not a sort). */
+bool ordered_view(void)
+{
+    return app.view == VIEW_QUEUE || (app.view == VIEW_PLAYLISTS && app.group_open >= 0);
+}
+
+struct playlist *open_playlist(void)
+{
+    if (app.view != VIEW_PLAYLISTS || app.group_open < 0 ||
+        (size_t)app.group_open >= app.playlists.count)
+        return NULL;
+    return &app.playlists.lists[app.group_open];
+}
+
 long row_song_index(long row)
 {
     if (row < 0 || (size_t)row >= app.row_count)
         return -1;
+    if (app.view == VIEW_PLAYLISTS) {
+        struct playlist *p = open_playlist();
+        uint32_t at = app.rows[row];
+        return p != NULL && at < p->count ? library_find_path(&app.lib, p->paths[at]) : -1;
+    }
     if (app.view == VIEW_QUEUE) {
         uint32_t at = app.rows[row];
         if (at >= app.queue.count)
@@ -162,7 +182,8 @@ bool row_is_current(long row)
 
 bool showing_tiles(void)
 {
-    return app.view >= VIEW_ALBUMS && app.view <= VIEW_FOLDERS && app.group_open < 0;
+    return ((app.view >= VIEW_ALBUMS && app.view <= VIEW_FOLDERS) || app.view == VIEW_PLAYLISTS) &&
+           app.group_open < 0;
 }
 
 long item_count(void)
@@ -193,7 +214,7 @@ static bool rows_reserve(size_t n)
 static void make_groups(void)
 {
     if (app.groups != NULL && app.groups_version == app.lib.version &&
-        app.groups_view == app.view)
+        app.groups_view == app.view && app.groups_lists_version == app.playlists.version)
         return;
     library_groups_free(app.groups, app.group_count);
     app.groups = NULL;
@@ -201,9 +222,13 @@ static void make_groups(void)
     free(app.tiles);
     app.tiles = NULL;
     app.tile_count = 0;
-    if (app.view < VIEW_ALBUMS || app.view > VIEW_FOLDERS)
+    if (app.view == VIEW_PLAYLISTS)
+        app.group_count = playlist_groups(&app.groups);     /* in the lists' order */
+    else if (app.view >= VIEW_ALBUMS && app.view <= VIEW_FOLDERS)
+        app.group_count = library_groups(&app.lib, view_group_kind(app.view), &app.groups);
+    else
         return;
-    app.group_count = library_groups(&app.lib, view_group_kind(app.view), &app.groups);
+    app.groups_lists_version = app.playlists.version;
     app.groups_version = app.lib.version;
     app.groups_view = app.view;
     /* The open group, found again by name (indexes change). */
@@ -244,7 +269,9 @@ void app_refresh_rows(bool force)
 {
     app_count_library();
     bool lib_changed = app.rows_version != app.lib.version;
-    bool queue_changed = app.view == VIEW_QUEUE && app.rows_queue_version != app.queue.version;
+    bool queue_changed = (app.view == VIEW_QUEUE && app.rows_queue_version != app.queue.version) ||
+                         (app.view == VIEW_PLAYLISTS &&
+                          app.rows_lists_version != app.playlists.version);
     uint64_t now = now_ms();
     if (!force && !app.rows_stale && !queue_changed &&
         !(lib_changed && (!app.lib.scanning || now - app.rows_made_ms >= ROWS_SCAN_MS)))
@@ -258,7 +285,7 @@ void app_refresh_rows(bool force)
             app.tiles[app.selected] < app.group_count)
             strlcpy(selected_group, app.groups[app.tiles[app.selected]].name,
                     sizeof selected_group);
-    } else if (app.view == VIEW_QUEUE) {
+    } else if (ordered_view()) {
         selected_id = app.selected >= 0 && (size_t)app.selected < app.row_count
                     ? app.rows[app.selected] + 1 : 0;     /* a position, + 1 */
     } else {
@@ -269,6 +296,7 @@ void app_refresh_rows(bool force)
     app.rows_stale = false;
     app.rows_version = app.lib.version;
     app.rows_queue_version = app.queue.version;
+    app.rows_lists_version = app.playlists.version;
     app.rows_made_ms = now;
     app.row_count = 0;
     make_groups();
@@ -289,6 +317,23 @@ void app_refresh_rows(bool force)
         }
         if (app.group_count > 0 && app.tiles == NULL)
             app_message(true, "Not enough memory to show the %zu groups.", app.group_count);
+    } else if (app.view == VIEW_PLAYLISTS) {
+        /* an open playlist: its places whose song is in the library */
+        struct playlist *p = open_playlist();
+        if (p == NULL) {
+            app.group_open = -1;            /* the list is gone */
+        } else if (rows_reserve(p->count)) {
+            for (size_t i = 0; i < p->count; i++) {
+                long k = library_find_path(&app.lib, p->paths[i]);
+                if (k < 0 || (app.search_length > 0 && !song_matches(&app.lib.songs[k], app.search)))
+                    continue;
+                if (selected_id == i + 1)
+                    new_selected = (long)app.row_count;
+                app.rows[app.row_count++] = (uint32_t)i;
+            }
+        } else {
+            app_message(true, "Not enough memory to show the playlist.");
+        }
     } else if (app.view == VIEW_QUEUE) {
         if (rows_reserve(app.queue.count)) {
             for (size_t i = 0; i < app.queue.count; i++) {
@@ -813,7 +858,7 @@ static const enum sort_column column_sort[COL_COUNT] = {
 
 void cmd_sort(enum column c)
 {
-    if (c >= COL_COUNT || app.view == VIEW_QUEUE || showing_tiles())
+    if (c >= COL_COUNT || ordered_view() || showing_tiles())
         return;
     enum sort_column s = column_sort[c];
     if (app.sort == s)
@@ -869,6 +914,10 @@ static uint32_t *group_ids(size_t g, size_t *count)
     uint32_t *idx = malloc((app.lib.count ? app.lib.count : 1) * sizeof *idx);
     if (idx == NULL)
         return NULL;
+    if (app.view == VIEW_PLAYLISTS) {
+        free(idx);
+        return playlist_ids(g, count);
+    }
     size_t n = 0;
     enum group_kind kind = view_group_kind(app.view);
     for (size_t i = 0; i < app.lib.count; i++)
@@ -980,6 +1029,42 @@ void cmd_undo_clear(void)
         play_queue_index(app.queue.current, app.undo_position_ms, false);
     app.rows_stale = true;
     update_title();
+}
+
+/* Move a place in the queue or the open playlist. */
+void cmd_row_move(long from, long to)
+{
+    struct playlist *p = open_playlist();
+    if (p == NULL) {
+        cmd_queue_move(from, to);
+        return;
+    }
+    if (from < 0 || to < 0 || !playlist_move(p, (size_t)from, (size_t)to))
+        return;
+    app.playlists.version++;
+    app.playlists_dirty = true;
+    playlists_store();
+    app_refresh_rows(true);
+    for (size_t r = 0; r < app.row_count; r++)
+        if ((long)app.rows[r] == to)
+            app.selected = (long)r;
+}
+
+void cmd_remove_row(long row)
+{
+    struct playlist *p = open_playlist();
+    if (p == NULL) {
+        cmd_queue_remove_row(row);
+        return;
+    }
+    if (row < 0 || (size_t)row >= app.row_count || !playlist_remove_at(p, app.rows[row]))
+        return;
+    app.playlists.version++;
+    app.playlists_dirty = true;
+    playlists_store();
+    app_refresh_rows(true);
+    if (app.selected >= (long)app.row_count)
+        app.selected = (long)app.row_count - 1;
 }
 
 void cmd_queue_move(long from, long to)
@@ -1103,7 +1188,15 @@ static void open_location(const struct song *s)
 void do_action(enum action a, long row)
 {
     menu_close();
-    if (a >= ACT_PLAY_GROUP) {
+    if (a == ACT_RENAME_PLAYLIST || a == ACT_DELETE_PLAYLIST) {
+        long list = row >= 0 && (size_t)row < app.tile_count ? (long)app.tiles[row] : -1;
+        if (a == ACT_RENAME_PLAYLIST)
+            cmd_rename_playlist(list);
+        else
+            cmd_delete_playlist(list);
+        return;
+    }
+    if (a >= ACT_PLAY_GROUP && a != ACT_ADD_TO_PLAYLIST && a != ACT_REMOVE_FROM_PLAYLIST) {
         if (row < 0 || (size_t)row >= app.tile_count)
             return;
         size_t count = 0;
@@ -1113,6 +1206,10 @@ void do_action(enum action a, long row)
             app_message(false, ids == NULL && app.lib.count > 0
                                    ? "Not enough memory for this list."
                                    : "There is nothing here that Music can play.");
+            return;
+        }
+        if (a == ACT_ADD_GROUP_TO_PLAYLIST) {
+            cmd_add_to_playlist(ids, count);    /* it keeps them */
             return;
         }
         if (a == ACT_PLAY_GROUP || a == ACT_SHUFFLE_GROUP) {
@@ -1185,13 +1282,27 @@ void do_action(enum action a, long row)
     case ACT_REMOVE_FROM_QUEUE:
         cmd_queue_remove_row(row);
         break;
+    case ACT_REMOVE_FROM_PLAYLIST:
+        cmd_remove_row(row);
+        break;
+    case ACT_ADD_TO_PLAYLIST: {
+        uint32_t *one = malloc(sizeof *one);
+        if (one == NULL) {
+            app_message(true, "Not enough memory to add the song.");
+            break;
+        }
+        *one = s->id;
+        cmd_add_to_playlist(one, 1);
+        break;
+    }
     case ACT_MOVE_UP:
     case ACT_MOVE_DOWN:
-        if (app.view == VIEW_QUEUE && app.search_length == 0) {
+        if (ordered_view() && app.search_length == 0) {
             long at = (long)app.rows[row];
             long to = a == ACT_MOVE_UP ? at - 1 : at + 1;
-            if (to >= 0 && (size_t)to < app.queue.count)
-                cmd_queue_move(at, to);
+            size_t places = open_playlist() != NULL ? open_playlist()->count : app.queue.count;
+            if (to >= 0 && (size_t)to < places)
+                cmd_row_move(at, to);
         }
         break;
     default:
@@ -1233,13 +1344,18 @@ void menu_open_for_row(long row, int32_t x, int32_t y)
     add_item("Play", "Enter", ACT_PLAY, ok);
     add_item("Play next", NULL, ACT_PLAY_NEXT, ok);
     add_item("Add to queue", NULL, ACT_ADD_TO_QUEUE, ok);
-    if (app.view == VIEW_QUEUE) {
+    add_item("Add to playlist...", NULL, ACT_ADD_TO_PLAYLIST, true);
+    if (ordered_view()) {
         bool can_move = app.search_length == 0;
+        bool list = open_playlist() != NULL;
+        size_t places = list ? open_playlist()->count : app.queue.count;
         add_separator();
         add_item("Move up", "Alt+Up", ACT_MOVE_UP, can_move && app.rows[row] > 0);
-        add_item("Move down", "Alt+Down", ACT_MOVE_DOWN,
-                 can_move && app.rows[row] + 1 < app.queue.count);
-        add_item("Remove from queue", "Del", ACT_REMOVE_FROM_QUEUE, true);
+        add_item("Move down", "Alt+Down", ACT_MOVE_DOWN, can_move && app.rows[row] + 1 < places);
+        if (list)
+            add_item("Remove from playlist", "Del", ACT_REMOVE_FROM_PLAYLIST, true);
+        else
+            add_item("Remove from queue", "Del", ACT_REMOVE_FROM_QUEUE, true);
     }
     add_separator();
     add_item("Open file location", NULL, ACT_OPEN_LOCATION, !app_standalone());
@@ -1257,6 +1373,12 @@ void menu_open_for_tile(long tile, int32_t x, int32_t y)
     add_separator();
     add_item("Play next", NULL, ACT_PLAY_GROUP_NEXT, true);
     add_item("Add to queue", NULL, ACT_QUEUE_GROUP, true);
+    add_item("Add to playlist...", NULL, ACT_ADD_GROUP_TO_PLAYLIST, true);
+    if (app.view == VIEW_PLAYLISTS) {
+        add_separator();
+        add_item("Rename...", "F2", ACT_RENAME_PLAYLIST, true);
+        add_item("Delete...", "Del", ACT_DELETE_PLAYLIST, true);
+    }
     menu_show(true, tile, x, y);
 }
 
