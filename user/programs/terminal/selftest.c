@@ -17,6 +17,8 @@
 #include "kovalen.h"
 #include "settings.h"
 #include "terminal.h"
+#include "app.h"
+#include "golden.h"
 
 static int failures, checks;
 
@@ -496,8 +498,35 @@ static void test_schemes_and_prefs(void)
     settings_close(s);
 }
 
-int terminal_selftest(void)
+/* The window drawn headless (main.c's scenes), its pixels hashed: the
+ * pictures Terminal must keep when it moves to kui (TK7). A changed hash
+ * is printed with the new number; the picture is looked at
+ * (--golden-out) before the number here changes. */
+static void test_pictures(void)
 {
+    static const struct { const char *name; uint64_t expected; } scenes[SCENE_COUNT] = {
+        [SCENE_TABS]  = { "tabs", 0x65deda1786230142ull },
+        [SCENE_FIND]  = { "find", 0x653c7fb33d515be7ull },
+        [SCENE_MENU]  = { "menu", 0x607bed47c78b7aa4ull },
+        [SCENE_PREFS] = { "prefs", 0x9530ce6339e665dcull },
+    };
+    for (int i = 0; i < SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        char what[48];
+        snprintf(what, sizeof what, "scene %s drawn", scenes[i].name);
+        check_int(what, 0, terminal_scene(i, &s));
+        if (s.pixels == NULL)
+            continue;
+        snprintf(what, sizeof what, "the picture %s", scenes[i].name);
+        check_int(what, 0, golden_check("terminal", scenes[i].name, &s, scenes[i].expected));
+        free(s.pixels);
+    }
+}
+
+int terminal_selftest(const char *golden_out)
+{
+    if (golden_out != NULL)
+        golden_set_output(golden_out);
     struct grid g;
     memset(&g, 0, sizeof g);
     test_grid(&g);
@@ -507,6 +536,7 @@ int terminal_selftest(void)
     grid_free(&g);
     test_tabs();
     test_schemes_and_prefs();
+    test_pictures();
 
     if (failures == 0)
         printf("terminal selftest: all %d checks passed\n", checks);

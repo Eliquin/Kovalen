@@ -3,7 +3,8 @@
  *
  *     terminal              a shell in your home folder
  *     terminal /disk/docs   ... starting in that folder
- *     terminal --selftest   check the models (selftest.c)
+ *     terminal --selftest   check the models and the window's pictures
+ *                           (selftest.c; --golden-out DIR saves them)
  *     terminal --flood [N]  print N lines fast (bench.c; for measuring)
  *     terminal --bench      measure parsing and drawing (bench.c)
  *
@@ -105,9 +106,14 @@ static uint64_t last_search_ms;
 
 /* ------------------------------------------------------------ helpers -- */
 
+struct gfx_surface *app_surface(void)
+{
+    return app.scene != NULL ? app.scene : wm_window_surface(app.window);
+}
+
 static struct gfx_surface *surface(void)
 {
-    return wm_window_surface(app.window);
+    return app_surface();
 }
 
 struct gfx_rect app_text_area(void)
@@ -216,7 +222,8 @@ static void update_title(void)
         else
             snprintf(title, sizeof title, "%s \xE2\x80\x94 Terminal", label);
     }
-    wm_window_set_title(app.window, title);
+    if (app.window != NULL)
+        wm_window_set_title(app.window, title);
 }
 
 /* ------------------------------------------------------------- tabs -- */
@@ -1218,12 +1225,132 @@ static void render(void)
         chrome_draw_notice(s);
         menu_draw(s);
         dialog_draw(s);
-        wm_window_present(app.window, NULL, 0);
-    } else if (count > 0) {
+        if (app.window != NULL)
+            wm_window_present(app.window, NULL, 0);
+    } else if (count > 0 && app.window != NULL) {
         wm_window_present(app.window, rects, count);
     }
     app.dirty_all = false;
     app.dirty_text = false;
+}
+
+/* ------------------------------------------------ headless scenes -- */
+
+/* What the reference pictures show (selftest.c): a background tab in the
+ * home folder, and the shown one in docs with a program's title, history
+ * (the scroll bar), colours, a selection and a red line. Fixed bytes, no
+ * shells: the same picture every time. */
+#define SCENE_W 720
+#define SCENE_H 540
+
+static struct tab *scene_tab(const char *bytes)
+{
+    struct tab *t = calloc(1, sizeof *t);
+    if (t == NULL)
+        return NULL;
+    t->shell = -1;
+    finder_init(&t->find);
+    struct gfx_rect area = view_text_area(surface(), false);
+    if (grid_init(&t->grid, (area.w - 2 * PAD) / app.view.cell_w,
+                  (area.h - 2 * PAD) / app.view.cell_h, GRID_HISTORY_MIN) < 0) {
+        free(t);
+        return NULL;
+    }
+    grid_feed(&t->grid, bytes, strlen(bytes));
+    return t;
+}
+
+static void scene_end(void)
+{
+    menu_close();
+    dialog_close();
+    while (app.tabs.count > 0)
+        tab_destroy(tabs_remove(&app.tabs, app.tabs.count - 1));
+    view_free(&app.view);
+    app.scene = NULL;
+}
+
+int terminal_scene(int which, struct gfx_surface *s)
+{
+    static const char home[] =
+        "\x1b]7;file://kovalen/home/ana\x07"
+        "ana@kovalen:~$ ";
+    char docs[4096];
+    size_t at = (size_t)snprintf(docs, sizeof docs, "\x1b]7;file://kovalen/home/ana/docs\x07");
+    for (int i = 1; i <= 30 && at < sizeof docs; i++)
+        at += (size_t)snprintf(docs + at, sizeof docs - at, "build step %d of 30: done\r\n", i);
+    snprintf(docs + at, sizeof docs - at, "%s",
+             "ana@kovalen:~/docs$ ls -l\r\n"
+             "drwxr-xr-x  \x1b[94mphotos\x1b[0m\r\n"
+             "drwxr-xr-x  \x1b[94mletters\x1b[0m\r\n"
+             "-rwxr-xr-x  \x1b[92mbackup.sh\x1b[0m\r\n"
+             "-rw-r--r--  notes.md\r\n"
+             "-rw-r--r--  \x1b[1mreport.txt\x1b[0m  \x1b[7m 12 KB \x1b[0m\r\n"
+             "ana@kovalen:~/docs$ cat missing.txt\r\n"
+             "\x1b[91merror: missing.txt: no such file\x1b[0m\r\n"
+             "\x1b]0;build\x07"
+             "ana@kovalen:~/docs$ ");
+    memset(s, 0, sizeof *s);
+    uint32_t *pixels = calloc((size_t)SCENE_W * SCENE_H, sizeof *pixels);
+    if (pixels == NULL || !gfx_surface_init(s, pixels, SCENE_W, SCENE_H, SCENE_W)) {
+        free(pixels);
+        return -ENOMEM;
+    }
+    memset(&app, 0, sizeof app);
+    app.scene = s;
+    prefs_defaults(&app.prefs);
+    if (view_init(&app.view, app.prefs.font_size, scheme_find(app.prefs.scheme)) < 0) {
+        app.scene = NULL;
+        free(pixels);
+        s->pixels = NULL;
+        return -ENOMEM;
+    }
+    app.view.cursor = app.prefs.cursor;
+    app.tabs.active = -1;
+    app.focused = app.visible = true;
+    app.hot = app.pressed = HOT_NONE;
+    struct tab *a = scene_tab(home), *b = scene_tab(docs);
+    if (a == NULL || b == NULL || !tabs_add(&app.tabs, a) || !tabs_add(&app.tabs, b)) {
+        if (a != NULL && (app.tabs.count == 0 || app.tabs.tabs[0] != a))
+            tab_destroy(a);
+        if (b != NULL && (app.tabs.count < 2 || app.tabs.tabs[1] != b))
+            tab_destroy(b);
+        scene_end();
+        free(pixels);
+        s->pixels = NULL;
+        return -ENOMEM;
+    }
+    /* "notes.md" chosen, as a drag would */
+    uint64_t notes = grid_top(&b->grid) + (uint64_t)b->grid.rows - 1;
+    while (notes > grid_oldest(&b->grid)) {
+        char line[32];
+        grid_text(&b->grid, notes, 0, notes, b->grid.cols, line, sizeof line);
+        if (strstr(line, "notes.md") != NULL)
+            break;
+        notes--;
+    }
+    tab_select_start(b, (struct grid_pos){ notes, 12 }, SELECT_CHARS);
+    tab_select_to(b, (struct grid_pos){ notes, 19 });
+    b->selecting = false;
+    switch (which) {
+    case SCENE_FIND:
+        find_open(b);
+        field_insert(b, "error", 5);
+        find_search(b, true);
+        break;
+    case SCENE_MENU:
+        menu_open(260, 150);
+        break;
+    case SCENE_PREFS:
+        dialog_open();
+        break;
+    default:
+        break;
+    }
+    app.dirty_all = true;
+    render();
+    scene_end();
+    return 0;
 }
 
 /* ------------------------------------------------------------- main -- */
@@ -1292,7 +1419,9 @@ static void remember_size(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
-        return terminal_selftest();
+        return terminal_selftest(NULL);
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "--golden-out") == 0)
+        return terminal_selftest(argv[3]);
     if (argc == 2 && strcmp(argv[1], "--bench") == 0)
         return terminal_bench();
     if (argc >= 2 && strcmp(argv[1], "--flood") == 0) {
@@ -1305,7 +1434,7 @@ int main(int argc, char **argv)
             return 2;
         }
     } else if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
-        printf("usage: terminal [FOLDER] | --app=NAME | --selftest | "
+        printf("usage: terminal [FOLDER] | --app=NAME | --selftest [--golden-out DIR] | "
                "--bench | --flood [LINES]\n");
         return 2;
     } else if (argc == 2) {

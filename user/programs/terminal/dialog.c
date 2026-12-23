@@ -320,7 +320,7 @@ static void use(const struct control *c)
 
 void dialog_pointer(const struct input_event *e, int32_t x, int32_t y)
 {
-    layout(wm_window_surface(app.window));
+    layout(app_surface());
     int i = control_at(x, y);
     if (i != dlg.hot) {
         dlg.hot = i;

@@ -83,7 +83,7 @@ void menu_open(int32_t x, int32_t y)
     add("New Tab", "Ctrl+Shift+T", CMD_NEW_TAB, app.tabs.count < TABS_MAX);
     /* Only when the shell told us its folder (it does at every prompt). */
     if (t != NULL && t->grid.cwd[0] == '/')
-        add("Open in Files", NULL, CMD_OPEN_FILES, !wm_standalone());
+        add("Open in Files", NULL, CMD_OPEN_FILES, app.scene != NULL || !wm_standalone());
     add(NULL, NULL, 0, false);
     add("Bigger Text", "Ctrl+=", CMD_FONT_BIGGER, app.prefs.font_size < PREFS_FONT_LARGE);
     add("Smaller Text", "Ctrl+-", CMD_FONT_SMALLER, app.prefs.font_size > PREFS_FONT_SMALL);
@@ -105,7 +105,7 @@ static int32_t item_h(int i)
 
 static struct gfx_rect menu_rect(void)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
+    struct gfx_surface *s = app_surface();
     int32_t h = 2 * LOOK_MENU_PAD;
     for (int i = 0; i < menu.count; i++)
         h += item_h(i);

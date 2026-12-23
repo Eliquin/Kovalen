@@ -31,7 +31,7 @@
 
 static struct gfx_surface *surface(void)
 {
-    return wm_window_surface(app.window);
+    return app_surface();
 }
 
 /* ----------------------------------------------------------- layout -- */

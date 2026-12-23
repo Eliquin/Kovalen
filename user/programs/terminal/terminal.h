@@ -305,7 +305,9 @@ bool tab_selection(const struct tab *t, struct grid_pos *from, struct grid_pos *
 
 /* ========================================================= the window == */
 
-int terminal_selftest(void);
+/* The models' checks, then the window's reference pictures (golden.h);
+ * golden_out (NULL: none) is where the pictures are saved too. */
+int terminal_selftest(const char *golden_out);
 int terminal_flood(long lines);
 int terminal_bench(void);
 

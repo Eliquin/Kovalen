@@ -45,6 +45,8 @@ enum command {
 
 struct app {
     struct wm_window *window;
+    struct gfx_surface *scene;      /* drawing headless (terminal_scene):
+                                       the window's pixels; NULL: a window */
     struct view       view;
     struct tab_list   tabs;
     struct prefs      prefs;
@@ -83,6 +85,12 @@ struct app {
 extern struct app app;
 
 /* main.c */
+/* The pixels the window is drawn into (the scene's, headless). */
+struct gfx_surface *app_surface(void);
+/* Draw scene `which` (SCENE_*) headless into a new surface *s (the caller
+ * frees s->pixels): the reference pictures (selftest.c). 0, or -ENOMEM. */
+enum { SCENE_TABS, SCENE_FIND, SCENE_MENU, SCENE_PREFS, SCENE_COUNT };
+int terminal_scene(int which, struct gfx_surface *s);
 void app_command(enum command command);
 /* New preferences (from the dialog): applied at once, and saved. */
 void app_apply_prefs(const struct prefs *p);
