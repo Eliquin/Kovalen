@@ -42,7 +42,8 @@
  *   Select line, and the find bar's fields and options;
  * - change the text ONLY with the find bar's Replace and Replace all:
  *   each one undo step, and the status line says an agent did it;
- * - change how the window looks: Word wrap, zoom, Status bar. These are
+ * - change how the window looks: Word wrap, zoom, Status bar, and the
+ *   font's size in Format > Font (its dialog included). These are
  *   saved settings, view only - they never change the file's bytes, and
  *   the person sees them at once.
  * Everything else is KUI_PERSON_ONLY: the File menu and recent files,
@@ -133,6 +134,31 @@ kui_id ui_dialog_button_id(int index)
                         kui_key_n("button", (uint64_t)index));
 }
 
+kui_id ui_font_dialog_id(void)
+{
+    return kui_child_id(ui_root_id(), kui_key_n("font", app.font.generation));
+}
+
+static kui_id font_part(const char *row, uint64_t key)
+{
+    return kui_child_id(kui_child_id(ui_font_dialog_id(), kui_key(row)), key);
+}
+
+kui_id ui_font_size_id(int32_t size)
+{
+    return kui_child_id(font_part("size", kui_key("sizes")), kui_key_n("size", (uint64_t)size));
+}
+
+kui_id ui_font_wrap_id(void)
+{
+    return kui_child_id(ui_font_dialog_id(), kui_key("wrap"));
+}
+
+kui_id ui_font_ok_id(void)
+{
+    return font_part("buttons", kui_key("ok"));
+}
+
 kui_id ui_dialog_field_id(void)
 {
     return kui_child_id(ui_dialog_id(), kui_key("field"));
@@ -178,6 +204,9 @@ static const struct menu_item search_items[] = {
 };
 
 static const struct menu_item format_items[] = {
+    { "Word wrap",      "Alt+Z",        CMD_WORD_WRAP },
+    { "Font" ELLIPSIS,  NULL,           CMD_FONT },
+    { NULL,             NULL,           CMD_NONE },
     { "Unix line endings (LF)",        NULL, CMD_EOL_LF },
     { "Windows line endings (CRLF)",   NULL, CMD_EOL_CRLF },
     { "Classic Mac line endings (CR)", NULL, CMD_EOL_CR },
@@ -190,7 +219,6 @@ static const struct menu_item format_items[] = {
 };
 
 static const struct menu_item view_items[] = {
-    { "Word wrap",      "Alt+Z",        CMD_WORD_WRAP },
     { "Status bar",     NULL,           CMD_STATUS_BAR },
     { NULL,             NULL,           CMD_NONE },
     { "Zoom in",        "Ctrl++",       CMD_ZOOM_IN },
@@ -594,7 +622,7 @@ static void status_bar(kui_ui *ui)
         size_t used = strlen(position);
         snprintf(position + used, sizeof position - used, "  (%s selected)", n);
     }
-    snprintf(zoom, sizeof zoom, "%d%%", (int)(app.text_size * 100 / ZOOM_DEFAULT_SIZE));
+    snprintf(zoom, sizeof zoom, "%d%%", (int)(app.text_size * 100 / app.font_size));
     group_digits(doc_file_size(doc), bytes, sizeof bytes);
     snprintf(size, sizeof size, "%s byte%s", bytes, doc_file_size(doc) == 1 ? "" : "s");
     const char *eol = doc->eol == EOL_CRLF ? "Windows (CRLF)"
@@ -688,6 +716,90 @@ static void dialog(kui_ui *ui)
     kui_close(ui);
 }
 
+/* ----------------------------------------------------------- the font -- */
+
+#define FONT_SAMPLE "The quick brown fox jumps over the lazy dog. 0123456789 {}[]()"
+
+/* The preview: the sample in the size chosen, as the text will show it
+ * (the document's font, its colours, the window's scale). */
+static void paint_sample(void *user, struct gfx_surface *s, struct gfx_rect r,
+                         const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    int32_t pixels = (int32_t)(((int64_t)app.font.size * scale + 50) / 100);
+    const struct gfx_font *f = gfx_font_exact(GFX_FONT_MONO, pixels);
+    view_set_colors(&app.view, theme);
+    struct gfx_surface clip;
+    gfx_surface_sub(s, r, &clip);
+    if (clip.pixels == NULL)
+        return;
+    gfx_fill_rect(&clip, clip.clip, app.view.paper);
+    int32_t y = (r.h - f->line_height) / 2;
+    gfx_draw_text(&clip, f, (int32_t)((8 * (int64_t)scale + 50) / 100), y > 0 ? y : 0,
+                  FONT_SAMPLE, app.view.ink);
+}
+
+static struct kui_painter sample_painter = { .paint = paint_sample };
+
+static void font_dialog(kui_ui *ui)
+{
+    const struct font_dialog *fd = &app.font;
+    if (!fd->open)
+        return;
+    sample_painter.version = (uint64_t)fd->size;
+    kui_dialog_open(ui, KUI_P(.key = kui_key_n("font", fd->generation), .msg = MSG_FONT,
+                              .width = KUI_FIXED(DIALOG_W), .height = KUI_FIXED(392),
+                              .name = "Font", .gap = 10,
+                              .pad = { .left = 24, .top = 18, .right = 24, .bottom = 24 }),
+                    "Font");
+    kui_row(ui, KUI_KEY("family"), .width = KUI_GROW, .gap = 16, .align_y = KUI_CENTER) {
+        kui_text(ui, "Family", KUI_KEY("label"), .width = KUI_FIXED(64));
+        kui_radio(ui, "Mono (JetBrains Mono)", KUI_KEY("mono"), .checked = true,
+                  .name = "Family: Mono (JetBrains Mono)");
+        kui_radio(ui, "Sans (Inter)", KUI_KEY("sans"), .flags = KUI_DISABLED,
+                  .name = "Family: Sans (Inter), not available yet",
+                  .tooltip = "Not yet: the editor lays text out in columns of one width");
+    }
+    kui_row(ui, KUI_KEY("style"), .width = KUI_GROW, .gap = 16, .align_y = KUI_CENTER) {
+        kui_text(ui, "Style", KUI_KEY("label"), .width = KUI_FIXED(64));
+        kui_radio(ui, "Regular", KUI_KEY("regular"), .checked = true, .name = "Style: Regular");
+        kui_radio(ui, "Bold", KUI_KEY("bold"), .flags = KUI_DISABLED,
+                  .name = "Style: Bold, not available for Mono",
+                  .tooltip = "The font pack has no bold Mono");
+    }
+    kui_row(ui, KUI_KEY("size"), .width = KUI_GROW, .gap = 16, .align_y = KUI_CENTER) {
+        kui_text(ui, "Size", KUI_KEY("label"), .width = KUI_FIXED(64));
+        kui_segmented(ui, KUI_KEY("sizes"), .name = "Size") {
+            for (int i = 0; i < ZOOM_STEPS; i++) {
+                char label[8];
+                snprintf(label, sizeof label, "%d", (int)zoom_sizes[i]);
+                char name[24];
+                snprintf(name, sizeof name, "Size %d", (int)zoom_sizes[i]);
+                kui_segment(ui, label, .key = kui_key_n("size", (uint64_t)zoom_sizes[i]),
+                            .checked = fd->size == zoom_sizes[i], .msg = MSG_FONT_SIZE,
+                            .width = KUI_FIXED(48), .name = name);
+            }
+        }
+    }
+    kui_checkbox(ui, "Word wrap", KUI_KEY("wrap"), .checked = fd->wrap, .msg = MSG_FONT_WRAP,
+                 .name = "Word wrap");
+    kui_text(ui, "Preview", KUI_KEY("preview"), .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_custom(ui, KUI_KEY("sample"), .painter = &sample_painter, .width = KUI_GROW,
+               .height = KUI_FIXED(56), .name = "Preview: " FONT_SAMPLE);
+    kui_text(ui, "Sans, bold and other families come later: the editor keeps every letter "
+                 "one column wide.", KUI_KEY("note"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(36), .color = KUI_TOKEN(KUI_C_TEXT_3));
+    kui_box(ui, .height = KUI_GROW);
+    kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(32), .gap = 8,
+            .align_x = KUI_END) {
+        kui_button(ui, "OK", KUI_KEY("ok"), .variant = KUI_BUTTON_PRIMARY, .msg = MSG_FONT_OK,
+                   .width = KUI_FIXED(96), .height = KUI_FIXED(32));
+        kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_FONT_CANCEL,
+                   .width = KUI_FIXED(96), .height = KUI_FIXED(32));
+    }
+    kui_close(ui);
+}
+
 /* ---------------------------------------------------------------- view -- */
 
 void notepad_view(kui_ui *ui, const void *state, void *user)
@@ -698,7 +810,7 @@ void notepad_view(kui_ui *ui, const void *state, void *user)
     /* The caret shows the keyboard is in the text: the window is the
      * active one and nothing else has the keys. */
     bool focused = app.window_active && kui_focused(ui) == ui_editor_id() &&
-                   app.menu_open < 0 && app.dialog.kind == DIALOG_NONE;
+                   app.menu_open < 0 && app.dialog.kind == DIALOG_NONE && !app.font.open;
     /* With the keys in the find bar, the match it found keeps the
      * selection's own colour (it is what Enter and Replace act on). */
     kui_id in = kui_focused(ui);
@@ -720,5 +832,6 @@ void notepad_view(kui_ui *ui, const void *state, void *user)
     }
     menu(ui);
     context_menu(ui);
+    font_dialog(ui);
     dialog(ui);
 }

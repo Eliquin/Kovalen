@@ -1511,7 +1511,7 @@ static void zoom(int step)
     int i = 0;
     while (i + 1 < ZOOM_STEPS && zoom_sizes[i] < app.text_size)
         i++;
-    int32_t size = step == 0 ? ZOOM_DEFAULT_SIZE : zoom_sizes[i];
+    int32_t size = step == 0 ? app.font_size : zoom_sizes[i];
     if (step > 0 && i + 1 < ZOOM_STEPS)
         size = zoom_sizes[i + 1];
     else if (step < 0 && i > 0)
@@ -1523,8 +1523,53 @@ static void zoom(int step)
     save_int("view", "font_size", app.text_size);
     view_reveal_caret(&app.view, &app.doc);
     char text[40];
-    snprintf(text, sizeof text, "Zoom %d%%", (int)(app.text_size * 100 / ZOOM_DEFAULT_SIZE));
+    snprintf(text, sizeof text, "Zoom %d%%", (int)(app.text_size * 100 / app.font_size));
     set_status(text, false);
+}
+
+/* Format > Font: the dialog shows what is in force; OK applies it. */
+static void font_open(void)
+{
+    app.menu_open = -1;
+    app.context_open = false;
+    app.font.open = true;
+    app.font.size = app.font_size;
+    app.font.wrap = app.view.wrap;
+    app.font.generation++;
+    app.want_focus = FOCUS_FONT;        /* on OK: Enter takes the choice */
+}
+
+/* The font chosen: the base size (zoom stays on top of it, as the same
+ * number of steps) and word wrap; both saved. */
+static void font_apply(void)
+{
+    int32_t size = fonts_nearest_size(app.font.size);
+    int base = 0, zoomed = 0, chosen = 0;
+    for (int i = 0; i < ZOOM_STEPS; i++) {
+        if (zoom_sizes[i] == app.font_size)
+            base = i;
+        if (zoom_sizes[i] == fonts_nearest_size(app.text_size))
+            zoomed = i;
+        if (zoom_sizes[i] == size)
+            chosen = i;
+    }
+    int step = chosen + (zoomed - base);
+    step = step < 0 ? 0 : step >= ZOOM_STEPS ? ZOOM_STEPS - 1 : step;
+    app.font.open = false;
+    if (app.font.wrap != app.view.wrap)
+        set_wrap(app.font.wrap);
+    if (size != app.font_size || zoom_sizes[step] != app.text_size) {
+        app.font_size = size;
+        app.text_size = zoom_sizes[step];
+        apply_font();
+        save_int("font", "size", app.font_size);
+        save_int("view", "font_size", app.text_size);
+        view_reveal_caret(&app.view, &app.doc);
+        char text[60];
+        snprintf(text, sizeof text, "Font: Mono %d", (int)app.font_size);
+        set_status(text, false);
+    }
+    app.want_focus = FOCUS_TEXT;
 }
 
 /* Edit > Time/date (F5): the local time and date, as Windows' Notepad
@@ -1681,6 +1726,9 @@ static void execute(enum command command, const struct kui_msg *m)
         break;
     }
     case CMD_WORD_WRAP:  set_wrap(!app.view.wrap); break;
+    case CMD_FONT:
+        font_open();
+        break;
     case CMD_STATUS_BAR:
         app.status_bar = !app.status_bar;
         save_bool("view", "status_bar", app.status_bar);
@@ -2327,6 +2375,7 @@ static void apply_focus(void)
     kui_id id = app.want_focus == FOCUS_TEXT   ? ui_editor_id()
               : app.want_focus == FOCUS_FIND   ? ui_find_field_id()
               : app.want_focus == FOCUS_WITH   ? ui_with_field_id()
+              : app.want_focus == FOCUS_FONT   ? ui_font_ok_id()
               : app.dialog.kind == DIALOG_PROMPT ? ui_dialog_field_id()
                                                  : ui_dialog_button_id(app.dialog.focus);
     int r = kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
@@ -2482,6 +2531,11 @@ static void on_keys(const struct kui_msg *m)
 {
     kui_ui *ui = app.kui != NULL ? kui_app_ui(app.kui) : NULL;
     struct dialog *d = &app.dialog;
+    if (app.font.open) {                /* Enter: OK (Esc is kui's: Cancel) */
+        if (m->what == KUI_WHAT_KEY && m->last == 0 && m->value == KUI_KEY_ENTER)
+            font_apply();
+        return;
+    }
     if (d->kind == DIALOG_MESSAGE) {
         if (m->what == KUI_WHAT_TEXT && m->text != NULL && m->text_len == 1) {
             uint32_t c = (uint32_t)m->text[0] | 0x20;
@@ -2548,6 +2602,7 @@ void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user
          * about the person's work stays and comes first (as before kui) */
         if (app.dialog.kind != DIALOG_NONE && !app.dialog.person_only)
             dialog_answer(app.dialog.cancel);
+        app.font.open = false;          /* (a choice not made: as Cancel) */
         if (app.dialog.kind == DIALOG_NONE)
             request(ACTION_EXIT);
         break;
@@ -2609,6 +2664,33 @@ void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user
     case MSG_FIND_CLOSE:    find_close(); break;
     case MSG_REPLACE_ONE:   replace_one(m); break;
     case MSG_REPLACE_ALL:   replace_all(m); break;
+    case MSG_FONT:                      /* Esc, or the layer's close */
+        if (app.font.open && m->element == ui_font_dialog_id() && m->what == KUI_WHAT_CLOSE) {
+            app.font.open = false;
+            app.want_focus = FOCUS_TEXT;
+        }
+        break;
+    case MSG_FONT_SIZE:
+        /* which size by the segment's id (a segment's .value is 1): only
+         * the sizes the font pack has are there to be pressed */
+        for (int i = 0; app.font.open && i < ZOOM_STEPS; i++)
+            if (m->element == ui_font_size_id(zoom_sizes[i]))
+                app.font.size = zoom_sizes[i];
+        break;
+    case MSG_FONT_WRAP:
+        if (app.font.open && m->element == ui_font_wrap_id())
+            app.font.wrap = m->value != 0;
+        break;
+    case MSG_FONT_OK:
+        if (app.font.open && m->element == ui_font_ok_id())
+            font_apply();
+        break;
+    case MSG_FONT_CANCEL:
+        if (app.font.open) {
+            app.font.open = false;
+            app.want_focus = FOCUS_TEXT;
+        }
+        break;
     case MSG_DIALOG:
         /* Esc, or the layer's close: the dialog's Cancel */
         if (dialog_message_ok(m, ui_dialog_id()) && m->what == KUI_WHAT_CLOSE)
@@ -2720,7 +2802,11 @@ static void init_state(void)
 {
     app.menu_open = -1;
     app.status_bar = settings_get_bool(prefs, "view", "status_bar", true);
-    app.text_size = (int32_t)settings_get_int_in(prefs, "view", "font_size", ZOOM_DEFAULT_SIZE,
+    /* the font's own size and the zoom's: read as hostile data, clamped,
+     * then to the sizes the font pack has */
+    app.font_size = fonts_nearest_size((int32_t)settings_get_int_in(prefs, "font", "size",
+                                                                    ZOOM_DEFAULT_SIZE, 8, 72));
+    app.text_size = (int32_t)settings_get_int_in(prefs, "view", "font_size", app.font_size,
                                                  8, 72);
     app.auto_indent = settings_get_bool(prefs, "edit", "auto_indent", true);
     app.insert_spaces = settings_get_bool(prefs, "edit", "insert_spaces", false);
@@ -2915,6 +3001,10 @@ int notepad_scene(int which, struct gfx_surface *out)
         doc_move(doc, tb_line_start(&doc->text, 6), false, false);
         execute(CMD_GO_TO, NULL);
         break;
+    case NOTEPAD_SCENE_FONT:            /* Format > Font, 16 chosen */
+        execute(CMD_FONT, NULL);
+        app.font.size = 16;
+        break;
     default:
         break;
     }
@@ -3001,6 +3091,12 @@ int notepad_json(char *out, size_t size)
     out[0] = '\0';
     char number[64];
     json_text(&j, "{\"format\":\"kovalen.notepad/1\",\"settings\":{");
+    snprintf(number, sizeof number, "\"font\":{\"family\":\"mono\",\"style\":\"regular\",");
+    json_text(&j, number);
+    snprintf(number, sizeof number, "\"size\":%d},",
+             (int)fonts_nearest_size((int32_t)settings_get_int_in(prefs, "font", "size",
+                                                                  ZOOM_DEFAULT_SIZE, 8, 72)));
+    json_text(&j, number);
     snprintf(number, sizeof number, "\"font_size\":%ld,\"tab_width\":%ld,",
              (long)settings_get_int_in(prefs, "view", "font_size", ZOOM_DEFAULT_SIZE, 8, 72),
              (long)tab_width_setting());

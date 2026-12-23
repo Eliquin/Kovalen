@@ -36,6 +36,11 @@ static int nearest_step(int32_t size)
     return best;
 }
 
+int32_t fonts_nearest_size(int32_t size)
+{
+    return zoom_sizes[nearest_step(size)];
+}
+
 int32_t np_px(int32_t points)
 {
     return (int32_t)(((int64_t)points * fonts.scale + 50) / 100);

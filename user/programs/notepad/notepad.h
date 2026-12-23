@@ -617,7 +617,8 @@ int  notepad_selftest(void);
  * made-up document and nothing read from the machine. 0 or -errno. */
 enum {
     NOTEPAD_SCENE_TEXT, NOTEPAD_SCENE_MENU, NOTEPAD_SCENE_FIND, NOTEPAD_SCENE_SAVE,
-    NOTEPAD_SCENE_WRAP, NOTEPAD_SCENE_CONTEXT, NOTEPAD_SCENE_GO_TO, NOTEPAD_SCENE_COUNT
+    NOTEPAD_SCENE_WRAP, NOTEPAD_SCENE_CONTEXT, NOTEPAD_SCENE_GO_TO, NOTEPAD_SCENE_FONT,
+    NOTEPAD_SCENE_COUNT
 };
 int  notepad_scene(int which, struct gfx_surface *out);
 /* The window's self-test (selftest.c) drives the same headless app: a
@@ -668,6 +669,8 @@ extern const int32_t zoom_sizes[ZOOM_STEPS];
  * window's `scale` (percent): sets fonts.text, .cell, .line and .scale.
  * Returns the zoom step used (in points, unscaled). */
 int32_t fonts_set_text_size(int32_t size, uint32_t scale);
+/* The size the font pack has nearest `size` (points; one of zoom_sizes). */
+int32_t fonts_nearest_size(int32_t size);
 /* Points to pixels at the font's scale. */
 int32_t np_px(int32_t points);
 
@@ -778,7 +781,7 @@ enum command {
     CMD_FIND, CMD_FIND_NEXT, CMD_FIND_PREVIOUS, CMD_REPLACE, CMD_GO_TO,
     CMD_WORD_WRAP, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET,
     CMD_EOL_LF, CMD_EOL_CRLF, CMD_EOL_CR, CMD_BOM, CMD_AUTO_INDENT, CMD_SPACES,
-    CMD_TIME_DATE, CMD_STATUS_BAR,
+    CMD_TIME_DATE, CMD_STATUS_BAR, CMD_FONT,
     CMD_RECENT_FIRST,                   /* File menu: the recent files,    */
     CMD_RECENT_LAST = CMD_RECENT_FIRST + 7, /* newest first (RECENT_MAX) */
     CMD_COUNT
@@ -833,11 +836,24 @@ enum message {
     MSG_COMMAND, MSG_FIND_TEXT, MSG_WITH_TEXT, MSG_FIND_CASE, MSG_FIND_WORD, MSG_FIND_WRAP,
     MSG_FIND_PREVIOUS, MSG_FIND_NEXT, MSG_FIND_CLOSE, MSG_REPLACE_ONE, MSG_REPLACE_ALL,
     MSG_DIALOG, MSG_DIALOG_BUTTON, MSG_DIALOG_FIELD, MSG_CHOOSER, MSG_TICK, MSG_FOCUS, MSG_SHOWN,
+    MSG_FONT, MSG_FONT_SIZE, MSG_FONT_WRAP, MSG_FONT_OK, MSG_FONT_CANCEL,
+};
+
+/* Format > Font: the choice being made (applied on OK). The font pack
+ * (user/gfx/font.h) has the document's family, JetBrains Mono, in one
+ * style and the sizes FONT_SIZES; Inter (Sans, and its SemiBold) is
+ * proportional, which the editor's grid of columns can't lay out yet
+ * (K560), so the dialog shows them unavailable and says why. */
+struct font_dialog {
+    bool             open;
+    int32_t          size;              /* points: one of zoom_sizes        */
+    bool             wrap;              /* word wrap, as View/Format has it */
+    uint64_t         generation;        /* a new dialog is a new layer      */
 };
 
 /* Who gets the keys next (app.want_focus; a field that just appeared is
  * laid out a frame later). */
-enum focus_target { FOCUS_NONE, FOCUS_TEXT, FOCUS_FIND, FOCUS_WITH, FOCUS_DIALOG };
+enum focus_target { FOCUS_NONE, FOCUS_TEXT, FOCUS_FIND, FOCUS_WITH, FOCUS_DIALOG, FOCUS_FONT };
 
 struct app {
     kui_app        *kui;                /* NULL: not running (a core test)  */
@@ -847,10 +863,13 @@ struct app {
     uint64_t        menu_generation;
     struct dialog   dialog;
     struct find_bar find;
+    struct font_dialog font;
+    int32_t         font_size;          /* Format > Font: the base size, pt;
+                                           zoom (text_size) is on top      */
     char            status[200];        /* a passing message in the status bar */
     bool            status_is_error;
     bool            status_bar;         /* shown (View > Status bar)        */
-    int32_t         text_size;          /* the zoom step, points            */
+    int32_t         text_size;          /* the size shown: font_size zoomed */
     bool            auto_indent;        /* Enter keeps the indentation      */
     bool            insert_spaces;      /* Tab types spaces                 */
     bool            window_active;      /* the window has the keyboard      */
@@ -917,6 +936,10 @@ kui_id  ui_menu_item_id(enum command c);
 kui_id  ui_dialog_id(void);
 kui_id  ui_dialog_button_id(int index);
 kui_id  ui_dialog_field_id(void);
+kui_id  ui_font_dialog_id(void);
+kui_id  ui_font_size_id(int32_t size);
+kui_id  ui_font_wrap_id(void);
+kui_id  ui_font_ok_id(void);
 kui_id  ui_context_item_id(enum command c);
 
 #endif

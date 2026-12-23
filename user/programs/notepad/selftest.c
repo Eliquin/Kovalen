@@ -2154,6 +2154,55 @@ static bool test_window(void)
     CHECK(win_act(a, ui_menu_item_id(CMD_STATUS_BAR), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
     CHECK(app.status_bar);
 
+    /* Format > Font: view-only, so an agent may use it too. Only sizes
+     * the font pack has; Esc changes nothing; OK keeps the zoom's steps
+     * on top of the new size; Enter is OK. */
+    CHECK(app.font_size == ZOOM_DEFAULT_SIZE && app.text_size == ZOOM_DEFAULT_SIZE);
+    bool wrap_before = app.view.wrap;
+    win_chord(a, 'o', MOD_LEFT_ALT);
+    CHECK(app.menu_open == 3);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FONT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    win_step(a);
+    CHECK(app.font.open && app.font.size == ZOOM_DEFAULT_SIZE && app.menu_open == -1);
+    CHECK(kui_focused(ui) == ui_font_ok_id());
+    CHECK(win_meaning_has(a, "Preview: The quick brown fox"));
+    CHECK(win_meaning_has(a, "Style: Bold, not available for Mono"));
+    CHECK(win_act(a, ui_font_size_id(20), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.font.size == 20);
+    struct kui_msg odd = { .size = sizeof odd, .msg = MSG_FONT_SIZE, .value = 18,
+                           .element = ui_font_size_id(18), .source = KUI_SOURCE_PERSON };
+    CHECK(kui_app_deliver(a, &odd));
+    CHECK(app.font.size == 20);             /* 18: not in the pack, refused */
+    CHECK(win_act(a, ui_font_wrap_id(), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.font.wrap == !wrap_before);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(!app.font.open && app.font_size == ZOOM_DEFAULT_SIZE && app.view.wrap == wrap_before);
+    CHECK(kui_focused(ui) == ui_editor_id());
+    win_chord(a, 'o', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FONT), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    win_step(a);
+    CHECK(win_act(a, ui_font_size_id(16), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(win_act(a, ui_font_ok_id(), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(!app.font.open && app.font_size == 16 && app.text_size == 16);
+    CHECK(strstr(app.status, "Mono 16") != NULL);
+    win_key_event(a, KEY_EQUAL, '=', MOD_CTRL);
+    CHECK(app.text_size == 20);             /* zoom: one step over 16 */
+    win_chord(a, 'o', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FONT), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    win_step(a);
+    CHECK(win_act(a, ui_font_size_id(12), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    win_key(a, KEY_ENTER, 0);               /* the keys are on OK */
+    CHECK(!app.font.open && app.font_size == 12 && app.text_size == 14);
+    win_key(a, KEY_0, MOD_CTRL);
+    CHECK(app.text_size == 12);             /* Ctrl+0: back to the font's size */
+    win_chord(a, 'o', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FONT), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    win_step(a);
+    CHECK(win_act(a, ui_font_size_id(ZOOM_DEFAULT_SIZE), KUI_ACT_PRESS,
+                  KUI_SOURCE_PERSON) == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(app.font_size == ZOOM_DEFAULT_SIZE && app.text_size == ZOOM_DEFAULT_SIZE);
+
     /* An agent can't take back the person's typing (Undo until nothing
      * looks unsaved, then a close that asks nothing), nor change bytes
      * past the find bar: refused by kui, and by execute() again. */
@@ -2375,6 +2424,7 @@ static bool test_pictures(void)
         [NOTEPAD_SCENE_WRAP] = { "wrap", 0x666dbc30a24021dfull },
         [NOTEPAD_SCENE_CONTEXT] = { "context", 0x9e31aaea7f1aaf13ull },
         [NOTEPAD_SCENE_GO_TO] = { "go-to", 0x13e2ad63ea225f71ull },
+        [NOTEPAD_SCENE_FONT] = { "font", 0xaad684ef02f74e3bull },
     };
     bool ok = true;
     for (int i = 0; i < NOTEPAD_SCENE_COUNT; i++) {

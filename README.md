@@ -1186,8 +1186,11 @@ Ctrl+H adds Replace (Replace all is one undo step), Ctrl+G goes to a line
 undone a word at a time. Tab and Shift+Tab indent and unindent the
 selected lines, Enter keeps the indentation, Home goes to the first
 non-blank; Ctrl+L selects the line, double- and triple-click a word and a
-line, and dragging past an edge scrolls. View has word wrap (Alt+Z) and
-zoom (Ctrl+Plus / Minus / 0, or Ctrl+wheel); Format shows and changes the
+line, and dragging past an edge scrolls. Format has word wrap (Alt+Z)
+and Font (the size: 12, 14, 16, 20 or 24 points, with a preview; the
+family is JetBrains Mono, since the editor keeps every letter one column
+wide); View has the zoom on top of that size (Ctrl+Plus / Minus / 0, or
+Ctrl+wheel). Format also shows and changes the
 line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
 ones are kept as they are) and the byte order mark. Bytes that are not
 valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
