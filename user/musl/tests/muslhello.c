@@ -4,8 +4,8 @@
  * tools/kovalen-musl-gcc. It prints a greeting and then checks what Phase
  * 1 promises - the start (arguments, the auxiliary vector, static TLS from
  * PT_TLS), stdio, malloc, clocks and sleeping, random bytes, uname - and
- * exits 0 only if all of it holds ("random-wait": only getrandom's wait
- * for an unseeded generator, K466). The kernel's test
+ * exits 0 only if all of it holds ("random-wait", "random-wait-insecure":
+ * only getrandom's wait for an unseeded generator, K466, K584). The kernel's test
  * (src/proc/musl_test.c) runs it and reads its exit code and output.
  */
 #include <errno.h>
@@ -46,15 +46,20 @@ static long long now_ns(clockid_t clock)
 
 /* "muslhello random-wait", run by the kernel's test on a generator made
  * not ready (K466): GRND_NONBLOCK says EAGAIN, a plain getrandom waits
- * until the test makes the generator ready again, as Linux's blocks. */
-static int random_wait(void)
+ * until the test makes the generator ready again, as Linux's blocks.
+ * "random-wait-insecure": GRND_INSECURE waits the same way (K584: Linux
+ * never fails it, and Rust's HashMap panics on EAGAIN), unless
+ * GRND_NONBLOCK comes with it. */
+static int random_wait(unsigned flags)
 {
 	unsigned char r[32];
 	errno = 0;
 	CHECK(getrandom(r, sizeof r, GRND_NONBLOCK) == -1 && errno == EAGAIN);
+	errno = 0;
+	CHECK(getrandom(r, sizeof r, GRND_NONBLOCK | GRND_INSECURE) == -1 && errno == EAGAIN);
 	printf("muslhello: waiting for the generator\n");
 	fflush(stdout);
-	CHECK(getrandom(r, sizeof r, 0) == sizeof r);
+	CHECK(getrandom(r, sizeof r, flags) == sizeof r);
 	if (failures != 0)
 		return 1;
 	printf("muslhello: random-wait passed\n");
@@ -64,9 +69,15 @@ static int random_wait(void)
 int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "random-wait") == 0)
-		return random_wait();
+		return random_wait(0);
+	if (argc == 2 && strcmp(argv[1], "random-wait-insecure") == 0)
+		return random_wait(GRND_INSECURE);
 	printf("Hello from musl on Kovalen!\n");
 	fflush(stdout);
+	/* "quiet": the greeting alone - the start-up cost a benchmark compares
+	 * with `rusthello quiet` (src/proc/rust_bench.c). */
+	if (argc == 2 && strcmp(argv[1], "quiet") == 0)
+		return ferror(stdout) ? 1 : 0;
 
 	CHECK(argc >= 1 && argv[0] != NULL && argv[argc] == NULL);
 	CHECK(getauxval(AT_PAGESZ) == 4096);

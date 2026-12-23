@@ -30,6 +30,13 @@
 #                         $(KOVALEN_MAKE_KAPP) FOLDER OUT.kapp --runner
 #                         $(KOVALEN_KUI_LUA) --notices $(KOVALEN_KUI_LUA_NOTICES)
 #   KOVALEN_KUI_LUA_NOTICES  the runner's licence notices (Lua's, musl's)
+#   KOVALEN_RUSTC, KOVALEN_CARGO  rustc and cargo for Kovalen programs
+#                         (docs/RUST.md): Rust's stock
+#                         x86_64-unknown-linux-musl std on Kovalen's musl;
+#                         they need rustup's tool chain only when used
+#   KOVALEN_RUST_CHECK    tools/rust_check_program.sh PROGRAM (with libc.a)
+#   KOVALEN_RUST_NOTICES  tools/rust_notices.sh: OUT gets the notices a
+#                         package with a Rust program carries
 #   MUSL_VERSION, MUSL_COPYRIGHT          musl and its licence file
 #   FFMPEG_VERSION, FFMPEG_SHA256, FFMPEG_CFLAGS, FFMPEG_LIBS,
 #   FFMPEG_LICENSE (LICENSE.md), FFMPEG_LGPL (COPYING.LGPLv2.1)
@@ -63,6 +70,10 @@ $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(KV_TLS_LIB) $(MUSL_LIBC) $(MUS
 	echo "KOVALEN_KUI_LUA := $$root/build/kapps/kui-lua"; \
 	echo "KOVALEN_KUI_LUA_NOTICES := $$root/build/kapps/kui-lua-notices"; \
 	echo "KOVALEN_MUSL_SYSROOT := $(abspath $(MUSL_SYSROOT))"; \
+	echo "KOVALEN_RUSTC := $$root/tools/kovalen-rustc"; \
+	echo "KOVALEN_CARGO := $$root/tools/kovalen-cargo"; \
+	echo "KOVALEN_RUST_CHECK := $$root/tools/rust_check_program.sh"; \
+	echo "KOVALEN_RUST_NOTICES := $$root/tools/rust_notices.sh"; \
 	echo "MUSL_VERSION := $(MUSL_VERSION)"; \
 	echo "KV_TLS_LIBS := $(KV_TLS_LIBS)"; \
 	echo "KV_TLS_DEPS := $(abspath $(KV_TLS_LIB) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC))"; \

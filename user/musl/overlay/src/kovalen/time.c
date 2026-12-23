@@ -135,7 +135,6 @@ hidden long __kv_nanosleep(const void *request, void *remaining)
 }
 
 #define GRND_NONBLOCK_FLAG 1L        /* <sys/random.h>'s values */
-#define GRND_INSECURE_FLAG 4L
 
 hidden long __kv_getrandom(void *buffer, long size, long flags)
 {
@@ -150,13 +149,16 @@ hidden long __kv_getrandom(void *buffer, long size, long flags)
 	 * kernel wait of a second, never a busy loop. GRND_NONBLOCK gets the
 	 * EAGAIN (after that one wait: the kernel has no zero-wait form).
 	 * Differences from Linux, on purpose: GRND_INSECURE gets no unseeded
-	 * bytes (it behaves as GRND_NONBLOCK), and a signal does not end the
+	 * bytes - it waits like a plain call, since on Linux it never fails
+	 * and its callers count on that (Rust's standard library seeds every
+	 * HashMap with it and panics on EAGAIN; Rust step 1, K584); with
+	 * GRND_NONBLOCK too it says EAGAIN. And a signal does not end the
 	 * wait with EINTR (its handler runs; the wait goes on). */
 	long done = 0;
 	while (done < size) {
 		long n = size - done > (long)SOCKET_RANDOM_MAX ? (long)SOCKET_RANDOM_MAX : size - done;
 		long r = KV3(SYS_SOCKET, SOCKET_RANDOM, (char *)buffer + done, n);
-		if (r == -KE_AGAIN && done == 0 && !(flags & (GRND_NONBLOCK_FLAG | GRND_INSECURE_FLAG)))
+		if (r == -KE_AGAIN && done == 0 && !(flags & GRND_NONBLOCK_FLAG))
 			continue;               /* not seeded yet: wait as Linux does */
 		if (r < 0)
 			return done > 0 ? done : __kv_err(r);

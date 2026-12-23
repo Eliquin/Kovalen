@@ -1237,8 +1237,11 @@ the sound stream position is polled, e1000e on MSI not MSI-X.
        conflicts decided with the owner); every
        control restylable by app developers; the apps moved over one
        by one, then a frozen API 1.0 and the SDK
-4. [ ] **Rust programs**, cross-compiled on a PC: Rust's stock musl
-       standard library linked against Kovalen's musl
+4. [x] **Rust programs**, cross-compiled on a PC: Rust's stock musl
+       standard library linked against Kovalen's musl (Rust step 1,
+       December 2026: docs/RUST.md; `tools/kovalen-rustc`,
+       `tools/kovalen-cargo`; threads, locks, files, time, processes and
+       sockets checked in QEMU; the Legion check is open)
 5. [ ] **`wordcraft-cli`**: the first real Rust program (.docx to PDF,
        PNG and text)
 6. [ ] **WordCraft's desktop app**: a Kovalen back end for winit, egui

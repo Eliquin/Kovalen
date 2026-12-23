@@ -42,6 +42,7 @@
 #include "input/tty.h"
 #include "sched/thread.h"
 #include "proc/signal.h"
+#include "proc/musl_test.h"
 
 #define OUT "/tmp/musl-test.out"
 
@@ -129,15 +130,16 @@ static bool never_a_word(uint64_t *out)
     return false;
 }
 
-KTEST(musl_getrandom_waits_for_an_unseeded_generator)
+/* musl_test.h; shared with rust_test.c (a Rust HashMap's keys, K584). */
+void ktest_run_waiting_for_randomness(struct ktest_context *ktest_ctx,
+                                      const char *const *argv, size_t argc)
 {
     struct random_test_saved saved;
     random_test_unready(&saved);
     random_cpu_test_source before = random_set_cpu_test_source(never_a_word);
-    const char *argv[] = { "muslhello", "random-wait" };
     struct cred user = CRED_USER;
     struct process *p;
-    int err = process_spawn_with(argv[0], argv, 2, NULL, "/", 0, &user, NULL, &p);
+    int err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &user, NULL, &p);
     KCHECK_EQ(err, 0);
     int code = -99999;
     if (err == 0) {
@@ -156,6 +158,15 @@ KTEST(musl_getrandom_waits_for_an_unseeded_generator)
         random_test_restore(&saved);
     }
     KCHECK(random_ready());
+}
+
+KTEST(musl_getrandom_waits_for_an_unseeded_generator)
+{
+    const char *argv[] = { "muslhello", "random-wait" };
+    ktest_run_waiting_for_randomness(ktest_ctx, argv, 2);
+    /* K584: GRND_INSECURE waits too (Linux never fails it). */
+    const char *insecure[] = { "muslhello", "random-wait-insecure" };
+    ktest_run_waiting_for_randomness(ktest_ctx, insecure, 2);
 }
 
 /* Run a Phase 2 test program as `who` (spawn `flags`) with its output in

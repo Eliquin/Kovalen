@@ -212,6 +212,9 @@ includes it:
 | `DAV1D_VERSION`, `DAV1D_SHA256`, `DAV1D_COPYING` | the same for dav1d |
 | `KV_TLS_LIBS`, `KV_TLS_DEPS` | TLS (`kv_tls.h`, docs/TLS.md): `libkvtls.a` (kv_tls and Mbed TLS) with the bridge; link it last |
 | `MBEDTLS_VERSION`, `MBEDTLS_LICENSE` | Mbed TLS's version and its licence file |
+| `KOVALEN_RUSTC`, `KOVALEN_CARGO` | rustc and cargo making Kovalen programs from Rust (docs/RUST.md): Rust's stock `x86_64-unknown-linux-musl` standard library linked against Kovalen's musl. They need rustup's tool chain on the PC only when an app uses them |
+| `KOVALEN_RUST_CHECK` | `tools/rust_check_program.sh PROGRAM LIBC.A`: the Kovalen mark, Kovalen's musl, static, W^X, no raw system call outside musl (docs/RUST.md section 3.3) |
+| `KOVALEN_RUST_NOTICES` | `tools/rust_notices.sh OUT`: the licence notices a package with a Rust program carries (Rust's std, LLVM's libunwind, musl; docs/RUST.md section 6) |
 | `KOVALEN_KUI_LUA`, `KOVALEN_KUI_LUA_NOTICES` | the Lua runner an app written in Lua carries as its program, and its licence notices (Lua's, musl's): "Apps in Lua" below |
 
 The file is rewritten only when its contents change, so an app's rules

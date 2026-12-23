@@ -21,7 +21,14 @@
  * else (bigger, shared, file, fixed, another protection) goes to the
  * kernel as before. A MAP_FIXED mapping laid over arena pages takes them
  * out of the arena for good ("foreign": their munmap goes to the kernel).
- * mprotect and madvise go to the kernel unchanged.
+ * mprotect and madvise go to the kernel unchanged - but an mprotect of
+ * arena pages is remembered ("protected"), and such a page gets read and
+ * write back when it is unmapped (and, to be sure, before it is handed out
+ * again), as a fresh mapping would have. Without that, a page a program
+ * made a guard (PROT_NONE) and then unmapped came back from the next
+ * small mmap still PROT_NONE, and malloc faulted writing to it: Rust's
+ * standard library guards each thread's signal stack this way (K585,
+ * Rust step 1). The kernel merges the pieces again once they are alike.
  */
 #include "kovalen_impl.h"
 
@@ -38,6 +45,7 @@ struct chunk {
 	unsigned free;
 	uint64_t used[CHUNK_WORDS];
 	uint64_t foreign[CHUNK_WORDS];
+	uint64_t protected[CHUNK_WORDS];        /* mprotect touched it (K585) */
 };
 
 static struct chunk chunks[ARENA_CHUNKS];
@@ -67,6 +75,17 @@ static void set_bit(uint64_t *map, unsigned i, int on)
 		map[i / 64] |= 1ull << (i % 64);
 	else
 		map[i / 64] &= ~(1ull << (i % 64));
+}
+
+/* Page i of c read and write again, if an mprotect changed it (K585).
+ * Called with the lock held. */
+static void unprotect(struct chunk *c, unsigned i)
+{
+	if (!bit(c->protected, i))
+		return;
+	KV4(SYS_MEMORY, MEMORY_PROTECT, c->base + ((unsigned long)i << APAGE_SHIFT), APAGE,
+	    MEMORY_READ | MEMORY_WRITE);
+	set_bit(c->protected, i, 0);
 }
 
 /* The first run of `pages` free pages in c, or -1. */
@@ -114,8 +133,10 @@ hidden unsigned long __kv_arena_alloc(unsigned long length)
 		int at = find_run(c, pages);
 		if (at < 0)
 			continue;
-		for (unsigned k = 0; k < pages; k++)
+		for (unsigned k = 0; k < pages; k++) {
+			unprotect(c, (unsigned)at + k);
 			set_bit(c->used, (unsigned)at + k, 1);
+		}
 		c->free -= pages;
 		got = c->base + ((unsigned long)at << APAGE_SHIFT);
 	}
@@ -128,7 +149,7 @@ hidden unsigned long __kv_arena_alloc(unsigned long length)
 		long base = KV2(SYS_MEMORY, MEMORY_MAP, &r);
 		if (base > 0) {
 			for (int w = 0; w < CHUNK_WORDS; w++)
-				empty->used[w] = empty->foreign[w] = 0;
+				empty->used[w] = empty->foreign[w] = empty->protected[w] = 0;
 			for (unsigned k = 0; k < pages; k++)
 				set_bit(empty->used, k, 1);
 			empty->free = CHUNK_PAGES - pages;
@@ -177,6 +198,7 @@ hidden long __kv_arena_unmap(unsigned long address, unsigned long end)
 		if (bit(c->foreign, i)) {
 			KV3(SYS_MEMORY, MEMORY_UNMAP, a, APAGE);
 		} else if (bit(c->used, i)) {
+			unprotect(c, i);
 			KV4(SYS_MEMORY, MEMORY_ADVISE, a, APAGE, MEMORY_ADVICE_DONT_NEED);
 			set_bit(c->used, i, 0);
 			if (++c->free == CHUNK_PAGES) {
@@ -205,6 +227,24 @@ hidden void __kv_arena_foreign(unsigned long address, unsigned long end)
 			c->free--;
 		}
 		set_bit(c->foreign, i, 1);
+	}
+	give();
+}
+
+/* An mprotect of [address, end) that touches the arena, about to go to
+ * the kernel: remember its arena pages, so they are made read and write
+ * again when they are unmapped (K585). Foreign pages are the program's
+ * own and are left alone. */
+hidden void __kv_arena_protected(unsigned long address, unsigned long end)
+{
+	take();
+	for (unsigned long a = address & ~(APAGE - 1); a < end; a += APAGE) {
+		struct chunk *c = chunk_of(a);
+		if (c == 0)
+			continue;
+		unsigned i = (unsigned)((a - c->base) >> APAGE_SHIFT);
+		if (!bit(c->foreign, i))
+			set_bit(c->protected, i, 1);
 	}
 	give();
 }

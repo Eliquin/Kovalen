@@ -526,8 +526,8 @@ static void check_shm(const char *self)
 
 /* The small-mapping arena (src/kovalen/arena.c): far more small mappings
  * than Kovalen's 1024 regions a program, unmapped and mapped again
- * zeroed, a MAP_FIXED mapping laid over some, and malloc holding 40 MB in
- * small pieces. */
+ * zeroed, a MAP_FIXED mapping laid over some, malloc holding 40 MB in
+ * small pieces, and pages given back after an mprotect (K585). */
 static void check_small_mappings(void)
 {
 	enum { COUNT = 3000 };
@@ -588,6 +588,44 @@ static void check_small_mappings(void)
 	for (int i = 0; piece && i < got; i++)
 		free(piece[i]);
 	free(piece);
+
+	/* K585: a guard page made with mprotect in a small mapping (as Rust's
+	 * std guards each thread's signal stack), then the whole mapping
+	 * unmapped: every page handed out again is read and write, as a
+	 * fresh mapping's. 600 rounds: more than the 1024 regions a program
+	 * may have, if the kernel's pieces were not merged again. */
+	for (int round = 0; ok && round < 600; round++) {
+		unsigned char *g = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE,
+		                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (g == MAP_FAILED || mprotect(g, 4096, PROT_NONE) != 0) {
+			ok = 0;
+			break;
+		}
+		g[4096] = 1;
+		if (munmap(g, 3 * 4096) != 0)
+			ok = 0;
+		for (int k = 0; ok && k < 3; k++) {
+			unsigned char *n = mmap(0, 4096, PROT_READ | PROT_WRITE,
+			                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (n == MAP_FAILED) {
+				ok = 0;
+				break;
+			}
+			n[0] = 0x77;    /* faulted on a PROT_NONE page before K585 */
+			ok = n[0] == 0x77 && munmap(n, 4096) == 0;
+		}
+	}
+	CHECK(ok);
+	/* An arena page made read-only and back by the program stays its own
+	 * to use. */
+	unsigned char *ro = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(ro != MAP_FAILED);
+	if (ro != MAP_FAILED) {
+		CHECK(mprotect(ro, 4096, PROT_READ) == 0);
+		CHECK(mprotect(ro, 4096, PROT_READ | PROT_WRITE) == 0);
+		ro[1] = 2;
+		CHECK(ro[1] == 2 && munmap(ro, 4096) == 0);
+	}
 }
 
 int main(int argc, char **argv)

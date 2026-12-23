@@ -840,6 +840,10 @@ user/
   programs/           the programs (one .c file each)
   programs/desktop/   the desktop: window manager, panel and launcher, taskbar, Start menu
   user.ld             the memory layout of a program
+  musl/               Kovalen's port of musl, the C library of ported programs
+                      (docs/MUSL.md)
+  rust/               Rust programs on Rust's own std and Kovalen's musl, built
+                      with tools/kovalen-rustc and kovalen-cargo (docs/RUST.md)
 res/                  icons and wallpapers (PNG), shown as /res
 res/defaults/         every program's default settings, shown as /res/defaults
 res/fonts/            the font file (every font and size), shown as /res/fonts
@@ -2290,6 +2294,11 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   contributors (Trusted Firmware; Apache-2.0): TLS for `fetch https://`
   and apps (docs/TLS.md), built unchanged with musl; fetched with its
   checksum by `tools/fetch_mbedtls.sh`, never committed.
+- Rust's standard library (Apache-2.0 OR MIT) and LLVM's libunwind
+  (Apache-2.0 WITH LLVM-exception AND NCSA), from the PC's rustup tool
+  chain, in the Rust test programs of the test images only (docs/RUST.md
+  section 6; `tools/rust_notices.sh` writes their notices). Never
+  committed, nothing fetched by this repository.
 - Mozilla's root certificates (MPL-2.0), as curl's project extracts them:
   `/res/certs/roots.pem`, unchanged; fetched with its checksum by
   `tools/fetch_cacerts.sh`, never committed.

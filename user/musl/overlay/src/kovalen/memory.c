@@ -116,6 +116,10 @@ hidden long __kv_mprotect(long address, long length, long prot)
 		return -KE_INVAL;
 	if (length == 0)
 		return 0;
+	unsigned long end = ((unsigned long)address + (unsigned long)length + PAGE - 1) &
+	                    ~(unsigned long)(PAGE - 1);
+	if (end > (unsigned long)address && __kv_arena_touches((unsigned long)address, end))
+		__kv_arena_protected((unsigned long)address, end);   /* K585 */
 	return __kv_err(KV4(SYS_MEMORY, MEMORY_PROTECT, address, length, p));
 }
 

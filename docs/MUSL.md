@@ -731,7 +731,12 @@ and `process/posix_spawn{,p}.c`.
   between two small mappings, and a page touched after its `munmap` reads
   zeroes instead of faulting (K247). Bigger, shared, file, fixed and other
   mappings go to the kernel as before; a `MAP_FIXED` mapping over arena
-  pages takes them out of the arena for good.
+  pages takes them out of the arena for good. `mprotect` goes to the
+  kernel too, but the arena remembers the pages it touched and makes them
+  read and write again when they are unmapped (K585: a guard page a
+  program made inside a small mapping - Rust's std does it for every
+  thread's signal stack - came back from the next `mmap` still
+  `PROT_NONE`, and malloc faulted on it).
 * **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
@@ -783,7 +788,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | A file lock in the way: `FILE_LOCK_TRY` `-EAGAIN`; `FILE_LOCK_WAIT` with a timeout: `-ETIMEDOUT` | Linux-like: Linux's F_SETLKW has no timeout | proc/syscall_lock.c, abi/file.h | F_SETLK, F_OFD_SETLK, flock: `EAGAIN`/`EWOULDBLOCK` |
 | `SIGNAL_WAIT` at its deadline: `-EAGAIN` | Linux's (sigtimedwait) | proc/signal.c | passes it |
 | `SYS_WAIT` with `WAIT_NO_HANG` and the child still running: `-EAGAIN` | Kovalen's own (waitpid's WNOHANG returns 0) | proc/syscall.c `sys_wait` | `wait4`/`waitid`: 0 (process.c) |
-| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom` waits as Linux's does (tries again until seeded, K466); `GRND_NONBLOCK` and `GRND_INSECURE`: `EAGAIN` (time.c) |
+| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom` waits as Linux's does (tries again until seeded, K466); `GRND_INSECURE` waits too (K584: Linux never fails it; Rust's HashMap panics on `EAGAIN`), still never giving unseeded bytes; `GRND_NONBLOCK`: `EAGAIN` (time.c) |
 | `SYS_CONSOLE_READ` with `CONSOLE_READ_TIMEOUT` that times out: 0 bytes, no error | Kovalen's own | proc/syscall.c `sys_console_read` | `read` of a console with VMIN/VTIME: 0 |
 | `SYS_HANDLE_WAIT` timing out: 0 ready, no error | Linux's (poll) | proc/syscall.c | `poll`, `select`, `epoll_wait`: 0 |
 | A wait cut short by a signal: `-EINTR`; with `SIGNAL_RESTART` made again with the same arguments, a sleep or futex wait only until the first call's deadline; `SYS_HANDLE_WAIT`, `SIGNAL_SUSPEND`, `SIGNAL_WAIT` never | Linux-like (SA_RESTART; Linux's poll and sigsuspend aren't restarted either) | proc/signal.c `restartable_after_handler`, abi/signal.h | SA_RESTART is `SIGNAL_RESTART` |
@@ -838,7 +843,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getgroups` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getpid` | **1 (done)** | `SYS_GETPID`; inline fast path |
-| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK`/`GRND_INSECURE` (K466) |
+| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584) |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
@@ -1252,7 +1257,8 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     `/dev/zero` (also as a spawned child's output), `shm_open` between
     two programs, and the arena (3000 small mappings - three times the
     region limit - unmapped and mapped again zeroed, `MAP_FIXED` laid over
-    them, 40 MB of small mallocs).
+    them, 40 MB of small mallocs, 600 guard pages made with `mprotect`
+    and unmapped, K585).
   - `muslterm` (section 4.5; `user/musl/tests/muslterm.c`): termios
     through the layer while someone else types. On the screen's console
     (`musl_raw_mode_reads_single_bytes_and_the_console_mode_comes_back`,

@@ -176,6 +176,15 @@ MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcras
 # avtest (FFmpeg's checks, 15 MB) stays on the test ISO only (K332): the
 # stick carries no FFmpeg, and video --bench measures decoding there.
 MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-lua
+# Rust programs (docs/RUST.md, Rust step 1; user/rust/rust.mk): Rust's
+# stock x86_64-unknown-linux-musl standard library linked against
+# Kovalen's musl. Test programs, and the only programs NOT in PROGRAMS:
+# they go on the test images alone (TEST_IMAGE_PROGRAMS, build/test/
+# hashes.b2, make_iso's sixth argument), so kovalen.iso and the release -
+# whose list of hashes names every program in PROGRAMS - never need Rust
+# installed. The test image needs it (rustup, and `rustup target add
+# x86_64-unknown-linux-musl`); tools/kovalen-rust-env.sh says so if not.
+RUST_PROGRAMS := rusthello rusttests
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.
@@ -232,6 +241,7 @@ LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
+TEST_IMAGE_PROGRAMS := $(PROGRAMS) $(RUST_PROGRAMS)
 # Programs that only the kernel's tests run: they go on the test ISO and
 # stay off kovalen.iso, so the user's stick carries only real programs
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
@@ -530,6 +540,7 @@ endef
 # (build/kernel.elf, build/user/bin/) for decoding a crash in detail.
 SHIP_KERNEL   := build/ship/kernel.elf
 SHIP_PROGRAMS := $(addprefix build/ship/bin/,$(PROGRAMS))
+SHIP_RUST_PROGRAMS := $(addprefix build/ship/bin/,$(RUST_PROGRAMS))
 
 $(SHIP_KERNEL): build/kernel.elf
 	@mkdir -p $(dir $@)
@@ -586,6 +597,14 @@ build/files.b2: $(HASHED_FILES)
 build/hashes.b2: $(SHIP_KERNEL) build/files.b2
 	$(call make_hashes,$(SHIP_KERNEL),build/files.b2)
 
+# The test images' list (build/limine-test.conf and the images made from
+# it): every program and the Rust test programs, which only they carry.
+build/test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS))
+
+build/test/hashes.b2: $(SHIP_KERNEL) build/test/files.b2
+	$(call make_hashes,$(SHIP_KERNEL),build/test/files.b2)
+
 # A release stick's list names only what is on it: no test programs.
 build/release/files.b2: $(HASHED_FILES)
 	$(call make_files_list,$(addprefix build/ship/bin/,$(USER_PROGRAMS)))
@@ -604,8 +623,8 @@ FORCE:
 build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS))
 
-build/limine-test.conf: tests/limine-test.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
-	$(call make_conf,tests/limine-test.conf,$@,$(PROGRAMS))
+build/limine-test.conf: tests/limine-test.conf GNUmakefile build/test/hashes.b2 tools/secureboot/add_hashes.sh
+	$(call make_conf,tests/limine-test.conf,$@,$(TEST_IMAGE_PROGRAMS),build/test/hashes.b2)
 
 # A release stick's menu can't be edited (K131): no `e` on an entry, no
 # blank entry - at the keyboard, the menu's entries are all there is. The
@@ -661,7 +680,9 @@ build/signing.list: FORCE
 # signature, MokManager) and makes the image. make_iso's third argument,
 # when given, marks a test image: no note about signing. Its fourth and
 # fifth give the release kernel and hash list; only that release stick is
-# signed (signs_iso), unless SIGN_DEVELOPMENT=1.
+# signed (signs_iso), unless SIGN_DEVELOPMENT=1. Its sixth, when given,
+# marks an image made from build/limine-test.conf: the Rust test programs
+# go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
 signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
 
@@ -671,7 +692,7 @@ define make_iso
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp $(if $(4),$(4),$(SHIP_KERNEL)) $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
-	    $(call iso_root_of,$(2))/boot/bin/
+	    $(if $(6),$(SHIP_RUST_PROGRAMS)) $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
 	    cp $(DEFAULTS) $(call iso_root_of,$(2))/boot/res/defaults/)
@@ -688,7 +709,8 @@ define make_iso
 	$(if $(FIRMWARE),@mkdir -p $(call iso_root_of,$(2))/boot/firmware && \
 	    cp $(FIRMWARE) $(call iso_root_of,$(2))/boot/firmware/)
 	@cp $(1) $(call iso_root_of,$(2))/boot/limine/limine.conf
-	@cp $(if $(5),$(5),build/hashes.b2) $(call iso_root_of,$(2))/boot/limine/hashes.b2
+	@cp $(if $(5),$(5),$(if $(6),build/test/hashes.b2,build/hashes.b2)) \
+	    $(call iso_root_of,$(2))/boot/limine/hashes.b2
 	@cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(call iso_root_of,$(2))/boot/limine/
 	@tools/secureboot/check_required.sh $(call iso_root_of,$(2)) src/boot/boot_policy.c res/services
@@ -705,6 +727,8 @@ ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEF
               build/firmware.list $(SHIM_FILES) build/signing.list tools/secureboot/pack_iso.sh \
               tools/secureboot/check_required.sh src/boot/boot_policy.c \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
+# The images made from build/limine-test.conf (make_iso's sixth argument).
+TEST_ISO_INPUTS := $(ISO_INPUTS) build/test/hashes.b2 $(SHIP_RUST_PROGRAMS)
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
@@ -740,8 +764,8 @@ endif
 endif
 	$(call make_iso,build/release/limine.conf,$@,,$(SHIP_RELEASE_KERNEL),build/release/hashes.b2)
 
-build/kovalen-test.iso: build/limine-test.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-test.conf,$@,test)
+build/kovalen-test.iso: build/limine-test.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-test.conf,$@,test,,,rust)
 
 # --- automated tests ---------------------------------------------------------
 # Boots the test ISO in QEMU with no window. The kernel runs all its tests,
@@ -763,8 +787,8 @@ test-plain: build/kovalen-test.iso
 IOMMU_TEST_DIRS := src/drivers/,src/block/,src/fs/,src/net/
 build/limine-iommu.conf: build/limine-test.conf GNUmakefile
 	@sed 's#^\( *cmdline: selftest\)#\1 ktest.dirs=$(IOMMU_TEST_DIRS)#' $< > $@
-build/kovalen-iommu.iso: build/limine-iommu.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-iommu.conf,$@,test)
+build/kovalen-iommu.iso: build/limine-iommu.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-iommu.conf,$@,test,,,rust)
 
 # (After test-plain when both run: they share the disk images in build/.)
 test-iommu: build/kovalen-iommu.iso | $(if $(filter test,$(MAKECMDGOALS)),test-plain)
@@ -1272,6 +1296,9 @@ test-plain test-iommu test-one: build/kapps/.made \
 include tools/fuzz/net/fuzz.mk
 # --- Kovalen's musl: the C library for ported programs (docs/MUSL.md) -------
 include user/musl/musl.mk
+# --- Rust programs on Kovalen's musl (docs/RUST.md) -------------------------
+include user/rust/rust.mk
+test: rust-check-test
 
 # Kovalen UI's Lua binding (tests/host/kuilua_test.c; TK6): Lua 5.4.7 from
 # the same SHA-256-checked tarball the musl build uses, compiled here for
@@ -1390,8 +1417,8 @@ host-tests: licenses-host-test
 # the Legion's black screen came from. tests/early-fault-test.sh.
 build/limine-early-fault.conf: build/limine-test.conf
 	@sed 's/^\( *cmdline: selftest\)/\1 early_fault_test/' $< > $@
-build/kovalen-early-fault.iso: build/limine-early-fault.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-early-fault.conf,$@,test)
+build/kovalen-early-fault.iso: build/limine-early-fault.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-early-fault.conf,$@,test,,,rust)
 test-early-fault: build/kovalen-early-fault.iso
 	tests/early-fault-test.sh build/kovalen-early-fault.iso
 test: test-early-fault
@@ -1404,8 +1431,8 @@ test: test-early-fault
 # disks) don't run with ktest.dirs.
 build/limine-noaml.conf: build/limine-test.conf
 	@sed 's#^\( *cmdline: selftest\)#\1 acpi=noaml ktest.dirs=src/drivers/#' $< > $@
-build/kovalen-noaml.iso: build/limine-noaml.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-noaml.conf,$@,test)
+build/kovalen-noaml.iso: build/limine-noaml.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-noaml.conf,$@,test,,,rust)
 test-noaml: build/kovalen-noaml.iso build/kondensar-archives/.made \
             | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-noaml.iso
@@ -1461,8 +1488,8 @@ build/limine-ktest.conf: build/limine-test.conf FORCE
 	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
-build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-ktest.conf,$@,test)
+build/kovalen-ktest.iso: build/limine-ktest.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-ktest.conf,$@,test,,,rust)
 test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
 
@@ -1495,8 +1522,8 @@ COMMA := ,
 build/limine-bench.conf: build/limine-test.conf FORCE
 	@sed 's|^\( *cmdline: selftest\)|\1 kbench$(if $(KBENCH), kbench.only=$(KBENCH)) kbench.repeat=$(BENCH_REPEAT)|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
-build/kovalen-bench.iso: build/limine-bench.conf $(ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-bench.conf,$@,test)
+build/kovalen-bench.iso: build/limine-bench.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-bench.conf,$@,test,,,rust)
 bench: build/kovalen-bench.iso
 	flock /tmp/kovalen-qemu.lock tests/run-bench.sh build/kovalen-bench.iso $(BENCH_NAME)
 .PHONY: bench
