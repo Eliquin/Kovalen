@@ -220,6 +220,28 @@ void queue_clear(struct play_queue *q)
     q->version++;
 }
 
+int queue_copy(struct play_queue *to, const struct play_queue *from)
+{
+    struct play_queue c = *from;
+    c.items = NULL;
+    c.capacity = 0;
+    c.original = NULL;
+    c.original_capacity = 0;
+    if (!grow(&c.items, &c.capacity, from->count ? from->count : 1))
+        return -ENOMEM;
+    memcpy(c.items, from->items, from->count * sizeof *c.items);
+    if (from->original != NULL) {
+        if (!grow(&c.original, &c.original_capacity,
+                  from->original_count ? from->original_count : 1)) {
+            free(c.items);
+            return -ENOMEM;
+        }
+        memcpy(c.original, from->original, from->original_count * sizeof *c.original);
+    }
+    *to = c;
+    return 0;
+}
+
 void queue_set_shuffle(struct play_queue *q, bool on)
 {
     if (on == q->shuffle)

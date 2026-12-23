@@ -27,7 +27,8 @@
  *   Right-click a song: Play, Play next, Add to queue, Open file location
  *   (Files opens on its folder), Properties. Songs Music can't play (AAC,
  *   Ogg, damaged files...) are grey, and say why.
- *   The tray icon: left click plays or pauses, right click the next song.
+ *   The tray icon: left click plays or pauses; its right-click menu holds
+ *   Play/Pause, Next, Previous, Show Music and Quit Music.
  *
  * KEYS
  *   Space play/pause      Ctrl+Left/Right previous/next song
@@ -36,6 +37,7 @@
  *   S shuffle, R repeat   PgUp/PgDn/Home/End and Shift+Up/Down select
  *   Enter plays the selected song               Alt+Enter Properties
  *   Menu key or Shift+F10 the song's menu       Ctrl+Q quit
+ *   Ctrl+Z puts back the queue Clear queue took away
  *
  * SETTINGS (res/defaults/music.conf, yours in /config/music.conf): the
  * window's size, the view and its sorting, shuffle and repeat, the
@@ -443,6 +445,10 @@ static void on_key(uint32_t key, uint32_t mods)
         kui_quit(app.kui, 0);
         return;
     }
+    if (ctrl && key == 'z') {
+        cmd_undo_clear();
+        return;
+    }
     if (ctrl && key == 'f') {
         (void)kui_act(kui_app_ui(app.kui), ui_search_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
         return;
@@ -662,16 +668,14 @@ static void on_tile(const struct kui_msg *m, long tile)
     }
 }
 
-/* The tray icon: a left click plays or pauses, a right click skips to
- * the next song (as before kui). */
+/* The tray icon: a left click plays or pauses; its menu (right click)
+ * holds Play/Pause, Next, Previous, Show Music and Quit Music. */
 static void tray_click(const struct kui_msg *m)
 {
-    if (m->what != KUI_WHAT_TRAY)
-        return;
-    if (m->x == 1)
+    if (m->what == KUI_WHAT_TRAY && m->x == 1)
         cmd_play_pause();
-    else if (m->x == 2)
-        cmd_next();
+    else if (m->what == KUI_WHAT_TRAY_MENU && m->value == 0)
+        tray_menu_chosen((long)m->last);
 }
 
 void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
@@ -798,6 +802,9 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
             if (person)
                 focus_list_soon();
             break;
+        case MSG_UNDO:
+            cmd_undo_clear();
+            break;
         case MSG_CLEAR_QUEUE:
             cmd_clear_queue();
             if (person)
@@ -887,6 +894,8 @@ void app_free(void)
     free(app.rows);
     library_free(&app.lib);
     queue_free(&app.queue);
+    if (app.undo_kept)
+        queue_free(&app.undo_queue);
     settings_close(app.prefs);
     memset(&app, 0, sizeof app);
 }
@@ -897,6 +906,7 @@ void app_reset(void)
     memset(&app, 0, sizeof app);
     app.selected = app.group_open = app.drag_row = app.drop_row = app.menu_target = -1;
     app.decode_index = -1;
+    app.tray_menu_playing = -1;
     app.volume = 70;
     app.window_w = WINDOW_W_DEFAULT;
     app.window_h = WINDOW_H_DEFAULT;

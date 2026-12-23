@@ -415,9 +415,72 @@ void update_title(void)
     update_tray();
 }
 
-/* The tray icon (the panel's chevron): what is playing, and two clicks -
- * left plays or pauses, right skips to the next song. Asked only when
- * the text changes. */
+/* Cut `text` (NUL-terminated, at most size - 1 bytes) so it doesn't end
+ * in the middle of a UTF-8 character: a cut snprintf can leave a lead byte
+ * without all its continuation bytes. */
+void utf8_trim(char *text)
+{
+    size_t n = strlen(text);
+    size_t at = n;
+    while (at > 0 && ((unsigned char)text[at - 1] & 0xC0) == 0x80)
+        at--;                               /* back to the last lead byte */
+    if (at == 0)
+        return;
+    unsigned char lead = (unsigned char)text[at - 1];
+    size_t want = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3
+                : (lead & 0xF8) == 0xF0 ? 4 : 0;
+    if (want == 0 || n - (at - 1) < want)
+        text[at - 1] = '\0';               /* a lead byte cut short (or none) */
+}
+
+/* The tray icon's right-click menu (the desktop draws it). The first item
+ * is what a left click does, in bold. */
+enum tray_item { TRAY_PLAY_PAUSE, TRAY_NEXT, TRAY_PREVIOUS, TRAY_SEPARATOR, TRAY_SHOW,
+                 TRAY_QUIT, TRAY_ITEMS };
+
+static void update_tray_menu(bool playing, bool fresh)
+{
+    int want = playing ? 1 : 0;
+    if (!fresh && app.tray_menu_playing == want)
+        return;
+    const struct kui_tray_item items[TRAY_ITEMS] = {
+        [TRAY_PLAY_PAUSE] = { sizeof items[0], KUI_TRAY_ITEM_BOLD, playing ? "Pause" : "Play" },
+        [TRAY_NEXT]       = { sizeof items[0], 0, "Next" },
+        [TRAY_PREVIOUS]   = { sizeof items[0], 0, "Previous" },
+        [TRAY_SEPARATOR]  = { sizeof items[0], KUI_TRAY_ITEM_SEPARATOR, NULL },
+        [TRAY_SHOW]       = { sizeof items[0], 0, "Show Music" },
+        [TRAY_QUIT]       = { sizeof items[0], 0, "Quit Music" },
+    };
+    if (kui_tray_menu(app.kui, 0, items, TRAY_ITEMS) == 0)
+        app.tray_menu_playing = want;
+    else
+        app.tray_menu_playing = -1;         /* asked again next time */
+}
+
+void tray_menu_chosen(long index)
+{
+    switch (index) {
+    case TRAY_PLAY_PAUSE: cmd_play_pause(); break;
+    case TRAY_NEXT:       cmd_next(); break;
+    case TRAY_PREVIOUS:   cmd_prev(); break;
+    case TRAY_SHOW:
+        if (app.kui != NULL && !app.scene) {
+            (void)kui_app_show(app.kui, true);
+            (void)kui_bring_to_front(app.kui);
+        }
+        break;
+    case TRAY_QUIT:
+        if (app.kui != NULL)
+            kui_quit(app.kui, 0);
+        break;
+    default:
+        break;                              /* a separator, or an old menu */
+    }
+}
+
+/* The tray icon (the panel's chevron): what is playing; a left click plays
+ * or pauses, a right click opens its menu. Asked only when something in
+ * it changes. */
 void update_tray(void)
 {
     if (app.kui == NULL)
@@ -427,24 +490,27 @@ void update_tray(void)
         if (app.tray_shown[0] != '\0') {
             kui_tray_remove(app.kui, 0);
             app.tray_shown[0] = '\0';
+            app.tray_menu_playing = -1;
         }
         return;
     }
-    const char *state = app.player.state == PLAYER_PLAYING ? "Playing"
+    bool playing = app.player.state == PLAYER_PLAYING;
+    const char *state = playing ? "Playing"
                       : app.player.state == PLAYER_PAUSED ? "Paused" : "Stopped";
     char tip[KUI_TRAY_TIP_MAX];
     if (song_artist(s)[0] != '\0')
         snprintf(tip, sizeof tip, "%s: %s \xE2\x80\x94 %s", state, song_title(s), song_artist(s));
     else
         snprintf(tip, sizeof tip, "%s: %s", state, song_title(s));
-    size_t n = strlen(tip);
-    if (n == sizeof tip - 1)
-        while (n > 0 && ((unsigned char)tip[n] & 0xC0) == 0x80)
-            tip[n--] = '\0';
-    if (strcmp(tip, app.tray_shown) == 0)
-        return;
-    if (kui_tray_set(app.kui, 0, "music", tip, MSG_TRAY) == 0)
+    utf8_trim(tip);
+    bool fresh = false;
+    if (strcmp(tip, app.tray_shown) != 0) {
+        fresh = app.tray_shown[0] == '\0';
+        if (kui_tray_set(app.kui, 0, "music", tip, MSG_TRAY) != 0)
+            return;                         /* tried again on the next change */
         strlcpy(app.tray_shown, tip, sizeof app.tray_shown);
+    }
+    update_tray_menu(playing, fresh);
 }
 
 static void track_changed(void)
@@ -849,13 +915,70 @@ void cmd_play_all(bool shuffle)
     play_queue_index(app.queue.current, 0, true);
 }
 
+/* Clear queue keeps what it cleared - the songs, the order (shuffled
+ * and not), the song and the place in it - until the queue changes
+ * again: Undo (Ctrl+Z, or the button where Clear queue was) puts it back
+ * and plays on if it was playing. */
+static void undo_forget(void)
+{
+    if (app.undo_kept) {
+        queue_free(&app.undo_queue);
+        app.undo_kept = false;
+    }
+}
+
+bool can_undo_clear(void)
+{
+    return app.undo_kept && app.undo_version == app.queue.version && app.queue.count == 0;
+}
+
 void cmd_clear_queue(void)
 {
+    if (app.queue.count == 0)
+        return;
+    undo_forget();
+    bool kept = queue_copy(&app.undo_queue, &app.queue) == 0;
+    uint64_t position = current_position_ms();
+    app.undo_playing = app.player.state == PLAYER_PLAYING;
+    app.undo_position_ms = position > UINT32_MAX ? UINT32_MAX : (uint32_t)position;
+    size_t songs = app.queue.count;
     player_stop(&app.player);
     queue_clear(&app.queue);
     app.resume_ms = 0;
     app.ended = false;
     queue_edited();
+    update_title();
+    app.undo_kept = kept;
+    app.undo_version = app.queue.version;
+    if (kept)
+        app_message(false, "Cleared %zu song%s from the queue. Ctrl+Z puts them back.", songs,
+                    songs == 1 ? "" : "s");
+    else
+        app_message(false, "Cleared the queue (not enough memory to keep it for Undo).");
+}
+
+void cmd_undo_clear(void)
+{
+    if (!can_undo_clear()) {
+        undo_forget();
+        app_message(false, "There is nothing to undo.");
+        return;
+    }
+    queue_free(&app.queue);
+    app.queue = app.undo_queue;
+    app.undo_kept = false;
+    app.queue.version = app.undo_version + 1;
+    /* songs a rescan took away meanwhile are not put back */
+    for (size_t i = app.queue.count; i > 0; i--)
+        if (song_by_id(app.queue.items[i - 1]) == NULL)
+            queue_forget(&app.queue, app.queue.items[i - 1]);
+    app.resume_ms = app.undo_position_ms;
+    app.ended = false;
+    queue_edited();
+    app_message_clear();
+    if (app.undo_playing && app.queue.current >= 0)
+        play_queue_index(app.queue.current, app.undo_position_ms, false);
+    app.rows_stale = true;
     update_title();
 }
 

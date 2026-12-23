@@ -466,6 +466,9 @@ int    queue_append(struct play_queue *q, uint32_t id);
 bool   queue_remove(struct play_queue *q, size_t index);
 bool   queue_move(struct play_queue *q, size_t from, size_t to);
 void   queue_clear(struct play_queue *q);
+/* A deep copy of `from` into `to` (overwritten, not freed): 0 or -ENOMEM
+ * (then `to` is untouched). Clear queue keeps one for its undo. */
+int    queue_copy(struct play_queue *to, const struct play_queue *from);
 void   queue_set_shuffle(struct play_queue *q, bool on);
 /* The index that follows `index` (repeat applied); -1 at the end. The
  * user's Next button skips a repeat-one; the automatic advance doesn't. */

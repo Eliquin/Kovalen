@@ -107,6 +107,25 @@ static const struct test_file *test_file(const char *name)
 /* The scrolling controls must remain inside the client area at every size. */
 static bool test_layout(void)
 {
+    /* utf8_trim: a cut UTF-8 character goes, a whole one stays */
+    {
+        char t[16];
+        strlcpy(t, "ab\xE2\x80", sizeof t);       /* a dash cut after 2 of 3 */
+        utf8_trim(t);
+        CHECK(strcmp(t, "ab") == 0);
+        strlcpy(t, "ab\xE2\x80\x94", sizeof t);
+        utf8_trim(t);
+        CHECK(strcmp(t, "ab\xE2\x80\x94") == 0);
+        strlcpy(t, "a\xC3", sizeof t);
+        utf8_trim(t);
+        CHECK(strcmp(t, "a") == 0);
+        strlcpy(t, "\x80\x80", sizeof t);          /* no lead byte at all */
+        utf8_trim(t);
+        CHECK(strcmp(t, "\x80\x80") == 0);
+        strlcpy(t, "", sizeof t);
+        utf8_trim(t);
+        CHECK(t[0] == '\0');
+    }
     /* The song table's columns (ui.c), as before kui: the fixed ones, the
      * text ones sharing the rest, Format, Year and Album left out in turn
      * as the list narrows, and nothing wider than the list. */
@@ -1934,6 +1953,30 @@ static bool test_window(void)
     scene_step(win_app, &win_clock, NULL);
     CHECK(app.player.state == PLAYER_PLAYING);
     CHECK(kui_app_tray(win_app, 0) == MSG_TRAY);
+    /* the tray's menu: Pause first (bold) while playing; Next, Show Music */
+    CHECK(app.tray_menu_playing == 1);
+    struct kui_msg tray_menu = { .size = sizeof tray_menu, .msg = MSG_TRAY,
+                                 .what = KUI_WHAT_TRAY_MENU, .source = KUI_SOURCE_PERSON,
+                                 .value = 0, .last = 1 };
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    win_play(200);
+    CHECK(app.queue.current == 1 && app.player.state == PLAYER_PLAYING);
+    tray_menu.last = 2;                         /* Previous */
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    win_play(200);
+    CHECK(app.queue.current == 0);
+    tray_menu.last = 0;                         /* Pause */
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PAUSED && app.tray_menu_playing == 0);
+    tray_menu.last = 4;                         /* Show Music: headless, nothing */
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    tray_menu.last = 3;                         /* the separator: nothing */
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    tray_menu.last = 0;
+    CHECK(kui_app_deliver(win_app, &tray_menu));
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PLAYING && app.tray_menu_playing == 1);
     /* the bar's Play, as an agent presses it */
     CHECK(win_act(ui_bar_id("play"), KUI_ACT_PRESS) == 0);
     CHECK(app.player.state == PLAYER_PAUSED);
@@ -1965,6 +2008,34 @@ static bool test_window(void)
     win_key(KUI_KEY_HOME, 0);
     win_key(KUI_KEY_DELETE, 0);
     CHECK(app.queue.count == 2);
+    /* Clear queue, then Undo (the button), then Ctrl+Z with nothing to undo */
+    uint32_t kept[2] = { app.queue.items[0], app.queue.items[1] };
+    if (app.player.state != PLAYER_PLAYING)
+        win_key(KUI_KEY_SPACE, 0);
+    win_play(300);
+    CHECK(app.player.state == PLAYER_PLAYING);
+    CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "clear"),
+                  KUI_ACT_PRESS) == 0);
+    CHECK(app.queue.count == 0 && app.player.state == PLAYER_STOPPED && can_undo_clear());
+    CHECK(strstr(app.message, "Ctrl+Z") != NULL);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "undo"),
+                  KUI_ACT_PRESS) == 0);
+    CHECK(app.queue.count == 2 && app.queue.items[0] == kept[0] &&
+          app.queue.items[1] == kept[1] && app.player.state == PLAYER_PLAYING);
+    CHECK(!can_undo_clear() && app.message[0] == '\0');
+    win_key('z', KUI_MOD_CTRL);
+    CHECK(app.queue.count == 2 && strcmp(app.message, "There is nothing to undo.") == 0);
+    /* a queue changed after the clear can't be undone into */
+    win_key(KUI_KEY_SPACE, 0);
+    CHECK(win_act(PATH("music", "body", "top", "main", "header", "actions", "clear"),
+                  KUI_ACT_PRESS) == 0);
+    CHECK(queue_append(&app.queue, kept[0]) == 0);
+    CHECK(!can_undo_clear());
+    win_key('z', KUI_MOD_CTRL);
+    CHECK(app.queue.count == 1);
+    CHECK(queue_set(&app.queue, kept, 2, 0) == 0);
+    scene_step(win_app, &win_clock, NULL);
 
     /* the right-click menu, by the Menu key; Properties from it; Esc */
     win_key('1', KUI_MOD_CTRL);
@@ -1992,6 +2063,10 @@ static bool test_window(void)
     CHECK(win_act(PATH("music", "body", "top", "side", "manage", "folders-button"),
                   KUI_ACT_PRESS) == 0);
     CHECK(app.dialog == DIALOG_FOLDERS);
+    win_clock += 5;                             /* its path box takes the keys */
+    scene_step(win_app, &win_clock, NULL);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(kui_focused(kui_app_ui(win_app)) == DIALOG("content", "add", "path"));
     size_t folders = app.lib.folder_count;
     CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "add", "path"), "/no/such/music",
                        14, KUI_SOURCE_PERSON, 0) == 0);

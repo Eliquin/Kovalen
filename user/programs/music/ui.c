@@ -401,6 +401,10 @@ static void header(kui_ui *ui)
         bool any = app.row_count > 0;
         kui_row(ui, KUI_KEY("actions"), .height = KUI_FIXED(42), .gap = 10, .pad = { .top = 10 }) {
             if (app.view == VIEW_QUEUE) {
+                if (can_undo_clear())
+                    kui_button(ui, "Undo", KUI_KEY("undo"), .width = KUI_FIXED(96),
+                               .height = KUI_FIXED(32), .msg = MSG_UNDO,
+                               .tooltip = "Put back the songs just cleared (Ctrl+Z)");
                 kui_button(ui, "Clear queue", KUI_KEY("clear"), .width = KUI_FIXED(120),
                            .height = KUI_FIXED(32), .msg = MSG_CLEAR_QUEUE,
                            .flags = app.queue.count ? 0 : KUI_DISABLED,

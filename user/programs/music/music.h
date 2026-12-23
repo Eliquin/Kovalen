@@ -98,7 +98,7 @@ enum msg {
     MSG_SEARCH,                 /* the search box                           */
     MSG_VIEW,                   /* a view in the sidebar (+ enum view)       */
     MSG_FOLDERS_BUTTON = MSG_VIEW + VIEW_COUNT,
-    MSG_PLAY_ALL, MSG_SHUFFLE_ALL, MSG_BACK, MSG_CLEAR_QUEUE,
+    MSG_PLAY_ALL, MSG_SHUFFLE_ALL, MSG_BACK, MSG_CLEAR_QUEUE, MSG_UNDO,
     MSG_SORT,                   /* a column's header (+ enum column)         */
     MSG_PICK = MSG_SORT + COL_COUNT,    /* the list: chosen, opened, menu    */
     MSG_NOW,                    /* the cover and title in the bar            */
@@ -253,6 +253,14 @@ struct app {
     /* The title and the tray icon, as last asked for. */
     char      title_shown[KUI_TITLE_MAX];
     char      tray_shown[KUI_TRAY_TIP_MAX];
+    int       tray_menu_playing;        /* the menu says Pause (1), Play (0), -1 */
+
+    /* What Clear queue took away, for Undo (commands.c). */
+    struct play_queue undo_queue;
+    bool      undo_kept;
+    bool      undo_playing;
+    uint32_t  undo_position_ms;
+    uint32_t  undo_version;             /* the queue's after the clear       */
 
     /* Programs we started (Files): reaped so they don't linger. */
     int64_t   children[8];
@@ -296,6 +304,10 @@ void  app_message_clear(void);
 void  app_set_view(enum view v);
 void  app_refresh_rows(bool force);
 void  app_count_library(void);
+void  utf8_trim(char *text);
+void  tray_menu_chosen(long index);
+bool  can_undo_clear(void);
+void  cmd_undo_clear(void);
 bool  showing_tiles(void);
 long  item_count(void);
 const struct song *row_song(long row);
