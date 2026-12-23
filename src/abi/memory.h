@@ -69,7 +69,9 @@
  *       address space is still set aside, and the per-program and
  *       resource-group limits count the pages touched. A touch whose
  *       page cannot be promised then ends the program (EXIT_OUT_OF_MEMORY
- *       and a line in the log); no other program is ended for it, and a
+ *       and a line in the log); no other program is ended for a refused
+ *       promise (a promised page that then finds no RAM is handled as
+ *       any other: the biggest program may be ended for it), and a
  *       system call copying to such a page fails with -EFAULT and the
  *       program ends on its way back. Giving pages back (MEMORY_UNMAP,
  *       MEMORY_ADVICE_DONT_NEED, the program's end) takes back exactly

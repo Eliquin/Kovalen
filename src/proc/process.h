@@ -265,9 +265,11 @@ struct process {
     uint64_t           energy_round_ns;     /* the round's share, between passes */
     /* The exit group (above): set by the first thread in process_exit. */
     bool               exiting;
-    /* The exit code a kill by the kernel itself ends it with, set before
-     * the kill (0: EXIT_KILLED): EXIT_OUT_OF_MEMORY when a page touched
-     * for a system call could not be had (mm/fault.c). Atomic. */
+    /* Why it was killed: the exit code its threads end with on their way
+     * back to user mode. Set by the FIRST kill only (process_kill_because,
+     * under the process lock), so a SYS_KILL already pending keeps
+     * EXIT_KILLED even if a refused touch comes after (and the other way
+     * round). 0: no kill yet. Read atomically. */
     int                kill_exit_code;
     /* A thread left: THREAD_JOIN and the exiter wait here. */
     struct wait_queue  threads_changed;
@@ -560,6 +562,10 @@ void process_unclaim_collect(struct process *p);
  * user mode, even if it's waiting for something - SIGKILL, which no
  * handler can catch. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
+/* The same, ending it with `code` (EXIT_OUT_OF_MEMORY from mm/fault.c) -
+ * unless a kill is already pending, whose reason is kept. 0, -ESRCH, or
+ * -EPERM for process 1 (only the kernel's end). */
+int  process_kill_because(struct process *p, int code);
 
 /*
  * End ANY program, on behalf of `caller` (a task manager; NULL = the

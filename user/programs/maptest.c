@@ -25,6 +25,15 @@
  *   maptest on-touch-read MIB the same, but the pages are first touched by
  *                             the kernel: file reads into them (the copy
  *                             fails, the program ends on its way back)
+ *   maptest on-touch-bystander MIB MS
+ *                             MIB MiB promised on touch, written, checked
+ *                             and given back over and over for MS ms;
+ *                             exit 0 (runs beside a program being ended
+ *                             for a refused touch: it must not be hurt)
+ *   maptest on-touch-exit-race MIB
+ *                             four threads keep touching and giving back
+ *                             MIB MiB promised on touch while the main
+ *                             thread ends the program (exit 0)
  *   maptest futex-wait FILE   maps FILE shared, sleeps on a futex in it
  *   maptest futex-wake FILE   wakes that futex from another program
  *   maptest futex-timeout FILE  sleeps on it with a 100 ms timeout
@@ -510,6 +519,64 @@ static int on_touch(const char *mib_text, bool by_read)
     return 0;
 }
 
+/* MIB MiB promised on touch, written with a pattern, checked and given
+ * back (DONT_NEED: the promises go too) until MS ms have passed. */
+static int on_touch_bystander(const char *mib_text, const char *ms_text)
+{
+    size_t length = (size_t)number(mib_text) << 20;
+    uint64_t until = uptime_ms() + number(ms_text);
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, length, MEMORY_READ | MEMORY_WRITE,
+                                        MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_ON_TOUCH,
+                                        -1, 0, &err);
+    if (p == NULL)
+        return 2;
+    for (uint8_t round = 1; uptime_ms() < until; round++) {
+        for (size_t at = 0; at < length; at += PAGE)
+            p[at + (at / PAGE) % 64] = round;
+        for (size_t at = 0; at < length; at += PAGE)
+            if (p[at + (at / PAGE) % 64] != round)
+                return 3;
+        if (memory_advise((void *)p, length, MEMORY_ADVICE_DONT_NEED) != 0)
+            return 4;
+        if (p[length / 2] != 0)                 /* given back: zero again */
+            return 5;
+    }
+    return memory_unmap_range((void *)p, length) == 0 ? 0 : 6;
+}
+
+/* on-touch-exit-race: the threads never stop on their own; the program
+ * ends under them (main returns) while their faults are in flight. */
+static volatile uint8_t *race_area;
+static size_t race_length;
+
+static int race_toucher(void *argument)
+{
+    size_t start = (size_t)(uintptr_t)argument * PAGE;
+    for (;;) {
+        for (size_t at = start; at < race_length; at += 4 * PAGE)
+            race_area[at] = 1;
+        memory_advise((void *)race_area, race_length, MEMORY_ADVICE_DONT_NEED);
+    }
+    return 0;
+}
+
+static int on_touch_exit_race(const char *mib_text)
+{
+    race_length = (size_t)number(mib_text) << 20;
+    int err;
+    race_area = memory_map_ex(NULL, race_length, MEMORY_READ | MEMORY_WRITE,
+                              MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_ON_TOUCH, -1, 0, &err);
+    if (race_area == NULL)
+        return 2;
+    thread_t t[4];
+    for (int i = 0; i < 4; i++)
+        if (thread_create(&t[i], race_toucher, (void *)(uintptr_t)i) != 0)
+            return 3;
+    sleep_ms(100);
+    return 0;                                   /* ends every thread mid-touch */
+}
+
 /* Map FILE (one page, made if needed) shared read/write. */
 static volatile uint32_t *map_futex_file(const char *path)
 {
@@ -763,6 +830,10 @@ int main(int argc, char **argv)
         return on_touch(argv[2], false);
     if (strcmp(mode, "on-touch-read") == 0 && argc > 2)
         return on_touch(argv[2], true);
+    if (strcmp(mode, "on-touch-bystander") == 0 && argc > 3)
+        return on_touch_bystander(argv[2], argv[3]);
+    if (strcmp(mode, "on-touch-exit-race") == 0 && argc > 2)
+        return on_touch_exit_race(argv[2]);
     if (strcmp(mode, "futex-shm") == 0)
         return futex_shm_parent();
     if (strcmp(mode, "futex-shm-child") == 0 && argc > 2)

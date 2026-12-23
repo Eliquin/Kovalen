@@ -660,6 +660,40 @@ static void check_arena_edges(void)
 	CHECK(ok);
 }
 
+/* K586: only MAP_STACK asks for memory promised as it is touched.
+ * 1 GiB is far more than the 256 MiB test machine can promise, and
+ * within what one program may map at all (PROCESS_MAPPED_LIMIT_PAGES,
+ * eight times its memory limit, which also bounds on-touch mappings, as
+ * address space set aside): as a stack it is
+ * mapped (pages promised one by one; one touched here), with
+ * MAP_NORESERVE it is ordinary memory, promised whole at the mmap, and
+ * so refused there (everything but stacks stays no-overcommit). */
+static void check_stack_and_noreserve(void)
+{
+	const size_t big = 1ul << 30;
+	unsigned char *s = mmap(0, big, PROT_READ | PROT_WRITE,
+	                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+	CHECK(s != MAP_FAILED);
+	if (s != MAP_FAILED) {
+		s[big - 1] = 1;
+		CHECK(s[big - 1] == 1 && munmap(s, big) == 0);
+	}
+	errno = 0;
+	void *n = mmap(0, big, PROT_READ | PROT_WRITE,
+	               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	CHECK(n == MAP_FAILED && errno == ENOMEM);
+	if (n != MAP_FAILED)
+		munmap(n, big);
+	/* A small one is promised and works as ordinary memory. */
+	unsigned char *k = mmap(0, 1 << 20, PROT_READ | PROT_WRITE,
+	                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	CHECK(k != MAP_FAILED);
+	if (k != MAP_FAILED) {
+		memset(k, 7, 1 << 20);
+		CHECK(k[12345] == 7 && munmap(k, 1 << 20) == 0);
+	}
+}
+
 static void check_small_mappings(void)
 {
 	enum { COUNT = 3000 };
@@ -778,6 +812,7 @@ int main(int argc, char **argv)
 	check_devices(argv[0]);
 	check_shm(argv[0]);
 	check_small_mappings();
+	check_stack_and_noreserve();
 	if (failures == 0)
 		printf("muslevents: all checks passed\n");
 	return failures == 0 ? 0 : 1;

@@ -30,6 +30,8 @@
  * (by the same user_memory_commit, with the same limits) when the fault
  * handler gives it RAM, and taken back when the RAM goes. A page whose
  * promise is refused ends that program alone (mm/fault.c), never another.
+ * Once the promise is given, a page that then finds no RAM goes the way
+ * of any promised page (below; mm/fault.c may end the biggest program).
  *
  * The kernel can still use RAM meanwhile (its heap, the block cache), so
  * a first touch may find none left even so. Then only that program is

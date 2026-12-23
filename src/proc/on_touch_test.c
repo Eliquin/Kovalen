@@ -12,7 +12,15 @@
  * (the program's resource group, the machine), and a program whose touch
  * is refused is ended with EXIT_OUT_OF_MEMORY whether it touched the page
  * itself or the kernel did for a system call, leaving nothing behind.
+ * Also: ordinary memory mapped over part of such a mapping and the other
+ * way round, touches racing DONT_NEED and unmaps, a program ending while
+ * its threads' touches are in flight, a program beside the one ended
+ * that must not be hurt, and the first reason of a kill being kept.
  * Many Rust threads and a stack's guard page: src/proc/rust_test.c.
+ *
+ * The exact counts (the machine's promised pages back to what they were,
+ * to the page) assume the KTESTs run alone, one after another, as
+ * test/ktest.c runs them: nothing else is mapping memory meanwhile.
  *
  * Every name has "memory_on_touch" in it (`make test-one KTEST=memory`).
  */
@@ -66,6 +74,21 @@ static int map_on_touch(struct process *p, uintptr_t address, size_t pages, uint
     struct memory_map_request rq = {
         .address = address, .length = pages * PAGE_SIZE, .protection = prot,
         .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED_NOREPLACE | MEMORY_ON_TOUCH,
+        .handle = -1,
+    };
+    uintptr_t at = 0;
+    int err = process_map(p, &rq, NULL, 0, &at);
+    return err == 0 && at != address ? -EINVAL : err;
+}
+
+/* Any kind, at a fixed address (MEMORY_FIXED: over what is there). */
+static int map_fixed(struct process *p, uintptr_t address, size_t pages, bool on_touch)
+{
+    struct memory_map_request rq = {
+        .address = address, .length = pages * PAGE_SIZE,
+        .protection = MEMORY_READ | MEMORY_WRITE,
+        .flags = MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_FIXED |
+                 (on_touch ? MEMORY_ON_TOUCH : 0),
         .handle = -1,
     };
     uintptr_t at = 0;
@@ -355,6 +378,14 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     struct user_memory_stats s0, s1;
     user_memory_get_stats(&s0);
 
+    /* A bystander outside the group, promised on touch too, running all
+     * the while: it must finish normally (exit 0). */
+    struct cred user = CRED_USER;
+    struct process *bystander = NULL;
+    const char *by[] = { "maptest", "on-touch-bystander", "4", "3000" };
+    KCHECK(process_spawn_grouped("maptest", by, 4, NULL, "/", 0, &user, NULL, NULL, NULL,
+                                 &bystander) >= 0);
+
     const char *fits[] = { "maptest", "on-touch", "4" };
     KCHECK_EQ(run_grouped(fits, 3, g), 0);
     const char *too_big[] = { "maptest", "on-touch", "64" };
@@ -363,6 +394,13 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     KCHECK_EQ(run_grouped(by_read, 3, g), EXIT_OUT_OF_MEMORY);
     user_memory_get_stats(&s1);
     KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 2);
+    if (bystander != NULL) {
+        KCHECK_EQ(bystander->state, PROCESS_ALIVE);     /* outlives the victims */
+        int code = -99999;
+        KCHECK(process_wait(bystander, &code, false, timer_deadline_ms(60000)) >= 0);
+        KCHECK_EQ(code, 0);
+        process_release(bystander);
+    }
 
     struct rgroup_stats gs;
     rgroup_get_stats(g, &gs);
@@ -374,4 +412,164 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     KCHECK(mem_settle_like(&before, 10000, &after));
     KCHECK_EQ(after.comparable_pages, before.comparable_pages);
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
+/*
+ * Ordinary memory mapped (MEMORY_FIXED) over half of a partly touched
+ * on-touch mapping: the replaced pages' touch promises go, the new
+ * mapping is promised whole. Then the other way round: an on-touch
+ * mapping over half of ordinary memory gives back that half's promise and
+ * promises only what is touched after. Everything unmapped: back to the
+ * start, exactly.
+ */
+KTEST(memory_on_touch_mapped_over_and_mapping_over_keep_the_books)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p);
+    uint64_t m0 = machine_committed();
+    const size_t half = AREA_PAGES / 2;
+
+    KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
+    for (size_t i = 0; i < AREA_PAGES; i += 16)           /* 16 below half, 16 above */
+        KCHECK_EQ(process_handle_fault(p, AREA + i * PAGE_SIZE, true, false), 0);
+    KCHECK_EQ(p->touch_committed_pages, 32);
+    KCHECK_EQ(committed(p), c0 + 32);
+    KCHECK_EQ(map_fixed(p, AREA, half, false), 0);        /* ordinary over the low half */
+    KCHECK_EQ(p->touch_committed_pages, 16);
+    KCHECK_EQ(committed(p), c0 + 16 + half);
+    KCHECK_EQ(machine_committed(), m0 + 16 + half);
+    /* The low half is ordinary now: touching it promises nothing more. */
+    KCHECK_EQ(process_handle_fault(p, AREA + 5 * PAGE_SIZE, true, false), 0);
+    KCHECK_EQ(committed(p), c0 + 16 + half);
+    KCHECK_EQ(process_unmap_range(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(p->touch_committed_pages, 0);
+    KCHECK_EQ(machine_committed(), m0);
+
+    KCHECK_EQ(map_fixed(p, AREA, AREA_PAGES, false), 0);  /* ordinary, all promised */
+    KCHECK_EQ(committed(p), c0 + AREA_PAGES);
+    KCHECK_EQ(process_handle_fault(p, AREA + 7 * PAGE_SIZE, true, false), 0);
+    KCHECK_EQ(map_fixed(p, AREA, half, true), 0);         /* on touch over the low half */
+    KCHECK_EQ(committed(p), c0 + half);
+    KCHECK_EQ(p->touch_committed_pages, 0);
+    for (size_t i = 0; i < 10; i++)
+        KCHECK_EQ(process_handle_fault(p, AREA + i * PAGE_SIZE, true, false), 0);
+    KCHECK_EQ(committed(p), c0 + half + 10);
+    KCHECK_EQ(p->touch_committed_pages, 10);
+    KCHECK_EQ(machine_committed(), m0 + half + 10);
+    KCHECK_EQ(process_unmap_range(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(p->touch_committed_pages, 0);
+    KCHECK_EQ(machine_committed(), m0);
+    end_sleeper(p);
+}
+
+/*
+ * Touches racing DONT_NEED and unmaps: two threads keep touching every
+ * page while a third gives them all back, unmaps the top half and maps it
+ * again, 200 times. A touch may land on an unmapped page (it fails, as
+ * it should); what counts is that the books are exact at the end.
+ */
+struct churn {
+    struct process *p;
+    volatile bool stop;
+    int seed;
+};
+
+static int churn_toucher(void *argument)
+{
+    struct churn *c = argument;
+    while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE))
+        for (size_t n = 0; n < AREA_PAGES; n++) {
+            size_t i = (n * (size_t)(2 * c->seed + 1)) % AREA_PAGES;
+            (void)process_handle_fault(c->p, AREA + i * PAGE_SIZE, true, false);
+        }
+    return 0;
+}
+
+KTEST(memory_on_touch_touches_racing_dont_need_and_unmap_keep_the_books)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p);
+    uint64_t m0 = machine_committed();
+    const size_t half = AREA_PAGES / 2;
+    KCHECK_EQ(map_on_touch(p, AREA, AREA_PAGES, MEMORY_READ | MEMORY_WRITE), 0);
+    struct churn c[2] = { { .p = p, .seed = 1 }, { .p = p, .seed = 2 } };
+    struct thread *t[2];
+    for (int i = 0; i < 2; i++)
+        t[i] = thread_create("on-touch churn", churn_toucher, &c[i]);
+    int bad = 0;
+    for (int round = 0; round < 200; round++) {
+        if (process_advise_dont_need(p, AREA, AREA_PAGES * PAGE_SIZE) != 0)
+            bad++;
+        if (process_unmap_range(p, AREA + half * PAGE_SIZE, half * PAGE_SIZE) != 0)
+            bad++;
+        if (map_on_touch(p, AREA + half * PAGE_SIZE, half, MEMORY_READ | MEMORY_WRITE) != 0)
+            bad++;
+    }
+    for (int i = 0; i < 2; i++) {
+        __atomic_store_n(&c[i].stop, true, __ATOMIC_RELEASE);
+    }
+    for (int i = 0; i < 2; i++) {
+        KCHECK(t[i] != NULL);
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    }
+    KCHECK_EQ(bad, 0);
+    KCHECK(p->touch_committed_pages <= AREA_PAGES);
+    KCHECK_EQ(committed(p), c0 + p->touch_committed_pages);
+    KCHECK_EQ(process_unmap_range(p, AREA, AREA_PAGES * PAGE_SIZE), 0);
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(p->touch_committed_pages, 0);
+    KCHECK_EQ(machine_committed(), m0);
+    end_sleeper(p);
+}
+
+/*
+ * A program ending while four of its threads keep touching (and giving
+ * back) memory promised on touch: every promise comes back with it, five
+ * times over, on however many CPUs the test machine has.
+ */
+KTEST(memory_on_touch_an_end_racing_its_touches_gives_everything_back)
+{
+    uint64_t m0 = machine_committed();
+    const char *argv[] = { "maptest", "on-touch-exit-race", "8" };
+    for (int i = 0; i < 5; i++)
+        KCHECK_EQ(run_grouped(argv, 3, NULL), 0);
+    uint64_t deadline = timer_deadline_ms(5000);
+    while (machine_committed() != m0 && timer_ticks() < deadline)
+        thread_sleep_ms(5);
+    KCHECK_EQ(machine_committed(), m0);
+}
+
+/*
+ * The first reason of a kill is the exit code: a kill pending (SYS_KILL's
+ * process_kill) and then a refused touch's process_kill_because, as
+ * mm/fault.c calls it, ends with EXIT_KILLED; the other order with
+ * EXIT_OUT_OF_MEMORY.
+ */
+KTEST(memory_on_touch_a_kill_keeps_its_first_reason)
+{
+    for (int order = 0; order < 2; order++) {
+        struct process *p = sleeper(NULL);
+        KCHECK(p != NULL);
+        if (p == NULL)
+            return;
+        /* The second call may find it ended already (-ESRCH): the
+         * reason was set by the first, which is the point. */
+        KCHECK_EQ(order == 0 ? process_kill(p) : process_kill_because(p, EXIT_OUT_OF_MEMORY),
+                  0);
+        int again = order == 0 ? process_kill_because(p, EXIT_OUT_OF_MEMORY) : process_kill(p);
+        KCHECK(again == 0 || again == -ESRCH);
+        int code = 0;
+        process_wait(p, &code, false, WAIT_FOREVER);
+        process_release(p);
+        KCHECK_EQ(code, order == 0 ? EXIT_KILLED : EXIT_OUT_OF_MEMORY);
+    }
 }

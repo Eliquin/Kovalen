@@ -745,7 +745,7 @@ and `process/posix_spawn{,p}.c`.
   no other thread is handed one meanwhile.
 * **Thread stacks promised on touch** (K586; `memory.c` and
   `user/musl/patches/0001-thread-stacks-promised-on-touch.patch`):
-  `MAP_NORESERVE` or `MAP_STACK` on private anonymous memory becomes
+  `MAP_STACK` on private anonymous memory becomes
   `MEMORY_ON_TOUCH` (abi/memory.h): its pages are promised one by one as
   they are touched, not all at the mmap - what Linux's overcommit gives
   every mapping. musl's `pthread_create` maps every thread stack with
@@ -753,6 +753,11 @@ and `process/posix_spawn{,p}.c`.
   structure, written at once) again as ordinary memory, so a thread that
   can't have those fails with `EAGAIN` at its creation. A touch deeper in
   the stack that can't be promised ends the program (`EXIT_OUT_OF_MEMORY`).
+  `MAP_NORESERVE` is not taken as a promise on touch: everything but
+  stacks stays no-overcommit, so it is promised whole at the mmap (an
+  mmap larger than can be promised fails with `ENOMEM` at once). The
+  start arguments `pthread_create` writes below the TLS are inside the
+  promised top too (checked; a mismatch crashes at once).
   Rust's std (2 MiB per thread) went from 81 threads at once on the 256
   MiB test machine to the 256-thread cap.
 * **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
@@ -871,7 +876,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `lseek` | **1 (done)** | `FILE_SEEK`; ESPIPE for console, pipes, sockets |
 | `madvise` | **1 (done)** | `MEMORY_ADVISE` (MADV_FREE as MADV_DONTNEED) |
 | `membarrier` | **1 (done)** | ENOSYS: musl falls back to its signal-based barrier |
-| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV; MAP_NORESERVE / MAP_STACK on private anonymous memory → `MEMORY_ON_TOUCH` (K586, section 5.6). Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
+| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV; MAP_STACK on private anonymous memory → `MEMORY_ON_TOUCH` (K586, section 5.6); MAP_NORESERVE ignored (promised whole, as every mapping). Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
 | `mprotect` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |

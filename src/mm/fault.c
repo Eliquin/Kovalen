@@ -43,7 +43,12 @@
  * it alone is ended, at once from ring 3 or on its way back from a
  * system call, with EXIT_OUT_OF_MEMORY and a line naming the cause. No
  * other program is ended for it - that would let one program's lazy
- * stacks break the promises every other program was given.
+ * stacks break the promises every other program was given. A promise
+ * that WAS given, whose page then finds no RAM (-ENOMEM), goes the
+ * out-of-memory way above, as for any promised page. If a kill is
+ * already pending, its reason is the exit code (the first one wins).
+ * Process 1 can't be killed: a refused touch in its system call's copy
+ * fails that call, and the log line is rate-limited.
  */
 #include "mm/fault.h"
 #include "mm/user_memory.h"
@@ -59,6 +64,7 @@
 #include "mm/memory.h"
 #include "lib/errno.h"
 #include "lib/kprintf.h"
+#include "drivers/timer.h"
 
 /* The page-fault error code (pushed by the CPU). */
 #define PF_PRESENT   (1u << 0)  /* the page was present: a protection fault */
@@ -115,6 +121,32 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
     }
     if (err == -ENOMEM || err == -EDQUOT) {
         user_memory_count_out_of_memory();
+        /* Mark it ended for this reason, unless a kill is pending already,
+         * whose reason is kept (process_kill_because). Process 1 refuses
+         * (-EPERM): it can't be killed, so a refused touch in its system
+         * call's copy only fails that call (-EFAULT), each time it
+         * happens. Process 1 may use on-touch memory (a musl initk's
+         * thread stacks), so this is not an assertion; its log line is
+         * rate-limited instead, so a retrying init can't flood the log. */
+        int killed = process_kill_because(p, EXIT_OUT_OF_MEMORY);
+        if (killed == -EPERM && !from_user) {
+            static uint64_t init_logged_ms;     /* atomic; 0: never */
+            static uint64_t init_quiet;         /* lines not written meanwhile */
+            uint64_t now = timer_uptime_ms() + 1;
+            uint64_t last = __atomic_load_n(&init_logged_ms, __ATOMIC_RELAXED);
+            if (last != 0 && now - last < 10000) {
+                __atomic_add_fetch(&init_quiet, 1, __ATOMIC_RELAXED);
+            } else if (__atomic_compare_exchange_n(&init_logged_ms, &last, now, false,
+                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                kprintf("\n[process 1 '%s': its page at %p could not be %s; process 1 "
+                        "is not ended, the system call fails (%lu more like this not "
+                        "logged)]\n", p->name, (void *)address,
+                        err == -EDQUOT ? "promised" : "given RAM",
+                        (uint64_t)__atomic_exchange_n(&init_quiet, 0, __ATOMIC_RELAXED));
+            }
+            interrupts_disable();
+            return false;
+        }
         if (err == -EDQUOT)
             kprintf("\n[process %ld '%s' is out of memory: its page at %p (mapped to be "
                     "promised on touch) could not be promised - its limit, its group's, or "
@@ -123,11 +155,13 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
             kprintf("\n[process %ld '%s' is out of memory: no RAM left for its page at %p; "
                     "ending it]\n", p->pid, p->name, (void *)address);
         err = -ENOMEM;
-        if (from_user)
-            process_exit(EXIT_OUT_OF_MEMORY);
-        /* Ends on the way back to ring 3, with the same exit code. */
-        __atomic_store_n(&p->kill_exit_code, EXIT_OUT_OF_MEMORY, __ATOMIC_RELEASE);
-        process_kill(p);
+        if (from_user) {
+            /* The first reason: a pending kill's, else this one. */
+            int code = __atomic_load_n(&p->kill_exit_code, __ATOMIC_ACQUIRE);
+            process_exit(killed == 0 && code != 0 ? code : EXIT_OUT_OF_MEMORY);
+        }
+        /* Otherwise it ends on the way back to ring 3, with the code
+         * process_kill_because kept. */
     } else if (err == -EACCES) {
         /* Mapped, but not for this kind of access. The page may never
          * have been present: say "protection" for the crash report. */

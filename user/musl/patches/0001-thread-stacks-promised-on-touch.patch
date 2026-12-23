@@ -6,12 +6,34 @@ pthread_create maps a thread's stack with MAP_STACK, which Kovalen's mmap
 when first touched instead of the whole stack at once. The top of the
 mapping (TLS and the thread structure, written by the creating thread) is
 mapped again as ordinary, promised memory, so a thread that cannot have it
-is refused with EAGAIN instead of ending the program. See docs/MUSL.md and
+is refused with EAGAIN instead of ending the program. The top also holds
+the start arguments the creating thread writes (struct start_args and
+__clone's struct start); a check fails loudly if they would fall below it. See docs/MUSL.md and
 abi/memory.h.
 
 --- a/src/thread/pthread_create.c
 +++ b/src/thread/pthread_create.c
-@@ -291,8 +291,17 @@
+@@ -184,6 +184,11 @@
+ 	__pthread_self()->cancelbuf = cb->__next;
+ }
+ 
++/* Kovalen (K586): room below struct start_args for __clone's struct
++ * start (two pointers) and the alignment pthread_create and __clone
++ * apply (up to 8 + 15 + 15 bytes): 64 bytes, with room to spare. */
++#define KV_START_SLACK 64
++
+ struct start_args {
+ 	void *(*start_func)(void *);
+ 	void *start_arg;
+@@ -240,6 +245,7 @@
+ 	size_t size, guard;
+ 	struct pthread *self, *new;
+ 	unsigned char *map = 0, *stack = 0, *tsd = 0, *stack_limit;
++	unsigned char *kv_promised = 0; /* Kovalen (K586): see below */
+ 	unsigned flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+ 		| CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS
+ 		| CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED;
+@@ -291,8 +297,23 @@
  	}
  
  	if (!tsd) {
@@ -21,8 +43,14 @@ abi/memory.h.
 +		 * TLS and thread structure, which this thread writes below -
 +		 * are mapped over again as ordinary memory, promised now: a
 +		 * thread that cannot have them is refused here (EAGAIN)
-+		 * rather than ending the whole program at the first touch. */
-+		size_t top = ROUND(libc.tls_size + __pthread_tsd_size);
++		 * rather than ending the whole program at the first touch.
++		 * The top also holds what this thread writes onto the new
++		 * stack before the thread runs: struct start_args (below)
++		 * and __clone's struct start (src/thread/x86_64/clone.c, in
++		 * Kovalen's overlay), with their alignment (KV_START_SLACK);
++		 * the check after args is built makes sure of it. */
++		size_t top = ROUND(libc.tls_size + __pthread_tsd_size
++		            + sizeof(struct start_args) + KV_START_SLACK);
 +		if (top > size - guard) top = size - guard;
  		if (guard) {
 -			map = __mmap(0, size, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0);
@@ -30,7 +58,7 @@ abi/memory.h.
  			if (map == MAP_FAILED) goto fail;
  			if (__mprotect(map+guard, size-guard, PROT_READ|PROT_WRITE)
  			    && errno != ENOSYS) {
-@@ -300,9 +309,14 @@
+@@ -300,13 +321,19 @@
  				goto fail;
  			}
  		} else {
@@ -46,3 +74,21 @@ abi/memory.h.
  		tsd = map + size - __pthread_tsd_size;
  		if (!stack) {
  			stack = tsd - libc.tls_size;
+ 			stack_limit = map + guard;
++			kv_promised = map + size - top;
+ 		}
+ 	}
+ 
+@@ -334,6 +361,12 @@
+ 	stack -= (uintptr_t)stack % sizeof(uintptr_t);
+ 	stack -= sizeof(struct start_args);
+ 	struct start_args *args = (void *)stack;
++	/* Kovalen (K586): args, and __clone's struct start below them,
++	 * must lie in the promised top of a stack mapped here; a write
++	 * into the on-touch part could end the program instead of
++	 * failing with EAGAIN. Fail loudly if the sizes above are wrong. */
++	if (kv_promised && (unsigned char *)args - KV_START_SLACK < kv_promised)
++		a_crash();
+ 	args->start_func = entry;
+ 	args->start_arg = arg;
+ 	args->control = attr._a_sched ? 1 : 0;

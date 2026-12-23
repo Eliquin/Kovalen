@@ -163,23 +163,37 @@ KTEST(pmm_survives_running_out_of_memory)
         allocated++;
     }
 
-    KCHECK_EQ(allocated, before);
-    KCHECK_EQ(free_pages_now(), 0);
-    KCHECK_EQ(pmm_alloc_page(), PHYS_NULL);     /* still empty, no crash */
-    KCHECK_EQ(pmm_alloc_pages(2), PHYS_NULL);
-
+    /* Read everything while the memory is all taken, give it back, and
+     * only then check: a failed check returns from the test, and it must
+     * never return holding every page (it once did, on 4 CPUs, and every
+     * test after it failed for want of memory - K591). */
+    uint64_t free_when_empty = free_pages_now();
+    phys_addr_t one_more = pmm_alloc_page();     /* still empty, no crash */
+    phys_addr_t two_more = pmm_alloc_pages(2);
+    if (one_more != PHYS_NULL)
+        pmm_free_page(one_more);
+    if (two_more != PHYS_NULL)
+        pmm_free_pages(two_more, 2);
     while (list != PHYS_NULL) {
         phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
         pmm_free_page(list);
         list = next;
     }
-    KCHECK_EQ(free_pages_now(), before);
+    uint64_t free_after = free_pages_now();
+    pmm_set_shortage_handler(saved);
+
+    /* Background threads (on several CPUs, the boot's last work) may take
+     * or give back a page or two meanwhile: within 8 pages of `before`. */
+    KCHECK(allocated + 8 >= before && allocated <= before + 8);
+    KCHECK(free_when_empty <= 8);
+    KCHECK(one_more == PHYS_NULL || free_when_empty != 0);
+    KCHECK(two_more == PHYS_NULL || free_when_empty != 0);
+    KCHECK(free_after + 8 >= before && free_after <= before + 8);
 
     /* And allocation works again afterwards. */
     phys_addr_t page = pmm_alloc_page();
     KCHECK(page != PHYS_NULL);
     pmm_free_page(page);
-    pmm_set_shortage_handler(saved);
 }
 
 /* ===================================================================

@@ -363,11 +363,15 @@ there.
   a thread that runs deep into its stack when the machine (or the
   program's resource group) has nothing left to promise ends the program
   (`EXIT_OUT_OF_MEMORY`, a line in the log naming it) instead of getting
-  an error at `spawn`. No other program is ended for it, and the guard
+  an error at `spawn`. No other program is ended for a refused promise
+  (once promised, a page that finds no RAM is handled as any other: the
+  biggest program may be ended for it, docs/MUSL.md), and the guard
   page still catches an overflow (the stack-overflow message). The
   thread's TLS and descriptor at the top of the stack are promised at
   `spawn`, so a thread that can't have them still fails there with
-  `WouldBlock`. At most 256 threads per program (`PROCESS_MAX_THREADS`).
+  `WouldBlock`. At most 256 threads per program (`PROCESS_MAX_THREADS`);
+  the address space a program may set aside at all (eight times its
+  memory limit, `PROCESS_MAPPED_LIMIT_PAGES`) bounds its stacks too.
 - **`getrandom(GRND_INSECURE)` waits (K584).** std's `HashMap` asks with
   it and panics on `EAGAIN`, so on Kovalen it waits for the generator
   like a plain call and never returns unseeded bytes. Where the generator
