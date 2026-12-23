@@ -27,6 +27,7 @@
  * `imgview --bench` runs only the big speed measurements.
  */
 #include "selftest.h"
+#include "golden.h"
 
 #define TEST_DIR "/tmp/photos-selftest"
 
@@ -1279,6 +1280,39 @@ int photos_save_only(const char *path, const char *number)
     return 1;
 }
 
+/* ------------------------------------------------------------ pictures -- */
+
+/* The window drawn headless in fixed scenes (main.c's photos_scene), its
+ * pixels hashed: the golden pictures (golden.h). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static bool test_golden(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[PHOTOS_SCENE_COUNT] = {
+        [PHOTOS_SCENE_PHOTO]  = { "photo", 0x82f8fb32b97f39fcull },
+        [PHOTOS_SCENE_INFO]   = { "info", 0xb37c5c7479a609deull },
+        [PHOTOS_SCENE_GRID]   = { "grid", 0xc5c104fc8564e74aull },
+        [PHOTOS_SCENE_MENU]   = { "menu", 0x2a89af03c64707deull },
+        [PHOTOS_SCENE_DELETE] = { "delete", 0x178ae1c948868417ull },
+    };
+    bool ok = true;
+    for (int i = 0; i < PHOTOS_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = photos_scene(i, &s);
+        checks++;
+        if (r < 0) {
+            printf("imgview selftest: scene %s: %s\n", scenes[i].name, error_name(r));
+            ok = false;
+            continue;
+        }
+        checks++;
+        if (golden_check("photos", scenes[i].name, &s, scenes[i].expected) < 0)
+            ok = false;
+        gfx_surface_free(&s);
+    }
+    return ok;
+}
+
 int photos_selftest(bool big)
 {
     dir_create(TEST_DIR);
@@ -1301,6 +1335,7 @@ int photos_selftest(bool big)
         { "helpers", test_helpers },
         { "words", test_words },
         { "saving a turn", test_save_turn },
+        { "golden pictures", test_golden },
         { "speed", test_speed },
     };
     int failed = 0;

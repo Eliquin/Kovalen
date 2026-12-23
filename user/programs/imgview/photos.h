@@ -359,6 +359,16 @@ void loader_memory(uint64_t *pictures, uint64_t *thumbs, uint64_t *budget);
 int  loader_spawn_count(void);
 /* A one-off synchronous decode in this process (self-test, small use). */
 
+/* Scenes (the reference pictures, the window's self-test): no helpers;
+ * the scene puts in decoded pictures, thumbnails and failures itself.
+ * loader_scene_begin replaces loader_init; loader_shutdown ends it. */
+void loader_scene_begin(void);
+int  loader_scene_picture(int index, const struct gfx_surface *src,
+                          const struct gfx_image_info *info, const struct gfx_exif *exif,
+                          uint64_t file_size, int64_t modified);
+int  loader_scene_thumb(int index, const struct gfx_surface *src, bool failed);
+int  loader_scene_fail(int index, int32_t status, uint32_t format);
+
 /* The pure cache rules (selftest.c tests them alone). Which indexes to
  * keep decoded around `current`, nearest first, within `budget` bytes
  * when each costs bytes_of(i). Returns how many were written to out. */
@@ -416,6 +426,15 @@ void format_bytes(uint64_t bytes, char *out, size_t size);
 int photos_selftest(bool big);
 int photos_save_only(const char *path, const char *number);
 int photos_bench(void);
+
+/* scene.c: the made-up Pictures folder of the reference pictures. */
+int  photos_scene_count(void);
+int  photos_scene_fill(struct folder *f, int current);
+/* main.c: the window drawn headless in scene `which` (PHOTOS_SCENE_...)
+ * into *out (allocated here; free it). 0 or -errno. */
+enum { PHOTOS_SCENE_PHOTO, PHOTOS_SCENE_INFO, PHOTOS_SCENE_GRID, PHOTOS_SCENE_MENU,
+       PHOTOS_SCENE_DELETE, PHOTOS_SCENE_COUNT };
+int  photos_scene(int which, struct gfx_surface *out);
 
 /* ============================================================== app == */
 
@@ -545,6 +564,7 @@ struct app {
     struct hit hits[MAX_HITS];
     int      hit_count;
     bool     quit;
+    struct gfx_surface *target;     /* a scene draws here (no window)       */
 };
 
 extern struct app app;

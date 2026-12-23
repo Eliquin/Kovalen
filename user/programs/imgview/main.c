@@ -3,7 +3,9 @@
  *
  *   imgview [FILE | FOLDER]      a picture (its folder's others a click
  *                                away), a folder, or /res
- *   imgview --selftest [big]     check the decoders, the view, the cache...
+ *   imgview --selftest [big] [--golden-out DIR]
+ *                                check the decoders, the view, the cache,
+ *                                the window's pictures (saved in DIR)
  *   imgview --bench              decode speed of big pictures
  *   imgview --worker PORT        (internal) a decoding helper, worker.c
  *
@@ -37,6 +39,7 @@
  * events are handled (so a fast mouse costs one frame, not dozens).
  */
 #include "photos.h"
+#include "golden.h"
 
 struct app app;
 struct photos_settings prefs;
@@ -1009,6 +1012,51 @@ static int run(void)
     return 0;
 }
 
+/* ------------------------------------------------------------ scenes -- */
+
+int photos_scene(int which, struct gfx_surface *out)
+{
+    memset(out, 0, sizeof *out);
+    if (which < 0 || which >= PHOTOS_SCENE_COUNT)
+        return -EINVAL;
+    if (gfx_surface_alloc(out, 960, 640) < 0)
+        return -ENOMEM;
+    memset(&app, 0, sizeof app);
+    app.current = -1;
+    app.anim.index = -1;
+    app.target = out;
+    prefs.wheel_zooms = true;
+    prefs.wrap = true;
+    prefs.smooth = true;
+    loader_scene_begin();
+    int mountains = 7;
+    int r = photos_scene_fill(&app.folder, mountains);
+    if (r == 0) {
+        app.current = mountains;
+        folder_path(&app.folder, mountains, app.path, sizeof app.path);
+        app.chrome_until = UINT64_MAX;
+        app.filmstrip_open = which != PHOTOS_SCENE_GRID;
+        app.info_open = which == PHOTOS_SCENE_INFO;
+        app.mode = which == PHOTOS_SCENE_GRID ? MODE_GRID : MODE_PHOTO;
+        sync_view();
+        if (which == PHOTOS_SCENE_MENU) {
+            ui_draw();                      /* the hits, for the menu's place */
+            command_menu(560, 120);
+        }
+        if (which == PHOTOS_SCENE_DELETE)
+            command_delete();
+        sync_view();
+        ui_draw();
+    }
+    loader_shutdown();
+    ui_free();
+    folder_free(&app.folder);
+    memset(&app, 0, sizeof app);
+    if (r < 0)
+        gfx_surface_free(out);
+    return r;
+}
+
 /* --------------------------------------------------------- arguments -- */
 
 /* What to show: a folder, or a file and its folder. 0 or -errno. */
@@ -1048,7 +1096,8 @@ static int open_argument(const char *argument)
 static void usage(void)
 {
     printf("usage: imgview [FILE | FOLDER]   Photos: look at pictures (BMP, PNG, JPEG, GIF)\n"
-           "       imgview --selftest [big]  check the decoders, views and cache\n"
+           "       imgview --selftest [big] [--golden-out DIR]\n"
+           "                                 check the decoders, views and cache\n"
            "       imgview --bench           time decoding big pictures\n");
 }
 
@@ -1058,8 +1107,18 @@ int main(int argc, char **argv)
         return worker_main(argv[2]);
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return photos_save_only(argv[3], argv[4]);
-    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
-        return photos_selftest(argc == 3 && strcmp(argv[2], "big") == 0);
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        bool big = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "big") == 0) {
+                big = true;
+            } else if (!golden_option(argc, argv, &i)) {
+                usage();
+                return 2;
+            }
+        }
+        return photos_selftest(big);
+    }
     if (argc == 2 && strcmp(argv[1], "--bench") == 0)
         return photos_bench();
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {

@@ -19,6 +19,7 @@
 #include "proc/process.h"
 #include "proc/programs.h"
 #include "test/ktest.h"
+#include "fs/vfs.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
  * the exit code, or the spawn error (which are all > -100). The same
@@ -49,7 +50,12 @@ KTEST(imgview_program_is_installed)
 
 KTEST(imgview_passes_its_self_test)
 {
-    KCHECK_EQ(RUN("imgview", "--selftest"), 0);
+    /* With the host's disk, its golden pictures are saved there too
+     * (user/include/golden.h): tests/run-tests.sh copies them out. */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("imgview", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("imgview", "--selftest"), 0);
 }
 
 KTEST(imgview_refuses_unknown_arguments)

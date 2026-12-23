@@ -67,7 +67,7 @@ static bool hovered(enum hit_kind kind, enum command command, int index)
 
 static struct gfx_surface *surface(void)
 {
-    return wm_window_surface(app.window);
+    return app.target != NULL ? app.target : wm_window_surface(app.window);
 }
 
 bool ui_chrome_visible(void)
@@ -863,7 +863,8 @@ void ui_draw(void)
         draw_menu(s);
     if (app.dialog != DIALOG_NONE)
         draw_dialog(s);
-    wm_window_present(app.window, NULL, 0);
+    if (app.target == NULL)
+        wm_window_present(app.window, NULL, 0);
 }
 
 void ui_free(void)

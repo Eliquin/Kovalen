@@ -97,6 +97,9 @@ static struct {
     int      preview_checked_index;     /* wants_preview's answer is for... */
     bool     preview_checked;           /* ...this picture                  */
     int      early_deaths;              /* helpers that died before HELLO   */
+    bool     scene;                     /* loader_scene_begin: no helpers,
+                                           nothing read, only what the
+                                           scene put in                     */
 } L;
 
 /* ---------------------------------------------------------- the plan -- */
@@ -861,7 +864,7 @@ static bool has_picture_work(void)
 static bool schedule(void)
 {
     bool changed = false;
-    if (L.folder == NULL)
+    if (L.folder == NULL || L.scene)
         return false;
     if (L.no_helpers) {
         /* Last resort: the shown picture, here and now. */
@@ -910,11 +913,16 @@ void loader_init(const char *self_name)
     L.preview_failed_index = -1;
     L.preview_checked_index = -1;
     L.current = -1;
-    L.inbox = port_create();
-    /* Our port's name, unique: the process id makes it so. */
-    snprintf(L.self, sizeof L.self, "%s-%ld", self_name, (long)getpid());
-    if (L.inbox < 0 || port_publish(L.inbox, L.self) < 0)
-        L.no_helpers = true;
+    L.inbox = -1;
+    if (self_name != NULL) {
+        L.inbox = port_create();
+        /* Our port's name, unique: the process id makes it so. */
+        snprintf(L.self, sizeof L.self, "%s-%ld", self_name, (long)getpid());
+        if (L.inbox < 0 || port_publish(L.inbox, L.self) < 0)
+            L.no_helpers = true;
+    } else {
+        L.no_helpers = true;            /* a scene: nothing is decoded at all */
+    }
     struct system_info si;
     uint64_t avail = system_info(&si) == 0 ? si.ram_available : (256ull << 20);
     L.budget = avail / 3;
@@ -1157,4 +1165,114 @@ bool loader_status_crashed(int32_t status)
 bool loader_status_no_helper(int32_t status)
 {
     return status == STATUS_NO_HELPER;
+}
+
+/* ----------------------------------------------------------- scenes -- */
+
+/*
+ * The window drawn headless for its reference pictures (and the window's
+ * self-test): no helper is started and nothing is read from the disk;
+ * the scene puts the decoded pictures and thumbnails in itself, exactly
+ * where a helper's would go, so the window's code is the one that runs.
+ */
+void loader_scene_begin(void)
+{
+    loader_init(NULL);
+    L.scene = true;
+}
+
+int loader_scene_picture(int index, const struct gfx_surface *src,
+                         const struct gfx_image_info *info, const struct gfx_exif *exif,
+                         uint64_t file_size, int64_t modified)
+{
+    if (!L.scene || L.folder == NULL || index < 0 || index >= L.folder->count ||
+        src == NULL || src->width < 1 || src->height < 1)
+        return -EINVAL;
+    struct cache_entry *e = slot_for(index, true);
+    if (e == NULL)
+        return -ENOSPC;
+    slot_free(e);
+    e->index = index;
+    folder_path(L.folder, index, e->path, sizeof e->path);
+    int err = 0;
+    size_t bytes = (size_t)src->width * (size_t)src->height * 4;
+    uint32_t *pixels = memory_map(bytes, &err);
+    if (pixels == NULL)
+        return err < 0 ? err : -ENOMEM;
+    for (int32_t y = 0; y < src->height; y++)
+        memcpy(pixels + (size_t)y * (size_t)src->width, src->pixels + (size_t)y * src->stride,
+               (size_t)src->width * 4);
+    struct job j;
+    memset(&j, 0, sizeof j);
+    j.purpose = FOR_PICTURE;
+    j.layout.level_count = 1;
+    j.layout.level[0].width = src->width;
+    j.layout.level[0].height = src->height;
+    j.layout.block_count = 1;
+    j.layout.total = bytes;
+    j.blocks[0] = pixels;
+    j.block_count = 1;
+    struct result_header h;
+    memset(&h, 0, sizeof h);
+    if (info != NULL)
+        h.info = *info;
+    h.info.width = src->width;
+    h.info.height = src->height;
+    if (exif != NULL)
+        h.exif = *exif;
+    h.file_size = file_size;
+    h.modified = modified;
+    if (!picture_build(&e->picture, &j, &h)) {
+        memory_unmap(pixels);
+        slot_free(e);
+        return -ENOMEM;
+    }
+    e->width = src->width;
+    e->height = src->height;
+    e->format = h.info.format;
+    e->state = ENTRY_READY;
+    L.picture_bytes += e->picture.bytes;
+    return 0;
+}
+
+int loader_scene_thumb(int index, const struct gfx_surface *src, bool failed)
+{
+    if (!L.scene || index < 0 || index >= L.thumb_count)
+        return -EINVAL;
+    struct thumb *t = &L.thumbs[index];
+    thumb_free(t);
+    if (failed) {
+        t->state = ENTRY_FAILED;
+        return 0;
+    }
+    if (src == NULL || src->width < 1 || src->height < 1 || src->width > THUMB_SIZE ||
+        src->height > THUMB_SIZE)
+        return -EINVAL;
+    uint32_t *pixels = malloc((size_t)src->width * (size_t)src->height * 4);
+    if (pixels == NULL)
+        return -ENOMEM;
+    for (int32_t y = 0; y < src->height; y++)
+        memcpy(pixels + (size_t)y * (size_t)src->width, src->pixels + (size_t)y * src->stride,
+               (size_t)src->width * 4);
+    gfx_surface_init(&t->surface, pixels, src->width, src->height, src->width);
+    t->state = ENTRY_READY;
+    t->used = ++L.clock;
+    L.thumb_bytes += (uint64_t)src->width * src->height * 4;
+    return 0;
+}
+
+int loader_scene_fail(int index, int32_t status, uint32_t format)
+{
+    if (!L.scene || L.folder == NULL || index < 0 || index >= L.folder->count)
+        return -EINVAL;
+    struct cache_entry *e = slot_for(index, true);
+    if (e == NULL)
+        return -ENOSPC;
+    slot_free(e);
+    e->index = index;
+    folder_path(L.folder, index, e->path, sizeof e->path);
+    e->state = ENTRY_FAILED;
+    e->status = status;
+    e->format = format;
+    return 0;
 }
