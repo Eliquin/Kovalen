@@ -151,7 +151,7 @@ static void diagnostic_text(int which, char *out, size_t size)
         break;
     default: {
         /* Our own row in the table: what the Task Manager itself costs. */
-        int64_t self = getpid();
+        int64_t self = app.self_pid;
         for (size_t i = 0; i < m->row_count; i++)
             if (m->rows[i].pid == self) {
                 char memory[24], cpu[16];

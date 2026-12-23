@@ -22,6 +22,8 @@
  * (src/proc/taskman_test.c) runs this.
  */
 #include "taskmgr.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 static int failures;
 static int checks;
@@ -1395,6 +1397,30 @@ static void test_startup(void)
     settings_close(s);
 }
 
+/* The window drawn headless (scene.c), its pixels hashed: the pictures
+ * the Task Manager keeps when it moves to kui (TK7). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static void test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[TASKMGR_SCENE_COUNT] = {
+        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x3574dc108a569076ull },
+        [TASKMGR_SCENE_MENU]      = { "menu", 0x55868734d80c6618ull },
+        [TASKMGR_SCENE_CPU]       = { "cpu", 0x8865d8e71004152dull },
+        [TASKMGR_SCENE_MEMORY]    = { "memory", 0x82d1c6313a881444ull },
+        [TASKMGR_SCENE_SERVICES]  = { "services", 0x61e355c88c45c21dull },
+    };
+    for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = taskmgr_scene(i, &s);
+        CHECK(r == 0);
+        if (r < 0)
+            continue;
+        CHECK(golden_check("taskmgr", scenes[i].name, &s, scenes[i].expected) == 0);
+        gfx_surface_free(&s);
+    }
+}
+
 int selftest_run(void)
 {
     failures = 0;
@@ -1417,6 +1443,7 @@ int selftest_run(void)
     test_services();
     test_startup();
     test_startup_impact();
+    test_pictures();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);
     return failures;

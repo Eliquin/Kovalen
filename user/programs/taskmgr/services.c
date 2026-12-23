@@ -240,6 +240,17 @@ bool services_poll(void)
     return changed;
 }
 
+void services_scene(const struct service_row *rows, size_t count)
+{
+    memset(&view, 0, sizeof view);
+    if (count > SERVICES_MAX)
+        count = SERVICES_MAX;
+    memcpy(view.rows, rows, count * sizeof rows[0]);
+    view.count = view.total = count;
+    view.read = true;
+    sending = false;
+}
+
 static int selected_index(void)
 {
     if (app.service_selected[0] == '\0')

@@ -355,7 +355,7 @@ static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
         const struct proc_row *r = row_of(dlg.pids[i]);
         if (r != NULL && strcmp(r->name, "desktop") == 0)
             desktop = true;
-        if (dlg.pids[i] == getpid())
+        if (dlg.pids[i] == app.self_pid)
             self = true;
     }
     if (dlg.tree)
@@ -363,7 +363,7 @@ static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
                  "anything they have not saved is lost.%s%s", dlg.count,
                  desktop ? " The desktop starts again afterwards." : "",
                  self ? " The Task Manager is one of them: it closes last." : "");
-    else if (pid == getpid())
+    else if (pid == app.self_pid)
         snprintf(text, sizeof text, "This is the Task Manager itself (PID %ld). It will close.",
                  (long)pid);
     else if (desktop)

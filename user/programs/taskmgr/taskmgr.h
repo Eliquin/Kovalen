@@ -503,6 +503,16 @@ void format_mac(const uint8_t mac[6], char *out, size_t size);
 /* selftest.c: 0 if every check passed. */
 int selftest_run(void);
 
+/* scene.c: the window drawn headless from a made-up machine (fixed
+ * programs, histories and clock), for the reference pictures the
+ * self-test hashes (golden.h). Into a new surface whose pixels the
+ * caller frees; 0, or -ENOMEM. */
+enum { TASKMGR_SCENE_PROCESSES, TASKMGR_SCENE_MENU, TASKMGR_SCENE_CPU, TASKMGR_SCENE_MEMORY,
+       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_COUNT };
+int taskmgr_scene(int which, struct gfx_surface *out);
+/* main.c: the whole window into `s` from `app` (menus, dialogs on top). */
+void taskmgr_picture(struct gfx_surface *s);
+
 /* ------------------------------------------------------------ sample.c -- */
 
 /* How often everything is measured (Settings: update speed). */
@@ -816,6 +826,10 @@ struct app {
     /* Profiling: how long the last redraw took (microseconds). */
     uint64_t draw_cost_us;
 
+    int64_t  self_pid;              /* our own pid (getpid; a fixed one in
+                                       the reference pictures)             */
+    bool     scene;                 /* drawn headless for the pictures:
+                                       nothing asked of the desktop        */
     bool     quit;
 };
 extern struct app app;
@@ -900,6 +914,8 @@ void services_refresh_now(void);
 bool services_poll(void);
 void services_draw(struct gfx_surface *s, const struct layout *l);
 bool services_pointer(const struct layout *l, const struct input_event *e);
+/* The reference pictures: the page shows these rows as initk's answer. */
+void services_scene(const struct service_row *rows, size_t count);
 bool services_key(const struct input_event *e);
 /* The selected service's row, NULL if none. */
 const struct service_row *services_selected(void);

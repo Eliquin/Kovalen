@@ -4,8 +4,10 @@
  *
  *   taskmgr              open it (a window on the desktop; the whole
  *                        screen from the console)
- *   taskmgr --selftest   check its arithmetic without a window; exit code
- *                        = number of failed checks (the kernel tests run it)
+ *   taskmgr --selftest [--golden-out DIR]
+ *                        check its arithmetic and its reference pictures
+ *                        without a window (saved to DIR); exit code =
+ *                        number of failed checks (the kernel tests run it)
  *   taskmgr --kernel-threads
  *                        the kernel's threads as the Processes page shows
  *                        them under its "Kernel" line, as text (K145)
@@ -71,6 +73,7 @@
  * doesn't count them per program.
  */
 #include "taskmgr.h"
+#include "golden.h"
 
 struct app app;
 
@@ -270,7 +273,7 @@ static void windows_forget(void)
 
 static uint32_t window_of(int64_t pid)
 {
-    if (wm_standalone())
+    if (app.scene || wm_standalone())
         return 0;
     uint64_t now = uptime_ms();
     if (window_list_at == 0 || now - window_list_at >= 500) {
@@ -292,7 +295,7 @@ void app_action_context(struct action_context *c)
     const struct monitor *m = &app.monitor;
     c->has_row = true;
     c->finished = row->finished;
-    c->is_self = row->pid == getpid();
+    c->is_self = row->pid == app.self_pid;
     if (!row->finished)
         c->window = window_of(row->pid);
     for (size_t i = 0; i < m->row_count; i++)
@@ -300,19 +303,10 @@ void app_action_context(struct action_context *c)
             c->running_children++;
     c->suspended = (row->flags & PROCESS_ENTRY_SUSPENDED) != 0;
     c->priority = (uint8_t)PROCESS_ENTRY_PRIORITY(row->flags);
-    static bool identity_known;
-    static uint32_t our_uid;
-    if (!identity_known) {
-        struct account_entry me;
-        if (identity(&me) == 0) {
-            our_uid = me.uid;
-            identity_known = true;
-        }
-    }
-    c->we_are_root = identity_known && our_uid == 0;
-    c->not_ours = !c->we_are_root && (!identity_known || row->uid != our_uid);
+    c->we_are_root = app.our_uid_known && app.our_uid == 0;
+    c->not_ours = !c->we_are_root && (!app.our_uid_known || row->uid != app.our_uid);
     /* Is it the Task Manager or one of its ancestors? Walk up from us. */
-    int64_t pid = getpid();
+    int64_t pid = app.self_pid;
     for (size_t depth = 0; pid > 0 && depth < m->row_count; depth++) {
         if (pid == row->pid && !c->is_self)
             c->is_ancestor = true;
@@ -459,7 +453,7 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name)
     int64_t failed_pid = 0;
     bool desktop = false, self = false;
     for (size_t i = 0; i < count; i++) {
-        if (pids[i] == getpid()) {
+        if (pids[i] == app.self_pid) {
             self = true;
             continue;
         }
@@ -831,6 +825,21 @@ static void flush(void)
         app.quit = true;                /* the desktop or the screen is gone */
 }
 
+/* The whole window into `s` as flush draws it, from the state in `app`,
+ * with a menu or a dialog over it if one is open: the reference pictures
+ * (scene.c; golden.h). */
+void taskmgr_picture(struct gfx_surface *s)
+{
+    struct layout l;
+    layout_compute(s, &l);
+    gfx_reset_clip(s);
+    draw_top(s, &l);
+    draw_nav(s, &l);
+    draw_content(s, &l);
+    dialog_draw(s, &l);
+    menu_draw(s);
+}
+
 /* --------------------------------------------------------------- input -- */
 
 static void set_filter_changed(void)
@@ -1199,6 +1208,10 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         return selftest_run();
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "--golden-out") == 0) {
+        golden_set_output(argv[3]);
+        return selftest_run();
+    }
     if (argc == 2 && strcmp(argv[1], "--kernel-threads") == 0)
         return processes_kernel_threads_cli();
     if ((argc == 2 && strcmp(argv[1], "--services") == 0) ||
@@ -1209,7 +1222,8 @@ int main(int argc, char **argv)
     }
     if (argc > 1) {
         printf("usage: taskmgr              open the Task Manager\n"
-               "       taskmgr --selftest   check its calculations\n"
+               "       taskmgr --selftest [--golden-out DIR]\n"
+               "                            check its calculations and its pictures\n"
                "       taskmgr --kernel-threads   the kernel's threads (as on the "
                "Processes page)\n"
                "       taskmgr --services   list the services (as the Services page)\n"
@@ -1218,6 +1232,7 @@ int main(int argc, char **argv)
     }
 
     ui_init();
+    app.self_pid = getpid();
     app.visible = true;
     app.hover_row = app.hover_column = app.hover_perf = app.hover_nav = -1;
     app.hover_toggle = app.hover_setting = -1;
