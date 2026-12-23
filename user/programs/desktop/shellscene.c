@@ -148,10 +148,12 @@ static void look_view(kui_ui *ui, const void *state, void *user)
     const struct look_app *a = state;
     kui_column(ui, KUI_KEY("page"), .width = KUI_GROW, .height = KUI_GROW,
                .background = KUI_TOKEN(KUI_C_WINDOW)) {
-        kui_menubar(ui, KUI_KEY("bar")) {
-            for (int i = 0; i < a->titles; i++)
-                kui_menu_title(ui, look_title(a, i), .key = kui_key_n("t", (uint64_t)i),
-                               .checked = a->open == i, .msg = LOOK_MSG_TITLE);
+        if (a->titles > 0) {            /* none: an app without a menu bar */
+            kui_menubar(ui, KUI_KEY("bar")) {
+                for (int i = 0; i < a->titles; i++)
+                    kui_menu_title(ui, look_title(a, i), .key = kui_key_n("t", (uint64_t)i),
+                                   .checked = a->open == i, .msg = LOOK_MSG_TITLE);
+            }
         }
         kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW,
                    .pad = KUI_EDGES(16), .gap = 6, .background = KUI_TOKEN(KUI_C_FIELD)) {
@@ -237,6 +239,9 @@ static int look_shots(struct gfx_surface *screen, struct window *win)
         { "shell-look-file", 5, 0, false, false, 0xe2540981b56d4887ull },
         { "shell-look-view", 5, 3, true, false, 0x806a95604c383365ull },
         { "shell-look-more", 10, -1, false, true, 0xf24d0b65b24f5d5dull },
+        /* an app without a menu bar merges too (the owner, 23 December
+         * 2026): its name and buttons in the panel, the clock kept */
+        { "shell-look-none", 0, -1, false, false, 0x90a3bb5165cb8320ull },
     };
     int failures = 0;
     for (size_t i = 0; i < sizeof shots / sizeof shots[0]; i++) {
@@ -277,6 +282,11 @@ static int look_shots(struct gfx_surface *screen, struct window *win)
         }
         klook_update();
         look_paint(win, app);
+        if (!klook_hides_title(win)) {  /* with titles or none, it merges */
+            printf("desktop shell scene: %s: the maximized app is not in the look\n",
+                   shots[i].name);
+            failures++;
+        }
         gfx_reset_clip(screen);
         compose_scene(screen);
         if (golden_check("desktop", shots[i].name, screen, shots[i].expected) < 0)
@@ -419,9 +429,19 @@ int shell_scene(void)
     } else {
         notes->restore = notes->frame;
         notes->maximized = true;
+        notes->scene_program = true;    /* the look takes only a program's */
         window_set_frame(notes, desktop.work);
         window_activate(notes);
         failures += look_shots(&screen, notes);
+        /* one of the desktop's own windows never enters the look */
+        notes->scene_program = false;
+        klook_update();
+        if (klook_window() != NULL) {
+            printf("desktop shell scene: a desktop window went into the look\n");
+            failures++;
+        }
+        notes->scene_program = true;
+        klook_update();
     }
     popup_close();
     menu_close();

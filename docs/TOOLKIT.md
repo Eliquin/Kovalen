@@ -951,7 +951,7 @@ its menu, as for a click) and that menu hangs at the panel's x and
 top. Only the window's first menu bar goes to the panel (owner, 23
 December 2026): a large app's second or third bar (a pane's, a
 document's) stays in the window as it is, keeps its room and opens its
-menus under its own titles. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
+menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

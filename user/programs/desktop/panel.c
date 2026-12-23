@@ -415,8 +415,9 @@ static int32_t part_width(enum part p)
         return 0;
     /* Kovalen Look (the owner, 23 December 2026): the middle of the panel
      * is all the app's menus' - what stands in the centre zone (the
-     * clock, by default) steps aside while an app is in the look */
-    if (klook_window() != NULL) {
+     * clock, by default) steps aside while an app is in the look; an app
+     * with no menu bar leaves it there (nothing to make room for) */
+    if (klook_window() != NULL && klook_window()->menubar.count > 0) {
         enum panel_zone z;
         int at;
         panel_items_where(panel_arrangement(), (int)p - 1, &z, &at);

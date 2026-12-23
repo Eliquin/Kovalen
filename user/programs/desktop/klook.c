@@ -10,12 +10,15 @@
  *       "Applications" was)
  *
  * WHICH WINDOW
- * The topmost window shown, if it is a program's, maximized, not full
- * screen, and has told us its menu bar (WM_MENUBAR; kui apps do so by
- * themselves). Only one at a time; anything else on top of it - a normal
+ * The topmost window shown, if it is a program's, maximized and not full
+ * screen. Only one at a time; anything else on top of it - a normal
  * window, a dialog - ends the look for it and its title bar comes back.
- * Programs that never send a menu bar (Paint, Photos today) keep their
- * own title bar and menus: nothing changes for them.
+ * A program with a menu bar tells us its titles (WM_MENUBAR; kui apps do
+ * so by themselves). One without (a game, a viewer) merges all the same
+ * (the owner, 23 December 2026): its title bar goes, its name and window
+ * buttons are in the panel, and as there are no titles to make room for,
+ * the centre zone (the clock) stays where it is. The desktop's own
+ * windows never enter.
  *
  * WHAT THE WINDOW IS TOLD (wm/protocol.h, KOVALEN LOOK)
  * WM_EV_MENUBAR when it enters (with where each title's menu opens, in
@@ -86,9 +89,11 @@ static struct window *candidate(void)
     for (int i = stack_count - 1; i >= 0 && top == NULL; i--)
         if (!stack[i]->minimized)
             top = stack[i];
-    /* (only a program sends WM_MENUBAR: the desktop's own windows have
-     * none, but for the shell scene's stand-in app) */
-    if (top == NULL || !top->maximized || top->fullscreen || top->menubar.count == 0)
+    /* a program's window, with a menu bar or without (the owner, 23
+     * December 2026); never one of the desktop's own, but for the shell
+     * scene's stand-in app */
+    if (top == NULL || !top->maximized || top->fullscreen ||
+        (top->client == NULL && !top->scene_program))
         return NULL;
     return top;
 }
@@ -277,7 +282,10 @@ void klook_menubar(struct window *w, const struct wm_menubar *m)
     }
     if (memcmp(&clean, &w->menubar, sizeof clean) == 0)
         return;
+    bool had = w->menubar.count > 0;
     w->menubar = clean;
+    if (klook_hides_title(w) && had != (clean.count > 0))
+        bar_changed();                  /* the centre zone steps aside, or back */
     if (klook_hides_title(w) || candidate() == w)
         damage(panel_rect());
 }

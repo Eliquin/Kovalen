@@ -299,6 +299,8 @@ struct window {
     struct wm_menubar   menubar;
     uint32_t            look_sent;      /* titles it was told the panel has */
     int32_t             look_x[WM_MENUBAR_MAX], look_top;
+    bool                scene_program;  /* the shell scene's stand-in app: a
+                                           program's window for the look    */
 };
 
 /* All windows, bottom to top (minimized ones too). */
