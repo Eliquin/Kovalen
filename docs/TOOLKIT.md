@@ -1036,7 +1036,7 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
   its own colours (it should then draw with the theme's tokens and solid
   edges, no shadows). The meaning tree's first line ends in
   ` contrast=high`, so an agent sees it too; an agent cannot turn it on
-  or off (the Accessibility page is person-only, docs/AI.md 3.1).
+  or off (the High contrast switch is person-only, docs/AI.md 3.1).
 
 Every system surface follows, as they are kui windows: the file
 chooser, the root dialog, password fields, the desktop's dialogs, and

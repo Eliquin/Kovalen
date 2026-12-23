@@ -633,6 +633,9 @@ void part_heading(kui_ui *ui, const char *text);
 /* A card of rows (close with part_close); `key` distinguishes cards of
  * a page without a heading of their own (NULL: numbered). */
 void part_card_open(kui_ui *ui, const char *key);
+/* The same with element flags on the card: KUI_PERSON_ONLY keeps agents
+ * off everything in it (TK9: the High contrast switch). */
+void part_card_open_flags(kui_ui *ui, const char *key, uint32_t flags);
 /* A row: the label (an anchor) and `detail` in grey under it, at the
  * left; what the caller adds next goes at the right (give the control
  * KUI_KEY("ctl")). Close with part_close. */

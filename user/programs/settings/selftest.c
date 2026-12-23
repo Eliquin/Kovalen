@@ -826,9 +826,12 @@ static void test_anchors(void)
         { "personalisation/panel", "Hide automatically", -EACCES },
         { "personalisation/panel", "Gap to its menus", -EACCES },
         { "personalisation/panel", "Kovalen Look", -EACCES },
-        /* TK9: how the screen reads is the person's (docs/AI.md 3.1) */
+        /* TK9: only High contrast is the person's (docs/AI.md 3.1; the
+         * owner, 23 December 2026); the rest stays open to agents */
         { "accessibility", "High contrast", -EACCES },
-        { "accessibility", "Text size", -EACCES },
+        { "accessibility", "Text size", 0 },
+        { "accessibility", "Reduce motion", 0 },
+        { "accessibility", "Always show the focus", 0 },
     };
     for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
         kui_app *a = NULL;
@@ -1361,12 +1364,12 @@ static void test_install(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
-        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xb6393c01fa07f651ull },
+        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xd1c5fa016a32da6eull },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x85e3bac4a25efc70ull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
-        [SETTINGS_SCENE_SHORT]         = { "short", 0x29aef18edfc5ae9aull },
-        [SETTINGS_SCENE_SEARCH]        = { "search", 0x3b1c62a4a8824042ull },
+        [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
+        [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x45263c544a1edf28ull },
     };

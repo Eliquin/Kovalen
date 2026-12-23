@@ -281,9 +281,12 @@ what is under them), and the focus ring always shows. Images and an
 element's content colours (`KUI_CONTENT_COLORS`, colour swatches) are
 kept.
 
-Open questions for the owner (the choices made for now are first):
-good is white (green would read as disabled); warning yellow is the
-focus ring's and links' yellow; faint text and placeholders are white
-like body text; the focus ring stays 2 points thick; the hover face is
-opaque dark cyan (the draft's was see-through cyan); the inactive window
-edge is the disabled green; the agent colour is yellow.
+Decided with the owner (23 December 2026), all as first built: good is
+white (green would read as disabled); warning stays the yellow of the
+focus ring and links; faint text and placeholders are white like body
+text (no grey under 7:1); the focus ring stays 2 points; the hover face
+is solid dark cyan `#063B40` (not see-through); the inactive window edge
+is the disabled green; the agent colour is yellow; in the desktop's
+calendar, other months' days, week numbers and the weekend's letters
+are the disabled green (as Windows' grey text in high contrast); Task
+Manager's CPU and memory heat colours give way to the plain row.

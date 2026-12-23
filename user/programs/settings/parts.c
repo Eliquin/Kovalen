@@ -162,6 +162,11 @@ void part_heading(kui_ui *ui, const char *text)
 
 void part_card_open(kui_ui *ui, const char *key)
 {
+    part_card_open_flags(ui, key, 0);
+}
+
+void part_card_open_flags(kui_ui *ui, const char *key, uint32_t flags)
+{
     char name[24];
     if (key == NULL) {
         snprintf(name, sizeof name, "%d", p.cards++);
@@ -170,7 +175,7 @@ void part_card_open(kui_ui *ui, const char *key)
     open_tracked(ui, KUI_COLUMN, (struct kui_props){
         .key = fresh_key("card", key), .width = KUI_GROW,
         .background = KUI_TOKEN(KUI_C_CARD), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
-        .radius = 8, .pad = { .top = 2, .bottom = 2 } });
+        .radius = 8, .pad = { .top = 2, .bottom = 2 }, .flags = flags });
 }
 
 void part_row_open(kui_ui *ui, const char *label, const char *detail)

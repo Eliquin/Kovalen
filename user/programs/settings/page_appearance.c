@@ -189,8 +189,7 @@ static void view_windows(kui_ui *ui)
     part_choices(ui, "Window size", "Controls, text and spacing together", ID_SCALE, scales,
                  SYSTEM_SCALE_CHOICE_COUNT, chosen, true);
     part_close(ui);
-    part_note(ui, "Windows made with Kovalen UI change at once. The desktop's panel and the "
-                  "apps not yet moved to it keep their dark look for now.");
+    part_note(ui, "Every window changes at once; the desktop within two seconds.");
 }
 
 static void view(kui_ui *ui)

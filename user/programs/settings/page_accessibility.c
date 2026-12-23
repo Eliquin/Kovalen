@@ -22,10 +22,10 @@
  * system_prefs.h (a screen reader, sticky keys) come with the work that
  * makes them do something.
  *
- * The page is person-only (KUI_PERSON_ONLY, docs/AI.md 3.1): how the
- * screen reads is the person's to choose. An agent that turned high
- * contrast off, or the text down, could leave someone unable to see
- * what it does next.
+ * The High contrast card is person-only (KUI_PERSON_ONLY, docs/AI.md
+ * 3.1; the owner, 23 December 2026): an agent that turned high contrast
+ * off could leave someone unable to see what it does next. The other
+ * choices stay open to agents, as before.
  */
 #include "settingsapp.h"
 
@@ -37,7 +37,7 @@ static void view(kui_ui *ui)
     app_system_prefs(&p);
 
     part_heading(ui, "Contrast");
-    part_card_open(ui, "contrast");
+    part_card_open_flags(ui, "contrast", KUI_PERSON_ONLY);
     part_switch(ui, "High contrast",
                 "Black, with white text, cyan for what is chosen and yellow for the focus "
                 "and links. Every window and the desktop; apps' own colours give way",
@@ -99,5 +99,4 @@ const struct page page_accessibility = {
     .icon = ICON_ACCESSIBILITY,
     .view = view,
     .update = update,
-    .person_only = true,
 };
