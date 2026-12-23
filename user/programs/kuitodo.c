@@ -7,17 +7,35 @@
  */
 #include "kovalen.h"
 #include "kui_examples.h"
+#include "wm/wm.h"
 
 /* --window-test (src/proc/kuitest_test.c): the app in a real window,
  * driven by the kernel test's key presses - Tab, "milk", Enter, Ctrl+Z.
  * It writes READY once it is on the screen; the view notes what it saw;
  * a timer (started by the first message) quits with 0 once the item was
- * added and then undone, or with 1 after 20 seconds. */
+ * added and then undone, or with 1 after 20 seconds.
+ *
+ * kui 1.1's asks, carried out by kui_run against the real desktop: the
+ * first message changes the title (the desktop's window list must show
+ * it) and watches a pipe with a byte in it (exactly one READY must come;
+ * a second byte, not watched again, must bring none). */
 #define READY "/tmp/kuitodo.ready"
-enum { WT_CHECK = 9000 };
+#define WT_TITLE "To do - window test"
+enum { WT_CHECK = 9000, WT_PIPE };
 static struct todo wt_state;
-static bool wt_ready, wt_added, wt_undone;
-static int wt_timer, wt_checks;
+static bool wt_ready, wt_added, wt_undone, wt_titled;
+static int wt_timer, wt_checks, wt_pipe[2] = { -1, -1 }, wt_readies;
+
+/* Whether the desktop lists our window under the new title. */
+static bool wt_title_shown(void)
+{
+    static struct wm_window_entry list[32];
+    long n = wm_list_windows(list, 32);
+    for (long i = 0; i < n; i++)
+        if (list[i].pid == getpid() && strcmp(list[i].title, WT_TITLE) == 0)
+            return true;
+    return false;
+}
 
 static void wt_view(kui_ui *ui, const void *state, void *user)
 {
@@ -38,16 +56,33 @@ static void wt_view(kui_ui *ui, const void *state, void *user)
 static void wt_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     if (m->msg == WT_CHECK) {
-        if (wt_undone)
-            kui_quit(app, 0);
+        if (!wt_titled)
+            wt_titled = wt_title_shown();
+        if (wt_undone && wt_titled && wt_readies == 1 && wt_checks >= 5)
+            kui_quit(app, 0);           /* half a second after the READY: no second */
         else if (++wt_checks > 200)
             kui_quit(app, 1);
+        return;
+    }
+    if (m->msg == WT_PIPE) {
+        char byte;
+        if (m->what == KUI_WHAT_READY && m->value == wt_pipe[0] && (m->last & HANDLE_READABLE) &&
+            file_read(wt_pipe[0], &byte, 1) == 1)
+            wt_readies++;
+        else
+            wt_readies = 100;           /* not the message it should be */
+        char again = 2;
+        (void)file_write(wt_pipe[1], &again, 1);    /* not watched again: no message */
         return;
     }
     todo_update(app, state, m, user);
     if (wt_timer == 0) {
         int id = kui_timer_start(app, WT_CHECK, 100, true);
         wt_timer = id > 0 ? id : -1;
+        char byte = 1;
+        if (kui_set_title(app, WT_TITLE) != 0 || pipe_create(wt_pipe, PIPE_NONBLOCK) != 0 ||
+            file_write(wt_pipe[1], &byte, 1) != 1 || kui_watch(app, wt_pipe[0], WT_PIPE) != 0)
+            wt_readies = 100;
     }
 }
 
@@ -59,8 +94,8 @@ int main(int argc, char **argv)
                                    .state_size = sizeof wt_state, .view = wt_view,
                                    .update = wt_update, .width = 420, .height = 480 };
         int code = kui_run_app(&def);
-        printf("kuitodo: window test %s (added %d, undone %d, code %d)\n",
-               code == 0 ? "passed" : "failed", wt_added, wt_undone, code);
+        printf("kuitodo: window test %s (added %d, undone %d, titled %d, readies %d, code %d)\n",
+               code == 0 ? "passed" : "failed", wt_added, wt_undone, wt_titled, wt_readies, code);
         return code == 0 ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0) {

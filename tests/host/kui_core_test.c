@@ -4279,6 +4279,149 @@ static void test_password_wipe(void)
     CHECK(!secret_left, "password left in freed frame text");
 }
 
+/* 1.1 (TK7): what an app asks of its window, kept headless and read back
+ * (kui_run carries it out), and the messages the runner hands in. */
+struct asks_state { uint32_t count, msg, what, source; int64_t value, last; int32_t x; };
+static void asks_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_column(ui) {
+        kui_button(ui, "Painted field", KUI_KEY("b"), .msg = 1, .cursor = KUI_CURSOR_TEXT);
+        kui_button(ui, "Odd", KUI_KEY("odd"), .msg = 2, .cursor = 200);
+    }
+}
+static void asks_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)user;
+    struct asks_state *s = state;
+    s->count++;
+    s->msg = m->msg;
+    s->what = m->what;
+    s->source = m->source;
+    s->value = m->value;
+    s->last = m->last;
+    s->x = m->x;
+}
+
+static void test_window_asks(void)
+{
+    static struct asks_state s;
+    memset(&s, 0, sizeof s);
+    struct kui_app_def def = { .size = sizeof def, .title = "Music", .state = &s,
+                               .view = asks_view, .update = asks_update, .summon_msg = 40 };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "asks: kui_app_create");
+    kui_app_frame(app, 300, 120);
+
+    /* the title */
+    CHECK(strcmp(kui_app_title(app), "Music") == 0, "the title given");
+    uint32_t serial = kui__app_title_serial(app);
+    CHECK(kui_set_title(app, "Music - Song") == 0 && strcmp(kui_app_title(app), "Music - Song") == 0 &&
+          kui__app_title_serial(app) != serial, "a new title");
+    char long_title[KUI_TITLE_MAX + 1];
+    memset(long_title, 'a', sizeof long_title - 1);
+    long_title[KUI_TITLE_MAX] = '\0';
+    CHECK(kui_set_title(app, long_title) == -ENAMETOOLONG, "a title too long");
+    long_title[KUI_TITLE_MAX - 1] = '\0';
+    CHECK(kui_set_title(app, long_title) == 0, "the longest title");
+    CHECK(kui_set_title(app, "two\nlines") == -EINVAL && kui_set_title(app, "bad \xC3") == -EINVAL &&
+          kui_set_title(app, NULL) == -EINVAL && kui_set_title(NULL, "x") == -EINVAL,
+          "bad titles refused");
+    CHECK(strcmp(kui_app_title(app), long_title) == 0, "a refused title changes nothing");
+    CHECK(kui_set_title(app, "Été") == 0, "UTF-8 is fine");
+
+    /* bring to the front: one ask, taken once */
+    CHECK(!kui__app_take_front(app) && kui_bring_to_front(app) == 0 && kui__app_take_front(app) &&
+          !kui__app_take_front(app), "to the front, once");
+
+    /* watching handles: once each, then again only when asked */
+    CHECK(kui_watch(app, -1, 5) == -EINVAL && kui_watch(app, 3, 0) == -EINVAL, "bad watches");
+    CHECK(kui_watch(app, 3, 5) == 0 && kui_app_watching(app, 3) == 5, "watch 3");
+    CHECK(kui_watch(app, 3, 6) == 0 && kui_app_watching(app, 3) == 6, "its message changed");
+    for (int h = 10; h < 10 + KUI_WATCH_MAX - 1; h++)
+        CHECK(kui_watch(app, h, 7) == 0, "watch %d", h);
+    CHECK(kui_watch(app, 99, 7) == -ENOSPC, "the limit");
+    int handles[KUI_WATCH_MAX];
+    CHECK(kui__app_watches(app, handles, KUI_WATCH_MAX) == KUI_WATCH_MAX && handles[0] == 3,
+          "the runner's list");
+    CHECK(kui__app_ready(app, 3, 1) && s.count == 1 && s.msg == 6 && s.what == KUI_WHAT_READY &&
+          s.value == 3 && s.last == 1 && s.source == KUI_SOURCE_PROGRAM, "ready: its message");
+    CHECK(kui_app_watching(app, 3) == 0 && !kui__app_ready(app, 3, 1) && s.count == 1,
+          "once: no second message until watched again");
+    CHECK(kui_unwatch(app, 3) == -ENOENT && kui_unwatch(app, 10) == 0 &&
+          kui_app_watching(app, 10) == 0, "unwatch");
+    for (int h = 11; h < 10 + KUI_WATCH_MAX - 1; h++)
+        CHECK(kui_unwatch(app, h) == 0, "unwatch %d", h);
+    CHECK(kui__app_watches(app, handles, KUI_WATCH_MAX) == 0, "none left");
+
+    /* the tray */
+    CHECK(kui_tray_set(app, KUI_TRAY_MAX, "", "x", 9) == -EINVAL &&
+          kui_tray_set(app, 0, "", "x", 0) == -EINVAL, "bad tray icons");
+    char tip[KUI_TRAY_TIP_MAX + 1];
+    memset(tip, 't', KUI_TRAY_TIP_MAX);
+    tip[KUI_TRAY_TIP_MAX] = '\0';
+    CHECK(kui_tray_set(app, 0, NULL, tip, 9) == -ENAMETOOLONG && kui_app_tray(app, 0) == 0,
+          "a tooltip too long, nothing set");
+    struct kui_tray_item one = { .size = sizeof one, .label = "Show" };
+    CHECK(kui_tray_menu(app, 0, &one, 1) == -ENOENT, "a menu before its icon");
+    CHECK(kui_tray_set(app, 0, NULL, "Playing", 9) == 0 && kui_app_tray(app, 0) == 9, "icon 0");
+    const struct kui__tray *t = kui__app_tray_of(app, 0);
+    uint32_t tray_serial = t->serial;
+    struct kui_tray_item items[3] = {
+        { .size = sizeof items[0], .label = "Now playing", .flags = KUI_TRAY_ITEM_DISABLED },
+        { .size = sizeof items[0], .flags = KUI_TRAY_ITEM_SEPARATOR },
+        { .size = sizeof items[0], .label = "Quit", .flags = KUI_TRAY_ITEM_BOLD },
+    };
+    CHECK(kui_tray_menu(app, 0, items, 3) == 0 && t->item_count == 3 &&
+          strcmp(t->items[2].label, "Quit") == 0 && t->items[1].label[0] == '\0' &&
+          t->serial != tray_serial, "its menu");
+    struct kui_tray_item bad = { .size = sizeof bad, .label = "x", .flags = 1u << 7 };
+    CHECK(kui_tray_menu(app, 0, &bad, 1) == -EINVAL && t->item_count == 3, "an unknown flag");
+    bad = (struct kui_tray_item){ .size = 4, .label = "x" };
+    CHECK(kui_tray_menu(app, 0, &bad, 1) == -EINVAL, "an item too short");
+    CHECK(kui_tray_menu(app, 0, items, KUI_TRAY_ITEMS_MAX + 1) == -EINVAL, "too many items");
+    CHECK(kui__app_tray_event(app, 0, KUI_WHAT_TRAY, 2) && s.msg == 9 && s.what == KUI_WHAT_TRAY &&
+          s.value == 0 && s.x == 2 && s.source == KUI_SOURCE_PERSON, "a right click");
+    CHECK(kui__app_tray_event(app, 0, KUI_WHAT_TRAY_MENU, 2) && s.what == KUI_WHAT_TRAY_MENU &&
+          s.last == 2, "Quit chosen");
+    uint32_t before = s.count;
+    CHECK(!kui__app_tray_event(app, 0, KUI_WHAT_TRAY_MENU, 3) &&
+          !kui__app_tray_event(app, 1, KUI_WHAT_TRAY, 1) &&
+          !kui__app_tray_event(app, 0, KUI_WHAT_PRESS, 1) && s.count == before,
+          "an item or icon we never set: nothing");
+    CHECK(kui_tray_remove(app, 1) == -ENOENT && kui_tray_remove(app, 0) == 0 &&
+          kui_app_tray(app, 0) == 0 && t->serial != tray_serial && t->item_count == 0,
+          "removed");
+    CHECK(kui_tray_set(app, 0, "music", NULL, 9) == 0 && t->item_count == 0 &&
+          strcmp(t->icon, "music") == 0 && t->tip[0] == '\0', "set again: no old menu");
+
+    /* summoned */
+    CHECK(kui__app_summon(app) && s.msg == 40 && s.what == KUI_WHAT_SUMMON &&
+          s.source == KUI_SOURCE_PERSON, "summoned");
+    kui_app_destroy(app);
+    def.summon_msg = 0;
+    CHECK(kui_app_create(&def, &app) == 0 && !kui__app_summon(app), "no summon_msg: the runner's");
+    kui_app_destroy(app);
+
+    /* the pointer's shape an element asks for; an unknown one is the toolkit's */
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 120);
+    kui_column(ui, KUI_KEY("col")) {
+        kui_button(ui, "Painted field", KUI_KEY("b"), .msg = 1, .cursor = KUI_CURSOR_TEXT);
+        kui_button(ui, "Odd", KUI_KEY("odd"), .msg = 2, .cursor = 200);
+    }
+    CHECK(kui_end(ui) == 0, "cursor frame");
+    struct gfx_rect b = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("b")));
+    pointer(ui, KUI_EV_POINTER_MOVE, b.x + 4, b.y + 4);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_TEXT, "the element's own shape: %d", (int)kui_cursor(ui));
+    struct gfx_rect o = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("col")), kui_key("odd")));
+    pointer(ui, KUI_EV_POINTER_MOVE, o.x + 4, o.y + 4);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_ARROW, "an unknown shape: the arrow");
+    kui_destroy(ui);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -4292,6 +4435,7 @@ int main(int argc, char **argv)
         return 2;
     CHECK(kui_version() == KUI_VERSION, "version");
     CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
+    test_window_asks();
     test_line_clip();
     test_layout();
     test_ids();

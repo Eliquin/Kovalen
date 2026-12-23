@@ -30,6 +30,7 @@
  * a busy poster can't keep timers and input waiting.
  */
 #include "kui/internal.h"
+#include "gfx/font.h"              /* gfx_utf8_next: the asks' text checks */
 
 #define KUI_POSTS       256
 #define KUI_POSTS_PER_TICK 64          /* K524: the rest on the next tick    */
@@ -91,6 +92,12 @@ struct kui_app {
     struct kui_task tasks[KUI_MAX_TASKS];
     int     next_task_id;
     const struct kui_msg *current;      /* the message update is handling     */
+    /* 1.1: what the app asked of its window (kui_run looks each turn) */
+    uint32_t title_serial;
+    bool     front;
+    struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
+    uint32_t watch_count;
+    struct kui__tray tray[KUI_TRAY_MAX];
 };
 
 static void lock(struct kui_app *app)
@@ -664,4 +671,244 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
             wait = (uint32_t)left;
     }
     return posts_left ? 0 : wait;
+}
+
+/* ------------------------------------------------- asking the window -- */
+
+/* Text for the desktop: UTF-8 with no control character (a title, a
+ * tooltip, a menu label is one line). */
+static bool clean_line(const char *text, size_t length)
+{
+    const char *p = text, *end = text + length;
+    while (p < end) {
+        const char *start = p;
+        uint32_t ch = gfx_utf8_next(&p, end);
+        if ((ch == 0xFFFD && (p - start != 3 || (uint8_t)*start != 0xEF)) || ch < 0x20 ||
+            ch == 0x7F)
+            return false;
+    }
+    return true;
+}
+
+/* Check and copy a NUL-ended line into out[max]: 0, -EINVAL or
+ * -ENAMETOOLONG. NULL is "". */
+static int take_line(char *out, size_t max, const char *text)
+{
+    size_t n = text != NULL ? strnlen(text, max) : 0;
+    if (n >= max)
+        return -ENAMETOOLONG;
+    if (!clean_line(text != NULL ? text : "", n))
+        return -EINVAL;
+    memcpy(out, text != NULL ? text : "", n);
+    out[n] = '\0';
+    return 0;
+}
+
+int kui_set_title(kui_app *app, const char *title)
+{
+    if (app == NULL || title == NULL)
+        return -EINVAL;
+    char line[KUI_TITLE_MAX];
+    int e = take_line(line, sizeof line, title);
+    if (e < 0)
+        return e;
+    size_t n = strlen(line);
+    char *copy = malloc(n + 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, line, n + 1);
+    free(app->title);
+    app->title = copy;
+    app->def.title = copy;
+    app->title_serial++;
+    return 0;
+}
+
+const char *kui_app_title(const kui_app *app)
+{
+    return app != NULL && app->title != NULL ? app->title : "";
+}
+
+uint32_t kui__app_title_serial(const kui_app *app)
+{
+    return app->title_serial;
+}
+
+int kui_bring_to_front(kui_app *app)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->front = true;
+    return 0;
+}
+
+bool kui__app_take_front(kui_app *app)
+{
+    bool front = app->front;
+    app->front = false;
+    return front;
+}
+
+int kui_watch(kui_app *app, int handle, uint32_t msg)
+{
+    if (app == NULL || handle < 0 || msg == 0)
+        return -EINVAL;
+    for (uint32_t i = 0; i < app->watch_count; i++)
+        if (app->watches[i].handle == handle) {
+            app->watches[i].msg = msg;
+            return 0;
+        }
+    if (app->watch_count == KUI_WATCH_MAX)
+        return -ENOSPC;
+    app->watches[app->watch_count].handle = handle;
+    app->watches[app->watch_count].msg = msg;
+    app->watch_count++;
+    return 0;
+}
+
+static int32_t watch_index(const kui_app *app, int handle)
+{
+    for (uint32_t i = 0; i < app->watch_count; i++)
+        if (app->watches[i].handle == handle)
+            return (int32_t)i;
+    return -1;
+}
+
+static void drop_watch(kui_app *app, uint32_t i)
+{
+    memmove(&app->watches[i], &app->watches[i + 1],
+            (app->watch_count - i - 1) * sizeof app->watches[0]);
+    app->watch_count--;
+}
+
+int kui_unwatch(kui_app *app, int handle)
+{
+    if (app == NULL)
+        return -EINVAL;
+    int32_t i = watch_index(app, handle);
+    if (i < 0)
+        return -ENOENT;
+    drop_watch(app, (uint32_t)i);
+    return 0;
+}
+
+uint32_t kui_app_watching(const kui_app *app, int handle)
+{
+    if (app == NULL)
+        return 0;
+    int32_t i = watch_index(app, handle);
+    return i < 0 ? 0 : app->watches[i].msg;
+}
+
+size_t kui__app_watches(const kui_app *app, int *handles, size_t max)
+{
+    size_t n = app->watch_count < max ? app->watch_count : max;
+    for (size_t i = 0; i < n; i++)
+        handles[i] = app->watches[i].handle;
+    return n;
+}
+
+bool kui__app_ready(kui_app *app, int handle, uint32_t ready)
+{
+    int32_t i = watch_index(app, handle);
+    if (i < 0 || app->done || app->in_update)
+        return false;
+    uint32_t msg = app->watches[i].msg;
+    drop_watch(app, (uint32_t)i);       /* once: kui_watch again to wait again */
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = KUI_SOURCE_PROGRAM,
+                         .what = KUI_WHAT_READY, .value = handle, .last = ready };
+    run_update(app, &m);
+    return true;
+}
+
+int kui_tray_set(kui_app *app, uint32_t id, const char *icon, const char *tooltip,
+                 uint32_t msg)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX || msg == 0)
+        return -EINVAL;
+    struct kui__tray t = app->tray[id];
+    int e = take_line(t.icon, sizeof t.icon, icon);
+    if (e == 0)
+        e = take_line(t.tip, sizeof t.tip, tooltip);
+    if (e < 0)
+        return e;
+    if (t.msg == 0)
+        t.item_count = 0;               /* a new icon starts with no menu */
+    t.msg = msg;
+    t.serial++;
+    app->tray[id] = t;
+    return 0;
+}
+
+int kui_tray_menu(kui_app *app, uint32_t id, const struct kui_tray_item *items, size_t count)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX || count > KUI_TRAY_ITEMS_MAX ||
+        (count > 0 && items == NULL))
+        return -EINVAL;
+    if (app->tray[id].msg == 0)
+        return -ENOENT;
+    struct kui__tray t = app->tray[id];
+    const uint32_t known = KUI_TRAY_ITEM_DISABLED | KUI_TRAY_ITEM_BOLD | KUI_TRAY_ITEM_SEPARATOR;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].size < sizeof items[i] || (items[i].flags & ~known) != 0 ||
+            (items[i].label == NULL && !(items[i].flags & KUI_TRAY_ITEM_SEPARATOR)))
+            return -EINVAL;
+        int e = take_line(t.items[i].label, sizeof t.items[i].label, items[i].label);
+        if (e < 0)
+            return e;
+        t.items[i].flags = items[i].flags;
+    }
+    t.item_count = (uint32_t)count;
+    t.serial++;
+    app->tray[id] = t;
+    return 0;
+}
+
+int kui_tray_remove(kui_app *app, uint32_t id)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX)
+        return -EINVAL;
+    if (app->tray[id].msg == 0)
+        return -ENOENT;
+    uint32_t serial = app->tray[id].serial + 1;
+    memset(&app->tray[id], 0, sizeof app->tray[id]);
+    app->tray[id].serial = serial;
+    return 0;
+}
+
+uint32_t kui_app_tray(const kui_app *app, uint32_t id)
+{
+    return app != NULL && id < KUI_TRAY_MAX ? app->tray[id].msg : 0;
+}
+
+const struct kui__tray *kui__app_tray_of(const kui_app *app, uint32_t id)
+{
+    return id < KUI_TRAY_MAX ? &app->tray[id] : NULL;
+}
+
+bool kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t value)
+{
+    if (id >= KUI_TRAY_MAX || app->tray[id].msg == 0 || app->done || app->in_update ||
+        (what != KUI_WHAT_TRAY && what != KUI_WHAT_TRAY_MENU))
+        return false;
+    if (what == KUI_WHAT_TRAY_MENU && (value < 0 || value >= app->tray[id].item_count))
+        return false;                   /* not an item of the menu we set */
+    struct kui_msg m = { .size = sizeof m, .msg = app->tray[id].msg, .source = KUI_SOURCE_PERSON,
+                         .what = what, .value = id };
+    if (what == KUI_WHAT_TRAY)
+        m.x = (int32_t)value;
+    else
+        m.last = value;
+    run_update(app, &m);
+    return true;
+}
+
+bool kui__app_summon(kui_app *app)
+{
+    if (app->def.summon_msg == 0 || app->done || app->in_update)
+        return false;
+    struct kui_msg m = { .size = sizeof m, .msg = app->def.summon_msg,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_SUMMON };
+    run_update(app, &m);
+    return true;
 }

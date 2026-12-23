@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 0             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 1             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -598,6 +598,11 @@ struct kui_props {
     /* TK4c */
     uint64_t          share;            /* KUI_SHARE: its size, any unit (0
                                            counts as 1)                      */
+    /* 1.1 (TK7) */
+    uint8_t           cursor;           /* the pointer's shape over it (enum
+                                           kui_cursor); 0, the arrow: the
+                                           toolkit's own (a text box's I-beam,
+                                           a splitter's arrows)              */
 };
 /* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
@@ -1150,6 +1155,18 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * .value what the work returned (>= 0 a result, < 0 an error, -ECANCELED when it
  * stopped because it was asked to), .last the task's id. */
 #define KUI_WHAT_TASK     21
+/* 1.1 (TK7), source PROGRAM unless said: a watched handle is ready
+ * (kui_watch): .value the handle, .last what it is (HANDLE_READABLE,
+ * HANDLE_HUNG_UP: src/abi/syscall.h; HANDLE_INVALID if it was closed
+ * while watched, and the watch ends). A tray icon was clicked (kui_tray_set): .value its id, .x the
+ * button (1 left, 2 right, 3 middle), source PERSON. Its menu's item was
+ * chosen (kui_tray_menu): .value the icon's id, .last the item's index,
+ * source PERSON. The person summoned the program (kui_app_def.summon_msg),
+ * source PERSON. */
+#define KUI_WHAT_READY     22
+#define KUI_WHAT_TRAY      23
+#define KUI_WHAT_TRAY_MENU 24
+#define KUI_WHAT_SUMMON    25
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1422,6 +1439,12 @@ struct kui_app_def {
      * arming delay from here). 0: none. kui_run only: headless, nothing
      * sends it. */
     uint32_t      shown_msg;
+    /* 1.1 (TK7): the person asked the desktop for this program (its
+     * system-wide key, Search's Ctrl+Space): update gets this message
+     * (source PERSON, what KUI_WHAT_SUMMON) - typically to show its
+     * window and kui_bring_to_front. 0: none (the window is brought to
+     * the front by kui_run itself). */
+    uint32_t      summon_msg;
 };
 
 /* Run an app in a window (Kovalen only): its exit code - kui_quit's, 0 if
@@ -1454,6 +1477,71 @@ const struct kui_theme *kui_system_theme(bool dark);
 int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, const char *name,
                const char *types);
 int kui_save_finish(kui_app *app, uint32_t request, bool commit);
+
+/*
+ * ASKING THE WINDOW (1.1, TK7; TOOLKIT.md 6d). Calls on the UI thread
+ * that ask something of the app's window or the desktop; kui_run carries
+ * them out on its next turn. Without a window (a self-test, kui_app_create
+ * alone) they are kept and can be read back (kui_app_title,
+ * kui_app_watching, kui_app_tray), so the same code is tested headless.
+ * None of them is an element: no agent action can reach them, only the
+ * program's own code.
+ */
+#define KUI_TITLE_MAX 64                /* bytes with the NUL (the desktop's) */
+/* The title bar's text while the app runs (Music's song, Notepad's file):
+ * 0, -EINVAL (NULL, not UTF-8, or a control character), -ENAMETOOLONG
+ * (KUI_TITLE_MAX bytes or more), -ENOMEM. */
+int kui_set_title(kui_app *app, const char *title);
+/* The title now ("" if none was given); valid until the next kui_set_title. */
+const char *kui_app_title(const kui_app *app);
+/* Bring the window to the front and make it the active one (a summoned
+ * Search). The desktop decides; 0, or -EINVAL. */
+int kui_bring_to_front(kui_app *app);
+/* Watch one of the program's own handles (a pipe, a port: Terminal's
+ * shell): when it is readable or hung up, update gets `msg` once, with
+ * KUI_WHAT_READY. Call it again to wait again (after reading), so a
+ * handle that stays readable never keeps the loop spinning. Watching a
+ * handle already watched changes its message. 0, -EINVAL (handle < 0,
+ * msg 0), -ENOSPC (KUI_WATCH_MAX watched). Standalone (no desktop) the
+ * runner looks every 50 ms. */
+#define KUI_WATCH_MAX 8
+int kui_watch(kui_app *app, int handle, uint32_t msg);
+/* Stop watching: 0, or -ENOENT. */
+int kui_unwatch(kui_app *app, int handle);
+/* Whether `handle` is watched, and with which message (0: not). */
+uint32_t kui_app_watching(const kui_app *app, int handle);
+
+/* The panel's tray (Search, Music): up to KUI_TRAY_MAX icons, by the
+ * app's own id (0 .. KUI_TRAY_MAX - 1). `icon` a picture in /res
+ * ("" or NULL: the app's icon), `tooltip` UTF-8 (NULL: none). Clicks and
+ * menu choices come as `msg`, with KUI_WHAT_TRAY or KUI_WHAT_TRAY_MENU.
+ * Setting an id again changes it. 0, -EINVAL (id, msg 0, bad text),
+ * -ENAMETOOLONG (icon KUI_TRAY_ICON_MAX or tooltip KUI_TRAY_TIP_MAX bytes
+ * or more). The icons go when the app ends. */
+#define KUI_TRAY_MAX       4
+#define KUI_TRAY_ICON_MAX  48              /* bytes with the NUL: "music" = /res/music.bmp */
+#define KUI_TRAY_TIP_MAX   96
+#define KUI_TRAY_ITEMS_MAX 6
+#define KUI_TRAY_LABEL_MAX 39           /* bytes with the NUL                 */
+#define KUI_TRAY_ITEM_DISABLED  (1u << 0)   /* greyed: a line of information */
+#define KUI_TRAY_ITEM_BOLD      (1u << 1)   /* what a left click does        */
+#define KUI_TRAY_ITEM_SEPARATOR (1u << 2)   /* a line between groups         */
+struct kui_tray_item {
+    uint32_t    size;                   /* sizeof(struct kui_tray_item)       */
+    uint32_t    flags;                  /* KUI_TRAY_ITEM_...                  */
+    const char *label;                  /* UTF-8 (copied)                     */
+};
+int kui_tray_set(kui_app *app, uint32_t id, const char *icon, const char *tooltip,
+                 uint32_t msg);
+/* The icon's right-click menu, drawn by the desktop: 0 to
+ * KUI_TRAY_ITEMS_MAX items (0: none; the right click is a KUI_WHAT_TRAY).
+ * The icon must be set: -ENOENT. -EINVAL for a bad item, -ENAMETOOLONG
+ * for a label of KUI_TRAY_LABEL_MAX bytes or more. */
+int kui_tray_menu(kui_app *app, uint32_t id, const struct kui_tray_item *items, size_t count);
+/* Take an icon away: 0, or -ENOENT. */
+int kui_tray_remove(kui_app *app, uint32_t id);
+/* Whether icon `id` is set, and with which message (0: not). */
+uint32_t kui_app_tray(const kui_app *app, uint32_t id);
 
 /*
  * Follow the person's choices (K481; kui_run calls it, and tests do):

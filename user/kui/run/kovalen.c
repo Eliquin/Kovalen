@@ -53,6 +53,10 @@ struct runner {
      * for once, right after it), the window is shown and it is active. */
     uint32_t shown_msg;
     bool frame_asked, on_screen, visible, active, in_front;
+    /* 1.1: what the app asked for, carried out (asks()). */
+    uint32_t title_serial;
+    uint32_t tray_serial[KUI_TRAY_MAX];
+    bool     tray_shown[KUI_TRAY_MAX];
 };
 
 /* The one kui_run of this program (kui_choose needs its window). */
@@ -450,6 +454,90 @@ static void chosen(struct runner *r, const struct wm_event *ev)
     }
 }
 
+/* ------------------------------------------------- asking the window -- */
+
+/* 1.1: carry out what the app asked of its window since the last turn
+ * (app.c keeps the asks; each has a serial, so only changes are sent).
+ * A refusal from the desktop changes nothing in the app: the title stays
+ * the program's, an icon not shown is tried again on its next change. */
+static void asks(struct runner *r)
+{
+    uint32_t serial = kui__app_title_serial(r->app);
+    if (serial != r->title_serial) {
+        (void)wm_window_set_title(r->window, kui_app_title(r->app));
+        r->title_serial = serial;
+    }
+    if (kui__app_take_front(r->app))
+        (void)wm_window_control(wm_window_id(r->window), WM_ACTION_ACTIVATE);
+    for (uint32_t id = 0; id < KUI_TRAY_MAX; id++) {
+        const struct kui__tray *t = kui__app_tray_of(r->app, id);
+        if (t->serial == r->tray_serial[id])
+            continue;
+        r->tray_serial[id] = t->serial;
+        if (t->msg == 0) {
+            if (r->tray_shown[id])
+                (void)wm_tray_remove(id);
+            r->tray_shown[id] = false;
+            continue;
+        }
+        r->tray_shown[id] = wm_tray_set(id, t->icon, t->tip) == 0;
+        if (!r->tray_shown[id])
+            continue;
+        struct wm_tray_menu_item items[WM_TRAY_MENU_ITEMS];
+        _Static_assert(KUI_TRAY_ITEMS_MAX <= WM_TRAY_MENU_ITEMS, "the desktop's menu holds ours");
+        _Static_assert(KUI_TRAY_LABEL_MAX == WM_TRAY_LABEL_MAX, "a label is the desktop's");
+        _Static_assert(KUI_TRAY_TIP_MAX == WM_TRAY_TIP_MAX, "a tooltip is the desktop's");
+        _Static_assert(KUI_TRAY_ICON_MAX == WM_ICON_MAX, "an icon name is the desktop's");
+        _Static_assert(KUI_TITLE_MAX == WM_TITLE_MAX, "a title is the desktop's");
+        _Static_assert(KUI_TRAY_MAX == WM_TRAY_PER_PROGRAM, "the desktop's tray count");
+        for (uint32_t i = 0; i < t->item_count; i++) {
+            items[i].flags = (uint8_t)t->items[i].flags;    /* the same bits */
+            memcpy(items[i].label, t->items[i].label, sizeof items[i].label);
+        }
+        (void)wm_tray_menu(id, items, t->item_count);
+    }
+}
+
+static int32_t button_number(uint32_t button)
+{
+    return button == BUTTON_RIGHT ? 2 : button == BUTTON_MIDDLE ? 3 : 1;
+}
+
+/* Wait for a window event, a post, or one of the app's watched handles
+ * (kui_watch). Returns wm_wait_event_any's 0, 1 or a negative error; 2
+ * after the handles that were ready went to the app (and the posts'
+ * pipe was drained), which needs nothing more of the caller. */
+static int wait_for(struct runner *r, struct wm_event *ev, uint64_t timeout)
+{
+    int handles[1 + KUI_WATCH_MAX];
+    uint32_t ready[1 + KUI_WATCH_MAX] = { 0 };
+    handles[0] = r->wake_pipe[0];
+    size_t n = 1 + kui__app_watches(r->app, handles + 1, KUI_WATCH_MAX);
+    if (wm_standalone() && n > 1) {
+        /* Standalone the window can't watch handles: look at them first. */
+        struct handle_wait items[KUI_WATCH_MAX];
+        for (size_t i = 1; i < n; i++)
+            items[i - 1] = (struct handle_wait){ .handle = handles[i],
+                                                 .wanted = HANDLE_READABLE };
+        if (handle_wait(items, n - 1, 0) > 0) {
+            for (size_t i = 1; i < n; i++)
+                if (items[i - 1].ready != 0)
+                    (void)kui__app_ready(r->app, handles[i], items[i - 1].ready);
+            return 2;
+        }
+    }
+    _Static_assert(1 + KUI_WATCH_MAX <= WM_WAIT_EXTRA_MAX, "the wake pipe and the watches fit");
+    int got = wm_wait_event_any(ev, timeout, handles, n, ready);
+    if (got != 2)
+        return got;
+    if (ready[0] != 0)
+        drain_wakes(r);
+    for (size_t i = 1; i < n; i++)
+        if (ready[i] != 0)
+            (void)kui__app_ready(r->app, handles[i], ready[i]);
+    return 2;
+}
+
 /* ------------------------------------------------------------- the loop -- */
 
 /* K486: tell the app when the window comes in front of the person, or
@@ -497,6 +585,7 @@ int kui_run_app(const struct kui_app_def *def)
         return e;
     }
     kui_app_set_wake(r.app, wake, &r);
+    r.title_serial = kui__app_title_serial(r.app);  /* the window has it */
     running = &r;
     static const struct kui_clipboard clipboard = { sizeof clipboard, clip_get, clip_put, NULL };
     kui_set_clipboard(kui_app_ui(r.app), &clipboard);
@@ -527,20 +616,18 @@ int kui_run_app(const struct kui_app_def *def)
             wm_window_request_frame(r.window) == 0)
             r.frame_asked = true;
         set_cursor(&r);
+        asks(&r);
         uint64_t timeout = wait == UINT32_MAX ? TIMEOUT_FOREVER : wait;
         if (wm_standalone() && timeout > STANDALONE_NAP_MS)
             timeout = STANDALONE_NAP_MS;    /* posts can't wake it: look often */
         struct wm_event ev;
-        uint32_t ready = 0;
-        int got = wm_wait_event_or(&ev, timeout, r.wake_pipe[0], &ready);
+        int got = wait_for(&r, &ev, timeout);
         if (got < 0)
             break;
         if (wm_standalone())
             drain_wakes(&r);            /* never watched there: keep it empty */
-        if (got == 2) {
-            drain_wakes(&r);
+        if (got == 2)
             continue;
-        }
         if (got == 0)
             continue;
         switch (ev.type) {
@@ -587,6 +674,16 @@ int kui_run_app(const struct kui_app_def *def)
         case WM_EVENT_SAVED:
             chosen(&r, &ev);
             break;
+        case WM_EVENT_TRAY:
+            (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY, button_number(ev.button));
+            break;
+        case WM_EVENT_TRAY_MENU:
+            (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
+            break;
+        case WM_EVENT_SUMMON:
+            if (!kui__app_summon(r.app))
+                (void)wm_window_control(wm_window_id(r.window), WM_ACTION_ACTIVATE);
+            break;
         default:
             break;
         }
@@ -598,6 +695,9 @@ int kui_run_app(const struct kui_app_def *def)
     for (int i = 0; i < WM_CHOOSE_OPEN_MAX; i++)
         if (r.choosing[i].request != 0 && r.choosing[i].saving)
             (void)wm_save_finish(r.choosing[i].request, false);
+    for (uint32_t id = 0; id < KUI_TRAY_MAX; id++)
+        if (r.tray_shown[id])
+            (void)wm_tray_remove(id);   /* the app is over: so are its icons */
     handle_close(r.wake_pipe[0]);
     handle_close(r.wake_pipe[1]);
     wm_window_close(r.window);

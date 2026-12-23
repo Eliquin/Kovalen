@@ -446,6 +446,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
+    if (n->p.cursor > KUI_CURSOR_RESIZE_UD)
+        n->p.cursor = KUI_CURSOR_ARROW;   /* 1.1: an unknown shape is the toolkit's */
     /* the most a kind has (kui.h): a layer's styles, a day's bits, else 4
      * (each kind's own range: kui_template_builtin) */
     if (n->p.variant > (n->kind == KUI_LAYER ? KUI_LAYER_TOAST
@@ -2476,6 +2478,8 @@ enum kui_cursor kui_cursor(const kui_ui *ui)
     if (i == KUI_NONE)
         return KUI_CURSOR_ARROW;
     const struct kui_node *n = &ui->nodes[i];
+    if (n->p.cursor != KUI_CURSOR_ARROW)
+        return (enum kui_cursor)n->p.cursor;  /* 1.1: the element's own */
     if (n->kind == KUI_SPLITTER)
         return n->p.variant == KUI_SPLIT_ROWS ? KUI_CURSOR_RESIZE_UD : KUI_CURSOR_RESIZE_LR;
     if (kui__is_text(n->kind) && ui->over == 0)     /* not over a chevron or the eye */

@@ -269,6 +269,32 @@ const struct kui_template *kui__template_of(const struct kui_ui *ui, int32_t i);
 void kui__style_free(struct kui_ui *ui);
 void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates);
 void kui__app_end_tasks(kui_app *app);
+
+/* 1.1, asking the window (app.c; kui_run carries them out). Each change
+ * to the title or a tray icon raises its serial, so the runner sends only
+ * what changed since it last looked. */
+struct kui__tray {
+    uint32_t msg;                       /* 0: not set                         */
+    uint32_t serial;
+    char     icon[KUI_TRAY_ICON_MAX];
+    char     tip[KUI_TRAY_TIP_MAX];
+    uint32_t item_count;
+    struct { uint32_t flags; char label[KUI_TRAY_LABEL_MAX]; } items[KUI_TRAY_ITEMS_MAX];
+};
+uint32_t kui__app_title_serial(const kui_app *app);
+bool     kui__app_take_front(kui_app *app);
+const struct kui__tray *kui__app_tray_of(const kui_app *app, uint32_t id);
+/* The watched handles, in the order they were added: how many (<= max). */
+size_t   kui__app_watches(const kui_app *app, int *handles, size_t max);
+/* A watched handle is ready: the watch ends and update gets its message.
+ * false if it isn't watched (or the app is done). */
+bool     kui__app_ready(kui_app *app, int handle, uint32_t ready);
+/* A tray icon was clicked (what KUI_WHAT_TRAY, value the button 1-3) or
+ * its menu's item chosen (KUI_WHAT_TRAY_MENU, value the index). */
+bool     kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t value);
+/* The person summoned the program: true if update took summon_msg (then
+ * the app decides), false if there is none (kui_run fronts the window). */
+bool     kui__app_summon(kui_app *app);
 bool kui__person_only(const struct kui_ui *ui, int32_t i);
 int  kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
                    enum kui_source source, uint32_t agent);

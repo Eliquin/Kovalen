@@ -801,6 +801,22 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Kondensar | 1,400 | its title |
 | The desktop's dialogs | - | its text fields (run box, rename) are look_edit today; the desktop draws into its own surfaces, which kui already can (a `kui_ui` painted into any surface, without `kui_run`) |
 
+**Built in 1.1 (23 December 2026, TK7):** additions 1, 3, 5, 7's
+bringing to the front and 8, plus the summon message. They are
+`kui_set_title` / `kui_app_title`, `kui_bring_to_front`, `kui_watch` /
+`kui_unwatch` (one message per watch, `KUI_WHAT_READY`, so a handle
+that stays readable never spins the loop), `kui_tray_set` /
+`kui_tray_menu` / `kui_tray_remove` (`KUI_WHAT_TRAY`,
+`KUI_WHAT_TRAY_MENU`), `kui_app_def.summon_msg` (`KUI_WHAT_SUMMON`;
+without it kui_run brings the window to the front itself) and
+`kui_props.cursor`, an element's pointer shape. The app keeps each ask
+and kui_run carries it out on its next turn, so a self-test checks them
+headless (`kui_app_title`, `kui_app_watching`, `kui_app_tray`). None of
+them is an element, so no agent action reaches them: only the
+program's own code. `cursor` is not in layout files yet (K532). Still
+to come: 2 (several windows), 4 (drag and drop), 6 (the document
+element, the owner's design first) and 7's opening animation.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 
@@ -895,6 +911,17 @@ struct's layout, so raising one needs a new name. The structs without a
 fixed-shape records. Anything they would need later goes in a new
 struct with a new call. `struct kui_part` holds a `kui_props`, which may
 grow, so only its fields up to it are fixed in place.
+
+**Growing while kui is static.** Today every program is built against
+the kui it links, so a struct that grows (1.1's `kui_app_def.summon_msg`
+and `kui_props.cursor`) needs nothing more than a rebuild, and kui's
+readers ask for the size they were built with. Before kui could become
+a shared library (option B, section 11a), two things need doing (K531).
+The readers must take a 1.0-sized struct and treat the fields it lacks
+as zero. And `kui_part` holds a `kui_props` by value, in arrays, so a
+template must say the size of its parts. **The catalogue's property
+mask** (`kui_cat_element.props`, 64 bits, frozen) has one bit left, so a
+property beyond that needs a new call to read the catalogue (K532).
 
 The freeze is for the C interface (`kui/kui.h`, `kui/theme.h`,
 `kui/tokens.h`). The Lua scripts' interface (`kuilua.h`) and the layout
