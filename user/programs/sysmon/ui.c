@@ -1,49 +1,53 @@
 /*
- * ui.c - the System Monitor's drawing pieces: fonts, status colours,
- * sparklines, the history graph and the icons. The look is the shared
- * one (look/look.h), the layout the Task Manager's: a dark rail on the
- * left, the page panel with a rounded corner. Icons are drawn from
- * shapes on a 16-unit design, scaled to `size`.
+ * ui.c - the System Monitor's drawn pieces, as kui painters: the
+ * sparklines, the history graphs, the verdict and finding marks, and the
+ * pages' icons for the rail.
+ *
+ * Painters draw in pixels at the window's scale, with the theme's
+ * colours and fonts (kui_theme_color, kui_theme_font), so a light theme,
+ * another accent, a larger text size or 150 % follow without anything
+ * here knowing. Each painter's struct carries what it draws and a
+ * version (the snapshot's sequence number): kui draws it again only when
+ * the version or the element changes.
+ *
+ * THE DATA a painter points at belongs to the held snapshot (sparklines)
+ * or is copied at paint time under the sampler's lock (histories,
+ * sensor_history): the window is described again after every new
+ * snapshot, before anything is drawn, so a painter never reads a
+ * snapshot the sampler is writing.
  */
 #include "sysmon.h"
 
-struct fonts fonts;
+/* ------------------------------------------------------------ colours -- */
 
-void ui_init(void)
-{
-    fonts.small = gfx_font_get(GFX_FONT_SANS, 11);
-    fonts.normal = gfx_font_get(GFX_FONT_SANS, 13);
-    fonts.bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
-    fonts.medium = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
-    fonts.title = gfx_font_get(GFX_FONT_SANS_BOLD, 20);
-    fonts.mono = gfx_font_get(GFX_FONT_MONO, 13);
-}
-
-uint32_t status_color(enum status s)
+enum kui_color_token status_token(enum status s)
 {
     switch (s) {
-    case STATUS_OK:   return LOOK_GOOD;
-    case STATUS_WARN: return LOOK_WARNING;
-    case STATUS_BAD:  return LOOK_DANGER;
-    default:          return COLOR_NONE;
+    case STATUS_OK:   return KUI_C_GOOD;
+    case STATUS_WARN: return KUI_C_WARNING;
+    case STATUS_BAD:  return KUI_C_DANGER;
+    default:          return KUI_C_DISABLED;
     }
 }
 
-uint32_t severity_color(enum severity s)
+enum kui_color_token severity_token(enum severity s)
 {
     switch (s) {
-    case SEV_OK:        return LOOK_GOOD;
-    case SEV_INFO:      return LOOK_ACCENT;
-    case SEV_ATTENTION: return LOOK_WARNING;
-    case SEV_PROBLEM:   return LOOK_DANGER;
-    default:            return COLOR_NONE;
+    case SEV_OK:        return KUI_C_GOOD;
+    case SEV_INFO:      return KUI_C_ACCENT;
+    case SEV_ATTENTION: return KUI_C_WARNING;
+    case SEV_PROBLEM:   return KUI_C_DANGER;
+    default:            return KUI_C_DISABLED;
     }
 }
 
-void draw_status_dot(struct gfx_surface *s, int32_t cx, int32_t cy, enum status st)
+enum kui_color_token verdict_token(enum verdict v)
 {
-    gfx_fill_circle(s, (float)cx + 0.5f, (float)cy + 0.5f, 4.5f, status_color(st));
+    return v == VERDICT_PROBLEM ? KUI_C_DANGER : v == VERDICT_ATTENTION ? KUI_C_WARNING
+                                                                       : KUI_C_GOOD;
 }
+
+/* ------------------------------------------------------------- graphs -- */
 
 /* The lowest and highest valid value. */
 static bool value_span(const int64_t *v, uint32_t n, int64_t *lo, int64_t *hi)
@@ -67,20 +71,30 @@ static float y_of(int64_t v, int64_t lo, int64_t hi, struct gfx_rect r)
     return (float)(r.y + r.h - 1) - (float)t * (float)(r.h - 2) + 0.5f;
 }
 
-void draw_sparkline(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
-                    uint32_t count, uint32_t color)
+static float px(float points, uint32_t scale)
 {
+    return points * (float)scale / 100.0f;
+}
+
+static void paint_spark(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale)
+{
+    const struct spark_paint *p = user;
+    const int64_t *values = p->values;
+    uint32_t count = p->count;
     int64_t lo = 0, hi = 0;
-    if (count < 2 || r.w < 8 || !value_span(values, count, &lo, &hi))
+    if (values == NULL || count < 2 || r.w < 8 || !value_span(values, count, &lo, &hi))
         return;
     if (hi == lo) {
         lo -= 1000;
         hi += 1000;
     }
+    uint32_t color = kui_theme_color(theme, p->color);
+    /* The newest at the right edge; a minute is the whole width. */
     float step = (float)(r.w - 1) / (float)(SPARK_LENGTH - 1);
     float x0 = (float)(r.x + r.w) - 0.5f - step * (float)(count - 1);
     bool have = false;
-    float px = 0, py = 0;
+    float lx = 0, ly = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (values[i] == VALUE_INVALID) {
             have = false;
@@ -88,19 +102,39 @@ void draw_sparkline(struct gfx_surface *s, struct gfx_rect r, const int64_t *val
         }
         float x = x0 + step * (float)i, y = y_of(values[i], lo, hi, r);
         if (have)
-            gfx_draw_line_smooth(s, px, py, x, y, 1.2f, color);
-        px = x;
-        py = y;
+            gfx_draw_line_smooth(s, lx, ly, x, y, px(1.2f, scale), color);
+        lx = x;
+        ly = y;
         have = true;
     }
 }
 
-void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *values,
-                  uint32_t count, const struct range *range, enum unit u, uint32_t color)
+void spark_painter(struct spark_paint *p, const int64_t *values, uint32_t count,
+                   enum kui_color_token color, uint64_t version)
 {
-    gfx_fill_rect(s, r, COLOR_GRAPH);
-    gfx_draw_rect(s, r, 1, gfx_mix(COLOR_GRAPH, color, 0x70));
+    p->values = values;
+    p->count = count > SPARK_LENGTH ? SPARK_LENGTH : count;
+    p->color = color;
+    p->painter = (struct kui_painter){ .paint = paint_spark, .user = p, .version = version };
+}
+
+/* A sensor's history (RING_LENGTH values at most, oldest first) with its
+ * range as red bands, the top and bottom values and how many samples. */
+static void paint_history(void *user, struct gfx_surface *s, struct gfx_rect r,
+                          const struct kui_theme *theme, uint32_t scale)
+{
+    const struct history_paint *p = user;
+    static int64_t values[RING_LENGTH];         /* the UI thread's only */
+    uint32_t count = sensor_history(p->key, values, RING_LENGTH);
+    uint32_t color = kui_theme_color(theme, p->color);
+    uint32_t ground = kui_theme_color(theme, KUI_C_EDITOR);
+    uint32_t danger = kui_theme_color(theme, KUI_C_DANGER);
+    uint32_t muted = kui_theme_color(theme, KUI_C_TEXT_3);
+    const struct gfx_font *small = kui_theme_font(theme, KUI_F_CAPTION, scale);
+    gfx_fill_rect(s, r, ground);
+    gfx_draw_rect(s, r, 1, gfx_mix(ground, color, 0x70));
     struct gfx_rect in = gfx_rect_inset(r, 1);
+    const struct range *range = &p->range;
     int64_t lo = 0, hi = 0;
     bool any = value_span(values, count, &lo, &hi);
     /* Show the limit too when it is near the data, so the eye sees how
@@ -109,11 +143,10 @@ void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *value
         if (!any) { lo = range->high; hi = range->high; any = true; }
         if (range->high > hi && range->high - hi <= (hi - lo) * 2 + 10000) hi = range->high;
     }
-    if (range->flags & RANGE_LOW) {
-        if (range->low < lo && lo - range->low <= (hi - lo) * 2 + 10000) lo = range->low;
-    }
-    if (!any) {
-        gfx_draw_text_in(s, fonts.normal, in, "No readings yet", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+    if ((range->flags & RANGE_LOW) && range->low < lo && lo - range->low <= (hi - lo) * 2 + 10000)
+        lo = range->low;
+    if (!any || count == 0) {
+        gfx_draw_text_in(s, small, in, "No readings yet", GFX_ALIGN_CENTER, muted);
         return;
     }
     int64_t pad = (hi - lo) / 10;
@@ -122,27 +155,27 @@ void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *value
     hi += pad;
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, in);
-    /* Grid and labels: top and bottom value. */
+    uint32_t grid = kui_theme_color(theme, KUI_C_GRID_LINE);
     for (int k = 1; k < 4; k++)
-        gfx_draw_hline(s, in.x, in.y + in.h * k / 4, in.w, gfx_rgba(0xFF, 0xFF, 0xFF, 0x12));
+        gfx_draw_hline(s, in.x, in.y + in.h * k / 4, in.w, grid);
+    uint32_t band = gfx_with_alpha(danger, 0x22), edge = gfx_with_alpha(danger, 0xA0);
     if (range->flags & RANGE_HIGH) {
         float y = y_of(range->high, lo, hi, in);
         if (y >= (float)in.y)
-            gfx_fill_rect(s, gfx_rect_make(in.x, in.y, in.w, (int32_t)y - in.y),
-                          gfx_rgba(0xE5, 0x4B, 0x4B, 0x22));
-        gfx_draw_hline(s, in.x, (int32_t)y, in.w, gfx_rgba(0xE5, 0x4B, 0x4B, 0xA0));
+            gfx_fill_rect(s, gfx_rect_make(in.x, in.y, in.w, (int32_t)y - in.y), band);
+        gfx_draw_hline(s, in.x, (int32_t)y, in.w, edge);
     }
     if (range->flags & RANGE_LOW) {
         float y = y_of(range->low, lo, hi, in);
         if (y <= (float)(in.y + in.h))
             gfx_fill_rect(s, gfx_rect_make(in.x, (int32_t)y, in.w, in.y + in.h - (int32_t)y),
-                          gfx_rgba(0xE5, 0x4B, 0x4B, 0x22));
-        gfx_draw_hline(s, in.x, (int32_t)y, in.w, gfx_rgba(0xE5, 0x4B, 0x4B, 0xA0));
+                          band);
+        gfx_draw_hline(s, in.x, (int32_t)y, in.w, edge);
     }
     float step = (float)(in.w - 1) / (float)(RING_LENGTH - 1);
-    float x0 = (float)(in.x + in.w) - 0.5f - step * (float)(count > 0 ? count - 1 : 0);
+    float x0 = (float)(in.x + in.w) - 0.5f - step * (float)(count - 1);
     bool have = false;
-    float px = 0, py = 0;
+    float lx = 0, ly = 0;
     uint32_t fill = gfx_with_alpha(color, 0x40);
     for (uint32_t i = 0; i < count; i++) {
         if (values[i] == VALUE_INVALID) {
@@ -151,29 +184,108 @@ void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *value
         }
         float x = x0 + step * (float)i, y = y_of(values[i], lo, hi, in);
         if (have) {
-            for (int32_t cx = (int32_t)px; cx < (int32_t)x; cx++) {
-                float t = (x > px) ? ((float)cx - px) / (x - px) : 0.0f;
-                int32_t top = (int32_t)(py + (y - py) * t + 0.5f);
+            for (int32_t cx = (int32_t)lx; cx < (int32_t)x; cx++) {
+                float t = x > lx ? ((float)cx - lx) / (x - lx) : 0.0f;
+                int32_t top = (int32_t)(ly + (y - ly) * t + 0.5f);
                 gfx_fill_rect(s, gfx_rect_make(cx, top, 1, in.y + in.h - top), fill);
             }
-            gfx_draw_line_smooth(s, px, py, x, y, 1.5f, color);
+            gfx_draw_line_smooth(s, lx, ly, x, y, px(1.5f, scale), color);
         }
-        px = x;
-        py = y;
+        lx = x;
+        ly = y;
         have = true;
     }
     s->clip = saved;
-    char a[40], b[40];
-    format_value(u, hi - pad, a, sizeof a);
-    format_value(u, lo + pad, b, sizeof b);
-    gfx_draw_text(s, fonts.small, in.x + 6, in.y + 4, a, LOOK_TEXT_3);
-    gfx_draw_text(s, fonts.small, in.x + 6, in.y + in.h - 18, b, LOOK_TEXT_3);
-    char span[48];
-    uint32_t seconds = count;           /* labelled by samples; the caller knows the rate */
-    (void)seconds;
+    char a[40], b[40], span[48];
+    format_value(p->unit, hi - pad, a, sizeof a);
+    format_value(p->unit, lo + pad, b, sizeof b);
+    int32_t m = kui_scaled(6, scale), line = small->line_height;
+    gfx_draw_text(s, small, in.x + m, in.y + kui_scaled(4, scale), a, muted);
+    gfx_draw_text(s, small, in.x + m, in.y + in.h - line - kui_scaled(4, scale), b, muted);
     snprintf(span, sizeof span, "last %u samples", count);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(in.x, in.y + in.h - 18, in.w - 6, 16), span,
-                     GFX_ALIGN_RIGHT, LOOK_TEXT_3);
+    gfx_draw_text_in(s, small, gfx_rect_make(in.x, in.y + in.h - line - kui_scaled(4, scale),
+                                             in.w - m, line),
+                     span, GFX_ALIGN_RIGHT, muted);
+    /* How far back it goes, when there is room (the Sensors panel). */
+    uint32_t readings = 0;
+    for (uint32_t i = 0; i < count; i++)
+        readings += values[i] != VALUE_INVALID;
+    if (readings > 0 && in.w >= kui_scaled(320, scale) && app.snap != NULL) {
+        uint64_t every = app.snap->interval_ms != 0 ? app.snap->interval_ms : 1000;
+        uint64_t seconds = (uint64_t)count * every / 1000;
+        snprintf(span, sizeof span, "%lu min %02lu s of history",
+                 (unsigned long)(seconds / 60), (unsigned long)(seconds % 60));
+        gfx_draw_text_in(s, small, gfx_rect_make(in.x, in.y + kui_scaled(4, scale), in.w - m,
+                                                 line),
+                         span, GFX_ALIGN_RIGHT, muted);
+    }
+}
+
+void history_painter(struct history_paint *p, const char *key, const struct range *range,
+                     enum unit u, enum kui_color_token color, uint64_t version)
+{
+    strlcpy(p->key, key, sizeof p->key);
+    p->range = *range;
+    p->unit = u;
+    p->color = color;
+    p->painter = (struct kui_painter){ .paint = paint_history, .user = p, .version = version };
+}
+
+/* -------------------------------------------------------------- marks -- */
+
+/* A filled circle in the colour with a white check or exclamation mark
+ * (the verdict), or a tinted circle with the sign in the colour (a
+ * finding): today's marks, drawn to the rectangle's size. */
+static void paint_mark(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
+{
+    const struct mark_paint *p = user;
+    bool verdict = p->kind < 10;
+    enum kui_color_token token = verdict ? verdict_token((enum verdict)p->kind)
+                                         : severity_token((enum severity)(p->kind - 10));
+    uint32_t color = kui_theme_color(theme, token);
+    float k = (float)(r.w < r.h ? r.w : r.h) / 32.0f;          /* a 32-unit design */
+    float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
+    uint32_t ink = verdict ? kui_theme_color(theme, KUI_C_ON_ACCENT) : color;
+    gfx_fill_circle(s, cx, cy, 16.0f * k, verdict ? color : gfx_with_alpha(color, 0x40));
+    float w = (verdict ? 2.2f : 1.8f) * (float)scale / 100.0f;
+    int sign = verdict ? (p->kind == VERDICT_HEALTHY ? 0 : 1)
+                       : (p->kind - 10 == SEV_OK ? 0
+                          : p->kind - 10 == SEV_PROBLEM || p->kind - 10 == SEV_ATTENTION ? 1
+                          : p->kind - 10 == SEV_INFO ? 2 : 3);
+    float d = verdict ? 1.0f : 0.62f;           /* a finding's sign is smaller */
+    switch (sign) {
+    case 0:                                     /* a check */
+        gfx_draw_line_smooth(s, cx - 7.5f * k * d, cy + 0.5f * k * d, cx - 2 * k * d,
+                             cy + 6 * k * d, w, ink);
+        gfx_draw_line_smooth(s, cx - 2 * k * d, cy + 6 * k * d, cx + 8 * k * d, cy - 6 * k * d,
+                             w, ink);
+        break;
+    case 1:                                     /* ! */
+        gfx_draw_line_smooth(s, cx, cy - 9.5f * k * d, cx, cy + 2.5f * k * d, w * 1.1f, ink);
+        gfx_fill_circle(s, cx, cy + 8 * k * d, 1.6f * k * (verdict ? 1.0f : 1.3f), ink);
+        break;
+    case 2:                                     /* i */
+        gfx_fill_circle(s, cx, cy - 8 * k * d, 1.6f * k * 1.3f, ink);
+        gfx_draw_line_smooth(s, cx, cy - 2.5f * k * d, cx, cy + 9 * k * d, w * 1.1f, ink);
+        break;
+    default:                                    /* - */
+        gfx_draw_line_smooth(s, cx - 8 * k * d, cy, cx + 8 * k * d, cy, w * 1.1f, ink);
+        break;
+    }
+}
+
+void verdict_painter(struct mark_paint *p, enum verdict v)
+{
+    p->kind = (int)v;
+    p->painter = (struct kui_painter){ .paint = paint_mark, .user = p, .version = (uint64_t)v };
+}
+
+void severity_painter(struct mark_paint *p, enum severity sev)
+{
+    p->kind = 10 + (int)sev;
+    p->painter = (struct kui_painter){ .paint = paint_mark, .user = p,
+                                       .version = 10 + (uint64_t)sev };
 }
 
 /* -------------------------------------------------------------- icons -- */
@@ -183,8 +295,8 @@ void draw_history(struct gfx_surface *s, struct gfx_rect r, const int64_t *value
 #define LINE(x0, y0, x1, y1, w) \
     gfx_draw_line_smooth(s, SX(x0), SY(y0), SX(x1), SY(y1), (w), color)
 
-void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t size,
-               uint32_t color)
+static void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t size,
+                      uint32_t color)
 {
     float k = (float)size / 16.0f;
     switch (p) {
@@ -284,84 +396,52 @@ void icon_page(struct gfx_surface *s, enum page p, int32_t x, int32_t y, int32_t
     }
 }
 
-void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
+static void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
 {
     for (int i = 0; i < 3; i++)
         LINE(1.5f, 3.5f + 4.5f * (float)i, 14.5f, 3.5f + 4.5f * (float)i, 1.2f);
-}
-
-void icon_search(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color)
-{
-    gfx_draw_circle(s, SX(6.5f), SY(6.5f), (float)size * 5.0f / 16.0f, 1.3f, color);
-    LINE(10.2f, 10.2f, 14.8f, 14.8f, 1.5f);
 }
 
 #undef SX
 #undef SY
 #undef LINE
 
-void icon_chevron_right(struct gfx_surface *s, int32_t x, int32_t y, bool open, uint32_t color)
+/* Up to 300 %: 48 x 48 pixels each; white shapes the rail's template
+ * tints with the text's colour (white on dark, black on light). */
+#define ICON_MAX 48
+static uint32_t icon_pixels[PAGE_COUNT + 1][ICON_MAX * ICON_MAX];
+static struct gfx_surface icons[PAGE_COUNT + 1];
+static uint32_t icons_scale;
+
+void icons_draw(uint32_t scale)
 {
-    float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
-    if (open) {
-        gfx_draw_line_smooth(s, cx - 4, cy - 2, cx, cy + 2, 1.3f, color);
-        gfx_draw_line_smooth(s, cx, cy + 2, cx + 4, cy - 2, 1.3f, color);
-    } else {
-        gfx_draw_line_smooth(s, cx - 2, cy - 4, cx + 2, cy, 1.3f, color);
-        gfx_draw_line_smooth(s, cx + 2, cy, cx - 2, cy + 4, 1.3f, color);
+    if (scale == 0)
+        scale = 100;
+    if (scale == icons_scale)
+        return;
+    int32_t size = (int32_t)(16 * scale / 100);
+    if (size < 8)
+        size = 8;
+    if (size > ICON_MAX)
+        size = ICON_MAX;
+    icons_scale = scale;
+    const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
+    for (int i = 0; i <= PAGE_COUNT; i++) {
+        memset(icon_pixels[i], 0, sizeof icon_pixels[i]);
+        gfx_surface_init(&icons[i], icon_pixels[i], size, size, size);
+        if (i == PAGE_COUNT)
+            icon_menu(&icons[i], 0, 0, size, white);
+        else
+            icon_page(&icons[i], (enum page)i, 0, 0, size, white);
     }
 }
 
-void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
-                           uint32_t fill, uint32_t stroke)
+const struct gfx_surface *page_icon(enum page p)
 {
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, r);
-    struct gfx_rect big = gfx_rect_make(r.x, r.y, r.w + radius + 2, r.h + radius + 2);
-    gfx_fill_round_rect(s, big, radius, fill);
-    if (stroke != 0)
-        gfx_draw_round_rect(s, big, radius, 1, stroke);
-    s->clip = saved;
+    return p < PAGE_COUNT && icons_scale != 0 ? &icons[p] : NULL;
 }
 
-bool scroll_by(int64_t *scroll, int64_t delta, int64_t total, int64_t visible)
+const struct gfx_surface *menu_icon(void)
 {
-    int64_t max = total > visible ? total - visible : 0;
-    int64_t v = *scroll + delta;
-    if (v > max) v = max;
-    if (v < 0) v = 0;
-    if (v == *scroll)
-        return false;
-    *scroll = v;
-    return true;
-}
-
-int32_t text_height(const struct gfx_font *font, int32_t width, const char *text)
-{
-    size_t length = strlen(text), at = 0;
-    int32_t lines = 0;
-    if (width < 8)
-        width = 8;
-    while (at < length) {
-        size_t next = at;
-        gfx_text_line(font, text + at, length - at, width, &next);
-        lines++;
-        at += next > 0 ? next : 1;
-    }
-    return (lines > 0 ? lines : 1) * font->line_height;
-}
-
-void draw_key_value(struct gfx_surface *s, int32_t x, int32_t y, int32_t label_w, int32_t w,
-                    const char *label, const char *value, uint32_t value_color)
-{
-    gfx_draw_text_fit(s, fonts.normal, x, y, label, label_w - 8, LOOK_TEXT_3);
-    gfx_draw_text_fit(s, fonts.normal, x + label_w, y, value, w - label_w, value_color);
-}
-
-bool page_scroll_pointer(int64_t *scroll, int64_t total, const struct layout *l,
-                         const struct input_event *e)
-{
-    if (e->wheel == 0 || !gfx_rect_contains(l->body, e->x, e->y))
-        return false;
-    return scroll_by(scroll, -(int64_t)e->wheel * 48, total, l->body.h);
+    return icons_scale != 0 ? &icons[PAGE_COUNT] : NULL;
 }

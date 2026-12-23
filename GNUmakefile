@@ -901,6 +901,9 @@ include tools/fuzz/boot/fuzz.mk
 include tools/fuzz/kui/fuzz.mk
 # ... and of kosh's command-line parser (G8d); adds fuzz-kosh-quick to `make test`.
 include tools/fuzz/kosh/fuzz.mk
+# ... and of the Task Manager's JSON string writer (TK7); adds
+# fuzz-taskmgr-quick to `make test`.
+include tools/fuzz/taskmgr/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -940,16 +943,18 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 # there without a name and an explanation fails here.
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
-                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c
+                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
+                    user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
 build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_codes.h \
+                     user/include/json_text.h \
                      $(wildcard src/lib/*.h) src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -Wall -Wextra -Werror $(HOST_SANITIZE) \
-	    tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
+	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -iquote user/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
 .PHONY: lib-host-test
 lib-host-test: build/host/lib_test
 	@printf '==> host check: '; build/host/lib_test
@@ -1047,6 +1052,20 @@ kernel-version-host-test:
 	@tests/host/kernel-version-test.sh build/host/kernel-version
 host-tests: kernel-version-host-test
 
+# The Pantheon panel's item list (user/lib/panel_items.c, shell stage 2):
+# the defaults, hand-edited values, moving and hiding, random values.
+build/host/panel_items_test: tests/host/panel_items_test.c user/lib/panel_items.c \
+                             user/include/panel_items.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DPANEL_ITEMS_HOST -Iuser/include -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/panel_items_test.c user/lib/panel_items.c -o $@
+.PHONY: panel-items-host-test
+panel-items-host-test: build/host/panel_items_test
+	@printf '==> host check: '; build/host/panel_items_test
+host-tests: panel-items-host-test
+
 # The power kit's model (src/drivers/power/power_model.c): known answers
 # and a million random inputs through the fuzzer's checks, strict warnings
 # and the sanitizers (G6).
@@ -1131,20 +1150,57 @@ build/host/kui_layout_test: tests/host/kui_layout_test.c $(KUI_CORE_HOST_SOURCES
 	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
 	    tests/host/kui_layout_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
 	    -lm -pthread -o $@
+# ... and when memory runs out (tests/host/kui_alloc_test.c; TK8s): every
+# allocation kui makes refused in turn, malloc/calloc/realloc wrapped at
+# link time; no crash, no leak, errors reported, the ui usable after.
+build/host/kui_alloc_test: tests/host/kui_alloc_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                           $(wildcard user/kui/*.h) user/programs/kui_examples.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    tests/host/kui_alloc_test.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc -lm -pthread -o $@
+# ... and its benchmarks (tests/host/kui_bench.c, the scenes in
+# user/programs/kui_bench.h; docs/BENCHMARKS.md "kui"): -O2, no
+# sanitizers. `make kui-bench` writes build/bench/kui-NAME/boot-N.txt
+# (BENCH_BOOTS runs, default 3) for tools/bench_compare.py; the host
+# checks run it once with --selftest (tiny rounds, every result there).
+KUI_BENCH_SOURCES := tests/host/kui_bench.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES))
+build/host/kui_bench: $(KUI_BENCH_SOURCES) $(wildcard user/kui/*.h) user/programs/kui_bench.h \
+                      user/programs/kuitest_sample.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(KUI_BENCH_SOURCES) -lm -pthread -o $@
+KUI_BENCH_NAME = kui-$(if $(BENCH_NAME),$(BENCH_NAME),$(shell git rev-parse --short HEAD))
+.PHONY: kui-bench
+kui-bench: build/host/kui_bench $(FONTS)
+	@mkdir -p build/bench/$(KUI_BENCH_NAME)
+	@for n in $(shell seq 1 $(if $(BENCH_BOOTS),$(BENCH_BOOTS),3)); do \
+	    build/host/kui_bench res/fonts/fonts.kfp > build/bench/$(KUI_BENCH_NAME)/boot-$$n.txt || exit 1; \
+	done
+	@echo "kui-bench: build/bench/$(KUI_BENCH_NAME)"
 # The catalogue's documentation, written again from user/kui/catalog.c.
 .PHONY: kui-catalog-doc
 kui-catalog-doc: build/host/kui_layout_test
 	@build/host/kui_layout_test --catalog-doc docs/KUI_CATALOG.md
 	@echo "  GEN  docs/KUI_CATALOG.md"
 .PHONY: kui-host-test
-kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test $(FONTS)
-	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test \
+               build/host/kui_alloc_test build/host/kui_bench $(FONTS)
+	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme \
+	    res/themes/high-contrast.theme
 	@printf '==> host check: '; build/host/kui_layout_test res/fonts/fonts.kfp \
 	    res/themes/dark.theme docs/KUI_CATALOG.md
 	@mkdir -p build/golden
 	@printf '==> host check: '; build/host/kui_core_test res/fonts/fonts.kfp \
 	    res/themes/dark.theme res/themes/light.theme --out build/golden
 	@python3 tools/golden_png.py build/golden >/dev/null
+	@printf '==> host check: '; build/host/kui_alloc_test res/fonts/fonts.kfp res/themes/dark.theme
+	@printf '==> host check: '; build/host/kui_bench res/fonts/fonts.kfp --selftest
+	@mkdir -p build/host
+	@printf '==> host check: '; sh tests/host/kui_api_check.sh build/host
 host-tests: kui-host-test
 
 # The QEMU runs put the same archives on their host-made disk
@@ -1193,9 +1249,21 @@ build/kapps/lua-%.kapp: tools/make_kapp.py build/kapps/kui-lua build/kapps/kui-l
 	@echo "  KAPP $@ (Lua)"
 	@python3 tools/make_kapp.py apps/lua-$* $@ --runner build/kapps/kui-lua \
 	    --notices build/kapps/kui-lua-notices
+# The C samples on Kovalen UI (TK8b): Contacts and the C template, each
+# built by its own Makefile with only the app SDK, as an app outside this
+# repository would be.
+C_SAMPLE_APPS := contacts c-template
+define c_sample_app
+build/kapps/$(1).kapp: build/app-sdk.mk $$(wildcard apps/$(1)/*.c apps/$(1)/*.h) \
+                       apps/$(1)/app.conf apps/$(1)/Makefile
+	@$$(MAKE) --no-print-directory -C apps/$(1) SDK=$$(abspath build/app-sdk.mk) \
+	    OUT=$$(abspath build/kapps)
+endef
+$(foreach a,$(C_SAMPLE_APPS),$(eval $(call c_sample_app,$(a))))
 .PHONY: kapps
-kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
-test-plain test-iommu test-one: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS))
+kapps: build/kapps/.made $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS) $(C_SAMPLE_APPS))
+test-plain test-iommu test-one: build/kapps/.made \
+                                $(patsubst %,build/kapps/%.kapp,$(LUA_SAMPLE_APPS) $(C_SAMPLE_APPS))
 
 # --- host fuzzers for the network stack --------------------------------------
 # tools/fuzz/net/fuzz.mk: the kernel's network code built for this machine
@@ -1231,6 +1299,41 @@ build/host/kuilua_test: tests/host/kuilua_test.c user/musl/kuilua/binding.c user
 	    tests/host/kuilua_test.c user/musl/kuilua/binding.c \
 	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
 	    $(KUILUA_HOST_LUA_DIR)/liblua.a -lm -pthread -o $@
+# The designer's preview (TK8c; tools/kui_preview.c): a layout file drawn
+# without its app into a BMP, `build/host/kui-preview FILE OUT.bmp ...`
+# from the top folder. The host check draws the counter's file with it.
+build/host/kui-preview: tools/kui_preview.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                        $(wildcard user/kui/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    tools/kui_preview.c $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+	    -lm -pthread -o $@
+.PHONY: kui-preview
+kui-preview: build/host/kui-preview
+kui-host-test: build/host/kui-preview
+
+# The Contacts sample app (apps/contacts, TK8b): its own self-test on the
+# build machine with the sanitizers (tests/host/contacts_test.c), the
+# pictures' hashes the same as on Kovalen.
+CONTACTS_SOURCES := $(filter-out apps/contacts/main.c,$(wildcard apps/contacts/*.c))
+build/host/contacts_test: tests/host/contacts_test.c $(CONTACTS_SOURCES) $(wildcard apps/contacts/*.h) \
+                          $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) \
+                          $(wildcard user/kui/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -DCONTACTS_HOST -Isrc -Iuser/include -Iuser \
+	    tests/host/contacts_test.c $(CONTACTS_SOURCES) \
+	    $(filter-out tests/host/kui_core_test.c,$(KUI_CORE_HOST_SOURCES)) -lm -pthread -o $@
+.PHONY: contacts-host-test
+contacts-host-test: build/host/contacts_test $(FONTS)
+	@mkdir -p build/golden build/host/contacts-tmp
+	@printf '==> host check: '; build/host/contacts_test res/fonts/fonts.kfp \
+	    res/themes/light.theme build/host/contacts-tmp --out build/golden
+host-tests: contacts-host-test
+
 .PHONY: kuilua-host-test
 kuilua-host-test: build/host/kuilua_test $(FONTS)
 	@mkdir -p build/golden
@@ -1348,6 +1451,14 @@ REPEAT ?= 1
 KTEST_CMDLINE ?=
 build/limine-ktest.conf: build/limine-test.conf FORCE
 	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
+	@# The kernel keeps 255 characters of its command line and drops a word
+	@# cut at the end (boot_cmdline_copy). A long line loses its last words
+	@# first - the test image's options (sata=rw, usbdisk=rw ...), so tests
+	@# would run without them - and a ktest= word reaching past character
+	@# 255 is dropped whole, so the run would be every test, for an hour.
+	@# Refuse any line that long instead.
+	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
+	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
 build/kovalen-ktest.iso: build/limine-ktest.conf $(ISO_INPUTS) | $(LIMINE_DIR)

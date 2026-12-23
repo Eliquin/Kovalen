@@ -68,6 +68,7 @@
 #include "wm/protocol.h"
 #include "settings.h"
 #include "system_prefs.h"
+#include "panel_items.h"
 #include "clipboard.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
@@ -94,7 +95,6 @@
 #define CLOSE_GRACE_MS      4000    /* then a second click on X ends it    */
 
 /* Shown in About Kovalen (the kernel says the same at boot). */
-#define DESKTOP_VERSION     "0.1-dev (stage 8)"
 
 /* ----------------------------------------------------------- colours -- */
 
@@ -168,8 +168,15 @@ void stack_rename(int stack, const char *name);
 /* Start app `index` (with an extra argument, e.g. a file, or NULL).
  * Shows a message if it can't. */
 void app_launch(int index, const char *argument);
-/* Start any program by name with arguments (the Run box). 0 or error. */
+/* Start any program by name with arguments (the Run box): words apart by
+ * blanks, a word in double quotes keeps its blanks. 0 or error: -EINVAL
+ * a quote not closed, -ENOENT no program name, -E2BIG more than PROGRAM_WORDS_MAX
+ * words, -ENAMETOOLONG longer than TEXT_MAX, or the start's. */
+#define PROGRAM_WORDS_MAX 8
 int  program_launch(const char *command_line);
+/* Split `line` in place into argv (PROGRAM_WORDS_MAX entries) by those
+ * rules: 0 and *argc, or -EINVAL / -ENOENT / -E2BIG. */
+int  command_split(char *line, const char **argv, size_t *argc);
 /* The same with the arguments apart (argv[0] is the program's name): file
  * names with spaces. 0 or error. */
 int  program_launch_argv(const char *program, const char *const *argv, size_t argc);
@@ -287,6 +294,13 @@ struct window {
     /* A window of the system's file chooser (portal.c): the desktop
      * draws the system mark on it, which no program can. */
     bool                system;
+    /* Kovalen Look (klook.c): the program's menu bar titles (WM_MENUBAR,
+     * checked and cleaned), and what the window was last told. */
+    struct wm_menubar   menubar;
+    uint32_t            look_sent;      /* titles it was told the panel has */
+    int32_t             look_x[WM_MENUBAR_MAX], look_top;
+    bool                scene_program;  /* the shell scene's stand-in app: a
+                                           program's window for the look    */
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -456,6 +470,8 @@ int      icons_selftest(const char *only);
  * too): a line saying what failed, and where. */
 void     selftest_result(bool ok, const char *file, int line, const char *condition,
                          const char *format, ...) __attribute__((format(printf, 5, 6)));
+/* How many checks have failed so far. */
+int      selftest_failures(void);
 #define SELFTEST_CHECK(condition, ...) \
     selftest_result((condition), __FILE__, __LINE__, #condition, __VA_ARGS__)
 /* The parts in selftest.c, in folder `root`: the grid's places (places.c)
@@ -599,7 +615,49 @@ struct desktop {
     int64_t            pid;
     uint32_t           refresh_mhz;     /* the screen's refresh rate       */
     bool               stats_overlay;   /* Super+F: frame times on screen  */
+    int64_t            fixed_time;      /* the shell scene's clock (shellscene.c):
+                                           0 = the real one                 */
 };
+
+/* The time now (seconds since 1970) for what the shell shows: the
+ * clock's, or the shell scene's fixed one. 0 or the clock's error. */
+int desktop_unix_time(int64_t *out);
+/* cal_now on that clock (calendar.h's types; calendar.c). */
+struct cal_date;
+bool desktop_cal_now(struct cal_date *today, int *minute_of_day, int64_t *seconds);
+/* `desktop --selftest shell` (shellscene.c): the Pantheon screen, its
+ * panel and each drop-down, as pictures. The number that differ. */
+int shell_scene(void);
+/* Open a panel part's drop-down by its name ("apps", "clock" ...;
+ * panel.c). False for an unknown name. */
+bool panel_open_part(const char *name);
+/* The panel's items (shell stage 2, panel_items.h): read [panel] again;
+ * the arrangement in use; where a drop-down `w` wide opens under an
+ * item (PANEL_ITEM_...). */
+void panel_items_reread(void);
+/* Use this arrangement until the settings next change (the shell scene). */
+void panel_items_use(const struct panel_items *p);
+const struct panel_items *panel_arrangement(void);
+int32_t panel_anchor_x(int item, int32_t w);
+/* (shell stage 3) The panel's shape: position, size, lock, auto-hide,
+ * gap ([panel] in desktop.conf; panel_items.h). */
+const struct panel_shape *panel_shape_now(void);
+struct gfx_rect panel_item_rect(int item);          /* PANEL_ITEM_...: where it is */
+void panel_shape_use(const struct panel_shape *s);   /* the shell scene's */
+struct gfx_rect panel_work_area(void);
+/* A drop-down w x h from the panel part at `anchor`; `x` is where it
+ * goes along a top or bottom panel. */
+struct gfx_rect panel_flyout(struct gfx_rect anchor, int32_t x, int32_t w, int32_t h);
+int32_t panel_flyout_room(void);
+void panel_autohide_pointer(int32_t x, int32_t y);
+bool panel_resizing(void);
+void panel_resize_pointer(const struct input_event *e);
+enum wm_cursor panel_cursor(int32_t x, int32_t y);
+/* layout.c: the panel's shape changed - give the windows the new work
+ * area. */
+void layout_work_changed(void);
+/* Everything a frame draws, into s's clip (compose.c). */
+void compose_scene(struct gfx_surface *s);
 
 extern struct desktop desktop;
 
@@ -714,6 +772,35 @@ struct date_time;
 void desktop_clock_time(const struct date_time *dt, char *out, size_t size,
                         bool may_show_seconds);
 bool desktop_clock_seconds(void);
+
+/* Kovalen Look (K570, the owner's design; klook.c): with the panel at the
+ * top and the setting on, the topmost window, when it is maximized and
+ * has told us its menu bar, loses its title bar; its menu titles sit in
+ * the panel after the open-apps button, small window buttons before the
+ * end zone, titles that don't fit under a "..." button, and the
+ * Applications button shows the app's name. */
+void klook_update(void);                         /* the main loop, each round */
+bool klook_hides_title(const struct window *w);
+const char *klook_app_name(void);                /* NULL: not in the look */
+struct window *klook_window(void);
+void klook_menubar(struct window *w, const struct wm_menubar *m);  /* WM_MENUBAR */
+void klook_draw(struct gfx_surface *s);
+/* The pointer on the panel: true if the look used it. `on_part`: over
+ * one of the panel's own parts (they keep their clicks). */
+bool klook_pointer(const struct input_event *e, bool on_part);
+void klook_window_gone(struct window *w);
+struct gfx_rect klook_more_rect(void);          /* "...", or empty (the scene) */
+/* panel.c: the panel's whole rectangle (out, even while hidden), the
+ * free stretch after the start zone (from) up to the centre zone (to),
+ * and where the end zone starts (end). */
+void panel_look_spans(struct gfx_rect *bar, int32_t *from, int32_t *to, int32_t *end);
+/* windows.c: the frame changed for Kovalen Look (no title bar, or back) */
+void window_look_changed(struct window *w);
+/* windows.c: start moving w as if its title bar were taken at (x, y) */
+void windows_begin_move(struct window *w, int32_t x, int32_t y);
+/* windows.c: the flat frame's button glyphs, centred at (cx, cy) */
+void window_flat_glyph(struct gfx_surface *s, float cx, float cy, enum frame_part part,
+                       bool maximized, uint32_t color);
 
 /* ----------------------------------------------------------- quick.c -- */
 
@@ -902,6 +989,62 @@ void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 
+/* -------------------------------------------------------- shelllook.c -- */
+
+/* The shell's colours, from the person's theme (light, dark, any later
+ * one) and accent: the panel, the drop-downs, the title bars. */
+struct shell_look {
+    bool     dark;                      /* the theme is a dark one          */
+    bool     high_contrast;             /* TK9: "High contrast black": solid
+                                           faces, no glass, no soft tints    */
+    uint32_t text, text_2, text_3;      /* body, secondary, faint text      */
+    uint32_t ink;                       /* the text colour, opaque: tints    */
+    uint32_t accent, accent_hover, on_accent, link;
+    uint32_t flyout, flyout_edge, flyout_shadow, separator;
+    uint32_t knob, knob_shadow, slider_track, field, field_border;
+    uint32_t good, warning, danger, button_danger, button_danger_pressed;
+    uint32_t panel, panel_edge, panel_pill;
+    uint32_t title_bar, title_bar_away, window_edge, window_edge_away;
+    uint32_t window_shadow, window_shadow_away, toolbar_line;
+    uint32_t disabled, hover;           /* TK9: faded text; a solid hover face */
+    uint32_t pressed, selected;         /* TK9: the pressed face; a chosen
+                                           day's (ROW_SELECTED, ON_ACCENT ink) */
+};
+extern struct shell_look look;
+/* Read the colours again (at start, and when desktop.choices change). */
+void shell_look_refresh(void);
+/* The text colour at this alpha (0-255): a hover, a faint line - white
+ * on a dark theme, dark on a light one. In high contrast nothing is
+ * see-through: a faint tint (below 0x60) is the solid hover face, a
+ * stronger one (dim text, a mark) the text colour. */
+uint32_t shell_tint(uint32_t alpha);
+/* A faint dividing line at this alpha; in high contrast the theme's
+ * solid separator. */
+uint32_t shell_line(uint32_t alpha);
+/* A track (a slider's, a switch that is off) at this alpha; in high
+ * contrast the theme's slider track (3:1 on black). */
+uint32_t shell_track(uint32_t alpha);
+/* TK9: a button's or a day's state, each with its own face in high
+ * contrast (where a faint tint per state would all be one solid colour):
+ * at rest no face (an edge where it is a button), under the pointer the
+ * hover face, held the pressed face, chosen the selection with
+ * ON_ACCENT ink (shell_state_ink). Elsewhere the text colour at `alpha`,
+ * as before. */
+enum shell_state { SHELL_REST, SHELL_HOVER, SHELL_PRESSED, SHELL_SELECTED };
+/* The state of something under the pointer (hot) and held (down). */
+enum shell_state shell_state_of(bool hot, bool down);
+/* The face in state st (0 - none - at rest in high contrast). */
+uint32_t shell_state_face(enum shell_state st, uint32_t alpha);
+/* Text or a mark on that face: ON_ACCENT on a chosen face in high
+ * contrast, else `ink`. */
+uint32_t shell_state_ink(enum shell_state st, uint32_t ink);
+/* The face filled; in high contrast at rest an `edged` button gets a
+ * 1-point edge instead, so it still reads as a button. */
+void shell_round_state(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
+                       enum shell_state st, uint32_t alpha, bool edged);
+void shell_circle_state(struct gfx_surface *s, float cx, float cy, float radius,
+                        enum shell_state st, uint32_t alpha, bool edged);
+
 /* ------------------------------------------------------------- ui.c -- */
 
 /* A rounded rectangle with a vertical gradient. */
@@ -923,9 +1066,10 @@ void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct g
                     const char *text, enum gfx_align align, uint32_t color);
 /* The Pantheon look: a dark, rounded flyout (launcher, lists) and the
  * faint pill under the pointer. */
-#define FLAT_TEXT           gfx_rgb(0xFF, 0xFF, 0xFF)
-#define FLAT_TEXT_DIM       gfx_rgb(0xC5, 0xC5, 0xC5)
-#define FLAT_ACCENT         gfx_mix(ACCENT, gfx_rgb(0xFF, 0xFF, 0xFF), 90)
+#define FLAT_TEXT           (look.text)
+#define FLAT_TEXT_DIM       (look.text_2)
+#define FLAT_ACCENT         (look.dark ? gfx_mix(look.accent, gfx_rgb(0xFF, 0xFF, 0xFF), 90) \
+                                       : look.link)
 void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed);
 /* A drop shadow for pop-ups. */
@@ -939,6 +1083,15 @@ struct text_box {
     size_t cursor;                      /* byte offset                     */
 };
 void text_box_clear(struct text_box *t);
+/* `desktop --selftest dialogs` (dialogs.c): the dialogs' checks and
+ * pictures; the number that failed. */
+int dialogs_selftest(void);
+/* The dialogs' time (dialogs.c): the caret, the keys lost. The ms until
+ * it wants to be called again. */
+uint64_t dialogs_tick(void);
+/* The person's choices changed (desktop.choices): the open dialogs take
+ * the new theme, accent and text (their size stays until reopened). */
+void dialogs_choices_changed(void);
 /* Edit with a key press. True if the text or cursor changed. Ctrl+V
  * pastes the clipboard's first line, Ctrl+C copies the whole text,
  * Ctrl+X cuts it (the box has no selection). */

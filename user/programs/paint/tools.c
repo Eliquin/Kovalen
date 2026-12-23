@@ -6,7 +6,8 @@
  *                             a fast flick leaves no gaps), one undo step
  *                             from button down to button up.
  *   Fill, colour picker       one click.
- *   Magnifier                 left click zooms in there, right zooms out.
+ *   Magnifier                 a click zooms in there, a right-click or
+ *                             Shift+click zooms out.
  *   Shapes                    drag out a box (or a line); the shape then
  *                             stays ADJUSTABLE - handles resize it, a drag
  *                             inside moves it, the style and colours can
@@ -26,9 +27,10 @@
  * preview changed. Committing closes the step (one undo for the whole
  * thing); cancelling (Esc, or Undo while it is open) restores the tiles.
  *
- * The left button draws with colour 1, the right one with colour 2 (the
- * eraser always paints colour 2; a shape drawn with the right button has
- * the two colours swapped).
+ * Drawing uses colour 1 (the eraser always paints colour 2); the right
+ * button (tools_pointer's button 1) uses colour 2: strokes and shapes in
+ * it, fill with it, pick into it, zoom out. Positions are the canvas
+ * element's pixels (view.c).
  */
 #include "paint.h"
 
@@ -303,7 +305,6 @@ static void shape_commit(void)
     history_commit(&app.hist);
     app.shape.active = false;
     view_damage_canvas(live_bounds, HANDLE_SIZE + 4);
-    toolbar_damage();
 }
 
 /* Polygon: close it and make it adjustable. */
@@ -504,7 +505,6 @@ static void text_commit(void)
         history_commit(&app.hist);
     app.text.active = false;
     view_damage_canvas(app.text.box, HANDLE_SIZE + 4);
-    toolbar_damage();
 }
 
 static void text_start(struct gfx_rect box, bool swapped)
@@ -517,7 +517,6 @@ static void text_start(struct gfx_rect box, bool swapped)
     app.text.swapped = swapped;
     text_fit_box();
     redraw_live();
-    toolbar_damage();
 }
 
 /* Insert bytes at the caret. */
@@ -625,7 +624,6 @@ static void selection_commit(void)
     if (app.sel.floating)
         history_commit(&app.hist);
     selection_free(&app.sel);
-    toolbar_damage();
 }
 
 /* Lift the marquee's pixels for moving (inside a new live step). */
@@ -681,7 +679,6 @@ void tools_select_all(void)
         tool_select(TOOL_SELECT_RECT);
     selection_set_rect(&app.sel, &app.img, gfx_surface_rect(&app.img));
     selection_damage();
-    toolbar_damage();
 }
 
 void tools_invert_selection(void)
@@ -693,7 +690,6 @@ void tools_invert_selection(void)
     view_damage(app.view.workspace);
     if (selection_invert(&app.sel, &app.img) < 0)
         status_message(true, "Not enough memory to invert the selection.");
-    toolbar_damage();
 }
 
 void tools_delete_selection(void)
@@ -727,7 +723,6 @@ void tools_delete_selection(void)
         check_target(&t);
     }
     selection_free(&app.sel);
-    toolbar_damage();
 }
 
 void tools_paste(struct gfx_surface *pixels)
@@ -749,7 +744,6 @@ void tools_paste(struct gfx_surface *pixels)
                                  app.sel.pixels.height);
     app.sel.hole = gfx_rect_make(0, 0, 0, 0);
     redraw_live();
-    toolbar_damage();
 }
 
 /* The mask as a picture (white = selected), to transform it the same way
@@ -835,15 +829,13 @@ bool tools_cancel(void)
     app.shape.active = false;
     app.text.active = false;
     selection_free(&app.sel);
-    if (app.drag != DRAG_NONE && app.drag != DRAG_THUMB && app.drag != DRAG_ZOOM_SLIDER &&
-        app.drag != DRAG_PAN) {
+    if (app.drag != DRAG_NONE && app.drag != DRAG_THUMB && app.drag != DRAG_PAN) {
         if (app.hist.open)
             history_commit(&app.hist);      /* a stroke so far stays */
         app.drag = DRAG_NONE;
         did = true;
     }
     app.lasso_count = 0;
-    toolbar_damage();
     return did;
 }
 
@@ -865,8 +857,6 @@ void tool_select(enum tool t)
             app.previous_tool = app.tool;
     }
     app.tool = t;
-    toolbar_damage();
-    view_damage(app.view.status);
 }
 
 /* ------------------------------------------------------------- pointer -- */
@@ -970,7 +960,7 @@ static void press_shape(const struct input_event *e, int32_t cx, int32_t cy, int
         return;
     }
     if (sh->active && sh->kind == SHAPE_POLYGON && sh->phase == 1) {
-        uint64_t now = uptime_ms();
+        uint64_t now = app_clock();
         int32_t fx = view_from_canvas_x((int64_t)sh->p[0].x), fy = view_from_canvas_y((int64_t)sh->p[0].y);
         bool near_first = (e->x - fx) * (e->x - fx) + (e->y - fy) * (e->y - fy) <= 64;
         bool double_click = now - app.last_click_ms < DOUBLE_CLICK_MS &&
@@ -1034,7 +1024,6 @@ static void press_shape(const struct input_event *e, int32_t cx, int32_t cy, int
     app.drag_y = cy;
     app.drag = DRAG_SHAPE_NEW;
     redraw_live();
-    toolbar_damage();
 }
 
 static void press_select(const struct input_event *e, int32_t cx, int32_t cy)
@@ -1135,8 +1124,8 @@ static void on_press(const struct input_event *e, int button)
         app.drag = DRAG_STROKE;
         app.last_cx = cx;
         app.last_cy = cy;
-        app.spray_seed = (uint32_t)uptime_ms() * 2654435761u + 1;
-        app.next_spray = uptime_ms() + SPRAY_EVERY_MS;
+        app.spray_seed = (uint32_t)app_clock() * 2654435761u + 1;
+        app.next_spray = app_clock() + SPRAY_EVERY_MS;
         stroke_to(cx, cy);
         break;
     case TOOL_FILL: {
@@ -1164,7 +1153,7 @@ static void on_press(const struct input_event *e, int button)
         }
         break;
     case TOOL_MAGNIFIER:
-        view_zoom_step(button == 0 ? 1 : -1, e->x, e->y);
+        view_zoom_step(button == 0 && !shift_down(e) ? 1 : -1, e->x, e->y);
         break;
     case TOOL_TEXT:
         press_text(e, cx, cy, button);
@@ -1217,7 +1206,6 @@ static void on_move(const struct input_event *e)
         app.sel.rect.x = app.drag_rect.x + (cx - app.drag_x);
         app.sel.rect.y = app.drag_rect.y + (cy - app.drag_y);
         redraw_live();
-        toolbar_damage();
         break;
     case DRAG_RESIZE_SELECTION:
         selection_damage();
@@ -1320,7 +1308,6 @@ static void on_move(const struct input_event *e)
             h = ny;
         app.canvas_w = w < 1 ? 1 : w > PAINT_MAX_SIDE ? PAINT_MAX_SIDE : w;
         app.canvas_h = h < 1 ? 1 : h > PAINT_MAX_SIDE ? PAINT_MAX_SIDE : h;
-        view_damage(app.view.status);
         break;
     }
     default:
@@ -1437,35 +1424,47 @@ static void on_release(const struct input_event *e)
     default:
         break;
     }
-    toolbar_damage();
-    view_damage(app.view.status);
 }
 
-void tools_pointer(const struct input_event *e)
+void tools_pointer(enum pointer_what what, int32_t x, int32_t y, int button,
+                   uint32_t modifiers)
 {
-    uint32_t pressed = e->changed & e->buttons & (BUTTON_LEFT | BUTTON_RIGHT);
-    uint32_t released = e->changed & ~e->buttons & (BUTTON_LEFT | BUTTON_RIGHT);
-    if (app.drag != DRAG_NONE) {
-        uint32_t mine = app.drag_button == 1 ? BUTTON_RIGHT : BUTTON_LEFT;
-        if (released & mine) {
-            on_move(e);
-            on_release(e);
-        } else {
-            on_move(e);
+    struct input_event e = { .type = INPUT_EVENT_POINTER, .x = x, .y = y,
+                             .modifiers = (uint16_t)modifiers };
+    switch (what) {
+    case POINTER_DOWN:
+        if (app.drag != DRAG_NONE) {
+            /* A release that never came (the window lost the pointer):
+             * the old drag ends where it is first. */
+            on_move(&e);
+            on_release(&e);
         }
-    } else if (pressed && gfx_rect_contains(app.view.workspace, e->x, e->y)) {
-        on_press(e, (pressed & BUTTON_LEFT) ? 0 : 1);
-        if (pressed) {
-            app.last_click_ms = uptime_ms();
-            app.last_click_x = e->x;
-            app.last_click_y = e->y;
+        if (!gfx_rect_contains(app.view.workspace, x, y))
+            return;
+        on_press(&e, button == 1 ? 1 : 0);
+        app.last_click_ms = app_clock();
+        app.last_click_x = x;
+        app.last_click_y = y;
+        return;
+    case POINTER_DRAG:
+        if (app.drag != DRAG_NONE)
+            on_move(&e);
+        return;
+    case POINTER_UP:
+        if (app.drag != DRAG_NONE) {
+            on_move(&e);
+            on_release(&e);
         }
-    } else if (app.shape.active && app.shape.kind == SHAPE_POLYGON && app.shape.phase == 1 &&
-               app.shape.count > 0) {
-        /* The next corner follows the pointer. */
-        app.drag = DRAG_SHAPE_POINT;
-        on_move(e);
-        app.drag = DRAG_NONE;
+        return;
+    case POINTER_MOVE:
+        if (app.drag == DRAG_NONE && app.shape.active && app.shape.kind == SHAPE_POLYGON &&
+            app.shape.phase == 1 && app.shape.count > 0) {
+            /* The next corner follows the pointer. */
+            app.drag = DRAG_SHAPE_POINT;
+            on_move(&e);
+            app.drag = DRAG_NONE;
+        }
+        return;
     }
 }
 
@@ -1478,7 +1477,7 @@ uint64_t tools_next_tick(void)
 
 void tools_tick(void)
 {
-    uint64_t now = uptime_ms();
+    uint64_t now = app_clock();
     if (tools_next_tick() != 0 && now >= app.next_spray) {
         /* The airbrush keeps spraying while it is held still. */
         stroke_to(app.last_cx, app.last_cy);
@@ -1568,8 +1567,7 @@ static void handles_paint(struct gfx_surface *s, struct gfx_rect wr)
 {
     for (int h = H_NW; h <= H_W; h++) {
         struct gfx_rect r = handle_rect(wr, (enum handle)h);
-        gfx_fill_rect(s, r, COLOR_HANDLE);
-        gfx_draw_rect(s, r, 1, COLOR_HANDLE_EDGE);
+        view_handle_paint(s, r);
     }
 }
 
@@ -1602,8 +1600,7 @@ void tools_paint_overlay(struct gfx_surface *s, struct gfx_rect clip)
                 struct gfx_rect r = gfx_rect_make(x - HANDLE_SIZE / 2 + app.view.zoom / 16,
                                                   y - HANDLE_SIZE / 2 + app.view.zoom / 16,
                                                   HANDLE_SIZE, HANDLE_SIZE);
-                gfx_fill_rect(s, r, COLOR_HANDLE);
-                gfx_draw_rect(s, r, 1, COLOR_HANDLE_EDGE);
+                view_handle_paint(s, r);
             }
         } else {
             struct gfx_rect wr = view_rect_from_canvas(app.shape.box);
@@ -1614,7 +1611,7 @@ void tools_paint_overlay(struct gfx_surface *s, struct gfx_rect clip)
     if (app.text.active) {
         struct gfx_rect wr = view_rect_from_canvas(app.text.box);
         dashed_rect(s, gfx_rect_inset(wr, 1));
-        if (app.view.focused) {
+        if (app_canvas_has_keys()) {
             int32_t x, y, h;
             text_caret(&x, &y, &h);
             int32_t sx = view_from_canvas_x(x), sy = view_from_canvas_y(y);
@@ -1624,8 +1621,25 @@ void tools_paint_overlay(struct gfx_surface *s, struct gfx_rect clip)
     }
 }
 
-/* What a tool does (for the tool bar's hints) - names, used by toolbar.c. */
+/* Names, for the ribbon, the status bar and the meaning tree. */
 const char *shape_name(enum shape_kind k)
 {
     return k < SHAPE_COUNT ? shape_names[k] : "";
+}
+
+const char *tool_name(enum tool t)
+{
+    static const char *const names[TOOL_COUNT] = {
+        "Rectangle selection", "Free-form selection", "Pencil", "Fill", "Text", "Eraser",
+        "Colour picker", "Magnifier", "Brush", "Shape",
+    };
+    return t < TOOL_COUNT ? names[t] : "";
+}
+
+const char *brush_name(enum brush b)
+{
+    static const char *const names[BRUSH_COUNT] = {
+        "Brush", "Calligraphy brush 1", "Calligraphy brush 2", "Airbrush", "Marker",
+    };
+    return b < BRUSH_COUNT ? names[b] : "";
 }

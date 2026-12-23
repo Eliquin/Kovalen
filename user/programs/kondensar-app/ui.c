@@ -1,24 +1,36 @@
 /*
- * ui.c - how the Kondensar window looks, and what is where: the tool bar,
- * the tree of entries with its columns, the status line, and the sheets
- * (message, prompt, "Extract?", progress, "already there", Create).
+ * ui.c - the Kondensar window through the toolkit (kui, TK7): the state
+ * (struct app, main.c) becomes an element tree each frame.
  *
- * Everything is drawn in the desktop's Pantheon look (look/look.h). One
- * layout function per part says where things are; drawing and hit
- * testing both use it, so a click always lands on what was drawn there.
- * The whole window is drawn again when anything changed: it is small,
- * and a list draws only the rows that show.
+ *   tool bar   kui buttons: Open..., Extract selection/all..., Test,
+ *              Create... (Extract the primary one while an archive is
+ *              open); one that can't be used now is disabled
+ *   header     Name, Size, Packed, Modified (caption grey)
+ *   the tree   a kui list of several-at-once rows (KUI_MULTI): each item
+ *              at its folder's level (18-point indents), a chevron
+ *              (KUI_DISCLOSURE) for a folder that holds something, the
+ *              folder or page icon (a painter), the name in the warning
+ *              colour with what is wrong with it, the sizes and the date
+ *   status     the archive's summary, or what just happened
+ *   sheets     kui dialogs: a message, a prompt (a field, Choose...), the
+ *              dry run's "Extract?" (its lines a list), the progress
+ *              (kui_progress), "already there" (a check box), Create (a
+ *              list of what goes in, two fields, the format, the level)
+ *
+ * The list scrolls, moves the current row and chooses rows itself (Up,
+ * Down, Page Up/Down, Home, End, Shift and Ctrl with them, Space, Ctrl+A,
+ * the clicks); it tells main.c what changed (kz_update) and main.c keeps
+ * the tree's `selected` marks. The toolkit's meaning tree names every
+ * element, so a screen reader or an agent sees the same window.
  */
 #include "kzapp.h"
 
-#define PAD         22          /* inside a sheet                          */
 #define SHEET_W     520
 #define CREATE_W    580
+#define SHEET_PAD   22
 #define LINE_H      20          /* a line in a sheet's list                */
-#define BAR_H       8
-
-static const struct gfx_font *normal(void) { return look_font(LOOK_FONT_NORMAL); }
-static const struct gfx_font *small(void)  { return look_font(LOOK_FONT_SMALL); }
+#define DATE_W      140         /* the Modified column                     */
+#define NUMBER_W    96          /* Size and Packed                         */
 
 /* ------------------------------------------------------------ fields -- */
 
@@ -27,114 +39,25 @@ void field_set(struct field *f, const char *text)
     f->length = strlcpy(f->text, text, sizeof f->text);
     if (f->length >= sizeof f->text)
         f->length = sizeof f->text - 1;
-    f->cursor = f->length;
-    f->anchor = 0;                      /* all selected: typing replaces it */
 }
 
-static size_t step_back(const struct field *f, size_t at)
+void field_take(struct field *f, const char *text, size_t length)
 {
-    if (at == 0)
-        return 0;
-    at--;
-    while (at > 0 && ((uint8_t)f->text[at] & 0xC0) == 0x80)
-        at--;
-    return at;
-}
-
-static size_t step_forward(const struct field *f, size_t at)
-{
-    if (at >= f->length)
-        return f->length;
-    at++;
-    while (at < f->length && ((uint8_t)f->text[at] & 0xC0) == 0x80)
-        at++;
-    return at;
-}
-
-static void delete_range(struct field *f, size_t from, size_t to)
-{
-    if (to <= from)
-        return;
-    memmove(f->text + from, f->text + to, f->length - to + 1);
-    f->length -= to - from;
-    f->cursor = f->anchor = from;
-}
-
-static void delete_selection(struct field *f)
-{
-    size_t a = f->cursor < f->anchor ? f->cursor : f->anchor;
-    size_t b = f->cursor < f->anchor ? f->anchor : f->cursor;
-    delete_range(f, a, b);
-}
-
-bool field_key(struct field *f, const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return false;
-    bool shift = e->modifiers & MOD_SHIFT, ctrl = e->modifiers & MOD_CTRL;
-    switch (e->key) {
-    case KEY_LEFT:
-        f->cursor = !shift && f->cursor != f->anchor
-                    ? (f->cursor < f->anchor ? f->cursor : f->anchor) : step_back(f, f->cursor);
-        if (!shift)
-            f->anchor = f->cursor;
-        return true;
-    case KEY_RIGHT:
-        f->cursor = !shift && f->cursor != f->anchor
-                    ? (f->cursor > f->anchor ? f->cursor : f->anchor)
-                    : step_forward(f, f->cursor);
-        if (!shift)
-            f->anchor = f->cursor;
-        return true;
-    case KEY_HOME:
-        f->cursor = 0;
-        if (!shift)
-            f->anchor = 0;
-        return true;
-    case KEY_END:
-        f->cursor = f->length;
-        if (!shift)
-            f->anchor = f->length;
-        return true;
-    case KEY_BACKSPACE:
-        if (f->cursor != f->anchor)
-            delete_selection(f);
-        else
-            delete_range(f, step_back(f, f->cursor), f->cursor);
-        return true;
-    case KEY_DELETE:
-        if (f->cursor != f->anchor)
-            delete_selection(f);
-        else
-            delete_range(f, f->cursor, step_forward(f, f->cursor));
-        return true;
-    default:
-        break;
+    if (text == NULL)
+        length = 0;
+    if (length > sizeof f->text - 1) {
+        length = sizeof f->text - 1;
+        /* don't cut a character in two: back to its first byte */
+        while (length > 0 && ((uint8_t)text[length] & 0xC0) == 0x80)
+            length--;
     }
-    if (ctrl && e->key == KEY_A) {
-        f->anchor = 0;
-        f->cursor = f->length;
-        return true;
-    }
-    if (ctrl || (e->modifiers & MOD_LEFT_ALT) || e->codepoint < 0x20 || e->codepoint == 0x7F)
-        return false;
-    char bytes[8];
-    size_t n = 0;
-    if (e->accent != 0)
-        n += gfx_utf8_encode(e->accent, bytes);
-    n += gfx_utf8_encode(e->codepoint, bytes + n);
-    delete_selection(f);
-    if (f->length + n >= sizeof f->text)
-        return true;
-    memmove(f->text + f->cursor + n, f->text + f->cursor, f->length - f->cursor + 1);
-    memcpy(f->text + f->cursor, bytes, n);
-    f->length += n;
-    f->cursor += n;
-    f->anchor = f->cursor;
-    return true;
+    if (length > 0)
+        memcpy(f->text, text, length);
+    f->text[length] = '\0';
+    f->length = length;
 }
 
-/* ------------------------------------------------------------ layout -- */
+/* -------------------------------------------------------------- tools -- */
 
 const char *tool_label(enum tool t)
 {
@@ -157,344 +80,120 @@ bool tool_enabled(enum tool t)
     return true;
 }
 
-void layout_compute(struct layout *l, int32_t width, int32_t height)
+void level_text(const struct create_form *c, char *out, size_t size)
 {
-    memset(l, 0, sizeof *l);
-    l->toolbar = gfx_rect_make(0, 0, width, TOOLBAR_H);
-    int32_t x = 12;
-    for (int t = 0; t < TOOL_COUNT; t++) {
-        int32_t w = look_button_width(tool_label((enum tool)t));
-        if (t == TOOL_EXTRACT) {
-            int32_t wide = look_button_width("Extract selection...");
-            w = w > wide ? w : wide;
+    if (c->format == KZ_FORMAT_TAR)
+        strlcpy(out, "Level: none (tar)", size);
+    else
+        snprintf(out, size, "Level: %d%s", c->level,
+                 c->level == 0 ? " (store)" : c->level == 9 ? " (smallest)" : "");
+}
+
+/* The width of `text` in font f at 100% (points). */
+static int32_t text_w(kui_ui *ui, enum kui_font_token f, const char *text)
+{
+    return gfx_text_width(kui_theme_font(kui_get_theme(ui), f, 100), text);
+}
+
+/* A button as wide as look_button_width made it: the label and 16 a
+ * side. */
+static int32_t button_w(kui_ui *ui, const char *label)
+{
+    return text_w(ui, KUI_F_BODY, label) + 32;
+}
+
+static void tool_bar(kui_ui *ui)
+{
+    static const char *const names[TOOL_COUNT] = {
+        "Open an archive", "Extract", "Test the archive", "Create an archive" };
+    static const uint32_t keys[TOOL_COUNT] = { 'o', 'e', 't', 'n' };
+    kui_stack(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
+              .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
+        kui_column(ui, .width = KUI_GROW, .height = KUI_GROW) {
+            kui_box(ui, .width = KUI_GROW, .height = KUI_GROW);
+            kui_separator(ui);
         }
-        l->tools[t] = gfx_rect_make(x, (TOOLBAR_H - LOOK_BUTTON_H) / 2, w, LOOK_BUTTON_H);
-        x += w + 8;
-    }
-    l->header = gfx_rect_make(0, TOOLBAR_H, width, HEADER_H);
-    int32_t list_h = height - TOOLBAR_H - HEADER_H - STATUS_H;
-    l->list = gfx_rect_make(0, TOOLBAR_H + HEADER_H, width - LOOK_SCROLLBAR_SIZE,
-                            list_h > 0 ? list_h : 0);
-    l->scrollbar = gfx_rect_make(width - LOOK_SCROLLBAR_SIZE, l->list.y, LOOK_SCROLLBAR_SIZE,
-                                 l->list.h);
-    l->status = gfx_rect_make(0, height - STATUS_H, width, STATUS_H);
-    /* Columns, right to left: Modified (if there is room), Packed, Size. */
-    l->show_date = width >= 640;
-    int32_t right = l->list.w - 12;
-    if (l->show_date) {
-        l->date_x = right;
-        right -= 140;
-    }
-    l->packed_x = right;
-    l->size_x = right - 96;
-    l->name_x = 12;
-}
-
-long visible_rows(const struct layout *l)
-{
-    return l->list.h / ROW_H;
-}
-
-struct look_scrollbar list_scrollbar(const struct layout *l)
-{
-    struct look_scrollbar sb;
-    memset(&sb, 0, sizeof sb);
-    sb.rect = l->scrollbar;
-    sb.vertical = true;
-    sb.total = (int64_t)app.tree.row_count;
-    sb.visible = visible_rows(l);
-    sb.position = app.top;
-    if (app.hover.kind == HIT_SCROLL_THUMB || app.dragging_thumb)
-        sb.hot = LOOK_SCROLL_THUMB;
-    sb.pressed = app.dragging_thumb;
-    return sb;
-}
-
-/* Where an expander chevron is on a row. */
-static struct gfx_rect expander_rect(const struct layout *l, long row)
-{
-    const struct tree_node *nd = &app.tree.nodes[app.tree.rows[row]];
-    int32_t y = l->list.y + (int32_t)(row - app.top) * ROW_H;
-    return gfx_rect_make(l->name_x + nd->depth * INDENT, y, 16, ROW_H);
-}
-
-/* ----------------------------------------------------------- the sheets -- */
-
-struct sheet_layout {
-    struct gfx_rect box, text, field, list, check, bar, current, counts;
-    struct gfx_rect buttons[SHEET_BUTTONS];
-    /* CREATE */
-    struct gfx_rect sources, add_field, add_button, path_field, formats[4], level;
-    int32_t label_sources, label_path, label_format, label_level;
-    int32_t top;                    /* below the title                    */
-};
-
-static const enum kz_format formats[4] = { KZ_FORMAT_ZIP, KZ_FORMAT_TAR, KZ_FORMAT_TAR_GZ,
-                                           KZ_FORMAT_GZIP };
-static const char *const format_labels[4] = { "zip", "tar", "tar.gz", "gz" };
-
-long ui_sheet_list_rows(void)
-{
-    return app.sheet.kind == SHEET_CREATE ? 5 : 8;
-}
-
-static void sheet_layout(const struct gfx_surface *s, struct sheet_layout *L)
-{
-    memset(L, 0, sizeof *L);
-    const struct sheet *sh = &app.sheet;
-    int32_t w = sh->kind == SHEET_CREATE ? CREATE_W : SHEET_W;
-    if (w > s->width - 24)
-        w = s->width - 24;
-    int32_t inner = w - 2 * PAD;
-    int32_t top = 18 + look_font(LOOK_FONT_MEDIUM)->line_height + 12;
-    int32_t y = top;
-    L->top = top;
-    if (sh->text[0] != '\0') {
-        int32_t th = gfx_text_wrapped_height(normal(), sh->text, inner);
-        int32_t max_text = sh->kind == SHEET_DRY_RUN ? 120 : 260;
-        if (th > max_text)
-            th = max_text;
-        L->text = gfx_rect_make(PAD, y, inner, th);
-        y += th + 14;
-    }
-    switch (sh->kind) {
-    case SHEET_PROMPT:
-        L->field = gfx_rect_make(PAD, y, inner, LOOK_FIELD_H);
-        y += LOOK_FIELD_H + 18;
-        break;
-    case SHEET_DRY_RUN:
-        if (app.summary.line_count > 0) {
-            long rows = (long)app.summary.line_count < ui_sheet_list_rows()
-                        ? (long)app.summary.line_count : ui_sheet_list_rows();
-            L->list = gfx_rect_make(PAD, y, inner, (int32_t)rows * LINE_H + 8);
-            y += L->list.h + 16;
-        }
-        break;
-    case SHEET_PROGRESS:
-        L->current = gfx_rect_make(PAD, y, inner, normal()->line_height);
-        y += normal()->line_height + 10;
-        L->bar = gfx_rect_make(PAD, y, inner, BAR_H);
-        y += BAR_H + 10;
-        L->counts = gfx_rect_make(PAD, y, inner, small()->line_height);
-        y += small()->line_height + 18;
-        break;
-    case SHEET_EXISTS:
-        L->check = gfx_rect_make(PAD, y, inner, 24);
-        y += 24 + 16;
-        break;
-    case SHEET_CREATE: {
-        L->label_sources = y;
-        y += small()->line_height + 4;
-        L->sources = gfx_rect_make(PAD, y, inner, (int32_t)ui_sheet_list_rows() * LINE_H + 8);
-        y += L->sources.h + 8;
-        int32_t add_w = look_button_width("Add");
-        L->add_field = gfx_rect_make(PAD, y, inner - add_w - 8, LOOK_FIELD_H);
-        L->add_button = gfx_rect_make(PAD + inner - add_w, y, add_w, LOOK_BUTTON_H);
-        y += LOOK_FIELD_H + 14;
-        L->label_path = y;
-        y += small()->line_height + 4;
-        L->path_field = gfx_rect_make(PAD, y, inner, LOOK_FIELD_H);
-        y += LOOK_FIELD_H + 14;
-        L->label_format = y;
-        int32_t fx = PAD + 70;
-        for (int i = 0; i < 4; i++) {
-            int32_t bw = look_button_width(format_labels[i]);
-            L->formats[i] = gfx_rect_make(fx, y, bw, LOOK_BUTTON_H);
-            fx += bw + 6;
-        }
-        y += LOOK_BUTTON_H + 12;
-        L->label_level = y;
-        L->level = gfx_rect_make(PAD + 140, y, inner - 140, 28);
-        y += 28 + 18;
-        break;
-    }
-    default:
-        y += 6;
-        break;
-    }
-    /* The buttons, right-aligned along the bottom. */
-    int32_t bx = w - PAD;
-    for (int i = sh->button_count - 1; i >= 0; i--) {
-        int32_t bw = look_button_width(sh->buttons[i]);
-        if (bw < 88)
-            bw = 88;
-        bx -= bw;
-        L->buttons[i] = gfx_rect_make(bx, y, bw, LOOK_BUTTON_H);
-        bx -= 8;
-    }
-    y += LOOK_BUTTON_H + PAD;
-    if (y > s->height - 24)
-        y = s->height - 24;
-    L->box = gfx_rect_make((s->width - w) / 2, (s->height - y) / 2, w, y);
-    if (L->box.y < 12)
-        L->box.y = 12;
-    /* Everything above was relative to the box: move it there. */
-    struct gfx_rect *all[] = { &L->text, &L->field, &L->list, &L->check, &L->bar, &L->current,
-                               &L->counts, &L->sources, &L->add_field, &L->add_button,
-                               &L->path_field, &L->level, &L->buttons[0], &L->buttons[1],
-                               &L->buttons[2], &L->buttons[3], &L->formats[0], &L->formats[1],
-                               &L->formats[2], &L->formats[3] };
-    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
-        if (all[i]->w == 0 && all[i]->h == 0)
-            continue;
-        all[i]->x += L->box.x;
-        all[i]->y += L->box.y;
-    }
-    L->label_sources += L->box.y;
-    L->label_path += L->box.y;
-    L->label_format += L->box.y;
-    L->label_level += L->box.y;
-    L->top += L->box.y;
-}
-
-struct gfx_rect ui_level_rect(void)
-{
-    struct sheet_layout L;
-    sheet_layout(wm_window_surface(app.window), &L);
-    return L.level;
-}
-
-/* ------------------------------------------------------------ hit test -- */
-
-static struct hit make_hit(enum hit_kind kind, long index)
-{
-    struct hit h = { kind, index };
-    return h;
-}
-
-static struct hit sheet_hit(const struct gfx_surface *s, int32_t x, int32_t y)
-{
-    struct sheet_layout L;
-    sheet_layout(s, &L);
-    const struct sheet *sh = &app.sheet;
-    for (int i = 0; i < sh->button_count; i++)
-        if (gfx_rect_contains(L.buttons[i], x, y))
-            return make_hit(HIT_BUTTON, i);
-    if (sh->kind == SHEET_PROMPT && gfx_rect_contains(L.field, x, y))
-        return make_hit(HIT_FIELD, 0);
-    if (sh->kind == SHEET_EXISTS && gfx_rect_contains(L.check, x, y))
-        return make_hit(HIT_CHECK, 0);
-    if (sh->kind == SHEET_DRY_RUN && gfx_rect_contains(L.list, x, y))
-        return make_hit(HIT_SHEET_LIST, 0);
-    if (sh->kind == SHEET_CREATE) {
-        if (gfx_rect_contains(L.path_field, x, y))
-            return make_hit(HIT_FIELD, 0);
-        if (gfx_rect_contains(L.add_field, x, y))
-            return make_hit(HIT_ADD_FIELD, 0);
-        if (gfx_rect_contains(L.add_button, x, y))
-            return make_hit(HIT_ADD_BUTTON, 0);
-        for (int i = 0; i < 4; i++)
-            if (gfx_rect_contains(L.formats[i], x, y))
-                return make_hit(HIT_FORMAT, i);
-        if (gfx_rect_contains(L.level, x, y))
-            return make_hit(HIT_LEVEL, 0);
-        if (gfx_rect_contains(L.sources, x, y)) {
-            long row = sh->scroll + (y - L.sources.y - 4) / LINE_H;
-            if (row < 0 || row >= (long)app.create.count)
-                return make_hit(HIT_SHEET_LIST, 0);
-            if (x >= L.sources.x + L.sources.w - 28)
-                return make_hit(HIT_SOURCE_REMOVE, row);
-            return make_hit(HIT_SOURCE, row);
+        kui_row(ui, KUI_KEY("tools"), .width = KUI_GROW, .height = KUI_GROW,
+                .pad = { .left = 12 }, .gap = 8, .align_y = KUI_CENTER) {
+            for (int t = 0; t < TOOL_COUNT; t++) {
+                int32_t w = button_w(ui, tool_label((enum tool)t));
+                if (t == TOOL_EXTRACT) {        /* as wide as its longer label */
+                    int32_t wide = button_w(ui, "Extract selection...");
+                    w = w > wide ? w : wide;
+                }
+                bool primary = t == TOOL_EXTRACT && app.archive != NULL;
+                kui_button(ui, tool_label((enum tool)t), .key = kui_key_n("tool", (uint64_t)t),
+                           .msg = MSG_TOOL, .value = t, .width = KUI_FIXED(w),
+                           .height = KUI_FIXED(LOOK_BUTTON_H),
+                           .variant = primary ? KUI_BUTTON_PRIMARY : KUI_BUTTON_NORMAL,
+                           .flags = tool_enabled((enum tool)t) ? 0 : KUI_DISABLED,
+                           .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, keys[t]), .name = names[t]);
+            }
         }
     }
-    if (gfx_rect_contains(L.box, x, y))
-        return make_hit(HIT_SHEET, 0);
-    return make_hit(HIT_NONE, 0);
 }
 
-struct hit ui_hit(int32_t x, int32_t y)
+/* ------------------------------------------------------------ header -- */
+
+static void header(kui_ui *ui, bool show_date)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
-    if (app.sheet.kind != SHEET_NONE)
-        return sheet_hit(s, x, y);
-    struct layout l;
-    layout_compute(&l, s->width, s->height);
-    for (int t = 0; t < TOOL_COUNT; t++)
-        if (gfx_rect_contains(l.tools[t], x, y))
-            return make_hit(HIT_TOOL, t);
-    if (gfx_rect_contains(l.scrollbar, x, y)) {
-        struct look_scrollbar sb = list_scrollbar(&l);
-        enum look_scroll_part part = look_scrollbar_hit(&sb, x, y);
-        if (part == LOOK_SCROLL_THUMB)
-            return make_hit(HIT_SCROLL_THUMB, 0);
-        if (part != LOOK_SCROLL_NONE)
-            return make_hit(HIT_SCROLL_TRACK, part);
+    kui_stack(ui, KUI_KEY("header"), .width = KUI_GROW, .height = KUI_FIXED(HEADER_H),
+              .background = KUI_TOKEN(KUI_C_WINDOW)) {
+        kui_column(ui, .width = KUI_GROW, .height = KUI_GROW) {
+            kui_box(ui, .width = KUI_GROW, .height = KUI_GROW);
+            kui_separator(ui);
+        }
+        kui_row(ui, KUI_KEY("titles"), .width = KUI_GROW, .height = KUI_GROW,
+                .pad = { .left = 12, .right = 12 + LOOK_SCROLLBAR_SIZE }) {
+            kui_text(ui, "Name", .width = KUI_GROW, .height = KUI_GROW,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+            kui_text(ui, "Size", .width = KUI_FIXED(NUMBER_W), .height = KUI_GROW,
+                     .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            kui_text(ui, "Packed", .width = KUI_FIXED(NUMBER_W), .height = KUI_GROW,
+                     .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            if (show_date)
+                kui_text(ui, "Modified", .width = KUI_FIXED(DATE_W), .height = KUI_GROW,
+                         .pad = { .left = 20 }, .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
     }
-    if (gfx_rect_contains(l.list, x, y)) {
-        long row = app.top + (y - l.list.y) / ROW_H;
-        if (row >= (long)app.tree.row_count)
-            return make_hit(HIT_LIST, 0);
-        const struct tree_node *nd = &app.tree.nodes[app.tree.rows[row]];
-        if (nd->folder && gfx_rect_contains(expander_rect(&l, row), x, y))
-            return make_hit(HIT_EXPANDER, row);
-        return make_hit(HIT_ROW, row);
-    }
-    return make_hit(HIT_NONE, 0);
 }
 
-/* ------------------------------------------------------------- drawing -- */
+/* ------------------------------------------------------------- icons -- */
 
-static bool hovering(enum hit_kind kind, long index)
+/* A folder or a page, 14 x 14 points in the middle of r, with an amber
+ * dot when the entry won't be extracted as it is. The colours are the
+ * icons' own (the same in both themes), as the window always drew them.
+ * user: bit 0 a folder, bit 1 the dot. */
+static void paint_icon(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
 {
-    return app.hover.kind == kind && app.hover.index == index;
-}
-
-static bool pressing(enum hit_kind kind, long index)
-{
-    return app.pressed.kind == kind && app.pressed.index == index && hovering(kind, index);
-}
-
-static void draw_toolbar(struct gfx_surface *s, const struct layout *l)
-{
-    gfx_fill_rect(s, l->toolbar, LOOK_TOOLBAR);
-    for (int t = 0; t < TOOL_COUNT; t++) {
-        unsigned flags = tool_enabled((enum tool)t) ? 0 : LOOK_OFF;
-        if (hovering(HIT_TOOL, t))
-            flags |= LOOK_HOT;
-        if (pressing(HIT_TOOL, t))
-            flags |= LOOK_DOWN;
-        look_button(s, l->tools[t], tool_label((enum tool)t),
-                    t == TOOL_EXTRACT && app.archive != NULL ? LOOK_BUTTON_PRIMARY
-                                                             : LOOK_BUTTON_NORMAL, flags);
-    }
-    look_separator(s, 0, TOOLBAR_H - 1, l->toolbar.w);
-}
-
-static void draw_number(struct gfx_surface *s, int32_t right, int32_t y, const char *text,
-                        uint32_t color)
-{
-    int32_t w = gfx_text_width(normal(), text);
-    gfx_draw_text(s, normal(), right - w, y, text, color);
-}
-
-static void draw_header(struct gfx_surface *s, const struct layout *l)
-{
-    gfx_fill_rect(s, l->header, LOOK_WINDOW);
-    int32_t y = l->header.y + (HEADER_H - small()->line_height) / 2;
-    gfx_draw_text(s, small(), l->name_x, y, "Name", LOOK_TEXT_3);
-    int32_t w = gfx_text_width(small(), "Size");
-    gfx_draw_text(s, small(), l->size_x - w, y, "Size", LOOK_TEXT_3);
-    w = gfx_text_width(small(), "Packed");
-    gfx_draw_text(s, small(), l->packed_x - w, y, "Packed", LOOK_TEXT_3);
-    if (l->show_date)
-        gfx_draw_text(s, small(), l->date_x - 120, y, "Modified", LOOK_TEXT_3);
-    look_separator(s, 0, l->header.y + HEADER_H - 1, l->header.w);
-}
-
-/* A folder or a page, 14 x 14 at (x, y). */
-static void draw_icon(struct gfx_surface *s, int32_t x, int32_t y, bool folder, bool warn)
-{
-    if (folder) {
-        gfx_fill_round_rect(s, gfx_rect_make(x, y + 1, 7, 4), 1, gfx_rgb(0xD8, 0x96, 0x2A));
-        gfx_fill_round_rect(s, gfx_rect_make(x, y + 3, 14, 10), 2, gfx_rgb(0xF6, 0xB2, 0x32));
+    unsigned kind = (unsigned)(uintptr_t)user;
+#define PT(v) ((int32_t)((int64_t)(v) * (int64_t)scale / 100))
+    int32_t x = r.x + (r.w - PT(14)) / 2, y = r.y + (r.h - PT(14)) / 2;
+    if (kind & 1) {
+        gfx_fill_round_rect(s, gfx_rect_make(x, y + PT(1), PT(7), PT(4)), PT(1),
+                            gfx_rgb(0xD8, 0x96, 0x2A));
+        gfx_fill_round_rect(s, gfx_rect_make(x, y + PT(3), PT(14), PT(10)), PT(2),
+                            gfx_rgb(0xF6, 0xB2, 0x32));
     } else {
-        gfx_fill_round_rect(s, gfx_rect_make(x + 2, y, 11, 14), 2, gfx_rgb(0xE8, 0xEC, 0xF2));
+        gfx_fill_round_rect(s, gfx_rect_make(x + PT(2), y, PT(11), PT(14)), PT(2),
+                            gfx_rgb(0xE8, 0xEC, 0xF2));
         for (int i = 0; i < 3; i++)
-            gfx_draw_hline(s, x + 4, y + 4 + i * 3, 7, gfx_rgb(0xA0, 0xAA, 0xBA));
+            gfx_draw_hline(s, x + PT(4), y + PT(4 + i * 3), PT(7), gfx_rgb(0xA0, 0xAA, 0xBA));
     }
-    if (warn)
-        gfx_fill_circle(s, (float)x + 12.0f, (float)y + 11.0f, 3.5f, LOOK_WARNING);
+    if (kind & 2)
+        gfx_fill_circle(s, (float)(x + PT(12)), (float)(y + PT(11)), 3.5f * (float)scale / 100.0f,
+                        kui_theme_color(theme, KUI_C_WARNING));
+#undef PT
 }
+
+static const struct kui_painter icons[4] = {
+    { .paint = paint_icon, .user = (void *)0 }, { .paint = paint_icon, .user = (void *)1 },
+    { .paint = paint_icon, .user = (void *)2 }, { .paint = paint_icon, .user = (void *)3 },
+};
 
 static const char *marks_of(const struct tree_node *nd)
 {
@@ -511,77 +210,105 @@ static const char *marks_of(const struct tree_node *nd)
     return "";
 }
 
-static void draw_list(struct gfx_surface *s, const struct layout *l)
+/* ------------------------------------------------------------ the tree -- */
+
+/* No archive: two lines a little above the list's middle (24 points),
+ * centred over the rows' width, as the window always drew them. */
+static void empty_list(kui_ui *ui, int32_t list_h)
 {
-    gfx_fill_rect(s, gfx_rect_make(0, l->list.y, s->width, l->list.h), LOOK_EDITOR);
-    if (app.archive == NULL) {
-        const char *line1 = app.job != NULL ? "Opening..." : "No archive open";
-        const char *line2 = "Open a .zip, .tar, .tar.gz or .gz archive, or create one.";
-        int32_t cy = l->list.y + l->list.h / 2 - 24;
-        gfx_draw_text_in(s, look_font(LOOK_FONT_MEDIUM), gfx_rect_make(0, cy, l->list.w, 24),
-                         line1, GFX_ALIGN_CENTER, LOOK_TEXT_2);
-        gfx_draw_text_in(s, normal(), gfx_rect_make(0, cy + 28, l->list.w, 20), line2,
-                         GFX_ALIGN_CENTER, LOOK_TEXT_3);
-        return;
+    int32_t above = list_h / 2 - 24;
+    kui_column(ui, KUI_KEY("empty"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = { .right = LOOK_SCROLLBAR_SIZE }, .background = KUI_TOKEN(KUI_C_EDITOR)) {
+        kui_box(ui, .height = KUI_FIXED(above > 0 ? above : 0));
+        kui_text(ui, app.job != NULL ? "Opening..." : "No archive open", KUI_KEY("line1"),
+                 .width = KUI_GROW, .height = KUI_FIXED(24), .text_align = KUI_CENTER,
+                 .font = KUI_FONT(KUI_F_SUBTITLE), .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_box(ui, .height = KUI_FIXED(4));
+        kui_text(ui, "Open a .zip, .tar, .tar.gz or .gz archive, or create one.",
+                 KUI_KEY("line2"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                 .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
     }
-    gfx_set_clip(s, l->list);
-    bool packed_known = kz_archive_format(app.archive) == KZ_FORMAT_ZIP ||
-                        kz_archive_format(app.archive) == KZ_FORMAT_TAR;
-    long rows = visible_rows(l) + 1;
-    for (long i = 0; i < rows; i++) {
-        long row = app.top + i;
-        if (row >= (long)app.tree.row_count)
-            break;
-        const struct tree_node *nd = &app.tree.nodes[app.tree.rows[row]];
-        struct gfx_rect r = gfx_rect_make(0, l->list.y + (int32_t)i * ROW_H, l->list.w, ROW_H);
-        if (nd->selected)
-            gfx_fill_rect(s, r, app.focused ? LOOK_SELECTION : LOOK_SELECTION_DIM);
-        else if (hovering(HIT_ROW, row) || hovering(HIT_EXPANDER, row))
-            gfx_fill_rect(s, r, LOOK_HOVER);
-        if (row == app.focus && app.focused)
-            gfx_draw_rect(s, gfx_rect_inset(r, 1), 1, gfx_rgba(0x2D, 0x7D, 0xD2, 0xC0));
-        int32_t x = l->name_x + nd->depth * INDENT;
-        int32_t ty = r.y + (ROW_H - normal()->line_height) / 2;
-        if (nd->folder && nd->first_child >= 0)
-            look_chevron(s, (float)x + 7.0f, (float)r.y + ROW_H / 2.0f, nd->expanded ? 1 : 3,
-                         hovering(HIT_EXPANDER, row) ? LOOK_TEXT : LOOK_TEXT_2);
-        bool warn = (nd->flags & (KZ_ENTRY_UNSAFE | KZ_ENTRY_ENCRYPTED | KZ_ENTRY_UNSUPPORTED)) ||
-                    nd->type == KZ_ENTRY_SYMLINK || nd->type == KZ_ENTRY_HARDLINK;
-        draw_icon(s, x + 18, r.y + (ROW_H - 14) / 2, nd->folder, warn);
-        char name[FILE_NAME_MAX + 48];
-        snprintf(name, sizeof name, "%.*s%s", (int)(nd->name_length > FILE_NAME_MAX - 1
-                                                      ? FILE_NAME_MAX - 1 : nd->name_length),
-                 nd->name, marks_of(nd));
-        int32_t name_w = l->size_x - 90 - (x + 40);
-        gfx_draw_text_fit(s, normal(), x + 40, ty, name, name_w > 40 ? name_w : 40,
-                          warn ? LOOK_WARNING : LOOK_TEXT);
-        char text[40];
-        format_size(nd->size, text, sizeof text);
-        draw_number(s, l->size_x, ty, text, LOOK_TEXT_2);
-        if (packed_known)
-            format_size(nd->packed, text, sizeof text);
-        else
-            strlcpy(text, "-", sizeof text);
-        draw_number(s, l->packed_x, ty, text, LOOK_TEXT_3);
-        if (l->show_date && !nd->folder) {
-            format_date(nd->modified, text, sizeof text);
-            draw_number(s, l->date_x, ty, text, LOOK_TEXT_3);
-        }
-    }
-    gfx_reset_clip(s);
-    struct look_scrollbar sb = list_scrollbar(l);
-    look_scrollbar_draw(s, &sb);
 }
 
-static void draw_status(struct gfx_surface *s, const struct layout *l)
+static void tree_list(kui_ui *ui, bool show_date)
 {
-    gfx_fill_rect(s, l->status, LOOK_TOOLBAR);
-    look_separator(s, 0, l->status.y, l->status.w);
+    bool packed_known = kz_archive_format(app.archive) == KZ_FORMAT_ZIP ||
+                        kz_archive_format(app.archive) == KZ_FORMAT_TAR;
+    size_t rows = app.tree.row_count < ROWS_MAX ? app.tree.row_count : ROWS_MAX;
+    struct kui_range in;
+    /* the rows end where they always did, before the old scroll bar's
+     * room (the toolkit's thin bar shows inside the list) */
+    kui_row(ui, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+            .pad = { .right = LOOK_SCROLLBAR_SIZE }, .background = KUI_TOKEN(KUI_C_EDITOR))
+    kui_list(ui, in, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_GROW,
+             .count = (uint32_t)rows, .item_height = ROW_H, .value = (int32_t)app.focus,
+             .flags = KUI_MULTI, .msg = MSG_ROW, .background = KUI_TOKEN(KUI_C_EDITOR),
+             .name = "Contents")
+        for (uint32_t i = in.first; i < in.first + in.count && i < rows; i++) {
+            const struct tree_node *nd = &app.tree.nodes[app.tree.rows[i]];
+            bool warn = (nd->flags & (KZ_ENTRY_UNSAFE | KZ_ENTRY_ENCRYPTED |
+                                      KZ_ENTRY_UNSUPPORTED)) ||
+                        nd->type == KZ_ENTRY_SYMLINK || nd->type == KZ_ENTRY_HARDLINK;
+            char name[FILE_NAME_MAX + 48], size[40], packed[40], date[40];
+            int length = nd->name_length > FILE_NAME_MAX - 1 ? FILE_NAME_MAX - 1
+                                                              : (int)nd->name_length;
+            snprintf(name, sizeof name, "%.*s%s", length, nd->name, marks_of(nd));
+            format_size(nd->size, size, sizeof size);
+            if (packed_known)
+                format_size(nd->packed, packed, sizeof packed);
+            else
+                strlcpy(packed, "-", sizeof packed);
+            date[0] = '\0';
+            if (!nd->folder)
+                format_date(nd->modified, date, sizeof date);
+            uint8_t level = nd->depth < 255 ? (uint8_t)nd->depth : 255;
+            kui_item(ui, KUI_KEY_N("row", i), .value = (int32_t)i, .level = level,
+                     .checked = nd->selected, .align_y = KUI_CENTER,
+                     .pad = { .left = 12, .right = 12 }, .name = name) {
+                if (nd->folder && nd->first_child >= 0)
+                    kui_disclosure(ui, KUI_KEY("fold"), .checked = nd->expanded,
+                                   .msg = MSG_FOLD + i, .width = KUI_FIXED(18),
+                                   .height = KUI_FIXED(ROW_H),
+                                   .name = nd->expanded ? "Close the folder" : "Open the folder");
+                else
+                    kui_box(ui, .width = KUI_FIXED(18), .height = KUI_FIXED(ROW_H));
+                kui_custom(ui, KUI_KEY("icon"), .width = KUI_FIXED(14), .height = KUI_GROW,
+                           .painter = &icons[(nd->folder ? 1 : 0) | (warn ? 2 : 0)]);
+                kui_box(ui, .width = KUI_FIXED(8), .height = KUI_FIXED(ROW_H));
+                kui_text(ui, name, KUI_KEY("name"), .width = KUI_GROW, .height = KUI_GROW,
+                         .pad = { .right = 8 },
+                         .color = KUI_TOKEN(warn ? KUI_C_WARNING : KUI_C_TEXT));
+                kui_text(ui, size, KUI_KEY("size"), .width = KUI_FIXED(NUMBER_W),
+                         .height = KUI_GROW, .text_align = KUI_END,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_text(ui, packed, KUI_KEY("packed"), .width = KUI_FIXED(NUMBER_W),
+                         .height = KUI_GROW, .text_align = KUI_END,
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+                if (show_date)
+                    kui_text(ui, date, KUI_KEY("date"), .width = KUI_FIXED(DATE_W),
+                             .height = KUI_GROW, .text_align = KUI_END,
+                             .color = KUI_TOKEN(KUI_C_TEXT_3));
+            }
+        }
+}
+
+kui_id kz_list_id(void)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    id = kui_child_id(id, kui_key("kondensar"));
+    id = kui_child_id(id, kui_key("rows"));
+    return kui_child_id(id, kui_key("list"));
+}
+
+/* ------------------------------------------------------------ status -- */
+
+static void status_line(kui_ui *ui)
+{
     char text[sizeof app.status + FILE_NAME_MAX];
-    uint32_t color = LOOK_TEXT_2;
+    enum kui_color_token color = KUI_C_TEXT_2;
     if (app.status[0] != '\0') {
         strlcpy(text, app.status, sizeof text);
-        color = app.status_error ? LOOK_DANGER : LOOK_TEXT_2;
+        color = app.status_error ? KUI_C_DANGER : KUI_C_TEXT_2;
     } else if (app.archive != NULL) {
         char size[32], packed[32];
         format_size(app.tree.size, size, sizeof size);
@@ -601,176 +328,302 @@ static void draw_status(struct gfx_surface *s, const struct layout *l)
     } else {
         strlcpy(text, "Kondensar: zip, tar, tar.gz and gzip archives", sizeof text);
     }
-    gfx_draw_text_fit(s, normal(), 12, l->status.y + (STATUS_H - normal()->line_height) / 2,
-                      text, l->status.w - 24, color);
+    kui_stack(ui, KUI_KEY("status"), .width = KUI_GROW, .height = KUI_FIXED(STATUS_H),
+              .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
+        kui_column(ui, .width = KUI_GROW, .height = KUI_GROW)
+            kui_separator(ui);
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .pad = { .left = 12, .right = 12 })
+            kui_text(ui, text, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,
+                     .color = KUI_TOKEN(color), .name = "Status");
+    }
 }
 
-static unsigned button_flags(int i)
-{
-    const struct sheet *sh = &app.sheet;
-    unsigned flags = sh->button_off[i] ? LOOK_OFF : 0;
-    if (hovering(HIT_BUTTON, i))
-        flags |= LOOK_HOT;
-    if (pressing(HIT_BUTTON, i))
-        flags |= LOOK_DOWN;
-    return flags;
-}
+/* ------------------------------------------------------------ sheets -- */
 
-static void draw_field(struct gfx_surface *s, struct gfx_rect r, const struct field *f,
-                       bool focused, const char *placeholder)
-{
-    look_field(s, r, f->text, f->length, f->cursor, f->anchor, placeholder,
-               focused ? LOOK_FOCUS : 0);
-}
-
-static uint32_t line_color(enum summary_kind kind)
+static enum kui_color_token line_color(enum summary_kind kind)
 {
     switch (kind) {
-    case SUM_REFUSED: return LOOK_DANGER;
-    case SUM_SKIPPED: return LOOK_WARNING;
-    case SUM_EXISTS:  return LOOK_TEXT;
-    default:          return LOOK_TEXT_2;
+    case SUM_REFUSED: return KUI_C_DANGER;
+    case SUM_SKIPPED: return KUI_C_WARNING;
+    case SUM_EXISTS:  return KUI_C_TEXT;
+    default:          return KUI_C_TEXT_2;
     }
 }
 
-static void draw_sheet(struct gfx_surface *s)
+static const enum kz_format formats[4] = { KZ_FORMAT_ZIP, KZ_FORMAT_TAR, KZ_FORMAT_TAR_GZ,
+                                           KZ_FORMAT_GZIP };
+static const char *const format_labels[4] = { "zip", "tar", "tar.gz", "gz" };
+
+static void progress_text(char *counts, size_t size, unsigned percent)
+{
+    const struct job_view *v = &app.view;
+    char done[32], total[32];
+    format_size(v->progress.done_bytes, done, sizeof done);
+    format_size(v->progress.total_bytes, total, sizeof total);
+    if (v->cancel)
+        strlcpy(counts, "Cancelling: nothing half-written is left behind...", size);
+    else if (v->progress.total_bytes > 0)
+        snprintf(counts, size, "%u%%  -  %s of %s, %lu of %lu entries", percent, done, total,
+                 (unsigned long)v->progress.done_entries,
+                 (unsigned long)v->progress.total_entries);
+    else
+        snprintf(counts, size, "%s  -  %lu entries, %s", phase_text(v->progress.phase),
+                 (unsigned long)v->progress.done_entries, done);
+}
+
+/* The most lines "Extract?" lists (the summary keeps fewer anyway). */
+#define DRY_LINES_MAX 100000u
+
+/* The part of a sheet between its text and its buttons. body_height
+ * below must stay what this lays out. */
+static void sheet_body(kui_ui *ui)
 {
     struct sheet *sh = &app.sheet;
-    struct sheet_layout L;
-    sheet_layout(s, &L);
-    look_dim(s, gfx_surface_rect(s));
-    look_dialog(s, L.box, sh->title);
-    if (sh->text[0] != '\0') {
-        gfx_set_clip(s, L.text);
-        gfx_draw_text_wrapped(s, normal(), L.text, sh->text, GFX_ALIGN_LEFT, LOOK_TEXT_2);
-        gfx_reset_clip(s);
-    }
     switch (sh->kind) {
     case SHEET_PROMPT:
-        draw_field(s, L.field, &sh->field, true, NULL);
+        kui_row(ui, KUI_KEY("path"), .width = KUI_GROW, .height = KUI_FIXED(LOOK_FIELD_H),
+                .gap = 8) {
+            kui_field(ui, sh->field.text, KUI_KEY("field"), .msg = MSG_FIELD,
+                      .max_length = FILE_PATH_MAX - 1, .width = KUI_GROW,
+                      .height = KUI_FIXED(LOOK_FIELD_H), .name = sh->title);
+            if (sh->purpose == FOR_EXTRACT_TO)
+                kui_button(ui, "Choose...", KUI_KEY("choose"), .msg = MSG_CHOOSE,
+                           .width = KUI_FIXED(button_w(ui, "Choose...")),
+                           .height = KUI_FIXED(LOOK_BUTTON_H), .name = "Choose a folder");
+        }
+        kui_box(ui, .height = KUI_FIXED(18));
         break;
     case SHEET_DRY_RUN:
-        if (L.list.h > 0) {
-            gfx_fill_round_rect(s, L.list, LOOK_RADIUS, LOOK_EDITOR);
-            gfx_set_clip(s, gfx_rect_inset(L.list, 2));
-            for (long i = 0; i < ui_sheet_list_rows(); i++) {
-                long k = sh->scroll + i;
-                if (k >= (long)app.summary.line_count)
-                    break;
-                const struct summary_line *line = &app.summary.lines[k];
-                gfx_draw_text_fit(s, small(), L.list.x + 8, L.list.y + 4 + (int32_t)i * LINE_H,
-                                  line->text, L.list.w - 16, line_color(line->kind));
-            }
-            gfx_reset_clip(s);
+        if (app.summary.line_count > 0) {
+            uint32_t n = app.summary.line_count < DRY_LINES_MAX
+                         ? (uint32_t)app.summary.line_count : DRY_LINES_MAX;
+            int32_t shown = n < 8 ? (int32_t)n : 8;
+            struct kui_range in;
+            kui_list(ui, in, KUI_KEY("lines"), .width = KUI_GROW,
+                     .height = KUI_FIXED(shown * LINE_H + 8), .count = n,
+                     .item_height = LINE_H, .value = (int32_t)sh->line, .msg = MSG_LINES,
+                     .background = KUI_TOKEN(KUI_C_EDITOR), .radius = LOOK_RADIUS,
+                     .pad = { .top = 4, .bottom = 4 }, .name = "What would happen")
+                for (uint32_t i = in.first; i < in.first + in.count && i < n; i++) {
+                    const struct summary_line *line = &app.summary.lines[i];
+                    kui_item(ui, KUI_KEY_N("line", i), .value = (int32_t)i,
+                             .checked = (long)i == sh->line, .pad = { .left = 8, .right = 8 })
+                        kui_text(ui, line->text, .width = KUI_GROW, .height = KUI_GROW,
+                                 .font = KUI_FONT(KUI_F_CAPTION),
+                                 .color = KUI_TOKEN(line_color(line->kind)));
+                }
+            kui_box(ui, .height = KUI_FIXED(16));
+        } else {
+            kui_box(ui, .height = KUI_FIXED(6));
         }
         break;
     case SHEET_PROGRESS: {
         const struct job_view *v = &app.view;
-        gfx_draw_text_fit(s, normal(), L.current.x, L.current.y,
-                          v->current[0] ? v->current : phase_text(v->progress.phase),
-                          L.current.w, LOOK_TEXT);
         unsigned percent = progress_percent(&v->progress);
-        gfx_fill_round_rect(s, L.bar, BAR_H / 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
-        int32_t fill = (int32_t)((int64_t)L.bar.w * percent / 100);
-        if (fill > 0)
-            gfx_fill_round_rect(s, gfx_rect_make(L.bar.x, L.bar.y, fill < BAR_H ? BAR_H : fill,
-                                                 BAR_H), BAR_H / 2, LOOK_ACCENT);
-        char done[32], total[32], counts[160];
-        format_size(v->progress.done_bytes, done, sizeof done);
-        format_size(v->progress.total_bytes, total, sizeof total);
-        if (v->cancel)
-            strlcpy(counts, "Cancelling: nothing half-written is left behind...", sizeof counts);
-        else if (v->progress.total_bytes > 0)
-            snprintf(counts, sizeof counts, "%u%%  -  %s of %s, %lu of %lu entries", percent, done,
-                     total, (unsigned long)v->progress.done_entries,
-                     (unsigned long)v->progress.total_entries);
-        else
-            snprintf(counts, sizeof counts, "%s  -  %lu entries, %s", phase_text(v->progress.phase),
-                     (unsigned long)v->progress.done_entries, done);
-        gfx_draw_text_fit(s, small(), L.counts.x, L.counts.y, counts, L.counts.w, LOOK_TEXT_3);
+        char counts[160];
+        progress_text(counts, sizeof counts, percent);
+        kui_text(ui, v->current[0] ? v->current : phase_text(v->progress.phase),
+                 KUI_KEY("current"), .width = KUI_GROW, .height = KUI_FIXED(20));
+        kui_box(ui, .height = KUI_FIXED(10));
+        kui_progress(ui, KUI_KEY("bar"), .width = KUI_GROW, .height = KUI_FIXED(8),
+                     .value = (int32_t)percent, .min = 0, .max = 100, .name = "Progress");
+        kui_box(ui, .height = KUI_FIXED(10));
+        kui_text(ui, counts, KUI_KEY("counts"), .width = KUI_GROW, .height = KUI_FIXED(18),
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_box(ui, .height = KUI_FIXED(18));
         break;
     }
-    case SHEET_EXISTS: {
-        struct gfx_rect box = gfx_rect_make(L.check.x, L.check.y + 3, 18, 18);
-        gfx_fill_round_rect(s, box, 4, sh->for_all ? LOOK_ACCENT : LOOK_FIELD);
-        gfx_draw_round_rect(s, box, 4, 1, sh->for_all ? LOOK_ACCENT : LOOK_FIELD_BORDER);
-        if (sh->for_all)
-            look_check(s, (float)box.x + 9.0f, (float)box.y + 9.0f, LOOK_TEXT);
-        gfx_draw_text(s, normal(), box.x + 28, L.check.y + (24 - normal()->line_height) / 2,
-                      "Do the same for every file that is already there",
-                      hovering(HIT_CHECK, 0) ? LOOK_TEXT : LOOK_TEXT_2);
+    case SHEET_EXISTS:
+        kui_checkbox(ui, "Do the same for every file that is already there", KUI_KEY("all"),
+                     .checked = sh->for_all, .msg = MSG_FOR_ALL, .height = KUI_FIXED(24));
+        kui_box(ui, .height = KUI_FIXED(16));
         break;
-    }
     case SHEET_CREATE: {
         struct create_form *c = &app.create;
-        gfx_draw_text(s, small(), L.sources.x, L.label_sources, "What goes in", LOOK_TEXT_3);
-        gfx_fill_round_rect(s, L.sources, LOOK_RADIUS, LOOK_EDITOR);
-        gfx_set_clip(s, gfx_rect_inset(L.sources, 2));
-        if (c->count == 0)
-            gfx_draw_text(s, normal(), L.sources.x + 10, L.sources.y + 6,
-                          "Nothing yet: type a file or folder below and press Add.", LOOK_TEXT_3);
-        for (long i = 0; i < ui_sheet_list_rows(); i++) {
-            long k = sh->scroll + i;
-            if (k >= (long)c->count)
-                break;
-            struct gfx_rect row = gfx_rect_make(L.sources.x + 2, L.sources.y + 4 + (int32_t)i *
-                                                LINE_H, L.sources.w - 4, LINE_H);
-            if (k == c->selected)
-                gfx_fill_rect(s, row, LOOK_SELECTION_DIM);
-            else if (hovering(HIT_SOURCE, k) || hovering(HIT_SOURCE_REMOVE, k))
-                gfx_fill_rect(s, row, LOOK_HOVER);
-            gfx_draw_text_fit(s, normal(), row.x + 8, row.y + 1, c->sources[k], row.w - 44,
-                              LOOK_TEXT);
-            gfx_draw_text(s, normal(), row.x + row.w - 20, row.y + 1, "x",
-                          hovering(HIT_SOURCE_REMOVE, k) ? LOOK_DANGER : LOOK_TEXT_3);
+        kui_text(ui, "What goes in", .width = KUI_GROW, .height = KUI_FIXED(18),
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_box(ui, .height = KUI_FIXED(4));
+        if (c->count == 0) {
+            kui_row(ui, KUI_KEY("none"), .width = KUI_GROW, .height = KUI_FIXED(5 * LINE_H + 8),
+                    .background = KUI_TOKEN(KUI_C_EDITOR), .radius = LOOK_RADIUS,
+                    .pad = { .left = 10, .top = 6 }, .align_y = KUI_START)
+                kui_text(ui, "Nothing yet: type a file or folder below and press Add.",
+                         .width = KUI_GROW, .height = KUI_FIXED(LINE_H),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+        } else {
+            struct kui_range in;
+            kui_list(ui, in, KUI_KEY("sources"), .width = KUI_GROW,
+                     .height = KUI_FIXED(5 * LINE_H + 8), .count = (uint32_t)c->count,
+                     .item_height = LINE_H, .value = (int32_t)c->selected, .msg = MSG_SOURCE,
+                     .background = KUI_TOKEN(KUI_C_EDITOR), .radius = LOOK_RADIUS,
+                     .pad = { .top = 4, .bottom = 4 }, .name = "What goes in")
+                for (uint32_t i = in.first; i < in.first + in.count && i < c->count; i++)
+                    kui_item(ui, KUI_KEY_N("source", i), .value = (int32_t)i,
+                             .checked = (long)i == c->selected, .align_y = KUI_CENTER,
+                             .pad = { .left = 8, .right = 4 }, .name = c->sources[i]) {
+                        kui_text(ui, c->sources[i], .width = KUI_GROW, .height = KUI_GROW);
+                        kui_button(ui, "x", KUI_KEY("remove"), .msg = MSG_REMOVE,
+                                   .value = (int32_t)i, .variant = KUI_BUTTON_TOOL,
+                                   .width = KUI_FIXED(24), .height = KUI_FIXED(LINE_H),
+                                   .name = "Take it out");
+                    }
         }
-        gfx_reset_clip(s);
-        draw_field(s, L.add_field, &c->add, c->focus == 1, "A file or folder to add");
-        unsigned flags = (hovering(HIT_ADD_BUTTON, 0) ? LOOK_HOT : 0) |
-                         (pressing(HIT_ADD_BUTTON, 0) ? LOOK_DOWN : 0) |
-                         (c->add.length == 0 ? LOOK_OFF : 0);
-        look_button(s, L.add_button, "Add", LOOK_BUTTON_NORMAL, flags);
-        gfx_draw_text(s, small(), L.path_field.x, L.label_path, "The archive", LOOK_TEXT_3);
-        draw_field(s, L.path_field, &c->path, c->focus == 0, "/home/you/Archive.zip");
-        gfx_draw_text(s, normal(), L.path_field.x, L.label_format + 6, "Format", LOOK_TEXT_2);
-        for (int i = 0; i < 4; i++) {
-            unsigned f = (hovering(HIT_FORMAT, i) ? LOOK_HOT : 0);
-            look_button(s, L.formats[i], format_labels[i],
-                        c->format == formats[i] ? LOOK_BUTTON_PRIMARY : LOOK_BUTTON_NORMAL, f);
+        kui_box(ui, .height = KUI_FIXED(8));
+        kui_row(ui, KUI_KEY("adding"), .width = KUI_GROW, .height = KUI_FIXED(LOOK_FIELD_H),
+                .gap = 8) {
+            kui_field(ui, c->add.text, KUI_KEY("add"), .msg = MSG_ADD_FIELD,
+                      .max_length = FILE_PATH_MAX - 1, .width = KUI_GROW,
+                      .height = KUI_FIXED(LOOK_FIELD_H), .placeholder = "A file or folder to add",
+                      .name = "A file or folder to add");
+            kui_button(ui, "Add", KUI_KEY("addbutton"), .msg = MSG_ADD,
+                       .width = KUI_FIXED(button_w(ui, "Add")), .height = KUI_FIXED(LOOK_BUTTON_H),
+                       .flags = c->add.length == 0 ? KUI_DISABLED : 0);
         }
+        kui_box(ui, .height = KUI_FIXED(14));
+        kui_text(ui, "The archive", .width = KUI_GROW, .height = KUI_FIXED(18),
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_box(ui, .height = KUI_FIXED(4));
+        kui_field(ui, c->path.text, KUI_KEY("archive"), .msg = MSG_FIELD,
+                  .max_length = FILE_PATH_MAX - 1, .width = KUI_GROW,
+                  .height = KUI_FIXED(LOOK_FIELD_H), .placeholder = "/home/you/Archive.zip",
+                  .name = "The archive");
+        kui_box(ui, .height = KUI_FIXED(14));
+        kui_row(ui, KUI_KEY("format"), .width = KUI_GROW, .height = KUI_FIXED(LOOK_BUTTON_H),
+                .gap = 6, .align_y = KUI_CENTER) {
+            kui_text(ui, "Format", .width = KUI_FIXED(64), .height = KUI_GROW,
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+            for (int i = 0; i < 4; i++)
+                kui_button(ui, format_labels[i], .key = kui_key_n("f", (uint64_t)i),
+                           .msg = MSG_FORMAT, .value = i,
+                           .width = KUI_FIXED(button_w(ui, format_labels[i])),
+                           .height = KUI_FIXED(LOOK_BUTTON_H),
+                           .variant = c->format == formats[i] ? KUI_BUTTON_PRIMARY
+                                                               : KUI_BUTTON_NORMAL,
+                           .shortcut = KUI_SHORTCUT(KUI_MOD_ALT, (uint32_t)('1' + i)));
+        }
+        kui_box(ui, .height = KUI_FIXED(12));
         char level[48];
-        bool stores = c->format == KZ_FORMAT_TAR;
-        snprintf(level, sizeof level, stores ? "Level: none (tar)" : "Level: %d%s", c->level,
-                 c->level == 0 ? " (store)" : c->level == 9 ? " (smallest)" : "");
-        gfx_draw_text(s, normal(), L.path_field.x, L.label_level + 4, level, LOOK_TEXT_2);
-        look_slider(s, L.level, (uint32_t)(c->level * 1000 / 9),
-                    (stores ? LOOK_OFF : 0) | (hovering(HIT_LEVEL, 0) ? LOOK_HOT : 0) |
-                    (app.dragging_level ? LOOK_DOWN : 0));
+        level_text(c, level, sizeof level);
+        kui_row(ui, KUI_KEY("level"), .width = KUI_GROW, .height = KUI_FIXED(28),
+                .align_y = KUI_CENTER) {
+            kui_text(ui, level, .width = KUI_FIXED(140), .height = KUI_GROW,
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_slider(ui, KUI_KEY("slider"), .msg = MSG_LEVEL, .value = c->level, .min = 0,
+                       .max = 9, .step = 1, .width = KUI_GROW, .height = KUI_FIXED(28),
+                       .flags = c->format == KZ_FORMAT_TAR ? KUI_DISABLED : 0,
+                       .name = "Compression level");
+        }
+        kui_box(ui, .height = KUI_FIXED(18));
         break;
     }
     default:
+        kui_box(ui, .height = KUI_FIXED(6));
         break;
-    }
-    for (int i = 0; i < sh->button_count; i++) {
-        enum look_button_style style = i == sh->default_button
-            ? (sh->danger ? LOOK_BUTTON_DANGER : LOOK_BUTTON_PRIMARY) : LOOK_BUTTON_NORMAL;
-        look_button(s, L.buttons[i], sh->buttons[i], style, button_flags(i));
     }
 }
 
-void ui_draw(void)
+/* The height of a sheet's middle part (points), as sheet_body lays it. */
+static int32_t body_height(void)
 {
-    if (app.window == NULL || !app.visible)
+    switch (app.sheet.kind) {
+    case SHEET_PROMPT:   return LOOK_FIELD_H + 18;
+    case SHEET_DRY_RUN: {
+        if (app.summary.line_count == 0)
+            return 6;
+        int32_t shown = app.summary.line_count < 8 ? (int32_t)app.summary.line_count : 8;
+        return shown * LINE_H + 8 + 16;
+    }
+    case SHEET_PROGRESS: return 20 + 10 + 8 + 10 + 18 + 18;
+    case SHEET_EXISTS:   return 24 + 16;
+    case SHEET_CREATE:   return 18 + 4 + 5 * LINE_H + 8 + 8 + LOOK_FIELD_H + 14 + 18 + 4 +
+                                LOOK_FIELD_H + 14 + LOOK_BUTTON_H + 12 + 28 + 18;
+    default:             return 6;
+    }
+}
+
+static void sheet(kui_ui *ui, int32_t width, int32_t height)
+{
+    struct sheet *sh = &app.sheet;
+    if (sh->kind == SHEET_NONE)
         return;
-    struct gfx_surface *s = wm_window_surface(app.window);
-    struct layout l;
-    layout_compute(&l, s->width, s->height);
-    gfx_clear(s, LOOK_WINDOW);
-    draw_toolbar(s, &l);
-    draw_header(s, &l);
-    draw_list(s, &l);
-    draw_status(s, &l);
-    if (app.sheet.kind != SHEET_NONE)
-        draw_sheet(s);
-    wm_window_present(app.window, NULL, 0);
+    int32_t w = sh->kind == SHEET_CREATE ? CREATE_W : SHEET_W;
+    if (w > width - 24)
+        w = width - 24;
+    int32_t inner = w - 2 * SHEET_PAD;
+    const struct gfx_font *body = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+    int32_t text_h = 0;
+    if (sh->text[0] != '\0' && inner > 0) {
+        text_h = gfx_text_wrapped_height(body, sh->text, inner);
+        int32_t most = sh->kind == SHEET_DRY_RUN ? 120 : 260;
+        if (text_h > most)
+            text_h = most;
+    }
+    /* The text where the sheets always had it: 18 (pad), the title's line
+     * in look's medium font, 12. The dialog's own title line is the
+     * theme's subtitle font: the difference goes above the content. Then
+     * the text and 14, the body, the buttons and 22 under them. */
+    int32_t old_title = look_font(LOOK_FONT_MEDIUM)->line_height;
+    int32_t kui_title = kui_theme_font(kui_get_theme(ui), KUI_F_SUBTITLE, 100)->line_height;
+    int32_t above = old_title > kui_title ? old_title - kui_title : 0;
+    int32_t h = 18 + old_title + 12 + (text_h > 0 ? text_h + 14 : 0) + body_height() +
+                LOOK_BUTTON_H + SHEET_PAD;
+    if (h > height - 24)
+        h = height - 24;
+    kui_dialog_open(ui, KUI_P(.key = kui_key_n("sheet", sh->generation), .msg = MSG_SHEET,
+                              .width = KUI_FIXED(w), .height = KUI_FIXED(h),
+                              .pad = { .left = SHEET_PAD, .top = 18, .right = SHEET_PAD,
+                                       .bottom = SHEET_PAD }),
+                    sh->title);
+    kui_column(ui, KUI_KEY("content"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = { .top = (uint16_t)above }) {
+        if (text_h > 0) {
+            kui_text(ui, sh->text, KUI_KEY("text"), .width = KUI_GROW,
+                     .height = KUI_FIXED(text_h), .flags = KUI_WRAP,
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_box(ui, .height = KUI_FIXED(14));
+        }
+        sheet_body(ui);
+        kui_box(ui, .height = KUI_GROW);
+        kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(LOOK_BUTTON_H),
+                .gap = 8, .align_x = KUI_END) {
+            for (int i = 0; i < sh->button_count; i++) {
+                int32_t bw = button_w(ui, sh->buttons[i]);
+                if (bw < 88)
+                    bw = 88;
+                uint8_t style = i == sh->default_button
+                    ? (sh->danger ? KUI_BUTTON_DANGER : KUI_BUTTON_PRIMARY) : KUI_BUTTON_NORMAL;
+                kui_button(ui, sh->buttons[i], .key = kui_key_n("button", (uint64_t)i),
+                           .msg = MSG_BUTTON, .value = i, .variant = style,
+                           .width = KUI_FIXED(bw), .height = KUI_FIXED(LOOK_BUTTON_H),
+                           .flags = sh->button_off[i] ? KUI_DISABLED : 0);
+            }
+        }
+    }
+    kui_close(ui);
+}
+
+/* ------------------------------------------------------------ the view -- */
+
+void kz_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    int32_t w, h;
+    kui_frame_points(ui, &w, &h);
+    kui_command(ui, KUI_KEY("quit"), .name = "Quit", .msg = MSG_CLOSE,
+                .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'q'));
+    kui_command(ui, KUI_KEY("close"), .name = "Close the window", .msg = MSG_CLOSE,
+                .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'w'));
+    bool show_date = w >= 640;
+    kui_column(ui, KUI_KEY("kondensar"), .width = KUI_FIXED(w), .height = KUI_FIXED(h),
+               .background = KUI_TOKEN(KUI_C_WINDOW)) {
+        tool_bar(ui);
+        header(ui, show_date);
+        if (app.archive == NULL)
+            empty_list(ui, h - TOOLBAR_H - HEADER_H - STATUS_H);
+        else
+            tree_list(ui, show_date);
+        status_line(ui);
+    }
+    sheet(ui, w, h);
 }

@@ -542,37 +542,47 @@ size_t devices_build(const struct inventory *inv, struct device_row *rows, size_
 
 /* -------------------------------------------------------------- page -- */
 
+/*
+ * The page: a search field (Ctrl+F; the field has the keyboard when the
+ * page opens, so typing searches, as before), the list (a kui list: Up,
+ * Down, Page Up/Down, Home, End) and the selected device's details
+ * beside it, or under it in a narrow window. Ctrl+C copies the selected
+ * device's details as text.
+ */
 #define ROW_H        30
 #define MAX_ROWS     320
-#define SEARCH_H     LOOK_FIELD_H
 
 static struct device_row rows[MAX_ROWS];
 static size_t row_count;
 static uint64_t rows_generation;
 static uint16_t shown[MAX_ROWS];        /* indexes of the rows matching the search */
 static size_t shown_count;
-static char shown_search[48];
+static char shown_search[DEVICE_SEARCH_MAX];
 static uint64_t shown_generation;
-static struct look_scrollbar device_bar;
 
-static char lower(char c)
-{
-    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
-}
-
-/* Case-insensitive "needle in haystack" (ASCII; other bytes as they are). */
-static bool contains(const char *hay, const char *needle)
+bool text_contains(const char *hay, const char *needle)
 {
     if (needle[0] == '\0')
         return true;
     for (; *hay != '\0'; hay++) {
         size_t i = 0;
-        while (needle[i] != '\0' && lower(hay[i]) == lower(needle[i]))
+        while (needle[i] != '\0' && hay[i] != '\0' &&
+               (hay[i] >= 'A' && hay[i] <= 'Z' ? hay[i] - 'A' + 'a' : hay[i]) ==
+               (needle[i] >= 'A' && needle[i] <= 'Z' ? needle[i] - 'A' + 'a' : needle[i]))
             i++;
         if (needle[i] == '\0')
             return true;
     }
     return false;
+}
+
+void devices_forget(void)
+{
+    row_count = 0;
+    rows_generation = 0;
+    shown_count = 0;
+    shown_search[0] = '\0';
+    shown_generation = 0;
 }
 
 static void refresh_rows(void)
@@ -589,43 +599,19 @@ static void refresh_rows(void)
     shown_count = 0;
     for (size_t i = 0; i < row_count; i++) {
         const struct device_row *r = &rows[i];
-        if (contains(r->category, app.search) || contains(r->name, app.search) ||
-            contains(r->detail, app.search) || contains(r->extra, app.search))
+        if (text_contains(r->category, app.search) || text_contains(r->name, app.search) ||
+            text_contains(r->detail, app.search) || text_contains(r->extra, app.search))
             shown[shown_count++] = (uint16_t)i;
     }
-    if (strcmp(shown_search, app.search) != 0) {
-        app.device_scroll = 0;
+    if (strcmp(shown_search, app.search) != 0)
         app.device_selected = shown_count > 0 ? 0 : -1;
-    }
     if (app.device_selected >= (int)shown_count)
         app.device_selected = shown_count > 0 ? (int)shown_count - 1 : -1;
     strlcpy(shown_search, app.search, sizeof shown_search);
     shown_generation = gen;
 }
 
-struct device_layout {
-    struct gfx_rect search, list, details;
-};
-
-static void device_layout(const struct layout *l, struct device_layout *d)
-{
-    struct gfx_rect b = l->body;
-    d->search = gfx_rect_make(b.x + 12, b.y + 4, b.w > 380 ? 340 : b.w - 24, SEARCH_H);
-    int32_t top = b.y + SEARCH_H + 14;
-    int32_t h = b.y + b.h - top;
-    if (h < 0) h = 0;
-    if (b.w >= 760) {
-        int32_t dw = b.w * 38 / 100;
-        d->list = gfx_rect_make(b.x, top, b.w - dw - 12, h);
-        d->details = gfx_rect_make(b.x + b.w - dw, top, dw, h);
-    } else {
-        int32_t dh = h * 40 / 100;
-        d->list = gfx_rect_make(b.x, top, b.w, h - dh - 10);
-        d->details = gfx_rect_make(b.x, top + h - dh, b.w, dh);
-    }
-}
-
-static const char *category_color_name(const char *category, uint32_t *color)
+static uint32_t category_color(const char *category)
 {
     static const struct { const char *name; uint32_t color; } colors[] = {
         { "System", 0x2D7DD2 }, { "Firmware", 0x2D7DD2 }, { "Processor", 0xD2552D },
@@ -636,73 +622,99 @@ static const char *category_color_name(const char *category, uint32_t *color)
     for (size_t i = 0; i < sizeof colors / sizeof colors[0]; i++)
         if (strcmp(colors[i].name, category) == 0) {
             uint32_t c = colors[i].color;
-            *color = gfx_rgba((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, 0x90);
-            return category;
+            return gfx_rgba((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, 0x90);
         }
-    *color = gfx_rgba(0x60, 0x60, 0x60, 0x90);
-    return category;
+    return gfx_rgba(0x60, 0x60, 0x60, 0x90);
 }
 
-static void draw_details(struct gfx_surface *s, struct gfx_rect r)
+static bool unavailable_detail(const char *detail)
 {
-    look_card(s, r);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, gfx_rect_inset(r, 1));
-    if (app.device_selected < 0 || (size_t)app.device_selected >= shown_count) {
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_inset(r, 16), "Select a device to see its details",
-                         GFX_ALIGN_CENTER, LOOK_TEXT_3);
-        s->clip = saved;
-        return;
-    }
-    const struct device_row *d = &rows[shown[app.device_selected]];
-    int32_t x = r.x + 16, y = r.y + 12, w = r.w - 32;
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(x, y, w, 16), d->category, GFX_ALIGN_LEFT,
-                     LOOK_TEXT_3);
-    y += 18;
-    y += gfx_draw_text_wrapped(s, fonts.medium, gfx_rect_make(x, y, w, r.y + r.h - y), d->name,
-                               GFX_ALIGN_LEFT, LOOK_TEXT) + 4;
-    y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, r.y + r.h - y), d->detail,
-                               GFX_ALIGN_LEFT, LOOK_TEXT_2) + 10;
-    look_separator(s, x, y, w);
-    y += 10;
-    int32_t label_w = w * 40 / 100;
-    if (label_w > 150) label_w = 150;
-    const char *p = d->extra;
-    while (*p != '\0' && y < r.y + r.h - 8) {
-        const char *end = strchr(p, '\n');
-        size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
-        char line[256];
-        if (len >= sizeof line) len = sizeof line - 1;
-        memcpy(line, p, len);
-        line[len] = '\0';
-        char *colon = strstr(line, ": ");
-        if (colon != NULL) {
-            *colon = '\0';
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, label_w - 8, 20), line,
-                             GFX_ALIGN_LEFT, LOOK_TEXT_3);
-            int32_t used = gfx_draw_text_wrapped(s, fonts.normal,
-                                                 gfx_rect_make(x + label_w, y + 2, w - label_w,
-                                                               r.y + r.h - y),
-                                                 colon + 2, GFX_ALIGN_LEFT, LOOK_TEXT);
-            y += used > 18 ? used + 4 : 22;
-        } else {
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, w, 20), line, GFX_ALIGN_LEFT,
-                             LOOK_TEXT);
-            y += 22;
-        }
-        p = end != NULL ? end + 1 : p + len;
-    }
-    s->clip = saved;
+    return strncmp(detail, "unavailable", 11) == 0 || strncmp(detail, "needs ACPI", 10) == 0 ||
+           strncmp(detail, "not read yet", 12) == 0;
 }
 
-void devices_draw(struct gfx_surface *s, const struct layout *l)
+static void device_item(kui_ui *ui, size_t i, int32_t list_w)
+{
+    const struct device_row *row = &rows[shown[i]];
+    int32_t detail_w = list_w >= 560 ? list_w * 42 / 100 : 0;
+    char name[200];
+    snprintf(name, sizeof name, "%s: %s, %s", row->category, row->name, row->detail);
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("device", (uint64_t)shown[i]),
+             .checked = (int)i == app.device_selected, .name = name) {
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 8, .right = 6 }, .gap = 8) {
+            view_pill(ui, kui_key("category"), row->category, category_color(row->category),
+                      72);
+            kui_text(ui, row->name, KUI_KEY("name"), .width = KUI_GROW);
+            if (detail_w > 0)
+                kui_text(ui, row->detail, KUI_KEY("detail"), .width = KUI_FIXED(detail_w),
+                         .color = KUI_TOKEN(unavailable_detail(row->detail) ? KUI_C_DISABLED
+                                                                             : KUI_C_TEXT_2));
+        }
+    }
+}
+
+static void details(kui_ui *ui)
+{
+    view_card(ui, KUI_KEY("details"), .width = KUI_GROW,
+             .height = KUI_GROW, .gap = 2, .name = "Details",
+             .pad = { .left = 16, .right = 16, .top = 12, .bottom = 12 }) {
+        if (app.device_selected < 0 || (size_t)app.device_selected >= shown_count) {
+            kui_text(ui, "Select a device to see its details", KUI_KEY("none"),
+                     .width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            return;
+        }
+        const struct device_row *d = &rows[shown[app.device_selected]];
+        kui_scroll(ui, KUI_KEY("scroll"), .width = KUI_GROW, .height = KUI_GROW) {
+            kui_column(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 2) {
+                kui_text(ui, d->category, KUI_KEY("category"), .width = KUI_GROW,
+                         .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+                kui_text(ui, d->name, KUI_KEY("name"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .font = KUI_FONT(KUI_F_SUBTITLE));
+                kui_text(ui, d->detail, KUI_KEY("detail"), .width = KUI_GROW,
+                         .flags = KUI_WRAP, .pad = { .bottom = 8 },
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_separator(ui);
+                kui_box(ui, .height = KUI_FIXED(8));
+                /* "Label: value" lines. */
+                const char *p = d->extra;
+                for (uint32_t k = 0; *p != '\0' && k < 64; k++) {
+                    const char *end = strchr(p, '\n');
+                    size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
+                    char line[256];
+                    if (len >= sizeof line)
+                        len = sizeof line - 1;
+                    memcpy(line, p, len);
+                    line[len] = '\0';
+                    char *colon = strstr(line, ": ");
+                    if (colon != NULL) {
+                        *colon = '\0';
+                        view_kv(ui, kui_key_n("extra", k), 150, line, colon + 2, KUI_C_TEXT);
+                    } else {
+                        kui_text(ui, line, KUI_KEY_N("extra", k), .width = KUI_GROW,
+                                 .flags = KUI_WRAP);
+                    }
+                    p = end != NULL ? end + 1 : p + len;
+                }
+            }
+        }
+    }
+}
+
+kui_id devices_search_id(void)
+{
+    static const char *const path[] = { "sm", "body", "content", "page", "devices", "tools",
+                                        "search" };
+    return view_id(path, 7);
+}
+
+void devices_view(kui_ui *ui)
 {
     refresh_rows();
-    struct device_layout d;
-    device_layout(l, &d);
-    look_field(s, d.search, app.search, strlen(app.search), strlen(app.search),
-               strlen(app.search), "Search devices (type)", app.search_focused ? LOOK_FOCUS : 0);
-    icon_search(s, d.search.x + d.search.w - 24, d.search.y + 7, 16, LOOK_TEXT_3);
+    int32_t w = view_page_width();
+    bool beside = w >= 760;
+    int32_t list_w = beside ? w - w * 38 / 100 - 12 : w;
     char count[96];
     if (app.inv == NULL)
         snprintf(count, sizeof count, "Reading the inventory...");
@@ -711,219 +723,98 @@ void devices_draw(struct gfx_surface *s, const struct layout *l)
                  row_count);
     else
         snprintf(count, sizeof count, "%zu devices \xC2\xB7 F5 reads again", row_count);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.search.x + d.search.w + 16, d.search.y,
-                                                    l->body.x + l->body.w - d.search.x -
-                                                    d.search.w - 28, d.search.h),
-                     count, GFX_ALIGN_RIGHT, LOOK_TEXT_3);
-
-    /* The list. */
-    struct gfx_rect list = d.list;
-    look_card(s, list);
-    int64_t total = (int64_t)shown_count * ROW_H;
-    struct gfx_rect inner = gfx_rect_make(list.x + 1, list.y + 4, list.w - 2 - LOOK_SCROLLBAR_SIZE,
-                                          list.h - 8);
-    scroll_by(&app.device_scroll, 0, total, inner.h);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, inner);
-    int32_t cat_w = 84, detail_w = inner.w >= 560 ? inner.w * 42 / 100 : 0;
-    size_t first = (size_t)(app.device_scroll / ROW_H);
-    for (size_t i = first; i < shown_count; i++) {
-        int32_t y = inner.y + (int32_t)((int64_t)i * ROW_H - app.device_scroll);
-        if (y >= inner.y + inner.h)
-            break;
-        const struct device_row *row = &rows[shown[i]];
-        struct gfx_rect rr = gfx_rect_make(inner.x + 4, y, inner.w - 8, ROW_H - 2);
-        if ((int)i == app.device_selected)
-            gfx_fill_round_rect(s, rr, 5, COLOR_SELECTED);
-        else if ((int)i == app.device_hover)
-            gfx_fill_round_rect(s, rr, 5, LOOK_HOVER);
-        uint32_t pill;
-        category_color_name(row->category, &pill);
-        struct gfx_rect pr = gfx_rect_make(rr.x + 8, y + 6, cat_w - 12, ROW_H - 14);
-        gfx_fill_round_rect(s, pr, 8, pill);
-        gfx_draw_text_in(s, fonts.small, pr, row->category, GFX_ALIGN_CENTER, LOOK_TEXT);
-        int32_t nx = rr.x + cat_w + 4;
-        int32_t nw = rr.w - cat_w - 8 - (detail_w > 0 ? detail_w + 8 : 0);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(nx, y, nw, ROW_H - 2), row->name,
-                         GFX_ALIGN_LEFT, LOOK_TEXT);
-        if (detail_w > 0)
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(rr.x + rr.w - detail_w - 6, y,
-                                                            detail_w, ROW_H - 2),
-                             row->detail, GFX_ALIGN_LEFT,
-                             strncmp(row->detail, "unavailable", 11) == 0 ||
-                             strncmp(row->detail, "needs ACPI", 10) == 0 ||
-                             strncmp(row->detail, "not read yet", 12) == 0 ? COLOR_NONE
-                             : LOOK_TEXT_2);
-    }
-    if (shown_count == 0)
-        gfx_draw_text_in(s, fonts.normal, inner, app.inv == NULL ? "Reading the inventory..."
-                                                  : "No device matches the search",
-                         GFX_ALIGN_CENTER, LOOK_TEXT_3);
-    s->clip = saved;
-    device_bar.rect = gfx_rect_make(list.x + list.w - LOOK_SCROLLBAR_SIZE - 2, inner.y,
-                                    LOOK_SCROLLBAR_SIZE, inner.h);
-    device_bar.vertical = true;
-    device_bar.total = total;
-    device_bar.visible = inner.h;
-    device_bar.position = app.device_scroll;
-    look_scrollbar_draw(s, &device_bar);
-
-    draw_details(s, d.details);
-}
-
-static struct gfx_rect list_inner(const struct device_layout *d)
-{
-    return gfx_rect_make(d->list.x + 1, d->list.y + 4, d->list.w - 2 - LOOK_SCROLLBAR_SIZE,
-                         d->list.h - 8);
-}
-
-static void ensure_visible(const struct layout *l)
-{
-    struct device_layout d;
-    device_layout(l, &d);
-    struct gfx_rect inner = list_inner(&d);
-    if (app.device_selected < 0)
-        return;
-    int64_t top = (int64_t)app.device_selected * ROW_H;
-    if (top < app.device_scroll)
-        app.device_scroll = top;
-    else if (top + ROW_H > app.device_scroll + inner.h)
-        app.device_scroll = top + ROW_H - inner.h;
-    if (app.device_scroll < 0)
-        app.device_scroll = 0;
-}
-
-bool devices_pointer(const struct layout *l, const struct input_event *e)
-{
-    refresh_rows();
-    struct device_layout d;
-    device_layout(l, &d);
-    struct gfx_rect inner = list_inner(&d);
-    int64_t total = (int64_t)shown_count * ROW_H;
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    bool changed = false;
-    if (app.dragging) {
-        if (released) {
-            app.dragging = false;
-            device_bar.pressed = false;
-            return true;
+    kui_column(ui, KUI_KEY("devices"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10) {
+        kui_row(ui, KUI_KEY("tools"), .width = KUI_GROW, .height = KUI_FIXED(36),
+                .align_y = KUI_CENTER, .gap = 16, .pad = { .top = 4 }) {
+            kui_field(ui, app.search, KUI_KEY("search"), .variant = KUI_FIELD_SEARCH,
+                      .width = KUI_FIXED(w > 380 ? 340 : w - 24), .height = KUI_FIXED(32),
+                      .msg = MSG_DEVICE_SEARCH, .max_length = DEVICE_SEARCH_MAX - 1,
+                      .name = "Search the devices", .placeholder = "Search devices (type)");
+            kui_text(ui, count, KUI_KEY("count"), .width = KUI_GROW, .text_align = KUI_END,
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
         }
-        int64_t pos = look_scrollbar_position_at(&device_bar, e->y - app.drag_offset);
-        return scroll_by(&app.device_scroll, pos - app.device_scroll, total, inner.h);
-    }
-    if (e->wheel != 0 && (gfx_rect_contains(d.list, e->x, e->y))) {
-        changed |= scroll_by(&app.device_scroll, -(int64_t)e->wheel * ROW_H * 3, total, inner.h);
-        if (!gfx_rect_contains(d.details, e->x, e->y))
-            return changed;
-    }
-    enum look_scroll_part part = look_scrollbar_hit(&device_bar, e->x, e->y);
-    if (part != device_bar.hot) {
-        device_bar.hot = part;
-        changed = true;
-    }
-    if (pressed && part != LOOK_SCROLL_NONE) {
-        if (part == LOOK_SCROLL_THUMB) {
-            app.dragging = true;
-            device_bar.pressed = true;
-            app.drag_offset = e->y - look_scrollbar_thumb(&device_bar).y;
+        if (beside) {
+            kui_row(ui, KUI_KEY("two"), .width = KUI_GROW, .height = KUI_GROW, .gap = 12) {
+                view_card(ui, KUI_KEY("list"), .width = KUI_FIXED(list_w), .height = KUI_GROW,
+                         .pad = KUI_EDGES(4)) {
+                    if (shown_count == 0) {
+                        view_note(ui, app.inv == NULL ? "Reading the inventory..."
+                                                      : "No device matches the search");
+                    } else {
+                        struct kui_range in;
+                        kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW,
+                                 .height = KUI_GROW, .count = (uint32_t)shown_count,
+                                 .item_height = ROW_H, .value = app.device_selected,
+                                 .msg = MSG_DEVICE_ROWS, .name = "Devices") {
+                            for (uint32_t i = in.first; i < in.first + in.count &&
+                                                        i < shown_count; i++)
+                                device_item(ui, i, list_w);
+                        }
+                    }
+                }
+                details(ui);
+            }
         } else {
-            changed |= scroll_by(&app.device_scroll,
-                                 part == LOOK_SCROLL_PAGE_BACK ? -inner.h : inner.h, total, inner.h);
-        }
-        return true;
-    }
-    int hover = -1;
-    if (gfx_rect_contains(inner, e->x, e->y)) {
-        int64_t at = (int64_t)(e->y - inner.y) + app.device_scroll;
-        if (at >= 0 && at / ROW_H < (int64_t)shown_count)
-            hover = (int)(at / ROW_H);
-    }
-    if (hover != app.device_hover) {
-        app.device_hover = hover;
-        changed = true;
-    }
-    if (pressed) {
-        bool focus = gfx_rect_contains(d.search, e->x, e->y) || hover >= 0;
-        if (focus != app.search_focused) {
-            app.search_focused = true;      /* typing always searches here */
-            changed = true;
-        }
-        if (hover >= 0 && hover != app.device_selected) {
-            app.device_selected = hover;
-            changed = true;
+            kui_column(ui, KUI_KEY("one"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10) {
+                view_card(ui, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_GROW,
+                         .pad = KUI_EDGES(4)) {
+                    if (shown_count == 0) {
+                        view_note(ui, app.inv == NULL ? "Reading the inventory..."
+                                                      : "No device matches the search");
+                    } else {
+                        struct kui_range in;
+                        kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW,
+                                 .height = KUI_GROW, .count = (uint32_t)shown_count,
+                                 .item_height = ROW_H, .value = app.device_selected,
+                                 .msg = MSG_DEVICE_ROWS, .name = "Devices") {
+                            for (uint32_t i = in.first; i < in.first + in.count &&
+                                                        i < shown_count; i++)
+                                device_item(ui, i, list_w);
+                        }
+                    }
+                }
+                kui_column(ui, KUI_KEY("below"), .width = KUI_GROW,
+                           .height = KUI_FIXED(view_page_height() * 40 / 100))
+                    details(ui);
+            }
         }
     }
-    return changed;
 }
 
-bool devices_key(const struct layout *l, const struct input_event *e)
+bool devices_update(const struct kui_msg *m)
 {
-    refresh_rows();
-    bool ctrl = (e->modifiers & (MOD_CTRL | MOD_ALT)) != 0;
-    size_t len = strlen(app.search);
-    struct device_layout d;
-    device_layout(l, &d);
-    int32_t page = list_inner(&d).h / ROW_H - 1;
-    if (page < 1) page = 1;
-    int sel = app.device_selected;
-    int last = (int)shown_count - 1;
-    switch (e->key) {
-    case KEY_BACKSPACE:
-        if (len == 0)
-            return false;
-        /* Remove one whole UTF-8 character. */
-        while (len > 0 && ((unsigned char)app.search[len - 1] & 0xC0) == 0x80)
-            len--;
-        if (len > 0)
-            len--;
-        app.search[len] = '\0';
-        refresh_rows();
+    switch (m->msg) {
+    case MSG_DEVICE_SEARCH: {
+        /* Printable ASCII: what the inventory's words are made of. */
+        size_t n = 0;
+        for (size_t i = 0; m->text != NULL && i < m->text_len && n + 1 < sizeof app.search; i++)
+            if ((unsigned char)m->text[i] >= 0x20 && (unsigned char)m->text[i] < 0x7F)
+                app.search[n++] = m->text[i];
+        app.search[n] = '\0';
         return true;
-    case KEY_ESCAPE:
-        if (len == 0)
-            return false;
-        app.search[0] = '\0';
+    }
+    case MSG_DEVICE_ROWS:
         refresh_rows();
+        if (m->value >= 0 && (size_t)m->value < shown_count)
+            app.device_selected = (int)m->value;
         return true;
-    case KEY_DOWN:      sel = sel < 0 ? 0 : sel + 1; break;
-    case KEY_UP:        sel = sel <= 0 ? 0 : sel - 1; break;
-    case KEY_PAGE_DOWN: sel = sel < 0 ? 0 : sel + page; break;
-    case KEY_PAGE_UP:   sel = sel - page; break;
-    case KEY_HOME:      sel = 0; break;
-    case KEY_END:       sel = last; break;
     default:
-        if (!ctrl && e->codepoint >= 0x20 && e->codepoint != 0x7F) {
-            char utf8[4];
-            size_t n;
-            uint32_t c = e->codepoint;
-            if (c < 0x80) { utf8[0] = (char)c; n = 1; }
-            else if (c < 0x800) { utf8[0] = (char)(0xC0 | (c >> 6));
-                                  utf8[1] = (char)(0x80 | (c & 0x3F)); n = 2; }
-            else if (c < 0x10000) { utf8[0] = (char)(0xE0 | (c >> 12));
-                                    utf8[1] = (char)(0x80 | ((c >> 6) & 0x3F));
-                                    utf8[2] = (char)(0x80 | (c & 0x3F)); n = 3; }
-            else { utf8[0] = (char)(0xF0 | (c >> 18));
-                   utf8[1] = (char)(0x80 | ((c >> 12) & 0x3F));
-                   utf8[2] = (char)(0x80 | ((c >> 6) & 0x3F));
-                   utf8[3] = (char)(0x80 | (c & 0x3F)); n = 4; }
-            if (len + n >= sizeof app.search)
-                return false;
-            memcpy(app.search + len, utf8, n);
-            app.search[len + n] = '\0';
-            app.search_focused = true;
-            refresh_rows();
-            return true;
-        }
         return false;
     }
-    if (last < 0)
-        return false;
-    if (sel > last) sel = last;
-    if (sel < 0) sel = 0;
-    if (sel == app.device_selected)
-        return false;
-    app.device_selected = sel;
-    ensure_visible(l);
-    return true;
+}
+
+void devices_copy(void)
+{
+    refresh_rows();
+    if (app.device_selected < 0 || (size_t)app.device_selected >= shown_count) {
+        app_message(true, "Select a device to copy its details.");
+        return;
+    }
+    const struct device_row *d = &rows[shown[app.device_selected]];
+    char text[sizeof d->category + sizeof d->name + sizeof d->detail + sizeof d->extra + 16];
+    int n = snprintf(text, sizeof text, "%s: %s\n%s\n%s%s", d->category, d->name, d->detail,
+                     d->extra, d->extra[0] != '\0' ? "\n" : "");
+    if (n < 0)
+        return;
+    app_copy_text(d->name, text, (size_t)n < sizeof text ? (size_t)n : sizeof text - 1);
 }

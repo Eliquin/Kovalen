@@ -136,7 +136,7 @@ void notify(const char *title, const char *body, const char *icon)
     copy_clean(n->body, body, sizeof n->body);
     copy_clean(n->icon, icon, sizeof n->icon);
     int64_t seconds = 0;
-    unix_time(&seconds);
+    desktop_unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
     snprintf(n->when, sizeof n->when, "%02u:%02u", dt.hour, dt.minute);
@@ -249,7 +249,7 @@ static void center_draw(struct gfx_surface *s)
     if (nt.clear_hover)
         draw_flat_hover(s, c, 6, false);
     gfx_draw_text_in(s, desktop.font, c, "Clear all", GFX_ALIGN_CENTER, FLAT_ACCENT);
-    gfx_draw_hline(s, p.x + 12, p.y + HEADER_H - 4, p.w - 24, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+    gfx_draw_hline(s, p.x + 12, p.y + HEADER_H - 4, p.w - 24, look.separator);
     int fit = rows_fit();
     for (int i = 0; i < nt.count && i < fit; i++) {
         struct gfx_rect r = row_rect(i);
@@ -320,13 +320,14 @@ void notify_center_toggle(struct gfx_rect anchor)
         x = desktop.width - 4 - CENTER_W;
     if (x < 4)
         x = 4;
-    int32_t y = desktop.layout == LAYOUT_CLASSIC ? desktop.work.y + desktop.work.h - 4 - h
-                                                 : desktop.work.y + 4;
+    struct gfx_rect place = desktop.layout == LAYOUT_CLASSIC
+        ? gfx_rect_make(x, desktop.work.y + desktop.work.h - 4 - h, CENTER_W, h)
+        : panel_flyout(anchor, x, CENTER_W, h);
     nt.hover = -1;
     nt.clear_hover = false;
     struct popup p = {
         .kind = POPUP_NOTIFY,
-        .rect = gfx_rect_make(x, y, CENTER_W, h),
+        .rect = place,
         .draw = center_draw,
         .pointer = center_pointer,
         .key = center_key,

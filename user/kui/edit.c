@@ -158,6 +158,60 @@ static void format_value(const struct kui_node *n, char *out, size_t size, int32
     snprintf(out, size, "%d", (int)value);
 }
 
+/* Choose from `anchor` to `caret` of e's text (either way round), kept
+ * to it and to whole characters: a range grows to the letters it
+ * touches; a bare caret inside a letter goes back to its start. */
+void kui__edit_choose(struct kui_edit *e, uint32_t anchor, uint32_t caret)
+{
+    if (anchor > e->len)
+        anchor = e->len;
+    if (caret > e->len)
+        caret = e->len;
+    bool bare = anchor == caret;
+    uint32_t *low = anchor <= caret ? &anchor : &caret;
+    uint32_t *high = anchor <= caret ? &caret : &anchor;
+    while (*low > 0 && *low < e->len && ((uint8_t)e->text[*low] & 0xC0) == 0x80)
+        (*low)--;
+    if (bare) {
+        *high = *low;
+    } else {
+        while (*high < e->len && ((uint8_t)e->text[*high] & 0xC0) == 0x80)
+            (*high)++;
+    }
+    e->anchor = anchor;
+    e->caret = caret;
+    e->goal_x = -1;
+}
+
+/* 1.1 (TK7): the program puts a text control's selection (kui.h): now
+ * if it is drawn and its text is in, else at the next kui_end. */
+int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret)
+{
+    if (ui == NULL || id == 0)
+        return -EINVAL;
+    uint32_t a = anchor > UINT32_MAX ? UINT32_MAX : (uint32_t)anchor;
+    uint32_t k = caret > UINT32_MAX ? UINT32_MAX : (uint32_t)caret;
+    int32_t i = ui->building ? KUI_NONE : kui__node_of(ui, id);
+    if (i != KUI_NONE && !kui__is_text(ui->nodes[i].kind))
+        return -ENOSYS;
+    if (i != KUI_NONE && ui->ended) {
+        struct kui_edit *e = kui__edit_of(ui, i);
+        if (e == NULL)
+            return -ENOMEM;
+        if (e->text != NULL && e->pending == 0 && !e->dirty) {
+            kui__edit_choose(e, a, k);
+            kui__edit_scroll(ui);
+            kui__changed(ui);               /* the box shows it now */
+            return 0;
+        }
+    }
+    /* not drawn yet (or its text not in): at the next kui_end */
+    ui->select_id = id;
+    ui->select_from = a;
+    ui->select_to = k;
+    return 0;
+}
+
 /* After a frame is described: take the program's text where it has the
  * last word (no edit message of ours still unread, nothing half-typed). */
 void kui__edit_sync(struct kui_ui *ui)
@@ -180,14 +234,22 @@ void kui__edit_sync(struct kui_ui *ui)
             text = spin;
             length = strlen(spin);
         }
-        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0)
+        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0) {
+            if (n->id == ui->select_id)
+                kui__edit_choose(e, ui->select_from, ui->select_to);
+            if (n->id == ui->select_id)
+                ui->select_id = 0;
             continue;
+        }
         uint32_t caret = e->caret, anchor = e->anchor;
         if (!set_text(e, text, length, max_of(n))) {
             kui__fail(ui, -ENOMEM);
             continue;
         }
-        if (n->id == ui->focus) {           /* keep the caret where it was */
+        if (n->id == ui->select_id) {       /* 1.1: kui_text_select's choice */
+            kui__edit_choose(e, ui->select_from, ui->select_to);
+            ui->select_id = 0;
+        } else if (n->id == ui->focus) {    /* keep the caret where it was */
             e->caret = caret < e->len ? caret : e->len;
             e->anchor = anchor < e->len ? anchor : e->len;
             while (e->caret > 0 && ((uint8_t)e->text[e->caret] & 0xC0) == 0x80)
@@ -196,6 +258,7 @@ void kui__edit_sync(struct kui_ui *ui)
                 e->anchor--;
         }
     }
+    ui->select_id = 0;                  /* (not in this frame: nothing chosen) */
 }
 
 /* A message taken by the program: one fewer edit on its way. */
@@ -342,6 +405,7 @@ static void post_text(struct kui_ui *ui, int32_t c, struct kui_edit *e, int64_t 
         .size = sizeof m, .msg = n->p.msg, .element = n->id, .source = source,
         .agent = source == KUI_SOURCE_AGENT ? agent : 0, .value = value,
         .text = e->text, .text_len = e->len,
+        .modifiers = source == KUI_SOURCE_PERSON ? ui->key_mods : 0,
     };
     if (kui__post(ui, &m))
         e->pending++;
@@ -734,7 +798,9 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev)
         return true;
     case 'c':
     case 'x':
-        if (!ctrl)
+        /* 1.1: with Shift, or with nothing chosen to copy, it is the
+         * program's (Search copies the chosen file's path) */
+        if (!ctrl || (ev->modifiers & KUI_MOD_SHIFT) || sel_lo(e) == sel_hi(e))
             return false;
         copy_out(ui, e);
         if (ev->key == 'x' && !e->secret)
@@ -816,8 +882,9 @@ void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool 
 
 /* ------------------------------------------------------- an agent types -- */
 
-int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
-                 uint32_t agent)
+/* kui_act_text's work, after the agent rules (core.c). */
+int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
+                  uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT || (text == NULL && length > 0))
         return -EINVAL;
@@ -915,28 +982,50 @@ void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t par
         int32_t y = top + line * lh;
         if (y < box->r.y + box->r.h && y + lh > box->r.y) {
             int32_t x0 = box->r.x - e->scroll_x;
+            struct gfx_rect chosen = { 0, 0, 0, 0 };
             if (lo != hi && hi >= start && lo <= end) {
                 uint32_t a = lo > start ? lo : start, b = hi < end ? hi : end;
                 int32_t xa = x0 + x_of(ui, f, c, e, a), xb = x0 + x_of(ui, f, c, e, b);
                 if (b == end && hi > end)
                     xb += kui__px(ui, 4);   /* the line's end is selected */
-                if (xb > xa)
-                    gfx_fill_rect(s, gfx_rect_make(xa, y, xb - xa, lh), sel);
+                if (xb > xa) {
+                    chosen = gfx_rect_make(xa, y, xb - xa, lh);
+                    gfx_fill_rect(s, chosen, sel);
+                }
             }
-            if (dots) {
-                int32_t r = kui__px(ui, 3), k = 0;
-                for (uint32_t i = start; i < end; i++)
-                    if (((uint8_t)e->text[i] & 0xC0) != 0x80) {
-                        gfx_fill_circle(s, (float)(x0 + k * dot + dot / 2),
-                                        (float)(y + lh / 2), (float)r, v->color);
-                        k++;
-                    }
-            } else if (end > start) {
-                gfx_draw_text_n(s, f, x0, y, e->text + start, end - start, v->color);
+            /* 1.5: under high contrast the selected text is drawn again in
+             * an ink that contrasts with the selection (black on the cyan),
+             * clipped to it */
+            int passes = kui__forced(ui) && !gfx_rect_empty(chosen) ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++) {
+                uint32_t ink = v->color;
+                if (pass == 1) {
+                    ink = kui__ink_on(ui, v->color, sel, 70);
+                    gfx_set_clip(s, gfx_rect_intersect(gfx_rect_intersect(saved, box->r), chosen));
+                }
+                if (dots) {
+                    int32_t r = kui__px(ui, 3), k = 0;
+                    for (uint32_t i = start; i < end; i++)
+                        if (((uint8_t)e->text[i] & 0xC0) != 0x80) {
+                            gfx_fill_circle(s, (float)(x0 + k * dot + dot / 2),
+                                            (float)(y + lh / 2), (float)r, ink);
+                            k++;
+                        }
+                } else if (end > start) {
+                    gfx_draw_text_n(s, f, x0, y, e->text + start, end - start, ink);
+                }
+                if (pass == 1)
+                    gfx_set_clip(s, gfx_rect_intersect(saved, box->r));
             }
             if (focused && !ui->caret_off && e->caret >= start && e->caret <= end) {
                 int32_t cx = x0 + x_of(ui, f, c, e, e->caret);
-                gfx_draw_vline(s, cx, y + 1, lh - 2, ui->theme.color[KUI_C_TEXT]);
+                /* 1.5: on the selection under high contrast the caret takes
+                 * the ink that contrasts with it (black on the cyan, not
+                 * white at 1.3:1); a mark, so 3:1 */
+                uint32_t caret = ui->theme.color[KUI_C_TEXT];
+                if (kui__forced(ui) && cx >= chosen.x && cx < chosen.x + chosen.w)
+                    caret = kui__ink_on(ui, caret, sel, 30);
+                gfx_draw_vline(s, cx, y + 1, lh - 2, caret);
             }
         }
         if (!lines || end >= e->len)

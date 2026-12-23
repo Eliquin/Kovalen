@@ -247,7 +247,20 @@ int main(void)
 was before that message, and Ctrl+Z / Ctrl+Y move through the steps
 (typing in one text box is one step; each step says who acted, so an
 agent's work can be shown and taken back). Timers (`kui_timer_start`)
-and `kui_post` (from any thread) arrive as messages like any other. The
+and `kui_post` (from any thread) arrive as messages like any other; a
+tick takes at most 64 posts, so a busy thread can't keep input and timers
+waiting (K524). **Tasks (TK8a).** Work that would hold the UI thread -
+reading a folder, loading a picture, asking the network - goes to
+`kui_task_start(app, msg, work, data)`: `work(data, task)` runs on a
+worker thread (512 KiB of stack), touches only its own `data` (and may
+call `kui_post`, for progress), and what it returns comes to update as
+`msg` with `.what` `KUI_WHAT_TASK`, `.value` the result (or a negative
+error) and `.last` the task's id. `kui_task_cancel` asks it to stop (the
+work polls `kui_task_cancelled` and returns `-ECANCELED`); the message
+still comes, which is when the program may free `data`. Up to 16 at once;
+quitting cancels every task and waits for its worker, and no message comes
+after that. Lua apps have no tasks yet: a Lua state is one thread's, so a
+script's work would need a state of its own (a later step). The
 same app runs without a screen through `kui_app_create`, `kui_app_frame`,
 `kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s
 and the host tests run it.
@@ -455,7 +468,7 @@ text, for screen readers, tests and AI agents alike (docs/AI.md 3.1:
 honest machine-readable state):
 
 ```
-kui-meaning 1 elements=6 width=400 height=300 scale=100
+kui-meaning 1 elements=6 width=400 height=300 scale=100 agents=on
 group id=8c2c15e5a20f3ef7 at=0,0,400,300
   text id=1c02... name="Clicks: 3" at=16,16,80,24
   button id=77d1... name="Add one" state=focused actions=press,focus at=16,48,90,30
@@ -469,6 +482,52 @@ a line. What a line offers can be done with `kui_act(ui, id, action,
 source, agent)`: a disabled element refuses (-EPERM), and the message it
 sends says who acted, so an agent's click is never mistaken for the
 person's.
+
+**Agents in a window (TK8a).** The person keeps the hand (docs/AI.md
+3.1), and kui enforces it in the window itself, before any app code
+runs:
+
+- Each window has an agent switch (`kui_set_agents`): on (the
+  default), **paused** (every agent action refused with `-EAGAIN`, to
+  try later) or **off** (`-EACCES`). The program and the desktop set
+  it; no `kui_act*` call can.
+- `KUI_PERSON_ONLY` (`person-only="true"` in a layout file) on an
+  element or a container keeps agents off it and everything in it
+  (`-EACCES`): a delete, a payment, a setting that widens what agents
+  may do. A password box is the person's always.
+- (1.1, from the Files review, 23 December 2026) An agent reaches only
+  what the person could reach now (`-EACCES`, "the element is behind an
+  open dialog or menu"): nothing behind an open dialog, nothing in the
+  window behind an open menu, drop-down or flyout - only the pop-ups on
+  top, as the pointer and keys reach them. Before, an agent could queue
+  work behind a question (a paste) and have it run once the question
+  closed, wherever the window was by then.
+- `kui_refusal(ui)` gives the rule that refused the last `kui_act*` in
+  words ("agents are paused in this window", "the element is for the
+  person only", "the element is disabled", ...), so an agent can tell
+  the person why instead of guessing.
+- `kui_set_agent_watch` is told of every agent action, done or refused
+  (the agent, the element, what it did, the result, the words; the
+  length of a text typed, never the text): for the window's "an agent
+  is acting" mark, the person's view of what agents did, and the action
+  records.
+- The meaning tree says it: `agents=on|paused|off` on its first line,
+  `for=person` on each element agents can't act on.
+- A task started while update handles an agent's message comes back as
+  the agent's (`.source`, `.agent`), so its undo step says who.
+
+What comes with the AI layer, on top of this: the way an agent outside
+the program reaches a window (through the desktop, its identity checked
+by the kernel - docs/AGENTS.md), the desktop's pause and stop control,
+and the watcher wired to the action records.
+
+**The sample apps (TK8b).** `apps/contacts` (Contacts) is the whole
+pattern in one real app, and `apps/c-template` the smallest one to copy;
+both are built with the app SDK alone (docs/APPS-SDK.md "Apps in C on
+Kovalen UI"). Contacts uses tasks for its file (read once, saved one
+save at a time), a dialog, a list drawn only where it is seen, the
+keyboard, and `KUI_PERSON_ONLY` on every way to delete; its self-test
+runs the same on the build machine and on Kovalen, pictures included.
 
 **Animation:** small and optional (state changes may fade or slide by
 theme durations); never needed for correctness; off with "reduce
@@ -629,6 +688,51 @@ the number of each enum's words). The C header stays written by hand;
 the tests hold it to the catalogue. The Lua and C# bindings (TK6, TK10)
 will be generated from it.
 
+**Added for the designer (TK8a).** `kui_catalog_hints` gives each
+property its section in a property panel (identity, content, value,
+behaviour, layout, look, people and agents, template parts), the editor
+that fits it (a number, a toggle, a length, a colour or token, a choice,
+the program's message names, the templates, the classes, another
+element ...), and three flags: **state** (the person changes it while the
+app runs - checked, open, value, a text box's text: its message carries
+the new value, the program keeps it), **derived** (left out, kui works it
+out, and says from what: a name from the label, a look from the template)
+and **data** (the program's at run time - a list's count, a share's size:
+a designer previews a sample). Nothing a file gives is read-only; what
+kui alone decides (rectangles, states, the focus) is not a property, and
+an inspector reads it from `kui_meaning` and `kui_rect_of`.
+`kui_catalog_messages` lists every message each element sends - its
+`KUI_WHAT_`, what makes it happen, and what `.value`, `.text`, `.last`
+and `.x`/`.y` carry - and KUI_CATALOG.md shows them. The host tests check
+the lists against each other and press every input element a file can
+hold alone, checking that what it sends is listed (it found four old
+one-line descriptions that were wrong: a tab and a nav send 1, a menu
+title 1 or 0, a header the direction).
+
+**As built (TK8c): the preview and the inspector.**
+`kui_layout_preview` draws a layout file headless, in a theme, at a
+scale, into a surface of any size, **without running the app's code**:
+there is no app - bound values come from the designer's samples (or stay
+the file's own, and their names are reported as missing), messages go
+nowhere, and every `<slot>` is drawn as a placeholder reading
+"slot NAME". The file is installed into the preview's own ui, so one
+file can be previewed any number of times. The host tests check that the
+counter's file previewed with the C counter's values draws exactly the C
+counter's pixels, and the layout fuzzer previews every file it takes.
+`build/host/kui-preview FILE.xml OUT.bmp [--light] [--scale N]
+[--size WxH] [--set NAME=VALUE]...` (`make kui-preview`) is the
+designer's preview on the build machine until the IDE has its own.
+
+`kui_inspect(ui, id)` gives one element of the last frame as versioned
+text ("kui-inspect 1": the element, its id, rectangle, focus, classes,
+then each property the catalogue gives it, written as a layout file
+writes it, and its message number). It is **off** unless
+`kui_set_inspect` turns it on - the program's switch, which no
+`kui_act*` call can reach - and a password box's text is "(hidden)".
+Not yet: the person's own switch for installed apps and the way for an
+IDE to read another program's window (through the desktop, like the
+agent transport): K530.
+
 Layout files are XML, as the owner chose (XAML's way; the other options
 were a block format and an indented one):
 
@@ -669,6 +773,351 @@ the pixels of its C view (checked at 100% and 150%), and `kuicounter
 --layout` runs it in a window. A parser of our own instead of expat:
 xml.c says why.
 
+## 6d. The remaining apps, on paper (TK8a)
+
+Before API 1.0 is frozen, every app not yet on kui was checked against
+it on paper (22 December 2026): what it draws today (its `look_*` calls)
+and what it asks of the window system (its `wm_*` calls), against what
+kui has. Freezing means only additions afterwards, so the question that
+matters before the freeze is whether any app needs an *existing* call
+changed. **None does**: every gap below is an addition (new calls, or new
+fields at the end of a struct that has a `size`).
+
+**The controls are all there.** Between them the apps draw buttons,
+switches, check boxes, sliders, text fields, tabs, nav items, cards,
+menus and menu bars, in-window dialogs, badges, separators, flyouts,
+scroll bars and focus rings - each has a kui element with the decided
+look (DEFAULT_LOOK.md). Tables (Task Manager, System Monitor) are a list
+of rows with sortable headers and splitters; icon views (Files) a list
+with `variant="tiles"`; graphs (System Monitor, Task Manager), the
+canvas (Paint) and the terminal's character grid are custom elements
+with painters (`track` for the pointer, `keys_msg` for keys).
+
+| App | Lines | On kui it needs, beyond what is there |
+|---|---|---|
+| Settings | 14,400 | nothing new: nav, cards, switches, sliders, fields, swatches; `wm_lock_screen`, `wm_ask_root` and `wm_notify` are window-free calls it keeps |
+| Search | 5,600 | **two windows** (the search and its options); a **tray icon and its menu**; **bringing its window to the front** |
+| Task Manager | 10,000 | nothing new in kui (`wm_list_windows`, `wm_window_control` act on other windows) |
+| System Monitor | 11,400 | nothing new: cards, graphs as painters, scrolling |
+| Music | 12,200 | a **tray icon**; **its title changed** while it runs (the song) |
+| Photos | (imgview) | **its title changed**; frames paced by the screen for its zoom (`wm_window_animate`, read here first as an "opening animation": the old Photos had none; 1.2's `kui_frames` paces the zoom again since TK7's end) |
+| Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
+| Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
+| Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys; its scroll bar is kui 1.4's (`kui_scrollbar`) |
+| Kondensar | 1,400 | its title |
+| Keep your files (keepfiles) | 740 | moved (23 December 2026, TK7's end): reference pictures of its ten screens first, then kui; the window KUI_PERSON_ONLY, root's password in kui's system password box, the recovery key drawn by a painter (in no meaning tree) |
+| The desktop's dialogs | - | moved (23 December 2026): each dialog a headless kui app painted into the window's own surface (dialogs.c); the rename field on the wallpaper is still look_edit (K568) |
+
+**Built in 1.1 (23 December 2026, TK7):** additions 1, 3, 5, 7's
+bringing to the front and 8, plus the summon message. They are
+`kui_set_title` / `kui_app_title`, `kui_bring_to_front`, `kui_watch` /
+`kui_unwatch` (one message per watch, `KUI_WHAT_READY`, so a handle
+that stays readable never spins the loop), `kui_tray_set` /
+`kui_tray_menu` / `kui_tray_remove` (`KUI_WHAT_TRAY`,
+`KUI_WHAT_TRAY_MENU`), `kui_app_def.summon_msg` (`KUI_WHAT_SUMMON`;
+without it kui_run brings the window to the front itself) and
+`kui_props.cursor`, an element's pointer shape. The app keeps each ask
+and kui_run carries it out on its next turn, so a self-test checks them
+headless (`kui_app_title`, `kui_app_watching`, `kui_app_tray`). None of
+them is an element, so no agent action reaches them: only the
+program's own code. `cursor` is in layout files, the catalogue and
+the Lua binding too (K532: the 64th property). For Terminal, a custom
+element can name the parts of it that changed (`kui_props.changed`,
+pixels from its top-left; at most `KUI_CHANGED_MAX` a frame): when
+nothing but its painter's version changed, kui damages only those parts
+and calls the painter with each as the clip, so a line of output
+redraws one row, not the whole text area. A program-only pointer, like
+`painter`: not in layout files. And a focusable custom element can take
+the keyboard raw (`KUI_RAW_KEYS`, the owner's choice, 23 December 2026):
+while it has the keys and no menu or dialog does, kui_run hands every
+platform key event to update untouched (`KUI_WHAT_RAW_KEY`,
+`kui_msg.raw`; `kui_app_raw_key` for a self-test) - no Tab focus moves,
+access keys, shortcuts or undo; the program offers its own keys out.
+Only the person's keys: agents still act through kui_act. Such an
+element draws no focus ring (its own cursor shows the focus), and
+`kui_key_of_event` reads a raw event as kui would (the key, the
+character, the modifiers; with Ctrl or Alt held also the digits, `=`,
+`+`, `-` and `,`, for shortcuts like Ctrl+= ), so the program's own
+shortcuts match kui's. Pointer
+messages of a `KUI_TRACK` element carry the modifiers held
+(`kui_msg.modifiers`: Terminal's Shift+click), the middle button on an
+element with a message sends `KUI_WHAT_MIDDLE` (a tab closes so), and
+`KUI_MARK_PLUS` draws a new tab's "+". A custom element with
+`KUI_TELL_SIZE` hears its laid-out size (`KUI_WHAT_SIZE`, .value width
+and .last height in pixels) when it is new or changes; kui_app_frame
+takes that message at once and describes the frame again, so Terminal's
+grid fits before anything is drawn. Opt-in, because 1.0 apps use a
+custom element with a message as a button (Disks' close). For Music:
+a list (one at a time) with `KUI_ARROWS_OUT` leaves the plain arrow
+keys and Space to the program's `keys_msg` (its arrows seek and set the
+volume, Space plays and pauses, as before kui); PgUp, PgDn, Home, End,
+Enter, Shift+arrows and the pointer still work the list, and the flag
+is dropped on any other element. Program-only: not in layout files. A
+tiles list keeps its `.gap` across as well as down (Music's album
+tiles stand 18 points apart; no 1.0 app set a gap on tiles), and a nav
+item keeps its `.detail` for a template's DETAIL part (the queue's
+length beside Music's Queue). For Files: a list with
+`KUI_DRAG_ITEMS` (bit 11) drags its items - one pressed and moved 6
+points with the button held sends `KUI_WHAT_DRAG` (.value the item, .x
+.y where the press was, .modifiers at the press) and the press ends
+there, so its release chooses nothing - and its empty room takes the
+pointer: a click sends `KUI_WHAT_PRESS` with .value -1 (the list takes
+the keys: Files clears its selection), a right-click `KUI_WHAT_MENU`
+with .value -1 (the folder's own menu). The person's pointer only:
+`kui_act` never drags. Program-only: not in layout files. Kovalen's
+`kui_accept_drops`, `kui_drag_start` and `kui_drag_answer` (inside
+`kui_run`, like `kui_choose`) carry the desktop's drag and drop: files
+dragged over the main window come as `KUI_WHAT_DROP` (.last the phase
+ENTER, OVER, LEAVE, DROP or DONE; .raw the desktop's `wm_drag_info`,
+during the update only), the app answers ENTER and OVER with what a drop
+would do, and a list's `KUI_WHAT_DRAG` starts a drag out with
+`kui_drag_start`. An app that never asked has every drag refused at
+once (before, the runner left them unanswered). `kui_text_select`
+chooses part of a field's text, also for a field described in this
+frame and not yet drawn (Files' rename box chooses the name without its
+extension, as Windows does). `kui_focus_soon` gives an element the
+keyboard now, or at the end of the first frame that has it (Ctrl+L asks
+for Files' path box, which the next view describes), never past a menu
+or a box that has the keyboard; `kui_list_reveal` brings a list's item
+into sight at the end of the next frame (a folder read again keeps its
+chosen item in view), and `kui_app_frame` describes that frame once more
+so the items that came into sight are drawn at once. The mouse's side buttons come as keys,
+`KUI_KEY_BACK` and `KUI_KEY_FORWARD` (Files goes back and forward with
+them, as Explorer does). **Several
+windows (addition 2; the owner chose it over making Search's settings a
+dialog, 23 December 2026):** `kui_window_open` gives an app up to
+`KUI_WINDOWS_MAX` (4) windows besides its main one, each with its own
+elements and view, all from the app's one state and with its one
+update, timers, tasks and undo (Ctrl+Z in any window). A message from
+window n's elements says `.window = n`; numbers are never given twice
+while the app runs; every update describes every window again. A window
+closed from inside an update keeps its memory until the next tick, so
+the message being handled stays good. The main window can be hidden
+(`kui_app_show`) for an app that lives in the tray, and the person's
+minimize comes as `kui_app_def.minimize_msg` (`KUI_WHAT_MINIMIZE`).
+kui_run makes the desktop's windows match each turn and sends each
+event to its own window; headless, `kui_window_frame` and
+`kui_window_event` drive a window as kui_app_frame and kui_app_event do
+the main one. Raw keys stay the main window's. For Search too: a list
+item chosen by `kui_act_value` (the program's or an agent's) comes into
+sight as the keys bring one; a double-click on a splitter sends
+`KUI_WHAT_ACTIVATE` (fit the column); a text control's message sent by
+a key carries its modifiers (Ctrl+Enter); and Ctrl+C or Ctrl+X in a
+text box with nothing chosen, or with Shift, is left to the program
+(Search copies the chosen file's path). For Settings: `kui_ask_root`
+asks the system's root dialog for one of its root jobs (install or
+uninstall an app, create or delete an account; wm/protocol.h "ROOT
+WORK"), the person types root's password in the system's window, never
+the app's, and the answer comes as the message with `KUI_WHAT_CHOSEN`,
+`.x` `WM_CHOOSE_ROOT`, `.last` the request and `.value` the status alone;
+`kui_reveal` scrolls the scroll areas around an element of the last
+frame until it is in sight, the keyboard left where it was (a search
+result's row). For Task Manager: a control
+with a message and `KUI_ASKS_MENU` asks for a menu about itself as a
+list's item does (`KUI_WHAT_MENU`, .value its .value, .x and .y in the
+window) - by a right-click, the Menu key or Shift+F10 while it has the
+keys, or `kui_act` MENU - so a right-click on a table's header opens the
+column chooser; and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
+"add a startup app"). Opt-in and new: no 1.0 app's element asks. For
+Notepad (its editor is a custom element with `KUI_RAW_KEYS`, `KUI_TRACK`
+and `KUI_TELL_SIZE`, drawn by Notepad's own view; addition 6 stays the
+owner's to design): `kui_text_select` puts a text control's selection
+(the find bar and a prompt open with their text all selected, so typing
+replaces it, as before kui); a `KUI_TRACK` element's wheel message
+carries the wheel's own modifiers (it carried the last press's: Ctrl
+zooms, Shift scrolls sideways), and a sideways wheel comes as
+`KUI_EV_WHEEL` with `.button` `KUI_WHEEL_SIDEWAYS` (kui_run sends the
+platform's `hwheel` so; `.last` of the message says it; kui's own boxes
+scroll up and down only and leave it). Only an element that asks with
+the flag `KUI_SIDEWAYS_WHEEL` (bit 12; Files' flag is bit 11) hears a
+sideways wheel - a 1.0 program's tracked element (Terminal, Music's
+volume, Calendar's months) never reads `.last`, so a sideways swipe must
+not reach it as an up-and-down wheel; `KUI_EV_WHEEL`'s `.button` meant
+nothing in 1.0, so `KUI_WHEEL_SIDEWAYS` is 0x100, not a button's number;
+and Left or Right in a menu that
+hangs from a menu bar's title presses the neighbouring title, so the
+next menu opens in its place (a submenu's Right and Left are as
+before). `kui_text_select` (one function since Files and Notepad met):
+-EINVAL without a ui or id, -ENOSYS for an element of the last frame
+that has no text; otherwise done at once when the control is drawn and
+its text is in, or kept for the next `kui_end`; a range widens to whole
+letters and keeps its direction, a bare caret inside a letter goes back
+to its start. **Kovalen Look** (K570, no API: the runner and the
+desktop do it, wm/protocol.h "KOVALEN LOOK"): every kui app's menu bar
+(its `KUI_MENU_TITLE` row) is published to the desktop after each
+paint; while the panel shows it, the row takes no room, a title the
+panel clicks is pressed as the person's (the app's own handler opens
+its menu, as for a click) and that menu hangs at the panel's x and
+top. Only the window's first menu bar goes to the panel (owner, 23
+December 2026): a large app's second or third bar (a pane's, a
+document's) stays in the window as it is, keeps its room and opens its
+menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Drag and drop (4)
+and more windows (2) came in 1.1 as well. Still to come: 6, the document
+element (the owner's "later": K575). 7's opening animation was never
+there: Photos before its move had none (it paced its zoom by the
+screen, which it does again with 1.2's `kui_frames`).
+
+**Built in 1.2 (23 December 2026, for the Video Player):** frames paced
+by the screen and full screen. `kui_frames(app, msg)` asks for a
+message before every frame the desktop composes (`KUI_WHAT_FRAME`,
+source PROGRAM, `.value` the monotonic nanoseconds at which the frame
+drawn now reaches the screen; 0 stops them; kui_run asks the desktop
+with `wm_window_animate`, and a desktop that refuses sends none, so a
+program keeps its own timer as the fallback, as the player's 40 ms tick
+does; a hidden or minimized window gets no frames either).
+`kui_full_screen(app, on)` asks for the whole screen; a desktop that
+refuses takes the ask back, so `kui_app_full_screen` always says what
+is so. `KUI_CURSOR_NONE` hides the pointer over an element (a film
+playing). Each is the program's own call - not an element, so no agent
+reaches it - and a self-test reads them back headless (`kui_app_frames`,
+`kui_app_full_screen`). `kui_version_minor()` is 2.
+
+**Built in 1.3 (23 December 2026, for Paint; the owner's decision):**
+every mouse button on a drawing area. A `KUI_TRACK` custom element that
+also sets `KUI_ALL_BUTTONS` gets the right and middle buttons as it gets
+the left: `KUI_WHAT_DOWN`, `_DRAG` and `_UP`, with the new
+`kui_msg.button` saying which (1 left, 2 middle, 3 right; it is set for
+the left too, flag or not, and 0 on every other message) and
+`.modifiers` the press's. The first button down owns the drag: another
+pressed or let go while it is held sends nothing, and the window losing
+the keys ends it with an UP (`.value` 0). A right press and release
+within 6 points still asks for the element's menu (`KUI_WHAT_MENU`, in
+the window), after the UP instead of at the press, so a program that
+used the right button can let that menu pass; the Menu key, Shift+F10
+and agents ask as before. The middle button's messages replace
+`KUI_WHAT_MIDDLE` on such an element. Without the flag nothing changes,
+and the flag means nothing without `KUI_TRACK`. Paint's canvas uses it:
+a right-drag draws in colour 2, a middle-drag pans. Host checks in
+kui_core_test.c (`test_all_buttons`: each button's press, drag and
+release, a second button ignored, the right-click's menu after a click
+and none after a drag, the focus lost mid-drag, and 1.1's behaviour
+without the flag); the tree fuzzer now sets 1.1-1.3's flags too.
+`kui_version_minor()` is 3.
+
+**Built in 1.4 (23 December 2026, TK7: Paint and Terminal):** a scroll
+bar for a custom element that scrolls itself. Paint's canvas and
+Terminal's scroll back move their own pixels, so kui's scroll containers
+can't hold them; they drew look's bar by hand. `struct kui_scrollbar`
+(a leading `size`, so it may grow) says where the bar is in the
+element (`rect`, pixels; `KUI_SCROLLBAR_ROOM`, 12 points, is the room
+for one), which way (`across`) and the numbers in the program's own
+units (`total`, `visible`, `position`, `page`: pixels for Paint, lines
+for Terminal); `hot`, `dragging` and `grab` are kui's. Five calls work
+on it: `kui_scrollbar_paint` draws it, `kui_scrollbar_pointer` takes the
+element's `KUI_TRACK` messages (near or not, a press on the track pages,
+the thumb dragged, the left button only) and says what it did
+(`KUI_SCROLLBAR_USED`, `_MOVED`, `_REDRAW`), and `kui_scrollbar_thumb`,
+`_hit` and `_position_at` give the arithmetic. At rest it is exactly the
+bar kui's own scroll containers draw (the same function places the
+thumb; a host check compares the pixels at 100% and 150%); with the
+pointer near it is DEFAULT_LOOK's batch 2 B, which the containers don't
+show yet: the 6-point pill on a faint track, brighter on the thumb and
+brighter again dragged. Numbers up to 2^63 are safe (wild ones are
+clamped, a wrong `size` does nothing), and nothing is drawn outside
+`rect`. A helper, not an element: the bar is part of the custom
+element's pixels and its meaning tree entry (agents scroll by the
+element's own actions). Host checks in kui_core_test.c
+(`test_scrollbar`); the tree fuzzer paints bars with wild numbers in
+custom elements and gives every message to one. `kui_version_minor()`
+is 4.
+
+**Built in 1.5 (23 December 2026, TK9; the owner's choice of theme):**
+high contrast. One theme, "High contrast black" (res/themes/
+high-contrast.theme, built in as `kui_theme_builtin_high_contrast()`;
+its colours and their WCAG ratios are in docs/DEFAULT_LOOK.md): a black
+ground, white text, cyan #1AEBFF for what is chosen with black text on
+it, a yellow #FFFF00 focus ring and links, green #3FF23F for what is
+disabled, solid white edges, no shadows and no see-through fills. A
+theme file says it is one with the new key `contrast = high` (or
+`normal`, the default; given once); `struct kui_theme` grew a `flags`
+field at its end (`KUI_THEME_HIGH_CONTRAST`; the struct's size was never
+frozen, its arrays grow) and `kui_theme_is_high_contrast(t)` reads it.
+The person turns it on in Settings > Accessibility (`[accessibility]
+high_contrast` in the `system` domain, sent in `system_choices`' first
+reserved byte), and kui takes it as `kui_choices.high_contrast`, a new
+field at the struct's end: 1.0's 36-byte struct is still taken, as
+"off". While it is on:
+
+- **It wins.** kui draws with High contrast black's colours whatever
+  the dark or light choice, the accent and the app's own theme say:
+  `kui_set_choices` switches them in at once, and any theme set while it
+  is on (`kui_set_theme`, even an app's own one that says `contrast =
+  high`) keeps only its sizes, fonts and motion; when it goes off the
+  program's last theme is back. `kui_get_theme` gives what is drawn.
+  Text size and reduced motion still apply.
+- **Forced colours.** An app's literal colours (`KUI_ARGB`, in props,
+  classes, templates' part setters) give way to the role's token: text
+  to `TEXT`, an edge to `CARD_BORDER`, a face to `WINDOW` (or
+  `ROW_SELECTED` when checked); clear stays clear. Tokens resolve in the
+  theme, so what a program named by meaning stays what it means. A
+  control whose face gave way gets an edge, so it still reads as a
+  control. A disabled control has no face, a green edge and green text.
+  Text and marks are checked against the ground they are drawn on (the
+  element's and its containers' faces, layers on the dialog or flyout
+  colour): when they would fall under 7:1 (text) or 3:1 (marks) they
+  take `TEXT` or `ON_ACCENT`, whichever reads better; chosen text in a
+  text box is redrawn in black on cyan. Images are not recoloured.
+  `KUI_CONTENT_COLORS` (new flag, bit 14) marks an element whose colours
+  are its content - a colour swatch, a chart's own series - and keeps
+  them (`content-colors="true"` in a layout file and `content_colors =
+  true` in Lua: the catalogue's 65th property, past 1.0's 64-bit
+  `kui_cat_element.props`, so read with `kui_catalog_has`; it goes with
+  every element that has a colour property, not a template's parts); colour swatches and
+  shares are exempt without it (a share's colour is its legend: Disks'
+  partitions). In a text box the caret on the selection is black too.
+- **The focus ring always shows**, after a click too (as
+  `focus_always`), and on elements whose template said `NO_RING` (a
+  list item, a tab): the ring is how a person who can't tell faces apart
+  finds the focus.
+- `kui_high_contrast(ui)` says it is on, for a custom painter that draws
+  its own colours (it should then draw with the theme's tokens and solid
+  edges, no shadows). The meaning tree's first line ends in
+  ` contrast=high` while the person has it on (not for an app's own
+  high-contrast theme: that is its look, not the person's setting), so
+  an agent sees it too; an agent cannot turn it on
+  or off (the High contrast switch is person-only, docs/AI.md 3.1).
+
+Every system surface follows, as they are kui windows: the file
+chooser, the root dialog, password fields, the desktop's dialogs, and
+the desktop's own colours (shelllook.c, through `kui_app_follow`).
+`KUI_FLAGS_KNOWN` grew to bit 14. Host checks in kui_core_test.c
+(`test_high_contrast`, `test_contrast_goldens`: the sample and the
+controls, widgets, text, lists, shell and chooser scenes at 100% and
+the sample at 150%) and kui_test.c (the file equals the built-in theme;
+every text pair at least 7:1, every edge, mark and focus ring at least
+3:1; the resource colours distinct; the key refused when wrong); the
+tree fuzzer turns high contrast on and off between frames.
+`kui_version_minor()` is 5.
+
+**The additions this asks for**, each a later step's, none needed for the
+freeze:
+
+1. `kui_set_title(app, title)`: the window's title while it runs
+   (Music, Photos, Files, Notepad, Paint, Terminal, Kondensar).
+2. More than one window per app (Search): a second `kui_app` in the same
+   `kui_run` loop, or `kui_run_windows`.
+3. Tray icons and their menus as messages (Search, Music).
+4. Drag and drop: a drag source (paths, from a custom element or a list
+   item) and a drop target (a message with the paths), on the existing
+   `wm_drag_*` rules (only the person's own drag, only to their own
+   user's windows).
+5. Waking on the program's own handles (Terminal): `kui_watch(app,
+   handle, msg)`, a message when the handle is ready. A task (`kui_task`)
+   that blocks on the handle and posts works today, with the program's
+   own lock for the data.
+6. A document element for big texts (Notepad): the program keeps the
+   text and kui asks for the lines it shows (as a list asks for its
+   items), with edits sent as messages. **This is the one with design
+   choices** (what the model's calls are, how undo and find fit, what an
+   agent and a screen reader see); it goes to the owner before it is
+   built.
+7. Bringing the window to the front (Search's hot key), and the opening
+   animation (Photos): small, on `wm_window_control` and
+   `wm_window_animate`.
+8. A pointer shape per element (Search shows a text cursor over its own
+   painted field): a `cursor` property for custom elements.
+
 ## 7. The C interface: rules that keep it stable and bindable
 
 These rules exist so the interface can stay compatible for years and
@@ -687,10 +1136,98 @@ so C#, Rust and Lua can call it without glue code in C:
 6. **Errors are return codes** (negative errno style, as the rest of
    Kovalen), never `exit` and never a crash for bad input from the app.
 7. **One UI thread per window**; other threads hand work back with
-   `kui_post(window, msg)`.
+   `kui_post(window, msg)`, or the work is a task (`kui_task_start`,
+   TK8a): it runs on a worker thread and its result comes back as a
+   message, `KUI_WHAT_TASK`.
 8. **Versioned**: `kui_version()`, and symbols are only ever added.
-   Something removed or changed gets a new name. Version 1.0 is frozen
-   in TK8; before that, breaking changes are allowed and listed.
+   Something removed or changed gets a new name. **Version 1.0 was
+   frozen on 23 December 2026 (the owner).** Section 7b says how that
+   is checked.
+
+### 7b. The 1.0 freeze, checked
+
+`tests/host/kui_api_1_0.c` is the record of the 1.0 interface: 140
+functions, 9 typedefs, 468 constants and enumerators and the fields of
+32 structs, as compile-time checks. `tools/kui_api_freeze.py` wrote it
+from the headers when the API was frozen. It is never rewritten for a
+1.x change; a 2.0 (the owner's decision) would get a file of its own.
+`make kui-host-test` compiles it against today's headers
+(`tests/host/kui_api_check.sh`). It also proves that the check catches
+three changes the freeze forbids (a return type, an enumerator's value,
+a field's type) and allows two additions (a new function, a new field
+at the end of a struct that starts with `size`).
+
+What may change in 1.x, and how the record allows it:
+
+- **New functions, constants, enumerators and structs**: always.
+- **A struct that starts with `uint32_t size`** (rule 5) may grow at its
+  end. Its fields keep their types and offsets, so a program built
+  against 1.0 still works when it sets `size` to its own `sizeof`.
+- **The *_COUNT enumerators** grow with new tokens and kinds.
+  `struct kui_theme`'s arrays are sized by them, so its size and its
+  fields' offsets are not frozen, only the fields' element types. A
+  program reads a theme only by the token enumerators.
+- **`KUI_VERSION_MINOR`** (`kui_version_minor()`) is raised by each 1.x
+  release that adds something. A program can ask for it at run time.
+- **A file format's version** (`KUI_LAYOUT_VERSION`,
+  `KUI_THEME_VERSION`) may grow when a reader learns a newer format
+  while still reading the old one.
+
+What stays exactly as it is: every prototype, typedef and other
+constant, limits included. A limit that sizes an array is part of a
+struct's layout, so raising one needs a new name. The structs without a
+`size` field also stay exact: `kui_attr`, `kui_cat_element`,
+`kui_cat_hint`, `kui_cat_message`, `kui_cat_prop`, `kui_color`,
+`kui_edges`, `kui_element_out`, `kui_font_spec`, `kui_layout_error`,
+`kui_layout_msg`, `kui_length`, `kui_painter`, `kui_preview_sample`,
+`kui_range`, `kui_setter` and `kui_theme_error`. They are small,
+fixed-shape records. Anything they would need later goes in a new
+struct with a new call. `struct kui_part` holds a `kui_props`, which may
+grow, so only its fields up to it are fixed in place.
+
+**Growing while kui is static.** Today every program is built against
+the kui it links, so a struct that grows (1.1's `kui_app_def.summon_msg`
+and `kui_props.cursor`) needs nothing more than a rebuild, and kui's
+readers ask for the size they were built with. Before kui could become
+a shared library (option B, section 11a), two things need doing (K531).
+The readers must take a 1.0-sized struct and treat the fields it lacks
+as zero. And `kui_part` holds a `kui_props` by value, in arrays, so a
+template must say the size of its parts. **The catalogue's property
+mask** (`kui_cat_element.props`, 64 bits, frozen) is full since 1.1's
+`cursor` took the last bit; programs read an element's properties with
+`kui_catalog_has(element, property)`, which a 65th property won't need
+changing (K532). Inside kui the masks then grow wider.
+
+The freeze is for the C interface (`kui/kui.h`, `kui/theme.h`,
+`kui/tokens.h`). The Lua scripts' interface (`kuilua.h`) and the layout
+and theme file formats have their own version numbers and are not part
+of this record.
+
+### 7a. Lifetimes and ownership (TK8a)
+
+Who owns each thing kui hands out or takes, and when it stops being
+valid. Bindings (Lua, C#, Rust) follow these rules; a designer relies on
+them.
+
+| Thing | Owner | Valid |
+|---|---|---|
+| `kui_ui` (`kui_create`) | the program | until `kui_destroy`; one thread uses it at a time (the UI thread) |
+| `kui_app` (`kui_app_create`, `kui_run`) | the program; `kui_run` makes and ends its own | until `kui_app_destroy` (or `kui_run` returns); `kui_post` from any thread only while it runs |
+| The app's state (`def.state`) | the program | the app keeps the pointer: it must live as long as the app; undo keeps its own copies |
+| Text given to an element (labels, names, tooltips, a text box's text, class lists) | the program | only during the call: kui copies it into the frame |
+| Setters (`.setters`), a class's setters, a template | the program | only during the call (`kui_class_add`, `kui_template_add` and a frame copy them) |
+| A theme (`kui_set_theme`) | the program | only during the call (copied) |
+| An image (`.image`) and a painter's `user` (`.painter`) | the program | from the frame that names them until a later frame stops naming them and has been painted: painting reads them; change `.image_version` / the painter's `version` when the pixels change |
+| The clipboard callbacks (`kui_set_clipboard`) | the program | the struct is copied; its `user` must live as long as the ui |
+| A layout file (`kui_layout_load`) | the program | until `kui_layout_free`; installed into one ui (`kui_layout_install`), whose classes and templates are then the ui's own; free it only after the last frame that describes it |
+| An element's id (`kui_id`) | nobody: a number | stable as long as the key path is the same; refers to an element only while a frame describes it (`-ENOENT` otherwise) |
+| A message's `.text` | kui | until the next event, tick or `kui_end`: copy it |
+| `kui_meaning`'s text, `kui_undo_states` | the caller's buffer | the caller's |
+| A task's `data` (`kui_task_start`) | the program | until the task's message arrives (or the app is destroyed: kui waits for the worker) |
+| A template's id, a class's name | the ui | until `kui_destroy` (there is no removal) |
+
+A layout file can be installed into only one ui today: a designer that
+shows one file in several previews needs it in any number (K528).
 
 ## 8. Languages
 
@@ -728,10 +1265,16 @@ so C#, Rust and Lua can call it without glue code in C:
     (press, type, choose, ticks, undo, as an agent, the meaning tree, a
     golden hash; `--golden-out DIR` saves the pictures), after the
     runner's own checks (both themes, two sizes).
-  - Not offered to scripts yet (K489): a template by name, style classes
-    and templates a script defines, pictures (`image`), custom painters
-    (`custom`) and the code editor (`editor`) - what a layout file can't
-    hold either; a script that uses one is stopped with the reason.
+  - Style classes and templates (K489, 1.1): `app.styles = "look.xml"`
+    names a layout file in the app's folder; its classes and templates
+    are installed in the window, and the view names them
+    (`classes = "loud"`, `template = "pill"`) as a file's elements do.
+    The file is checked when the app loads; a template the window has
+    none of stops the view with the reason.
+  - Not offered to scripts yet (K489): pictures (`image`), custom
+    painters (`custom`) and the code editor (`editor`) - what a layout
+    file can't hold either; a script that uses one is stopped with the
+    reason.
 - **Rust** - when the Rust step of the platform lands (ROADMAP "Next:
   the platform", step 3): a thin safe wrapper over the C interface.
 - **C#** - the owner's goal, at a later stage. The way that fits
@@ -871,13 +1414,44 @@ toolkit" rule honest without refusing good programs.
 | **TK8b** | The SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
 | **TK8c** | The inspector and headless preview a designer needs (section 6c) | a layout file previews without running its app |
 | **TK8d** | The toolkit as a shared system library: a loader for shared libraries and its security design, decided with the owner first (or static kept at 1.0) | the owner's choice, built and tested |
-| **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme; text scaling | a window can be used by keyboard and screen reader only |
+| **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme (done in 1.5: "High contrast black", the owner's choice); text scaling (checked at 150%). No speech yet (owner, 23 December 2026) | a window can be used by keyboard and screen reader only |
 | **TK10** | C#: a NativeAOT test program built for `linux-musl-x64`, linked with Kovalen's musl; then a C# binding (`Kovalen.Kui`) and the counter example in C# | a C# app runs on the Legion |
 
 TK1-TK4 are one stage of work; TK5-TK6 the next; then TK8 (owner, 22 December 2026: TK8 before TK7), TK7, TK9 and TK10.
 The toolkit comes **before** the Rust step of the platform (owner,
 December 2026). Rust and C# bindings follow their platform steps. A
 Kovalen IDE (section 6c) is a later project on top of TK8.
+
+## 11a. TK8d: the options for a shared kui (for the owner to choose)
+
+Today every kui app carries its own copy: in Contacts' program (500 KB
+of code) about 275 KB is kui and 146 KB the drawing library and fonts.
+A fix to kui reaches an app only when the app is built again. The
+kernel refuses any program that asks for a dynamic linker
+(`src/proc/elf.c`: PT_INTERP and PT_DYNAMIC), so a shared kui needs one
+of these. Nothing is built until the owner chooses.
+
+| | **A. Static at 1.0** | **B. A user-space loader** | **C. A shared kui page set** |
+|---|---|---|---|
+| How | as now: each app links kui | the kernel starts `/lib/kovalen-ld` (and only it) for a program that names it; the loader maps `/lib/libkui.so` from the system image, relocates, seals | the kernel maps one signed, read-only, position-independent kui blob from the system image into a kui app (asked for by an ELF note), at a random address; apps call it through a versioned table |
+| New kernel code | none | small: accept exactly one interpreter path; `mprotect` that never allows W+X and never X after W | small: map one blob, fill one table pointer; no relocation in the kernel |
+| W^X | as now | the loader writes relocations, then makes them read-only before the app runs (RELRO); needs care | the blob is never writable |
+| The app hash rule | covers all the app's code | covers the app's files; the library is the system's (like /bin), checked as part of the signed image | the same as B |
+| A kui fix reaches apps | after each app is rebuilt | at the next boot with the new image | the same as B |
+| Memory | each app its own copy | one copy | one copy |
+| General shared libraries later (C#, Rust, others) | no | yes: this is the general mechanism | no: kui only (others would each need their own) |
+| Risk | none new | a loader is a classic attack target; the most work | narrow, but special-purpose |
+
+**The owner's choice (23 December 2026): A.** kui stays static at 1.0.
+A shared library (B) is its own later step, when a second shared library
+is wanted too.
+
+**Recommendation (as written for the choice): A now, B later.** Keep kui static at 1.0: the API is
+already frozen-safe for that (every struct has a `size`, additions only),
+apps stay self-contained, and no new kernel surface comes in just
+before the Legion checks. Build B as its own step when a second shared
+library is wanted too (C#'s runtime, TK10, will want one), with its own
+security review; C is smaller but solves only kui.
 
 ## 12. The owner's answers (December 2026)
 
@@ -886,6 +1460,10 @@ Kovalen IDE (section 6c) is a later project on top of TK8.
    TK8, a shared system library from API 1.0. (22 December 2026: the
    shared library is its own step, TK8d, because Kovalen has no loader
    for shared libraries yet; its design goes to the owner first.)
+   (23 December 2026, TK8d: static at 1.0; a user-space loader later,
+   as its own step, when a second shared library is wanted - section
+   11a.)
+   (23 December 2026: API 1.0 frozen; section 7b.)
 3. **Light theme**: yes, in TK2, next to the dark one.
 4. **Order**: the toolkit before the Rust step.
 

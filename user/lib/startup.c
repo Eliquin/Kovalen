@@ -178,7 +178,7 @@ int startup_check(const struct startup_entry *e, char *why, size_t size)
     const char *base = base_name(p);
     for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++)
         if (strcmp(base, reserved[i]) == 0)
-            REFUSE("%s is part of the system, not an app to start at login", base);
+            REFUSE("%s is part of the system: the system starts it", base);
     if (e->argument_count > STARTUP_ARGS_MAX)
         REFUSE("more than %d arguments", STARTUP_ARGS_MAX);
     for (uint32_t a = 0; a < e->argument_count; a++)

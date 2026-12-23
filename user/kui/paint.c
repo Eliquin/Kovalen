@@ -6,7 +6,8 @@
  * (kui__visual); controls are trees of parts from their templates
  * (templates.c), so this file draws only a few kinds of thing: a face
  * (fill, edge, corners), text, a mark, a program's custom drawing, the
- * thin overlay scroll bar and the focus ring (look_focus_ring's shape).
+ * thin overlay scroll bar (its arithmetic shared with scrollbar.c) and
+ * the focus ring (look_focus_ring's shape).
  * The ring is the toolkit's, not a template's: an app can't hide it
  * (TOOLKIT.md 6b). Sizes are points scaled with kui__px.
  *
@@ -26,7 +27,7 @@
 const struct gfx_font *kui__font(const struct kui_ui *ui, const struct kui_node *n)
 {
     struct kui_visual v;
-    kui__visual(ui, (int32_t)(n - ui->nodes), &v);
+    kui__visual_shape(ui, (int32_t)(n - ui->nodes), &v);   /* the font only */
     enum kui_font_token t = v.font != 0 && v.font <= KUI_FONT_COUNT
                           ? (enum kui_font_token)(v.font - 1) : KUI_F_BODY;
     const struct kui_font_spec *spec = &ui->theme.font[t];
@@ -90,11 +91,22 @@ static uint32_t access_mark(const struct kui_ui *ui, const struct kui_node *n)
     return c->access_at + 1;
 }
 
+/* The node control n's ring goes round, or KUI_NONE: under high contrast
+ * (1.5) the ring always shows, also where the template shows focus itself
+ * (a text box's line), round a list or a terminal (ring_forced). */
+static int32_t ring_of(const struct kui_ui *ui, const struct kui_node *n)
+{
+    if (n->ring != KUI_NONE || !kui__forced(ui))
+        return n->ring;
+    return n->ring_forced;
+}
+
 static bool ring_on(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
-    return n->id == ui->focus && ui->focus_visible && ui->window_active && kui__focusable(n) &&
-           n->ring != KUI_NONE;         /* NONE: the template shows focus itself */
+    return n->id == ui->focus && (ui->focus_visible || kui__forced(ui)) && ui->window_active &&
+           kui__focusable(n) &&
+           ring_of(ui, n) != KUI_NONE;  /* NONE: the template shows focus itself */
 }
 
 /* ------------------------------------------------------------ the hash -- */
@@ -160,7 +172,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &text, sizeof text);
     }
     if (ring_on(ui, i)) {                 /* where the ring goes */
-        const struct kui_node *r = &ui->nodes[n->ring];
+        const struct kui_node *r = &ui->nodes[ring_of(ui, n)];
         put(&k, &r->r, sizeof r->r);
     }
     put(&k, kui__text(ui, n), n->text_len);
@@ -236,11 +248,11 @@ struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i)
         return gfx_rect_intersect(gfx_rect_intersect(wide, n->clip),
                                   gfx_rect_make(0, 0, ui->width, ui->height));
     }
-    if (!kui__focusable(n) || n->ring == KUI_NONE)
+    if (!kui__focusable(n) || ring_of(ui, n) == KUI_NONE)
         return n->vis;
     /* a control's area includes the ring's margin round its ring part */
     int32_t m = ring_margin(ui);
-    const struct kui_node *r = &ui->nodes[n->ring];
+    const struct kui_node *r = &ui->nodes[ring_of(ui, n)];
     struct gfx_rect ring = gfx_rect_intersect(gfx_rect_inset(r->r, m), gfx_rect_inset(n->clip, m));
     struct gfx_rect area = gfx_rect_empty(n->vis) ? ring : gfx_rect_union(n->vis, ring);
     if (gfx_rect_empty(ring))
@@ -540,6 +552,10 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 4.0f * k, cx + 4.0f * k, cy - 4.0f * k, line,
                              v->color);
         break;
+    case KUI_MARK_PLUS:                 /* Terminal's "+": 12 points, 1.6 thick */
+        gfx_draw_line_smooth(s, cx - 6.0f * k, cy, cx + 6.0f * k, cy, 1.6f * k, v->color);
+        gfx_draw_line_smooth(s, cx, cy - 6.0f * k, cx, cy + 6.0f * k, 1.6f * k, v->color);
+        break;
     default:
         break;
     }
@@ -555,14 +571,15 @@ static void scroll_bar(const struct kui_ui *ui, struct gfx_surface *s, const str
     int32_t track = n->r.h - 2 * inset;
     if (track <= 0)
         return;
-    int64_t th = (int64_t)track * n->r.h / n->content_h;
-    if (th < kui__px(ui, 24))
-        th = kui__px(ui, 24);
-    if (th > track)
-        th = track;
-    int64_t y = n->r.y + inset + ((int64_t)track - th) * r->scroll_y / r->scroll_max;
-    struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, (int32_t)y, w,
-                                          (int32_t)th);
+    /* the same arithmetic as 1.4's kui_scrollbar (scrollbar.c), so a
+     * custom element's bar at rest is this one */
+    int32_t at, th;
+    kui__scroll_thumb(track, kui__px(ui, 24), n->r.h, n->content_h, r->scroll_y, r->scroll_max,
+                      &at, &th);
+    if (th <= 0)
+        return;
+    struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, n->r.y + inset + at, w,
+                                          th);
     gfx_fill_round_rect(s, thumb, w / 2, ui->theme.color[KUI_C_SCROLL_THUMB]);
 }
 
@@ -790,12 +807,13 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     }
     if (ring_on(ui, i)) {
         /* round the ring part, just outside it (kui__shown says where) */
+        int32_t ring = ring_of(ui, n);
         struct kui_visual rv;
-        kui__visual(ui, n->ring, &rv);
-        int32_t radius = n->ring == i ? size(ui, KUI_S_RADIUS) : rv.radius;
+        kui__visual(ui, ring, &rv);
+        int32_t radius = ring == i ? size(ui, KUI_S_RADIUS) : rv.radius;
         int32_t out = kui__px(ui, 3);
         gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
-        gfx_draw_round_rect(s, gfx_rect_inset(ui->nodes[n->ring].r, out), radius + out,
+        gfx_draw_round_rect(s, gfx_rect_inset(ui->nodes[ring].r, out), radius + out,
                             size(ui, KUI_S_FOCUS_RING), ui->theme.color[KUI_C_FOCUS_RING]);
     }
 }
@@ -806,6 +824,8 @@ void kui__paint_area(struct kui_ui *ui, struct gfx_surface *s, struct gfx_rect a
     area = gfx_rect_intersect(area, gfx_rect_make(0, 0, s->width, s->height));
     if (gfx_rect_empty(area) || ui->node_count == 0)
         return;
+    kui__ground_pass(ui);               /* painting changes no state */
     paint_node(ui, s, 0, area);
+    kui__ground_pass_end(ui);
     gfx_reset_clip(s);
 }

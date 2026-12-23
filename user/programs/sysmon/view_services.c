@@ -3,7 +3,8 @@
  * (process 1) runs, with its state (a coloured dot: ready green;
  * starting, stopping and waiting to restart amber; failed red; stopped
  * grey), its restarts and its notes (critical, protected, session, left
- * out of this boot). Click one, or move with Up/Down, for its details:
+ * out of this boot). Click one, or move with Up/Down, for its details
+ * (Ctrl+C copies them):
  * what it is, since when it is in its state and why, its process, how
  * its last run ended.
  *
@@ -16,33 +17,6 @@
 
 #define ROW_H   30
 #define HEAD_H  28
-#define TOP_H   34
-
-static struct look_scrollbar service_bar;
-
-struct services_layout {
-    struct gfx_rect list, inner, details;
-};
-
-static void services_layout(const struct layout *l, struct services_layout *d)
-{
-    struct gfx_rect b = l->body;
-    int32_t top = b.y + TOP_H;
-    int32_t h = b.y + b.h - top;
-    if (h < 0) h = 0;
-    if (b.w >= 760) {
-        int32_t dw = b.w * 38 / 100;
-        d->list = gfx_rect_make(b.x, top, b.w - dw - 12, h);
-        d->details = gfx_rect_make(b.x + b.w - dw, top, dw, h);
-    } else {
-        int32_t dh = h * 45 / 100;
-        d->list = gfx_rect_make(b.x, top, b.w, h - dh - 10);
-        d->details = gfx_rect_make(b.x, top + h - dh, b.w, dh);
-    }
-    int32_t ih = d->list.h - HEAD_H - 8;
-    d->inner = gfx_rect_make(d->list.x + 1, d->list.y + HEAD_H + 4,
-                             d->list.w - 2 - LOOK_SCROLLBAR_SIZE, ih > 0 ? ih : 0);
-}
 
 /* Is there a list to show? Otherwise the words that say why not. */
 static const char *unavailable(const struct snapshot *snap, char *text, size_t size)
@@ -85,36 +59,17 @@ static void select_row(const struct snapshot *snap, int row)
 
 /* ------------------------------------------------------------ details -- */
 
-/* "Label   value" with the value wrapped; returns the height used. */
-static int32_t detail_row(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                          int32_t label_w, int32_t bottom, const char *label, const char *value,
-                          uint32_t color)
+static void details_body(kui_ui *ui, const struct snapshot *snap)
 {
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, label_w - 8, 20), label,
-                     GFX_ALIGN_LEFT, LOOK_TEXT_3);
-    int32_t used = gfx_draw_text_wrapped(s, fonts.normal,
-                                         gfx_rect_make(x + label_w, y + 2, w - label_w,
-                                                       bottom - y),
-                                         value, GFX_ALIGN_LEFT, color);
-    return used > 18 ? used + 4 : 22;
-}
-
-static void draw_details(struct gfx_surface *s, struct gfx_rect r, const struct snapshot *snap)
-{
-    look_card(s, r);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, gfx_rect_inset(r, 1));
-    struct gfx_rect hint = gfx_rect_inset(r, 16);
-    char text[160];
+    char text[200];
     if (app.service_selected[0] == '\0') {
-        gfx_draw_text_in(s, fonts.normal, hint, "Select a service to see its details",
-                         GFX_ALIGN_CENTER, LOOK_TEXT_3);
-        s->clip = saved;
+        kui_text(ui, "Select a service to see its details", KUI_KEY("none"), .width = KUI_GROW,
+                 .height = KUI_GROW, .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
         return;
     }
     if (strcmp(snap->service_asked, app.service_selected) != 0) {
-        gfx_draw_text_in(s, fonts.normal, hint, "Asking initk...", GFX_ALIGN_CENTER, LOOK_TEXT_3);
-        s->clip = saved;
+        kui_text(ui, "Asking initk...", KUI_KEY("asking"), .width = KUI_GROW,
+                 .height = KUI_GROW, .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
         return;
     }
     if (snap->service_detail_error < 0) {
@@ -124,240 +79,222 @@ static void draw_details(struct gfx_surface *s, struct gfx_rect r, const struct 
         else
             snprintf(text, sizeof text, "initk could not be asked about %s: %s.",
                      app.service_selected, error_name(snap->service_detail_error));
-        gfx_draw_text_wrapped(s, fonts.normal, hint, text, GFX_ALIGN_CENTER, LOOK_TEXT_3);
-        s->clip = saved;
+        kui_column(ui, KUI_KEY("error"), .width = KUI_GROW, .height = KUI_GROW,
+                   .align_y = KUI_CENTER) {
+            kui_text(ui, text, KUI_KEY("text"), .width = KUI_GROW, .flags = KUI_WRAP,
+                     .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
         return;
     }
     const struct init_service_status *st = &snap->service_detail;
-    int32_t x = r.x + 16, y = r.y + 12, w = r.w - 32, bottom = r.y + r.h;
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(x, y, w, 16), "Service", GFX_ALIGN_LEFT,
-                     LOOK_TEXT_3);
-    y += 18;
-    y += gfx_draw_text_wrapped(s, fonts.medium, gfx_rect_make(x, y, w, bottom - y), st->name,
-                               GFX_ALIGN_LEFT, LOOK_TEXT) + 4;
+    int32_t label_w = 120;
+    kui_text(ui, "Service", KUI_KEY("kind"), .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+             .color = KUI_TOKEN(KUI_C_TEXT_3));
+    kui_text(ui, st->name, KUI_KEY("name"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .font = KUI_FONT(KUI_F_SUBTITLE));
     if (st->description[0] != '\0')
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, bottom - y),
-                                   st->description, GFX_ALIGN_LEFT, LOOK_TEXT_2);
-    y += 10;
-    look_separator(s, x, y, w);
-    y += 10;
-    int32_t label_w = w * 40 / 100;
-    if (label_w > 120) label_w = 120;
-
+        kui_text(ui, st->description, KUI_KEY("description"), .width = KUI_GROW,
+                 .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_box(ui, .height = KUI_FIXED(8));
+    kui_separator(ui);
+    kui_box(ui, .height = KUI_FIXED(8));
     enum status color = service_state_status(st->state);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, label_w - 8, 20), "State",
-                     GFX_ALIGN_LEFT, LOOK_TEXT_3);
-    draw_status_dot(s, x + label_w + 5, y + 10, color);
-    gfx_draw_text_fit(s, fonts.bold, x + label_w + 16, y + 2, init_state_text(st->state),
-                      w - label_w - 16, color == STATUS_NONE ? LOOK_TEXT : status_color(color));
-    y += 22;
+    kui_row(ui, KUI_KEY("state"), .width = KUI_GROW, .height = KUI_FIXED(22),
+            .align_y = KUI_CENTER) {
+        kui_text(ui, "State", KUI_KEY("label"), .width = KUI_FIXED(label_w),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+        view_dot(ui, kui_key("dot"), status_token(color));
+        kui_text(ui, init_state_text(st->state), KUI_KEY("value"), .width = KUI_GROW,
+                 .pad = { .left = 7 }, .font = KUI_FONT(KUI_F_STRONG),
+                 .color = KUI_TOKEN(color == STATUS_NONE ? KUI_C_TEXT : status_token(color)));
+    }
     init_since_text(st->since_ms, text, sizeof text);
-    y += detail_row(s, x, y, w, label_w, bottom, "Since", text, LOOK_TEXT);
+    view_kv(ui, kui_key("since"), label_w, "Since", text, KUI_C_TEXT);
     if (st->why[0] != '\0')
-        y += detail_row(s, x, y, w, label_w, bottom, "Why", st->why, LOOK_TEXT);
+        view_kv(ui, kui_key("why"), label_w, "Why", st->why, KUI_C_TEXT);
     if (st->pid > 0)
         snprintf(text, sizeof text, "pid %ld", (long)st->pid);
     else
-        snprintf(text, sizeof text, "none");
-    y += detail_row(s, x, y, w, label_w, bottom, "Process", text, LOOK_TEXT);
+        strlcpy(text, "none", sizeof text);
+    view_kv(ui, kui_key("process"), label_w, "Process", text, KUI_C_TEXT);
     snprintf(text, sizeof text, "%u", st->restarts);
-    y += detail_row(s, x, y, w, label_w, bottom, "Restarts", text, LOOK_TEXT);
+    view_kv(ui, kui_key("restarts"), label_w, "Restarts", text, KUI_C_TEXT);
     init_last_exit_text(st, text, sizeof text);
-    y += detail_row(s, x, y, w, label_w, bottom, "Last exit", text,
-                    (st->flags & INIT_SERVICE_EXITED) && st->last_exit != 0
-                    ? status_color(STATUS_WARN) : LOOK_TEXT);
-    y += detail_row(s, x, y, w, label_w, bottom, "Should run",
-                    (st->flags & INIT_SERVICE_WANTED) ? "yes" : "no", LOOK_TEXT);
+    view_kv(ui, kui_key("exit"), label_w, "Last exit", text,
+            (st->flags & INIT_SERVICE_EXITED) && st->last_exit != 0 ? KUI_C_WARNING
+                                                                    : KUI_C_TEXT);
+    view_kv(ui, kui_key("wanted"), label_w, "Should run",
+            (st->flags & INIT_SERVICE_WANTED) ? "yes" : "no", KUI_C_TEXT);
     init_flags_text(st->flags, text, sizeof text);
     if (text[0] != '\0')
-        detail_row(s, x, y, w, label_w, bottom, "Notes", text, LOOK_TEXT);
-    s->clip = saved;
+        view_kv(ui, kui_key("notes"), label_w, "Notes", text, KUI_C_TEXT);
+}
+
+static void details(kui_ui *ui, const struct snapshot *snap)
+{
+    view_card(ui, KUI_KEY("details"), .width = KUI_GROW, .height = KUI_GROW, .gap = 2,
+             .name = "What initk says", .pad = { .left = 16, .right = 16, .top = 12,
+                                                 .bottom = 12 }) {
+        kui_scroll(ui, KUI_KEY("scroll"), .width = KUI_GROW, .height = KUI_GROW) {
+            kui_column(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 2)
+                details_body(ui, snap);
+        }
+    }
 }
 
 /* --------------------------------------------------------------- list -- */
 
-void services_draw(struct gfx_surface *s, const struct layout *l)
+struct columns {
+    int32_t name, state, notes, restarts;   /* widths; notes 0: not shown */
+};
+
+static void cell(kui_ui *ui, uint64_t key, const char *text, int32_t w, enum kui_align align,
+                 enum kui_color_token color)
+{
+    kui_text(ui, text, .key = key, .width = KUI_FIXED(w), .height = KUI_GROW,
+             .text_align = align, .pad = { .right = 10 }, .color = KUI_TOKEN(color));
+}
+
+static void head_cell(kui_ui *ui, uint64_t key, const char *text, int32_t w,
+                      enum kui_align align)
+{
+    kui_text(ui, text, .key = key, .width = KUI_FIXED(w), .height = KUI_GROW,
+             .text_align = align, .pad = { .right = 10 }, .font = KUI_FONT(KUI_F_CAPTION),
+             .color = KUI_TOKEN(KUI_C_TEXT_3));
+}
+
+static void service_row(kui_ui *ui, uint32_t i, const struct columns *c, bool chosen)
+{
+    const struct init_service_brief *sv = &app.snap->services[i];
+    enum status st = service_state_status(sv->state);
+    char notes[96], restarts[16], name[240];
+    init_flags_text(sv->flags, notes, sizeof notes);
+    snprintf(restarts, sizeof restarts, "%u", sv->restarts);
+    snprintf(name, sizeof name, "%s, %s, %u restart%s%s%s", sv->name,
+             init_state_text(sv->state), sv->restarts, sv->restarts == 1 ? "" : "s",
+             notes[0] ? ", " : "", notes);
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("service", i), .checked = chosen, .name = name) {
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 8, .right = 4 }) {
+            kui_row(ui, KUI_KEY("dot-box"), .width = KUI_FIXED(26), .align_y = KUI_CENTER)
+                view_dot(ui, kui_key("dot"), status_token(st));
+            cell(ui, kui_key("name"), sv->name, c->name, KUI_START, KUI_C_TEXT);
+            cell(ui, kui_key("state"), init_state_text(sv->state), c->state, KUI_START,
+                 st == STATUS_OK || st == STATUS_NONE ? KUI_C_TEXT_2 : status_token(st));
+            if (c->notes > 0)
+                cell(ui, kui_key("notes"), notes, c->notes, KUI_START, KUI_C_TEXT_3);
+            kui_box(ui, .width = KUI_GROW);
+            cell(ui, kui_key("restarts"), restarts, c->restarts, KUI_END,
+                 sv->restarts > 0 ? KUI_C_TEXT : KUI_C_TEXT_3);
+        }
+    }
+}
+
+kui_id services_list_id(void)
+{
+    static const char *const path[] = { "sm", "body", "content", "page", "services", "two",
+                                        "list", "rows" };
+    return view_id(path, 8);
+}
+
+void services_view(kui_ui *ui)
 {
     const struct snapshot *snap = app.snap;
-    struct gfx_rect b = l->body;
     char text[200];
     const char *why = unavailable(snap, text, sizeof text);
     if (why != NULL) {
-        struct gfx_rect r = gfx_rect_make(b.x + 40, b.y + 40, b.w - 80 > 0 ? b.w - 80 : 0,
-                                          b.h - 40 > 0 ? b.h - 40 : 0);
-        gfx_draw_text_wrapped(s, fonts.normal, r, why, GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        view_note(ui, why);
         return;
     }
-    struct services_layout d;
-    services_layout(l, &d);
+    int32_t w = view_page_width();
+    bool beside = w >= 760;
+    int32_t list_w = beside ? w - w * 38 / 100 - 12 : w;
+    struct columns c;
+    int32_t inner = list_w - 8 - 8 - 26 - 4;
+    c.name = inner >= 520 ? 190 : 140;
+    c.state = inner >= 520 ? 150 : 124;
+    c.restarts = 64;
+    c.notes = inner - c.name - c.state - c.restarts;
+    if (c.notes < 80)
+        c.notes = 0;
     services_summary(snap->services, snap->service_count, snap->service_total, text,
                      sizeof text);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(b.x + 14, b.y, b.w - 28, 30), text,
-                     GFX_ALIGN_LEFT, LOOK_TEXT_2);
-
-    struct gfx_rect list = d.list, inner = d.inner;
-    look_card(s, list);
-    int32_t x_name = inner.x + 30, x_restarts = inner.x + inner.w - 70;
-    int32_t x_state = x_name + (inner.w >= 520 ? 190 : 140);
-    int32_t x_notes = x_state + 150;
-    bool notes = x_notes + 80 <= x_restarts;
-    if (!notes)
-        x_notes = x_restarts;
-    int32_t hy = list.y + 4 + (HEAD_H - fonts.small->line_height) / 2;
-    gfx_draw_text(s, fonts.small, x_name, hy, "Name", LOOK_TEXT_3);
-    gfx_draw_text(s, fonts.small, x_state, hy, "State", LOOK_TEXT_3);
-    if (notes)
-        gfx_draw_text(s, fonts.small, x_notes, hy, "Notes", LOOK_TEXT_3);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(x_restarts, list.y + 4, 60, HEAD_H),
-                     "Restarts", GFX_ALIGN_RIGHT, LOOK_TEXT_3);
-    look_separator(s, list.x + 8, list.y + HEAD_H + 2, list.w - 16);
-
-    int64_t total = (int64_t)snap->service_count * ROW_H;
-    scroll_by(&app.services_scroll, 0, total, inner.h);
     int selected = selected_row(snap);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, inner);
-    for (uint32_t i = (uint32_t)(app.services_scroll / ROW_H); i < snap->service_count; i++) {
-        int32_t y = inner.y + (int32_t)((int64_t)i * ROW_H - app.services_scroll);
-        if (y >= inner.y + inner.h)
-            break;
-        const struct init_service_brief *sv = &snap->services[i];
-        struct gfx_rect rr = gfx_rect_make(inner.x + 4, y, inner.w - 8, ROW_H - 2);
-        if ((int)i == selected)
-            gfx_fill_round_rect(s, rr, 5, COLOR_SELECTED);
-        else if ((int)i == app.service_hover)
-            gfx_fill_round_rect(s, rr, 5, LOOK_HOVER);
-        int32_t ty = y + (ROW_H - 2 - fonts.normal->line_height) / 2;
-        enum status st = service_state_status(sv->state);
-        draw_status_dot(s, inner.x + 16, y + (ROW_H - 2) / 2, st);
-        gfx_draw_text_fit(s, fonts.normal, x_name, ty, sv->name, x_state - x_name - 10,
-                          LOOK_TEXT);
-        gfx_draw_text_fit(s, fonts.normal, x_state, ty, init_state_text(sv->state),
-                          x_notes - x_state - 10,
-                          st == STATUS_OK || st == STATUS_NONE ? LOOK_TEXT_2 : status_color(st));
-        if (notes) {
-            init_flags_text(sv->flags, text, sizeof text);
-            gfx_draw_text_fit(s, fonts.normal, x_notes, ty, text, x_restarts - x_notes - 10,
-                              LOOK_TEXT_3);
+    kui_column(ui, KUI_KEY("services"), .width = KUI_GROW, .height = KUI_GROW, .gap = 4) {
+        kui_text(ui, text, KUI_KEY("summary"), .width = KUI_GROW, .height = KUI_FIXED(30),
+                 .pad = { .left = 2 }, .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_row(ui, KUI_KEY("two"), .width = KUI_GROW, .height = KUI_GROW,
+                .gap = beside ? 12 : 0) {
+            view_card(ui, KUI_KEY("list"), .width = KUI_FIXED(list_w), .height = KUI_GROW,
+                     .pad = KUI_EDGES(4), .gap = 2) {
+                kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(HEAD_H - 2),
+                        .align_y = KUI_CENTER, .pad = { .left = 34, .right = 4 }) {
+                    head_cell(ui, kui_key("name"), "Name", c.name, KUI_START);
+                    head_cell(ui, kui_key("state"), "State", c.state, KUI_START);
+                    if (c.notes > 0)
+                        head_cell(ui, kui_key("notes"), "Notes", c.notes, KUI_START);
+                    kui_box(ui, .width = KUI_GROW);
+                    head_cell(ui, kui_key("restarts"), "Restarts", c.restarts, KUI_END);
+                }
+                kui_row(ui, KUI_KEY("line"), .width = KUI_GROW, .pad = { .left = 4, .right = 4 })
+                    kui_separator(ui);
+                if (snap->service_count == 0) {
+                    view_note(ui, "initk has no services");
+                } else {
+                    struct kui_range in;
+                    kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                             .count = snap->service_count, .item_height = ROW_H,
+                             .value = selected, .msg = MSG_SERVICE_ROWS, .name = "Services") {
+                        for (uint32_t i = in.first; i < in.first + in.count &&
+                                                    i < snap->service_count; i++)
+                            service_row(ui, i, &c, (int)i == selected);
+                    }
+                }
+            }
+            if (beside)
+                details(ui, snap);
         }
-        snprintf(text, sizeof text, "%u", sv->restarts);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x_restarts, y, 60, ROW_H - 2), text,
-                         GFX_ALIGN_RIGHT, sv->restarts > 0 ? LOOK_TEXT : LOOK_TEXT_3);
+        if (!beside)
+            kui_column(ui, KUI_KEY("below"), .width = KUI_GROW,
+                       .height = KUI_FIXED(view_page_height() * 45 / 100))
+                details(ui, snap);
     }
-    if (snap->service_count == 0)
-        gfx_draw_text_in(s, fonts.normal, inner, "initk has no services", GFX_ALIGN_CENTER,
-                         LOOK_TEXT_3);
-    s->clip = saved;
-    service_bar.rect = gfx_rect_make(list.x + list.w - LOOK_SCROLLBAR_SIZE - 2, inner.y,
-                                     LOOK_SCROLLBAR_SIZE, inner.h);
-    service_bar.vertical = true;
-    service_bar.total = total;
-    service_bar.visible = inner.h;
-    service_bar.position = app.services_scroll;
-    look_scrollbar_draw(s, &service_bar);
-
-    draw_details(s, d.details, snap);
 }
 
 /* -------------------------------------------------------------- input -- */
 
-static void ensure_visible(const struct services_layout *d, int row)
+bool services_update(const struct kui_msg *m)
 {
-    if (row < 0)
-        return;
-    int64_t top = (int64_t)row * ROW_H;
-    if (top < app.services_scroll)
-        app.services_scroll = top;
-    else if (top + ROW_H > app.services_scroll + d->inner.h)
-        app.services_scroll = top + ROW_H - d->inner.h;
-    if (app.services_scroll < 0)
-        app.services_scroll = 0;
-}
-
-bool services_pointer(const struct layout *l, const struct input_event *e)
-{
-    const struct snapshot *snap = app.snap;
-    char text[200];
-    if (unavailable(snap, text, sizeof text) != NULL)
+    if (m->msg != MSG_SERVICE_ROWS)
         return false;
-    struct services_layout d;
-    services_layout(l, &d);
-    int64_t total = (int64_t)snap->service_count * ROW_H;
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    bool changed = false;
-    if (app.dragging) {
-        if (released) {
-            app.dragging = false;
-            service_bar.pressed = false;
-            return true;
-        }
-        int64_t pos = look_scrollbar_position_at(&service_bar, e->y - app.drag_offset);
-        return scroll_by(&app.services_scroll, pos - app.services_scroll, total, d.inner.h);
-    }
-    if (e->wheel != 0 && gfx_rect_contains(d.list, e->x, e->y))
-        return scroll_by(&app.services_scroll, -(int64_t)e->wheel * ROW_H * 3, total,
-                         d.inner.h);
-    enum look_scroll_part part = look_scrollbar_hit(&service_bar, e->x, e->y);
-    if (part != service_bar.hot) {
-        service_bar.hot = part;
-        changed = true;
-    }
-    if (pressed && part != LOOK_SCROLL_NONE) {
-        if (part == LOOK_SCROLL_THUMB) {
-            app.dragging = true;
-            service_bar.pressed = true;
-            app.drag_offset = e->y - look_scrollbar_thumb(&service_bar).y;
-        } else {
-            scroll_by(&app.services_scroll, part == LOOK_SCROLL_PAGE_BACK ? -d.inner.h
-                                                                          : d.inner.h,
-                      total, d.inner.h);
-        }
-        return true;
-    }
-    int hover = -1;
-    if (gfx_rect_contains(d.inner, e->x, e->y)) {
-        int64_t at = (int64_t)(e->y - d.inner.y) + app.services_scroll;
-        if (at >= 0 && at / ROW_H < (int64_t)snap->service_count)
-            hover = (int)(at / ROW_H);
-    }
-    if (hover != app.service_hover) {
-        app.service_hover = hover;
-        changed = true;
-    }
-    if (pressed && hover >= 0 && hover != selected_row(snap)) {
-        select_row(snap, hover);
-        changed = true;
-    }
-    return changed;
-}
-
-bool services_key(const struct layout *l, const struct input_event *e)
-{
-    const struct snapshot *snap = app.snap;
-    char text[200];
-    if (unavailable(snap, text, sizeof text) != NULL || snap->service_count == 0)
-        return false;
-    struct services_layout d;
-    services_layout(l, &d);
-    int page = d.inner.h / ROW_H - 1;
-    if (page < 1) page = 1;
-    int last = (int)snap->service_count - 1;
-    int sel = selected_row(snap);
-    switch (e->key) {
-    case KEY_DOWN:      sel = sel < 0 ? 0 : sel + 1; break;
-    case KEY_UP:        sel = sel <= 0 ? 0 : sel - 1; break;
-    case KEY_PAGE_DOWN: sel = sel < 0 ? 0 : sel + page; break;
-    case KEY_PAGE_UP:   sel = sel - page; break;
-    case KEY_HOME:      sel = 0; break;
-    case KEY_END:       sel = last; break;
-    default:            return false;
-    }
-    if (sel > last) sel = last;
-    if (sel < 0) sel = 0;
-    if (sel == selected_row(snap))
-        return false;
-    select_row(snap, sel);
-    ensure_visible(&d, sel);
+    if (app.snap != NULL && m->value >= 0)
+        select_row(app.snap, (int)m->value);
     return true;
+}
+
+void services_copy(void)
+{
+    const struct snapshot *snap = app.snap;
+    if (snap == NULL || app.service_selected[0] == '\0' ||
+        strcmp(snap->service_asked, app.service_selected) != 0 ||
+        snap->service_detail_error < 0) {
+        app_message(true, "Select a service to copy what initk says about it.");
+        return;
+    }
+    const struct init_service_status *st = &snap->service_detail;
+    char since[64], last[96], notes[96], text[800];
+    init_since_text(st->since_ms, since, sizeof since);
+    init_last_exit_text(st, last, sizeof last);
+    init_flags_text(st->flags, notes, sizeof notes);
+    int n = snprintf(text, sizeof text,
+                     "%s: %s\nstate %s since %s%s%s\nprocess %ld, %u restart%s, last exit %s\n"
+                     "should run: %s%s%s\n",
+                     st->name, st->description, init_state_text(st->state), since,
+                     st->why[0] ? ", " : "", st->why, (long)st->pid, st->restarts,
+                     st->restarts == 1 ? "" : "s", last,
+                     (st->flags & INIT_SERVICE_WANTED) ? "yes" : "no", notes[0] ? "; " : "",
+                     notes);
+    if (n < 0)
+        return;
+    app_copy_text(st->name, text, (size_t)n < sizeof text ? (size_t)n : sizeof text - 1);
 }

@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include "proc/process.h"
 #include "proc/programs.h"
+#include "fs/vfs.h"
 #include "test/ktest.h"
 
 static int run(const char *const *argv, size_t argc)
@@ -30,8 +31,15 @@ KTEST(the_search_app_passes_its_selftest)
     const void *image;
     size_t size;
     KCHECK(program_find("search", &image, &size));
-    const char *selftest[] = { "search", "--selftest" };
-    KCHECK_EQ(run(selftest, 2), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL) {
+        const char *selftest[] = { "search", "--selftest", "--golden-out", "/disk/Kovalen Golden" };
+        KCHECK_EQ(run(selftest, 4), 0);
+    } else {
+        const char *selftest[] = { "search", "--selftest" };
+        KCHECK_EQ(run(selftest, 2), 0);
+    }
     const char *bad[] = { "search", "--no-such-option" };
     KCHECK_EQ(run(bad, 2), 2);
 }

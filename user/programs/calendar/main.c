@@ -485,6 +485,14 @@ static void paint(void *user, struct gfx_surface *s, struct gfx_rect r,
  * fits the 60-point tab as it always has (the reference pictures). */
 static uint32_t tab_template;
 
+/* A tool bar button's width in points, as kui's button lays its label
+ * out: the label in the body font and 16 points a side. (Measured here
+ * because the title's room is worked out from it.) */
+static int32_t button_w(kui_ui *ui, const char *label)
+{
+    return gfx_text_width(kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100), label) + 32;
+}
+
 void calendar_view(kui_ui *ui, const void *state, void *user)
 {
     (void)state;
@@ -513,8 +521,8 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
         /* the tool bar: today, the arrows, the title; from the right the
          * new event button, the search box and the view tabs; a line
          * under it (drawn first, so the controls are on top) */
-        int32_t today_w = look_button_width("Today");
-        int32_t new_w = look_button_width("+ New event");
+        int32_t today_w = button_w(ui, "Today");
+        int32_t new_w = button_w(ui, "+ New event");
         int32_t search_w = w >= 900 ? 200 : w >= 760 ? 150 : 110;
         int32_t tabs_x = w - 12 - new_w - 10 - search_w - 12 - 3 * 62;
         int32_t title_x = 12 + today_w + 6 + 64 + 8;

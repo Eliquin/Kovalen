@@ -11,6 +11,7 @@
  * the driver; that is in the log, and the message says so.
  */
 #include "command.h"
+#include "json_text.h"
 #include "fileops/fileops.h"
 #include "lib/errno.h"
 #include "lib/time.h"
@@ -333,26 +334,21 @@ static void json_raw(struct command *c, const char *text)
     command_write(c, text, strlen(text));
 }
 
+/* Text from outside (file names, account names) as a JSON string: what
+ * isn't valid UTF-8 becomes \ufffd, so the output stays valid JSON
+ * (json_text.c; tested on the host in lib_test.c). */
 static void json_quoted(struct command *c, const char *text)
 {
     command_write(c, "\"", 1);
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        char esc[8];
-        switch (*p) {
-        case '"':  json_raw(c, "\\\""); break;
-        case '\\': json_raw(c, "\\\\"); break;
-        case '\n': json_raw(c, "\\n"); break;
-        case '\r': json_raw(c, "\\r"); break;
-        case '\t': json_raw(c, "\\t"); break;
-        default:
-            if (*p < 0x20 || *p == 0x7f) {
-                snprintf(esc, sizeof esc, "\\u%04x", *p);
-                json_raw(c, esc);
-            } else {
-                /* UTF-8 passes as it is: JSON text is UTF-8. */
-                command_write(c, p, 1);
-            }
-        }
+    const unsigned char *p = (const unsigned char *)text;
+    size_t left = strlen(text);
+    while (left > 0) {
+        char piece[JSON_TEXT_PIECE_MAX];
+        size_t used;
+        size_t n = json_text_piece(p, left, piece, &used);
+        command_write(c, piece, n);
+        p += used;
+        left -= used;
     }
     command_write(c, "\"", 1);
 }

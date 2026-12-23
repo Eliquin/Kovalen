@@ -15,9 +15,6 @@
  */
 #include "sysmon.h"
 
-#define ROW_H   22
-
-static int64_t page_total;
 
 /* The interpreter card's lines. */
 size_t firmware_summary_rows(const struct snapshot *snap, char rows[][2][120], size_t max)
@@ -68,137 +65,144 @@ size_t firmware_summary_rows(const struct snapshot *snap, char rows[][2][120], s
     return n;
 }
 
-static int32_t card_top(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, int32_t h,
-                        const char *title, const char *note, bool draw)
+/* A kernel string field as text: up to its NUL or the field's end, so a
+ * field the kernel filled to the brim is never read past. */
+static void field_text(char *out, size_t size, const char *field, size_t field_size)
 {
-    if (draw) {
-        look_card(s, gfx_rect_make(x, y, w, h));
-        gfx_draw_text(s, fonts.medium, x + 16, y + 14, title, LOOK_TEXT);
-        if (note != NULL)
-            gfx_draw_text_fit(s, fonts.small, x + 16 + gfx_text_width(fonts.medium, title) + 12,
-                              y + 18, note, w - 48 - gfx_text_width(fonts.medium, title),
-                              LOOK_TEXT_3);
-    }
-    return y + 46;
+    size_t n = strnlen(field, field_size);
+    if (n >= size)
+        n = size - 1;
+    memcpy(out, field, n);
+    out[n] = '\0';
 }
 
-static int32_t draw_summary(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+/* A card's title with a note beside it. */
+static void card_title(kui_ui *ui, const char *title, const char *note)
+{
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(32),
+            .align_y = KUI_CENTER, .gap = 12) {
+        kui_text(ui, title, KUI_KEY("title"), .font = KUI_FONT(KUI_F_SUBTITLE));
+        if (note != NULL)
+            kui_text(ui, note, KUI_KEY("note"), .width = KUI_GROW,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+    }
+}
+
+#define CARD_PAD .pad = { .left = 16, .right = 16, .top = 12, .bottom = 12 }
+
+static void summary_card(kui_ui *ui, int32_t w)
 {
     static char rows[8][2][120];
     size_t n = firmware_summary_rows(app.snap, rows, 8);
-    int32_t h = 46 + (int32_t)n * ROW_H + 10;
-    int32_t ry = card_top(s, x, y, w, h, "The firmware's code (AML)", NULL, draw);
-    for (size_t i = 0; draw && i < n; i++)
-        draw_key_value(s, x + 16, ry + (int32_t)i * ROW_H, w > 520 ? 160 : 130, w - 32,
-                       rows[i][0], rows[i][1],
-                       strncmp(rows[i][1], "not", 3) == 0 || strncmp(rows[i][1], "off", 3) == 0
-                           ? COLOR_NONE : LOOK_TEXT);
-    return h;
+    view_card(ui, KUI_KEY("aml"), .width = KUI_GROW, .gap = 0, CARD_PAD,
+             .name = "The firmware's code (AML)") {
+        card_title(ui, "The firmware's code (AML)", NULL);
+        for (size_t i = 0; i < n; i++)
+            view_kv(ui, kui_key_n("row", i), w > 520 ? 160 : 130, rows[i][0], rows[i][1],
+                    strncmp(rows[i][1], "not", 3) == 0 || strncmp(rows[i][1], "off", 3) == 0
+                        ? KUI_C_DISABLED : KUI_C_TEXT);
+    }
 }
 
-static int32_t draw_devices(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static void devices_card(kui_ui *ui, int32_t w)
 {
     const struct hwinfo_firmware *f = &app.snap->firmware;
     uint32_t n = app.snap->firmware_valid ? f->device_count : 0;
     if (n > HWINFO_FW_DEVICES_MAX)
         n = HWINFO_FW_DEVICES_MAX;
-    int32_t h = 46 + (int32_t)(n > 0 ? n : 1) * ROW_H + 10;
     char note[80];
     snprintf(note, sizeof note, "%u present (their _STA)%s", n,
              (f->flags & HWINFO_FW_DEVICES_TRUNCATED) ? ", more than fit" : "");
-    int32_t ry = card_top(s, x, y, w, h, "Devices", note, draw);
-    if (!draw)
-        return h;
-    if (n == 0) {
-        gfx_draw_text_fit(s, fonts.normal, x + 16, ry,
-                          !app.snap->firmware_valid || f->aml_state != HWINFO_AML_RUNNING
-                              ? "Not listed: the AML interpreter is not running."
-                          : !(f->flags & HWINFO_FW_DEVICES_READ) ? "Not listed yet."
-                                                                 : "None worth listing.",
-                          w - 32, COLOR_NONE);
-        return h;
-    }
     int32_t kind_w = w > 620 ? 220 : 170;
-    for (uint32_t i = 0; i < n; i++) {
-        char kind[32], path[48];
-        strlcpy(kind, f->devices[i].kind, sizeof kind);
-        strlcpy(path, f->devices[i].path, sizeof path);
-        gfx_draw_text_fit(s, fonts.normal, x + 16, ry + (int32_t)i * ROW_H, kind, kind_w - 8,
-                          LOOK_TEXT_2);
-        gfx_draw_text_fit(s, fonts.mono, x + 16 + kind_w, ry + (int32_t)i * ROW_H, path,
-                          w - 32 - kind_w, LOOK_TEXT);
+    view_card(ui, KUI_KEY("devices"), .width = KUI_GROW, .gap = 0, CARD_PAD,
+             .name = "Firmware devices") {
+        card_title(ui, "Devices", note);
+        if (n == 0) {
+            kui_text(ui, !app.snap->firmware_valid || f->aml_state != HWINFO_AML_RUNNING
+                             ? "Not listed: the AML interpreter is not running."
+                         : !(f->flags & HWINFO_FW_DEVICES_READ) ? "Not listed yet."
+                                                                : "None worth listing.",
+                     KUI_KEY("none"), .width = KUI_GROW, .color = KUI_TOKEN(KUI_C_DISABLED));
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            /* The kernel's strings, cut to their fields (outside data). */
+            char kind[sizeof f->devices[i].kind + 1], path[sizeof f->devices[i].path + 1];
+            field_text(kind, sizeof kind, f->devices[i].kind, sizeof f->devices[i].kind);
+            field_text(path, sizeof path, f->devices[i].path, sizeof f->devices[i].path);
+            kui_row(ui, KUI_KEY_N("device", i), .width = KUI_GROW, .height = KUI_FIXED(22)) {
+                kui_text(ui, kind, KUI_KEY("kind"), .width = KUI_FIXED(kind_w),
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_text(ui, path, KUI_KEY("path"), .width = KUI_GROW,
+                         .font = KUI_FONT(KUI_F_MONO));
+            }
+        }
     }
-    return h;
 }
 
-static int32_t draw_events(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static void events_card(kui_ui *ui, int32_t w)
 {
     const struct snapshot *snap = app.snap;
     const struct hwinfo_firmware *f = &snap->firmware;
     uint32_t n = snap->firmware_valid ? f->event_count : 0;
     if (n > HWINFO_FW_EVENTS_MAX)
         n = HWINFO_FW_EVENTS_MAX;
-    int32_t h = 46 + (int32_t)(n > 0 ? n : 1) * ROW_H + 10;
     char note[80];
     snprintf(note, sizeof note, "the last %u of %lu since boot, newest first", n,
              (unsigned long)f->event_sequence);
-    int32_t ry = card_top(s, x, y, w, h, "Recent firmware events", note, draw);
-    if (!draw)
-        return h;
-    if (n == 0) {
-        gfx_draw_text_fit(s, fonts.normal, x + 16, ry, "None since boot.", w - 32, COLOR_NONE);
-        return h;
-    }
     int32_t when_w = 110, path_w = w > 700 ? 250 : 180;
-    for (uint32_t k = 0; k < n; k++) {
-        const struct hwinfo_fw_event *e = &f->events[n - 1 - k];
-        int32_t ey = ry + (int32_t)k * ROW_H;
-        char when[48], what[120], path[52];
-        uint64_t ago = snap->uptime_system_ms > e->uptime_ms ? snap->uptime_system_ms - e->uptime_ms
-                                                             : 0;
-        format_duration(ago, when, sizeof when);
-        size_t wl = strlen(when);
-        snprintf(when + wl, sizeof when - wl, " ago");
-        fw_event_text(e, what, sizeof what);
-        strlcpy(path, e->path, sizeof path);
-        gfx_draw_text_fit(s, fonts.normal, x + 16, ey, when, when_w - 8, LOOK_TEXT_3);
-        gfx_draw_text_fit(s, fonts.mono, x + 16 + when_w, ey, path, path_w - 8, LOOK_TEXT);
-        gfx_draw_text_fit(s, fonts.normal, x + 16 + when_w + path_w, ey, what,
-                          w - 32 - when_w - path_w, LOOK_TEXT_2);
+    view_card(ui, KUI_KEY("events"), .width = KUI_GROW, .gap = 0, CARD_PAD,
+             .name = "Recent firmware events") {
+        card_title(ui, "Recent firmware events", note);
+        if (n == 0)
+            kui_text(ui, "None since boot.", KUI_KEY("none"), .width = KUI_GROW,
+                     .color = KUI_TOKEN(KUI_C_DISABLED));
+        for (uint32_t k = 0; k < n; k++) {
+            const struct hwinfo_fw_event *e = &f->events[n - 1 - k];
+            char when[48], what[120], path[sizeof e->path + 1];
+            uint64_t ago = snap->uptime_system_ms > e->uptime_ms
+                               ? snap->uptime_system_ms - e->uptime_ms : 0;
+            format_duration(ago, when, sizeof when);
+            size_t wl = strlen(when);
+            snprintf(when + wl, sizeof when - wl, " ago");
+            fw_event_text(e, what, sizeof what);
+            field_text(path, sizeof path, e->path, sizeof e->path);
+            kui_row(ui, KUI_KEY_N("event", k), .width = KUI_GROW, .height = KUI_FIXED(22)) {
+                kui_text(ui, when, KUI_KEY("when"), .width = KUI_FIXED(when_w),
+                         .color = KUI_TOKEN(KUI_C_TEXT_3));
+                kui_text(ui, path, KUI_KEY("path"), .width = KUI_FIXED(path_w),
+                         .font = KUI_FONT(KUI_F_MONO));
+                kui_text(ui, what, KUI_KEY("what"), .width = KUI_GROW,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
     }
-    return h;
 }
 
-static int32_t layout(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
-{
-    bool wide = w >= 980;
-    int32_t lw = wide ? (w - 12) * 45 / 100 : w, rw = wide ? w - lw - 12 : w;
-    int32_t ly = y;
-    ly += draw_summary(s, x, ly, lw, draw) + 12;
-    ly += draw_devices(s, x, ly, lw, draw) + 12;
-    if (!wide)
-        return ly + draw_events(s, x, ly, w, draw) + 12 - y;
-    int32_t ry = y + draw_events(s, x + lw + 12, y, rw, draw) + 12;
-    return (ly > ry ? ly : ry) - y;
-}
-
-void firmware_draw(struct gfx_surface *s, const struct layout *l)
+void firmware_view(kui_ui *ui)
 {
     if (app.snap == NULL) {
-        gfx_draw_text_in(s, fonts.normal, l->body, "Measuring...", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+        view_note(ui, "Measuring...");
         return;
     }
-    struct gfx_rect b = l->body;
-    int32_t x = b.x + 12, w = b.w - 24;
-    page_total = layout(s, x, 0, w, false);
-    scroll_by(&app.firmware_scroll, 0, page_total, b.h);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, b);
-    layout(s, x, b.y - (int32_t)app.firmware_scroll, w, true);
-    s->clip = saved;
-}
-
-bool firmware_pointer(const struct layout *l, const struct input_event *e)
-{
-    return page_scroll_pointer(&app.firmware_scroll, page_total, l, e);
+    int32_t w = view_page_width();
+    bool wide = w >= 980;
+    int32_t lw = wide ? (w - 12) * 45 / 100 : w, rw = wide ? w - lw - 12 : w;
+    kui_scroll(ui, KUI_KEY("firmware"), .width = KUI_GROW, .height = KUI_GROW) {
+        if (wide) {
+            kui_row(ui, KUI_KEY("two"), .width = KUI_GROW, .gap = 12, .pad = { .right = 12, .bottom = 8 }) {
+                kui_column(ui, KUI_KEY("left"), .width = KUI_FIXED(lw), .gap = 12) {
+                    summary_card(ui, lw);
+                    devices_card(ui, lw);
+                }
+                kui_column(ui, KUI_KEY("right"), .width = KUI_GROW, .gap = 12)
+                    events_card(ui, rw);
+            }
+        } else {
+            kui_column(ui, KUI_KEY("one"), .width = KUI_GROW, .gap = 12, .pad = { .right = 12, .bottom = 8 }) {
+                summary_card(ui, w);
+                devices_card(ui, w);
+                events_card(ui, w);
+            }
+        }
+    }
 }

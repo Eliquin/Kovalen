@@ -1808,6 +1808,8 @@ uint64_t snapshot_latest_seq(void)
 
 uint32_t sensor_history(const char *key, int64_t *out, uint32_t max)
 {
+    if (scene_active)
+        return scene_history(key, out, max);   /* the made-up machine's (scene.c) */
     uint32_t n = 0;
     mutex_lock(&lock);
     for (uint32_t i = 0; i < tracked_count; i++)

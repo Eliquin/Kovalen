@@ -454,7 +454,7 @@ KTEST(kondensar_refuses_every_unsafe_archive)
     KCHECK(said("huge.bin"));
     KCHECK_EQ(count_tree(target, NULL), 0);
 
-    /* 400 MiB on a 256 MiB disk. */
+    /* 1024 MiB on a 512 MiB disk. */
     target = fresh("nospace");
     KCHECK_RUN(KZ(CRED_ROOT, "extract", at(kz, "nospace.zip"), "-C", target, "--max-ratio", "0"),
                KZ_ERR_NO_SPACE);

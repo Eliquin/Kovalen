@@ -10,7 +10,8 @@
  * joins through the resampler, the engine against a pretend sound card,
  * a library scan and its cache in /tmp, a few thousand damaged files
  * (the "fast" part: fewer than the full run), and the decoding speed
- * (see user/programs/music/selftest.c for the full list).
+ * (see user/programs/music/selftest.c for the full list), and the window's
+ * reference pictures (scenes.c), hashed.
  *
  * Here we only start it and check its exit code. It also checks, for
  * free, that the program loads at all: an ELF that fails to start would
@@ -19,6 +20,7 @@
 #include <stdint.h>
 #include "proc/process.h"
 #include "proc/programs.h"
+#include "fs/vfs.h"
 #include "test/ktest.h"
 
 /* Start a program (from the kernel) and wait for its exit code. Returns
@@ -50,7 +52,12 @@ KTEST(music_program_is_installed)
 
 KTEST(music_core_passes_its_self_test)
 {
-    KCHECK_EQ(RUN("music", "--selftest", "fast"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("music", "--selftest", "fast", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("music", "--selftest", "fast"), 0);
 }
 
 KTEST(music_refuses_unknown_arguments)

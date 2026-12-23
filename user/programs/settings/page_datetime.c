@@ -1,5 +1,6 @@
 /*
- * page_datetime.c - Date & Time: the clock, a calendar, the uptime.
+ * page_datetime.c - Time & Language: the clock, a calendar, the clock
+ * formats, the time zone and the uptime (Region is its sub-page).
  *
  * Kovalen reads the date from the computer's real-time clock chip
  * (src/drivers/rtc.c) when it starts, and counts on from there with its
@@ -7,25 +8,26 @@
  * Windows does on a computer that also starts Windows).
  *
  * CHANGING IT (root; abi/clock.h)
- *   "Set Date & Time..."  a sheet with the date (YYYY-MM-DD) and the time
- *                         (HH:MM or HH:MM:SS): CLOCK_OP_SET writes the
- *                         clock and the chip.
- *   "Change..." (zone)    a sheet that steps through the zones below:
+ *   "Set Date & Time"     a dialog with a calendar for the date and a time
+ *                         box (hours and minutes; the seconds start at 0):
+ *                         CLOCK_OP_SET writes the clock and the chip. No
+ *                         text to parse, so no date can be mistyped.
+ *   "Change..." (zone)    a dialog listing the zones below:
  *                         CLOCK_OP_SET_ZONE moves the clock by the
  *                         difference and the kernel keeps the choice in
  *                         root's clock.conf. Fixed offsets: summer time is
  *                         not followed by itself.
  * Anyone else sees both buttons greyed out (the kernel says -EPERM too).
  *
- * The calendar starts its weeks on Monday (ISO 8601, as in most of the
- * world); model.c works out where the 1st falls. The arrows page through
- * the months; "Today" comes back.
+ * The calendar is kui's (kui_calendar: the one the taskbar shows); its
+ * arrows page through the months, "Today" comes back.
  */
 #include "settingsapp.h"
 #include "desktop_prefs.h"
 
-enum { ID_MONTH = 1, ID_TODAY, ID_SET_TIME, ID_SET_ZONE, ID_DATE_FIELD, ID_TIME_FIELD,
-       ID_ZONE_STEP, ID_OK, ID_CANCEL, ID_FORMAT /* ... + FORMAT_COUNT - 1: last */ };
+enum { ID_MONTH = 1, ID_TODAY, ID_DAY, ID_SET_TIME, ID_SET_ZONE, ID_OK, ID_CANCEL,
+       ID_ZONE_PICK, ID_PICK_DAY, ID_MONTH_PICK, ID_PICK_TIME,
+       ID_FORMAT /* ... + FORMAT_COUNT - 1: one per clock format switch */ };
 
 /* The clock format switches: [clock] and [calendar] keys of the desktop's
  * settings (desktop_prefs.h), each read by the desktop within 2 s. */
@@ -72,9 +74,6 @@ static const struct { int16_t minutes; const char *places; } zones[] = {
 static struct clock_zone zone;          /* the kernel's (flags: chosen, aligned) */
 static bool root;
 static enum { SHEET_NONE, SHEET_TIME, SHEET_ZONE } sheet;
-static char date_text[FIELD_MAX], time_text[FIELD_MAX];
-static struct look_edit date_field = LOOK_EDIT_ON(date_text);
-static struct look_edit time_field = LOOK_EDIT_ON(time_text);
 static int zone_pick;                   /* index into zones[] in the sheet */
 static char sheet_error[120];
 
@@ -128,19 +127,27 @@ static bool tick(void)
     return true;
 }
 
-/* A clock face with hands, like the one in macOS's Date & Time. */
-static void draw_clock_face(struct gfx_surface *s, float cx, float cy, float r)
+/* A clock face with hands, drawn at the element's size (a painter: kui
+ * repaints it when its version - the second shown - changes). */
+static void paint_clock(void *user, struct gfx_surface *s, struct gfx_rect box,
+                        const struct kui_theme *theme, uint32_t scale)
 {
-    gfx_fill_circle(s, cx, cy, r, gfx_rgb(0x1E, 0x1E, 0x1E));
-    gfx_draw_circle(s, cx, cy, r, 1.5f, gfx_rgba(0x90, 0x90, 0x90, 0x80));
+    (void)user;
+    (void)scale;
+    uint32_t text = kui_theme_color(theme, KUI_C_TEXT);
+    uint32_t accent = kui_theme_color(theme, KUI_C_ACCENT);
+    float r = (float)(box.w < box.h ? box.w : box.h) / 2.0f - 2.0f;
+    float cx = (float)box.x + (float)box.w / 2.0f, cy = (float)box.y + (float)box.h / 2.0f;
+    gfx_fill_circle(s, cx, cy, r, kui_theme_color(theme, KUI_C_SIDEBAR));
+    gfx_draw_circle(s, cx, cy, r, 1.5f, kui_theme_color(theme, KUI_C_CARD_BORDER));
     const float pi = 3.14159265f;
     for (int i = 0; i < 60; i++) {
         float a = (float)i * pi / 30.0f;
-        float inner = i % 5 == 0 ? r - 9.0f : r - 5.0f;
+        float inner = i % 5 == 0 ? r - r * 0.15f : r - r * 0.08f;
         float sx = gfx_sin(a), cs = gfx_cos(a);
         gfx_draw_line_smooth(s, cx + sx * inner, cy - cs * inner, cx + sx * (r - 3.0f),
                              cy - cs * (r - 3.0f), i % 5 == 0 ? 2.0f : 1.0f,
-                             i % 5 == 0 ? COLOR_TEXT : gfx_rgba(0xFF, 0xFF, 0xFF, 0x60));
+                             i % 5 == 0 ? text : (text & 0x00FFFFFFu) | 0x60000000u);
     }
     if (!have_time)
         return;
@@ -148,197 +155,44 @@ static void draw_clock_face(struct gfx_surface *s, float cx, float cy, float r)
     float hour = (float)(now.hour % 12) + min / 60.0f;
     float ah = hour * pi / 6.0f, am = min * pi / 30.0f, as = sec * pi / 30.0f;
     gfx_draw_line_smooth(s, cx, cy, cx + gfx_sin(ah) * r * 0.5f, cy - gfx_cos(ah) * r * 0.5f,
-                         3.5f, COLOR_TEXT);
+                         3.5f, text);
     gfx_draw_line_smooth(s, cx, cy, cx + gfx_sin(am) * r * 0.75f, cy - gfx_cos(am) * r * 0.75f,
-                         2.5f, COLOR_TEXT);
+                         2.5f, text);
     gfx_draw_line_smooth(s, cx - gfx_sin(as) * 8.0f, cy + gfx_cos(as) * 8.0f,
                          cx + gfx_sin(as) * r * 0.82f, cy - gfx_cos(as) * r * 0.82f, 1.2f,
-                         gfx_rgb(0xF0, 0x8A, 0x3C));
-    gfx_fill_circle(s, cx, cy, 3.5f, gfx_rgb(0xF0, 0x8A, 0x3C));
+                         accent);
+    gfx_fill_circle(s, cx, cy, 3.5f, accent);
 }
 
-static int32_t draw_calendar(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+static struct kui_painter clock_painter = { .paint = paint_clock };
+
+static int32_t date_value(int32_t year, int month, int day)
 {
-    int rows = calendar_rows(shown_year, shown_month);
-    int32_t cell_h = 32;
-    int32_t h = 56 + 24 + rows * cell_h + 12;
-    draw_card(s, gfx_rect_make(x, y, w, h));
-    anchor_add("Calendar", gfx_rect_make(x, y, w, h));
-
-    /* "December 2026"   [<] [Today] [>] */
-    char title[40];
-    snprintf(title, sizeof title, "%s %d", month_names[shown_month - 1], (int)shown_year);
-    gfx_draw_text(s, fonts.medium, x + 18, y + 18, title, COLOR_TEXT);
-    int32_t right = x + w - 14;
-    struct gfx_rect next = gfx_rect_make(right - 32, y + 14, 32, 30);
-    int32_t today_w = button_width("Today");
-    struct gfx_rect today = gfx_rect_make(next.x - 6 - today_w, y + 14, today_w, 30);
-    struct gfx_rect prev = gfx_rect_make(today.x - 6 - 32, y + 14, 32, 30);
-    ui_button(s, prev, ID_MONTH, 0, "", BUTTON_NORMAL, true);
-    ui_button(s, today, ID_TODAY, 0, "Today", BUTTON_NORMAL,
-              have_time && (shown_year != now.year || shown_month != now.month));
-    ui_button(s, next, ID_MONTH, 1, "", BUTTON_NORMAL, true);
-    float py = (float)prev.y + 15.0f;
-    gfx_draw_line_smooth(s, (float)prev.x + 18.0f, py - 5.0f, (float)prev.x + 13.0f, py, 1.6f,
-                         COLOR_TEXT);
-    gfx_draw_line_smooth(s, (float)prev.x + 13.0f, py, (float)prev.x + 18.0f, py + 5.0f, 1.6f,
-                         COLOR_TEXT);
-    gfx_draw_line_smooth(s, (float)next.x + 14.0f, py - 5.0f, (float)next.x + 19.0f, py, 1.6f,
-                         COLOR_TEXT);
-    gfx_draw_line_smooth(s, (float)next.x + 19.0f, py, (float)next.x + 14.0f, py + 5.0f, 1.6f,
-                         COLOR_TEXT);
-
-    /* The grid: Mo Tu We Th Fr Sa Su. */
-    static const char *const heads[] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
-    int32_t gx = x + 14, gw = w - 28;
-    int32_t col_w = gw / 7;
-    int32_t gy = y + 56;
-    for (int c = 0; c < 7; c++)
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(gx + c * col_w, gy, col_w, 18), heads[c],
-                         GFX_ALIGN_CENTER, c >= 5 ? COLOR_TEXT_3 : COLOR_TEXT_2);
-    gy += 24;
-    int first = calendar_first_weekday(shown_year, shown_month);
-    int days = time_days_in_month(shown_year, (uint8_t)shown_month);
-    for (int d = 1; d <= days; d++) {
-        int cell = first - 1 + d - 1;
-        int c = cell % 7, r = cell / 7;
-        struct gfx_rect box = gfx_rect_make(gx + c * col_w, gy + r * cell_h, col_w, cell_h);
-        bool is_today = have_time && now.year == shown_year && now.month == shown_month &&
-                        now.day == d;
-        char number[4];
-        snprintf(number, sizeof number, "%d", d);
-        if (is_today)
-            gfx_fill_circle(s, (float)box.x + (float)box.w / 2.0f,
-                            (float)box.y + (float)box.h / 2.0f, 14.0f, COLOR_ACCENT);
-        gfx_draw_text_in(s, is_today ? fonts.bold : fonts.normal, box, number, GFX_ALIGN_CENTER,
-                         is_today || c < 5 ? COLOR_TEXT : COLOR_TEXT_2);
-    }
-    return y + h;
+    return year * 10000 + month * 100 + day;
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
-{
-    int32_t x = area.x, w = area.w, y = area.y;
+/* ---- the dialogs ---- */
 
-    /* The time, big, with a clock face. */
-    struct gfx_rect card = gfx_rect_make(x, y, w, 150);
-    draw_card(s, card);
-    draw_clock_face(s, (float)(x + 82), (float)(y + 75), 58.0f);
-    int32_t tx = x + 164, tw = w - 180;
-    if (have_time) {
-        char clock[16], date[64];
-        prefs_clock_text(clock, sizeof clock, now.hour, now.minute, now.second, format_on(0),
-                         true);
-        snprintf(date, sizeof date, "%s %u %s %d", day_names[now.weekday % 7], now.day,
-                 month_names[now.month - 1], (int)now.year);
-        gfx_draw_text_fit(s, fonts.large, tx, y + 36, clock, tw, COLOR_TEXT);
-        gfx_draw_text_fit(s, fonts.medium, tx, y + 36 + fonts.large->line_height + 4, date, tw,
-                          COLOR_TEXT_2);
-    } else {
-        gfx_draw_text_fit(s, fonts.medium, tx, y + 50, "The time is not known", tw, COLOR_TEXT);
-        gfx_draw_text_fit(s, fonts.normal, tx, y + 76,
-                          "The real-time clock could not be read at start-up.", tw,
-                          COLOR_TEXT_2);
-    }
-    y += card.h + 20;
-
-    y = draw_calendar(s, x, y, w) + 20;
-
-    /* How the clocks show the time. */
-    y = draw_heading(s, x, y, w, "Clock format");
-    card = gfx_rect_make(x, y, w, FORMAT_COUNT * 56);
-    draw_card(s, card);
-    for (int i = 0; i < FORMAT_COUNT; i++) {
-        struct gfx_rect row = gfx_rect_make(x, y + i * 56, w, 56);
-        if (i > 0)
-            draw_separator(s, x + CARD_PAD, row.y, w - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(row.x, row.y, row.w - 60, row.h), formats[i].label,
-                 formats[i].detail, NULL);
-        anchor_add(formats[i].label, row);
-        ui_switch(s, x + w - CARD_PAD, row.y + 28, ID_FORMAT + i, format_on(i),
-                  app.desktop != NULL);
-    }
-    y += card.h + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w, "For the panel (or taskbar) and the lock screen; the desktop "
-                  "uses a change within two seconds.") + GAP_SECTION;
-
-    /* Where the time comes from. */
-    y = draw_heading(s, x, y, w, "Clock");
-    char up[64], started[48];
-    uint64_t ms = uptime_ms();
-    format_duration(ms, up, sizeof up);
-    int64_t seconds;
-    if (unix_time(&seconds) == 0 && seconds > 0) {
-        struct date_time at;
-        time_from_unix(seconds - (int64_t)(ms / 1000), &at);
-        snprintf(started, sizeof started, "%u %s %d, %02u:%02u", at.day,
-                 month_names[at.month - 1], (int)at.year, at.hour, at.minute);
-    } else {
-        strlcpy(started, "unknown", sizeof started);
-    }
-    char zone_text[96], offset[16];
-    format_offset(zone.offset_minutes, offset, sizeof offset);
-    if (zone.flags & CLOCK_ZONE_CHOSEN)
-        snprintf(zone_text, sizeof zone_text, "%s (%s)", offset, zone.name);
-    else
-        strlcpy(zone_text, "Not chosen: the clock chip's own time", sizeof zone_text);
-    const char *labels[] = { "Kovalen has been running for", "Started", "Lined up with the chip" };
-    const char *values[] = { up, started,
-                             (zone.flags & CLOCK_ZONE_ALIGNED)
-                                 ? "Yes: seconds tick with the clock chip"
-                                 : "Not yet (it looks for the chip's next second)" };
-    int rows = 3;
-    card = gfx_rect_make(x, y, w, (rows + 2) * ROW_H);
-    draw_card(s, card);
-    for (int i = 0; i < rows; i++) {
-        if (i > 0)
-            draw_separator(s, x + 14, y + i * ROW_H, w - 28);
-        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
-    }
-    /* The two that can change: the time zone, and the date and time. */
-    int32_t ry = y + rows * ROW_H;
-    int32_t bw = button_width("Set Date & Time...") + 8;
-    draw_separator(s, x + 14, ry, w - 28);
-    draw_row(s, gfx_rect_make(x, ry, w - bw - 24, ROW_H), "Time zone", zone_text, NULL);
-    anchor_add("Time zone", gfx_rect_make(x, ry, w, ROW_H));
-    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, ry + (ROW_H - LOOK_BUTTON_H) / 2, bw,
-                               LOOK_BUTTON_H), ID_SET_ZONE, 0, "Change...", BUTTON_NORMAL,
-              root && have_time);
-    ry += ROW_H;
-    draw_separator(s, x + 14, ry, w - 28);
-    draw_row(s, gfx_rect_make(x, ry, w - bw - 24, ROW_H), "Date and time",
-             "Sets the computer's clock chip too", NULL);
-    anchor_add("Set Date & Time", gfx_rect_make(x, ry, w, ROW_H));
-    ui_button(s, gfx_rect_make(x + w - CARD_PAD - bw, ry + (ROW_H - LOOK_BUTTON_H) / 2, bw,
-                               LOOK_BUTTON_H), ID_SET_TIME, 0, "Set Date & Time...",
-              BUTTON_NORMAL, root);
-    y += card.h + 12;
-    y = draw_note(s, x, y, w,
-                  root ? "The clock chip keeps local time, as Windows expects on a computer "
-                         "that also starts Windows: changing it here changes it there too. "
-                         "Summer time is not followed by itself - choose the zone again (or "
-                         "set the time) when it starts and ends."
-                       : "Only root can change the date, the time or the time zone.");
-    return y - area.y;
-}
-
-/* ---- the sheets ---- */
+static int32_t pick_date;               /* the Set Date & Time dialog's date */
+static int32_t pick_minutes;            /* ... and time, minutes after 0:00  */
+static int32_t pick_year, pick_month;   /* its calendar's month              */
 
 static void open_sheet(int kind)
 {
     sheet_error[0] = '\0';
     if (kind == SHEET_TIME) {
-        field_clear(&date_field);
-        field_clear(&time_field);
         if (have_time) {
-            char text[FIELD_MAX];
-            snprintf(text, sizeof text, "%04d-%02u-%02u", (int)now.year, now.month, now.day);
-            field_set(&date_field, text);
-            snprintf(text, sizeof text, "%02u:%02u", now.hour, now.minute);
-            field_set(&time_field, text);
+            pick_year = now.year;
+            pick_month = now.month;
+            pick_date = date_value(now.year, now.month, now.day);
+            pick_minutes = now.hour * 60 + now.minute;
+        } else {
+            pick_year = 2026;
+            pick_month = 1;
+            pick_date = date_value(2026, 1, 1);
+            pick_minutes = 12 * 60;
         }
         sheet = SHEET_TIME;
-        control_focus(ID_TIME_FIELD, 0);
     } else {
         zone_pick = 0;
         for (int i = 0; i < ZONE_COUNT; i++)
@@ -346,52 +200,6 @@ static void open_sheet(int kind)
                 zone_pick = i;
         sheet = SHEET_ZONE;
     }
-}
-
-static bool sheet_open(void)
-{
-    return sheet != SHEET_NONE;
-}
-
-static void close_sheet(void)
-{
-    sheet = SHEET_NONE;
-    app_redraw();
-}
-
-/* "2026-12-06" and "14:05" (or "14:05:30") -> Unix seconds. */
-static bool parse_date_time(const char *date, const char *time, int64_t *out)
-{
-    int64_t y, mo, d, h, mi, se = 0;
-    char part[8];
-    if (strlen(date) != 10 || date[4] != '-' || date[7] != '-')
-        return false;
-    memcpy(part, date, 4); part[4] = '\0';
-    if (!parse_int(part, &y)) return false;
-    memcpy(part, date + 5, 2); part[2] = '\0';
-    if (!parse_int(part, &mo)) return false;
-    memcpy(part, date + 8, 2); part[2] = '\0';
-    if (!parse_int(part, &d)) return false;
-    size_t tl = strlen(time);
-    if ((tl != 5 && tl != 8) || time[2] != ':' || (tl == 8 && time[5] != ':'))
-        return false;
-    memcpy(part, time, 2); part[2] = '\0';
-    if (!parse_int(part, &h)) return false;
-    memcpy(part, time + 3, 2); part[2] = '\0';
-    if (!parse_int(part, &mi)) return false;
-    if (tl == 8) {
-        memcpy(part, time + 6, 2); part[2] = '\0';
-        if (!parse_int(part, &se)) return false;
-    }
-    if (y < 2000 || y > 2099 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 ||
-        mi < 0 || mi > 59 || se < 0 || se > 59)
-        return false;
-    struct date_time dt = { .year = (int32_t)y, .month = (uint8_t)mo, .day = (uint8_t)d,
-                            .hour = (uint8_t)h, .minute = (uint8_t)mi, .second = (uint8_t)se };
-    if (!time_is_valid(&dt))
-        return false;
-    *out = time_to_unix(&dt);
-    return true;
 }
 
 static void say_error(int err)
@@ -407,14 +215,15 @@ static void say_error(int err)
 static void submit(void)
 {
     if (sheet == SHEET_TIME) {
-        int64_t seconds;
-        if (!parse_date_time(date_field.text, time_field.text, &seconds)) {
-            strlcpy(sheet_error, "Write the date as 2026-12-31 (2000-2099) and the time as "
-                    "14:05 or 14:05:30.", sizeof sheet_error);
-            app_redraw();
+        struct date_time dt = {
+            .year = pick_date / 10000, .month = (uint8_t)(pick_date / 100 % 100),
+            .day = (uint8_t)(pick_date % 100), .hour = (uint8_t)(pick_minutes / 60 % 24),
+            .minute = (uint8_t)(pick_minutes % 60), .second = 0 };
+        if (dt.year < 2000 || dt.year > 2099 || !time_is_valid(&dt)) {
+            strlcpy(sheet_error, "Choose a date between 2000 and 2099.", sizeof sheet_error);
             return;
         }
-        int err = clock_set_seconds(seconds);
+        int err = clock_set_seconds(time_to_unix(&dt));
         if (err < 0) {
             say_error(err);
         } else {
@@ -437,128 +246,235 @@ static void submit(void)
         }
     }
     read_clock();
-    app_redraw();
 }
 
-static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
+static void dialog_buttons(kui_ui *ui, const char *ok)
 {
-    int32_t extra = sheet_error[0] ? 44 : 0;
+    if (sheet_error[0] != '\0')
+        part_status(ui, sheet_error, DOT_DANGER);
+    kui_row(ui, .key = kui_key("buttons"), .width = KUI_GROW, .gap = 8, .align_x = KUI_END) {
+        kui_button(ui, "Cancel", .key = kui_key("cancel"), .msg = PM(ID_CANCEL));
+        kui_button(ui, ok, .key = kui_key("ok"), .msg = PM(ID_OK),
+                   .variant = KUI_BUTTON_PRIMARY);
+    }
+}
+
+static void view_sheet(kui_ui *ui)
+{
     if (sheet == SHEET_TIME) {
-        struct gfx_rect box = draw_sheet_box(s, panel, 400, 272 + extra, "Set Date & Time");
-        int32_t x = box.x + 22, w = box.w - 44, y = box.y + 54;
-        gfx_draw_text(s, fonts.normal, x, y, "Date (year-month-day)", COLOR_TEXT_2);
-        y += fonts.normal->line_height + 4;
-        ui_field(s, gfx_rect_make(x, y, w, 32), ID_DATE_FIELD, &date_field, "2026-12-31", true);
-        y += 44;
-        gfx_draw_text(s, fonts.normal, x, y, "Time (24-hour)", COLOR_TEXT_2);
-        y += fonts.normal->line_height + 4;
-        ui_field(s, gfx_rect_make(x, y, w, 32), ID_TIME_FIELD, &time_field, "14:05", true);
-        y += 48;
-        if (sheet_error[0])
-            y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), sheet_error,
-                                       GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
-        int32_t ok_w = button_width("Set") + 16, cancel_w = button_width("Cancel") + 8;
-        ui_button(s, gfx_rect_make(x + w - ok_w, y, ok_w, 32), ID_OK, 0, "Set", BUTTON_PRIMARY,
-                  true);
-        ui_button(s, gfx_rect_make(x + w - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
-                  "Cancel", BUTTON_NORMAL, true);
+        kui_dialog_open(ui, KUI_P(.key = kui_key("set-time"), .msg = PM(ID_CANCEL),
+                                  .width = KUI_FIXED(380), .gap = 12), "Set Date & Time");
+        struct kui_month month = { .size = sizeof month, .year = pick_year,
+                                   .month = pick_month, .chosen = pick_date,
+                                   .today = have_time ? date_value(now.year, now.month, now.day)
+                                                      : 0 };
+        kui_calendar(ui, kui_key("calendar"), &month, PM(ID_PICK_DAY), PM(ID_MONTH_PICK));
+        kui_row(ui, .key = kui_key("time-row"), .width = KUI_GROW, .gap = 10,
+                .align_y = KUI_CENTER) {
+            kui_text(ui, "Time", .width = KUI_GROW);
+            kui_time_picker(ui, .key = kui_key("time"), .name = "Time", .value = pick_minutes,
+                            .min = 0, .max = 24 * 60 - 1, .step = 1, .msg = PM(ID_PICK_TIME));
+        }
+        dialog_buttons(ui, "Set");
+        kui_close(ui);
     } else if (sheet == SHEET_ZONE) {
-        struct gfx_rect box = draw_sheet_box(s, panel, 440, 236 + extra, "Time Zone");
-        int32_t x = box.x + 22, w = box.w - 44, y = box.y + 58;
-        char offset[16];
-        format_offset(zones[zone_pick].minutes, offset, sizeof offset);
-        struct gfx_rect prev = gfx_rect_make(x, y, 36, 36);
-        struct gfx_rect next = gfx_rect_make(x + w - 36, y, 36, 36);
-        ui_button(s, prev, ID_ZONE_STEP, 0, "<", BUTTON_NORMAL, zone_pick > 0);
-        ui_button(s, next, ID_ZONE_STEP, 1, ">", BUTTON_NORMAL, zone_pick < ZONE_COUNT - 1);
-        gfx_draw_text_in(s, fonts.medium, gfx_rect_make(x + 44, y - 2, w - 88, 22), offset,
-                         GFX_ALIGN_CENTER, COLOR_TEXT);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + 44, y + 22, w - 88, 18),
-                         zones[zone_pick].places, GFX_ALIGN_CENTER, COLOR_TEXT_2);
-        y += 56;
-        y = draw_note(s, x - 2, y, w + 4, "The clock moves by the difference to the zone it "
-                      "is in now. Left and Right keys step too.") + 8;
-        if (sheet_error[0])
-            y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 40), sheet_error,
-                                       GFX_ALIGN_LEFT, COLOR_DANGER) + 6;
-        int32_t ok_w = button_width("Choose") + 8, cancel_w = button_width("Cancel") + 8;
-        ui_button(s, gfx_rect_make(x + w - ok_w, y, ok_w, 32), ID_OK, 0, "Choose",
-                  BUTTON_PRIMARY, true);
-        ui_button(s, gfx_rect_make(x + w - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
-                  "Cancel", BUTTON_NORMAL, true);
+        kui_dialog_open(ui, KUI_P(.key = kui_key("set-zone"), .msg = PM(ID_CANCEL),
+                                  .width = KUI_FIXED(420), .gap = 12), "Time Zone");
+        struct kui_range in;
+        kui_list(ui, in, .key = kui_key("zones"), .width = KUI_GROW, .height = KUI_FIXED(300),
+                 .count = ZONE_COUNT, .value = zone_pick, .msg = PM(ID_ZONE_PICK),
+                 .item_height = 44, .name = "Time zones") {
+            for (uint32_t i = in.first; i < in.first + in.count && i < (uint32_t)ZONE_COUNT;
+                 i++) {
+                char offset[16];
+                format_offset(zones[i].minutes, offset, sizeof offset);
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("zone", i),
+                         .checked = (int)i == zone_pick, .name = zones[i].places) {
+                    kui_column(ui, .width = KUI_GROW, .gap = 1, .pad = { .left = 8 }) {
+                        kui_text(ui, offset);
+                        kui_text(ui, zones[i].places, .font = KUI_FONT(KUI_F_CAPTION),
+                                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+                    }
+                }
+            }
+        }
+        kui_text(ui, "The clock moves by the difference to the zone it is in now. Summer "
+                     "time is not followed by itself.", .key = kui_key("note"),
+                 .flags = KUI_WRAP, .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+        dialog_buttons(ui, "Choose");
+        kui_close(ui);
     }
 }
 
-static bool key(const struct input_event *e)
+/* ---- the page ---- */
+
+static void view(kui_ui *ui)
 {
-    if (sheet == SHEET_NONE || e->action == KEY_ACTION_RELEASE)
-        return false;
-    if (sheet == SHEET_ZONE) {
-        if (e->key == KEY_LEFT && zone_pick > 0)
-            zone_pick--;
-        else if (e->key == KEY_RIGHT && zone_pick < ZONE_COUNT - 1)
-            zone_pick++;
-        else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER)
-            submit();
-        else
-            return false;
-        app_redraw();
-        return true;
-    }
-    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        if (controls.focus_id == ID_DATE_FIELD) {
-            control_focus(ID_TIME_FIELD, 0);
-            return true;
+    /* The time, big, with a clock face. */
+    clock_painter.version = have_time ? (uint64_t)now.hour * 3600 + now.minute * 60u +
+                                        now.second + 1 : 0;
+    kui_row(ui, .key = kui_key("now"), .width = KUI_GROW, .gap = 24, .align_y = KUI_CENTER,
+            .background = KUI_TOKEN(KUI_C_CARD), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
+            .radius = 8, .pad = { .left = 20, .right = 20, .top = 16, .bottom = 16 },
+            .name = "Clock") {
+        kui_custom(ui, .painter = &clock_painter, .width = KUI_FIXED(116),
+                   .height = KUI_FIXED(116), .name = "Clock face");
+        kui_column(ui, .width = KUI_GROW, .gap = 4) {
+            if (have_time) {
+                char clock[16], date[64];
+                prefs_clock_text(clock, sizeof clock, now.hour, now.minute, now.second,
+                                 format_on(0), true);
+                snprintf(date, sizeof date, "%s %u %s %d", day_names[now.weekday % 7],
+                         now.day, month_names[(now.month - 1) % 12], (int)now.year);
+                kui_text(ui, clock, .font = KUI_FONT(KUI_F_DISPLAY));
+                kui_text(ui, date, .font = KUI_FONT(KUI_F_SUBTITLE),
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+            } else {
+                kui_text(ui, "The time is not known", .font = KUI_FONT(KUI_F_SUBTITLE));
+                kui_text(ui, "The real-time clock could not be read at start-up.",
+                         .flags = KUI_WRAP, .width = KUI_GROW,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
         }
-        if (controls.focus_id == ID_TIME_FIELD) {
-            submit();
-            return true;
-        }
-        return false;
     }
-    if (controls.focus_id == ID_DATE_FIELD)
-        return field_key(&date_field, e);
-    if (controls.focus_id == ID_TIME_FIELD)
-        return field_key(&time_field, e);
-    return false;
+
+    /* The calendar: the month, today marked; < > page through months. */
+    part_heading(ui, "Calendar");
+    part_card_open(ui, "calendar");
+    kui_row(ui, .key = kui_key("month"), .width = KUI_GROW, .gap = 12, .align_x = KUI_CENTER,
+            .pad = { .left = 12, .right = 12, .top = 10, .bottom = 10 }) {
+        struct kui_month month = { .size = sizeof month, .year = shown_year,
+                                   .month = shown_month,
+                                   .today = have_time ? date_value(now.year, now.month, now.day)
+                                                      : 0 };
+        kui_calendar(ui, kui_key("grid"), &month, PM(ID_DAY), PM(ID_MONTH));
+    }
+    part_line(ui);
+    part_action(ui, "Today", NULL, "Today", ID_TODAY, 0, PART_NORMAL,
+                have_time && (shown_year != now.year || shown_month != now.month));
+    part_close(ui);
+
+    /* How the clocks show the time. */
+    part_heading(ui, "Clock format");
+    part_card_open(ui, "format");
+    for (int i = 0; i < FORMAT_COUNT; i++) {
+        if (i > 0)
+            part_line(ui);
+        part_switch(ui, formats[i].label, formats[i].detail, ID_FORMAT + i, format_on(i),
+                    app.desktop != NULL);
+    }
+    part_close(ui);
+    part_note(ui, "For the panel (or taskbar) and the lock screen; the desktop uses a change "
+                  "within two seconds.");
+
+    /* Where the time comes from, and the two that can change. */
+    part_heading(ui, "Clock");
+    char up[64], started[48];
+    uint64_t ms = uptime_ms();
+    format_duration(ms, up, sizeof up);
+    int64_t seconds;
+    if (unix_time(&seconds) == 0 && seconds > 0) {
+        struct date_time at;
+        time_from_unix(seconds - (int64_t)(ms / 1000), &at);
+        snprintf(started, sizeof started, "%u %s %d, %02u:%02u", at.day,
+                 month_names[(at.month - 1) % 12], (int)at.year, at.hour, at.minute);
+    } else {
+        strlcpy(started, "Unknown", sizeof started);
+    }
+    char zone_text[96], offset[16];
+    format_offset(zone.offset_minutes, offset, sizeof offset);
+    if (zone.flags & CLOCK_ZONE_CHOSEN)
+        snprintf(zone_text, sizeof zone_text, "%s (%s)", offset, zone.name);
+    else
+        strlcpy(zone_text, "Not chosen: the clock chip's own time", sizeof zone_text);
+    part_card_open(ui, "clock");
+    part_action(ui, "Time zone", zone_text, "Change...", ID_SET_ZONE, 0, PART_NORMAL,
+                root && have_time);
+    part_line(ui);
+    part_action(ui, "Set Date & Time", "Sets the computer's clock chip too", "Set...",
+                ID_SET_TIME, 0, PART_NORMAL, root);
+    part_line(ui);
+    part_value(ui, "Kovalen has been running for", NULL, up);
+    part_line(ui);
+    part_value(ui, "Started", NULL, started);
+    part_line(ui);
+    part_value(ui, "Lined up with the chip", NULL,
+               (zone.flags & CLOCK_ZONE_ALIGNED) ? "Yes: seconds tick with the clock chip"
+                                                 : "Not yet (it looks for the chip's next "
+                                                   "second)");
+    part_close(ui);
+    part_note(ui, root ? "The clock chip keeps local time, as Windows expects on a computer "
+                         "that also starts Windows: changing it here changes it there too. "
+                         "Summer time is not followed by itself: choose the zone again (or "
+                         "set the time) when it starts and ends."
+                       : "Only root can change the date, the time or the time zone.");
+
+    view_sheet(ui);
 }
 
-static void activate(int id, int value)
+static void month_move(int32_t *year, int *month, int64_t value)
 {
+    month_step(year, month, value < 0 ? -1 : 1);
+}
+
+static void update(int id, int choice, const struct kui_msg *m)
+{
+    (void)choice;
     if (id >= ID_FORMAT && id < ID_FORMAT + FORMAT_COUNT) {
         int i = id - ID_FORMAT;
-        settings_set_bool(app.desktop, formats[i].section, formats[i].key, !format_on(i));
-        app_save_desktop();
-        app_redraw();
+        if (app.desktop != NULL && (m->value != 0) != format_on(i)) {
+            settings_set_bool(app.desktop, formats[i].section, formats[i].key, m->value != 0);
+            app_save_desktop();
+        }
         return;
     }
     switch (id) {
-    case ID_SET_TIME:  open_sheet(SHEET_TIME); app_redraw(); return;
-    case ID_SET_ZONE:  open_sheet(SHEET_ZONE); app_redraw(); return;
+    case ID_SET_TIME:  open_sheet(SHEET_TIME); return;
+    case ID_SET_ZONE:  open_sheet(SHEET_ZONE); return;
     case ID_OK:        submit(); return;
-    case ID_CANCEL:    sheet = SHEET_NONE; app_redraw(); return;
-    case ID_ZONE_STEP:
-        if (value == 0 && zone_pick > 0)
-            zone_pick--;
-        else if (value == 1 && zone_pick < ZONE_COUNT - 1)
-            zone_pick++;
-        app_redraw();
+    case ID_CANCEL:    sheet = SHEET_NONE; return;
+    case ID_ZONE_PICK:
+        if (m->value >= 0 && m->value < ZONE_COUNT)
+            zone_pick = (int)m->value;
+        if (m->what == KUI_WHAT_ACTIVATE)
+            submit();
+        return;
+    case ID_PICK_DAY:
+        pick_date = (int32_t)m->value;
+        pick_year = pick_date / 10000;
+        pick_month = pick_date / 100 % 100;
+        return;
+    case ID_MONTH_PICK:
+        month_move(&pick_year, &pick_month, m->value);
+        return;
+    case ID_PICK_TIME:
+        if (m->value >= 0 && m->value < 24 * 60)
+            pick_minutes = (int32_t)m->value;
+        return;
+    case ID_MONTH:
+        month_move(&shown_year, &shown_month, m->value);
+        return;
+    case ID_DAY:
+        /* a day of the page's calendar: show its month */
+        shown_year = (int32_t)(m->value / 10000);
+        shown_month = (int)(m->value / 100 % 100);
+        return;
+    case ID_TODAY:
+        if (have_time) {
+            shown_year = now.year;
+            shown_month = now.month;
+        }
         return;
     default:
-        break;
+        return;
     }
-    if (id == ID_MONTH)
-        month_step(&shown_year, &shown_month, value == 0 ? -1 : 1);
-    else if (id == ID_TODAY && have_time) {
-        shown_year = now.year;
-        shown_month = now.month;
-    }
-    app_redraw();
 }
 
 const struct page page_datetime = {
-    .name = "Date & Time",
-    .key = "datetime",
+    .name = "Time & Language",
+    .key = "time",
+    .aliases = "datetime|date|clock",
     .keywords = "Clock|Time=Clock|Calendar|Month=Calendar|Time zone|"
                 "Uptime=Kovalen has been running for|Running for=Kovalen has been running for|"
                 "Started|Set Date & Time|Change the time=Set Date & Time|"
@@ -568,11 +484,7 @@ const struct page page_datetime = {
                 "Show the date in the panel|Week numbers",
     .icon = ICON_DATETIME,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
     .tick = tick,
-    .key_press = key,
-    .sheet_open = sheet_open,
-    .draw_sheet = draw_sheet,
-    .close_sheet = close_sheet,
 };

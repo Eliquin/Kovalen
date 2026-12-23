@@ -73,6 +73,14 @@ done"). In practice:
   the time, but about 1-2 points in 6-8 were wrong or stale). Every
   confirmed fix gets a test that would have caught it. When an outside
   review would help and none was given, ask the owner for one.
+- **Mature apps, not ports** (owner, 23 December 2026). Moving an app
+  to kui also matures it: fix bugs and poor code, optimise, and add the
+  features and code quality of the matching modern Windows 11 app, as far
+  as Kovalen can honestly provide them (what it can't becomes a debt row,
+  never a fake). Each app is built with the AI integration in mind
+  (docs/AI.md 3.1): named controls, honest machine-readable state, the
+  person in control of anything destructive. Enterprise level, built for
+  production.
 - **Review before merging.** For larger work, review the diff for
   correctness bugs before it goes to `Development` (the `/code-review`
   and `/security-review` skills help). Fix what the review finds.
@@ -344,6 +352,27 @@ In short:
   K438 and K446 in part; new K526 (package stays in PC2) and K527 (a 4.35
   ms spinlock wait). Kovalen-apps `wip/debt-app6` (video player) is not
   merged there yet; apps need a rebuild.
+- **Helium-838** (23 December 2026, merged to `Development` from
+  wip/kui-tk8): the toolkit's core stage finished. Every app on kui (TK7:
+  Settings, System Monitor, Task Manager, Files, Notepad, Paint, Photos,
+  Music, Terminal, Kondensar, keepfiles and the rest, matured as the owner
+  asked); TK8s and TK8a-d (API 1.0 frozen, kui static); kui 1.1-1.5 (1.3
+  right/middle drags, 1.4 scroll bar, 1.5 high contrast); the Kovalen Look
+  (K570, with and without a menu bar; owner on the Legion: works); TK9
+  part 1 (High contrast black, owner's choices; only its switch is
+  person-only); K483 closed; the Music and file-chooser sidebar fix.
+  keepfiles and TK9 each reviewed by a fresh agent, findings fixed with
+  tests. Tests: full `make test` passed on cef9270 (plain 1476/1476, IOMMU
+  616/616, no-AML 228/228, host checks, 41 fuzzers, Secure Boot and every
+  end-to-end test; test disk 512 MiB now); after it only targeted tests
+  (twice each) on the later work - the owner waived the full run for this
+  merge. Not on the Legion yet after cef9270. Every Kovalen-apps app needs
+  a rebuild (apps built before TK9 stop following settings while high
+  contrast is on). Open: K572-K583 (K580 decided: the lock screen follows
+  the locked account's high contrast), K574, K575 (later). Next (owner):
+  Rust step 1 (wip/rust-step1), beside TK9 part 2 (caption reader, no
+  speech); then TK10 (C#, built on a PC with the .NET SDK); then the
+  Redox survey.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

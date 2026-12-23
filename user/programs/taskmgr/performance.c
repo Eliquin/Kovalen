@@ -14,7 +14,7 @@
  *
  * THE VIEWS (the cards on the left; Up/Down or a click switch)
  *   CPU       the whole machine or one graph per logical processor (the
- *             Overall / Per core switch, or a right-click on the graph);
+ *             Overall / Per core tabs, or a right-click on the graph);
  *             utilization, measured speed, processes, threads, handles,
  *             up time, the processor's name, base speed, context switches
  *             and inter-processor interrupts per second.
@@ -39,13 +39,16 @@
  * under the pointer (and how long ago it was); hovering the composition
  * bar explains that part of the memory.
  *
- * Everything drawn here comes from the monitor (sample.c): this file only
- * lays out and draws, so a redraw never waits for the kernel. Each view
- * is described as data (struct view: title, graph, big numbers, facts)
- * and drawn by one function, so they all look and behave the same.
- * Parts are dropped, not squeezed into illegibility, when the window is
- * small: first the facts that don't fit, then the extra section (the
- * composition bar, the volumes), then the card list.
+ * Everything shown here comes from the monitor (sample.c): this file only
+ * describes, so a frame never waits for the kernel. Each view is first
+ * built as data (struct view: title, graph, big numbers, facts), then
+ * described for kui by one function, so they all look and behave the
+ * same. The numbers and facts are kui text (the meaning tree reads them:
+ * a screen reader or an agent gets every figure as text); only the graphs
+ * are painted (ui.c). Parts are dropped, not squeezed into illegibility,
+ * when the window is small: first the facts that don't fit, then the
+ * extra section (the composition bar, the volumes), then the card list.
+ * The sizes are the page's, in points (view.c measures it).
  */
 #include "taskmgr.h"
 
@@ -60,6 +63,7 @@
 #define GRAPH_MIN       90
 #define CORE_MIN_W      110
 #define CORE_CELL_MIN_H 44
+#define VOLUME_ROW      30
 
 /* ------------------------------------------------------- the card list -- */
 
@@ -162,7 +166,7 @@ void performance_refresh_items(void)
     }
     if (found && wanted_key[0] != '\0')
         wanted_key[0] = '\0';           /* got it */
-    if (!found && app.perf_selected < PERF_ITEMS_MAX && current[0] != '\0') {
+    if (!found && current[0] != '\0') {
         for (size_t i = 0; i < n && !found; i++)
             if (strncmp(current, "disk", 4) == 0 ? app.perf_items[i].kind == PERF_DISK
               : strncmp(current, "net", 3) == 0 ? app.perf_items[i].kind == PERF_NET
@@ -172,55 +176,14 @@ void performance_refresh_items(void)
             }
     }
     app.perf_selected = pick;
-    if (app.hover_perf >= (int)n)
-        app.hover_perf = -1;
 }
 
-/* ------------------------------------------------------------- layout -- */
-
-static bool list_shown(const struct layout *l)
+kui_id performance_cards_id(void)
 {
-    return l->body.w >= 560;
+    static const char *const path[] = { "tm", "body", "content", "page", "performance",
+                                        "cards" };
+    return view_id(path, 6);
 }
-
-static struct gfx_rect list_rect(const struct layout *l)
-{
-    if (!list_shown(l))
-        return gfx_rect_make(l->body.x, l->body.y, 0, 0);
-    int32_t w = l->body.w >= 820 ? LIST_WIDTH : 176;
-    return gfx_rect_make(l->body.x + 8, l->body.y + 4, w, l->body.h - 12);
-}
-
-static size_t cards_visible(const struct layout *l)
-{
-    struct gfx_rect list = list_rect(l);
-    size_t n = list.h > 0 ? (size_t)((list.h + CARD_GAP) / (CARD_HEIGHT + CARD_GAP)) : 0;
-    return n > 0 ? n : 1;
-}
-
-static void clamp_list_scroll(const struct layout *l)
-{
-    size_t visible = cards_visible(l);
-    size_t max = app.perf_count > visible ? app.perf_count - visible : 0;
-    if (app.perf_scroll > max)
-        app.perf_scroll = max;
-}
-
-static struct gfx_rect card_rect(const struct layout *l, size_t item)
-{
-    struct gfx_rect list = list_rect(l);
-    int32_t row = (int32_t)item - (int32_t)app.perf_scroll;
-    return gfx_rect_make(list.x, list.y + row * (CARD_HEIGHT + CARD_GAP), list.w, CARD_HEIGHT);
-}
-
-static struct gfx_rect detail_rect(const struct layout *l)
-{
-    struct gfx_rect list = list_rect(l);
-    int32_t x = list.w > 0 ? list.x + list.w + 20 : l->body.x + 16;
-    return gfx_rect_make(x, l->body.y + 4, l->body.x + l->body.w - 20 - x, l->body.h - 10);
-}
-
-/* ------------------------------------------------------------- cards -- */
 
 static uint64_t disk_scale(const struct disk_row *d)
 {
@@ -234,9 +197,10 @@ static uint64_t net_scale(const struct net_row *a)
     return graph_scale(r > t ? r : t, 10 * 1000);          /* at least 10 Kbps */
 }
 
-/* The card's second line: the long form if it fits in `width`, else a
- * short one (a narrow list must not end in "..."). */
-static void card_line(const struct perf_item *it, int32_t width, char *line, size_t size)
+/* The card's second line: the long form if it fits in `width` points,
+ * else a short one (a narrow list must not end in "..."). */
+static void card_line(kui_ui *ui, const struct perf_item *it, int32_t width, char *line,
+                      size_t size)
 {
     const struct monitor *m = &app.monitor;
     char a[24], b[24];
@@ -248,7 +212,7 @@ static void card_line(const struct perf_item *it, int32_t width, char *line, siz
             snprintf(line, size, "%u%%  %s", percent, a);
         else
             snprintf(line, size, "%u%%", percent);
-        if (gfx_text_width(fonts.normal, line) > width)
+        if (text_width_points(ui, KUI_F_BODY, line) > width)
             snprintf(line, size, "%u%%", percent);
         return;
     }
@@ -257,7 +221,7 @@ static void card_line(const struct perf_item *it, int32_t width, char *line, siz
         format_bytes(m->memory_used, a, sizeof a);
         format_bytes(m->system.ram_managed, b, sizeof b);
         snprintf(line, size, "%s/%s (%u%%)", a, b, percent);
-        if (gfx_text_width(fonts.normal, line) > width)
+        if (text_width_points(ui, KUI_F_BODY, line) > width)
             snprintf(line, size, "%u%%", percent);
         return;
     }
@@ -266,7 +230,7 @@ static void card_line(const struct perf_item *it, int32_t width, char *line, siz
         format_bytes_rate(d->read_rate, a, sizeof a);
         format_bytes_rate(d->write_rate, b, sizeof b);
         snprintf(line, size, "R %s  W %s", a, b);
-        if (gfx_text_width(fonts.normal, line) > width)
+        if (text_width_points(ui, KUI_F_BODY, line) > width)
             snprintf(line, size, "%s", d->name);
         return;
     }
@@ -283,7 +247,7 @@ static void card_line(const struct perf_item *it, int32_t width, char *line, siz
         format_bits_rate(n->tx_rate, a, sizeof a);
         format_bits_rate(n->rx_rate, b, sizeof b);
         snprintf(line, size, "S %s  R %s", a, b);
-        if (gfx_text_width(fonts.normal, line) > width)
+        if (text_width_points(ui, KUI_F_BODY, line) > width)
             snprintf(line, size, "R %s", b);
         return;
     }
@@ -293,67 +257,95 @@ static void card_line(const struct perf_item *it, int32_t width, char *line, siz
     }
 }
 
-/* The small graph on a card: the same histories as the big one. */
-static void card_graph(struct gfx_surface *s, struct gfx_rect r, const struct perf_item *it)
+/* The series a card's small graph shows: the same histories as the big
+ * one. Returns how many, and the scale. */
+static size_t card_series(const struct perf_item *it, struct graph_series *series,
+                          uint64_t *scale)
 {
+    static const struct ring empty;
     const struct monitor *m = &app.monitor;
-    struct graph_series series[2];
-    size_t count = 1;
-    uint64_t scale = PERMILLE_MAX;
+    *scale = PERMILLE_MAX;
     switch (it->kind) {
     case PERF_CPU:
-        series[0] = (struct graph_series){ &m->total_history, COLOR_CPU };
-        break;
+        series[0] = (struct graph_series){ &m->total_history, KUI_C_RESOURCE_CPU };
+        return 1;
     case PERF_MEMORY:
-        series[0] = (struct graph_series){ &m->memory_history, COLOR_MEMORY };
-        break;
+        series[0] = (struct graph_series){ &m->memory_history, KUI_C_RESOURCE_MEMORY };
+        return 1;
     case PERF_DISK: {
+        if (it->index >= m->disk_count)
+            break;
         const struct disk_row *d = &m->disks[it->index];
-        series[0] = (struct graph_series){ &d->read_history, COLOR_DISK };
-        series[1] = (struct graph_series){ &d->write_history, COLOR_DISK };
-        count = 2;
-        scale = disk_scale(d);
-        break;
+        series[0] = (struct graph_series){ &d->read_history, KUI_C_RESOURCE_DISK };
+        series[1] = (struct graph_series){ &d->write_history, KUI_C_RESOURCE_DISK };
+        *scale = disk_scale(d);
+        return 2;
     }
     case PERF_NET: {
-        static const struct ring empty;
-        if (it->index >= m->adapter_count) {
-            series[0] = (struct graph_series){ &empty, COLOR_NET };
+        if (it->index >= m->adapter_count)
             break;
-        }
         const struct net_row *n = &m->adapters[it->index];
-        series[0] = (struct graph_series){ &n->rx_history, COLOR_NET };
-        series[1] = (struct graph_series){ &n->tx_history, COLOR_NET };
-        count = 2;
-        scale = net_scale(n);
-        break;
+        series[0] = (struct graph_series){ &n->rx_history, KUI_C_RESOURCE_NETWORK };
+        series[1] = (struct graph_series){ &n->tx_history, KUI_C_RESOURCE_NETWORK };
+        *scale = net_scale(n);
+        return 2;
     }
     case PERF_SOUND:
-        series[0] = (struct graph_series){ &m->audio_history, COLOR_SOUND };
-        scale = graph_scale(ring_max(&m->audio_history), 1000);
-        break;
+        series[0] = (struct graph_series){ &m->audio_history, KUI_C_RESOURCE_SOUND };
+        *scale = graph_scale(ring_max(&m->audio_history), 1000);
+        return 1;
     }
-    draw_graph(s, r, series, count, scale, false, m->samples, -1);
+    series[0] = (struct graph_series){ &empty, KUI_C_RESOURCE_NETWORK };
+    return 1;
 }
 
-static void draw_card(struct gfx_surface *s, const struct layout *l, size_t i)
+static void paint_spark(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale)
 {
-    struct gfx_rect r = card_rect(l, i);
-    const struct perf_item *it = &app.perf_items[i];
-    if (app.perf_selected == i)
-        gfx_fill_round_rect(s, r, 8, COLOR_SELECTED);
-    else if (app.hover_perf == (int)i)
-        gfx_fill_round_rect(s, r, 8, COLOR_HOVER);
-    struct gfx_rect spark = gfx_rect_make(r.x + 10, r.y + 12, 60, r.h - 24);
-    card_graph(s, spark, it);
-    char name[48], line[96];
-    int32_t tx = spark.x + spark.w + 12, tw = r.x + r.w - tx - 8;
-    item_name(it, name, sizeof name);
-    card_line(it, tw, line, sizeof line);
-    gfx_draw_text_in(s, fonts.medium, gfx_rect_make(tx, r.y + 12, tw, 20), name,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(tx, r.y + 34, tw, 18), line,
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    (void)scale;
+    size_t i = (size_t)(uintptr_t)user;
+    if (i >= app.perf_count)
+        return;
+    struct graph_series series[2];
+    uint64_t top;
+    size_t count = card_series(&app.perf_items[i], series, &top);
+    draw_graph(s, r, theme, series, count, top, false, app.monitor.samples, -1);
+}
+
+static struct kui_painter spark_painters[PERF_ITEMS_MAX];
+
+static void cards(kui_ui *ui, int32_t list_w, int32_t list_h)
+{
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("cards"), .width = KUI_FIXED(list_w), .height = KUI_FIXED(list_h),
+             .count = (uint32_t)app.perf_count, .item_height = CARD_HEIGHT, .gap = CARD_GAP,
+             .value = (int32_t)app.perf_selected, .msg = MSG_CARDS, .name = "Resources") {
+        for (uint32_t i = in.first; i < in.first + in.count && i < app.perf_count; i++) {
+            const struct perf_item *it = &app.perf_items[i];
+            char name[48], line[96], label[160];
+            item_name(it, name, sizeof name);
+            card_line(ui, it, list_w - 90, line, sizeof line);
+            snprintf(label, sizeof label, "%s, %s", name, line);
+            spark_painters[i] = (struct kui_painter){
+                .paint = paint_spark, .user = (void *)(uintptr_t)i,
+                .version = app.monitor.samples };
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("card", i),
+                     .checked = i == app.perf_selected, .classes = "perf-card", .name = label) {
+                kui_row(ui, .width = KUI_GROW, .height = KUI_GROW,
+                        .pad = { .left = 10, .right = 8, .top = 12 }, .gap = 12) {
+                    kui_custom(ui, KUI_KEY("graph"), .width = KUI_FIXED(60),
+                               .height = KUI_FIXED(CARD_HEIGHT - 24),
+                               .painter = &spark_painters[i]);
+                    kui_column(ui, .width = KUI_GROW, .gap = 2) {
+                        kui_text(ui, name, KUI_KEY("name"), .width = KUI_GROW,
+                                 .height = KUI_FIXED(20), .font = KUI_FONT(KUI_F_SUBTITLE));
+                        kui_text(ui, line, KUI_KEY("line"), .width = KUI_GROW,
+                                 .height = KUI_FIXED(18), .color = KUI_TOKEN(KUI_C_TEXT_2));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /* --------------------------------------------------- a view, as data -- */
@@ -363,6 +355,8 @@ enum value_kind { VALUE_PERMILLE, VALUE_BYTES_RATE, VALUE_BITS_RATE };
 #define STATS_MAX   8
 #define FACTS_MAX   22
 #define TEXT_W      64
+
+enum extra { EXTRA_NONE, EXTRA_MEMORY, EXTRA_VOLUMES };
 
 struct view {
     char    title[48];
@@ -380,12 +374,14 @@ struct view {
     size_t  stat_count;
     struct { const char *label; char value[TEXT_W]; } facts[FACTS_MAX];
     size_t  fact_count;
-    /* An extra section between the graph and the numbers. */
-    int32_t (*extra_height)(int32_t width);
-    void    (*extra_draw)(struct gfx_surface *s, struct gfx_rect r);
+    enum extra extra;                   /* between the graph and the numbers */
+    const struct disk_row *disk;        /* EXTRA_VOLUMES: its volumes        */
 };
 
-static struct view view;                /* rebuilt for every redraw */
+/* Built for each frame of the page, and kept for the painters and the
+ * tooltip, which run after the view (in the same frame). */
+static struct view view;
+static uint64_t parts[MEM_PART_COUNT];  /* the composition, for its bar      */
 
 #define STAT(lbl, ...) do {                                                   \
         if (view.stat_count < STATS_MAX) {                                    \
@@ -425,7 +421,7 @@ static void build_cpu(void)
     strlcpy(view.caption, view.per_core ? "% Utilization of each logical processor"
                                         : "% Utilization over 60 samples", sizeof view.caption);
     strlcpy(view.top, "100%", sizeof view.top);
-    view.series[0] = (struct graph_series){ &m->total_history, COLOR_CPU };
+    view.series[0] = (struct graph_series){ &m->total_history, KUI_C_RESOURCE_CPU };
     view.series_names[0] = "Utilization";
     view.series_count = 1;
     view.scale = PERMILLE_MAX;
@@ -475,10 +471,6 @@ static void build_cpu(void)
 
 /* ----------------------------------------------------------- memory -- */
 
-/* Where each part of the composition bar was drawn (for its tooltip). */
-static struct gfx_rect part_rects[MEM_PART_COUNT];
-static uint64_t parts[MEM_PART_COUNT];
-
 static const char *part_explanation(enum mem_part p)
 {
     switch (p) {
@@ -495,78 +487,6 @@ static const char *part_explanation(enum mem_part p)
     return "";
 }
 
-/* The legend's entries flow left to right, wrapping; one line is 20 px. */
-static int32_t legend_layout(int32_t width, bool draw, struct gfx_surface *s, int32_t x0,
-                             int32_t y0)
-{
-    int32_t x = 0, lines = 1;
-    for (int p = 0; p < MEM_PART_COUNT; p++) {
-        if (parts[p] == 0 && p != MEM_FREE)
-            continue;
-        char text[64], size[24];
-        format_bytes(parts[p], size, sizeof size);
-        snprintf(text, sizeof text, "%s %s", mem_part_name((enum mem_part)p), size);
-        int32_t w = 16 + gfx_text_width(fonts.small, text) + 18;
-        if (x > 0 && x + w > width) {
-            x = 0;
-            lines++;
-        }
-        if (draw) {
-            int32_t ly = y0 + (lines - 1) * 20;
-            gfx_fill_round_rect(s, gfx_rect_make(x0 + x, ly + 5, 10, 10), 2,
-                                mem_part_color((enum mem_part)p));
-            gfx_draw_text_in(s, fonts.small, gfx_rect_make(x0 + x + 16, ly, w - 16, 20), text,
-                             GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        }
-        x += w;
-    }
-    return lines * 20;
-}
-
-static int32_t memory_extra_height(int32_t width)
-{
-    if (!app.monitor.have_memory_stats)
-        return 0;
-    return 22 + 30 + 6 + legend_layout(width, false, NULL, 0, 0) + 6;
-}
-
-static void memory_extra_draw(struct gfx_surface *s, struct gfx_rect r)
-{
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(r.x, r.y, r.w, 20), "Memory composition",
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    struct gfx_rect bar = gfx_rect_make(r.x, r.y + 22, r.w, 30);
-    uint64_t total = 0;
-    for (int p = 0; p < MEM_PART_COUNT; p++)
-        total += parts[p];
-    gfx_fill_rect(s, bar, COLOR_GRAPH);
-    /* Each part as wide as its share, at least 2 px if not empty (so a
-     * small part is still there to point at); the last takes the rest. */
-    int32_t x = bar.x;
-    for (int p = 0; p < MEM_PART_COUNT; p++) {
-        part_rects[p] = gfx_rect_make(0, 0, 0, 0);
-        if (parts[p] == 0 || total == 0)
-            continue;
-        int32_t w = (int32_t)((int64_t)bar.w * (int64_t)(parts[p] / 1024) /
-                              (int64_t)(total / 1024 > 0 ? total / 1024 : 1));
-        if (w < 2)
-            w = 2;
-        if (x + w > bar.x + bar.w || p == MEM_RESERVED)
-            w = bar.x + bar.w - x;
-        if (w <= 0)
-            continue;
-        struct gfx_rect part = gfx_rect_make(x, bar.y, w, bar.h);
-        uint32_t color = mem_part_color((enum mem_part)p);
-        gfx_fill_rect(s, part, app.graph.active && app.graph.id == -1 - p
-                                   ? gfx_mix(color, 0xFFFFFFFFu, 0x40) : color);
-        if (x > bar.x)
-            gfx_draw_vline(s, x, bar.y, bar.h, COLOR_GRAPH);
-        part_rects[p] = part;
-        x += w;
-    }
-    gfx_draw_rect(s, bar, 1, COLOR_STROKE_STRONG);
-    legend_layout(r.w, true, s, r.x, bar.y + bar.h + 6);
-}
-
 static void build_memory(void)
 {
     const struct monitor *m = &app.monitor;
@@ -578,15 +498,14 @@ static void build_memory(void)
     snprintf(view.subtitle, sizeof view.subtitle, "%s RAM", a);
     strlcpy(view.caption, "Memory in use", sizeof view.caption);
     format_bytes(info->ram_managed, view.top, sizeof view.top);
-    view.series[0] = (struct graph_series){ &m->memory_history, COLOR_MEMORY };
+    view.series[0] = (struct graph_series){ &m->memory_history, KUI_C_RESOURCE_MEMORY };
     view.series_names[0] = "In use";
     view.series_count = 1;
     view.scale = PERMILLE_MAX;
     view.kind = VALUE_PERMILLE;
     if (m->have_memory_stats) {
         memory_composition(ms, parts);
-        view.extra_height = memory_extra_height;
-        view.extra_draw = memory_extra_draw;
+        view.extra = EXTRA_MEMORY;
     }
 
     format_bytes(m->memory_used, a, sizeof a);
@@ -640,9 +559,130 @@ static void build_memory(void)
         FACT("Memory figures:", "unavailable (%s)", error_name(-m->system_error));
 }
 
-/* -------------------------------------------------------------- disks -- */
+/* The legend's entries flow left to right, wrapping, in `width` points:
+ * which line each part goes on (-1: not shown); returns the lines. */
+static int32_t legend_lines(kui_ui *ui, int32_t width, int line_of[MEM_PART_COUNT],
+                            char text[MEM_PART_COUNT][64])
+{
+    int32_t x = 0, lines = 1;
+    for (int p = 0; p < MEM_PART_COUNT; p++) {
+        line_of[p] = -1;
+        if (parts[p] == 0 && p != MEM_FREE)
+            continue;
+        char size[24];
+        format_bytes(parts[p], size, sizeof size);
+        snprintf(text[p], 64, "%s %s", mem_part_name((enum mem_part)p), size);
+        int32_t w = 16 + text_width_points(ui, KUI_F_CAPTION, text[p]) + 18;
+        if (x > 0 && x + w > width) {
+            x = 0;
+            lines++;
+        }
+        line_of[p] = lines - 1;
+        x += w;
+    }
+    return lines;
+}
 
-static const struct disk_row *shown_disk;
+/* Where part p is drawn in a bar `w` pixels wide: each part as wide as
+ * its share, at least 2 pixels if not empty (so a small part is still
+ * there to point at); the last takes the rest. False if it has none. */
+static bool part_span(int p, int32_t w, int32_t *x0, int32_t *width)
+{
+    uint64_t total = 0;
+    for (int i = 0; i < MEM_PART_COUNT; i++)
+        total += parts[i];
+    int32_t x = 0;
+    for (int i = 0; i < MEM_PART_COUNT; i++) {
+        if (parts[i] == 0 || total == 0)
+            continue;
+        int32_t pw = (int32_t)((int64_t)w * (int64_t)(parts[i] / 1024) /
+                               (int64_t)(total / 1024 > 0 ? total / 1024 : 1));
+        if (pw < 2)
+            pw = 2;
+        if (x + pw > w || i == MEM_RESERVED)
+            pw = w - x;
+        if (pw <= 0)
+            continue;
+        if (i == p) {
+            *x0 = x;
+            *width = pw;
+            return true;
+        }
+        x += pw;
+    }
+    return false;
+}
+
+static void paint_parts(void *user, struct gfx_surface *s, struct gfx_rect bar,
+                        const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    (void)scale;
+    uint32_t ground = kui_theme_color(theme, KUI_C_EDITOR);
+    gfx_fill_rect(s, bar, ground);
+    for (int p = 0; p < MEM_PART_COUNT; p++) {
+        int32_t x, w;
+        if (!part_span(p, bar.w, &x, &w))
+            continue;
+        uint32_t color = mem_part_color(theme, (enum mem_part)p);
+        bool hot = app.graph.id == GRAPH_PARTS && app.graph.part == p;
+        gfx_fill_rect(s, gfx_rect_make(bar.x + x, bar.y, w, bar.h),
+                      hot ? gfx_mix(color, 0xFFFFFFFFu, 0x40) : color);
+        if (x > 0)
+            gfx_draw_vline(s, bar.x + x, bar.y, bar.h, ground);
+    }
+    gfx_draw_rect(s, bar, 1, kui_theme_color(theme, KUI_C_CARD_BORDER));
+}
+
+static void paint_swatch(void *user, struct gfx_surface *s, struct gfx_rect r,
+                         const struct kui_theme *theme, uint32_t scale)
+{
+    gfx_fill_round_rect(s, r, (int32_t)(2 * scale / 100),
+                        mem_part_color(theme, (enum mem_part)(uintptr_t)user));
+}
+
+static struct kui_painter parts_painter, swatches[MEM_PART_COUNT];
+
+static int32_t memory_extra_height(kui_ui *ui, int32_t width)
+{
+    int line_of[MEM_PART_COUNT];
+    char text[MEM_PART_COUNT][64];
+    return 22 + 30 + 6 + legend_lines(ui, width, line_of, text) * 20 + 6;
+}
+
+static void memory_extra(kui_ui *ui, int32_t width, uint64_t version)
+{
+    int line_of[MEM_PART_COUNT];
+    char text[MEM_PART_COUNT][64];
+    int32_t lines = legend_lines(ui, width, line_of, text);
+    kui_text(ui, "Memory composition", KUI_KEY("heading"), .width = KUI_GROW,
+             .height = KUI_FIXED(22), .font = KUI_FONT(KUI_F_STRONG));
+    parts_painter = (struct kui_painter){ .paint = paint_parts, .version = version };
+    kui_custom(ui, KUI_KEY("bar"), .width = KUI_GROW, .height = KUI_FIXED(30),
+               .painter = &parts_painter, .msg = MSG_PARTS, .flags = KUI_TRACK,
+               .name = "Memory composition bar");
+    kui_box(ui, .height = KUI_FIXED(6));
+    for (int32_t l = 0; l < lines; l++)
+        kui_row(ui, KUI_KEY_N("legend", (uint64_t)l), .width = KUI_GROW,
+                .height = KUI_FIXED(20), .gap = 18) {
+            for (int p = 0; p < MEM_PART_COUNT; p++) {
+                if (line_of[p] != l)
+                    continue;
+                swatches[p] = (struct kui_painter){ .paint = paint_swatch,
+                                                    .user = (void *)(uintptr_t)p, .version = 1 };
+                kui_row(ui, KUI_KEY_N("part", (uint64_t)p), .gap = 6, .align_y = KUI_CENTER,
+                        .height = KUI_GROW) {
+                    kui_custom(ui, .width = KUI_FIXED(10), .height = KUI_FIXED(10),
+                               .painter = &swatches[p]);
+                    kui_text(ui, text[p], .font = KUI_FONT(KUI_F_CAPTION),
+                             .color = KUI_TOKEN(KUI_C_TEXT_2));
+                }
+            }
+        }
+    kui_box(ui, .height = KUI_FIXED(6));
+}
+
+/* -------------------------------------------------------------- disks -- */
 
 static const char *bus_name(uint32_t bus)
 {
@@ -655,53 +695,56 @@ static const char *bus_name(uint32_t bus)
     }
 }
 
-#define VOLUME_ROW 30
-
-static int32_t disk_extra_height(int32_t width)
+static int32_t volumes_height(void)
 {
-    (void)width;
-    if (shown_disk == NULL || shown_disk->volume_count == 0)
+    if (view.disk == NULL || view.disk->volume_count == 0)
         return 0;
-    return 22 + (int32_t)shown_disk->volume_count * VOLUME_ROW + 4;
+    return 22 + (int32_t)view.disk->volume_count * VOLUME_ROW + 4;
 }
 
-static void disk_extra_draw(struct gfx_surface *s, struct gfx_rect r)
+static void volumes(kui_ui *ui, int32_t width)
 {
-    const struct disk_row *d = shown_disk;
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(r.x, r.y, r.w, 20), "Volumes",
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    int32_t name_w = r.w / 4 > 200 ? 200 : r.w / 4;
-    int32_t text_w = r.w / 3 > 220 ? 220 : r.w / 3;
+    const struct disk_row *d = view.disk;
+    kui_text(ui, "Volumes", KUI_KEY("heading"), .width = KUI_GROW, .height = KUI_FIXED(22),
+             .font = KUI_FONT(KUI_F_STRONG));
+    int32_t name_w = width / 4 > 200 ? 200 : width / 4;
+    int32_t text_wd = width / 3 > 220 ? 220 : width / 3;
     for (size_t i = 0; i < d->volume_count; i++) {
         const struct volume_row *v = &d->volumes[i];
-        int32_t y = r.y + 22 + (int32_t)i * VOLUME_ROW;
         char name[128], text[64], a[24], b[24];
         snprintf(name, sizeof name, "%s%s%s  %s", v->label[0] ? v->label : v->device,
                  v->mount[0] ? "  " : "", v->mount, v->kind);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x, y, name_w - 8, VOLUME_ROW - 6),
-                         name, GFX_ALIGN_LEFT, COLOR_TEXT);
-        struct gfx_rect bar = gfx_rect_make(r.x + name_w, y + 6, r.w - name_w - text_w - 8, 12);
         format_bytes(v->bytes, b, sizeof b);
-        if (v->free_known && v->bytes > 0) {
-            uint64_t used = v->bytes - v->free;
-            gfx_fill_round_rect(s, bar, 4, COLOR_GRAPH);
-            int32_t w = (int32_t)((int64_t)bar.w * (int64_t)(used / 1024) /
-                                  (int64_t)(v->bytes / 1024 > 0 ? v->bytes / 1024 : 1));
-            /* Nearly full (over 90%) turns red, as in Windows Explorer. */
-            uint32_t color = used / 10 > v->bytes / 100 * 9 ? COLOR_DANGER : COLOR_DISK;
-            if (w > 0)
-                gfx_fill_round_rect(s, gfx_rect_make(bar.x, bar.y, w, bar.h), 4, color);
-            gfx_draw_round_rect(s, bar, 4, 1, COLOR_STROKE_STRONG);
+        bool known = v->free_known && v->bytes > 0;
+        int32_t permille = 0;
+        if (known) {
             format_bytes(v->free, a, sizeof a);
             snprintf(text, sizeof text, "%s free of %s", a, b);
+            uint64_t used = v->bytes - v->free;
+            permille = (int32_t)((used / 1024) * 1000 /
+                                 (v->bytes / 1024 > 0 ? v->bytes / 1024 : 1));
         } else {
-            gfx_draw_round_rect(s, bar, 4, 1, COLOR_STROKE);
             snprintf(text, sizeof text, "%s, free space unknown", b);
         }
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + r.w - text_w, y, text_w,
-                                                       VOLUME_ROW - 6),
-                         text, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+        kui_row(ui, KUI_KEY_N("volume", i), .width = KUI_GROW, .height = KUI_FIXED(VOLUME_ROW),
+                .gap = 8) {
+            kui_text(ui, name, KUI_KEY("name"), .width = KUI_FIXED(name_w - 8),
+                     .height = KUI_FIXED(VOLUME_ROW - 6));
+            /* Nearly full (over 90%) turns red, as in Windows Explorer. */
+            kui_column(ui, .width = KUI_GROW, .pad = { .top = 6 }) {
+                if (known)
+                    kui_progress(ui, KUI_KEY("used"), .width = KUI_GROW, .value = permille,
+                                 .max = 1000, .danger_at = 900, .name = text);
+                else
+                    kui_box(ui, .width = KUI_GROW, .height = KUI_FIXED(12), .radius = 4,
+                            .border = KUI_TOKEN(KUI_C_SEPARATOR));
+            }
+            kui_text(ui, text, KUI_KEY("free"), .width = KUI_FIXED(text_wd),
+                     .height = KUI_FIXED(VOLUME_ROW - 6), .text_align = KUI_END,
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2));
+        }
     }
+    kui_box(ui, .height = KUI_FIXED(4));
 }
 
 static void build_disk(uint32_t index)
@@ -710,21 +753,20 @@ static void build_disk(uint32_t index)
     if (index >= m->disk_count)
         return;
     const struct disk_row *d = &m->disks[index];
-    shown_disk = d;
+    view.disk = d;
     char a[32], b[32];
     snprintf(view.title, sizeof view.title, "Disk %u (%s)", index, d->name);
     strlcpy(view.subtitle, d->model[0] ? d->model : bus_name(d->bus), sizeof view.subtitle);
     strlcpy(view.caption, "Transfer rate: read and write", sizeof view.caption);
     view.scale = disk_scale(d);
     format_bytes_rate(view.scale, view.top, sizeof view.top);
-    view.series[0] = (struct graph_series){ &d->read_history, COLOR_DISK };
-    view.series[1] = (struct graph_series){ &d->write_history, COLOR_DISK };
+    view.series[0] = (struct graph_series){ &d->read_history, KUI_C_RESOURCE_DISK };
+    view.series[1] = (struct graph_series){ &d->write_history, KUI_C_RESOURCE_DISK };
     view.series_names[0] = "Read";
     view.series_names[1] = "Write";
     view.series_count = 2;
     view.kind = VALUE_BYTES_RATE;
-    view.extra_height = disk_extra_height;
-    view.extra_draw = disk_extra_draw;
+    view.extra = EXTRA_VOLUMES;
 
     format_bytes_rate(d->read_rate, a, sizeof a);
     STAT("Read speed", "%s", a);
@@ -768,7 +810,7 @@ static void build_network(uint32_t index)
         strlcpy(view.subtitle, "No network adapter", sizeof view.subtitle);
         strlcpy(view.caption, "Throughput", sizeof view.caption);
         strlcpy(view.top, "10 Kbps", sizeof view.top);
-        view.series[0] = (struct graph_series){ &empty, COLOR_NET };
+        view.series[0] = (struct graph_series){ &empty, KUI_C_RESOURCE_NETWORK };
         view.series_names[0] = "Receive";
         view.series_count = 1;
         view.scale = 10000;
@@ -792,8 +834,8 @@ static void build_network(uint32_t index)
     strlcpy(view.caption, "Throughput: receive and send", sizeof view.caption);
     view.scale = net_scale(n);
     format_bits_rate(view.scale, view.top, sizeof view.top);
-    view.series[0] = (struct graph_series){ &n->rx_history, COLOR_NET };
-    view.series[1] = (struct graph_series){ &n->tx_history, COLOR_NET };
+    view.series[0] = (struct graph_series){ &n->rx_history, KUI_C_RESOURCE_NETWORK };
+    view.series[1] = (struct graph_series){ &n->tx_history, KUI_C_RESOURCE_NETWORK };
     view.series_names[0] = "Receive";
     view.series_names[1] = "Send";
     view.series_count = 2;
@@ -862,7 +904,7 @@ static void build_sound(void)
     strlcpy(view.caption, "Data played", sizeof view.caption);
     view.scale = graph_scale(ring_max(&m->audio_history), 1000);
     format_bytes_rate(view.scale, view.top, sizeof view.top);
-    view.series[0] = (struct graph_series){ &m->audio_history, COLOR_SOUND };
+    view.series[0] = (struct graph_series){ &m->audio_history, KUI_C_RESOURCE_SOUND };
     view.series_names[0] = "Played";
     view.series_count = 1;
     view.kind = VALUE_BYTES_RATE;
@@ -885,41 +927,361 @@ static void build_sound(void)
                                       ? "the codec's amplifier" : "in software");
 }
 
-/* ------------------------------------------------ hover and tooltips -- */
-
-/* The graphs drawn this time, for the pointer to find (id: 0 the big
- * graph, 1 + i processor i's; the composition bar's parts are -1 - part). */
-#define REGIONS_MAX (1 + CPU_STATS_MAX)
-static struct {
-    struct gfx_rect inner;
-    int             id;
-} regions[REGIONS_MAX];
-static size_t region_count;
-
-static void add_region(struct gfx_rect inner, int id)
+/* Describe the selected view (into `view`). */
+static void build_view_of_selection(void)
 {
-    if (region_count < REGIONS_MAX) {
-        regions[region_count].inner = inner;
-        regions[region_count].id = id;
-        region_count++;
+    memset(&view, 0, sizeof view);
+    const struct perf_item *it = app.perf_selected < app.perf_count
+                               ? &app.perf_items[app.perf_selected] : NULL;
+    if (it == NULL || it->kind == PERF_CPU) {
+        build_cpu();
+        return;
+    }
+    switch (it->kind) {
+    case PERF_MEMORY: build_memory(); break;
+    case PERF_DISK:   build_disk(it->index); break;
+    case PERF_NET:    build_network(it->index); break;
+    case PERF_SOUND:  build_sound(); break;
+    case PERF_CPU:    break;
+    }
+    if (view.series_count == 0) {       /* a disk that just went away */
+        memset(&view, 0, sizeof view);
+        build_cpu();
     }
 }
 
-/* The rings a graph region shows. */
-static size_t region_series(int id, struct graph_series *out, const char **names)
+/* ----------------------------------------------------------- the graphs -- */
+
+/* The processors' grid in `area` (pixels): cell i's rectangle. Squarer
+ * cells: fewer columns while the rows would be too flat. */
+static struct gfx_rect core_cell(struct gfx_rect area, size_t i, uint32_t scale)
+{
+    size_t cpus = app.monitor.cpu_count;
+    int32_t gap = kui_scaled(6, scale), min_w = kui_scaled(CORE_MIN_W, scale);
+    size_t columns = area.w / min_w > 0 ? (size_t)(area.w / min_w) : 1;
+    if (columns > cpus)
+        columns = cpus;
+    while (columns > 1) {
+        size_t rows = (cpus + columns - 1) / columns;
+        int32_t cell_h = (area.h - (int32_t)(rows - 1) * gap) / (int32_t)rows;
+        int32_t cell_w = (area.w - (int32_t)(columns - 1) * gap) / (int32_t)columns;
+        if (cell_h * 3 >= cell_w)
+            break;
+        columns--;
+    }
+    if (columns == 0)
+        columns = 1;
+    size_t rows = (cpus + columns - 1) / columns;
+    if (rows == 0)
+        rows = 1;
+    int32_t cell_w = (area.w - (int32_t)(columns - 1) * gap) / (int32_t)columns;
+    int32_t cell_h = (area.h - (int32_t)(rows - 1) * gap) / (int32_t)rows;
+    if (cell_h < kui_scaled(CORE_CELL_MIN_H / 2, scale))
+        cell_h = kui_scaled(CORE_CELL_MIN_H / 2, scale);
+    return gfx_rect_make(area.x + (int32_t)(i % columns) * (cell_w + gap),
+                         area.y + (int32_t)(i / columns) * (cell_h + gap), cell_w, cell_h);
+}
+
+static int hover_of(enum graph_id id, int core)
+{
+    if (app.graph.id != id || (id == GRAPH_CORES && app.graph.core != core))
+        return -1;
+    return app.graph.index;
+}
+
+static void paint_main(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    (void)scale;
+    draw_graph(s, r, theme, view.series, view.series_count, view.scale, true,
+               app.monitor.samples, hover_of(GRAPH_MAIN, 0));
+}
+
+static void paint_cores(void *user, struct gfx_surface *s, struct gfx_rect area,
+                        const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    const struct monitor *m = &app.monitor;
+    const struct gfx_font *small = kui_theme_font(theme, KUI_F_CAPTION, scale);
+    uint32_t ink = kui_theme_color(theme, KUI_C_TEXT_2);
+    for (size_t i = 0; i < m->cpu_count; i++) {
+        struct gfx_rect cell = core_cell(area, i, scale);
+        struct graph_series series = { &m->cpu_history[i], KUI_C_RESOURCE_CPU };
+        draw_graph(s, cell, theme, &series, 1, PERMILLE_MAX, cell.h >= kui_scaled(60, scale),
+                   m->samples, hover_of(GRAPH_CORES, (int)i));
+        if (small == NULL)
+            continue;
+        char label[32], value[16];
+        snprintf(label, sizeof label, "CPU %u", m->cpus[i].index);
+        format_permille(m->cpu_permille[i], value, sizeof value);
+        int32_t in = kui_scaled(5, scale), top = kui_scaled(3, scale);
+        gfx_draw_text(s, small, cell.x + in, cell.y + top, label, ink);
+        gfx_draw_text_in(s, small, gfx_rect_make(cell.x, cell.y + top, cell.w - in,
+                                                 kui_scaled(14, scale)),
+                         value, GFX_ALIGN_RIGHT, ink);
+    }
+}
+
+/* The legend of a two-line graph: a short line of each colour. */
+static void paint_legend_line(void *user, struct gfx_surface *s, struct gfx_rect r,
+                              const struct kui_theme *theme, uint32_t scale)
+{
+    size_t k = (size_t)(uintptr_t)user;
+    if (k >= view.series_count)
+        return;
+    uint32_t color = kui_theme_color(theme, view.series[k].color);
+    if (k > 0)
+        color = gfx_mix(color, 0xFFFFFFFFu, 0x60);
+    float y = (float)r.y + (float)r.h / 2.0f;
+    gfx_draw_line_smooth(s, (float)r.x, y, (float)(r.x + r.w), y,
+                         (k == 0 ? 2.5f : 1.5f) * (float)scale / 100.0f, color);
+}
+
+static struct kui_painter main_painter, cores_painter, legend_painters[2];
+
+/* What changes the graphs' pictures: a new sample, or the pointer on
+ * another sample or part. */
+static uint64_t graphs_version(void)
+{
+    return (app.monitor.samples << 24) ^ ((uint64_t)app.graph.id << 20) ^
+           ((uint64_t)(app.graph.core & 0xFF) << 12) ^ ((uint64_t)(app.graph.part & 0xF) << 8) ^
+           (uint64_t)(app.graph.index & 0xFF) ^ (app.cpu_per_core ? 1ull << 63 : 0);
+}
+
+/* ---------------------------------------------------------- the detail -- */
+
+static void caption_row(kui_ui *ui, int32_t w)
 {
     const struct monitor *m = &app.monitor;
-    if (id >= 1 && (size_t)(id - 1) < m->cpu_count) {
-        out[0] = (struct graph_series){ &m->cpu_history[id - 1], COLOR_CPU };
-        names[0] = "Utilization";
-        return 1;
+    int32_t top_w = text_width_points(ui, KUI_F_CAPTION, view.top) + 8;
+    kui_row(ui, KUI_KEY("caption"), .width = KUI_GROW, .height = KUI_FIXED(CAPTION_HEIGHT)) {
+        kui_text(ui, view.caption, KUI_KEY("what"), .width = KUI_FIXED(w / 2),
+                 .height = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_box(ui, .width = KUI_GROW);
+        if (view.toggle && m->cpu_count > 1) {
+            /* Overall / Per core: Windows' tabs over the graph. */
+            static const char *const labels[2] = { "Overall", "Per core" };
+            kui_row(ui, KUI_KEY("toggle"), .gap = 4, .height = KUI_FIXED(24),
+                    .name = "Graph") {
+                for (int i = 0; i < 2; i++)
+                    kui_tab(ui, labels[i], KUI_KEY_N("tab", (uint64_t)i),
+                            .width = KUI_FIXED(text_width_points(ui, KUI_F_STRONG, labels[i]) +
+                                               30),
+                            .height = KUI_FIXED(24),
+                            .checked = (i == 1) == app.cpu_per_core,
+                            .msg = i == 1 ? MSG_CPU_CORES : MSG_CPU_OVERALL,
+                            .tooltip = i == 1 ? "One graph per logical processor"
+                                              : "The whole processor");
+            }
+            kui_box(ui, .width = KUI_FIXED(12));
+        }
+        kui_text(ui, view.top, KUI_KEY("scale"), .width = KUI_FIXED(top_w), .height = KUI_GROW,
+                 .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
     }
-    for (size_t i = 0; i < view.series_count; i++) {
-        out[i] = view.series[i];
-        names[i] = view.series_names[i];
-    }
-    return view.series_count;
 }
+
+static void foot_row(kui_ui *ui, int32_t w)
+{
+    kui_row(ui, KUI_KEY("foot"), .width = KUI_GROW, .height = KUI_FIXED(FOOT_HEIGHT),
+            .align_y = KUI_CENTER) {
+        kui_text(ui, "60 samples", KUI_KEY("samples"), .width = KUI_FIXED(w / 3),
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_row(ui, KUI_KEY("legend"), .width = KUI_GROW, .align_x = KUI_CENTER,
+                .align_y = KUI_CENTER, .gap = 6) {
+            for (size_t k = 0; view.series_count >= 2 && k < 2; k++) {
+                legend_painters[k] = (struct kui_painter){
+                    .paint = paint_legend_line, .user = (void *)(uintptr_t)k,
+                    .version = (uint64_t)view.series[k].color + 1 };
+                if (k > 0)
+                    kui_box(ui, .width = KUI_FIXED(12));
+                kui_custom(ui, .width = KUI_FIXED(12), .height = KUI_FIXED(4),
+                           .painter = &legend_painters[k]);
+                kui_text(ui, view.series_names[k], .font = KUI_FONT(KUI_F_CAPTION),
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
+        kui_text(ui, "0", KUI_KEY("zero"), .width = KUI_FIXED(w / 3), .text_align = KUI_END,
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2));
+    }
+}
+
+static void facts(kui_ui *ui, int32_t width, size_t shown, size_t columns)
+{
+    size_t per_col = (shown + columns - 1) / columns;
+    int32_t col_w = (width - (int32_t)(columns - 1) * 24) / (int32_t)columns;
+    kui_row(ui, KUI_KEY("facts"), .width = KUI_FIXED(width), .gap = 24) {
+        for (size_t c = 0; c < columns; c++) {
+            /* Column by column (related facts stay together, read
+             * downwards); the labels as wide as the widest, at most half. */
+            size_t first = c * per_col;
+            size_t last = first + per_col < shown ? first + per_col : shown;
+            int32_t label_w = 0;
+            for (size_t i = first; i < last; i++) {
+                int32_t lw = text_width_points(ui, KUI_F_BODY, view.facts[i].label) + 12;
+                if (lw > label_w)
+                    label_w = lw;
+            }
+            if (label_w > col_w / 2 + 20)
+                label_w = col_w / 2 + 20;
+            kui_column(ui, KUI_KEY_N("column", c), .width = KUI_FIXED(col_w)) {
+                for (size_t i = first; i < last; i++)
+                    kui_row(ui, KUI_KEY_N("fact", i), .width = KUI_GROW,
+                            .height = KUI_FIXED(FACT_HEIGHT), .align_y = KUI_CENTER) {
+                        kui_text(ui, view.facts[i].label, KUI_KEY("label"),
+                                 .width = KUI_FIXED(label_w),
+                                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+                        kui_text(ui, view.facts[i].value, KUI_KEY("value"), .width = KUI_GROW);
+                    }
+            }
+        }
+    }
+}
+
+static void detail(kui_ui *ui, int32_t dw, int32_t dh)
+{
+    const struct monitor *m = &app.monitor;
+    build_view_of_selection();
+    /* How the height is shared: title, captions, graph, extra, numbers.
+     * The numbers: big stats in rows of `per_row`, facts in a column to
+     * the right when wide enough, else below the stats. */
+    bool facts_right = dw >= 640;
+    int32_t stat_w = facts_right ? 150 : 140;
+    int32_t stats_area_w = facts_right ? (dw * 45 / 100 > 3 * stat_w ? 3 * stat_w
+                                                                     : dw * 45 / 100) : dw;
+    size_t per_row = (size_t)(stats_area_w / stat_w) > 0 ? (size_t)(stats_area_w / stat_w) : 1;
+    stat_w = stats_area_w / (int32_t)per_row;
+    size_t stat_rows = (view.stat_count + per_row - 1) / per_row;
+    int32_t stats_h = (int32_t)stat_rows * STAT_HEIGHT;
+    int32_t fixed = TITLE_HEIGHT + CAPTION_HEIGHT + FOOT_HEIGHT + 12;
+
+    size_t fact_cols = !facts_right && dw >= 480 ? 2 : 1;
+    size_t facts_shown = view.fact_count;
+    int32_t extra_h = view.extra == EXTRA_MEMORY ? memory_extra_height(ui, dw)
+                    : view.extra == EXTRA_VOLUMES ? volumes_height() : 0;
+    int32_t bottom_h;
+    for (;;) {
+        int32_t facts_h = (int32_t)((facts_shown + fact_cols - 1) / fact_cols) * FACT_HEIGHT;
+        bottom_h = facts_right ? (stats_h > facts_h ? stats_h : facts_h) : stats_h + 8 + facts_h;
+        if (dh - fixed - extra_h - bottom_h >= GRAPH_MIN)
+            break;
+        if (facts_shown > 0)
+            facts_shown--;              /* first the facts that don't fit */
+        else if (extra_h > 0)
+            extra_h = 0;                /* then the extra section */
+        else
+            break;
+    }
+    int32_t graph_h = dh - fixed - extra_h - bottom_h;
+    if (graph_h < 40)
+        graph_h = 40;
+    uint64_t version = graphs_version();
+
+    kui_column(ui, KUI_KEY("detail"), .width = KUI_FIXED(dw), .height = KUI_FIXED(dh),
+               .flags = KUI_CLIP, .name = view.title) {
+        int32_t title_w = text_width_points(ui, KUI_F_DISPLAY, view.title) + 24;
+        kui_row(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(TITLE_HEIGHT)) {
+            kui_text(ui, view.title, KUI_KEY("name"), .width = KUI_FIXED(title_w),
+                     .height = KUI_FIXED(38), .font = KUI_FONT(KUI_F_DISPLAY));
+            kui_column(ui, .width = KUI_GROW, .pad = { .top = 10 }) {
+                kui_text(ui, view.subtitle, KUI_KEY("subtitle"), .width = KUI_GROW,
+                         .height = KUI_FIXED(24), .text_align = KUI_END,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        }
+        caption_row(ui, dw);
+        if (view.per_core) {
+            cores_painter = (struct kui_painter){ .paint = paint_cores, .version = version };
+            kui_custom(ui, KUI_KEY("cores"), .width = KUI_GROW, .height = KUI_FIXED(graph_h),
+                       .painter = &cores_painter, .msg = MSG_CORES, .flags = KUI_TRACK,
+                       .name = "Each logical processor's utilization");
+        } else {
+            main_painter = (struct kui_painter){ .paint = paint_main, .version = version };
+            kui_custom(ui, KUI_KEY("graph"), .width = KUI_GROW, .height = KUI_FIXED(graph_h),
+                       .painter = &main_painter, .msg = MSG_GRAPH, .flags = KUI_TRACK,
+                       .name = view.caption);
+        }
+        foot_row(ui, dw);
+        kui_box(ui, .height = KUI_FIXED(4));
+        if (extra_h > 0)
+            kui_column(ui, KUI_KEY("extra"), .width = KUI_GROW, .height = KUI_FIXED(extra_h)) {
+                if (view.extra == EXTRA_MEMORY)
+                    memory_extra(ui, dw, version);
+                else
+                    volumes(ui, dw);
+            }
+        kui_box(ui, .height = KUI_FIXED(8));
+
+        /* The big numbers, then the facts beside or below them. */
+        kui_row(ui, KUI_KEY("numbers"), .width = KUI_GROW, .height = KUI_FIXED(bottom_h),
+                .gap = 24) {
+            kui_column(ui, KUI_KEY("stats"), .width = KUI_FIXED(facts_right ? stats_area_w
+                                                                              : dw),
+                       .gap = 8) {
+                kui_column(ui, .width = KUI_GROW) {
+                    for (size_t r = 0; r < stat_rows; r++)
+                        kui_row(ui, KUI_KEY_N("row", r), .width = KUI_GROW,
+                                .height = KUI_FIXED(STAT_HEIGHT)) {
+                            for (size_t i = r * per_row;
+                                 i < (r + 1) * per_row && i < view.stat_count; i++)
+                                kui_column(ui, KUI_KEY_N("stat", i), .width = KUI_FIXED(stat_w),
+                                           .pad = { .right = 8 },
+                                           .name = view.stats[i].label) {
+                                    kui_text(ui, view.stats[i].label, KUI_KEY("label"),
+                                             .width = KUI_GROW, .height = KUI_FIXED(18),
+                                             .color = KUI_TOKEN(KUI_C_TEXT_2));
+                                    kui_text(ui, view.stats[i].value, KUI_KEY("value"),
+                                             .width = KUI_GROW, .height = KUI_FIXED(28),
+                                             .font_size = 20);
+                                }
+                        }
+                }
+                if (!facts_right)
+                    facts(ui, dw, facts_shown, fact_cols);
+            }
+            if (facts_right)
+                facts(ui, dw - stats_area_w - 24, facts_shown, 1);
+        }
+        size_t per_col = (facts_shown + fact_cols - 1) / fact_cols;
+        int32_t below = (int32_t)per_col * FACT_HEIGHT + (facts_right ? 0 : stats_h + 8);
+        if (facts_shown < view.fact_count && below + 16 <= bottom_h + 16) {
+            char more[64];
+            snprintf(more, sizeof more, "%zu more in a taller window",
+                     view.fact_count - facts_shown);
+            kui_text(ui, more, KUI_KEY("more"), .width = KUI_GROW, .height = KUI_FIXED(16),
+                     .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        (void)m;
+    }
+}
+
+void performance_view(kui_ui *ui)
+{
+    int32_t w = app.body_w, h = app.body_h;
+    if (w <= 0 || h <= 0)
+        return;                         /* not measured yet */
+    bool list = w >= 560;
+    int32_t list_w = w >= 820 ? LIST_WIDTH : 176;
+    int32_t x = list ? 8 + list_w + 20 : 16;
+    int32_t dw = w - 20 - x, dh = h - 10;
+    kui_row(ui, KUI_KEY("performance"), .width = KUI_GROW, .height = KUI_GROW,
+            .pad = { .left = list ? 8 : 16, .top = 4 }) {
+        if (list) {
+            cards(ui, list_w, h - 12);
+            kui_box(ui, .width = KUI_FIXED(9));
+            kui_box(ui, .width = KUI_FIXED(1), .height = KUI_FIXED(h - 12),
+                    .background = KUI_TOKEN(KUI_C_SEPARATOR));
+            kui_box(ui, .width = KUI_FIXED(10));
+        }
+        if (dw > 60 && dh > 60)
+            detail(ui, dw, dh);
+    }
+}
+
+/* ------------------------------------------------ hover and tooltips -- */
 
 /* "12 s ago": samples are one update interval apart (the current one; a
  * change of speed makes older points approximate - fine for a tooltip). */
@@ -938,38 +1300,49 @@ static void ago_text(int index, uint32_t count, char *out, size_t size)
     snprintf(out, size, "%s ago", d);
 }
 
-static void draw_hover_tooltip(struct gfx_surface *s, struct gfx_rect bounds)
+void performance_tooltip(kui_ui *ui)
 {
     const struct graph_hover *g = &app.graph;
-    if (!g->active)
+    if (g->id == GRAPH_NONE)
         return;
-    static char lines[4][80];
-    const char *ptrs[4];
+    char lines[4][80];
     size_t n = 0;
-    if (g->id < 0) {
-        enum mem_part p = (enum mem_part)(-1 - g->id);
+    if (g->id == GRAPH_PARTS) {
+        if (g->part < 0 || g->part >= MEM_PART_COUNT)
+            return;
+        enum mem_part p = (enum mem_part)g->part;
         uint64_t total = 0;
         for (int i = 0; i < MEM_PART_COUNT; i++)
             total += parts[i];
-        char size[24];
+        char size[24], pct[16];
         format_bytes(parts[p], size, sizeof size);
-        uint32_t permille = total > 0 ? (uint32_t)(parts[p] * PERMILLE_MAX / total) : 0;
-        char pct[16];
-        format_permille(permille, pct, sizeof pct);
+        format_permille(total > 0 ? (uint32_t)(parts[p] * PERMILLE_MAX / total) : 0, pct,
+                        sizeof pct);
         snprintf(lines[n++], sizeof lines[0], "%s", mem_part_name(p));
         snprintf(lines[n++], sizeof lines[0], "%s (%s of the RAM)", size, pct);
         snprintf(lines[n++], sizeof lines[0], "%s", part_explanation(p));
     } else {
+        const struct monitor *m = &app.monitor;
         struct graph_series series[2];
         const char *names[2];
-        size_t count = region_series(g->id, series, names);
+        size_t count;
+        if (g->id == GRAPH_CORES) {
+            if (g->core < 0 || (size_t)g->core >= m->cpu_count)
+                return;
+            series[0] = (struct graph_series){ &m->cpu_history[g->core], KUI_C_RESOURCE_CPU };
+            names[0] = "Utilization";
+            count = 1;
+            snprintf(lines[n++], sizeof lines[0], "CPU %u", m->cpus[g->core].index);
+        } else {
+            count = view.series_count;
+            for (size_t k = 0; k < count; k++) {
+                series[k] = view.series[k];
+                names[k] = view.series_names[k];
+            }
+            snprintf(lines[n++], sizeof lines[0], "%s", view.title);
+        }
         if (count == 0 || g->index < 0 || (uint32_t)g->index >= series[0].history->count)
             return;
-        if (g->id >= 1)
-            snprintf(lines[n++], sizeof lines[0], "CPU %u",
-                     app.monitor.cpus[g->id - 1].index);
-        else
-            snprintf(lines[n++], sizeof lines[0], "%s", view.title);
         for (size_t k = 0; k < count && n < 3; k++) {
             char value[24];
             format_value(view.kind, ring_get(series[k].history, (uint32_t)g->index), value,
@@ -978,423 +1351,142 @@ static void draw_hover_tooltip(struct gfx_surface *s, struct gfx_rect bounds)
         }
         ago_text(g->index, series[0].history->count, lines[n++], sizeof lines[0]);
     }
-    for (size_t i = 0; i < n; i++)
-        ptrs[i] = lines[i];
-    draw_tooltip(s, bounds, g->x, g->y, ptrs, n);
-}
-
-/* ------------------------------------------------------------ drawing -- */
-
-/* A label above a big value: Windows' way of showing the main numbers. */
-static void draw_stat(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                      const char *label, const char *value)
-{
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, w - 8, 18), label, GFX_ALIGN_LEFT,
-                     COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.value, gfx_rect_make(x, y + 18, w - 8, 28), value,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-}
-
-/* The Overall / Per core switch of the CPU view. */
-static struct gfx_rect toggle_rects[2];
-
-static void draw_toggle(struct gfx_surface *s, int32_t right, int32_t y)
-{
-    static const char *const labels[2] = { "Overall", "Per core" };
-    int32_t x = right;
-    for (int i = 1; i >= 0; i--) {
-        int32_t w = gfx_text_width(fonts.normal, labels[i]) + 24;
-        x -= w;
-        toggle_rects[i] = gfx_rect_make(x, y, w, 24);
-        x -= 4;
+    /* Beside the pointer (kui keeps a layer in the window). */
+    kui_layer(ui, KUI_KEY("graph-tip"), .variant = KUI_LAYER_TOOLTIP,
+              .placement = KUI_PLACE_AT, .at_x = g->x + 16, .at_y = g->y + 16) {
+        for (size_t i = 0; i < n; i++)
+            kui_text(ui, lines[i], KUI_KEY_N("line", i),
+                     .font = KUI_FONT(i == 0 ? KUI_F_STRONG : KUI_F_BODY),
+                     .color = KUI_TOKEN(i == 0 ? KUI_C_TEXT : KUI_C_TEXT_2));
     }
-    for (int i = 0; i < 2; i++) {
-        bool on = (i == 1) == app.cpu_per_core;
-        unsigned flags = (on ? LOOK_ON : 0) | (app.hover_toggle == i ? LOOK_HOT : 0);
-        look_tab(s, toggle_rects[i], labels[i], flags);
-    }
-}
-
-/* One small graph per logical processor, in a grid filling `area`. */
-static void draw_cores(struct gfx_surface *s, struct gfx_rect area)
-{
-    const struct monitor *m = &app.monitor;
-    size_t cpus = m->cpu_count;
-    if (cpus == 0)
-        return;
-    size_t columns = area.w / CORE_MIN_W > 0 ? (size_t)(area.w / CORE_MIN_W) : 1;
-    if (columns > cpus)
-        columns = cpus;
-    /* Squarer cells: fewer columns while the rows would be too flat. */
-    while (columns > 1) {
-        size_t rows = (cpus + columns - 1) / columns;
-        int32_t cell_h = (area.h - (int32_t)(rows - 1) * 6) / (int32_t)rows;
-        int32_t cell_w = (area.w - (int32_t)(columns - 1) * 6) / (int32_t)columns;
-        if (cell_h * 3 >= cell_w)
-            break;
-        columns--;
-    }
-    size_t rows = (cpus + columns - 1) / columns;
-    int32_t cell_w = (area.w - (int32_t)(columns - 1) * 6) / (int32_t)columns;
-    int32_t cell_h = (area.h - (int32_t)(rows - 1) * 6) / (int32_t)rows;
-    if (cell_h < CORE_CELL_MIN_H / 2)
-        cell_h = CORE_CELL_MIN_H / 2;
-    for (size_t i = 0; i < cpus; i++) {
-        struct gfx_rect cell = gfx_rect_make(area.x + (int32_t)(i % columns) * (cell_w + 6),
-                                             area.y + (int32_t)(i / columns) * (cell_h + 6),
-                                             cell_w, cell_h);
-        int id = 1 + (int)i;
-        struct graph_series series = { &m->cpu_history[i], COLOR_CPU };
-        int hover = app.graph.active && app.graph.id == id ? app.graph.index : -1;
-        draw_graph(s, cell, &series, 1, PERMILLE_MAX, cell_h >= 60, m->samples, hover);
-        add_region(graph_inner(cell), id);
-        char label[32], value[16];
-        snprintf(label, sizeof label, "CPU %u", m->cpus[i].index);
-        format_permille(m->cpu_permille[i], value, sizeof value);
-        gfx_draw_text(s, fonts.small, cell.x + 5, cell.y + 3, label, COLOR_TEXT_2);
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(cell.x, cell.y + 3, cell.w - 5, 14),
-                         value, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    }
-}
-
-/* The legend of a two-line graph: a short line of each colour + name. */
-static void draw_series_legend(struct gfx_surface *s, int32_t cx, int32_t y)
-{
-    if (view.series_count < 2)
-        return;
-    int32_t w0 = gfx_text_width(fonts.small, view.series_names[0]);
-    int32_t w1 = gfx_text_width(fonts.small, view.series_names[1]);
-    int32_t total = 18 + w0 + 18 + 18 + w1;
-    int32_t x = cx - total / 2;
-    for (int k = 0; k < 2; k++) {
-        uint32_t color = k == 0 ? view.series[0].color
-                                : gfx_mix(view.series[1].color, 0xFFFFFFFFu, 0x60);
-        gfx_draw_line_smooth(s, (float)x, (float)y + 9.5f, (float)x + 12.0f, (float)y + 9.5f,
-                             k == 0 ? 2.5f : 1.5f, color);
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(x + 18, y, 200, FOOT_HEIGHT),
-                         view.series_names[k], GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        x += 18 + (k == 0 ? w0 : w1) + 18;
-    }
-}
-
-static void draw_view(struct gfx_surface *s, struct gfx_rect d)
-{
-    const struct monitor *m = &app.monitor;
-    /* How the height is shared: title, captions, graph, extra, numbers.
-     * The numbers: big stats in rows of `per_row`, facts in a column to
-     * the right when wide enough, else below the stats. */
-    bool facts_right = d.w >= 640;
-    int32_t stat_w = facts_right ? 150 : 140;
-    int32_t stats_area_w = facts_right ? (d.w * 45 / 100 > 3 * stat_w ? 3 * stat_w
-                                                                       : d.w * 45 / 100) : d.w;
-    size_t per_row = (size_t)(stats_area_w / stat_w) > 0 ? (size_t)(stats_area_w / stat_w) : 1;
-    stat_w = stats_area_w / (int32_t)per_row;
-    size_t stat_rows = (view.stat_count + per_row - 1) / per_row;
-    int32_t stats_h = (int32_t)stat_rows * STAT_HEIGHT;
-    int32_t fixed = TITLE_HEIGHT + CAPTION_HEIGHT + FOOT_HEIGHT + 12;
-
-    /* Below the stats there is room for the facts in two columns. */
-    size_t fact_cols = !facts_right && d.w >= 480 ? 2 : 1;
-    size_t facts_shown = view.fact_count;
-    int32_t extra_h = view.extra_height != NULL ? view.extra_height(d.w) : 0;
-    int32_t bottom_h;
-    for (;;) {
-        int32_t facts_h = (int32_t)((facts_shown + fact_cols - 1) / fact_cols) * FACT_HEIGHT;
-        bottom_h = facts_right ? (stats_h > facts_h ? stats_h : facts_h) : stats_h + 8 + facts_h;
-        if (d.h - fixed - extra_h - bottom_h >= GRAPH_MIN)
-            break;
-        if (facts_shown > 0)
-            facts_shown--;              /* first the facts that don't fit */
-        else if (extra_h > 0)
-            extra_h = 0;                /* then the extra section */
-        else
-            break;
-    }
-    int32_t graph_h = d.h - fixed - extra_h - bottom_h;
-    if (graph_h < 40)
-        graph_h = 40;
-
-    /* Title and subtitle. */
-    int32_t title_w = gfx_text_width(fonts.large, view.title) + 24;
-    gfx_draw_text_in(s, fonts.large, gfx_rect_make(d.x, d.y, title_w, 38), view.title,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x + title_w, d.y + 10, d.w - title_w, 24),
-                     view.subtitle, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    int32_t y = d.y + TITLE_HEIGHT;
-
-    /* Captions above the graph (the CPU's switch between them). */
-    int32_t top_w = gfx_text_width(fonts.small, view.top) + 8;
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(d.x, y, d.w / 2, CAPTION_HEIGHT),
-                     view.caption, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(d.x + d.w - top_w, y, top_w, CAPTION_HEIGHT),
-                     view.top, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    toggle_rects[0] = toggle_rects[1] = gfx_rect_make(0, 0, 0, 0);
-    if (view.toggle && m->cpu_count > 1)
-        draw_toggle(s, d.x + d.w - top_w - 12, y);
-    y += CAPTION_HEIGHT;
-
-    /* The graph (or the grid of processors). */
-    struct gfx_rect graph = gfx_rect_make(d.x, y, d.w, graph_h);
-    region_count = 0;
-    if (view.per_core) {
-        draw_cores(s, graph);
-    } else {
-        int hover = app.graph.active && app.graph.id == 0 ? app.graph.index : -1;
-        draw_graph(s, graph, view.series, view.series_count, view.scale, true, m->samples,
-                   hover);
-        add_region(graph_inner(graph), 0);
-    }
-    y += graph_h;
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(d.x, y, d.w / 3, FOOT_HEIGHT),
-                     "60 samples", GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    draw_series_legend(s, d.x + d.w / 2, y);
-    gfx_draw_text_in(s, fonts.small, gfx_rect_make(d.x + d.w * 2 / 3, y, d.w / 3, FOOT_HEIGHT),
-                     "0", GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    y += FOOT_HEIGHT + 4;
-
-    for (int p = 0; p < MEM_PART_COUNT; p++)
-        part_rects[p] = gfx_rect_make(0, 0, 0, 0);
-    if (extra_h > 0) {
-        view.extra_draw(s, gfx_rect_make(d.x, y, d.w, extra_h));
-        y += extra_h;
-    }
-    y += 8;
-
-    /* The big numbers. */
-    for (size_t i = 0; i < view.stat_count; i++)
-        draw_stat(s, d.x + (int32_t)(i % per_row) * stat_w,
-                  y + (int32_t)(i / per_row) * STAT_HEIGHT, stat_w, view.stats[i].label,
-                  view.stats[i].value);
-    /* The facts. */
-    struct gfx_rect column = facts_right
-        ? gfx_rect_make(d.x + stats_area_w + 24, y, d.w - stats_area_w - 24, bottom_h)
-        : gfx_rect_make(d.x, y + stats_h + 8, d.w, bottom_h - stats_h - 8);
-    /* Column by column (related facts stay together, read downwards);
-     * each column's labels as wide as its widest one, at most half. */
-    size_t per_col = (facts_shown + fact_cols - 1) / fact_cols;
-    int32_t col_w = (column.w - (int32_t)(fact_cols - 1) * 24) / (int32_t)fact_cols;
-    for (size_t c = 0; c < fact_cols; c++) {
-        size_t first = c * per_col, last = first + per_col < facts_shown ? first + per_col
-                                                                         : facts_shown;
-        int32_t label_w = 0;
-        for (size_t i = first; i < last; i++) {
-            int32_t w = gfx_text_width(fonts.normal, view.facts[i].label) + 12;
-            if (w > label_w)
-                label_w = w;
-        }
-        if (label_w > col_w / 2 + 20)
-            label_w = col_w / 2 + 20;
-        int32_t x = column.x + (int32_t)c * (col_w + 24);
-        for (size_t i = first; i < last; i++) {
-            int32_t fy = column.y + (int32_t)(i - first) * FACT_HEIGHT;
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, fy, label_w - 6, FACT_HEIGHT),
-                             view.facts[i].label, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + label_w, fy, col_w - label_w,
-                                                            FACT_HEIGHT),
-                             view.facts[i].value, GFX_ALIGN_LEFT, COLOR_TEXT);
-        }
-    }
-    int32_t below = column.y + (int32_t)per_col * FACT_HEIGHT;
-    if (facts_shown < view.fact_count && below + 16 <= d.y + d.h) {
-        char more[64];
-        snprintf(more, sizeof more, "%zu more in a taller window",
-                 view.fact_count - facts_shown);
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(d.x, below, d.w, 16), more,
-                         GFX_ALIGN_RIGHT, COLOR_TEXT_3);
-    }
-}
-
-/* Describe the selected view (into `view`). */
-static void build_view_of_selection(void)
-{
-    memset(&view, 0, sizeof view);
-    shown_disk = NULL;
-    const struct perf_item *it = app.perf_selected < app.perf_count
-                               ? &app.perf_items[app.perf_selected] : NULL;
-    if (it == NULL || it->kind == PERF_CPU) {
-        build_cpu();
-        return;
-    }
-    switch (it->kind) {
-    case PERF_MEMORY: build_memory(); break;
-    case PERF_DISK:   build_disk(it->index); break;
-    case PERF_NET:    build_network(it->index); break;
-    case PERF_SOUND:  build_sound(); break;
-    case PERF_CPU:    break;
-    }
-    if (view.series_count == 0)         /* a disk that just went away */
-        build_cpu();
-}
-
-void performance_draw(struct gfx_surface *s, const struct layout *l)
-{
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, l->body);
-    gfx_fill_rect(s, l->body, COLOR_PANEL);
-    if (list_shown(l)) {
-        clamp_list_scroll(l);
-        struct gfx_rect list = list_rect(l);
-        s->clip = gfx_rect_intersect(saved, list);
-        size_t visible = cards_visible(l);
-        for (size_t i = app.perf_scroll; i < app.perf_count && i <= app.perf_scroll + visible; i++)
-            draw_card(s, l, i);
-        s->clip = gfx_rect_intersect(saved, l->body);
-        if (app.perf_count > visible) {
-            /* More cards than fit: a slim bar shows where we are. */
-            int32_t track_h = list.h;
-            int32_t h = (int32_t)((int64_t)track_h * (int64_t)visible / (int64_t)app.perf_count);
-            int32_t ty = list.y + (int32_t)((int64_t)(track_h - h) * (int64_t)app.perf_scroll /
-                                            (int64_t)(app.perf_count - visible));
-            gfx_fill_round_rect(s, gfx_rect_make(list.x + list.w + 3, ty, 4, h), 2,
-                                gfx_rgba(0xFF, 0xFF, 0xFF, 0x50));
-        }
-        gfx_draw_vline(s, list.x + list.w + 9, list.y, list.h, COLOR_STROKE);
-    }
-    struct gfx_rect d = detail_rect(l);
-    s->clip = gfx_rect_intersect(saved, d);
-    build_view_of_selection();
-    if (d.w > 60 && d.h > 60)
-        draw_view(s, d);
-    /* The tooltip may reach over the card list. */
-    s->clip = gfx_rect_intersect(saved, l->body);
-    draw_hover_tooltip(s, l->body);
-    s->clip = saved;
 }
 
 /* -------------------------------------------------------------- input -- */
 
-static void select_item(const struct layout *l, size_t i)
+static void select_item(size_t i)
 {
     if (i >= app.perf_count)
         return;
     app.perf_selected = i;
-    app.graph.active = false;
-    if (l != NULL) {
-        size_t visible = cards_visible(l);
-        if (i < app.perf_scroll)
-            app.perf_scroll = i;
-        else if (i >= app.perf_scroll + visible)
-            app.perf_scroll = i - visible + 1;
-    }
+    app.graph.id = GRAPH_NONE;
 }
 
-/* What the pointer is over in the graphs: true if that changed. */
-static bool update_graph_hover(const struct input_event *e)
+/* The pointer at (x, y) in element `id` (pixels in it): which sample or
+ * part it is on. */
+static void hover_at(enum graph_id id, kui_id element, const struct kui_msg *m)
 {
-    struct graph_hover h = { .active = false, .index = -1, .id = 0 };
-    for (size_t i = 0; i < region_count && !h.active; i++) {
-        if (!gfx_rect_contains(regions[i].inner, e->x, e->y))
-            continue;
-        struct graph_series series[2];
-        const char *names[2];
-        if (region_series(regions[i].id, series, names) == 0)
-            continue;
-        int index = graph_index_at(e->x, regions[i].inner.x, regions[i].inner.w,
-                                   series[0].history->count);
-        if (index < 0)
-            continue;
-        h = (struct graph_hover){ true, regions[i].inner, index, e->x, e->y, regions[i].id };
+    kui_ui *ui = kui_app_ui(app.kui);
+    struct gfx_rect r;
+    if (!kui_rect_of(ui, element, &r)) {
+        app.graph.id = GRAPH_NONE;
+        return;
     }
-    for (int p = 0; p < MEM_PART_COUNT && !h.active; p++)
-        if (gfx_rect_contains(part_rects[p], e->x, e->y))
-            h = (struct graph_hover){ true, part_rects[p], 0, e->x, e->y, -1 - p };
-    bool changed = h.active != app.graph.active ||
-                   (h.active && (h.id != app.graph.id || h.index != app.graph.index ||
-                                 h.x != app.graph.x || h.y != app.graph.y));
-    app.graph = h;
-    return changed;
-}
-
-bool performance_pointer(const struct layout *l, const struct input_event *e)
-{
-    bool changed = false;
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool right = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
-
-    int hover = -1;
-    if (list_shown(l) && gfx_rect_contains(list_rect(l), e->x, e->y)) {
-        size_t visible = cards_visible(l);
-        for (size_t i = app.perf_scroll; i < app.perf_count && i < app.perf_scroll + visible; i++)
-            if (gfx_rect_contains(card_rect(l, i), e->x, e->y))
-                hover = (int)i;
-        if (e->wheel != 0) {
-            if (e->wheel > 0)
-                app.perf_scroll = app.perf_scroll > (size_t)e->wheel
-                                ? app.perf_scroll - (size_t)e->wheel : 0;
-            else
-                app.perf_scroll += (size_t)(-e->wheel);
-            clamp_list_scroll(l);
-            changed = true;
+    struct graph_hover h = { .id = GRAPH_NONE, .index = -1, .core = -1, .part = -1,
+                             .x = r.x + m->x, .y = r.y + m->y };
+    struct gfx_rect local = gfx_rect_make(0, 0, r.w, r.h);
+    if (id == GRAPH_PARTS) {
+        for (int p = 0; p < MEM_PART_COUNT; p++) {
+            int32_t x0, w;
+            if (part_span(p, r.w, &x0, &w) && m->x >= x0 && m->x < x0 + w) {
+                h.id = GRAPH_PARTS;
+                h.part = p;
+            }
+        }
+    } else if (id == GRAPH_CORES) {
+        uint32_t scale = kui_scale(ui);
+        for (size_t i = 0; i < app.monitor.cpu_count; i++) {
+            struct gfx_rect inner = graph_inner(core_cell(local, i, scale));
+            if (!gfx_rect_contains(inner, m->x, m->y))
+                continue;
+            int index = graph_index_at(m->x, inner.x, inner.w, app.monitor.cpu_history[i].count);
+            if (index >= 0) {
+                h.id = GRAPH_CORES;
+                h.core = (int)i;
+                h.index = index;
+            }
+        }
+    } else {
+        struct gfx_rect inner = graph_inner(local);
+        uint32_t count = view.series_count > 0 ? view.series[0].history->count : 0;
+        if (gfx_rect_contains(inner, m->x, m->y)) {
+            int index = graph_index_at(m->x, inner.x, inner.w, count);
+            if (index >= 0) {
+                h.id = GRAPH_MAIN;
+                h.index = index;
+            }
         }
     }
-    if (hover != app.hover_perf) {
-        app.hover_perf = hover;
-        changed = true;
-    }
-    int toggle = gfx_rect_contains(toggle_rects[0], e->x, e->y) ? 0
-               : gfx_rect_contains(toggle_rects[1], e->x, e->y) ? 1 : -1;
-    if (toggle != app.hover_toggle) {
-        app.hover_toggle = toggle;
-        changed = true;
-    }
-    if (update_graph_hover(e))
-        changed = true;
-
-    if (pressed && hover >= 0 && (size_t)hover != app.perf_selected) {
-        select_item(l, (size_t)hover);
-        changed = true;
-    }
-    if (pressed && toggle >= 0 && app.cpu_per_core != (toggle == 1)) {
-        app.cpu_per_core = toggle == 1;
-        app.graph.active = false;
-        changed = true;
-    }
-    if (right && gfx_rect_contains(detail_rect(l), e->x, e->y)) {
-        app.graph.active = false;
-        open_graph_menu(e->x, e->y);
-        changed = true;
-    }
-    return changed;
+    app.graph = h;
 }
 
-bool performance_key(const struct input_event *e)
+bool performance_update(const struct kui_msg *m)
 {
-    switch (e->key) {
-    case KEY_UP:
+    switch (m->msg) {
+    case MSG_CARDS:
+        if (m->what == KUI_WHAT_MENU) {
+            if (m->value >= 0)
+                select_item((size_t)m->value);
+            app_open_menu(MENU_GRAPH, m->x, m->y);
+        } else if (m->what == KUI_WHAT_ACTIVATE) {
+            /* Enter (or a double-click) on the CPU: Overall <-> Per core. */
+            if (app.perf_selected < app.perf_count &&
+                app.perf_items[app.perf_selected].kind == PERF_CPU)
+                app.cpu_per_core = !app.cpu_per_core;
+        } else if (m->value >= 0) {
+            select_item((size_t)m->value);
+        }
+        return true;
+    case MSG_GRAPH:
+    case MSG_CORES:
+    case MSG_PARTS: {
+        enum graph_id id = m->msg == MSG_GRAPH ? GRAPH_MAIN
+                         : m->msg == MSG_CORES ? GRAPH_CORES : GRAPH_PARTS;
+        if (m->what == KUI_WHAT_HOVER || m->what == KUI_WHAT_DRAG)
+            hover_at(id, m->element, m);
+        else if (m->what == KUI_WHAT_LEAVE)
+            app.graph.id = GRAPH_NONE;
+        else if (m->what == KUI_WHAT_MENU) {
+            app.graph.id = GRAPH_NONE;
+            app_open_menu(MENU_GRAPH, m->x, m->y);
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+bool performance_key(int32_t key, uint32_t mods)
+{
+    if (mods != 0)
+        return false;
+    switch (key) {
+    case KUI_KEY_UP:
         if (app.perf_selected > 0)
-            select_item(NULL, app.perf_selected - 1);
-        break;
-    case KEY_DOWN:
-        select_item(NULL, app.perf_selected + 1);
-        break;
-    case KEY_HOME:
-        select_item(NULL, 0);
-        break;
-    case KEY_END:
+            select_item(app.perf_selected - 1);
+        return true;
+    case KUI_KEY_DOWN:
+        select_item(app.perf_selected + 1);
+        return true;
+    case KUI_KEY_HOME:
+        select_item(0);
+        return true;
+    case KUI_KEY_END:
         if (app.perf_count > 0)
-            select_item(NULL, app.perf_count - 1);
-        break;
-    case KEY_SPACE:
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
+            select_item(app.perf_count - 1);
+        return true;
+    case ' ':
+    case KUI_KEY_ENTER:
         /* The CPU view's switch: Overall <-> Per core. */
         if (app.perf_selected < app.perf_count &&
-            app.perf_items[app.perf_selected].kind == PERF_CPU) {
+            app.perf_items[app.perf_selected].kind == PERF_CPU &&
+            app.monitor.cpu_count > 1) {
             app.cpu_per_core = !app.cpu_per_core;
-            break;
+            app.graph.id = GRAPH_NONE;
+            return true;
         }
         return false;
     default:
         return false;
     }
-    /* Keep the selected card in sight (the list's size is the window's). */
-    if (app.perf_selected < app.perf_scroll)
-        app.perf_scroll = app.perf_selected;
-    struct gfx_surface *s = app.window != NULL ? wm_window_surface(app.window) : NULL;
-    if (s != NULL) {
-        struct layout l;
-        layout_compute(s, &l);
-        select_item(&l, app.perf_selected);
-    }
-    return true;
 }

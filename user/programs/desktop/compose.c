@@ -385,6 +385,13 @@ static void draw_scene(struct gfx_surface *s)
     wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
 }
 
+/* The whole scene into `s` (its clip), as a frame draws it: for the shell
+ * scene's pictures (shellscene.c). */
+void compose_scene(struct gfx_surface *s)
+{
+    draw_scene(s);
+}
+
 /* The damage list in top-to-bottom order (then left to right): the
  * kernel copies the frame in one downward sweep (see TEARING above). */
 static void sort_damage(struct gfx_damage *d)

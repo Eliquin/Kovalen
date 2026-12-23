@@ -31,6 +31,7 @@
  *     program can't fill our handle table.
  */
 #include "desktop.h"
+#include "golden.h"
 #include "desktop_prefs.h"
 #include "startup.h"
 #include "lib/time.h"
@@ -357,6 +358,8 @@ void system_choices_refresh(bool file_changed)
     desktop.choices = next;
     /* the desktop's own readers: the panel's date, the calendar */
     calendar_choices_changed();
+    shell_look_refresh();               /* the panel's and frames' colours */
+    dialogs_choices_changed();          /* the open dialogs' theme */
     damage_all();
     struct wm_ev_settings m = { { WM_EV_SETTINGS, 0 }, next };
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -515,6 +518,14 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         struct window *w = owned(c, h->window);
         if (size == sizeof *m && w != NULL)
             window_set_content_size(w, m->width, m->height);
+        break;
+    }
+    case WM_MENUBAR: {
+        /* Kovalen Look: kept per window, shown only while it is in the look */
+        const struct wm_menubar *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL && m->count <= WM_MENUBAR_MAX)
+            klook_menubar(w, m);
         break;
     }
     case WM_SET_TITLE: {
@@ -695,6 +706,10 @@ static void cursor_update(int32_t x, int32_t y)
     bool over_popup = popup.kind != POPUP_NONE && gfx_rect_contains(popup.rect, x, y);
     bool over_taskbar = gfx_rect_contains(bar_rect(), x, y) && !windows_dragging() &&
                         !windows_bar_hidden();
+    if (desktop.layout == LAYOUT_PANTHEON && (panel_resizing() || (over_taskbar && !over_popup))) {
+        set_cursor(panel_cursor(x, y), x, y);    /* the resize arrows on its edge */
+        return;
+    }
     set_cursor(over_popup || over_taskbar ? WM_CURSOR_ARROW : windows_cursor(x, y), x, y);
 }
 
@@ -725,11 +740,16 @@ static void on_pointer(const struct input_event *e)
     }
     if (dnd_collecting())
         dnd_check_press();
+    if (desktop.layout == LAYOUT_PANTHEON)
+        panel_autohide_pointer(e->x, e->y);  /* the edge brings a hidden panel out */
     if (menu_layer_pointer(e)) {
         set_cursor(WM_CURSOR_ARROW, e->x, e->y);
         return;
     }
-    if (icons_grabbing()) {
+    if (panel_resizing()) {
+        panel_resize_pointer(e);        /* its edge held: all of the pointer */
+        goto cursor;
+    } else if (icons_grabbing()) {
         icons_pointer(e);               /* a press on the wallpaper: all of it */
     } else if (windows_dragging()) {
         windows_pointer(e);
@@ -1198,6 +1218,25 @@ int main(int argc, char **argv)
             /* One part: a drop on the Trash and the rename box, the
              * icons' places, or the copy queue. */
             return icons_selftest(argv[2]);
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc >= 3 &&
+                   strcmp(argv[2], "shell") == 0) {
+            /* The Pantheon screen and its drop-downs, without a screen. */
+            for (int k = 3; k < argc; k++)
+                if (!golden_option(argc, argv, &k)) {
+                    printf("usage: desktop --selftest shell [--golden-out DIR]\n");
+                    return 2;
+                }
+            return shell_scene();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc >= 3 &&
+                   strcmp(argv[2], "dialogs") == 0) {
+            /* The desktop's own dialogs without a screen: their pictures
+             * (and, with --golden-out DIR, saved there). */
+            for (int k = 3; k < argc; k++)
+                if (!golden_option(argc, argv, &k)) {
+                    printf("usage: desktop --selftest dialogs [--golden-out DIR]\n");
+                    return 2;
+                }
+            return dialogs_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -1216,6 +1255,9 @@ int main(int argc, char **argv)
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
                    "       desktop --selftest [trash-rename | places | jobs]\n"
+                   "       desktop --selftest dialogs [--golden-out DIR]\n"
+                   "       desktop --selftest shell [--golden-out DIR]\n"
+                   "                         the desktop's dialogs and their pictures\n"
                    "                         check the desktop icons' rules in /tmp (or only\n"
                    "                         a drop on the Trash and the rename box, the\n"
                    "                         icons' places, or the copy queue)\n"
@@ -1238,6 +1280,9 @@ int main(int argc, char **argv)
     while (!desktop.quit) {
         desktop.now = uptime_ms();
         desktop.now_ns = uptime_ns();
+        /* Kovalen Look follows the windows: the last round's events may
+         * have maximized, raised or closed the one in it. */
+        klook_update();
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */
@@ -1264,6 +1309,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = icons_tick();
+        if (t < timeout)
+            timeout = t;
+        t = dialogs_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

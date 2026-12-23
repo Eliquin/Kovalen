@@ -256,6 +256,30 @@ static void test_open(void)
     chooser_free(&c);
 }
 
+/* The sidebar's places, pressed as a click presses them (each went to the
+ * second place: kui sends a nav item's value as 1). */
+static void test_places(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_OPEN, "txt", NULL, DIR);
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a == NULL)
+        return;
+    CHECK(c.place_count >= 1);
+    CHECK_EQ(kui_app_frame(a, 800, 500), 0);
+    for (int i = c.place_count - 1; i >= 0; i--) {
+        CHECK_EQ(kui_act(kui_app_ui(a), chooser_place_id(i), KUI_ACT_PRESS,
+                         KUI_SOURCE_PERSON, 0), 0);
+        (void)kui_app_tick(a, 1000 + (uint64_t)i);  /* the press is delivered */
+        CHECK_EQ(kui_app_frame(a, 800, 500), 0);
+        CHECK_STR(c.folder, c.places[i].path);
+    }
+    printf("portalk selftest: %d places pressed\n", c.place_count);
+    kui_app_destroy(a);
+    chooser_free(&c);
+}
+
 static void test_save(void)
 {
     static struct chooser c;
@@ -1147,6 +1171,7 @@ int portalk_selftest(void)
     }
     test_filter();
     test_open();
+    test_places();
     test_save();
     test_folder_and_cancel();
     test_pictures();

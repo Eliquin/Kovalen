@@ -21,12 +21,16 @@
  * THE WINDOW NEVER WAITS FOR initk
  * initk answers from its event loop, normally at once; when it is busy
  * (stopping a service that takes its time) an answer can take seconds.
- * So a thread of its own asks: the list and a STATUS of each service
- * every 2 s while the page is shown (nothing while it is not), the
- * selected service's last lines, and the actions. It publishes each answer under a lock; the window's loop
- * takes it (services_poll) and redraws. Stopping a service is never
- * waited for either: initk answers "asked" and the next lists show it
- * stopping, then stopped.
+ * So the asking is a kui task (a worker thread): the list and a STATUS of
+ * each service every 2 s while the page is shown (a kui timer; nothing
+ * while it is not), the selected service's last lines, and the actions.
+ * One task at a time: it fills its own buffers, and its message
+ * (MSG_SERVICES_DONE) hands them to the window, which keeps its copy.
+ * An action asked while a task runs waits for it and goes next. When the
+ * window closes kui cancels the task and waits for it: initk's calls
+ * have their own time-outs, so that is bounded. Stopping a service is
+ * never waited for either: initk answers "asked" and the next lists show
+ * it stopping, then stopped.
  */
 #include "taskmgr.h"
 
@@ -39,7 +43,7 @@
 #define LOG_LINE_H      20
 #define CELL_PAD        10
 
-/* ----------------------------------------------------- the asker thread -- */
+/* ------------------------------------------------------- the asking task -- */
 
 struct answer {
     bool     read;                  /* initk was asked at least once        */
@@ -47,37 +51,40 @@ struct answer {
     size_t   count;
     size_t   total;                 /* initk's count (may exceed SERVICES_MAX) */
     struct service_row rows[SERVICES_MAX];
-    uint64_t at_ms;
-    uint64_t serial;                /* changes with every new answer        */
-    /* The last action's answer. */
-    uint64_t result_serial;
-    enum service_action result_action;
-    char     result_name[INIT_SERVICE_NAME_SIZE];
-    uint8_t  result_flags;
-    int      result;
     /* The selected service's last lines (root only). */
     char     log_name[INIT_SERVICE_NAME_SIZE];
     int      log_count;                 /* or a negative error              */
     struct init_log_line log[LOG_SHOWN];
 };
 
-static mutex_t lock = MUTEX_INIT;
-static cond_t wake = COND_INIT;
-static bool thread_running;
-static bool active;                 /* the page is shown                    */
-static bool refresh_asked;
-static bool request_pending;
-static enum service_action request_action;
-static char request_name[INIT_SERVICE_NAME_SIZE];
-static uint8_t request_flags;
-static char log_wanted[INIT_SERVICE_NAME_SIZE];    /* the selected one     */
-static struct answer shared;        /* under the lock                       */
+/* What one task is asked to do, and what it found. Owned by the task
+ * from kui_task_start until its message arrives; the window touches it
+ * only in between. */
+static struct ask {
+    bool     act;                   /* an action first                       */
+    enum service_action action;
+    char     name[INIT_SERVICE_NAME_SIZE];
+    uint8_t  flags;                 /* the service's, for the answer's text  */
+    bool     root;                  /* its last lines are root's to read     */
+    char     log_name[INIT_SERVICE_NAME_SIZE];
+    int      result;                /* the action's                          */
+    struct answer answer;
+} ask;
 
-/* The thread's own buffers (static: too big for its stack). */
+static int task_id;                 /* > 0 while one runs                    */
+static int timer_id;                /* the 2-second timer while shown        */
+static bool active;                 /* the page is shown                     */
+static bool again;                  /* ask again when the task is back       */
+static bool pending;                /* an action waits for the task          */
+static enum service_action pending_action;
+static char pending_name[INIT_SERVICE_NAME_SIZE];
+static uint8_t pending_flags;
+
+/* The buffers for initk's answers (static: too big for a stack). Only
+ * one task runs at a time, and the command line asks without a window. */
 static struct init_service_brief briefs[SERVICES_MAX];
 static struct init_service_status statuses[SERVICES_MAX];
 static int status_errors[SERVICES_MAX];
-static struct answer fresh;
 
 /* Ask initk for everything. Returns the list's error (0 fine). */
 static int ask_all(struct answer *a)
@@ -89,155 +96,134 @@ static int ask_all(struct answer *a)
         a->total = 0;
         return n;
     }
-    for (int i = 0; i < n; i++) {
+    if (n > SERVICES_MAX)
+        n = SERVICES_MAX;               /* never trust a count past the buffer */
+    for (int i = 0; i < n; i++)
         status_errors[i] = init_service_name_valid(briefs[i].name)
                          ? init_client_status(briefs[i].name, &statuses[i]) : -EINVAL;
-    }
     a->count = services_build(briefs, (size_t)n, statuses, status_errors, a->rows,
                               SERVICES_MAX);
     a->total = total;
     return 0;
 }
 
-static int asker(void *unused)
+static int64_t asking(void *data, const kui_task *task)
 {
-    (void)unused;
-    uint64_t next = 0;
-    for (;;) {
-        mutex_lock(&lock);
-        for (;;) {
-            uint64_t now = uptime_ms();
-            if (request_pending || refresh_asked || (active && now >= next))
-                break;
-            uint64_t wait = active && next > now ? next - now : 60000;
-            cond_wait_timeout(&wake, &lock, wait);
-        }
-        bool act = request_pending;
-        enum service_action action = request_action;
-        char name[INIT_SERVICE_NAME_SIZE];
-        memcpy(name, request_name, sizeof name);
-        uint8_t flags = request_flags;
-        request_pending = false;
-        refresh_asked = false;
-        mutex_unlock(&lock);
-
-        int result = 0;
-        if (act)
-            result = init_client_control(service_action_op(action), name);
-        fresh.error = ask_all(&fresh);
-        fresh.read = true;
-        fresh.at_ms = uptime_ms();
-        /* The selected service's lines: root's to read (initk says so
-         * too), so nothing is asked for anyone else. */
-        mutex_lock(&lock);
-        memcpy(fresh.log_name, log_wanted, sizeof fresh.log_name);
-        mutex_unlock(&lock);
-        fresh.log_count = 0;
-        if (fresh.log_name[0] != '\0' && app.our_uid_known && app.our_uid == 0)
-            fresh.log_count = init_client_log(fresh.log_name, fresh.log, LOG_SHOWN);
-
-        mutex_lock(&lock);
-        uint64_t serial = shared.serial, result_serial = shared.result_serial;
-        shared.read = fresh.read;
-        shared.error = fresh.error;
-        shared.count = fresh.count;
-        shared.total = fresh.total;
-        memcpy(shared.rows, fresh.rows, fresh.count * sizeof fresh.rows[0]);
-        shared.at_ms = fresh.at_ms;
-        memcpy(shared.log_name, fresh.log_name, sizeof shared.log_name);
-        shared.log_count = fresh.log_count;
-        if (fresh.log_count > 0)
-            memcpy(shared.log, fresh.log, (size_t)fresh.log_count * sizeof fresh.log[0]);
-        shared.serial = serial + 1;
-        shared.result_serial = result_serial;
-        if (act) {
-            shared.result_serial++;
-            shared.result_action = action;
-            memcpy(shared.result_name, name, sizeof name);
-            shared.result_flags = flags;
-            shared.result = result;
-        }
-        mutex_unlock(&lock);
-        next = uptime_ms() + EVERY_MS;
-    }
+    struct ask *q = data;
+    q->result = 0;
+    if (q->act)
+        q->result = init_client_control(service_action_op(q->action), q->name);
+    if (kui_task_cancelled(task))
+        return -ECANCELED;
+    q->answer.error = ask_all(&q->answer);
+    q->answer.read = true;
+    /* The selected service's lines: root's to read (initk says so too),
+     * so nothing is asked for anyone else. */
+    memcpy(q->answer.log_name, q->log_name, sizeof q->answer.log_name);
+    q->answer.log_count = 0;
+    if (q->log_name[0] != '\0' && q->root && !kui_task_cancelled(task))
+        q->answer.log_count = init_client_log(q->log_name, q->answer.log, LOG_SHOWN);
     return 0;
 }
 
-void services_start(void)
+/* Start a task if none runs: the pending action (if any) and a fresh
+ * list. */
+static void ask_now(void)
 {
-    if (thread_running)
+    if (app.kui == NULL || app.scene)
         return;
-    thread_t t;
-    if (thread_create(&t, asker, NULL) == 0) {
-        thread_detach(t);
-        thread_running = true;
+    if (task_id > 0) {
+        again = true;
+        return;
     }
+    memset(&ask, 0, sizeof ask);
+    ask.act = pending;
+    if (pending) {
+        ask.action = pending_action;
+        memcpy(ask.name, pending_name, sizeof ask.name);
+        ask.flags = pending_flags;
+    }
+    ask.root = app.our_uid_known && app.our_uid == 0;
+    strlcpy(ask.log_name, app.service_selected, sizeof ask.log_name);
+    int id = kui_task_start(app.kui, MSG_SERVICES_DONE, asking, &ask);
+    if (id < 0) {
+        /* No worker: say so once, and try at the next tick. */
+        if (pending)
+            app_message(true, "initk could not be asked: %s.", error_name(id));
+        pending = false;
+        return;
+    }
+    task_id = id;
+    pending = false;
+    again = false;
 }
 
 void services_set_active(bool on)
 {
-    if (on)
-        services_start();
-    mutex_lock(&lock);
-    bool was = active;
+    if (on == active)
+        return;
     active = on;
-    if (on && !was)
-        refresh_asked = true;           /* at once, not in 2 s */
-    cond_signal(&wake);
-    mutex_unlock(&lock);
+    if (app.kui == NULL || app.scene)
+        return;
+    if (on) {
+        if (timer_id <= 0) {
+            int id = kui_timer_start(app.kui, MSG_SERVICES, EVERY_MS, true);
+            timer_id = id > 0 ? id : 0;
+        }
+        ask_now();                      /* at once, not in 2 s */
+    } else if (timer_id > 0) {
+        kui_timer_stop(app.kui, timer_id);
+        timer_id = 0;
+    }
 }
 
 void services_refresh_now(void)
 {
-    mutex_lock(&lock);
-    refresh_asked = true;
-    cond_signal(&wake);
-    mutex_unlock(&lock);
+    ask_now();
 }
 
 /* ------------------------------------------------- the window's copy -- */
 
-static struct answer view;          /* the window thread's                  */
-static uint64_t seen_result;
+static struct answer view;          /* what the page shows                   */
 static bool sending;                /* an action is on its way              */
 
-bool services_poll(void)
+/* The task came back: take its answer, and say how the action went. */
+static void answered(const struct kui_msg *m)
 {
-    if (!thread_running)
-        return false;
-    bool changed = false;
-    mutex_lock(&lock);
-    if (strcmp(log_wanted, app.service_selected) != 0) {
-        /* Another one selected: its lines now, not in 2 s. */
-        strlcpy(log_wanted, app.service_selected, sizeof log_wanted);
-        refresh_asked = true;
-        cond_signal(&wake);
-    }
-    if (shared.serial != view.serial) {
-        view = shared;
-        changed = true;
-    }
-    mutex_unlock(&lock);
-    if (changed && view.result_serial != seen_result) {
-        seen_result = view.result_serial;
+    task_id = 0;
+    if (m->value == -ECANCELED)
+        return;
+    view = ask.answer;
+    if (ask.act) {
         sending = false;
         char text[400];
-        service_error_text(view.result_action, view.result_name, view.result_flags,
-                           view.result, text, sizeof text);
+        service_error_text(ask.action, ask.name, ask.flags, ask.result, text, sizeof text);
         /* Enabled or disabled at boot: whether it lasts, said plainly. */
-        if (view.result == 0 && (view.result_action == SERVICE_ENABLE ||
-                                 view.result_action == SERVICE_DISABLE)) {
+        if (ask.result == 0 && (ask.action == SERVICE_ENABLE || ask.action == SERVICE_DISABLE)) {
             for (size_t i = 0; i < view.count; i++) {
                 const char *note = init_boot_list_text(view.rows[i].boot_list);
-                if (strcmp(view.rows[i].name, view.result_name) == 0 && note != NULL) {
+                if (strcmp(view.rows[i].name, ask.name) == 0 && note != NULL) {
                     size_t n = strlen(text);
                     snprintf(text + n, sizeof text - n, " %s", note);
                 }
             }
         }
-        app_message(view.result != 0 && view.result != -EALREADY, "%s", text);
+        app_message(ask.result != 0 && ask.result != -EALREADY, "%s", text);
     }
-    return changed;
+    /* Another one selected meanwhile: its lines now, not in 2 s. */
+    if (pending || again || strcmp(view.log_name, app.service_selected) != 0)
+        ask_now();
+}
+
+void services_scene(const struct service_row *rows, size_t count)
+{
+    memset(&view, 0, sizeof view);
+    if (count > SERVICES_MAX)
+        count = SERVICES_MAX;
+    memcpy(view.rows, rows, count * sizeof rows[0]);
+    view.count = view.total = count;
+    view.read = true;
+    sending = false;
 }
 
 static int selected_index(void)
@@ -254,6 +240,11 @@ const struct service_row *services_selected(void)
 {
     int i = selected_index();
     return i < 0 ? NULL : &view.rows[i];
+}
+
+bool services_sending(void)
+{
+    return sending;
 }
 
 void services_context(struct service_context *c)
@@ -273,15 +264,13 @@ void services_context(struct service_context *c)
 void services_send(enum service_action a, const char *name)
 {
     const struct service_row *r = services_selected();
-    mutex_lock(&lock);
-    request_pending = true;
-    request_action = a;
-    strlcpy(request_name, name, sizeof request_name);
-    request_flags = r != NULL && strcmp(r->name, name) == 0 ? r->flags : 0;
-    cond_signal(&wake);
-    mutex_unlock(&lock);
+    pending = true;
+    pending_action = a;
+    strlcpy(pending_name, name, sizeof pending_name);
+    pending_flags = r != NULL && strcmp(r->name, name) == 0 ? r->flags : 0;
     sending = true;
     app_message(false, "Asking initk to %s %s...", service_action_verb(a), name);
+    ask_now();
 }
 
 void services_do(enum service_action a)
@@ -289,6 +278,10 @@ void services_do(enum service_action a)
     struct service_context c;
     services_context(&c);
     char why[96];
+    if (sending) {
+        app_message(false, "Wait for initk's answer to the last action.");
+        return;
+    }
     if (!service_action_allowed(a, &c, why, sizeof why)) {
         app_message(false, "%s.", why);
         return;
@@ -306,7 +299,7 @@ void services_do(enum service_action a)
     services_send(a, r->name);
 }
 
-/* ------------------------------------------------------------- layout -- */
+/* ------------------------------------------------------------- the view -- */
 
 /* The toolbar: Start, Stop, Restart, and one button for the selected
  * service's start at boot (K148): "Disable at boot", or "Enable at boot"
@@ -330,62 +323,15 @@ static const char *button_label(int button)
     return button_action(button) == SERVICE_ENABLE ? "Enable at boot" : "Disable at boot";
 }
 
-struct services_layout {
-    struct gfx_rect toolbar, buttons[SERVICE_BUTTONS], summary;
-    struct gfx_rect table, head, rows, details;
-    size_t visible;
-    int32_t x_name, x_desc, x_state, x_pid, x_user, x_boot, x_restarts, x_notes, right;
-};
-
-static void compute(const struct layout *l, struct services_layout *d)
-{
-    struct gfx_rect b = l->body;
-    d->toolbar = gfx_rect_make(b.x, b.y, b.w, TOOLBAR_H);
-    int32_t x = b.x + 8;
-    for (int i = 0; i < SERVICE_BUTTONS; i++) {
-        /* The boot button as wide as its longer label: it does not move. */
-        int32_t w = look_button_width(i == BUTTON_BOOT ? "Disable at boot" : button_label(i)) + 8;
-        d->buttons[i] = gfx_rect_make(x, b.y + 6, w, 32);
-        x += w + 8;
-    }
-    d->summary = gfx_rect_make(x + 8, b.y, b.x + b.w - x - 16, TOOLBAR_H);
-    int32_t details_h = b.h > 300 ? DETAILS_H : 0;
-    if (b.h > 520 && app.our_uid_known && app.our_uid == 0)
-        details_h += LOG_SHOWN * LOG_LINE_H + 8;       /* its last lines */
-    int32_t table_h = b.h - TOOLBAR_H - details_h - (details_h > 0 ? 8 : 0);
-    if (table_h < 0) table_h = 0;
-    d->table = gfx_rect_make(b.x, b.y + TOOLBAR_H, b.w, table_h);
-    d->head = gfx_rect_make(b.x, d->table.y, b.w, HEAD_H);
-    d->rows = gfx_rect_make(b.x, d->table.y + HEAD_H, b.w,
-                            table_h - HEAD_H > 0 ? table_h - HEAD_H : 0);
-    d->visible = d->rows.h > 0 ? (size_t)(d->rows.h / ROW_H) : 0;
-    d->details = gfx_rect_make(b.x, d->table.y + table_h + 8, b.w, details_h);
-    /* Columns: the description takes what is left. */
-    int32_t w = b.w;
-    d->x_name = b.x + 30;
-    d->right = b.x + w - 8;
-    d->x_restarts = d->right - 70;
-    d->x_boot = d->x_restarts - 90;
-    d->x_user = d->x_boot - 100;
-    d->x_pid = d->x_user - 60;
-    d->x_state = d->x_pid - 150;
-    d->x_desc = d->x_name + 120;
-    d->x_notes = 0;
-    if (d->x_state - d->x_desc < 120)
-        d->x_desc = d->x_state;         /* narrow: no description column */
-}
-
-/* --------------------------------------------------------------- drawing -- */
-
-static uint32_t state_color(const struct service_row *r)
+static enum kui_color_token state_color(const struct service_row *r)
 {
     if (r->flags & INIT_SERVICE_LEFT_OUT)
-        return COLOR_TEXT_3;
+        return KUI_C_TEXT_3;
     switch (r->state) {
-    case INIT_STATE_READY:    return LOOK_GOOD;
-    case INIT_STATE_FAILED:   return LOOK_DANGER;
-    case INIT_STATE_STOPPED:  return COLOR_TEXT_3;
-    default:                  return LOOK_WARNING;
+    case INIT_STATE_READY:    return KUI_C_GOOD;
+    case INIT_STATE_FAILED:   return KUI_C_DANGER;
+    case INIT_STATE_STOPPED:  return KUI_C_TEXT_3;
+    default:                  return KUI_C_WARNING;
     }
 }
 
@@ -406,346 +352,363 @@ static const char *unavailable(char *text, size_t size)
     return NULL;
 }
 
-static void draw_details(struct gfx_surface *s, struct gfx_rect r)
+/* The columns, in points from the page's left: the description takes
+ * what is left, and goes when the page is narrow. */
+struct columns {
+    int32_t name, desc, state, pid, user, boot, restarts, right;
+    bool    has_desc;
+};
+
+static void columns_of(int32_t w, struct columns *c)
 {
-    if (r.h <= 0)
-        return;
-    look_card(s, r);
-    const struct service_row *row = services_selected();
-    struct gfx_rect inner = gfx_rect_inset(r, 14);
-    if (row == NULL) {
-        gfx_draw_text_in(s, fonts.normal, inner, "Select a service to see what initk says about it",
-                         GFX_ALIGN_CENTER, COLOR_TEXT_3);
-        return;
-    }
-    char line[256], since[48], last[64], notes[96];
-    init_since_text(row->since_ms, since, sizeof since);
-    if (row->detailed) {
-        struct init_service_status st;
-        memset(&st, 0, sizeof st);
-        st.flags = row->flags;
-        st.last_exit = row->last_exit;
-        init_last_exit_text(&st, last, sizeof last);
-    } else {
-        strlcpy(last, "unknown", sizeof last);
-    }
-    init_flags_text(row->flags, notes, sizeof notes);
-    int32_t y = r.y + 10;
-    snprintf(line, sizeof line, "%s - %s", row->name,
-             row->description[0] ? row->description : "(no description)");
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(r.x + 14, y, r.w - 28, 20), line,
-                     GFX_ALIGN_LEFT, COLOR_TEXT);
-    y += 22;
-    service_state_text(row, line, sizeof line);
-    char text[400];
-    snprintf(text, sizeof text, "State: %s, since %s.  Last run ended: %s.", line, since, last);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
-                     GFX_ALIGN_LEFT, row->state == INIT_STATE_FAILED ? LOOK_DANGER : COLOR_TEXT_2);
-    y += 22;
-    snprintf(text, sizeof text, "Runs as %s%s%s%s; %s.  %s", row->user[0] ? row->user : "?",
-             notes[0] ? " - " : "", notes, (row->flags & INIT_SERVICE_WANTED) ? ", should run"
-                                                                            : ", should not run",
-             row->boot == INIT_BOOT_REQUIRED ? "starts at every boot (the system needs it)"
-             : row->boot == INIT_BOOT_DISABLED
-                 ? (row->boot_list == INIT_BOOT_LIST_ENCRYPTED
-                        ? "disabled at boot by root (stopped at a boot's first login: "
-                          "encrypted homes)"
-                        : row->boot_list == INIT_BOOT_LIST_MEMORY
-                              ? "disabled by root for this boot only (homes in memory)"
-                              : "disabled at boot by root")
-                 : "starts at boot",
-             !(app.our_uid_known && app.our_uid == 0)
-                 ? "Only root may start, stop, restart, enable or disable services." : "");
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, y, r.w - 28, 20), text,
-                     GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    y += 22;
-    if (r.y + r.h - y < LOG_SHOWN * LOG_LINE_H)
-        return;                         /* no room (or not root): no lines */
-    /* Its last lines, newest at the bottom, as `service log` shows them. */
-    y += 8;
-    if (strcmp(view.log_name, row->name) != 0) {
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 14, y, r.w - 28, LOG_LINE_H),
-                         "Asking initk for its last lines...", GFX_ALIGN_LEFT, COLOR_TEXT_3);
-        return;
-    }
-    if (view.log_count <= 0) {
-        if (view.log_count < 0)
-            snprintf(text, sizeof text, "Its last lines can't be read: %s.",
-                     error_name(view.log_count));
-        else
-            snprintf(text, sizeof text, "initk has no lines about it yet.");
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(r.x + 14, y, r.w - 28, LOG_LINE_H), text,
-                         GFX_ALIGN_LEFT, COLOR_TEXT_3);
-        return;
-    }
-    for (int k = 0; k < view.log_count && k < LOG_SHOWN; k++) {
-        const struct init_log_line *e = &view.log[k];
-        char when[24];
-        snprintf(when, sizeof when, "%lu.%03lu s", (unsigned long)(e->time_ms / 1000),
-                 (unsigned long)(e->time_ms % 1000));
-        snprintf(text, sizeof text, "%-11s %s", when, e->text);
-        uint32_t color = e->level == INIT_LOG_FAIL ? LOOK_DANGER
-                       : e->level == INIT_LOG_WARN ? LOOK_WARNING : COLOR_TEXT_2;
-        gfx_draw_text_in(s, fonts.small,
-                         gfx_rect_make(r.x + 14, y + k * LOG_LINE_H, r.w - 28, LOG_LINE_H), text,
-                         GFX_ALIGN_LEFT, color);
-    }
+    c->name = 30;
+    c->right = w - 8;
+    c->restarts = c->right - 70;
+    c->boot = c->restarts - 90;
+    c->user = c->boot - 100;
+    c->pid = c->user - 60;
+    c->state = c->pid - 150;
+    c->desc = c->name + 120;
+    c->has_desc = c->state - c->desc >= 120;
+    if (!c->has_desc)
+        c->desc = c->state;
 }
 
-void services_draw(struct gfx_surface *s, const struct layout *l)
+static void cell(kui_ui *ui, uint64_t key, const char *text, int32_t w, enum kui_align align,
+                 enum kui_color_token color)
 {
-    struct services_layout d;
-    compute(l, &d);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, l->body);
-    gfx_fill_rect(s, l->body, COLOR_PANEL);
+    kui_text(ui, text, .key = key, .width = KUI_FIXED(w > 0 ? w : 0), .height = KUI_GROW,
+             .text_align = align, .color = KUI_TOKEN(color));
+}
 
-    /* The buttons: greyed out with the reason as initk would answer. */
+static void toolbar(kui_ui *ui, int32_t w)
+{
     struct service_context c;
     services_context(&c);
     char why[96] = "";
-    for (int i = 0; i < SERVICE_BUTTONS; i++) {
-        char reason[96];
-        bool ok = !sending && service_action_allowed(button_action(i), &c, reason,
-                                                     sizeof reason);
-        if (!ok && why[0] == '\0' && c.has_row)
-            strlcpy(why, sending ? "Waiting for initk's answer" : reason, sizeof why);
-        look_button(s, d.buttons[i], button_label(i), LOOK_BUTTON_NORMAL,
-                    (app.hover_service_button == i ? LOOK_HOT : 0) | (ok ? 0 : LOOK_OFF));
-    }
-    char text[256];
-    const char *problem = unavailable(text, sizeof text);
-    if (problem == NULL) {
-        size_t ready = 0, failed = 0;
-        for (size_t i = 0; i < view.count; i++) {
-            ready += view.rows[i].state == INIT_STATE_READY;
-            failed += view.rows[i].state == INIT_STATE_FAILED;
+    kui_row(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
+            .pad = { .left = 8, .top = 6, .bottom = 6 }, .gap = 8, .align_y = KUI_CENTER) {
+        for (int i = 0; i < SERVICE_BUTTONS; i++) {
+            /* Greyed out with the reason initk would answer. */
+            static char reasons[SERVICE_BUTTONS][96];
+            bool ok = !sending && service_action_allowed(button_action(i), &c, reasons[i],
+                                                         sizeof reasons[i]);
+            if (sending)
+                strlcpy(reasons[i], "Waiting for initk's answer", sizeof reasons[i]);
+            if (!ok && why[0] == '\0' && c.has_row)
+                strlcpy(why, reasons[i], sizeof why);
+            /* The boot button as wide as its longer label: it does not move. */
+            const char *widest = i == BUTTON_BOOT ? "Disable at boot" : button_label(i);
+            kui_button(ui, button_label(i), KUI_KEY_N("button", (uint64_t)i),
+                       .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, widest) + 40),
+                       .height = KUI_FIXED(32), .msg = MSG_SVC_BUTTON_0 + (uint32_t)i,
+                       .flags = ok ? 0 : KUI_DISABLED, .tooltip = ok ? NULL : reasons[i]);
         }
-        char summary[200];
-        snprintf(summary, sizeof summary, "%zu service%s: %zu ready, %zu failed%s%s", view.count,
-                 view.count == 1 ? "" : "s", ready, failed, why[0] ? "  \xC2\xB7  " : "", why);
-        gfx_draw_text_in(s, fonts.normal, d.summary, summary, GFX_ALIGN_LEFT,
-                         failed > 0 ? LOOK_WARNING : COLOR_TEXT_2);
+        char text[256];
+        if (unavailable(text, sizeof text) == NULL) {
+            size_t ready = 0, failed = 0;
+            for (size_t i = 0; i < view.count; i++) {
+                ready += view.rows[i].state == INIT_STATE_READY;
+                failed += view.rows[i].state == INIT_STATE_FAILED;
+            }
+            char summary[200];
+            snprintf(summary, sizeof summary, "%zu service%s: %zu ready, %zu failed%s%s",
+                     view.count, view.count == 1 ? "" : "s", ready, failed,
+                     why[0] ? "  \xC2\xB7  " : "", why);
+            kui_box(ui, .width = KUI_FIXED(8));
+            kui_text(ui, summary, KUI_KEY("summary"), .width = KUI_GROW,
+                     .color = KUI_TOKEN(failed > 0 ? KUI_C_WARNING : KUI_C_TEXT_2));
+        }
     }
+    (void)w;
+}
 
-    if (problem != NULL) {
-        gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_inset(d.table, 40), problem,
-                              GFX_ALIGN_CENTER, COLOR_TEXT_3);
-        s->clip = saved;
+static void row(kui_ui *ui, size_t i, const struct columns *c)
+{
+    const struct service_row *r = &view.rows[i];
+    char state[160], pid[24], label[320];
+    service_state_text(r, state, sizeof state);
+    if (r->pid > 0)
+        snprintf(pid, sizeof pid, "%ld", (long)r->pid);
+    else
+        strlcpy(pid, "-", sizeof pid);
+    /* At boot (K148): "Required" quietly, "Disabled" so it is seen. */
+    const char *boot = r->boot == INIT_BOOT_REQUIRED ? "Required"
+                     : r->boot == INIT_BOOT_DISABLED ? "Disabled" : "Enabled";
+    char restarts[16];
+    snprintf(restarts, sizeof restarts, "%u", r->restarts);
+    snprintf(label, sizeof label, "%s, %s, %s", r->name, state, boot);
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("service", i),
+             .checked = (int)i == selected_index(), .name = label) {
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 12 }) {
+            kui_box(ui, KUI_KEY("dot"), .width = KUI_FIXED(8), .height = KUI_FIXED(8),
+                    .radius = 4, .background = KUI_TOKEN(state_color(r)));
+            kui_box(ui, .width = KUI_FIXED(10));
+            cell(ui, kui_key("name"), r->name, c->desc - c->name - CELL_PAD, KUI_START,
+                 KUI_C_TEXT);
+            kui_box(ui, .width = KUI_FIXED(CELL_PAD));
+            if (c->has_desc) {
+                /* Critical and protected as small tags at the cell's end. */
+                char tags[48];
+                snprintf(tags, sizeof tags, "%s%s%s",
+                         (r->flags & INIT_SERVICE_CRITICAL) ? "critical" : "",
+                         (r->flags & INIT_SERVICE_CRITICAL) &&
+                             (r->flags & INIT_SERVICE_PROTECTED) ? " \xC2\xB7 " : "",
+                         (r->flags & INIT_SERVICE_PROTECTED) ? "protected" : "");
+                int32_t cell_w = c->state - c->desc - CELL_PAD;
+                int32_t tags_w = tags[0] ? text_width_points(ui, KUI_F_CAPTION, tags) + 12 : 0;
+                if (tags_w > cell_w / 2)
+                    tags_w = 0;
+                cell(ui, kui_key("description"), r->description, cell_w - tags_w, KUI_START,
+                     KUI_C_TEXT_2);
+                if (tags_w > 0)
+                    kui_text(ui, tags, KUI_KEY("tags"), .width = KUI_FIXED(tags_w),
+                             .height = KUI_GROW, .text_align = KUI_END,
+                             .font = KUI_FONT(KUI_F_CAPTION),
+                             .color = KUI_TOKEN(KUI_C_WARNING));
+                kui_box(ui, .width = KUI_FIXED(CELL_PAD));
+            }
+            cell(ui, kui_key("state"), state, c->pid - c->state - CELL_PAD, KUI_START,
+                 state_color(r));
+            kui_box(ui, .width = KUI_FIXED(CELL_PAD));
+            cell(ui, kui_key("pid"), pid, 50, KUI_END, KUI_C_TEXT_2);
+            kui_box(ui, .width = KUI_FIXED(c->user + 12 - (c->pid + 50)));
+            cell(ui, kui_key("account"), r->user[0] ? r->user : "?", 88, KUI_START,
+                 KUI_C_TEXT_2);
+            kui_box(ui, .width = KUI_FIXED(c->boot + 12 - (c->user + 100)));
+            cell(ui, kui_key("boot"), boot, 78, KUI_START,
+                 r->boot == INIT_BOOT_DISABLED ? KUI_C_WARNING : KUI_C_TEXT_3);
+            cell(ui, kui_key("restarts"), restarts, 62, KUI_END,
+                 r->restarts > 0 ? KUI_C_TEXT : KUI_C_TEXT_3);
+        }
+    }
+}
+
+static void headings(kui_ui *ui, const struct columns *c)
+{
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(HEAD_H - 1)) {
+        kui_box(ui, .width = KUI_FIXED(c->name));
+        cell(ui, kui_key("name"), "Name", c->desc - c->name, KUI_START, KUI_C_TEXT_2);
+        if (c->has_desc)
+            cell(ui, kui_key("description"), "Description", c->state - c->desc, KUI_START,
+                 KUI_C_TEXT_2);
+        cell(ui, kui_key("state"), "State", c->pid - c->state, KUI_START, KUI_C_TEXT_2);
+        cell(ui, kui_key("pid"), "PID", 50, KUI_END, KUI_C_TEXT_2);
+        kui_box(ui, .width = KUI_FIXED(c->user + 12 - (c->pid + 50)));
+        cell(ui, kui_key("account"), "Account", 88, KUI_START, KUI_C_TEXT_2);
+        kui_box(ui, .width = KUI_FIXED(c->boot + 12 - (c->user + 100)));
+        cell(ui, kui_key("boot"), "At boot", 78, KUI_START, KUI_C_TEXT_2);
+        cell(ui, kui_key("restarts"), "Restarts", 62, KUI_END, KUI_C_TEXT_2);
+    }
+    kui_separator(ui);
+}
+
+static void details_body(kui_ui *ui, int32_t h)
+{
+    const struct service_row *r = services_selected();
+    {
+        if (r == NULL) {
+            kui_text(ui, "Select a service to see what initk says about it", KUI_KEY("none"),
+                     .width = KUI_GROW, .height = KUI_GROW, .text_align = KUI_CENTER,
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            return;
+        }
+        char line[256], since[48], last[64], notes[96], text[400];
+        init_since_text(r->since_ms, since, sizeof since);
+        if (r->detailed) {
+            struct init_service_status st;
+            memset(&st, 0, sizeof st);
+            st.flags = r->flags;
+            st.last_exit = r->last_exit;
+            init_last_exit_text(&st, last, sizeof last);
+        } else {
+            strlcpy(last, "unknown", sizeof last);
+        }
+        init_flags_text(r->flags, notes, sizeof notes);
+        snprintf(line, sizeof line, "%s - %s", r->name,
+                 r->description[0] ? r->description : "(no description)");
+        kui_text(ui, line, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                 .font = KUI_FONT(KUI_F_STRONG));
+        service_state_text(r, line, sizeof line);
+        snprintf(text, sizeof text, "State: %s, since %s.  Last run ended: %s.", line, since,
+                 last);
+        kui_text(ui, text, KUI_KEY("state"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                 .color = KUI_TOKEN(r->state == INIT_STATE_FAILED ? KUI_C_DANGER
+                                                                   : KUI_C_TEXT_2));
+        bool root = app.our_uid_known && app.our_uid == 0;
+        snprintf(text, sizeof text, "Runs as %s%s%s%s; %s.  %s", r->user[0] ? r->user : "?",
+                 notes[0] ? " - " : "", notes,
+                 (r->flags & INIT_SERVICE_WANTED) ? ", should run" : ", should not run",
+                 r->boot == INIT_BOOT_REQUIRED ? "starts at every boot (the system needs it)"
+                 : r->boot == INIT_BOOT_DISABLED
+                     ? (r->boot_list == INIT_BOOT_LIST_ENCRYPTED
+                            ? "disabled at boot by root (stopped at a boot's first login: "
+                              "encrypted homes)"
+                            : r->boot_list == INIT_BOOT_LIST_MEMORY
+                                  ? "disabled by root for this boot only (homes in memory)"
+                                  : "disabled at boot by root")
+                     : "starts at boot",
+                 root ? "" : "Only root may start, stop, restart, enable or disable services.");
+        kui_text(ui, text, KUI_KEY("runs"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+        if (h < DETAILS_H + LOG_SHOWN * LOG_LINE_H + 8)
+            return;                     /* no room (or not root): no lines */
+        /* Its last lines, newest at the bottom, as `service log` shows them. */
+        kui_box(ui, .height = KUI_FIXED(8));
+        if (strcmp(view.log_name, r->name) != 0 || view.log_count <= 0) {
+            if (strcmp(view.log_name, r->name) != 0)
+                strlcpy(text, "Asking initk for its last lines...", sizeof text);
+            else if (view.log_count < 0)
+                snprintf(text, sizeof text, "Its last lines can't be read: %s.",
+                         error_name(view.log_count));
+            else
+                strlcpy(text, "initk has no lines about it yet.", sizeof text);
+            kui_text(ui, text, KUI_KEY("log-none"), .width = KUI_GROW,
+                     .height = KUI_FIXED(LOG_LINE_H), .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            return;
+        }
+        for (int k = 0; k < view.log_count && k < LOG_SHOWN; k++) {
+            const struct init_log_line *e = &view.log[k];
+            char when[24];
+            snprintf(when, sizeof when, "%lu.%03lu s", (unsigned long)(e->time_ms / 1000),
+                     (unsigned long)(e->time_ms % 1000));
+            snprintf(text, sizeof text, "%-11s %s", when, e->text);
+            kui_text(ui, text, KUI_KEY_N("log", (uint64_t)k), .width = KUI_GROW,
+                     .height = KUI_FIXED(LOG_LINE_H), .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(e->level == INIT_LOG_FAIL ? KUI_C_DANGER
+                                        : e->level == INIT_LOG_WARN ? KUI_C_WARNING
+                                                                    : KUI_C_TEXT_2));
+        }
+    }
+}
+
+static void details(kui_ui *ui, int32_t h)
+{
+    kui_card(ui, KUI_KEY("details"), .width = KUI_GROW, .height = KUI_FIXED(h), .gap = 2,
+             .name = "What initk says")
+        details_body(ui, h);
+}
+
+kui_id services_list_id(void)
+{
+    static const char *const path[] = { "tm", "body", "content", "page", "services", "table",
+                                        "rows" };
+    return view_id(path, 7);
+}
+
+void services_view(kui_ui *ui)
+{
+    int32_t w = app.body_w, h = app.body_h;
+    if (w <= 0 || h <= 0)
         return;
-    }
-
-    /* The headings. */
-    int32_t hy = d.head.y;
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_name, hy, 100, HEAD_H), "Name",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    if (d.x_desc < d.x_state)
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_desc, hy, 120, HEAD_H), "Description",
-                         GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_state, hy, 140, HEAD_H), "State",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_pid, hy, 50, HEAD_H), "PID",
-                     GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_user + 12, hy, 88, HEAD_H), "Account",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_boot + 12, hy, 78, HEAD_H), "At boot",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_restarts, hy, 62, HEAD_H), "Restarts",
-                     GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    gfx_draw_hline(s, d.head.x, d.head.y + d.head.h - 1, d.head.w, COLOR_STROKE);
-
-    /* The rows. */
-    if (app.service_scroll + d.visible > view.count)
-        app.service_scroll = view.count > d.visible ? view.count - d.visible : 0;
-    s->clip = gfx_rect_intersect(saved, d.rows);
-    if (view.count == 0)
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.rows.x, d.rows.y + 20, d.rows.w, 24),
-                         "initk has no services", GFX_ALIGN_CENTER, COLOR_TEXT_3);
-    int selected = selected_index();
-    for (size_t i = app.service_scroll; i < view.count && i <= app.service_scroll + d.visible;
-         i++) {
-        const struct service_row *r = &view.rows[i];
-        int32_t y = d.rows.y + (int32_t)(i - app.service_scroll) * ROW_H;
-        struct gfx_rect pill = gfx_rect_make(d.rows.x + 2, y + 1, d.rows.w - 4, ROW_H - 2);
-        if ((int)i == selected)
-            gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
-        else if ((int)i == app.hover_service)
-            gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
-        gfx_fill_circle(s, (float)(d.rows.x + 16), (float)y + ROW_H / 2.0f, 4.0f,
-                        state_color(r));
-        struct gfx_rect cell = gfx_rect_make(d.x_name, y, d.x_desc - d.x_name - CELL_PAD, ROW_H);
-        if (d.x_desc >= d.x_state)
-            cell.w = d.x_state - d.x_name - CELL_PAD;
-        gfx_draw_text_in(s, fonts.normal, cell, r->name, GFX_ALIGN_LEFT, COLOR_TEXT);
-        if (d.x_desc < d.x_state) {
-            /* Critical and protected as small tags at the cell's end. */
-            char tags[48];
-            snprintf(tags, sizeof tags, "%s%s%s",
-                     (r->flags & INIT_SERVICE_CRITICAL) ? "critical" : "",
-                     (r->flags & INIT_SERVICE_CRITICAL) && (r->flags & INIT_SERVICE_PROTECTED)
-                         ? " \xC2\xB7 " : "",
-                     (r->flags & INIT_SERVICE_PROTECTED) ? "protected" : "");
-            int32_t cell_w = d.x_state - d.x_desc - CELL_PAD;
-            int32_t tags_w = tags[0] ? gfx_text_width(fonts.small, tags) + 12 : 0;
-            if (tags_w > cell_w / 2)
-                tags_w = 0;
-            if (tags_w > 0)
-                gfx_draw_text_in(s, fonts.small,
-                                 gfx_rect_make(d.x_desc + cell_w - tags_w, y, tags_w, ROW_H),
-                                 tags, GFX_ALIGN_RIGHT, LOOK_WARNING);
-            gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_desc, y, cell_w - tags_w, ROW_H),
-                             r->description, GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    bool root = app.our_uid_known && app.our_uid == 0;
+    int32_t details_h = h > 300 ? DETAILS_H : 0;
+    if (h > 520 && root)
+        details_h += LOG_SHOWN * LOG_LINE_H + 8;       /* its last lines */
+    int32_t table_h = h - TOOLBAR_H - details_h - (details_h > 0 ? 8 : 0);
+    if (table_h < 0)
+        table_h = 0;
+    struct columns c;
+    columns_of(w, &c);
+    kui_column(ui, KUI_KEY("services"), .width = KUI_GROW, .height = KUI_GROW) {
+        toolbar(ui, w);
+        char text[256];
+        const char *problem = unavailable(text, sizeof text);
+        kui_column(ui, KUI_KEY("table"), .width = KUI_GROW, .height = KUI_FIXED(table_h)) {
+            if (problem != NULL) {
+                kui_column(ui, KUI_KEY("problem"), .width = KUI_GROW, .height = KUI_GROW,
+                           .pad = KUI_EDGES(40), .align_y = KUI_CENTER) {
+                    kui_text(ui, problem, KUI_KEY("text"), .width = KUI_GROW,
+                             .flags = KUI_WRAP, .text_align = KUI_CENTER,
+                             .color = KUI_TOKEN(KUI_C_TEXT_3));
+                }
+            } else {
+                headings(ui, &c);
+                if (view.count == 0) {
+                    kui_column(ui, KUI_KEY("empty"), .width = KUI_GROW, .pad = { .top = 20 }) {
+                        kui_text(ui, "initk has no services", KUI_KEY("text"),
+                                 .width = KUI_GROW, .height = KUI_FIXED(24),
+                                 .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
+                    }
+                } else {
+                    struct kui_range in;
+                    kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                             .count = (uint32_t)view.count, .item_height = ROW_H,
+                             .value = selected_index(), .msg = MSG_SVC_ROWS,
+                             .name = "Services") {
+                        for (uint32_t i = in.first; i < in.first + in.count && i < view.count;
+                             i++)
+                            row(ui, i, &c);
+                    }
+                }
+            }
         }
-        service_state_text(r, text, sizeof text);
-        gfx_draw_text_in(s, fonts.normal,
-                         gfx_rect_make(d.x_state, y, d.x_pid - d.x_state - CELL_PAD + 50, ROW_H),
-                         text, GFX_ALIGN_LEFT, state_color(r));
-        if (r->pid > 0)
-            snprintf(text, sizeof text, "%ld", (long)r->pid);
-        else
-            strlcpy(text, "-", sizeof text);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_pid, y, 50, ROW_H), text,
-                         GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-        snprintf(text, sizeof text, "%s", r->user[0] ? r->user : "?");
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_user + 12, y, 88, ROW_H), text,
-                         GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        /* At boot (K148): "Required" quietly, "Disabled" so it is seen. */
-        const char *boot = r->boot == INIT_BOOT_REQUIRED ? "Required"
-                         : r->boot == INIT_BOOT_DISABLED ? "Disabled" : "Enabled";
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_boot + 12, y, 78, ROW_H), boot,
-                         GFX_ALIGN_LEFT, r->boot == INIT_BOOT_DISABLED ? LOOK_WARNING
-                                                                       : COLOR_TEXT_3);
-        snprintf(text, sizeof text, "%u", r->restarts);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_restarts, y, 62, ROW_H), text,
-                         GFX_ALIGN_RIGHT, r->restarts > 0 ? COLOR_TEXT : COLOR_TEXT_3);
+        if (problem == NULL && details_h > 0) {
+            kui_box(ui, .height = KUI_FIXED(8));
+            details(ui, details_h);
+        }
     }
-    s->clip = gfx_rect_intersect(saved, l->body);
-    draw_details(s, d.details);
-    s->clip = saved;
 }
 
 /* ---------------------------------------------------------------- input -- */
 
-static void select_row(size_t i, const struct services_layout *d)
+static void select_row(size_t i)
 {
     if (view.count == 0)
         return;
     if (i >= view.count)
         i = view.count - 1;
     strlcpy(app.service_selected, view.rows[i].name, sizeof app.service_selected);
-    if (i < app.service_scroll)
-        app.service_scroll = i;
-    else if (d->visible > 0 && i >= app.service_scroll + d->visible)
-        app.service_scroll = i - d->visible + 1;
+    /* Its last lines at once, not at the next tick. */
+    if (app.our_uid_known && app.our_uid == 0)
+        ask_now();
 }
 
-static void row_menu_chosen(int action)
+bool services_update(const struct kui_msg *m)
 {
-    if (action >= 0 && action < SERVICE_ACTION_COUNT)
-        services_do((enum service_action)action);
-}
-
-/* The row's menu: the buttons' actions, each greyed out with the reason
- * the buttons give (service_action_allowed), boot choice last. */
-static void open_row_menu(int32_t x, int32_t y)
-{
-    static const char *const labels[SERVICE_ACTION_COUNT] = {
-        [SERVICE_START] = "Start", [SERVICE_STOP] = "Stop", [SERVICE_RESTART] = "Restart",
-        [SERVICE_ENABLE] = "Enable at boot", [SERVICE_DISABLE] = "Disable at boot",
-    };
-    static const enum service_action order[] = { SERVICE_START, SERVICE_STOP, SERVICE_RESTART,
-                                                 SERVICE_ACTION_COUNT, SERVICE_ENABLE,
-                                                 SERVICE_DISABLE };
-    struct service_context c;
-    services_context(&c);
-    struct menu_item items[6];
-    int n = 0;
-    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
-        if (order[k] == SERVICE_ACTION_COUNT) {
-            items[n++] = (struct menu_item){ .label = NULL };
-            continue;
-        }
-        char why[96];
-        bool ok = !sending && service_action_allowed(order[k], &c, why, sizeof why);
-        items[n] = (struct menu_item){ .label = labels[order[k]], .action = (int)order[k],
-                                       .enabled = ok,
-                                       .danger = order[k] == SERVICE_STOP };
-        if (!ok)
-            strlcpy(items[n].why, sending ? "Wait for the last action" : why,
-                    sizeof items[n].why);
-        n++;
-    }
-    menu_show(x, y, items, n, row_menu_chosen);
-}
-
-bool services_pointer(const struct layout *l, const struct input_event *e)
-{
-    struct services_layout d;
-    compute(l, &d);
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool right = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
-    bool changed = false;
-    int button = -1;
-    for (int i = 0; i < SERVICE_BUTTONS; i++)
-        if (gfx_rect_contains(d.buttons[i], e->x, e->y))
-            button = i;
-    int row = -1;
-    if (gfx_rect_contains(d.rows, e->x, e->y)) {
-        size_t i = app.service_scroll + (size_t)((e->y - d.rows.y) / ROW_H);
-        if (i < view.count)
-            row = (int)i;
-    }
-    if (button != app.hover_service_button || row != app.hover_service) {
-        app.hover_service_button = button;
-        app.hover_service = row;
-        changed = true;
-    }
-    if (e->wheel != 0 && gfx_rect_contains(d.table, e->x, e->y)) {
-        size_t step = 3;
-        if (e->wheel > 0)
-            app.service_scroll = app.service_scroll > step ? app.service_scroll - step : 0;
-        else
-            app.service_scroll += step;
-        changed = true;
-    }
-    if (pressed) {
-        if (button >= 0) {
-            services_do(button_action(button));
-            return true;
-        }
-        if (row >= 0) {
-            select_row((size_t)row, &d);
-            return true;
-        }
-    }
-    if (right && row >= 0) {
-        select_row((size_t)row, &d);
-        open_row_menu(e->x, e->y);
+    if (m->msg == MSG_SERVICES) {
+        if (active)
+            ask_now();
         return true;
     }
-    return changed;
+    if (m->msg == MSG_SERVICES_DONE) {
+        answered(m);
+        return true;
+    }
+    if (m->msg == MSG_SVC_ROWS) {
+        if (m->value >= 0)
+            select_row((size_t)m->value);
+        if (m->what == KUI_WHAT_MENU && services_selected() != NULL)
+            app_open_menu(MENU_SERVICE, m->x, m->y);
+        return true;
+    }
+    if (m->msg >= MSG_SVC_BUTTON_0 && m->msg < MSG_SVC_BUTTON_0 + SERVICE_BUTTONS) {
+        services_do(button_action((int)(m->msg - MSG_SVC_BUTTON_0)));
+        return true;
+    }
+    return false;
 }
 
-bool services_key(const struct input_event *e)
+bool services_key(int32_t key, uint32_t mods)
 {
-    struct gfx_surface *surface = wm_window_surface(app.window);
-    if (surface == NULL)
+    if (mods != 0 || view.count == 0)
         return false;
-    struct layout l;
-    layout_compute(surface, &l);
-    struct services_layout d;
-    compute(&l, &d);
     int i = selected_index();
-    size_t page = d.visible > 1 ? d.visible - 1 : 1;
-    switch (e->key) {
-    case KEY_UP:        select_row(i <= 0 ? 0 : (size_t)i - 1, &d); return true;
-    case KEY_DOWN:      select_row(i < 0 ? 0 : (size_t)i + 1, &d); return true;
-    case KEY_PAGE_UP:   select_row(i < 0 || (size_t)i < page ? 0 : (size_t)i - page, &d);
-                        return true;
-    case KEY_PAGE_DOWN: select_row(i < 0 ? page : (size_t)i + page, &d); return true;
-    case KEY_HOME:      select_row(0, &d); return true;
-    case KEY_END:       if (view.count > 0) select_row(view.count - 1, &d); return true;
-    default:            return false;
+    /* A page of rows: what the table shows, from the page's height. */
+    int32_t rows_h = app.body_h - TOOLBAR_H - HEAD_H - (app.body_h > 300 ? DETAILS_H + 8 : 0);
+    size_t visible = rows_h > ROW_H ? (size_t)(rows_h / ROW_H) : 1;
+    size_t page = visible > 1 ? visible - 1 : 1;
+    switch (key) {
+    case KUI_KEY_UP:        select_row(i <= 0 ? 0 : (size_t)i - 1); return true;
+    case KUI_KEY_DOWN:      select_row(i < 0 ? 0 : (size_t)i + 1); return true;
+    case KUI_KEY_PAGE_UP:   select_row(i < 0 || (size_t)i < page ? 0 : (size_t)i - page);
+                            return true;
+    case KUI_KEY_PAGE_DOWN: select_row(i < 0 ? page : (size_t)i + page); return true;
+    case KUI_KEY_HOME:      select_row(0); return true;
+    case KUI_KEY_END:       select_row(view.count - 1); return true;
+    default:                return false;
     }
 }
 
@@ -764,6 +727,7 @@ static int cli_error(int err)
 
 int services_cli(int argc, char **argv)
 {
+    static struct answer fresh;         /* too big for the stack */
     struct account_entry me;
     bool root = identity(&me) == 0 && me.uid == 0;
     fresh.error = ask_all(&fresh);

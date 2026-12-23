@@ -972,3 +972,72 @@ KTEST(lua_apps_install_from_kapp_and_pass_their_selftests)
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
 }
+
+/*
+ * TK8b: Kovalen UI's apps in C, each built by its own Makefile with only
+ * the app SDK. Installed from their packages, they pass their own
+ * self-tests as ordinary apps. Contacts (apps/contacts): its file read
+ * and saved by kui tasks on real threads, the dialog, the keyboard, an
+ * agent's actions and refusals, a broken file left alone, and its
+ * pictures in both themes - the same hashes the build machine's test
+ * checks. The C template (apps/c-template): presses, its meaning tree,
+ * its picture, its shortcut.
+ */
+KTEST(the_c_samples_install_from_kapp_and_pass_their_selftests)
+{
+    struct file_info info;
+    if (vfs_stat(KAPPS "/names.txt", &info) < 0) {
+        kprintf("(no packages on a host-made disk: nothing to test)\n");
+        return;
+    }
+    KCHECK_EQ(vfs_stat(KAPPS "/contacts.kapp", &info), 0);
+    KCHECK_EQ(vfs_stat(KAPPS "/c-template.kapp", &info), 0);
+    struct filesystem *saved_fs;
+    static char saved_mount[FILE_PATH_MAX], saved_folder[FILE_PATH_MAX];
+    security_store_test_get(&saved_fs, saved_mount, saved_folder);
+    exec_policy_test_open(false);
+    struct filesystem *fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    vfs_unmount(TOP);
+    vfs_mkdir(TOP);
+    KCHECK_EQ(vfs_mount(TOP, fs), 0);
+    vfs_mkdir(TOP "/Kovalen");
+    vfs_mkdir(TOP "/Kovalen/System");
+    vfs_chmod(TOP "/Kovalen/System", 0700);
+    vfs_mkdir(APPS);
+    apps_attach(fs, APPS);
+    security_store_attach(fs, TOP, "Kovalen/System");
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/contacts.kapp", "--yes"), 0);
+    KCHECK(said("installed"));
+    KCHECK_EQ(vfs_stat(APPS "/contacts/contacts", &info), 0);
+    KCHECK_EQ(vfs_stat(APPS "/contacts/licenses/musl.txt", &info), 0);
+    KCHECK_RUN(RUN(CRED_USER, "contacts", "--selftest"), 0);
+    KCHECK(said("contacts selftest:") && said(", 0 failed"));
+    /* its own words for a wrong command line */
+    KCHECK_RUN(RUN(CRED_USER, "contacts", "--nonsense"), 2);
+    KCHECK(said("usage"));
+    /* the self-test's file is its own, and gone afterwards */
+    KCHECK(vfs_stat("/tmp/contacts-selftest.list", &info) < 0);
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/c-template.kapp", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_USER, "c-template", "--selftest"), 0);
+    KCHECK(said("c-template selftest: 0 failed"));
+
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "contacts", "--delete-data", "--yes"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "c-template", "--delete-data", "--yes"),
+               0);
+    KCHECK_EQ(entries(), 0);
+
+    kfree(output);
+    output = NULL;
+    apps_detach();
+    if (saved_fs != NULL)
+        security_store_attach(saved_fs, saved_mount, saved_folder);
+    else
+        security_store_detach();
+    vfs_unmount(TOP);
+    vfs_rmdir(TOP);
+}

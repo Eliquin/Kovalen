@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include "proc/process.h"
 #include "proc/programs.h"
+#include "fs/vfs.h"
 #include "test/ktest.h"
 
 static int run(const char *program, const char *const *argv, size_t argc)
@@ -59,7 +60,12 @@ KTEST(kosh_runs_in_a_terminal_window)
 
 KTEST(the_terminal_text_grid_passes_its_selftest)
 {
-    KCHECK_EQ(RUN("terminal", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("terminal", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("terminal", "--selftest"), 0);
 }
 
 KTEST(the_terminal_refuses_unknown_arguments)

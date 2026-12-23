@@ -15,6 +15,8 @@
  * Every check prints what failed; what was made is always removed.
  */
 #include "kzapp.h"
+#include "golden.h"
+#include "gfx/system.h"            /* gfx_surface_alloc */
 
 static int checks, failures;
 
@@ -170,7 +172,10 @@ static void test_args(void)
     CHECK(PARSE(&a, "--extract-to", "a.zip", "b.zip") == EXIT_USAGE, "one archive");
     CHECK(PARSE(&a, "--no-such-option") == EXIT_USAGE, "unknown option");
     CHECK(PARSE(&a, "a.zip", "b.zip") == EXIT_USAGE, "two archives");
-    CHECK(PARSE(&a, "--selftest", "more") == EXIT_USAGE, "selftest takes nothing");
+    CHECK(PARSE(&a, "--selftest", "more") == EXIT_USAGE, "selftest takes nothing else");
+    CHECK(PARSE(&a, "--selftest", "--golden-out", "pics") == 0 && a.mode == START_SELFTEST &&
+          strcmp(a.golden_out, "/home/ana/pics") == 0, "selftest with pictures: %s", a.golden_out);
+    CHECK(PARSE(&a, "--selftest", "--golden-out") == EXIT_USAGE, "pictures need a folder");
     CHECK(PARSE(&a, "--extract-here", "") == EXIT_USAGE, "an empty path");
 }
 
@@ -669,8 +674,324 @@ static void test_jobs(void)
 
 /* ------------------------------------------------------------------ all -- */
 
-int kzapp_selftest(void)
+/* ---------------------------------------------------- golden pictures -- */
+
+/* The window in three fixed states, drawn headless by main.c's own code
+ * and hashed (golden.h): the pictures Kondensar must keep when it moves
+ * to kui (TK7). A changed hash is printed with the new number; the
+ * picture is looked at (--golden-out) before the number here changes. */
+#define GOLDEN_KZ_EMPTY   0xf759119036dd41f8ull
+#define GOLDEN_KZ_ARCHIVE 0xd70ea85ec4595651ull
+#define GOLDEN_KZ_SHEET   0x94a459ddcb674d63ull
+
+/* One ustar header (POSIX.1-1988): name, mode, size and mtime in octal,
+ * the checksum over the header with its own field as spaces. */
+static void tar_header(unsigned char h[512], const char *name, char type, size_t size)
 {
+    memset(h, 0, 512);
+    strlcpy((char *)h, name, 100);
+    snprintf((char *)h + 100, 8, "%07o", type == '5' ? 0755 : 0644);
+    snprintf((char *)h + 108, 8, "%07o", 1000);
+    snprintf((char *)h + 116, 8, "%07o", 1000);
+    snprintf((char *)h + 124, 12, "%011lo", (unsigned long)size);
+    snprintf((char *)h + 136, 12, "%011lo", 1765000000ul);     /* 6 December 2025 */
+    h[156] = (unsigned char)type;
+    memcpy(h + 257, "ustar", 6);
+    memcpy(h + 263, "00", 2);
+    memset(h + 148, ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++)
+        sum += h[i];
+    snprintf((char *)h + 148, 8, "%06o", sum);
+    h[155] = ' ';
+}
+
+/* A small tar made byte by byte, so its dates never change: a folder
+ * with two files, and two files beside it. */
+static bool write_scene_tar(const char *path)
+{
+    static const struct { const char *name; char type; size_t size; } entries[] = {
+        { "docs/", '5', 0 }, { "docs/readme.txt", '0', 1300 }, { "docs/notes.md", '0', 72 },
+        { "photo.bmp", '0', 24000 }, { "build.sh", '0', 210 },
+    };
+    size_t total = 1024;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++)
+        total += 512 + (entries[i].size + 511) / 512 * 512;
+    unsigned char *tar = calloc(1, total);
+    if (tar == NULL)
+        return false;
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++) {
+        tar_header(tar + at, entries[i].name, entries[i].type, entries[i].size);
+        at += 512;
+        for (size_t k = 0; k < entries[i].size; k++)
+            tar[at + k] = (unsigned char)('a' + (k * 7 + i) % 26);
+        at += (entries[i].size + 511) / 512 * 512;
+    }
+    bool ok = write_file(path, tar, total);
+    free(tar);
+    return ok;
+}
+
+static void test_pictures(void)
+{
+    const char *tar = at("scene.tar");
+    CHECK(write_scene_tar(tar), "the scenes' archive");
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, 820, 540) < 0) {
+        CHECK(false, "no memory for the pictures");
+        return;
+    }
+    static const struct { const char *name; uint64_t expected; } scenes[] = {
+        { "empty", GOLDEN_KZ_EMPTY }, { "archive", GOLDEN_KZ_ARCHIVE }, { "sheet", GOLDEN_KZ_SHEET },
+    };
+    for (int i = 0; i < 3; i++) {
+        CHECK(kzapp_scene(i, &s, tar) == 0, "scene %s", scenes[i].name);
+        CHECK(golden_check("kondensar", scenes[i].name, &s, scenes[i].expected) == 0,
+              "the picture %s", scenes[i].name);
+    }
+    gfx_surface_free(&s);
+}
+
+/* ------------------------------------------------------------ the window -- */
+
+/* The window as Kondensar runs it, without a screen (kui_app_*), from an
+ * empty window to an archive made and opened: Open (typed: there is no
+ * file chooser without kui_run), a folder's chevron, the list's choices
+ * (one, a range, all, Esc, Left), Extract with its dry run, Test, Create
+ * with its fields, format and level, Esc on a dialog and the window's X.
+ * The jobs run on their threads for real, in this test's folder. */
+static struct gfx_surface win;
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_tick(a, win_time);          /* posts and timers (MSG_START, MSG_JOB) */
+    kui_app_event(a, &none);            /* the messages, to update */
+    kui_app_frame(a, 820, 540);
+    kui_paint(kui_app_ui(a), &win, true);
+}
+
+/* A job runs: its timer (no pipe here) brings update to look, until it
+ * has ended (at most 10 s). */
+static void win_job(kui_app *a)
+{
+    for (int i = 0; i < 1000 && app.job != NULL; i++) {
+        sleep_ms(10);
+        win_time += 100;
+        win_step(a);
+    }
+}
+
+static kui_id in_window(const char *const *path, size_t count)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    for (size_t i = 0; i < count; i++)
+        id = kui_child_id(id, kui_key(path[i]));
+    return id;
+}
+
+static kui_id tool_id(enum tool t)
+{
+    static const char *const path[] = { "kondensar", "toolbar", "tools" };
+    return kui_child_id(in_window(path, 3), kui_key_n("tool", (uint64_t)t));
+}
+
+static kui_id fold_id(uint32_t row)
+{
+    return kui_child_id(kui_child_id(kz_list_id(), kui_key_n("row", row)), kui_key("fold"));
+}
+
+/* A part of the sheet: a layer, so a child of the root. */
+static kui_id sheet_part(const char *a, int n, const char *b)
+{
+    kui_id id = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                          kui_key_n("sheet", app.sheet.generation)),
+                             kui_key("content"));
+    id = kui_child_id(id, n < 0 ? kui_key(a) : kui_key_n(a, (uint64_t)n));
+    return b != NULL ? kui_child_id(id, kui_key(b)) : id;
+}
+
+static int press(kui_app *a, kui_id id)
+{
+    int r = kui_act(kui_app_ui(a), id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+static int type(kui_app *a, kui_id id, const char *text)
+{
+    int r = kui_act_text(kui_app_ui(a), id, text, strlen(text), KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+static int choose(kui_app *a, uint32_t what, int64_t value, int64_t last)
+{
+    int r = kui_act_choose(kui_app_ui(a), kz_list_id(), what, value, last, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    return r;
+}
+
+static void win_key(kui_app *a, uint32_t key)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void test_window(void)
+{
+    const char *tar = at("scene.tar");
+    const char *out = at("win-out");
+    CHECK(exists(tar), "the scenes' archive is there");
+    memset(&app, 0, sizeof app);
+    app.wake[0] = app.wake[1] = -1;     /* no pipe: the job timer looks */
+    app.focus = -1;
+    app.mode = START_EMPTY;
+    struct kui_app_def def = { .size = sizeof def, .state = &app, .view = kz_view,
+                               .update = kz_update, .setup = kz_setup, .keys_msg = MSG_KEYS,
+                               .close_msg = MSG_CLOSE };
+    kui_app *a = NULL;
+    CHECK(gfx_surface_alloc(&win, 820, 540) == 0, "the window's surface");
+    CHECK(kui_app_create(&def, &a) == 0, "the app");
+    if (a == NULL || win.pixels == NULL) {
+        if (a != NULL)
+            kui_app_destroy(a);
+        if (win.pixels != NULL)
+            gfx_surface_free(&win);
+        return;
+    }
+    win_step(a);
+    CHECK(app.kui == a, "setup kept the app");
+    CHECK(press(a, tool_id(TOOL_TEST)) == -EPERM, "Test is off with no archive");
+
+    /* Open: typed, then the job */
+    CHECK(press(a, tool_id(TOOL_OPEN)) == 0, "Open");
+    CHECK(app.sheet.kind == SHEET_PROMPT && app.sheet.purpose == FOR_OPEN, "the Open prompt");
+    CHECK(type(a, sheet_part("path", -1, "field"), tar) == 0, "type the archive");
+    CHECK(strcmp(app.sheet.field.text, tar) == 0, "the field took it: %s", app.sheet.field.text);
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "press Open");
+    CHECK(app.job != NULL && app.sheet.kind == SHEET_PROGRESS, "opening runs as a job");
+    win_job(a);
+    CHECK(app.job == NULL && app.archive != NULL, "the archive is open");
+    CHECK(app.sheet.kind == SHEET_NONE, "no sheet after opening");
+    CHECK(app.tree.row_count == 5, "docs open (a top folder starts open), five rows: %lu",
+          (unsigned long)app.tree.row_count);
+    CHECK(strcmp(kui_app_title(a), "scene.tar - Kondensar") == 0, "the title: %s",
+          kui_app_title(a));
+
+    /* the tree: a chevron, the choices, the keys */
+    CHECK(press(a, fold_id(0)) == 0 && app.tree.row_count == 3, "docs' chevron closes it: %lu",
+          (unsigned long)app.tree.row_count);
+    CHECK(press(a, fold_id(0)) == 0 && app.tree.row_count == 5, "and opens it again: %lu",
+          (unsigned long)app.tree.row_count);
+    CHECK(choose(a, KUI_WHAT_PRESS, 1, 0) == 0 && tree_selected_count(&app.tree) == 1 &&
+          app.focus == 1, "one row chosen");
+    CHECK(strcmp(tool_label(TOOL_EXTRACT), "Extract selection...") == 0, "Extract selection");
+    CHECK(choose(a, KUI_WHAT_RANGE, 1, 3) == 0 && tree_selected_count(&app.tree) == 3 &&
+          app.focus == 3, "a range of three");
+    CHECK(choose(a, KUI_WHAT_TOGGLE, 2, 0) == 0 && tree_selected_count(&app.tree) == 2,
+          "Ctrl+click takes one out");
+    CHECK(kui_act(kui_app_ui(a), kz_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0,
+          "the list has the keys");
+    win_key(a, KUI_KEY_ESCAPE);
+    CHECK(tree_selected_count(&app.tree) == 0, "Esc clears the choice");
+    CHECK(choose(a, KUI_WHAT_ALL, 0, 0) == 0 && tree_selected_count(&app.tree) == 5,
+          "Ctrl+A: all five");
+    CHECK(choose(a, KUI_WHAT_PRESS, 1, 0) == 0 && app.focus == 1, "notes.md current");
+    win_key(a, KUI_KEY_LEFT);
+    CHECK(app.focus == 0 && tree_selected_count(&app.tree) == 1,
+          "Left on a file: up to its folder (%ld)", app.focus);
+    win_key(a, KUI_KEY_LEFT);
+    CHECK(app.tree.row_count == 3, "Left on the open folder closes it");
+    win_key(a, KUI_KEY_RIGHT);
+    CHECK(app.tree.row_count == 5, "Right opens it again");
+    win_key(a, KUI_KEY_ESCAPE);
+
+    /* Extract everything: the prompt, the dry run, the extraction */
+    CHECK(press(a, tool_id(TOOL_EXTRACT)) == 0 && app.sheet.kind == SHEET_PROMPT &&
+          app.sheet.purpose == FOR_EXTRACT_TO, "Extract asks where");
+    CHECK(type(a, sheet_part("path", -1, "field"), out) == 0, "type the folder");
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "Continue");
+    win_job(a);
+    CHECK(app.sheet.kind == SHEET_DRY_RUN && !app.sheet.button_off[0], "the dry run: Extract?");
+    CHECK(summary_has_work(&app.summary), "the dry run found work to do");
+    CHECK(!exists(at("win-out/build.sh")), "nothing written before Extract");
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "Extract");
+    win_job(a);
+    CHECK(app.sheet.kind == SHEET_MESSAGE && strcmp(app.sheet.title, "Extracted") == 0,
+          "Extracted: %s", app.sheet.title);
+    CHECK(exists(at("win-out/build.sh")) && exists(at("win-out/docs/readme.txt")),
+          "the files are there");
+    win_key(a, KUI_KEY_ESCAPE);
+    CHECK(app.sheet.kind == SHEET_NONE, "Esc closes the message");
+
+    /* Test */
+    CHECK(press(a, tool_id(TOOL_TEST)) == 0, "Test");
+    win_job(a);
+    CHECK(app.sheet.kind == SHEET_MESSAGE && strcmp(app.sheet.title, "The archive is good") == 0,
+          "the test: %s", app.sheet.title);
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0 &&
+          app.sheet.kind == SHEET_NONE, "OK");
+
+    /* Create: a file in, the archive's name, tar.gz, level 3 */
+    char made[FILE_PATH_MAX];
+    snprintf(made, sizeof made, "%s/made.zip", root);
+    CHECK(press(a, tool_id(TOOL_CREATE)) == 0 && app.sheet.kind == SHEET_CREATE, "Create");
+    CHECK(press(a, sheet_part("adding", -1, "addbutton")) == -EPERM, "Add is off while empty");
+    CHECK(type(a, sheet_part("adding", -1, "add"), at("win-out/build.sh")) == 0 &&
+          press(a, sheet_part("adding", -1, "addbutton")) == 0 && app.create.count == 1 &&
+          app.create.add.length == 0, "one file added");
+    CHECK(type(a, sheet_part("archive", -1, NULL), made) == 0 &&
+          strcmp(app.create.path.text, made) == 0, "the archive's name");
+    CHECK(press(a, kui_child_id(sheet_part("format", -1, NULL), kui_key_n("f", 2))) == 0 &&
+          app.create.format == KZ_FORMAT_TAR_GZ, "tar.gz");
+    snprintf(made, sizeof made, "%s/made.tar.gz", root);
+    CHECK(strcmp(app.create.path.text, made) == 0, "the name follows the format: %s",
+          app.create.path.text);
+    CHECK(kui_act_value(kui_app_ui(a), sheet_part("level", -1, "slider"), 3, KUI_SOURCE_PERSON,
+                        0) == 0, "the level slider");
+    win_step(a);
+    CHECK(app.create.level == 3, "level 3: %d", app.create.level);
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "Create");
+    win_job(a);                         /* made, then opened */
+    win_job(a);
+    CHECK(exists(made), "the archive was made");
+    CHECK(app.archive != NULL && strcmp(app.path, made) == 0, "and opened: %s", app.path);
+    CHECK(app.tree.files == 1, "with the one file");
+
+    /* Esc on a prompt cancels it; the window's X quits */
+    CHECK(press(a, tool_id(TOOL_EXTRACT)) == 0 && app.sheet.kind == SHEET_PROMPT, "Extract");
+    win_key(a, KUI_KEY_ESCAPE);
+    CHECK(app.sheet.kind == SHEET_NONE, "Esc cancels the prompt");
+    int code = -1;
+    CHECK(!kui_app_done(a, &code), "still running");
+    kui_app_close(a);
+    win_step(a);
+    CHECK(kui_app_done(a, &code) && code == 0, "the X quits");
+
+    kui_app_destroy(a);
+    gfx_surface_free(&win);
+    tree_free(&app.tree);
+    free(app.entries);
+    if (app.archive != NULL)
+        kz_close(app.archive);
+    summary_free(&app.summary);
+    free(app.pending_indices);
+    free(app.create.sources);
+    memset(&app, 0, sizeof app);
+}
+
+int kzapp_selftest(const char *golden_out)
+{
+    if (golden_out != NULL)
+        golden_set_output(golden_out);
     snprintf(root, sizeof root, "/tmp/kondensar-app-selftest-%ld", (long)getpid());
     remove_tree(root);
     CHECK(dir_create(root) == 0, "make %s", root);
@@ -681,6 +1002,8 @@ int kzapp_selftest(void)
     if (exists(root)) {
         test_list_file();
         test_jobs();
+        test_pictures();
+        test_window();
     }
     remove_tree(root);
     CHECK(!exists(root), "clean-up");

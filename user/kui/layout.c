@@ -215,6 +215,8 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
         h += pad_y(ui, n);
     if (n->p.height.mode == KUI_SIZE_FIXED || n->p.height.mode == KUI_SIZE_TOKEN)
         h = fixed(ui, n->p.height);
+    if (kui__bar_hosted(ui, n))
+        return 0;                       /* Kovalen Look: the panel shows it */
     return limit(ui, h, n->p.min_height, n->p.max_height);
 }
 
@@ -433,8 +435,9 @@ static void hand_down_widths(struct kui_ui *ui)
             /* rows as wide as the list; tiles their own width, as many
              * across as fit (kui_list_open asks for that many) */
             int32_t w = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner;
-            n->list_cols = n->p.variant == KUI_LIST_TILES && w > 0 && inner / w > 1
-                         ? (uint32_t)(inner / w) : 1;
+            int32_t step = kui__tile_step(ui, n), gap = kui__px(ui, n->p.gap);
+            n->list_cols = n->p.variant == KUI_LIST_TILES && step > 0 && (inner + gap) / step > 1
+                         ? (uint32_t)((inner + gap) / step) : 1;
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = w;
         } else {
@@ -601,7 +604,7 @@ static void place_children(struct kui_ui *ui, uint32_t i)
             uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
             uint64_t index = (uint64_t)n->list_first + seq;
             int64_t ih = kui__item_step(ui, n);
-            int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
+            int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__tile_step(ui, n) : inner_w;
             k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
             k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
             break;
@@ -657,6 +660,11 @@ static void place_layer(struct kui_ui *ui, int32_t l)
     int32_t anchor = kui__node_of(ui, n->p.anchor);
     if (anchor != KUI_NONE)
         a = ui->nodes[anchor].r;
+    /* Kovalen Look: a title shown in the panel - its menu hangs from the
+     * window's top, under the title there */
+    int32_t on_panel = kui__bar_index(ui, anchor);
+    if (on_panel >= 0)
+        a = gfx_rect_make(ui->hosted_x[on_panel], ui->hosted_y, 0, 0);
     int64_t x = 0, y = 0;
     switch (n->p.placement) {
     case KUI_PLACE_ABOVE:                   /* above; below if there is no room */

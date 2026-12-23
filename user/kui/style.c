@@ -17,6 +17,9 @@
  * font is taken only from setters that hold in every state (when and
  * unless 0): text must measure the same in every state.
  *
+ * Under a high-contrast theme, forced colours have the last word (below,
+ * "forced colours").
+ *
  * Everything a program gives - classes, templates, setters - is checked
  * when it is given (a setter out of range, a template whose depths don't
  * make a tree) and refused with -EINVAL, so drawing never meets a bad one.
@@ -198,8 +201,204 @@ static bool applies(const struct kui_setter *s, uint32_t state)
     return (state & s->when) == s->when && (state & s->unless) == 0;
 }
 
-/* Set one property from a (valid) setter. */
-static void apply(const struct kui_ui *ui, struct kui_visual *v, const struct kui_setter *s)
+/* ------------------------------------------- forced colours (1.5, TK9) --
+ *
+ * Under a high-contrast theme (KUI_THEME_HIGH_CONTRAST: the person turned
+ * on Settings > Accessibility > High contrast) the person's need wins over
+ * the app's look (TOOLKIT.md 6b, "Limits that protect the user"):
+ *   - a colour given by token is the high-contrast theme's already;
+ *   - a colour a program gives as 0xAARRGGBB (.background, .border,
+ *     .color, a KUI_V_ARGB setter in a class, a template or its own
+ *     setters) gives way to the theme's colour for its role: text the text
+ *     colour, an edge the edge colour, a face the window's (the accent when
+ *     checked); a clear one stays clear. A face that gave way on a control
+ *     gets an edge, so the button is still seen;
+ *   - text and marks always contrast with what they sit on: below 7:1
+ *     (text) or 3:1 (marks, tinted shapes) the ink becomes the theme's
+ *     text or on-accent colour, whichever contrasts more - black on the
+ *     cyan selection, white on black;
+ *   - a disabled control is drawn as disabled: no face, the disabled
+ *     colour for its edge and its ink (green on black, never a dim fill);
+ *   - KUI_CONTENT_COLORS, swatches and shares keep their colours (they
+ *     are the content, like a picture; pictures are never recoloured): a
+ *     share's colour is its legend (Disks' partition map), so every
+ *     app's share bar keeps telling its parts apart.
+ * Only under such a theme: the dark and light looks are untouched.
+ */
+
+bool kui__forced(const struct kui_ui *ui)
+{
+    return (ui->theme.flags & KUI_THEME_HIGH_CONTRAST) != 0;
+}
+
+/* Is node n's colour its content (kept under forced colours)? */
+static bool content_colors(const struct kui_node *n)
+{
+    return (n->p.flags & KUI_CONTENT_COLORS) != 0 || n->kind == KUI_SWATCH ||
+           n->kind == KUI_SHARE;
+}
+
+/* A program's literal colour for property `prop` under forced colours. */
+static uint32_t forced_literal(const struct kui_ui *ui, uint32_t value, uint8_t prop,
+                               uint32_t state, struct kui_visual *v)
+{
+    if ((value >> 24) == 0)
+        return value;                   /* clear stays clear */
+    if (prop == KUI_PR_COLOR)
+        return ui->theme.color[KUI_C_TEXT];
+    if (prop == KUI_PR_BORDER)
+        return ui->theme.color[KUI_C_CARD_BORDER];
+    v->forced_face = true;
+    return ui->theme.color[(state & KUI_ST_CHECKED) ? KUI_C_ROW_SELECTED : KUI_C_WINDOW];
+}
+
+/* sRGB to linear light, times 65535 (WCAG 2's relative luminance; a
+ * table, because kui has no pow on Kovalen). */
+static const uint16_t linear[256] = {
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219,
+    241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101,
+    1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
+    1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866,
+    2961, 3058, 3157, 3258, 3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129,
+    4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530, 5669,
+    5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
+    7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635,
+    9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090,
+    12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874,
+    15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
+    18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481,
+    21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325,
+    25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542,
+    29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
+    34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138,
+    39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534,
+    45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341,
+    50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
+    57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221,
+    63795, 64372, 64952, 65535,
+};
+
+/* Relative luminance times 65535 * 10000. */
+static uint64_t luminance(uint32_t c)
+{
+    return 2126u * (uint64_t)linear[(c >> 16) & 0xFF] + 7152u * (uint64_t)linear[(c >> 8) & 0xFF] +
+           722u * (uint64_t)linear[c & 0xFF];
+}
+
+/* True if a and b (opaque) contrast at least tenths / 10 : 1. */
+static bool contrasts(uint32_t a, uint32_t b, uint32_t tenths)
+{
+    uint64_t la = luminance(a), lb = luminance(b);
+    uint64_t hi = la > lb ? la : lb, lo = la > lb ? lb : la;
+    uint64_t off = 65535u * 10000u / 20u;   /* WCAG's 0.05 */
+    return (hi + off) * 10u >= (lo + off) * tenths;
+}
+
+/* `c` over the opaque `under`. */
+static uint32_t over(uint32_t under, uint32_t c)
+{
+    uint32_t a = c >> 24;
+    return a == 0xFF ? c : gfx_mix(under, c | 0xFF000000u, a) | 0xFF000000u;
+}
+
+uint32_t kui__ink_on(const struct kui_ui *ui, uint32_t ink, uint32_t ground, uint32_t tenths)
+{
+    ground |= 0xFF000000u;
+    if ((ink >> 24) == 0 || contrasts(over(ground, ink), ground, tenths))
+        return ink;
+    uint32_t text = ui->theme.color[KUI_C_TEXT] | 0xFF000000u;
+    uint32_t dark = ui->theme.color[KUI_C_ON_ACCENT] | 0xFF000000u;
+    /* the one with the higher contrast ratio: (hi + 0.05) / (lo + 0.05)
+     * each, compared cross-multiplied (below 2^60: no overflow) */
+    uint64_t off = 65535u * 10000u / 20u;
+    uint64_t lg = luminance(ground) + off, lt = luminance(text) + off, ld = luminance(dark) + off;
+    uint64_t tn = lt > lg ? lt : lg, td = lt > lg ? lg : lt;
+    uint64_t dn = ld > lg ? ld : lg, dd = ld > lg ? lg : ld;
+    return tn * dd >= dn * td ? text : dark;
+}
+
+void kui__ground_pass(struct kui_ui *ui)
+{
+    if (++ui->ground_next == 0) {       /* wrapped: no old stamp may match */
+        for (uint32_t i = 0; i < ui->node_count; i++)
+            ui->nodes[i].ground_stamp = 0;
+        ui->ground_next = 1;
+    }
+    ui->ground_stamp = ui->ground_next;
+}
+
+void kui__ground_pass_end(struct kui_ui *ui)
+{
+    ui->ground_stamp = 0;
+}
+
+/* What node j's children are drawn on: its own face over its ancestors',
+ * as paint_node lays them; a control's parts draw its face, so a control
+ * adds none. Kept on the node during a pass (kui__ground_pass), so a
+ * frame costs one look per container, not one per text times its depth
+ * (review of TK9). `depth` bounds the walk. */
+static uint32_t ground_inside(const struct kui_ui *ui, int32_t j, int depth)
+{
+    uint32_t base = ui->theme.color[KUI_C_WINDOW] | 0xFF000000u;
+    if (j == KUI_NONE || j == 0 || depth > KUI_MAX_DEPTH + 1)
+        return base;                    /* the window */
+    struct kui_node *a = &ui->nodes[j];  /* (the nodes are not the ui's own
+                                           bytes: the cache is writable) */
+    if (ui->ground_stamp != 0 && a->ground_stamp == ui->ground_stamp)
+        return a->ground_in;
+    uint32_t face = 0;
+    if (a->kind == KUI_LAYER) {
+        face = ui->theme.color[a->p.variant == KUI_LAYER_DIALOG ? KUI_C_DIALOG : KUI_C_FLYOUT];
+    } else if (!kui__is_control(a->kind)) {
+        struct kui_visual av;
+        kui__visual(ui, j, &av);        /* forced too: a disabled face is gone */
+        face = av.visible ? av.background : 0;
+    }
+    uint32_t g = (face >> 24) == 0xFF ? face
+               : (face >> 24) == 0    ? ground_inside(ui, a->parent, depth + 1)
+                                      : over(ground_inside(ui, a->parent, depth + 1), face);
+    if (ui->ground_stamp != 0) {
+        a->ground_in = g;
+        a->ground_stamp = ui->ground_stamp;
+    }
+    return g;
+}
+
+/* What node i is drawn on: its ancestors' faces, from the nearest opaque
+ * one (or the window) in (not i's own face). */
+uint32_t kui__ground(const struct kui_ui *ui, int32_t i)
+{
+    return ground_inside(ui, ui->nodes[i].parent, 0);
+}
+
+/* The forced colours' last word on node i's look (see above). */
+static void force_look(const struct kui_ui *ui, int32_t i, struct kui_visual *v,
+                       uint32_t state, bool inked)
+{
+    const struct kui_node *n = &ui->nodes[i];
+    const struct kui_node *c = n->owner != KUI_NONE ? &ui->nodes[n->owner] : n;
+    if (content_colors(c))
+        return;
+    bool shape = n->kind == KUI_IMAGE && v->color != 0;
+    if (state & KUI_ST_DISABLED) {
+        if ((v->background >> 24) != 0 || (v->border >> 24) != 0)
+            v->border = ui->theme.color[KUI_C_DISABLED];
+        v->background = 0;
+        if (v->color != 0)
+            v->color = ui->theme.color[KUI_C_DISABLED];
+    } else if (v->forced_face && (v->border >> 24) == 0 && kui__takes_input(c->kind)) {
+        v->border = ui->theme.color[KUI_C_CARD_BORDER];
+    }
+    if ((inked || shape) && v->color != 0)
+        v->color = kui__ink_on(ui, v->color, over(kui__ground(ui, i), v->background),
+                               n->kind == KUI_TEXT || n->kind == KUI_EDITOR ? 70 : 30);
+}
+
+/* Set one property from a (valid) setter. `literal_ok`: a 0xAARRGGBB
+ * colour stands (not forced, or content colours). */
+static void apply(const struct kui_ui *ui, struct kui_visual *v, const struct kui_setter *s,
+                  uint32_t state, bool literal_ok)
 {
     uint32_t color = 0;
     switch (s->kind) {
@@ -210,7 +409,7 @@ static void apply(const struct kui_ui *ui, struct kui_visual *v, const struct ku
         color = gfx_with_alpha(ui->theme.color[s->value & 0xFFFFu], (s->value >> 16) & 0xFF);
         break;
     case KUI_V_ARGB:
-        color = s->value;
+        color = literal_ok ? s->value : forced_literal(ui, s->value, s->prop, state, v);
         break;
     case KUI_V_POINTS:
         v->radius = kui__px(ui, (int32_t)s->value);
@@ -242,7 +441,7 @@ static void apply(const struct kui_ui *ui, struct kui_visual *v, const struct ku
 /* Apply a list of setters in `state`, only to the properties in `mask`. */
 static void apply_all(const struct kui_ui *ui, struct kui_visual *v,
                       const struct kui_setter *list, uint32_t count, uint32_t state,
-                      uint32_t mask)
+                      uint32_t mask, bool literal_ok)
 {
     for (uint32_t k = 0; k < count; k++) {
         const struct kui_setter *s = &list[k];
@@ -254,20 +453,30 @@ static void apply_all(const struct kui_ui *ui, struct kui_visual *v,
         } else if (!applies(s, state)) {
             continue;
         }
-        apply(ui, v, s);
+        apply(ui, v, s, state, literal_ok);
     }
+}
+
+/* A property's colour as given: a token's, or the literal (forced). */
+static uint32_t prop_color(const struct kui_ui *ui, struct kui_color c, uint32_t fallback,
+                           uint8_t prop, uint32_t state, bool literal_ok, struct kui_visual *v)
+{
+    if (c.kind == 2 && !literal_ok)
+        return forced_literal(ui, c.value, prop, state, v);
+    return kui__color(ui, c, fallback);
 }
 
 /* The program's style of node n (props, classes, setters) onto v. */
 static void program_style(const struct kui_ui *ui, const struct kui_node *n,
                           struct kui_visual *v, uint32_t state, uint32_t mask)
 {
+    bool ok = !kui__forced(ui) || content_colors(n);
     if ((mask & KUI_PROP_BIT(KUI_PR_BACKGROUND)) && n->p.background.kind != 0)
-        v->background = kui__color(ui, n->p.background, 0);
+        v->background = prop_color(ui, n->p.background, 0, KUI_PR_BACKGROUND, state, ok, v);
     if ((mask & KUI_PROP_BIT(KUI_PR_BORDER)) && n->p.border.kind != 0)
-        v->border = kui__color(ui, n->p.border, 0);
+        v->border = prop_color(ui, n->p.border, 0, KUI_PR_BORDER, state, ok, v);
     if ((mask & KUI_PROP_BIT(KUI_PR_COLOR)) && n->p.color.kind != 0)
-        v->color = kui__color(ui, n->p.color, v->color);
+        v->color = prop_color(ui, n->p.color, v->color, KUI_PR_COLOR, state, ok, v);
     if ((mask & KUI_PROP_BIT(KUI_PR_RADIUS)) && n->p.radius != 0)
         v->radius = kui__px(ui, n->p.radius);
     if ((mask & KUI_PROP_BIT(KUI_PR_FONT)) && n->p.font != 0)
@@ -276,9 +485,9 @@ static void program_style(const struct kui_ui *ui, const struct kui_node *n,
         v->font_size = n->p.font_size;
     for (uint32_t c = 0; c < n->class_count; c++) {
         const struct kui_class *k = &ui->classes[n->classes[c]];
-        apply_all(ui, v, k->setters, k->count, state, mask);
+        apply_all(ui, v, k->setters, k->count, state, mask, ok);
     }
-    apply_all(ui, v, ui->setters + n->setters, n->setter_count, state, mask);
+    apply_all(ui, v, ui->setters + n->setters, n->setter_count, state, mask, ok);
 }
 
 /* The decided looks of list items (kui__visual), as setters. */
@@ -301,26 +510,53 @@ static const struct kui_setter tile_look[] = {
 #define GRID_ROW_LOOK (sizeof grid_row_look / sizeof grid_row_look[0])
 #define TILE_LOOK     (sizeof tile_look / sizeof tile_look[0])
 
-void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
+/* A status badge's sign grows with the badge (owner, 23 December 2026;
+ * K577): half the badge's height in points, never smaller than the font
+ * the template gives it (the subtitle's 16 at the default 20 points, so
+ * a small badge looks as before; look_badge drew 20 at 40). A size the
+ * program set itself is kept. Before layout the rectangle is empty and
+ * the template's font stands; the size never changes the layout (the
+ * sign fills a fixed badge), so no second pass is needed. */
+static void badge_sign(const struct kui_ui *ui, const struct kui_node *n, struct kui_visual *v)
+{
+    const struct kui_node *owner = &ui->nodes[n->owner];
+    if (n->kind != KUI_TEXT || owner->kind != KUI_BADGE || owner->p.variant == KUI_BADGE_COUNT ||
+        v->font_size != 0 || n->r.h <= 0 || ui->scale == 0)
+        return;
+    enum kui_font_token t = v->font != 0 && v->font <= KUI_FONT_COUNT
+                          ? (enum kui_font_token)(v->font - 1) : KUI_F_BODY;
+    uint32_t given = ui->theme.font[t].size;
+    uint32_t half = (uint32_t)(((uint64_t)n->r.h * 100 / ui->scale) / 2);
+    if (half > given)
+        v->font_size = (uint16_t)(half > 0xFFFF ? 0xFFFF : half);
+}
+
+/* Node i's look before the forced colours' last word (kui__visual). */
+static void visual_face(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
 {
     const struct kui_node *n = &ui->nodes[i];
     uint32_t state = kui__state(ui, i);
     bool inked = n->kind == KUI_TEXT || n->kind == KUI_MARK || n->kind == KUI_EDITOR;
+    bool forced = kui__forced(ui);
     v->visible = true;
     v->font = 0;
     v->font_size = n->p.font_size;
+    v->forced_face = false;
     if (n->part != NULL) {
         /* the part's own description; the control's style only where bound */
-        v->background = kui__color(ui, n->p.background, 0);
-        v->border = kui__color(ui, n->p.border, 0);
-        v->color = kui__color(ui, n->p.color, inked ? ui->theme.color[KUI_C_TEXT] : 0);
+        bool ok = !forced || content_colors(&ui->nodes[n->owner]);
+        v->background = prop_color(ui, n->p.background, 0, KUI_PR_BACKGROUND, state, ok, v);
+        v->border = prop_color(ui, n->p.border, 0, KUI_PR_BORDER, state, ok, v);
+        v->color = prop_color(ui, n->p.color, inked ? ui->theme.color[KUI_C_TEXT] : 0,
+                              KUI_PR_COLOR, state, ok, v);
         v->radius = kui__px(ui, n->p.radius);
         v->font = n->p.font;
         if (inked && (state & KUI_ST_DISABLED))
             v->color = ui->theme.color[KUI_C_DISABLED];
-        apply_all(ui, v, n->part->setters, n->part->setter_count, state, ~0u);
+        apply_all(ui, v, n->part->setters, n->part->setter_count, state, ~0u, ok);
         if (ui->nodes[n->owner].kind != KUI_PASSWORD)   /* the system's: unstyled */
             program_style(ui, &ui->nodes[n->owner], v, state, n->part->bind);
+        badge_sign(ui, n, v);
         /* a shape (a coloured image part: a tool button's icon) is dimmed
          * when disabled whatever colour the program gave it */
         if (n->kind == KUI_IMAGE && v->color != 0 && (state & KUI_ST_DISABLED))
@@ -339,11 +575,30 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
                                       : list == KUI_LIST_GRID ? grid_row_look : row_look;
         uint32_t count = list == KUI_LIST_TILES ? TILE_LOOK : list == KUI_LIST_GRID
                        ? GRID_ROW_LOOK : ROW_LOOK;
-        apply_all(ui, v, look, count, state, ~0u);
+        apply_all(ui, v, look, count, state, ~0u, true);
     }
     program_style(ui, n, v, state, ~0u);
     if (inked && (state & KUI_ST_DISABLED))
         v->color = ui->theme.color[KUI_C_DISABLED];
+}
+
+/* Only its font, size and radius are read (kui__font, in every layout):
+ * the forced colours change colours only, so their ground walk is not
+ * paid for there (review of TK9: a frame cost 40-57% more under high
+ * contrast, kui_bench --contrast). */
+void kui__visual_shape(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
+{
+    visual_face(ui, i, v);
+}
+
+void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
+{
+    visual_face(ui, i, v);
+    if (kui__forced(ui)) {
+        const struct kui_node *n = &ui->nodes[i];
+        force_look(ui, i, v, kui__state(ui, i),
+                   n->kind == KUI_TEXT || n->kind == KUI_MARK || n->kind == KUI_EDITOR);
+    }
 }
 
 /* --------------------------------------------------- an element's style -- */
@@ -600,6 +855,23 @@ void kui__style_free(struct kui_ui *ui)
     for (uint32_t t = 0; t < ui->template_count; t++)
         free(ui->templates[t]);
     free(ui->setters);
+}
+
+/* Give up the classes and templates added after the first `classes` and
+ * `templates` (K523: a layout file's install that failed half-way). Only
+ * for additions nothing has used yet - no frame in between. */
+void kui__style_truncate(struct kui_ui *ui, uint32_t classes, uint32_t templates)
+{
+    while (ui->class_count > classes) {
+        ui->class_count--;
+        free(ui->classes[ui->class_count].setters);
+        ui->classes[ui->class_count].setters = NULL;
+    }
+    while (ui->template_count > templates) {
+        ui->template_count--;
+        free(ui->templates[ui->template_count]);
+        ui->templates[ui->template_count] = NULL;
+    }
 }
 
 /* The problem with a template, or NULL (internal.h: the tests and the

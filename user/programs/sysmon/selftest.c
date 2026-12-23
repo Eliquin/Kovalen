@@ -1582,6 +1582,122 @@ static void test_power_kit(void)
     CHECK(!row_has(rows, n, "Other accounts", "W"), "no other accounts: no row");
 }
 
+/* ------------------------------------------------------------ window -- */
+
+/* The window, headless on scene.c's machine: what a person or an agent
+ * does reaches the app through kui (named elements, kui_act), and the
+ * new features answer (the sensor filter, the device search, Ctrl+C,
+ * the rate, the rail). */
+static uint64_t win_now = 2000;
+
+static void win_step(kui_app *a)
+{
+    struct kui_event none = { .size = sizeof none };
+    win_now += 100;
+    kui_app_tick(a, win_now);
+    kui_app_event(a, &none);
+    kui_app_frame(a, 1060, 700);
+}
+
+static int win_act(kui_app *a, kui_id id, int what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    win_step(a);
+    return r;
+}
+
+static void test_window(void)
+{
+    CHECK(text_contains("Intel NVMe controller", "nvme"), "text_contains ignores case");
+    CHECK(text_contains("abc", ""), "the empty search matches everything");
+    CHECK(!text_contains("abc", "abcd"), "a longer needle does not match");
+    CHECK(!text_contains("", "a"), "nothing matches in an empty text");
+
+    kui_app *a = NULL;
+    int r = scene_open(PAGE_SUMMARY, &a);
+    CHECK(r == 0, "the window opens headless (%d)", r);
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    static const char *const rail[] = { "sm", "body", "rail", "side", "pages", "items" };
+    static const char *const top[] = { "sm", "top", "rates" };
+    struct gfx_rect box;
+
+    /* The rail: an agent opens a page by name, as a person would. */
+    kui_id sensors = kui_child_id(view_id(rail, 6), kui_key_n("page", PAGE_SENSORS));
+    CHECK(kui_rect_of(ui, sensors, &box), "the rail's Sensors item is laid out");
+    CHECK(win_act(a, sensors, KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0, "an agent may open a page");
+    CHECK(app.page == PAGE_SENSORS, "the Sensors page is open (%d)", app.page);
+
+    /* The refresh rate. */
+    kui_id rate0 = kui_child_id(view_id(top, 3), kui_key_n("rate", 0));
+    CHECK(win_act(a, rate0, KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0, "the 250 ms segment");
+    CHECK(app.rate == 0, "the rate is 250 ms (%u)", app.rate);
+
+    /* A group's chevron folds it, and opens it again (its message names
+     * the group; the toolkit's value is the new state). */
+    static const char *const tree[] = { "sm", "body", "content", "page", "sensors", "rows" };
+    kui_id chevron = kui_child_id(kui_child_id(kui_child_id(view_id(tree, 6),
+                                                            kui_key_n("group", 0)),
+                                               kui_key("in")),
+                                  kui_key("fold"));
+    CHECK(kui_rect_of(ui, chevron, &box), "the first group's chevron is laid out");
+    win_act(a, chevron, KUI_ACT_PRESS, KUI_SOURCE_PERSON);
+    CHECK((app.collapsed & 1u) != 0, "the chevron folds the group (%x)", app.collapsed);
+    win_act(a, chevron, KUI_ACT_PRESS, KUI_SOURCE_PERSON);
+    CHECK((app.collapsed & 1u) == 0, "and opens it again (%x)", app.collapsed);
+
+    /* The amber band's spin box sends its new value (kui keeps it in
+     * .min-.max; the page checks again: the message could be anyone's).
+     * kui_act_value takes no spin box yet (PLAN.md K566), so the message
+     * is given as the spin box would send it. */
+    struct kui_msg spin = { .size = sizeof spin, .msg = MSG_MARGIN, .value = 25 };
+    CHECK(sensors_update(&spin), "the spin box's message is the page's");
+    CHECK(app.margin == 25, "the amber band is 25 %% (%u)", app.margin);
+    spin.value = 500;
+    sensors_update(&spin);
+    CHECK(app.margin == 25, "500 %% is refused (%u)", app.margin);
+    spin.value = 0;
+    sensors_update(&spin);
+    CHECK(app.margin == 25, "0 %% is refused (%u)", app.margin);
+
+    /* The sensor filter (Ctrl+F's field): only matching sensors. */
+    CHECK(kui_act_text(ui, sensors_filter_id(), "core 2", 6, KUI_SOURCE_PERSON, 0) == 0,
+          "text into the sensor filter");
+    win_step(a);
+    CHECK(strcmp(app.sensor_filter, "core 2") == 0, "the filter is '%s'", app.sensor_filter);
+    /* Ctrl+C with a sensor selected copies it (the scene's clipboard
+     * is a message only). */
+    strlcpy(app.sensor_selected, "cpu.core2.temp", sizeof app.sensor_selected);
+    app.message[0] = '\0';
+    sensors_copy();
+    CHECK(strncmp(app.message, "Copied", 6) == 0, "Ctrl+C on a sensor: '%s'", app.message);
+
+    /* The Devices page: the search, and the selected device's copy. */
+    app_set_page(PAGE_DEVICES);
+    win_step(a);
+    win_step(a);
+    CHECK(kui_focused(ui) == devices_search_id(), "the device search has the keyboard");
+    CHECK(kui_act_text(ui, devices_search_id(), "nvme", 4, KUI_SOURCE_AGENT, 7) == 0,
+          "an agent searches the devices");
+    win_step(a);
+    CHECK(strcmp(app.search, "nvme") == 0, "the search is '%s'", app.search);
+    CHECK(app.device_selected == 0, "the first match is selected (%d)", app.device_selected);
+    app.message[0] = '\0';
+    devices_copy();
+    CHECK(strncmp(app.message, "Copied", 6) == 0, "Ctrl+C on a device: '%s'", app.message);
+
+    /* Next page with Ctrl+Tab's message, and a page without a search. */
+    app_set_page(PAGE_DIAGNOSTICS);
+    win_step(a);
+    app.message[0] = '\0';
+    diagnostics_copy();
+    CHECK(strncmp(app.message, "Copied the diagnostics", 22) == 0, "Ctrl+C on Diagnostics: '%s'",
+          app.message);
+    scene_close(a);
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1593,6 +1709,7 @@ int selftest_run(void)
         { "boot stages", test_boot_stages },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
         { "firmware", test_firmware }, { "power kit", test_power_kit },
+        { "window", test_window },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

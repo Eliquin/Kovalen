@@ -470,6 +470,9 @@ static int write_marker(bool never)
 
 int keepfiles_choose(uint32_t choice, const struct cred *who)
 {
+    if (who->agent != 0)            /* the person's (docs/AGENTS.md); the
+                                     * agent gate shuts SYS_DISK too */
+        return -EACCES;
     if (!cred_is_root(who))
         return -EPERM;
     switch (choice) {
@@ -777,8 +780,28 @@ static int launch(uint64_t sectors, bool use_existing, const char *device, char 
     return 0;
 }
 
+/*
+ * account_check_password's answer as the caller hears it: -EACCES for a
+ * wrong password (and -ENOKEY, which answers a right password whose
+ * account has no key - for root here, no different to the window),
+ * -EAGAIN while root must wait after wrong ones, so the window can say
+ * "wait" instead of "wrong password" (security review, 23 December 2026:
+ * every error read as a wrong password), and -EIO when the account
+ * service couldn't answer (-EHOSTDOWN, -ETIMEDOUT, anything else).
+ */
+int keepfiles_password_answer(int checked)
+{
+    if (checked == 0)
+        return 0;
+    if (checked == -EACCES || checked == -ENOKEY)
+        return -EACCES;
+    if (checked == -EAGAIN)
+        return -EAGAIN;
+    return -EIO;
+}
+
 /* Root's password from a request field of `size` bytes, checked.
- * 0, or -EACCES (wiped). */
+ * 0, or keepfiles_password_answer's error (the copy wiped). */
 static int root_password(const char *field, size_t size, char *out)
 {
     size_t length = strnlen(field, size);
@@ -786,15 +809,16 @@ static int root_password(const char *field, size_t size, char *out)
         return -EACCES;
     memcpy(out, field, length);
     out[length] = '\0';
-    if (account_check_password("root", out, NULL) != 0) {
+    int err = keepfiles_password_answer(account_check_password("root", out, NULL));
+    if (err != 0)
         secure_zero(out, ACCOUNT_PASSWORD_MAX + 1);
-        return -EACCES;
-    }
-    return 0;
+    return err;
 }
 
 int keepfiles_start(const struct disk_keep_request *req, const struct cred *who)
 {
+    if (who->agent != 0)            /* as keepfiles_choose */
+        return -EACCES;
     if (!cred_is_root(who))
         return -EPERM;
     /* reserved: 0 (APPS-SDK.md, "Reserved fields"; G4b: not looked at). */
@@ -879,6 +903,8 @@ int keepfiles_setup_partition(const struct disk_homes_request *req, const struct
 
 int keepfiles_status(struct disk_keep_status *out, const struct cred *who)
 {
+    if (who->agent != 0)            /* it hands out the recovery key */
+        return -EACCES;
     if (!cred_is_root(who))
         return -EPERM;
     mutex_lock(&lock);

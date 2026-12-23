@@ -1,24 +1,11 @@
 /*
- * widgets.c - the Settings app's look: fonts, cards, controls, icons.
+ * widgets.c - what Settings draws itself: the fonts its pictures use and
+ * the category icons, avatars, check badges and status dots.
  *
- * Everything follows the desktop's Pantheon layout (desktop/panel.c,
- * launcher.c, ui.c's draw_flyout and draw_flat_hover): flat dark
- * surfaces, 1-pixel borders that are barely there, rounded corners, a
- * faint white "pill" under the pointer and one accent colour, the
- * Kovalen blue, for what is selected or switched on. No gradients, no
- * glass. All of it is drawn from shapes - no picture files - so nothing
- * can fail to load and everything is sharp at any size.
- *
- * The palette, cards, buttons, switches and sliders are drawn by the
- * shared library look/look.h, which the other apps (Notepad, Calculator,
- * Task Manager) use too: Settings was its model, so they all match.
- * What is only Settings' own - the control list, segmented controls,
- * text fields with secret dots, the icons - stays here.
- *
- * Each control function both DRAWS the control and ADDS it to the
- * control list (settingsapp.h explains why): drawing and hit-testing can
- * never disagree about where a control is. Headings and rows leave an
- * ANCHOR the same way, so the search can jump to them.
+ * The controls themselves are Kovalen UI's (kui, TK7: parts.c lays the
+ * pages out with them); what stays here are pictures kui shows as images
+ * or custom elements. All of it is drawn from shapes - no picture files -
+ * so nothing can fail to load and everything is sharp at any size.
  *
  * Icon designs are given on a 20-unit grid and scaled to the size asked
  * for; x.5 coordinates are pixel centres, which keeps thin lines crisp.
@@ -26,10 +13,6 @@
 #include "settingsapp.h"
 
 struct fonts fonts;
-struct control_state controls = {
-    .hover_id = -1, .press_id = -1, .focus_id = -1,
-};
-struct anchor_state anchors;
 
 void fonts_init(void)
 {
@@ -42,362 +25,6 @@ void fonts_init(void)
     fonts.light = gfx_font_get(GFX_FONT_SANS, 28);
 }
 
-/* ------------------------------------------------------- the controls -- */
-
-void control_add(struct gfx_rect r, int id, int value, enum control_kind kind, bool enabled)
-{
-    if (controls.count >= MAX_CONTROLS)
-        return;
-    struct gfx_rect visible = gfx_rect_intersect(r, controls.clip);
-    if (gfx_rect_empty(visible))
-        visible = gfx_rect_make(r.x, r.y, 0, 0);    /* listed for Tab, not clickable */
-    struct control *c = &controls.list[controls.count++];
-    c->rect = visible;
-    c->full = r;
-    c->id = id;
-    c->value = value;
-    c->kind = (uint8_t)kind;
-    c->enabled = enabled;
-    c->field = NULL;
-}
-
-void anchor_add(const char *name, struct gfx_rect r)
-{
-    if (anchors.count >= MAX_ANCHORS || name == NULL || name[0] == '\0')
-        return;
-    strlcpy(anchors.list[anchors.count].name, name, sizeof anchors.list[0].name);
-    anchors.list[anchors.count].rect = r;
-    anchors.count++;
-}
-
-/* The LAST one of that name: a page may name a whole card after its
- * heading (anchor_add after draw_heading), and the card is the better
- * place to land - its controls get the focus. */
-const struct anchor *anchor_find(const char *name)
-{
-    for (int i = anchors.count - 1; i >= 0; i--)
-        if (text_equal(anchors.list[i].name, name))
-            return &anchors.list[i];
-    return NULL;
-}
-
-bool control_hovered(int id, int value)
-{
-    return controls.hover_id == id && controls.hover_value == value;
-}
-
-bool control_pressed(int id, int value)
-{
-    return controls.press_id == id && controls.press_value == value &&
-           control_hovered(id, value);
-}
-
-bool control_focused(int id, int value)
-{
-    return controls.focus_id == id && controls.focus_value == value;
-}
-
-void control_focus(int id, int value)
-{
-    controls.focus_id = id;
-    controls.focus_value = value;
-}
-
-void draw_focus_ring(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
-{
-    look_focus_ring(s, r, radius);
-}
-
-/* The keyboard focus is shown for buttons and choices only after Tab
- * was used; a text field shows its focus always (it has a caret). */
-static bool show_focus(int id, int value)
-{
-    return controls.focus_visible && control_focused(id, value);
-}
-
-/* --------------------------------------------------- cards and text -- */
-
-void draw_card(struct gfx_surface *s, struct gfx_rect r)
-{
-    look_card(s, r);
-}
-
-void draw_separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
-{
-    look_separator(s, x, y, w);
-}
-
-int32_t draw_heading(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text)
-{
-    gfx_draw_text_fit(s, fonts.bold, x + 2, y, text, w - 4, COLOR_TEXT_2);
-    anchor_add(text, gfx_rect_make(x - 6, y - 4, w + 12, fonts.bold->line_height + 8));
-    return y + fonts.bold->line_height + 8;
-}
-
-int32_t draw_note(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, const char *text)
-{
-    int32_t h = gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + 2, y, w - 4, 400), text,
-                                      GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    return y + h;
-}
-
-void draw_row(struct gfx_surface *s, struct gfx_rect r, const char *label, const char *detail,
-              const char *value)
-{
-    anchor_add(label, r);
-    int32_t value_w = 0;
-    if (value != NULL) {
-        value_w = gfx_text_width(fonts.normal, value);
-        int32_t max = r.w * 3 / 5;
-        if (value_w > max)
-            value_w = max;
-    }
-    int32_t label_w = r.w - 32 - (value_w > 0 ? value_w + 16 : 0);
-    if (detail != NULL) {
-        int32_t top = r.y + (r.h - fonts.normal->line_height - fonts.small->line_height) / 2;
-        gfx_draw_text_fit(s, fonts.normal, r.x + 14, top, label, label_w, COLOR_TEXT);
-        gfx_draw_text_fit(s, fonts.small, r.x + 14, top + fonts.normal->line_height, detail,
-                          label_w, COLOR_TEXT_3);
-    } else {
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + 14, r.y, label_w, r.h), label,
-                         GFX_ALIGN_LEFT, COLOR_TEXT);
-    }
-    if (value != NULL)
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(r.x + r.w - 14 - value_w, r.y, value_w,
-                                                        r.h),
-                         value, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-}
-
-int32_t draw_table(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                   const char *const *labels, const char *const *values, int count)
-{
-    draw_card(s, gfx_rect_make(x, y, w, count * ROW_H));
-    for (int i = 0; i < count; i++) {
-        if (i > 0)
-            draw_separator(s, x + CARD_PAD, y + i * ROW_H, w - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y + i * ROW_H, w, ROW_H), labels[i], NULL, values[i]);
-    }
-    return y + count * ROW_H + GAP_AFTER_CARD;
-}
-
-int32_t draw_hero(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, enum icon_kind icon,
-                  const char *title, const char *line, uint32_t dot)
-{
-    struct gfx_rect card = gfx_rect_make(x, y, w, 88);
-    draw_card(s, card);
-    draw_category_icon(s, x + 20, y + 18, 52, icon);
-    int32_t tx = x + 92, tw = w - 92 - CARD_PAD;
-    gfx_draw_text_fit(s, fonts.title, tx, y + 18, title, tw, COLOR_TEXT);
-    anchor_add(title, card);
-    int32_t ly = y + 18 + fonts.title->line_height + 6;
-    if (dot != 0) {
-        draw_status_dot(s, (float)tx + 4.0f, (float)ly + (float)fonts.normal->line_height / 2.0f,
-                        dot);
-        tx += 14;
-        tw -= 14;
-    }
-    gfx_draw_text_fit(s, fonts.normal, tx, ly, line, tw, COLOR_TEXT_2);
-    return y + card.h + GAP_AFTER_CARD;
-}
-
-void draw_spinner(struct gfx_surface *s, float cx, float cy, float r)
-{
-    /* Eight dots on a circle; which one is brightest follows the clock,
-     * so each frame drawn shows it a step further round. */
-    static const float dir[8][2] = {
-        { 0.0f, -1.0f }, { 0.7071f, -0.7071f }, { 1.0f, 0.0f }, { 0.7071f, 0.7071f },
-        { 0.0f, 1.0f }, { -0.7071f, 0.7071f }, { -1.0f, 0.0f }, { -0.7071f, -0.7071f },
-    };
-    int lead = (int)(uptime_ms() / 90 % 8);
-    float dot = r / 4.0f < 1.2f ? 1.2f : r / 4.0f;
-    for (int i = 0; i < 8; i++) {
-        int behind = (lead - i + 8) % 8;            /* 0 = the bright one */
-        uint32_t alpha = 0xF0 - (uint32_t)behind * 0x1A;
-        gfx_fill_circle(s, cx + dir[i][0] * (r - dot), cy + dir[i][1] * (r - dot), dot,
-                        gfx_rgba(0xFF, 0xFF, 0xFF, alpha));
-    }
-}
-
-void draw_status_dot(struct gfx_surface *s, float cx, float cy, uint32_t color)
-{
-    gfx_fill_circle(s, cx, cy, 4.0f, color);
-}
-
-/* ----------------------------------------------------------- controls -- */
-
-/* The state flags of the shared look (look/look.h) for control (id, value). */
-static unsigned look_flags(int id, int value, bool enabled)
-{
-    if (!enabled)
-        return LOOK_OFF;
-    return (control_hovered(id, value) ? LOOK_HOT : 0) |
-           (control_pressed(id, value) ? LOOK_DOWN : 0) |
-           (show_focus(id, value) ? LOOK_FOCUS : 0);
-}
-
-void ui_switch(struct gfx_surface *s, int32_t right, int32_t cy, int id, bool on, bool enabled)
-{
-    struct gfx_rect r = look_switch(s, right, cy, on, look_flags(id, 0, enabled));
-    control_add(r, id, 0, CONTROL_SWITCH, enabled);
-}
-
-void ui_slider(struct gfx_surface *s, struct gfx_rect r, int id, uint32_t permille,
-               bool enabled)
-{
-    unsigned flags = look_flags(id, 0, enabled);
-    if (enabled && controls.press_id == id)
-        flags |= LOOK_DOWN;             /* held, even off the knob */
-    look_slider(s, r, permille, flags);
-    control_add(r, id, 0, CONTROL_SLIDER, enabled);
-}
-
-int32_t segmented_width(const char *const *labels, int count)
-{
-    int32_t total = 4;
-    for (int i = 0; i < count && i < 8; i++)
-        total += gfx_text_width(fonts.normal, labels[i]) + 28;
-    return total;
-}
-
-struct gfx_rect ui_segmented(struct gfx_surface *s, int32_t right, int32_t cy, int id,
-                             const char *const *labels, int count, int selected, bool enabled)
-{
-    int32_t widths[8];
-    int32_t total = 4;
-    for (int i = 0; i < count && i < 8; i++) {
-        widths[i] = gfx_text_width(fonts.normal, labels[i]) + 28;
-        total += widths[i];
-    }
-    struct gfx_rect r = gfx_rect_make(right - total, cy - 15, total, 30);
-    gfx_fill_round_rect(s, r, 8, gfx_rgba(0, 0, 0, 0x38));
-    gfx_draw_round_rect(s, r, 8, 1, COLOR_FIELD_BORDER);
-    int32_t x = r.x + 2;
-    for (int i = 0; i < count && i < 8; i++) {
-        struct gfx_rect seg = gfx_rect_make(x, r.y + 2, widths[i], r.h - 4);
-        uint32_t text = enabled ? COLOR_TEXT : COLOR_DISABLED;
-        if (i == selected) {
-            gfx_fill_round_rect(s, seg, 6, enabled ? COLOR_ACCENT : gfx_rgba(0x80, 0x80, 0x80, 0x50));
-        } else if (enabled && control_hovered(id, i)) {
-            gfx_fill_round_rect(s, seg, 6, control_pressed(id, i) ? COLOR_PRESSED : COLOR_HOVER);
-        } else if (i > 0 && i - 1 != selected) {
-            /* A hairline between two unselected segments. */
-            gfx_draw_vline(s, seg.x, seg.y + 6, seg.h - 12, COLOR_SEPARATOR);
-        }
-        if (i != selected && !enabled)
-            text = COLOR_DISABLED;
-        else if (i != selected)
-            text = COLOR_TEXT_2;
-        gfx_draw_text_in(s, i == selected ? fonts.bold : fonts.normal, seg, labels[i],
-                         GFX_ALIGN_CENTER, text);
-        if (show_focus(id, i))
-            draw_focus_ring(s, seg, 6);
-        control_add(seg, id, i, CONTROL_CHOICE, enabled);
-        x += widths[i];
-    }
-    return r;
-}
-
-int32_t button_width(const char *label)
-{
-    return gfx_text_width(fonts.normal, label) + 32;
-}
-
-void ui_button(struct gfx_surface *s, struct gfx_rect r, int id, int value, const char *label,
-               enum button_style style, bool enabled)
-{
-    static const enum look_button_style styles[] = {
-        [BUTTON_NORMAL] = LOOK_BUTTON_NORMAL, [BUTTON_PRIMARY] = LOOK_BUTTON_PRIMARY,
-        [BUTTON_DANGER] = LOOK_BUTTON_DANGER,
-    };
-    look_button(s, r, label, styles[style], look_flags(id, value, enabled));
-    control_add(r, id, value, CONTROL_BUTTON, enabled);
-}
-
-void ui_field(struct gfx_surface *s, struct gfx_rect r, int id, struct look_edit *f,
-              const char *placeholder, bool enabled)
-{
-    bool focused = enabled && control_focused(id, 0);
-    unsigned flags = focused ? LOOK_FOCUS : control_hovered(id, 0) && enabled ? LOOK_HOT : 0;
-    look_edit_draw(s, r, f, placeholder, flags);
-    int n = controls.count;
-    control_add(r, id, 0, CONTROL_FIELD, enabled);
-    if (controls.count > n)
-        controls.list[n].field = f;
-}
-
-bool field_key(struct look_edit *f, const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return false;
-    f->flags |= LOOK_EDIT_ASCII;
-    bool changed = look_edit_key(f, e);
-    bool ctrl = e->modifiers & MOD_CTRL;
-    switch (e->key) {
-    case KEY_BACKSPACE: case KEY_DELETE: case KEY_LEFT: case KEY_RIGHT: case KEY_HOME:
-    case KEY_END:
-        return true;
-    case KEY_A: case KEY_C: case KEY_X: case KEY_V:
-        if (ctrl)
-            return true;
-        break;
-    default:
-        break;
-    }
-    /* A character: typed, or refused (not ASCII, or the field is full). */
-    return changed || (e->codepoint >= 0x20 && e->codepoint != 0x7F && !ctrl &&
-                       !(e->modifiers & MOD_LEFT_ALT));
-}
-
-void field_clear(struct look_edit *f)
-{
-    volatile char *v = f->text;
-    for (size_t i = 0; i < f->size; i++)
-        v[i] = 0;
-    f->length = f->cursor = f->anchor = 0;
-}
-
-void field_set(struct look_edit *f, const char *text)
-{
-    look_edit_set(f, text);
-}
-
-void field_secret(struct look_edit *f, bool secret)
-{
-    f->flags = secret ? f->flags | LOOK_EDIT_SECRET : f->flags & ~LOOK_EDIT_SECRET;
-}
-
-void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille)
-{
-    if (permille > 1000)
-        permille = 1000;
-    int32_t radius = r.h / 2;
-    gfx_fill_round_rect(s, r, radius, gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
-    uint32_t color = permille >= 900 ? COLOR_DANGER : permille >= 750 ? COLOR_WARNING
-                                                                     : COLOR_ACCENT;
-    int32_t w = (int32_t)((int64_t)r.w * permille / 1000);
-    if (w > 0 && w < r.h)
-        w = r.h;                        /* a sliver still shows as a dot */
-    if (w > 0)
-        gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y, w, r.h), radius, color);
-}
-
-struct gfx_rect draw_sheet_box(struct gfx_surface *s, struct gfx_rect panel, int32_t w,
-                               int32_t h, const char *title)
-{
-    gfx_fill_rect(s, panel, gfx_rgba(0, 0, 0, 0x90));
-    if (w > panel.w - 24)
-        w = panel.w - 24;
-    struct gfx_rect box = gfx_rect_make(panel.x + (panel.w - w) / 2,
-                                        panel.y + (panel.h - h) / 3, w, h);
-    if (box.y < panel.y + 12)
-        box.y = panel.y + 12;
-    gfx_draw_shadow(s, box, 12, 18, gfx_rgba(0, 0, 0, 0x90));
-    gfx_fill_round_rect(s, box, 12, gfx_rgb(0x30, 0x30, 0x30));
-    gfx_draw_round_rect(s, box, 12, 1, gfx_rgba(0x60, 0x60, 0x60, 0xA0));
-    gfx_draw_text(s, fonts.medium, box.x + 22, box.y + 18, title, COLOR_TEXT);
-    return box;
-}
-
 /* -------------------------------------------------------------- icons -- */
 
 #define U(v)  ((float)(v) * (float)size / 20.0f)
@@ -405,23 +32,6 @@ struct gfx_rect draw_sheet_box(struct gfx_surface *s, struct gfx_rect panel, int
 #define PY(v) ((float)y + U(v))
 #define LINE(x0, y0, x1, y1, w) \
     gfx_draw_line_smooth(s, PX(x0), PY(y0), PX(x1), PY(y1), U(w), white)
-
-void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color)
-{
-    gfx_draw_circle(s, cx, cy, 5.0f, 1.5f, color);
-    gfx_draw_line_smooth(s, cx + 3.8f, cy + 3.8f, cx + 7.2f, cy + 7.2f, 1.7f, color);
-}
-
-void draw_check_badge(struct gfx_surface *s, float cx, float cy, float r)
-{
-    gfx_fill_circle(s, cx, cy, r, COLOR_ACCENT);
-    gfx_draw_circle(s, cx, cy, r, 1.5f, gfx_rgb(0xFF, 0xFF, 0xFF));
-    float k = r / 9.0f;
-    gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 0.2f * k, cx - 1.2f * k, cy + 3.0f * k, 1.8f * k,
-                         gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_draw_line_smooth(s, cx - 1.2f * k, cy + 3.0f * k, cx + 4.2f * k, cy - 3.2f * k, 1.8f * k,
-                         gfx_rgb(0xFF, 0xFF, 0xFF));
-}
 
 void draw_avatar(struct gfx_surface *s, float cx, float cy, float r, const char *name,
                  bool highlighted)
@@ -460,7 +70,12 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_WIFI]       = 0xFF1F7AE0, [ICON_POWER]     = 0xFF3FA34D,
         [ICON_APPS]       = 0xFF3B6FD8, [ICON_ACCESSIBILITY] = 0xFF2B7FB8,
         [ICON_REGION]     = 0xFF2F9E8F, [ICON_AGENTS]    = 0xFF7C5CC8,
+        [ICON_ETHERNET]   = 0xFF2A7BB8, [ICON_DEVICES]   = 0xFF5E6AD2,
+        [ICON_STARTUP]    = 0xFFD98A2B, [ICON_SOFTWARE]  = 0xFF3A8F7C,
+        [ICON_HARDWARE]   = 0xFF5A6B78, [ICON_FIREWALL]  = 0xFFC2502E,
     };
+    if ((unsigned)kind >= ICON_COUNT)
+        return;
     const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
     gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4, tiles[kind]);
     switch (kind) {
@@ -648,6 +263,74 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         /* Two linked rings: a person and an agent, bonded. */
         gfx_draw_circle(s, PX(7.8), PY(10), U(3.6), U(1.4), white);
         gfx_draw_circle(s, PX(12.2), PY(10), U(3.6), U(1.4), white);
+        break;
+    case ICON_ETHERNET:
+        /* A network socket: the body, its latch and the pins. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(4), (int32_t)PY(5.5), (int32_t)U(12),
+                                             (int32_t)U(9.5)),
+                            (int32_t)U(1.2), (int32_t)(U(1.3) + 0.5f), white);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)PX(8), (int32_t)PY(13), (int32_t)U(4),
+                                       (int32_t)U(2)), white);
+        for (int pin = 0; pin < 4; pin++)
+            LINE(6.8 + pin * 2.1, 7.6, 6.8 + pin * 2.1, 9.6, 1.0);
+        break;
+    case ICON_DEVICES:
+        /* A screen and a phone beside it. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3), (int32_t)PY(5), (int32_t)U(10),
+                                             (int32_t)U(7.5)),
+                            (int32_t)U(1), (int32_t)(U(1.2) + 0.5f), white);
+        LINE(5.5, 14.8, 10.5, 14.8, 1.3);
+        gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(13), (int32_t)PY(7.5), (int32_t)U(4.4),
+                                             (int32_t)U(8)), (int32_t)U(1), white);
+        gfx_fill_circle(s, PX(15.2), PY(14.2), U(0.6), tiles[kind]);
+        break;
+    case ICON_STARTUP:
+        /* A play mark in a ring: what starts by itself. */
+        gfx_draw_circle(s, PX(10), PY(10), U(6), U(1.4), white);
+        LINE(8.6, 7.2, 8.6, 12.8, 1.5);
+        LINE(8.6, 7.2, 13, 10, 1.5);
+        LINE(8.6, 12.8, 13, 10, 1.5);
+        break;
+    case ICON_SOFTWARE:
+        /* A window with code brackets. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3.5), (int32_t)PY(4.5), (int32_t)U(13),
+                                             (int32_t)U(11)),
+                            (int32_t)U(1.2), (int32_t)(U(1.2) + 0.5f), white);
+        LINE(3.8, 7.3, 16.2, 7.3, 1.1);
+        LINE(8.2, 9.4, 6.4, 11.4, 1.3);
+        LINE(6.4, 11.4, 8.2, 13.4, 1.3);
+        LINE(11.8, 9.4, 13.6, 11.4, 1.3);
+        LINE(13.6, 11.4, 11.8, 13.4, 1.3);
+        break;
+    case ICON_HARDWARE:
+        /* A chip with its pins. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(6), (int32_t)PY(6), (int32_t)U(8),
+                                             (int32_t)U(8)),
+                            (int32_t)U(1), (int32_t)(U(1.3) + 0.5f), white);
+        gfx_fill_rect(s, gfx_rect_make((int32_t)PX(8.6), (int32_t)PY(8.6), (int32_t)U(2.8),
+                                       (int32_t)U(2.8)), white);
+        for (int pin = 0; pin < 3; pin++) {
+            float at = 7.8f + (float)pin * 2.2f;
+            LINE(at, 3.6, at, 6, 1.0);
+            LINE(at, 14, at, 16.4, 1.0);
+            LINE(3.6, at, 6, at, 1.0);
+            LINE(14, at, 16.4, at, 1.0);
+        }
+        break;
+    case ICON_FIREWALL:
+        /* A wall of bricks. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3.5), (int32_t)PY(5), (int32_t)U(13),
+                                             (int32_t)U(10)),
+                            (int32_t)U(1), (int32_t)(U(1.2) + 0.5f), white);
+        LINE(3.8, 8.4, 16.2, 8.4, 1.1);
+        LINE(3.8, 11.7, 16.2, 11.7, 1.1);
+        LINE(8, 5.2, 8, 8.4, 1.1);
+        LINE(12.5, 5.2, 12.5, 8.4, 1.1);
+        LINE(10, 8.4, 10, 11.7, 1.1);
+        LINE(8, 11.7, 8, 14.8, 1.1);
+        LINE(12.5, 11.7, 12.5, 14.8, 1.1);
+        break;
+    case ICON_COUNT:
         break;
     }
 }

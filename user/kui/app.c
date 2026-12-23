@@ -26,11 +26,14 @@
  * THREADS. Everything runs on the UI thread except kui_post, which takes
  * a short spin lock around a ring of KUI_POSTS messages and then calls
  * the platform's wake function (kui_run writes a byte into a pipe its
- * loop watches).
+ * loop watches). A tick takes at most KUI_POSTS_PER_TICK of them, so
+ * a busy poster can't keep timers and input waiting.
  */
 #include "kui/internal.h"
+#include "gfx/font.h"              /* gfx_utf8_next: the asks' text checks */
 
 #define KUI_POSTS       256
+#define KUI_POSTS_PER_TICK 64          /* K524: the rest on the next tick    */
 /* KUI_UNDO_STEPS (100) is in kui.h */
 #define KUI_UNDO_BYTES  (32u * 1024u * 1024u)
 #define TIMER_MAX_MS    (24u * 60u * 60u * 1000u)
@@ -40,6 +43,37 @@ struct timer {
     uint32_t msg;
     uint32_t period;                    /* ms; 0: once                        */
     uint64_t due;
+};
+
+/* A task (kui_task_start): a slot is taken until its message is
+ * delivered, so the worker's pointer to it stays good while it runs. */
+struct kui_task {
+    int      id;                        /* 0: free                            */
+    uint32_t msg;
+    kui_task_fn work;
+    void    *data;
+    struct kui_app *app;
+    uint32_t source, agent;             /* who acted when it was started       */
+    bool     cancel;                    /* atomic: asked to stop              */
+    bool     done;                      /* atomic: the work returned          */
+    int64_t  result;                    /* written before done                */
+    kui__thread thread;
+};
+
+/* 1.1: a window besides the main one (kui_window_open). A closed one
+ * keeps its slot (id 0 at once, so it isn't open) until reap_windows
+ * frees its elements outside any update. */
+struct window {
+    uint32_t    id;                     /* 0: free, or closed                  */
+    kui_ui     *ui;                     /* NULL: the slot is free              */
+    kui_view_fn view;
+    uint32_t    close_msg;
+    char       *title;
+    char        icon[KUI_TRAY_ICON_MAX];
+    int32_t     width, height;          /* points (the def's)                  */
+    bool        resizable, dirty, front;
+    int32_t     frame_w, frame_h;       /* the last frame's pixels             */
+    uint32_t    title_serial;
 };
 
 struct step {                           /* an undo (or redo) step             */
@@ -69,6 +103,23 @@ struct kui_app {
     uint32_t post_head, post_count;
     void  (*wake)(void *user);
     void   *wake_user;
+    /* tasks: started and joined on the UI thread; a worker only sets its
+     * slot's result and done */
+    struct kui_task tasks[KUI_MAX_TASKS];
+    int     next_task_id;
+    const struct kui_msg *current;      /* the message update is handling     */
+    /* 1.1: what the app asked of its window (kui_run looks each turn) */
+    uint32_t title_serial;
+    bool     front;
+    uint32_t frames_msg;                /* 1.2: kui_frames                    */
+    bool     full_screen;               /* 1.2: kui_full_screen, as asked     */
+    struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
+    uint32_t watch_count;
+    struct kui__tray tray[KUI_TRAY_MAX];
+    /* 1.1: several windows; the main one hidden (kui_app_show) */
+    struct window windows[KUI_WINDOWS_MAX];
+    uint32_t next_window;
+    bool     hidden;
 };
 
 static void lock(struct kui_app *app)
@@ -127,6 +178,8 @@ int kui_app_create(const struct kui_app_def *def, kui_app **out)
         kui_set_theme(app->ui, def->theme);
     kui_set_scale(app->ui, def->scale != 0 ? def->scale : 100);
     app->next_timer_id = 1;
+    app->next_task_id = 1;
+    app->next_window = 1;
     app->dirty = true;
     if (def->setup != NULL) {           /* the app's classes and templates */
         int r = def->setup(app, def->user);
@@ -146,10 +199,21 @@ static void drop_steps(struct step *steps, uint32_t *count)
     *count = 0;
 }
 
+static void free_window(struct window *w)
+{
+    kui_destroy(w->ui);
+    free(w->title);
+    memset(w, 0, sizeof *w);
+}
+
 void kui_app_destroy(kui_app *app)
 {
     if (app == NULL)
         return;
+    kui__app_end_tasks(app);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (app->windows[i].ui != NULL)
+            free_window(&app->windows[i]);
     drop_steps(app->undo, &app->undo_count);
     drop_steps(app->redo, &app->redo_count);
     kui_destroy(app->ui);
@@ -173,6 +237,8 @@ void kui_app_set_wake(kui_app *app, void (*wake)(void *user), void *user)
 
 /* ----------------------------------------------------------- the loop -- */
 
+static void take_messages(struct kui_app *app);
+
 int kui_app_frame(kui_app *app, int32_t width, int32_t height)
 {
     if (!app->dirty && width == app->width && height == app->height)
@@ -182,7 +248,22 @@ int kui_app_frame(kui_app *app, int32_t width, int32_t height)
     app->height = height;
     kui_begin(app->ui, width, height);
     app->def.view(app->ui, app->def.state, app->def.user);
-    return kui_end(app->ui);
+    int r = kui_end(app->ui);
+    /* 1.1: a custom element was told its new size (KUI_WHAT_SIZE): let
+     * the app take it now and describe the frame again, once, so what is
+     * drawn already fits (Terminal's grid). */
+    if (r == 0 && app->ui->revealed)
+        app->dirty = true;              /* 1.1: kui_list_reveal scrolled */
+    if (r == 0 && (app->ui->sized || app->ui->revealed) && !app->in_update) {
+        take_messages(app);
+        if (app->dirty && !app->done) {
+            app->dirty = false;
+            kui_begin(app->ui, width, height);
+            app->def.view(app->ui, app->def.state, app->def.user);
+            r = kui_end(app->ui);
+        }
+    }
+    return r;
 }
 
 /* Keep a step: the state before this update, made by message m. */
@@ -227,21 +308,46 @@ static void run_update(struct kui_app *app, const struct kui_msg *m)
     app->in_update = true;
     app->undoable = false;
     app->swapped = false;
+    app->current = m;                   /* who acted, for kui_task_start */
     app->def.update(app, app->def.state, m, app->def.user);
+    app->current = NULL;
     app->in_update = false;
     if (app->undoable)
         push_step(app, m);
     else if (m->element != 0)
         app->typing = false;            /* something else was done meanwhile */
     app->dirty = true;
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        app->windows[i].dirty = true;   /* the state is every window's */
 }
 
-/* Every message the frame's elements queued, to update. */
+/* Every message the frames' elements queued, to update: the main
+ * window's, then each other window's (with its number). An update may
+ * close a window: its elements stay until reap_windows, but it gives
+ * nothing more once closed. */
 static void take_messages(struct kui_app *app)
 {
     struct kui_msg m;
     while (!app->done && kui_message(app->ui, &m))
         run_update(app, &m);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct window *w = &app->windows[i];
+        while (!app->done && w->id != 0 && kui_message(w->ui, &m)) {
+            m.window = w->id;
+            run_update(app, &m);
+        }
+    }
+}
+
+/* Free the windows closed since the last tick (never inside an update:
+ * the message being handled may point into a closed window's text). */
+static void reap_windows(struct kui_app *app)
+{
+    if (app->in_update)
+        return;
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (app->windows[i].id == 0 && app->windows[i].ui != NULL)
+            free_window(&app->windows[i]);
 }
 
 /* Undo (or redo): swap the state with the newest step of `from`, keeping
@@ -306,30 +412,31 @@ int kui_undoable(kui_app *app)
     return 0;
 }
 
-uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
+/* Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z no element used: the app's undo and
+ * redo, in any of its windows. */
+static uint32_t undo_keys(kui_app *app, const struct kui_event *e, uint32_t r)
 {
-    if (e != NULL && e->size >= sizeof *e && e->time_ms != 0)
-        app->now = e->time_ms;
-    uint32_t r = kui_event(app->ui, e);
-    if (r & KUI_REBUILD)
-        app->dirty = true;
     if (!(r & KUI_HANDLED) && e != NULL && e->size >= sizeof *e &&
         e->kind == KUI_EV_KEY_DOWN && (e->modifiers & KUI_MOD_CTRL) &&
         !(e->modifiers & KUI_MOD_ALT)) {
-        /* the app's undo: Ctrl+Z; redo: Ctrl+Y or Ctrl+Shift+Z */
         bool shift = (e->modifiers & KUI_MOD_SHIFT) != 0;
         if ((e->key == 'z' && !shift && kui_undo(app) == 0) ||
             ((e->key == 'y' || (e->key == 'z' && shift)) && kui_redo(app) == 0))
             r |= KUI_HANDLED;
     }
-    take_messages(app);
-    /* TK4: a key or typing no element used, to an app that wants it (a
-     * calculator takes digits wherever the keyboard is) */
+    return r;
+}
+
+/* TK4: a key or typing no element used, to an app that wants it (a
+ * calculator takes digits wherever the keyboard is); 1.1: from another
+ * window too, with .window its number. */
+static uint32_t unused_key(kui_app *app, const struct kui_event *e, uint32_t r, uint32_t window)
+{
     if (!(r & KUI_HANDLED) && app->def.keys_msg != 0 && e != NULL && e->size >= sizeof *e &&
         !app->done && (e->kind == KUI_EV_KEY_DOWN || (e->kind == KUI_EV_TEXT && e->text != NULL &&
                                                       e->text_len > 0))) {
         struct kui_msg m = { .size = sizeof m, .msg = app->def.keys_msg,
-                             .source = KUI_SOURCE_PERSON };
+                             .source = KUI_SOURCE_PERSON, .window = window };
         if (e->kind == KUI_EV_KEY_DOWN) {
             m.what = KUI_WHAT_KEY;
             m.value = e->key;
@@ -343,6 +450,36 @@ uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
         r |= KUI_HANDLED;
     }
     return r;
+}
+
+uint32_t kui_app_event(kui_app *app, const struct kui_event *e)
+{
+    /* the app's clock only moves forward (K525): an old or out-of-order
+     * event must not move timers' deadlines back, as kui_app_tick's rule */
+    if (e != NULL && e->size >= sizeof *e && e->time_ms > app->now)
+        app->now = e->time_ms;
+    uint32_t r = kui_event(app->ui, e);
+    if (r & KUI_REBUILD)
+        app->dirty = true;
+    r = undo_keys(app, e, r);
+    take_messages(app);
+    return unused_key(app, e, r, 0);
+}
+
+bool kui_app_raw_key(kui_app *app, const void *event, size_t size)
+{
+    if (app == NULL || event == NULL || size == 0 || size > UINT32_MAX || app->done ||
+        app->in_update)
+        return false;
+    int32_t i = kui__raw_keys_node(app->ui);
+    if (i == KUI_NONE)
+        return false;
+    const struct kui_node *n = &app->ui->nodes[i];
+    struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_RAW_KEY, .raw = event,
+                         .raw_size = (uint32_t)size };
+    run_update(app, &m);
+    return true;
 }
 
 bool kui_app_deliver(kui_app *app, const struct kui_msg *m)
@@ -371,8 +508,14 @@ int kui_app_follow(kui_app *app, const struct kui_choices *c, const struct kui_t
     int e = kui_set_choices(app->ui, c);
     if (e < 0)
         return e;
+    c = kui_get_choices(app->ui);       /* checked, and whole (a 1.0 program's
+                                           shorter struct has no high_contrast) */
     struct kui_theme t;
-    if (app->def.theme != NULL) {
+    if (c->high_contrast) {
+        /* the person's need wins over every look: the app's own theme, the
+         * dark or light choice and the accent (TOOLKIT.md 6b) */
+        t = *kui_theme_builtin_high_contrast();
+    } else if (app->def.theme != NULL) {
         t = *app->def.theme;            /* the app's own look stays its own */
     } else {
         t = system_theme != NULL ? *system_theme : *kui_theme_builtin();
@@ -385,6 +528,15 @@ int kui_app_follow(kui_app *app, const struct kui_choices *c, const struct kui_t
     uint32_t scale = app->def.scale != 0 ? app->def.scale : c->scale;
     kui_set_scale(app->ui, scale);
     app->dirty = true;
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct window *w = &app->windows[i];
+        if (w->id == 0)
+            continue;
+        (void)kui_set_choices(w->ui, c);    /* checked above */
+        kui_set_theme(w->ui, &t);
+        kui_set_scale(w->ui, scale);
+        w->dirty = true;
+    }
     if (app->def.choices_msg != 0) {
         struct kui_msg m = { .size = sizeof m, .msg = app->def.choices_msg,
                              .source = KUI_SOURCE_PROGRAM };
@@ -460,13 +612,133 @@ int kui_post(kui_app *app, uint32_t msg, int64_t value)
     return 0;
 }
 
+/* ---------------------------------------------------------------- tasks -- */
+
+static int task_main(void *p)
+{
+    struct kui_task *t = p;
+    int64_t result = t->work(t->data, t);
+    t->result = result;
+    __atomic_store_n(&t->done, true, __ATOMIC_RELEASE);
+    /* wake the loop as kui_post does (the wake function is set before
+     * kui_run's loop starts and cleared only after the tasks are joined) */
+    struct kui_app *app = t->app;
+    lock(app);
+    void (*wake)(void *) = app->wake;
+    void *user = app->wake_user;
+    unlock(app);
+    if (wake != NULL)
+        wake(user);
+    return 0;
+}
+
+int kui_task_start(kui_app *app, uint32_t msg, kui_task_fn work, void *data)
+{
+    if (app == NULL || msg == 0 || work == NULL || app->done)
+        return -EINVAL;
+    struct kui_task *t = NULL;
+    for (int i = 0; i < KUI_MAX_TASKS && t == NULL; i++)
+        if (app->tasks[i].id == 0)
+            t = &app->tasks[i];
+    if (t == NULL)
+        return -E2BIG;
+    int id = app->next_task_id;
+    app->next_task_id = id == INT32_MAX ? 1 : id + 1;
+    /* started while update handles an agent's message: the result is the
+     * agent's doing too (its message says so, and so does its undo step) */
+    const struct kui_msg *cause = app->in_update ? app->current : NULL;
+    uint32_t source = cause != NULL && cause->source == KUI_SOURCE_AGENT ? KUI_SOURCE_AGENT
+                                                                         : KUI_SOURCE_PROGRAM;
+    *t = (struct kui_task){ .id = id, .msg = msg, .work = work, .data = data, .app = app,
+                            .source = source,
+                            .agent = source == KUI_SOURCE_AGENT ? cause->agent : 0 };
+    int e = kui__thread_start(&t->thread, task_main, t);
+    if (e < 0) {
+        t->id = 0;
+        return e;
+    }
+    return id;
+}
+
+int kui_task_cancel(kui_app *app, int id)
+{
+    if (app == NULL || id <= 0)
+        return -ENOENT;
+    for (int i = 0; i < KUI_MAX_TASKS; i++) {
+        struct kui_task *t = &app->tasks[i];
+        if (t->id == id) {
+            if (__atomic_load_n(&t->done, __ATOMIC_ACQUIRE))
+                return -ENOENT;         /* returned: its message is on the way */
+            __atomic_store_n(&t->cancel, true, __ATOMIC_RELEASE);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+bool kui_task_cancelled(const kui_task *task)
+{
+    return task != NULL && __atomic_load_n(&task->cancel, __ATOMIC_ACQUIRE);
+}
+
+uint32_t kui_tasks_running(const kui_app *app)
+{
+    uint32_t n = 0;
+    for (int i = 0; app != NULL && i < KUI_MAX_TASKS; i++)
+        n += app->tasks[i].id != 0;
+    return n;
+}
+
+/* Every task asked to stop, then waited for; their messages are dropped
+ * (internal.h: kui_app_destroy, and kui_run before it closes the pipe a
+ * worker's wake writes to). Their data is the program's: no worker may
+ * run on once the app is gone. */
+void kui__app_end_tasks(kui_app *app)
+{
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        if (app->tasks[i].id != 0)
+            __atomic_store_n(&app->tasks[i].cancel, true, __ATOMIC_RELEASE);
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        if (app->tasks[i].id != 0) {
+            kui__thread_join(app->tasks[i].thread);
+            app->tasks[i].id = 0;
+        }
+}
+
+/* The tasks whose work returned: each joined, its slot freed, then its
+ * message to update (in the order of their slots). */
+static void deliver_tasks(struct kui_app *app)
+{
+    for (int i = 0; i < KUI_MAX_TASKS && !app->done; i++) {
+        struct kui_task *t = &app->tasks[i];
+        if (t->id == 0 || !__atomic_load_n(&t->done, __ATOMIC_ACQUIRE))
+            continue;
+        kui__thread_join(t->thread);
+        struct kui_msg m = { .size = sizeof m, .msg = t->msg, .value = t->result,
+                             .what = KUI_WHAT_TASK, .last = t->id,
+                             .source = t->source, .agent = t->agent };
+        t->id = 0;                      /* free before update: it may start another */
+        run_update(app, &m);
+    }
+}
+
 uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
 {
+    reap_windows(app);
+    deliver_tasks(app);
     if (now_ms > app->now)
         app->now = now_ms;
-    /* posts, in order */
-    for (;;) {
+    /* posts, in order, at most KUI_POSTS_PER_TICK (K524): a thread that
+     * keeps posting must not hold the app here while timers and input
+     * wait; the rest go on the next tick, which comes at once (wait 0) */
+    bool posts_left = false;
+    for (uint32_t taken = 0;; taken++) {
         lock(app);
+        if (taken == KUI_POSTS_PER_TICK) {
+            posts_left = app->post_count > 0 && !app->done;
+            unlock(app);
+            break;
+        }
         if (app->post_count == 0 || app->done) {
             unlock(app);
             break;
@@ -505,8 +777,19 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
     uint32_t did = kui_tick_did(app->ui);
     if (did & KUI_REBUILD)
         app->dirty = true;
-    if (did & KUI_MESSAGE)
-        take_messages(app);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++) {
+        struct window *w = &app->windows[i];
+        if (w->id == 0)
+            continue;
+        uint32_t left = kui_tick(w->ui, app->now);
+        if (left < wait)
+            wait = left;
+        if (kui_tick_did(w->ui) & KUI_REBUILD)
+            w->dirty = true;
+    }
+    /* the tick's own messages, and any kui_act queued between events (an
+     * agent's or a test's: they mustn't wait for the person's next key) */
+    take_messages(app);
     for (int i = 0; i < KUI_MAX_TIMERS; i++) {
         const struct timer *t = &app->timers[i];
         if (t->id == 0)
@@ -515,5 +798,536 @@ uint32_t kui_app_tick(kui_app *app, uint64_t now_ms)
         if (left < wait)
             wait = (uint32_t)left;
     }
-    return wait;
+    return posts_left ? 0 : wait;
+}
+
+/* ------------------------------------------------- asking the window -- */
+
+/* Text for the desktop: UTF-8 with no control character (a title, a
+ * tooltip, a menu label is one line). */
+static bool clean_line(const char *text, size_t length)
+{
+    const char *p = text, *end = text + length;
+    while (p < end) {
+        const char *start = p;
+        uint32_t ch = gfx_utf8_next(&p, end);
+        if ((ch == 0xFFFD && (p - start != 3 || (uint8_t)*start != 0xEF)) || ch < 0x20 ||
+            ch == 0x7F)
+            return false;
+    }
+    return true;
+}
+
+/* Check and copy a NUL-ended line into out[max]: 0, -EINVAL or
+ * -ENAMETOOLONG. NULL is "". */
+static int take_line(char *out, size_t max, const char *text)
+{
+    size_t n = text != NULL ? strnlen(text, max) : 0;
+    if (n >= max)
+        return -ENAMETOOLONG;
+    if (!clean_line(text != NULL ? text : "", n))
+        return -EINVAL;
+    memcpy(out, text != NULL ? text : "", n);
+    out[n] = '\0';
+    return 0;
+}
+
+int kui_set_title(kui_app *app, const char *title)
+{
+    if (app == NULL || title == NULL)
+        return -EINVAL;
+    char line[KUI_TITLE_MAX];
+    int e = take_line(line, sizeof line, title);
+    if (e < 0)
+        return e;
+    size_t n = strlen(line);
+    char *copy = malloc(n + 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, line, n + 1);
+    free(app->title);
+    app->title = copy;
+    app->def.title = copy;
+    app->title_serial++;
+    return 0;
+}
+
+const char *kui_app_title(const kui_app *app)
+{
+    return app != NULL && app->title != NULL ? app->title : "";
+}
+
+uint32_t kui__app_title_serial(const kui_app *app)
+{
+    return app->title_serial;
+}
+
+int kui_bring_to_front(kui_app *app)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->front = true;
+    return 0;
+}
+
+bool kui__app_take_front(kui_app *app)
+{
+    bool front = app->front;
+    app->front = false;
+    return front;
+}
+
+int kui_frames(kui_app *app, uint32_t msg)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->frames_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_frames(const kui_app *app)
+{
+    return app != NULL ? app->frames_msg : 0;
+}
+
+int kui_full_screen(kui_app *app, bool on)
+{
+    if (app == NULL)
+        return -EINVAL;
+    app->full_screen = on;
+    return 0;
+}
+
+bool kui_app_full_screen(const kui_app *app)
+{
+    return app != NULL && app->full_screen;
+}
+
+int kui_watch(kui_app *app, int handle, uint32_t msg)
+{
+    if (app == NULL || handle < 0 || msg == 0)
+        return -EINVAL;
+    for (uint32_t i = 0; i < app->watch_count; i++)
+        if (app->watches[i].handle == handle) {
+            app->watches[i].msg = msg;
+            return 0;
+        }
+    if (app->watch_count == KUI_WATCH_MAX)
+        return -ENOSPC;
+    app->watches[app->watch_count].handle = handle;
+    app->watches[app->watch_count].msg = msg;
+    app->watch_count++;
+    return 0;
+}
+
+static int32_t watch_index(const kui_app *app, int handle)
+{
+    for (uint32_t i = 0; i < app->watch_count; i++)
+        if (app->watches[i].handle == handle)
+            return (int32_t)i;
+    return -1;
+}
+
+static void drop_watch(kui_app *app, uint32_t i)
+{
+    memmove(&app->watches[i], &app->watches[i + 1],
+            (app->watch_count - i - 1) * sizeof app->watches[0]);
+    app->watch_count--;
+}
+
+int kui_unwatch(kui_app *app, int handle)
+{
+    if (app == NULL)
+        return -EINVAL;
+    int32_t i = watch_index(app, handle);
+    if (i < 0)
+        return -ENOENT;
+    drop_watch(app, (uint32_t)i);
+    return 0;
+}
+
+uint32_t kui_app_watching(const kui_app *app, int handle)
+{
+    if (app == NULL)
+        return 0;
+    int32_t i = watch_index(app, handle);
+    return i < 0 ? 0 : app->watches[i].msg;
+}
+
+size_t kui__app_watches(const kui_app *app, int *handles, size_t max)
+{
+    size_t n = app->watch_count < max ? app->watch_count : max;
+    for (size_t i = 0; i < n; i++)
+        handles[i] = app->watches[i].handle;
+    return n;
+}
+
+bool kui__app_ready(kui_app *app, int handle, uint32_t ready)
+{
+    int32_t i = watch_index(app, handle);
+    if (i < 0 || app->done || app->in_update)
+        return false;
+    uint32_t msg = app->watches[i].msg;
+    drop_watch(app, (uint32_t)i);       /* once: kui_watch again to wait again */
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .source = KUI_SOURCE_PROGRAM,
+                         .what = KUI_WHAT_READY, .value = handle, .last = ready };
+    run_update(app, &m);
+    return true;
+}
+
+int kui_tray_set(kui_app *app, uint32_t id, const char *icon, const char *tooltip,
+                 uint32_t msg)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX || msg == 0)
+        return -EINVAL;
+    struct kui__tray t = app->tray[id];
+    int e = take_line(t.icon, sizeof t.icon, icon);
+    if (e == 0)
+        e = take_line(t.tip, sizeof t.tip, tooltip);
+    if (e < 0)
+        return e;
+    if (t.msg == 0)
+        t.item_count = 0;               /* a new icon starts with no menu */
+    t.msg = msg;
+    t.serial++;
+    app->tray[id] = t;
+    return 0;
+}
+
+int kui_tray_menu(kui_app *app, uint32_t id, const struct kui_tray_item *items, size_t count)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX || count > KUI_TRAY_ITEMS_MAX ||
+        (count > 0 && items == NULL))
+        return -EINVAL;
+    if (app->tray[id].msg == 0)
+        return -ENOENT;
+    struct kui__tray t = app->tray[id];
+    const uint32_t known = KUI_TRAY_ITEM_DISABLED | KUI_TRAY_ITEM_BOLD | KUI_TRAY_ITEM_SEPARATOR;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].size < sizeof items[i] || (items[i].flags & ~known) != 0 ||
+            (items[i].label == NULL && !(items[i].flags & KUI_TRAY_ITEM_SEPARATOR)))
+            return -EINVAL;
+        int e = take_line(t.items[i].label, sizeof t.items[i].label, items[i].label);
+        if (e < 0)
+            return e;
+        t.items[i].flags = items[i].flags;
+    }
+    t.item_count = (uint32_t)count;
+    t.serial++;
+    app->tray[id] = t;
+    return 0;
+}
+
+int kui_tray_remove(kui_app *app, uint32_t id)
+{
+    if (app == NULL || id >= KUI_TRAY_MAX)
+        return -EINVAL;
+    if (app->tray[id].msg == 0)
+        return -ENOENT;
+    uint32_t serial = app->tray[id].serial + 1;
+    memset(&app->tray[id], 0, sizeof app->tray[id]);
+    app->tray[id].serial = serial;
+    return 0;
+}
+
+uint32_t kui_app_tray(const kui_app *app, uint32_t id)
+{
+    return app != NULL && id < KUI_TRAY_MAX ? app->tray[id].msg : 0;
+}
+
+const struct kui__tray *kui__app_tray_of(const kui_app *app, uint32_t id)
+{
+    return id < KUI_TRAY_MAX ? &app->tray[id] : NULL;
+}
+
+bool kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t value)
+{
+    if (id >= KUI_TRAY_MAX || app->tray[id].msg == 0 || app->done || app->in_update ||
+        (what != KUI_WHAT_TRAY && what != KUI_WHAT_TRAY_MENU))
+        return false;
+    if (what == KUI_WHAT_TRAY_MENU && (value < 0 || value >= app->tray[id].item_count))
+        return false;                   /* not an item of the menu we set */
+    struct kui_msg m = { .size = sizeof m, .msg = app->tray[id].msg, .source = KUI_SOURCE_PERSON,
+                         .what = what, .value = id };
+    if (what == KUI_WHAT_TRAY)
+        m.x = (int32_t)value;
+    else
+        m.last = value;
+    run_update(app, &m);
+    return true;
+}
+
+static struct window *window_of(const kui_app *app, uint32_t id);
+
+/* Kovalen Look (K570): the window's ui, 0 the main one. */
+static kui_ui *look_ui(kui_app *app, uint32_t window)
+{
+    if (window == 0)
+        return app->ui;
+    struct window *w = window_of(app, window);
+    return w != NULL ? w->ui : NULL;
+}
+
+static void look_dirty(kui_app *app, uint32_t window)
+{
+    if (window == 0) {
+        app->dirty = true;
+        return;
+    }
+    struct window *w = window_of(app, window);
+    if (w != NULL)
+        w->dirty = true;
+}
+
+void kui__app_menubar_host(kui_app *app, uint32_t window, uint32_t count, const int32_t *x,
+                           int32_t y)
+{
+    kui_ui *ui = look_ui(app, window);
+    if (ui == NULL)
+        return;
+    kui__menubar_host(ui, count, x, y);
+    look_dirty(app, window);
+}
+
+bool kui__app_menu_open(kui_app *app, uint32_t window, int32_t index)
+{
+    kui_ui *ui = look_ui(app, window);
+    if (ui == NULL || app->done || app->in_update || !kui__menubar_open(ui, index))
+        return false;
+    take_messages(app);                 /* the app opens (or closes) its menu now */
+    look_dirty(app, window);
+    return true;
+}
+
+bool kui__app_summon(kui_app *app)
+{
+    if (app->def.summon_msg == 0 || app->done || app->in_update)
+        return false;
+    struct kui_msg m = { .size = sizeof m, .msg = app->def.summon_msg,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_SUMMON };
+    run_update(app, &m);
+    return true;
+}
+
+/* ------------------------------------------------------ several windows -- */
+
+static struct window *window_of(const kui_app *app, uint32_t id)
+{
+    if (app == NULL || id == 0)
+        return NULL;
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (app->windows[i].id == id)
+            return (struct window *)&app->windows[i];
+    return NULL;
+}
+
+int kui_window_open(kui_app *app, const struct kui_window_def *def)
+{
+    if (app == NULL || def == NULL || def->size < sizeof *def || def->view == NULL ||
+        def->width < 0 || def->height < 0)
+        return -EINVAL;
+    struct window *w = NULL;
+    for (int i = 0; i < KUI_WINDOWS_MAX && w == NULL; i++)
+        if (app->windows[i].ui == NULL)
+            w = &app->windows[i];
+    if (w == NULL)
+        return -ENOSPC;                 /* (a closed one's slot frees next tick) */
+    char line[KUI_TITLE_MAX], icon[KUI_TRAY_ICON_MAX];
+    int e = take_line(line, sizeof line, def->title);
+    if (e == 0)
+        e = take_line(icon, sizeof icon, def->icon);
+    if (e < 0)
+        return e;
+    size_t n = strlen(line);
+    char *title = malloc(n + 1);
+    if (title == NULL)
+        return -ENOMEM;
+    memcpy(title, line, n + 1);
+    struct kui_config config = { .size = sizeof config, .max_elements = app->def.max_elements,
+                                 .text_bytes = app->def.text_bytes };
+    kui_ui *ui = NULL;
+    e = kui_create(&config, &ui);
+    if (e < 0) {
+        free(title);
+        return e;
+    }
+    /* the main window's look and the person's choices, as they are now */
+    kui_set_theme(ui, &app->ui->theme);
+    kui_set_scale(ui, app->ui->scale);
+    if (app->ui->choices.size != 0)
+        (void)kui_set_choices(ui, &app->ui->choices);   /* checked when set */
+    if (app->ui->clipboard.size != 0)
+        kui_set_clipboard(ui, &app->ui->clipboard);
+    /* a number never given before while the app runs (2^32 of them) */
+    uint32_t id = app->next_window;
+    while (id == 0 || window_of(app, id) != NULL)
+        id++;
+    app->next_window = id + 1;
+    *w = (struct window){ .id = id, .ui = ui, .view = def->view, .close_msg = def->close_msg,
+                          .title = title, .width = def->width > 0 ? def->width : 480,
+                          .height = def->height > 0 ? def->height : 360,
+                          .resizable = def->resizable, .dirty = true, .title_serial = 1 };
+    memcpy(w->icon, icon, sizeof w->icon);
+    return (int)id;
+}
+
+int kui_window_close(kui_app *app, uint32_t window)
+{
+    struct window *w = window_of(app, window);
+    if (w == NULL)
+        return -ENOENT;
+    w->id = 0;                          /* closed now; its memory goes on the next tick */
+    reap_windows(app);
+    return 0;
+}
+
+bool kui_window_is_open(const kui_app *app, uint32_t window)
+{
+    return window_of(app, window) != NULL;
+}
+
+kui_ui *kui_window_ui(kui_app *app, uint32_t window)
+{
+    if (app == NULL)
+        return NULL;
+    if (window == 0)
+        return app->ui;
+    struct window *w = window_of(app, window);
+    return w != NULL ? w->ui : NULL;
+}
+
+int kui_window_set_title(kui_app *app, uint32_t window, const char *title)
+{
+    if (window == 0)
+        return kui_set_title(app, title);
+    struct window *w = window_of(app, window);
+    if (w == NULL)
+        return -ENOENT;
+    if (title == NULL)
+        return -EINVAL;
+    char line[KUI_TITLE_MAX];
+    int e = take_line(line, sizeof line, title);
+    if (e < 0)
+        return e;
+    size_t n = strlen(line);
+    char *copy = malloc(n + 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, line, n + 1);
+    free(w->title);
+    w->title = copy;
+    w->title_serial++;
+    return 0;
+}
+
+int kui_window_to_front(kui_app *app, uint32_t window)
+{
+    if (window == 0)
+        return kui_bring_to_front(app);
+    struct window *w = window_of(app, window);
+    if (w == NULL)
+        return -ENOENT;
+    w->front = true;
+    return 0;
+}
+
+int kui_app_show(kui_app *app, bool shown)
+{
+    if (app == NULL)
+        return -EINVAL;
+    if (app->hidden == shown)
+        app->dirty = true;              /* shown again: a fresh frame */
+    app->hidden = !shown;
+    return 0;
+}
+
+bool kui_app_shown(const kui_app *app)
+{
+    return app != NULL && !app->hidden;
+}
+
+int kui_window_frame(kui_app *app, uint32_t window, int32_t width, int32_t height)
+{
+    struct window *w = window_of(app, window);
+    if (w == NULL)
+        return -ENOENT;
+    if (!w->dirty && width == w->frame_w && height == w->frame_h)
+        return 0;
+    w->dirty = false;
+    w->frame_w = width;
+    w->frame_h = height;
+    kui_begin(w->ui, width, height);
+    w->view(w->ui, app->def.state, app->def.user);
+    int r = kui_end(w->ui);
+    if (r == 0 && w->ui->sized && !app->in_update) {     /* as kui_app_frame */
+        take_messages(app);
+        w = window_of(app, window);
+        if (w != NULL && w->dirty && !app->done) {
+            w->dirty = false;
+            kui_begin(w->ui, width, height);
+            w->view(w->ui, app->def.state, app->def.user);
+            r = kui_end(w->ui);
+        }
+    }
+    return r;
+}
+
+uint32_t kui_window_event(kui_app *app, uint32_t window, const struct kui_event *e)
+{
+    struct window *w = window_of(app, window);
+    if (w == NULL)
+        return 0;
+    if (e != NULL && e->size >= sizeof *e && e->time_ms > app->now)
+        app->now = e->time_ms;
+    uint32_t r = kui_event(w->ui, e);
+    if (r & KUI_REBUILD)
+        w->dirty = true;
+    r = undo_keys(app, e, r);
+    take_messages(app);
+    return unused_key(app, e, r, window);
+}
+
+void kui_window_closed_by_person(kui_app *app, uint32_t window)
+{
+    struct window *w = window_of(app, window);
+    if (w == NULL || app->done || app->in_update)
+        return;
+    if (w->close_msg == 0) {
+        kui_window_close(app, window);
+        return;
+    }
+    struct kui_msg m = { .size = sizeof m, .msg = w->close_msg, .source = KUI_SOURCE_PERSON,
+                         .what = KUI_WHAT_CLOSE, .window = window };
+    run_update(app, &m);
+}
+
+bool kui__app_window_info(const kui_app *app, uint32_t slot, struct kui__window_info *out)
+{
+    if (slot >= KUI_WINDOWS_MAX || app->windows[slot].id == 0)
+        return false;
+    const struct window *w = &app->windows[slot];
+    *out = (struct kui__window_info){ .id = w->id, .title = w->title, .icon = w->icon,
+                                      .width = w->width, .height = w->height,
+                                      .resizable = w->resizable,
+                                      .title_serial = w->title_serial };
+    return true;
+}
+
+bool kui__app_window_take_front(kui_app *app, uint32_t window)
+{
+    struct window *w = window_of(app, window);
+    if (w == NULL || !w->front)
+        return false;
+    w->front = false;
+    return true;
+}
+
+bool kui__app_minimized(kui_app *app)
+{
+    if (app->def.minimize_msg == 0 || app->done || app->in_update)
+        return false;
+    struct kui_msg m = { .size = sizeof m, .msg = app->def.minimize_msg,
+                         .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_MINIMIZE };
+    run_update(app, &m);
+    return true;
 }

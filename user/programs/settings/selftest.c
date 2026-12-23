@@ -20,6 +20,7 @@
  */
 #include "settingsapp.h"
 #include "desktop_prefs.h"
+#include "golden.h"
 
 static int failures;
 static int checks;
@@ -447,6 +448,7 @@ static void test_system_prefs(void)
     p.text_size = 150;
     p.reduce_motion = true;
     p.focus_always = true;
+    p.high_contrast = true;
     p.week_start = 7;
     p.date_format = SYSTEM_DATE_YMD;
     p.temperature = SYSTEM_TEMP_FAHRENHEIT;
@@ -480,7 +482,14 @@ static void test_system_prefs(void)
     /* what the desktop makes of it at 22:00 and 12:00 */
     struct system_choices c = { .serial = 9 };
     system_prefs_resolve(&back, 22, &c);
-    CHECK(c.dark && c.serial == 9 && c.accent == 7 && c.scale == 175 && c.week_start == 7);
+    CHECK(c.dark && c.serial == 9 && c.accent == 7 && c.scale == 175 && c.week_start == 7 &&
+          c.high_contrast == 1);
+    CHECK(settings_get_bool(st, "accessibility", "high_contrast", false));
+    struct system_choices hc = c;
+    hc.high_contrast = 2;               /* a bool, 0 or 1 */
+    CHECK(!system_choices_valid(&hc));
+    hc.high_contrast = 0;
+    CHECK(!system_choices_same(&hc, &c));
     system_prefs_resolve(&back, 12, &c);
     CHECK(!c.dark && system_choices_valid(&c));
     settings_close(st);
@@ -749,42 +758,33 @@ static void test_info(void)
 }
 
 /*
- * Every keyword's anchor is drawn by its page. Each page is shown once
- * (enter) and drawn into a picture in memory, as main.c draws it into
- * the window; then each "Words=Anchor" (or plain "Words") must name an
- * anchor the drawing left. The pages draw a stand-in anchor where a
- * device is missing (no sound card: "Volume" is the card saying so), so
- * this holds on any computer.
+ * Every page, in the window drawn headless (main.c's settings_headless_*:
+ * the real kui app, its clock its own), must describe what its search
+ * keywords promise: each "Words=Anchor" (or plain "Words") must name an
+ * anchor the frame left (parts_anchor), or a search result would jump
+ * nowhere. The pages describe a stand-in anchor where a device is
+ * missing (no sound card: "Volume" is the card saying so), so this holds
+ * on any computer. Every category of the tree is checked, sub-pages
+ * included, and each anchor must also have been laid out (a rectangle).
  */
 static void test_anchors(void)
 {
-    static const struct page *const all[] = {
-        &page_appearance, &page_wallpaper, &page_display, &page_notifications, &page_network,
-        &page_wifi, &page_sound, &page_keyboard, &page_mouse, &page_users, &page_lock, &page_security,
-        &page_power,
-        &page_datetime,
-        &page_storage, &page_apps, &page_about,
-    };
-    struct gfx_surface surface;
-    if (gfx_surface_alloc(&surface, 720, 2400) < 0) {
-        CHECK(!"no memory for a picture to draw the pages in");
-        return;
-    }
     fonts_init();
     app.screen_w = 1280;
     app.screen_h = 800;
-    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
-        const struct page *page = all[i];
+    for (int i = 0; i < category_count; i++) {
+        const struct page *page = categories[i].page;
         CHECK(page->key != NULL && page->key[0] != '\0');
-        page->enter();
-        controls.count = 0;
-        controls.clip = gfx_surface_rect(&surface);
-        anchors.count = 0;
-        int32_t used = page->draw(&surface, gfx_rect_make(20, 0, 680, 2400));
-        CHECK(used > 0);
-        /* Each keyword in turn: its anchor, the words after '=' or the words. */
-        const char *p = page->keywords;
-        while (*p != '\0') {
+        CHECK(page->view != NULL);
+        CHECK(category_find(page->key) == i);
+        kui_app *a = NULL;
+        int r = settings_headless_start(page->key, 900, 3000, &a);
+        CHECK_EQ(r, 0);
+        if (r == 0)
+            r = settings_headless_settle(a, 900, 3000, 4);
+        CHECK_EQ(r, 0);
+        const char *p = page->keywords != NULL ? page->keywords : "";
+        while (r == 0 && *p != '\0') {
             const char *end = strchr(p, '|');
             if (end == NULL)
                 end = p + strlen(p);
@@ -796,16 +796,95 @@ static void test_anchors(void)
             memcpy(anchor, from, n);
             anchor[n] = '\0';
             checks++;
-            if (anchor[0] != '\0' && anchor_find(anchor) == NULL) {
+            kui_id id = anchor[0] != '\0' ? parts_anchor(anchor) : 1;
+            struct gfx_rect rect = { 0 };
+            if (id == 0 || (anchor[0] != '\0' && (!kui_rect_of(kui_app_ui(a), id, &rect) ||
+                                                  rect.w <= 0 || rect.h <= 0))) {
                 failures++;
-                printf("settings selftest: FAILED: page %s draws no anchor \"%s\"\n",
+                printf("settings selftest: FAILED: page %s has no anchor \"%s\"\n",
                        page->key, anchor);
             }
             p = *end == '|' ? end + 1 : end;
         }
+        if (a != NULL) {
+            if (page->leave != NULL)
+                page->leave();
+            settings_headless_end(a);
+        }
     }
-    gfx_surface_free(&surface);
+    /* Agents (TK8a): a person-only page's controls and its dialogs refuse
+     * them; an ordinary page's take them. Focus is asked, so nothing is
+     * changed on this computer whatever the answer. */
+    static const struct { const char *page, *row; int expected; } gates[] = {
+        { "security/firewall", "Answer pings", -EACCES },
+        { "security/agents", "Agents may ask you", -EACCES },
+        { "accounts/lock", "Lock Now", -EACCES },
+        { "notifications", "Do Not Disturb", 0 },
+        { "personalisation/panel", "Clock", -EACCES },
+        { "personalisation/panel", "Usual arrangement", -EACCES },
+        { "personalisation/panel", "Position", -EACCES },
+        { "personalisation/panel", "Hide automatically", -EACCES },
+        { "personalisation/panel", "Gap to its menus", -EACCES },
+        { "personalisation/panel", "Kovalen Look", -EACCES },
+        /* TK9: only High contrast is the person's (docs/AI.md 3.1; the
+         * owner, 23 December 2026); the rest stays open to agents */
+        { "accessibility", "High contrast", -EACCES },
+        { "accessibility", "Text size", 0 },
+        { "accessibility", "Reduce motion", 0 },
+        { "accessibility", "Always show the focus", 0 },
+    };
+    for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
+        kui_app *a = NULL;
+        int r = settings_headless_start(gates[i].page, 900, 3000, &a);
+        CHECK_EQ(r, 0);
+        if (r < 0)
+            continue;
+        kui_ui *ui = kui_app_ui(a);
+        CHECK_EQ(kui_set_agents(ui, KUI_AGENTS_ON), 0);
+        kui_id id = parts_anchor_control(gates[i].row);
+        CHECK(id != 0);
+        /* The person first (a control may be disabled here, with no
+         * desktop settings: -EPERM), then an agent, who must get the
+         * person's answer on an ordinary page and -EACCES on a
+         * person-only one. */
+        int person = kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        CHECK(person != -EACCES && person != -ENOENT);
+        int got = kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 7);
+        int want = gates[i].expected == -EACCES ? -EACCES : person;
+        checks++;
+        if (got != want) {
+            failures++;
+            printf("settings selftest: FAILED: an agent on %s's \"%s\": %d, expected %d\n",
+                   gates[i].page, gates[i].row, got, want);
+        }
+        settings_headless_end(a);
+    }
+
+    /* The old keys still find their pages (bookmarks, `settings users`,
+     * settings.conf's view.page from before the tree). */
+    static const struct { const char *old, *now; } aliases[] = {
+        { "users", "accounts" }, { "wifi", "network/wifi" }, { "lock", "accounts/lock" },
+        { "agents", "security/agents" }, { "keyboard", "devices/keyboard" },
+        { "mouse", "devices/mouse" }, { "datetime", "time" }, { "appearance", "personalisation" },
+        { "wallpaper", "personalisation/wallpaper" }, { "region", "time/region" },
+        { "firewall", "security/firewall" }, { "startup", "apps/startup" },
+        { "battery", "power" }, { "panel", "personalisation/panel" },
+        { "taskbar", "personalisation/panel" },
+    };
+    for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
+        int c = category_find(aliases[i].old);
+        checks++;
+        if (c < 0 || strcmp(categories[c].page->key, aliases[i].now) != 0) {
+            failures++;
+            printf("settings selftest: FAILED: \"%s\" opens %s, not %s\n", aliases[i].old,
+                   c < 0 ? "nothing" : categories[c].page->key, aliases[i].now);
+        }
+    }
 }
+
+#define GOLDEN_RANDOMNESS_BEFORE  0x084ab170ce67dfbcull
+#define GOLDEN_RANDOMNESS_DURING  0xf6b8272993e03a8cull
+#define GOLDEN_RANDOMNESS_AFTER   0xf8cb3d84ec4132c0ull
 
 /*
  * "Your own randomness" (page_security.c): what the input earned since
@@ -819,35 +898,54 @@ static void test_anchors(void)
  * login-shots.sh makes the PNGs). A change to the look changes a hash:
  * the new picture is looked at and the number made again (printed here).
  */
-#define GOLDEN_RANDOMNESS_BEFORE  0x9bc411783ced2318ull
-#define GOLDEN_RANDOMNESS_DURING  0x6017d34ec6d5e3a1ull
-#define GOLDEN_RANDOMNESS_AFTER   0x0f930b7b96ac6741ull
+/* The section in a kui app of its own, 680 x 640 points, painted. */
+static const struct randomness_view *picture_view;
 
-static uint64_t hash_picture(const struct gfx_surface *s)
+static void randomness_scene(kui_ui *ui, const void *state, void *user)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (int32_t y = 0; y < s->height; y++) {
-        const uint32_t *row = s->pixels + (size_t)y * (size_t)s->stride;
-        for (int32_t x = 0; x < s->width; x++)
-            for (int i = 0; i < 4; i++) {
-                h ^= (row[x] >> (8 * i)) & 0xFF;
-                h *= 0x100000001b3ull;
-            }
+    (void)state;
+    (void)user;
+    kui_column(ui, .key = kui_key("column"), .width = KUI_GROW, .height = KUI_GROW, .gap = 10,
+               .background = KUI_TOKEN(KUI_C_WINDOW),
+               .pad = { .left = 20, .right = 20, .top = 10, .bottom = 10 }) {
+        parts_begin(ui, kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("column")),
+                    "");
+        randomness_view_section(ui, picture_view, 9);
+        parts_end();
     }
-    return h;
 }
 
-static uint64_t draw_randomness_picture(struct gfx_surface *s, const struct randomness_view *v,
-                                        int32_t *height)
+static void randomness_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
-    gfx_clear(s, COLOR_CONTENT);
-    controls.count = 0;
-    controls.clip = gfx_surface_rect(s);
-    controls.hover_id = controls.press_id = controls.focus_id = -1;
-    anchors.count = 0;
-    struct gfx_rect area;
-    *height = randomness_draw(s, 20, 10, 640, v, &area);
-    return hash_picture(s);
+    (void)a;
+    (void)state;
+    (void)m;
+    (void)user;
+}
+
+static int draw_randomness_picture(const char *name, const struct randomness_view *v,
+                                   uint64_t expected)
+{
+    picture_view = v;
+    struct kui_app_def def = { .size = sizeof def, .title = "randomness", .width = 680,
+                               .height = 640, .view = randomness_scene,
+                               .update = randomness_update };
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    if (r < 0)
+        return r;
+    struct gfx_surface s;
+    r = gfx_surface_alloc(&s, 680, 640);
+    if (r == 0) {
+        r = kui_app_frame(a, 680, 640);
+        if (r == 0) {
+            kui_paint(kui_app_ui(a), &s, true);
+            r = golden_check("settings", name, &s, expected);
+        }
+        gfx_surface_free(&s);
+    }
+    kui_app_destroy(a);
+    return r;
 }
 
 static void test_randomness(void)
@@ -899,12 +997,9 @@ static void test_randomness(void)
     randomness_status_text(&r, text, sizeof text);
     CHECK_STR(text, "Ready: seeded by the processor's timing at startup");
 
-    /* The golden images. */
-    struct gfx_surface s;
-    if (gfx_surface_alloc(&s, 680, 620) < 0) {
-        CHECK(!"no memory for a picture of the section");
-        return;
-    }
+    /* The golden images: before (the button), during (the area with a
+     * trail, 96 of 256 bits, the mouse failing a health test) and after
+     * (the new key). */
     fonts_init();
     static struct randomness_view v;
     memset(&v, 0, sizeof v);
@@ -919,11 +1014,7 @@ static void test_randomness(void)
     v.source[0].cap = 4;
     v.source[1].cap = 8;
     v.source[0].healthy = v.source[1].healthy = true;
-    int32_t h;
-    uint64_t before = draw_randomness_picture(&s, &v, &h);
-    CHECK(anchor_find("Your own randomness") != NULL);
-    CHECK(anchor_find("Add my randomness") != NULL);
-    CHECK(h > 0 && h <= s.height);
+    CHECK_EQ(draw_randomness_picture("randomness-before", &v, GOLDEN_RANDOMNESS_BEFORE), 0);
 
     v.stage = RANDOMNESS_TRAINING;
     v.earned_bits = 96;
@@ -936,24 +1027,11 @@ static void test_randomness(void)
         v.trail[i][1] = (int16_t)(50 + ((i * 37) % 41) - (i % 3) * 7);
     }
     v.trail_count = 40;
-    uint64_t during = draw_randomness_picture(&s, &v, &h);
-    CHECK(anchor_find("Training area") != NULL);
-    CHECK(h > 0 && h <= s.height);
+    CHECK_EQ(draw_randomness_picture("randomness-during", &v, GOLDEN_RANDOMNESS_DURING), 0);
 
     v.stage = RANDOMNESS_DONE;
     v.earned_bits = 256;
-    uint64_t after = draw_randomness_picture(&s, &v, &h);
-    CHECK(h > 0 && h <= s.height);
-
-    if (before != GOLDEN_RANDOMNESS_BEFORE || during != GOLDEN_RANDOMNESS_DURING ||
-        after != GOLDEN_RANDOMNESS_AFTER)
-        printf("settings selftest: the randomness section's pictures hash to "
-               "0x%016llx, 0x%016llx, 0x%016llx\n", (unsigned long long)before,
-               (unsigned long long)during, (unsigned long long)after);
-    CHECK(before == GOLDEN_RANDOMNESS_BEFORE);
-    CHECK(during == GOLDEN_RANDOMNESS_DURING);
-    CHECK(after == GOLDEN_RANDOMNESS_AFTER);
-    gfx_surface_free(&s);
+    CHECK_EQ(draw_randomness_picture("randomness-after", &v, GOLDEN_RANDOMNESS_AFTER), 0);
 }
 
 /* The real shell, end to end: what a hidden-shell job sees before it
@@ -1279,53 +1357,31 @@ static void test_install(void)
     CHECK(text_contains(replaces, "same version, 2.0"));
 }
 
-/* A text field (look/edit.h, through widgets.c): ASCII only, the field's
- * own keys used even when they change nothing, the caret anywhere, and
- * field_clear wiping all of the buffer. */
-static void test_fields(void)
+/* The window drawn headless (main.c's scenes), its pixels hashed: the
+ * pictures Settings keeps when it moves to kui (TK7). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static void test_pictures(void)
 {
-    static char text[FIELD_MAX];
-    static struct look_edit f = LOOK_EDIT_ON(text);
-    struct input_event key = { .type = INPUT_EVENT_KEY, .action = KEY_ACTION_PRESS };
-    key.key = KEY_BACKSPACE;
-    CHECK(field_key(&f, &key));                     /* empty: used all the same */
-    key.key = 0;
-    key.codepoint = 'b';
-    CHECK(field_key(&f, &key));
-    key.codepoint = 0xE9;                           /* e acute: refused, used */
-    CHECK(field_key(&f, &key));
-    CHECK_STR(text, "b");
-    key.codepoint = 0;
-    key.key = KEY_HOME;
-    CHECK(field_key(&f, &key));
-    key.key = 0;
-    key.codepoint = 'a';
-    field_key(&f, &key);
-    CHECK_STR(text, "ab");                          /* typed at the caret */
-    key.codepoint = 0;
-    key.key = KEY_UP;
-    CHECK(!field_key(&f, &key));                    /* not the field's */
-    field_secret(&f, true);
-    CHECK(f.flags & LOOK_EDIT_SECRET);
-    field_secret(&f, false);
-    CHECK(!(f.flags & LOOK_EDIT_SECRET));
-    field_set(&f, "longer text");
-    field_set(&f, "x");
-    field_clear(&f);
-    bool zero = f.length == 0 && f.cursor == 0 && f.anchor == 0;
-    for (size_t i = 0; i < sizeof text; i++)
-        zero = zero && text[i] == 0;
-    CHECK(zero);
-    /* A full field: one more character is refused (used, though). */
-    char full[FIELD_MAX];
-    memset(full, '7', sizeof full - 1);
-    full[sizeof full - 1] = '\0';
-    field_set(&f, full);
-    key.key = 0;
-    key.codepoint = '8';
-    CHECK(field_key(&f, &key));
-    CHECK_EQ(f.length, FIELD_MAX - 1);
-    field_clear(&f);
+    static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
+        [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xd1c5fa016a32da6eull },
+        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x85e3bac4a25efc70ull },
+        [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
+        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
+        [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
+        [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x45263c544a1edf28ull },
+    };
+    for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
+        struct gfx_surface pic;
+        int r = settings_scene(i, &pic);
+        CHECK(r == 0);
+        if (r < 0)
+            continue;
+        CHECK(golden_check("settings", scenes[i].name, &pic, scenes[i].expected) == 0);
+        gfx_surface_free(&pic);
+    }
 }
 
 int selftest_run(void)
@@ -1350,8 +1406,8 @@ int selftest_run(void)
     test_install();
     test_licences();
     test_anchors();
-    test_fields();
     test_randomness();
+    test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;
 }

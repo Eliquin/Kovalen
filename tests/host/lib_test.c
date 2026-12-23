@@ -22,6 +22,11 @@
  *   errno      every code abi/errno.h defines has a name and a plain
  *              explanation (the list comes from the header itself:
  *              build/host/errno_codes.h, made by the GNUmakefile)
+ *   json_text  user/lib/json_text.c, the /bin commands' and `files --json`'s
+ *              JSON strings: escapes, valid UTF-8 kept, every invalid
+ *              form (stray, overlong, surrogate, past U+10FFFF, cut short)
+ *              one \ufffd per byte; random bytes always give valid UTF-8
+ *              and never a raw control character
  *   crc32      the constant tables (K442) rebuilt from their polynomials,
  *              entry by entry; the standard check values of CRC-32 and
  *              CRC-32C; pieces give the same result as the whole
@@ -45,6 +50,7 @@
 #include "lib/entropy_health.h"
 #include "lib/random_seed_file.h"
 #include "lib/crc32.h"
+#include "../../user/include/json_text.h"
 
 static unsigned failures;
 
@@ -852,6 +858,98 @@ static void test_crc32(void)
     }
 }
 
+/* ----------------------------------------------------------- json_text -- */
+
+/* The whole text as JSON string contents (no quotes). */
+static size_t json_all(const char *in, size_t length, char *out, size_t size)
+{
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (length > 0) {
+        char piece[JSON_TEXT_PIECE_MAX];
+        size_t used;
+        size_t k = json_text_piece(p, length, piece, &used);
+        if (k < 1 || k > JSON_TEXT_PIECE_MAX || used < 1 || used > length || n + k >= size)
+            return (size_t)-1;
+        memcpy(out + n, piece, k);
+        n += k;
+        p += used;
+        length -= used;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/* A strict UTF-8 check of its own (not json_utf8_length): no overlong
+ * form, no surrogate, nothing past U+10FFFF. */
+static int strict_utf8(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        unsigned c = s[i], len, cp;
+        if (c < 0x80) { i++; continue; }
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else return 0;
+        if (i + len > n)
+            return 0;
+        for (unsigned k = 1; k < len; k++) {
+            if ((s[i + k] & 0xC0) != 0x80)
+                return 0;
+            cp = cp << 6 | (s[i + k] & 0x3F);
+        }
+        static const unsigned least[5] = { 0, 0, 0x80, 0x800, 0x10000 };
+        if (cp < least[len] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return 0;
+        i += len;
+    }
+    return 1;
+}
+
+static void test_json_text(void)
+{
+    char out[256];
+    CHECK(json_all("plain", 5, out, sizeof out) == 5 && strcmp(out, "plain") == 0);
+    CHECK(json_all("a\"b\\c\n\t\x01\x7f", 9, out, sizeof out) != (size_t)-1 &&
+          strcmp(out, "a\\\"b\\\\c\\n\\t\\u0001\\u007f") == 0);
+    /* Valid UTF-8 of every length stays as it is. */
+    const char *good = "\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80 \xF4\x8F\xBF\xBF \xED\x9F\xBF";
+    CHECK(json_all(good, strlen(good), out, sizeof out) == strlen(good) &&
+          strcmp(out, good) == 0);
+    /* Each invalid form: one \ufffd per byte it couldn't use. */
+    static const struct { const char *in; const char *want; } bad[] = {
+        { "\x80", "\\ufffd" },                          /* a stray continuation */
+        { "\xC0\x80", "\\ufffd\\ufffd" },               /* overlong NUL         */
+        { "\xC1\xBF", "\\ufffd\\ufffd" },               /* overlong             */
+        { "\xE0\x80\x80", "\\ufffd\\ufffd\\ufffd" },    /* overlong, 3 bytes    */
+        { "\xF0\x80\x80\x80", "\\ufffd\\ufffd\\ufffd\\ufffd" },
+        { "\xED\xA0\x80", "\\ufffd\\ufffd\\ufffd" },    /* a surrogate          */
+        { "\xF4\x90\x80\x80", "\\ufffd\\ufffd\\ufffd\\ufffd" }, /* past U+10FFFF */
+        { "\xF5\x80", "\\ufffd\\ufffd" },
+        { "\xFF", "\\ufffd" },
+        { "a\xE2\x82", "a\\ufffd\\ufffd" },             /* cut short at the end */
+        { "\xE2\x82z", "\\ufffd\\ufffdz" },             /* cut short mid-text   */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(json_all(bad[i].in, strlen(bad[i].in), out, sizeof out) != (size_t)-1 &&
+              strcmp(out, bad[i].want) == 0);
+    /* Random bytes: always valid UTF-8, never a raw control character. */
+    for (int round = 0; round < 20000; round++) {
+        unsigned char in[24];
+        size_t n = 1 + rnd() % sizeof in;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char b = (unsigned char)rnd();
+            in[i] = b == 0 ? 0x80 : b;          /* a C string: no NUL inside */
+        }
+        static char big[24 * JSON_TEXT_PIECE_MAX + 1];
+        size_t m = json_all((const char *)in, n, big, sizeof big);
+        int raw_control = 0;
+        for (size_t i = 0; m != (size_t)-1 && i < m; i++)
+            raw_control |= (unsigned char)big[i] < 0x20 || big[i] == 0x7f;
+        CHECK(m != (size_t)-1 && strict_utf8((const unsigned char *)big, m) && !raw_control);
+    }
+}
+
 int main(void)
 {
     test_unicode();
@@ -863,11 +961,12 @@ int main(void)
     test_entropy_health();
     test_random_seed();
     test_crc32();
+    test_json_text();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;
     }
     printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health, the "
-           "saved seed and crc32 passed\n");
+           "saved seed, crc32 and json_text passed\n");
     return 0;
 }

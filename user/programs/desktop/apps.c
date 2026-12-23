@@ -382,26 +382,53 @@ void app_launch(int index, const char *argument)
     }
 }
 
+int command_split(char *line, const char **argv, size_t *argc)
+{
+    /* Words apart by blanks; a word in double quotes keeps its blanks
+     * ("My notes.txt"), the quotes dropped. Nothing is escaped: a
+     * Kovalen file name can't hold a '"' typed here. */
+    size_t n = 0;
+    char *in = line, *out = line;
+    *argc = 0;
+    while (*in != '\0') {
+        while (*in == ' ')
+            in++;
+        if (*in == '\0')
+            break;
+        if (n == PROGRAM_WORDS_MAX)
+            return -E2BIG;
+        char *word = out;
+        bool quoted = false;
+        while (*in != '\0' && (quoted || *in != ' ')) {
+            if (*in == '"')
+                quoted = !quoted;
+            else
+                *out++ = *in;
+            in++;
+        }
+        if (quoted)
+            return -EINVAL;             /* a quote not closed */
+        if (*in == ' ')
+            in++;
+        *out++ = '\0';
+        argv[n++] = word;
+    }
+    if (n == 0 || argv[0][0] == '\0')
+        return -ENOENT;                 /* no program name ("" or blanks) */
+    *argc = n;
+    return 0;
+}
+
 int program_launch(const char *command_line)
 {
-    /* Split "imgview /res/user.bmp" into words (no quoting: Kovalen file
-     * names in /res have no spaces). */
     char copy[TEXT_MAX];
-    strlcpy(copy, command_line, sizeof copy);
-    const char *argv[8];
-    size_t argc = 0;
-    char *p = copy;
-    while (*p != '\0' && argc < 8) {
-        while (*p == ' ')
-            *p++ = '\0';
-        if (*p == '\0')
-            break;
-        argv[argc++] = p;
-        while (*p != '\0' && *p != ' ')
-            p++;
-    }
-    if (argc == 0)
-        return -EINVAL;
+    if (strlcpy(copy, command_line, sizeof copy) >= sizeof copy)
+        return -ENAMETOOLONG;
+    const char *argv[PROGRAM_WORDS_MAX];
+    size_t argc;
+    int err = command_split(copy, argv, &argc);
+    if (err < 0)
+        return err;
     /* If it is one of ours, it gets its icon and name. */
     int app = -1;
     for (int i = 0; i < app_count; i++)

@@ -28,7 +28,7 @@
  */
 #include "settingsapp.h"
 
-enum { ID_PICTURE = 1, ID_FIT };
+enum { ID_PICTURE = 1, ID_FIT, ID_BROWSE };
 
 #define MAX_PICTURES 16
 #define THUMB_W      256
@@ -277,11 +277,8 @@ static uint64_t work(uint64_t now)
             }
         }
     } else {
-        add_picture(queue[queue_next++]);
-        app_redraw();               /* a new tile (or the end of the spinner) */
+        add_picture(queue[queue_next++]);  /* a new tile (or the spinner's end) */
     }
-    if (loading())
-        app_animate();
     return loading() ? now : UINT64_MAX;
 }
 
@@ -361,55 +358,56 @@ static void draw_screen(struct gfx_surface *s, struct gfx_rect r, const struct p
     s->clip = saved;
 }
 
-static void draw_tile(struct gfx_surface *s, struct gfx_rect tile, int index, bool selected)
+/* Painters: the preview (user NULL) and one per tile (user: its index
+ * + 1). Their version changes with what they show, so kui repaints a
+ * tile only when its picture arrives, and the preview when the choice,
+ * the fit or the layout changes. */
+static void paint_tile(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
 {
-    const struct picture *p = &pictures[index];
-    struct gfx_rect img = gfx_rect_make(tile.x, tile.y, TILE_W, TILE_H);
-    bool hover = control_hovered(ID_PICTURE, index);
-    struct gfx_rect saved = s->clip;
-    gfx_set_clip(s, gfx_rect_intersect(saved, img));
-    draw_placed(s, img, index == 0 ? NULL : p, "fill");
-    s->clip = saved;
-    /* Round the corners off by painting the background over them. */
-    gfx_draw_round_rect(s, gfx_rect_inset(img, 3), 9, 3, COLOR_CONTENT);
-    if (selected) {
-        gfx_draw_round_rect(s, gfx_rect_inset(img, 3), 9, 2, COLOR_ACCENT);
-        draw_check_badge(s, (float)(img.x + img.w - 13), (float)(img.y + 13), 8.0f);
-    } else {
-        gfx_draw_round_rect(s, img, 6, 1,
-                            hover ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x90)
-                                  : gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
-    }
+    (void)theme;
+    (void)scale;
+    int index = (int)(uintptr_t)user - 1;
+    if (index < 0 || index >= picture_count)
+        return;
+    draw_placed(s, r, index == 0 ? NULL : &pictures[index], "fill");
     if (index == 0)
-        gfx_draw_text_in(s, fonts.normal, img, "No picture", GFX_ALIGN_CENTER,
+        gfx_draw_text_in(s, fonts.normal, r, "No picture", GFX_ALIGN_CENTER,
                          gfx_rgba(0xFF, 0xFF, 0xFF, 0xC0));
-    gfx_draw_text_in(s, selected ? fonts.bold : fonts.normal,
-                     gfx_rect_make(tile.x, img.y + img.h + 6, TILE_W, 18), p->label,
-                     GFX_ALIGN_CENTER, selected ? COLOR_TEXT : COLOR_TEXT_2);
-    if (control_focused(ID_PICTURE, index) && controls.focus_visible)
-        draw_focus_ring(s, gfx_rect_inset(img, 2), 8);
-    control_add(gfx_rect_make(tile.x, tile.y, TILE_W, TILE_H + 26), ID_PICTURE, index,
-                CONTROL_CHOICE, true);
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static void paint_screen(void *user, struct gfx_surface *s, struct gfx_rect r,
+                         const struct kui_theme *theme, uint32_t scale)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
+    (void)user;
+    (void)theme;
+    (void)scale;
+    int selected = selected_index();
+    draw_screen(s, gfx_rect_inset(r, 6), selected > 0 ? &pictures[selected] : NULL,
+                fit_keys[current_fit()]);
+}
+
+static struct kui_painter tile_painters[MAX_PICTURES];
+static struct kui_painter screen_painter = { .paint = paint_screen };
+
+static void view(kui_ui *ui)
+{
     int selected = selected_index();
     int fit = current_fit();
     const char *file = current_file();
 
-    /* The current choice: preview, name, and how it fits. */
+    /* The current choice: preview, name, how it fits, Browse. */
     int32_t screen_w = app.screen_w > 0 ? app.screen_w : 16;
     int32_t screen_h = app.screen_h > 0 ? app.screen_h : 10;
-    int32_t pw = w >= 520 ? 216 : 150;
-    int32_t ph = (int32_t)((int64_t)pw * screen_h / screen_w);
-    struct gfx_rect card = gfx_rect_make(x, y, w, ph + 40);
-    draw_card(s, card);
-    struct gfx_rect screen = gfx_rect_make(x + 22, y + 20, pw, ph);
-    draw_screen(s, screen, selected > 0 ? &pictures[selected] : NULL, fit_keys[fit]);
-    int32_t tx = screen.x + screen.w + 26, tw = x + w - 18 - tx;
-    int32_t ty = y + 22;
+    int32_t pw = 228;
+    int32_t ph = (int32_t)((int64_t)(pw - 12) * screen_h / screen_w) + 12;
+    bool pantheon = app.desktop == NULL ||
+                    strcmp(settings_get_string(app.desktop, "layout", "style", "pantheon"),
+                           "classic") != 0;
+    screen_painter.version = (uint64_t)(selected + 2) << 8 | (uint64_t)fit << 4 |
+                             (pantheon ? 1u : 0u) |
+                             (uint64_t)(selected > 0 && pictures[selected].thumb.pixels != NULL)
+                                 << 3;
     char pending[48];
     const char *title = "A picture that can't be shown";
     if (selected >= 0) {
@@ -418,79 +416,146 @@ static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
         label_of(file, pending, sizeof pending);
         title = pending;            /* its thumbnail is on the way */
     }
-    gfx_draw_text_fit(s, fonts.medium, tx, ty, title, tw, COLOR_TEXT);
-    ty += fonts.medium->line_height + 2;
-    gfx_draw_text_fit(s, fonts.small, tx, ty,
-                      file[0] != '\0' ? file : "The plain blue gradient", tw, COLOR_TEXT_3);
-    ty += fonts.small->line_height + 14;
-    if (selected != 0) {
-        struct gfx_rect seg = ui_segmented(s, tx + segmented_width(fit_labels, 3), ty + 15,
-                                           ID_FIT, fit_labels, 3, fit, true);
-        anchor_add("How it fits", seg);
+    kui_row(ui, .key = part_anchor_key("Current wallpaper"), .width = KUI_GROW, .gap = 20, .align_y = KUI_CENTER,
+            .background = KUI_TOKEN(KUI_C_CARD), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
+            .radius = 8, .pad = { .left = 16, .right = 16, .top = 16, .bottom = 16 },
+            .name = "Current wallpaper") {
+        kui_custom(ui, .painter = &screen_painter, .width = KUI_FIXED(pw),
+                   .height = KUI_FIXED(ph), .name = "Preview of the desktop");
+        kui_column(ui, .width = KUI_GROW, .gap = 6) {
+            kui_text(ui, title, .font = KUI_FONT(KUI_F_SUBTITLE), .flags = KUI_WRAP,
+                     .width = KUI_GROW);
+            kui_text(ui, file[0] != '\0' ? file : "The plain blue gradient",
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3),
+                     .flags = KUI_WRAP, .width = KUI_GROW);
+            kui_row(ui, .key = kui_key("actions"), .gap = 8, .pad = { .top = 6 }) {
+                kui_button(ui, "Browse...", .key = kui_key("browse"), .msg = PM(ID_BROWSE),
+                           .name = "Choose a picture from a folder",
+                           .flags = app_headless() ? KUI_DISABLED : 0);
+            }
+        }
     }
-    anchor_add("Current wallpaper", card);
-    y += card.h + GAP_AFTER_CARD;
-    if (selected != 0)
-        y = draw_note(s, x, y, w, fit_notes[fit]) + GAP_SECTION;
-    else
-        y += GAP_SECTION - GAP_AFTER_CARD;
+    if (selected != 0) {
+        part_card_open(ui, "fit");
+        part_choices(ui, "How it fits", fit_notes[fit], ID_FIT, fit_labels, 3, fit, true);
+        part_close(ui);
+    }
 
     /* Every picture there is. */
-    y = draw_heading(s, x, y, w, "Pictures");
-    int32_t gap = 18;
-    int columns = (w + gap) / (TILE_W + gap);
+    part_heading(ui, "Pictures");
+    int32_t width = 0, height = 0;
+    kui_frame_points(ui, &width, &height);
+    int32_t room = width - 220 - 56;
+    if (room > 680)
+        room = 680;
+    int columns = (int)((room + 16) / (TILE_W + 16));
     if (columns < 1)
         columns = 1;
-    for (int i = 0; i < picture_count; i++) {
-        int32_t tx2 = x + (i % columns) * (TILE_W + gap);
-        int32_t ty2 = y + (i / columns) * (TILE_H + 26 + gap);
-        draw_tile(s, gfx_rect_make(tx2, ty2, TILE_W, TILE_H + 26), i, i == selected);
+    kui_grid(ui, .key = kui_key("pictures"), .width = KUI_GROW, .columns = (uint8_t)columns,
+             .gap = 16, .name = "Pictures") {
+        for (int i = 0; i < picture_count; i++) {
+            struct kui_painter *tp = &tile_painters[i];
+            tp->paint = paint_tile;
+            tp->user = (void *)(uintptr_t)(i + 1);
+            tp->version = (uint64_t)(i + 1) << 1 | (pictures[i].thumb.pixels != NULL);
+            bool chosen = i == selected;
+            kui_column(ui, KUI_KEY_N("tile", (uint64_t)i), .width = KUI_GROW, .gap = 6,
+                       .align_x = KUI_CENTER) {
+                kui_custom(ui, .painter = tp, .width = KUI_FIXED(TILE_W),
+                           .height = KUI_FIXED(TILE_H), .radius = 6,
+                           .border = KUI_TOKEN(chosen ? KUI_C_ACCENT : KUI_C_CARD_BORDER),
+                           .msg = PMC(ID_PICTURE, i), .name = pictures[i].label);
+                kui_radio(ui, pictures[i].label, .key = kui_key("pick"), .checked = chosen,
+                          .msg = PMC(ID_PICTURE, i));
+            }
+        }
+        if (loading()) {
+            /* One more tile: a spinner while pictures are still coming. */
+            kui_column(ui, .key = kui_key("loading"), .width = KUI_GROW, .gap = 6,
+                       .align_x = KUI_CENTER) {
+                kui_column(ui, .width = KUI_FIXED(TILE_W), .height = KUI_FIXED(TILE_H),
+                           .radius = 6, .border = KUI_TOKEN(KUI_C_CARD_BORDER),
+                           .align_x = KUI_CENTER, .align_y = KUI_CENTER) {
+                    kui_spinner(ui, .name = "Loading pictures");
+                }
+                kui_text(ui, "Loading...", .color = KUI_TOKEN(KUI_C_TEXT_3));
+            }
+        }
     }
-    int tiles = picture_count;
-    if (loading()) {
-        /* One more tile: a spinner while pictures are still coming. */
-        int32_t tx2 = x + (tiles % columns) * (TILE_W + gap);
-        int32_t ty2 = y + (tiles / columns) * (TILE_H + 26 + gap);
-        struct gfx_rect img = gfx_rect_make(tx2, ty2, TILE_W, TILE_H);
-        gfx_draw_round_rect(s, img, 6, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
-        draw_spinner(s, (float)(img.x + img.w / 2), (float)(img.y + img.h / 2), 10.0f);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(tx2, img.y + img.h + 6, TILE_W, 18),
-                         "Loading...", GFX_ALIGN_CENTER, COLOR_TEXT_3);
-        app_animate();
-        tiles++;
-    }
-    y += ((tiles + columns - 1) / columns) * (TILE_H + 26 + gap);
-    y = draw_note(s, x, y, w,
-                  "Copy a picture (BMP, PNG, JPEG or GIF) into your home folder (or its Pictures folder) to see "
-                  "it here. The desktop shows a new wallpaper within two seconds.");
-    return y - area.y;
+    part_note(ui, "Browse picks a picture anywhere (BMP, PNG, JPEG or GIF); pictures in your "
+                  "home folder or its Pictures folder show here by themselves. The desktop "
+                  "shows a new wallpaper within two seconds.");
 }
 
-static void activate(int id, int value)
+static void choose(const char *path)
+{
+    if (app.desktop == NULL || strcmp(path, current_file()) == 0)
+        return;
+    settings_set_string(app.desktop, "wallpaper", "file", path);
+    app_save_desktop();
+}
+
+static void update(int id, int value, const struct kui_msg *m)
 {
     if (id == ID_PICTURE && value >= 0 && value < picture_count) {
-        if (value == selected_index())
-            return;
-        settings_set_string(app.desktop, "wallpaper", "file", pictures[value].path);
-        app_save_desktop();
+        if (value != selected_index())
+            choose(pictures[value].path);
     } else if (id == ID_FIT && value >= 0 && value < 3) {
-        if (value == current_fit())
+        if (value != current_fit() && app.desktop != NULL) {
+            settings_set_string(app.desktop, "wallpaper", "fit", fit_keys[value]);
+            app_save_desktop();
+        }
+    } else if (id == ID_BROWSE && m->what != KUI_WHAT_CHOSEN) {
+        char start[FILE_PATH_MAX] = "";
+        struct account_entry me;
+        if (identity(&me) == 0)
+            snprintf(start, sizeof start, "/home/%s/Pictures", me.name);
+        int r = app_choose(ID_BROWSE, WM_CHOOSE_OPEN, start, "png jpg jpeg bmp gif");
+        if (r < 0)
+            app_toast(true, r == -EBUSY ? "A file chooser is open already."
+                                        : "The file chooser couldn't be opened: %s.",
+                      error_name(r));
+    } else if (id == ID_BROWSE) {
+        /* The chooser's answer: the path, and a handle we don't need (the
+         * desktop opens the picture itself). */
+        if (m->value >= 0)
+            handle_close((int)m->value);
+        if (m->value == -ECANCELED)
             return;
-        settings_set_string(app.desktop, "wallpaper", "fit", fit_keys[value]);
-        app_save_desktop();
+        if (m->value < 0) {
+            app_toast(true, "That picture couldn't be opened: %s.", error_name((int)m->value));
+            return;
+        }
+        char path[FILE_PATH_MAX];
+        if (m->text == NULL || m->text_len == 0 || m->text_len >= sizeof path) {
+            app_toast(true, "The chosen path is too long.");
+            return;
+        }
+        memcpy(path, m->text, m->text_len);
+        path[m->text_len] = '\0';
+        if (!is_picture_name(path)) {
+            app_toast(true, "Choose a BMP, PNG, JPEG or GIF picture.");
+            return;
+        }
+        choose(path);
+        /* It joins the tiles, loaded next. */
+        if (!known(path) && !queued(path)) {
+            enqueue(path);
+            app_work_soon();
+        }
     }
-    app_redraw();
 }
 
 const struct page page_wallpaper = {
     .name = "Wallpaper",
-    .key = "wallpaper",
+    .key = "personalisation/wallpaper",
+    .aliases = "wallpaper|background",
     .keywords = "Desktop picture=Pictures|Background=Pictures|Pictures|"
                 "Fill=How it fits|Fit=How it fits|Stretch=How it fits|How it fits|"
-                "Current wallpaper",
+                "Current wallpaper|Browse=Current wallpaper|Choose a picture=Current wallpaper",
     .icon = ICON_WALLPAPER,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
     .work = work,
 };

@@ -172,7 +172,7 @@ void draw_battery_glyph(struct gfx_surface *s, float cx, float cy, uint32_t colo
 static void separator(struct gfx_surface *s, int32_t *y)
 {
     if (s != NULL)
-        gfx_draw_hline(s, P.x + 14, *y + 4, P.w - 28, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+        gfx_draw_hline(s, P.x + 14, *y + 4, P.w - 28, look.separator);
     *y += 10;
 }
 
@@ -224,11 +224,11 @@ static int32_t power_mode_row(struct gfx_surface *s, int32_t y)
             continue;
         bool on = i == chosen;
         uint32_t fill = on ? FLAT_ACCENT : bt.mode_hover == (int)i
-                                               ? gfx_rgba(0x80, 0x80, 0x80, 0x50)
+                                               ? look.separator
                                                : gfx_rgba(0x80, 0x80, 0x80, 0x28);
         gfx_fill_round_rect(s, r, 6, fill);
         gfx_draw_text_in(s, desktop.font_small, r, mode_names[i], GFX_ALIGN_CENTER,
-                         on ? gfx_rgb(0xFF, 0xFF, 0xFF) : FLAT_TEXT);
+                         on ? look.on_accent : FLAT_TEXT);
     }
     y += ROW + 8;
     separator(s, &y);
@@ -247,7 +247,7 @@ static int32_t layout(struct gfx_surface *s)
         battery_summary(text, sizeof text);
         bool low = percent_known(bt.p.percent) && bt.p.percent <= 100 && !on_ac();
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(P.x + 48, P.y + 28, 240, 16), text,
-                         GFX_ALIGN_LEFT, low ? gfx_rgb(0xFF, 0x7A, 0x6A) : FLAT_TEXT_DIM);
+                         GFX_ALIGN_LEFT, low ? (look.dark ? gfx_rgb(0xFF, 0x7A, 0x6A) : look.danger) : FLAT_TEXT_DIM);
     }
     int32_t y = P.y + 52;
     row(s, &y, "State", state_name(bt.p.state));

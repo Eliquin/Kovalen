@@ -169,12 +169,13 @@ static void test_choices(const struct kui_theme *dark, const struct kui_theme *l
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        fprintf(stderr, "usage: kui_test DARK.theme LIGHT.theme\n");
+    if (argc != 4) {
+        fprintf(stderr, "usage: kui_test DARK.theme LIGHT.theme HIGH-CONTRAST.theme\n");
         return 2;
     }
     const struct kui_theme *builtin = kui_theme_builtin();
     struct kui_theme_error err;
+    struct kui_theme partial_hc;
 
     /* Names: present, unique, out of range is NULL. */
     for (int i = 0; i < KUI_COLOR_COUNT; i++) {
@@ -229,6 +230,112 @@ int main(int argc, char **argv)
         double c = contrast(light.color[KUI_C_ON_ACCENT], light.color[KUI_C_ACCENT]);
         CHECK(c >= 4.5, "light on-accent on accent: %.2f:1", c);
     }
+
+    /* TK9: high-contrast.theme == the built-in one, and every pair the
+     * toolkit draws meets WCAG: text 7:1 (AAA), edges and graphics 3:1. */
+    char *hc_text = read_file(argv[3], &n);
+    struct kui_theme hc;
+    r = kui_theme_parse(hc_text, n, NULL, &hc, &err);
+    CHECK(r == 0, "high-contrast.theme refused: line %u: %s", err.line, err.message);
+    if (r == 0) {
+        const struct kui_theme *built = kui_theme_builtin_high_contrast();
+        CHECK(memcmp(&hc, built, sizeof hc) == 0, "high-contrast.theme differs from the built-in");
+        for (int i = 0; i < KUI_COLOR_COUNT; i++)
+            CHECK(hc.color[i] == built->color[i], "high contrast %s: %08X, built in %08X",
+                  kui_color_name(i), hc.color[i], built->color[i]);
+        CHECK(strcmp(hc.name, "High contrast black") == 0, "high contrast name %s", hc.name);
+        CHECK(kui_theme_is_high_contrast(&hc) && !kui_theme_is_high_contrast(&dark) &&
+              !kui_theme_is_high_contrast(&light) && !kui_theme_is_high_contrast(NULL),
+              "contrast = high not read");
+        for (int i = 0; i < KUI_SIZE_COUNT; i++)
+            CHECK(hc.size[i] == builtin->size[i], "high contrast size %s differs", kui_size_name(i));
+        /* no see-through faces: only the shadows (clear) and the dim behind
+         * a dialog have an alpha */
+        for (int i = 0; i < KUI_COLOR_COUNT; i++) {
+            bool clear = i == KUI_C_KNOB_SHADOW || i == KUI_C_FLYOUT_SHADOW ||
+                         i == KUI_C_DIALOG_SHADOW || i == KUI_C_WINDOW_SHADOW ||
+                         i == KUI_C_WINDOW_SHADOW_AWAY;
+            if (clear)
+                CHECK((hc.color[i] >> 24) == 0, "high contrast %s isn't clear", kui_color_name(i));
+            else if (i != KUI_C_DIM)
+                CHECK((hc.color[i] >> 24) == 0xFF, "high contrast %s is see-through",
+                      kui_color_name(i));
+        }
+        static const struct { enum kui_color_token ink, ground; double least; } pairs[] = {
+            /* text on what it sits on: 7:1 */
+            { KUI_C_TEXT, KUI_C_WINDOW, 7 }, { KUI_C_TEXT_2, KUI_C_WINDOW, 7 },
+            { KUI_C_TEXT_3, KUI_C_WINDOW, 7 }, { KUI_C_DISABLED, KUI_C_WINDOW, 7 },
+            { KUI_C_LINK, KUI_C_WINDOW, 7 }, { KUI_C_LINK_HOVER, KUI_C_WINDOW, 7 },
+            { KUI_C_GOOD, KUI_C_WINDOW, 7 }, { KUI_C_WARNING, KUI_C_WINDOW, 7 },
+            { KUI_C_DANGER, KUI_C_WINDOW, 7 }, { KUI_C_AGENT, KUI_C_WINDOW, 7 },
+            { KUI_C_TEXT, KUI_C_CARD, 7 }, { KUI_C_TEXT, KUI_C_DIALOG, 7 },
+            { KUI_C_TEXT, KUI_C_FLYOUT, 7 }, { KUI_C_TEXT, KUI_C_SIDEBAR, 7 },
+            { KUI_C_TEXT, KUI_C_TOOLBAR, 7 }, { KUI_C_TEXT, KUI_C_EDITOR, 7 },
+            { KUI_C_TEXT, KUI_C_HOVER, 7 }, { KUI_C_TEXT, KUI_C_PRESSED, 7 },
+            { KUI_C_TEXT, KUI_C_BUTTON, 7 }, { KUI_C_TEXT, KUI_C_BUTTON_HOVER, 7 },
+            { KUI_C_TEXT, KUI_C_BUTTON_PRESSED, 7 }, { KUI_C_TEXT, KUI_C_BOX, 7 },
+            { KUI_C_TEXT, KUI_C_BOX_HOVER, 7 }, { KUI_C_TEXT, KUI_C_BOX_FOCUSED, 7 },
+            { KUI_C_TEXT, KUI_C_FIELD, 7 }, { KUI_C_TEXT, KUI_C_ROW_CHOSEN, 7 },
+            { KUI_C_TEXT, KUI_C_WEEKEND, 7 }, { KUI_C_TEXT, KUI_C_SUGGESTION, 7 },
+            { KUI_C_TEXT, KUI_C_PANEL, 7 }, { KUI_C_TEXT, KUI_C_PANEL_PILL, 7 },
+            { KUI_C_TEXT, KUI_C_TITLE_BAR, 7 }, { KUI_C_TEXT, KUI_C_TITLE_BAR_AWAY, 7 },
+            { KUI_C_DISABLED, KUI_C_HOVER, 7 }, { KUI_C_LINK, KUI_C_HOVER, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_ACCENT, 7 }, { KUI_C_ON_ACCENT, KUI_C_ACCENT_HOVER, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_ACCENT_PRESSED, 7 }, { KUI_C_ON_ACCENT, KUI_C_MENU_HOVER, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_ROW_SELECTED, 7 }, { KUI_C_ON_ACCENT, KUI_C_TILE_SELECTED, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_ROW_SELECTED_AWAY, 7 }, { KUI_C_ON_ACCENT, KUI_C_TAB_CHOSEN, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_TEXT_SELECTION, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_TEXT_SELECTION_AWAY, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_BUTTON_DANGER, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_BUTTON_DANGER_HOVER, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_BUTTON_DANGER_PRESSED, 7 },
+            { KUI_C_ON_ACCENT, KUI_C_WARNING, 7 }, { KUI_C_ON_ACCENT, KUI_C_DANGER, 7 },
+            /* the resource colours are legend text too */
+            { KUI_C_RESOURCE_CPU, KUI_C_WINDOW, 7 }, { KUI_C_RESOURCE_MEMORY, KUI_C_WINDOW, 7 },
+            { KUI_C_RESOURCE_DISK, KUI_C_WINDOW, 7 }, { KUI_C_RESOURCE_NETWORK, KUI_C_WINDOW, 7 },
+            { KUI_C_RESOURCE_GPU, KUI_C_WINDOW, 7 },
+            { KUI_C_RESOURCE_TEMPERATURE, KUI_C_WINDOW, 7 },
+            { KUI_C_RESOURCE_SOUND, KUI_C_WINDOW, 7 },
+            { KUI_C_RESOURCE_BATTERY, KUI_C_WINDOW, 7 },
+            /* edges, the ring, tracks, knobs and lines: 3:1 */
+            { KUI_C_FOCUS_RING, KUI_C_WINDOW, 3 }, { KUI_C_CARD_BORDER, KUI_C_WINDOW, 3 },
+            { KUI_C_SEPARATOR, KUI_C_WINDOW, 3 }, { KUI_C_TOOLBAR_LINE, KUI_C_WINDOW, 3 },
+            { KUI_C_BOX_EDGE, KUI_C_BOX, 3 }, { KUI_C_BOX_BOTTOM, KUI_C_BOX, 3 },
+            { KUI_C_FIELD_BORDER, KUI_C_FIELD, 3 }, { KUI_C_DIALOG_BORDER, KUI_C_WINDOW, 3 },
+            { KUI_C_WINDOW_EDGE, KUI_C_WINDOW, 3 }, { KUI_C_WINDOW_EDGE_AWAY, KUI_C_WINDOW, 3 },
+            { KUI_C_PANEL_EDGE, KUI_C_PANEL, 3 }, { KUI_C_ACCENT, KUI_C_WINDOW, 3 },
+            { KUI_C_SWITCH_OFF, KUI_C_WINDOW, 3 }, { KUI_C_SWITCH_KNOB, KUI_C_SWITCH_OFF, 3 },
+            { KUI_C_SWITCH_KNOB_OFF, KUI_C_WINDOW, 3 }, { KUI_C_SLIDER_TRACK, KUI_C_WINDOW, 3 },
+            { KUI_C_PROGRESS_TRACK, KUI_C_WINDOW, 3 }, { KUI_C_ACCENT, KUI_C_PROGRESS_TRACK, 3 },
+            { KUI_C_ACCENT, KUI_C_SLIDER_TRACK, 3 }, { KUI_C_KNOB, KUI_C_SLIDER_TRACK, 3 },
+            { KUI_C_KNOB_OFF, KUI_C_WINDOW, 3 }, { KUI_C_SCROLL_THUMB, KUI_C_WINDOW, 3 },
+            { KUI_C_GRID_LINE, KUI_C_WINDOW, 3 }, { KUI_C_CELL_LINE, KUI_C_WINDOW, 3 },
+            { KUI_C_SHARE_LINE, KUI_C_SHARE_GROUND, 3 }, { KUI_C_EMPTY_GLYPH, KUI_C_WINDOW, 3 },
+            { KUI_C_FOCUS_RING, KUI_C_ROW_CHOSEN, 3 }, { KUI_C_ACCENT, KUI_C_ROW_CHOSEN, 3 },
+        };
+        for (size_t k = 0; k < sizeof pairs / sizeof pairs[0]; k++) {
+            double c = contrast(hc.color[pairs[k].ink], hc.color[pairs[k].ground]);
+            CHECK(c >= pairs[k].least, "high contrast %s on %s: %.2f:1, needs %.0f:1",
+                  kui_color_name(pairs[k].ink), kui_color_name(pairs[k].ground), c,
+                  pairs[k].least);
+        }
+        /* eight resource colours, eight different ones */
+        for (int a = KUI_C_RESOURCE_CPU; a <= KUI_C_RESOURCE_BATTERY; a++)
+            for (int b = a + 1; b <= KUI_C_RESOURCE_BATTERY; b++)
+                CHECK(hc.color[a] != hc.color[b], "high contrast %s = %s", kui_color_name(a),
+                      kui_color_name(b));
+        /* disabled is not any status colour: it must read as disabled only */
+        CHECK(hc.color[KUI_C_DISABLED] != hc.color[KUI_C_GOOD] &&
+              hc.color[KUI_C_DISABLED] != hc.color[KUI_C_ACCENT] &&
+              hc.color[KUI_C_DISABLED] != hc.color[KUI_C_LINK], "disabled shares a colour");
+    }
+    /* contrast = normal | high, once */
+    r = parse("kui-theme 1\ncontrast = high\n", builtin, &partial_hc, &err);
+    CHECK(r == 0 && kui_theme_is_high_contrast(&partial_hc), "contrast = high refused");
+    r = parse("kui-theme 1\ncontrast = normal\n", &partial_hc, &partial_hc, &err);
+    CHECK(r == 0 && !kui_theme_is_high_contrast(&partial_hc), "contrast = normal refused");
+    check_refused("kui-theme 1\ncontrast = loud\n", 2, "contrast word");
+    check_refused("kui-theme 1\ncontrast = high\ncontrast = high\n", 3, "contrast twice");
 
     /* Partial over a base: only what's named changes. */
     struct kui_theme partial;
@@ -312,6 +419,7 @@ int main(int argc, char **argv)
 
     free(dark_text);
     free(light_text);
+    free(hc_text);
     if (failures == 0)
         printf("kui themes: all checks passed (%d colours, %d sizes, %d fonts, %d motions)\n",
                KUI_COLOR_COUNT, KUI_SIZE_COUNT, KUI_FONT_COUNT, KUI_MOTION_COUNT);

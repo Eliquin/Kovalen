@@ -20,11 +20,17 @@
 
 static int32_t top_layer(const struct kui_ui *ui);
 static bool within(const struct kui_ui *ui, int32_t i, int32_t l);
+static bool list_reveal(struct kui_ui *ui, int32_t l, uint32_t index);
 static bool post(struct kui_ui *ui, const struct kui_msg *m);
 
 uint32_t kui_version(void)
 {
     return KUI_VERSION;
+}
+
+uint32_t kui_version_minor(void)
+{
+    return KUI_VERSION_MINOR;
 }
 
 /* ----------------------------------------------------------- helpers -- */
@@ -204,6 +210,7 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
     if (ui == NULL)
         return -ENOMEM;
     ui->theme = *kui_theme_builtin();
+    ui->given = ui->theme;
     ui->scale = 100;
     ui->max_elements = elements;
     ui->text_bytes = text;
@@ -220,20 +227,68 @@ int kui_create(const struct kui_config *cfg, kui_ui **out)
     return 0;
 }
 
+#ifdef KUI_HOST
+void (*kui__test_text_freed)(const char *text, uint32_t size);
+#endif
+
+/* Wipe the frame text that held passwords (K522): a password box's text
+ * is copied into the frame's text space like any label, and that space is
+ * reused, not cleared, by the next frame - so its bytes are zeroed when
+ * the frame they belong to is given up. Only the span the passwords used,
+ * not the whole space each frame. volatile: not optimised away. */
+static void wipe_secrets(struct kui_ui *ui)
+{
+    if (ui->secret_hi == 0)
+        return;
+    volatile char *wipe = ui->text;
+    for (uint32_t i = ui->secret_lo; i < ui->secret_hi; i++)
+        wipe[i] = 0;
+    ui->secret_lo = ui->secret_hi = 0;
+}
+
 void kui_destroy(kui_ui *ui)
 {
     if (ui == NULL)
         return;
+    wipe_secrets(ui);
     for (uint32_t i = 0; i < ui->records.capacity; i++)
         kui__edit_free(ui->records.slots[i].edit);
     for (uint32_t i = 0; i < ui->old_records.capacity; i++)
         kui__edit_free(ui->old_records.slots[i].edit);
     free(ui->nodes);
+#ifdef KUI_HOST
+    if (kui__test_text_freed != NULL)
+        kui__test_text_freed(ui->text, ui->text_bytes + 1);
+#endif
     free(ui->text);
     free(ui->records.slots);
     free(ui->old_records.slots);
     kui__style_free(ui);
     free(ui);
+}
+
+/* 1.1: each KUI_TELL_SIZE custom element hears its laid-out size when
+ * it is new or changed (KUI_WHAT_SIZE). Posted, so a full queue only
+ * delays it to the next frame (the size stays untold until it fits). */
+static void tell_sizes(struct kui_ui *ui)
+{
+    ui->sized = false;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (!(n->p.flags & KUI_TELL_SIZE))  /* (a custom with a message: take_props) */
+            continue;
+        struct kui_record *r = &ui->records.slots[n->record];
+        if (r->sized_w == n->r.w && r->sized_h == n->r.h)
+            continue;
+        struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                             .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SIZE,
+                             .value = n->r.w, .last = n->r.h };
+        if (!post(ui, &m))
+            continue;
+        r->sized_w = n->r.w;
+        r->sized_h = n->r.h;
+        ui->sized = true;
+    }
 }
 
 /* The look changed under a finished frame (scale, theme): lay it out
@@ -245,17 +300,35 @@ static void restyled(struct kui_ui *ui)
     ui->everything = true;
     if (ui->ended) {
         kui__layout(ui);
+        tell_sizes(ui);
         kui__changed(ui);
     }
+}
+
+/* 1.5: the theme drawn with. While the person has high contrast on
+ * (kui_set_choices), only High contrast black's colours are used, whatever
+ * the program set - its own theme, even one of its own that says
+ * "contrast = high", keeps only its sizes, fonts and motion: the person's
+ * need wins over every look (TOOLKIT.md "Built in 1.5"). */
+static void drawn_theme(struct kui_ui *ui)
+{
+    ui->theme = ui->given;
+    if (ui->choices.high_contrast) {
+        const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+        memcpy(ui->theme.color, hc->color, sizeof ui->theme.color);
+        memcpy(ui->theme.name, hc->name, sizeof ui->theme.name);
+        ui->theme.flags = hc->flags;
+    }
+    restyled(ui);                       /* fonts may have changed size */
+    gfx_damage_all(&ui->damage);
 }
 
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme)
 {
     if (theme == NULL)
         theme = kui_theme_builtin();
-    ui->theme = *theme;
-    restyled(ui);                       /* fonts may have changed size */
-    gfx_damage_all(&ui->damage);
+    ui->given = *theme;
+    drawn_theme(ui);
 }
 
 const struct kui_theme *kui_get_theme(const kui_ui *ui)
@@ -293,16 +366,36 @@ static const struct kui_choices default_choices = {
     .temperature = KUI_TEMP_CELSIUS,
 };
 
+/* 1.0's struct kui_choices ended at .temperature (36 bytes): a program
+ * built then passes that size, and must keep working (TOOLKIT.md 7b). */
+#define CHOICES_1_0_SIZE offsetof(struct kui_choices, high_contrast)
+
 int kui_set_choices(kui_ui *ui, const struct kui_choices *c)
 {
-    if (ui == NULL || c == NULL || c->size != sizeof *c || c->accent >= KUI_ACCENT_COUNT ||
-        c->scale < 100 || c->scale > 400 || c->text_size < 100 || c->text_size > 200 ||
-        c->week_start < 1 || c->week_start > 7 || c->date_format > KUI_DATE_YMD ||
-        c->temperature > KUI_TEMP_FAHRENHEIT)
+    if (ui == NULL || c == NULL || (c->size != sizeof *c && c->size != CHOICES_1_0_SIZE))
         return -EINVAL;
-    ui->choices = *c;
-    kui_set_focus_always(ui, c->focus_always);
+    /* read only the bytes the program has; what it lacks is off */
+    struct kui_choices k;
+    memset(&k, 0, sizeof k);
+    memcpy(&k, c, c->size);
+    k.size = sizeof k;
+    if (k.accent >= KUI_ACCENT_COUNT || k.scale < 100 || k.scale > 400 || k.text_size < 100 ||
+        k.text_size > 200 || k.week_start < 1 || k.week_start > 7 ||
+        k.date_format > KUI_DATE_YMD || k.temperature > KUI_TEMP_FAHRENHEIT)
+        return -EINVAL;
+    bool contrast = ui->choices.high_contrast != k.high_contrast;
+    ui->choices = k;
+    if (contrast)
+        drawn_theme(ui);                /* on: High contrast black's colours;
+                                           off: the program's own again */
+    /* high contrast always shows where the keys are (TOOLKIT.md 6b) */
+    kui_set_focus_always(ui, k.focus_always || k.high_contrast);
     return 0;
+}
+
+bool kui_high_contrast(const kui_ui *ui)
+{
+    return ui != NULL && kui_theme_is_high_contrast(&ui->theme);
 }
 
 const struct kui_choices *kui_get_choices(const kui_ui *ui)
@@ -348,8 +441,10 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
         ui->height = height;
         ui->everything = true;
     }
+    wipe_secrets(ui);                   /* the last frame's passwords (K522) */
     ui->building = true;
     ui->node_count = 0;
+    ui->changed_used = 0;
     ui->text[0] = '\0';
     ui->text_used = 1;                  /* offset 0 is always "" */
     ui->open_depth = 0;
@@ -377,7 +472,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     root->p.width = KUI_FIXED(0);
     root->p.height = KUI_FIXED(0);
     root->owner = KUI_NONE;
-    root->ring = 0;
+    root->ring = root->ring_forced = 0;
     root->in_layer = KUI_NONE;
     ui->layer_count = 0;
     ui->node_count = 1;
@@ -403,7 +498,7 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (given == NULL || given->size < sizeof(struct kui_props))
         given = &none;  /* a program built against an older, smaller header */
     n->p = *given;
-    n->p.flags &= KUI_FLAG_MASK;
+    n->p.flags &= KUI_FLAGS_KNOWN;
     if (n->p.width.mode > KUI_SIZE_TOKEN ||
         (n->p.width.mode == KUI_SIZE_TOKEN && n->p.width.value >= KUI_SIZE_COUNT))
         n->p.width = KUI_FIT;
@@ -416,6 +511,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
         n->p.align_y = KUI_START;
     if (n->p.text_align > KUI_END)
         n->p.text_align = KUI_START;
+    if (n->p.cursor > KUI_CURSOR_RESIZE_UD)
+        n->p.cursor = KUI_CURSOR_ARROW;   /* 1.1: an unknown shape is the toolkit's */
     /* the most a kind has (kui.h): a layer's styles, a day's bits, else 4
      * (each kind's own range: kui_template_builtin) */
     if (n->p.variant > (n->kind == KUI_LAYER ? KUI_LAYER_TOAST
@@ -436,12 +533,25 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     n->p.painter = NULL;
     n->p.detail = NULL;
     n->p.tooltip = NULL;
+    n->p.changed = NULL;
+    n->p.changed_count = 0;
     if (n->p.shortcut != 0 && !kui__shortcut_valid(n->p.shortcut))
         n->p.shortcut = 0;
     if (n->kind != KUI_LIST)
         n->p.flags &= ~KUI_MULTI;
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
-        n->p.flags &= ~KUI_TRACK;       /* only a custom with a message tracks */
+        n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS | KUI_TELL_SIZE);  /* only a custom
+                                                                       with a message */
+    if (!(n->p.flags & KUI_TRACK))
+        n->p.flags &= ~KUI_ALL_BUTTONS;     /* 1.3: only a tracked element */
+    if (n->p.msg == 0 || n->kind == KUI_LIST || n->kind == KUI_SHAREBAR || n->kind == KUI_ITEM ||
+        n->kind == KUI_SHARE || n->kind == KUI_LAYER)
+        n->p.flags &= ~KUI_ASKS_MENU;   /* 1.1: a control with a message (these
+                                           ask already, or are no control) */
+    if (n->kind != KUI_LIST || (n->p.flags & KUI_MULTI))
+        n->p.flags &= ~KUI_ARROWS_OUT;  /* 1.1: a list choosing one */
+    if (n->kind != KUI_LIST || n->p.msg == 0)
+        n->p.flags &= ~KUI_DRAG_ITEMS;  /* 1.1: a list with a message */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -488,9 +598,11 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     n->parent = parent;
     n->first = n->last = n->next = KUI_NONE;
     n->owner = KUI_NONE;
-    n->ring = index;
+    n->ring = n->ring_forced = index;
     n->in_layer = kind == KUI_LAYER ? index : up->in_layer;
     take_props(n, p);
+    if (n->p.flags & KUI_RAW_KEYS)      /* (a custom: take_props) its own cursor */
+        n->ring = KUI_NONE;             /* shows it has the keys, not a ring    */
     uint64_t key = part_key != 0 ? part_key : n->p.key;
     if (key == 0)                       /* by kind and place among siblings */
         key = mix(POSITIONAL_TAG ^ ((uint64_t)kind << 32 | up->children));
@@ -504,12 +616,23 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     if (p != NULL && p->size >= sizeof(struct kui_props)) {
         if (p->name != NULL)
             keep_text(ui, p->name, strlen(p->name), &n->name, &n->name_len);
-        if (p->painter != NULL && kind == KUI_CUSTOM)
+        if (p->painter != NULL && kind == KUI_CUSTOM) {
             n->painter = *p->painter;
+            /* its changed parts, copied; too many: the whole element */
+            if (p->changed != NULL && p->changed_count > 0 &&
+                p->changed_count <= KUI_CHANGED_MAX - ui->changed_used) {
+                memcpy(&ui->changed[ui->changed_used], p->changed,
+                       p->changed_count * sizeof *p->changed);
+                n->changed = (uint16_t)ui->changed_used;
+                n->changed_count = (uint16_t)p->changed_count;
+                ui->changed_used += p->changed_count;
+            }
+        }
         if (p->placeholder != NULL && (kui__is_text((uint8_t)kind) || kind == KUI_SHAREBAR))
             keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
                       &n->placeholder_len);
-        if (p->detail != NULL && kind == KUI_MENU_ITEM)
+        if (p->detail != NULL && (kind == KUI_MENU_ITEM || kind == KUI_NAV))  /* 1.1: a nav
+                                                   item's, for a template's DETAIL part */
             keep_text(ui, p->detail, strlen(p->detail), &n->detail, &n->detail_len);
         if (p->tooltip != NULL && part_key == 0) {
             size_t length = 0;          /* at most 512 bytes, cut at a character */
@@ -668,6 +791,13 @@ int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list)
     return kui__px(ui, list->p.item_width != 0 ? list->p.item_width : 104);
 }
 
+/* 1.1 (TK7): from one tile's left to the next one's - its width and the
+ * list's .gap, across as down (Music's album tiles, 18 points apart). */
+int32_t kui__tile_step(const struct kui_ui *ui, const struct kui_node *list)
+{
+    return kui__item_w(ui, list) + kui__px(ui, list->p.gap);
+}
+
 struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
 {
     struct kui_range range = { 0, 0 };
@@ -682,11 +812,12 @@ struct kui_range kui_list_open(kui_ui *ui, const struct kui_props *p)
     int32_t view_w = was != NULL && was->view_w > 0 ? was->view_w : ui->width;
     int32_t view_h = was != NULL && was->view_h > 0 ? was->view_h : ui->height;
     int32_t scroll = was != NULL ? was->scroll_y : 0;
-    int32_t ih = kui__item_step(ui, n), iw = kui__item_w(ui, n);
+    int32_t ih = kui__item_step(ui, n), iw = kui__tile_step(ui, n);
+    int32_t gap = kui__px(ui, n->p.gap);
     if (ih <= 0)
         return range;
-    uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && view_w / iw > 1
-                  ? (uint64_t)(view_w / iw) : 1;
+    uint64_t cols = n->p.variant == KUI_LIST_TILES && iw > 0 && (view_w + gap) / iw > 1
+                  ? (uint64_t)((view_w + gap) / iw) : 1;
     uint64_t first = (uint64_t)(scroll > 0 ? scroll : 0) / (uint64_t)ih * cols;
     uint64_t in_view = ((uint64_t)view_h / (uint64_t)ih + 2) * cols;
     if (first > n->p.count)
@@ -770,8 +901,10 @@ static void expand(struct kui_ui *ui, int32_t c)
         }
         if (part->flags & KUI_PART_RING)
             ui->nodes[c].ring = i;
-        if (part->flags & KUI_PART_NO_RING)  /* the template shows focus itself */
+        if (part->flags & KUI_PART_NO_RING) {   /* the template shows focus itself */
             ui->nodes[c].ring = KUI_NONE;
+            ui->nodes[c].ring_forced = i;       /* ... but high contrast rings it */
+        }
         under[part->depth + 1] = i;
     }
 }
@@ -797,6 +930,14 @@ void kui_control_n(kui_ui *ui, enum kui_kind kind, const struct kui_props *p,
         n->p.width.mode == KUI_SIZE_FIT)
         n->p.width = KUI_GROW;
     keep_text(ui, label, length, &n->text, &n->text_len);
+    if (kind == KUI_PASSWORD && n->text_len > 0) {
+        /* note where the secret lies, to wipe it when this frame goes */
+        uint32_t end = n->text + n->text_len;
+        if (ui->secret_hi == 0 || n->text < ui->secret_lo)
+            ui->secret_lo = n->text;
+        if (end > ui->secret_hi)
+            ui->secret_hi = end;
+    }
     if ((kind == KUI_MENU_TITLE || kind == KUI_MENU_ITEM) && n->text_len > 0)
         n->text_len = kui__access(ui->text + n->text, n->text_len, &n->access, &n->access_at);
     expand(ui, index);
@@ -1166,6 +1307,35 @@ void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
 
 /* ------------------------------------------------------------ the diff -- */
 
+/* A custom element that says which parts changed (kui_props.changed):
+ * if nothing but its painter's version differs from what was drawn, only
+ * those parts are damaged (true); else false, and the caller damages it
+ * all. The look is worked out again with the old version: the same hash
+ * means nothing else changed. */
+static bool only_parts(struct kui_ui *ui, int32_t i, const struct kui_record *r,
+                       struct gfx_rect shown)
+{
+    struct kui_node *n = &ui->nodes[i];
+    if (n->kind != KUI_CUSTOM || n->changed_count == 0 ||
+        memcmp(&shown, &r->shown, sizeof shown) != 0)
+        return false;
+    uint64_t version = n->painter.version;
+    n->painter.version = r->version;
+    bool same = kui__look(ui, i) == r->look;
+    n->painter.version = version;
+    if (!same)
+        return false;
+    for (uint32_t k = 0; k < n->changed_count; k++) {
+        struct gfx_rect part = ui->changed[n->changed + k];
+        part.x += n->r.x;
+        part.y += n->r.y;
+        part = gfx_rect_intersect(part, shown);
+        if (part.w > 0 && part.h > 0)
+            gfx_damage_add(&ui->damage, part);
+    }
+    return true;
+}
+
 /* Compare every node with what was drawn and damage what differs; then
  * remember what is drawn now. `old` is the last frame's table (its
  * unmatched records went away), or NULL when only state changed. */
@@ -1173,6 +1343,7 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
 {
     struct gfx_damage *d = &ui->damage;
     gfx_damage_init(d, gfx_rect_make(0, 0, ui->width, ui->height));
+    kui__ground_pass(ui);               /* nothing changes in the loop */
     for (uint32_t i = 0; i < ui->node_count; i++) {
         struct kui_node *n = &ui->nodes[i];
         struct kui_record *r = kui__record(ui, n);
@@ -1181,13 +1352,17 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
         if (r->fresh) {
             gfx_damage_add(d, shown);
         } else if (look != r->look || memcmp(&shown, &r->shown, sizeof shown) != 0) {
-            gfx_damage_add(d, r->shown);
-            gfx_damage_add(d, shown);
+            if (!only_parts(ui, (int32_t)i, r, shown)) {
+                gfx_damage_add(d, r->shown);
+                gfx_damage_add(d, shown);
+            }
         }
         r->fresh = false;
         r->look = look;
+        r->version = n->painter.version;
         r->shown = shown;
     }
+    kui__ground_pass_end(ui);
     if (old != NULL)
         for (uint32_t i = 0; i < old->capacity; i++)
             if (old->slots[i].id != 0 && !old->slots[i].matched)
@@ -1294,16 +1469,21 @@ int kui_end(kui_ui *ui)
             r->anchor = was->anchor;
             r->shown = was->shown;
             r->look = was->look;
+            r->version = was->version;
+            r->sized_w = was->sized_w;
+            r->sized_h = was->sized_h;
             r->edit = was->edit;        /* moved, not shared */
             was->edit = NULL;
             r->fresh = false;
         } else {
             r->fresh = true;
+            r->sized_w = r->sized_h = -1;
         }
     }
     ui->ended = true;
     kui__edit_sync(ui);
     kui__layout(ui);
+    tell_sizes(ui);
     kui__edit_scroll(ui);
 
     /* a list of several at once: the focus ring is round its current item */
@@ -1362,6 +1542,34 @@ int kui_end(kui_ui *ui)
             if (focused != KUI_NONE && ui->nodes[focused].in_layer == KUI_NONE)
                 ui->return_focus = ui->focus;
             ui->focus = ui->nodes[to].id;
+        }
+    }
+
+    /* 1.1: the list item a program asked to bring into sight */
+    ui->revealed = false;
+    if (ui->reveal_list != 0) {
+        int32_t l = node_of(ui, ui->reveal_list);
+        if (l != KUI_NONE && ui->nodes[l].kind == KUI_LIST &&
+            ui->reveal_index < ui->nodes[l].p.count) {
+            bool before = ui->rebuild;
+            ui->revealed = list_reveal(ui, l, ui->reveal_index);
+            ui->rebuild = before;       /* not an event's scroll */
+        }
+        ui->reveal_list = 0;
+    }
+
+    /* 1.1: the element a program asked to give the keyboard to, once it
+     * is there - and not past a pop-up that has the keyboard */
+    if (ui->focus_soon != 0) {
+        int32_t soon = node_of(ui, ui->focus_soon);
+        if (soon != KUI_NONE && (top == KUI_NONE || within(ui, soon, top))) {
+            if (kui__focusable(&ui->nodes[soon]) && ui->focus != ui->focus_soon) {
+                if (ui->focus != 0)
+                    kui__edit_leave(ui, ui->focus);
+                ui->focus = ui->focus_soon;
+                ui->focus_visible = true;
+            }
+            ui->focus_soon = 0;
         }
     }
 
@@ -1434,6 +1642,24 @@ static int32_t top_layer(const struct kui_ui *ui)
     return KUI_NONE;
 }
 
+int32_t kui__raw_keys_node(const struct kui_ui *ui)
+{
+    if (!ui->ended || ui->focus == 0)
+        return KUI_NONE;
+    int32_t i = node_of(ui, ui->focus);
+    if (i == KUI_NONE)
+        return KUI_NONE;
+    const struct kui_node *n = &ui->nodes[i];
+    if (n->kind != KUI_CUSTOM || !(n->p.flags & KUI_RAW_KEYS) || !(n->p.flags & KUI_FOCUSABLE) ||
+        (n->p.flags & KUI_DISABLED) || n->p.msg == 0)
+        return KUI_NONE;
+    /* a menu, a dialog or another layer with the keys: kui's, not raw */
+    int32_t top = top_layer(ui);
+    if (top != KUI_NONE && n->in_layer != top)
+        return KUI_NONE;
+    return i;
+}
+
 /* Ask the program to close layer l (KUI_WHAT_CLOSE with its .msg). */
 static void layer_close(struct kui_ui *ui, int32_t l)
 {
@@ -1478,10 +1704,22 @@ static bool within(const struct kui_ui *ui, int32_t i, int32_t l)
  * its nearest ancestor that takes input. */
 static int32_t target_at(const struct kui_ui *ui, int32_t x, int32_t y)
 {
-    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent)
-        if (kui__interactive(&ui->nodes[i]))
+    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (kui__interactive(n))
             return i;
+        /* 1.1: a KUI_DRAG_ITEMS list takes the pointer in its empty room */
+        if (n->kind == KUI_LIST && (n->p.flags & KUI_DRAG_ITEMS) && !(n->p.flags & KUI_DISABLED))
+            return i;
+    }
     return KUI_NONE;
+}
+
+/* 1.1: is i a KUI_DRAG_ITEMS list (its own empty room was hit)? */
+static bool drag_list(const struct kui_ui *ui, int32_t i)
+{
+    return i != KUI_NONE && ui->nodes[i].kind == KUI_LIST &&
+           (ui->nodes[i].p.flags & KUI_DRAG_ITEMS) != 0;
 }
 
 static int32_t scroll_above(const struct kui_ui *ui, int32_t i)
@@ -1516,14 +1754,31 @@ static bool tracked(const struct kui_ui *ui, int32_t i)
     return i != KUI_NONE && (ui->nodes[i].p.flags & KUI_TRACK) != 0;
 }
 
-static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
-                      int64_t value, int64_t last)
+static void track_msg_mods(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
+                           int64_t value, int64_t last, uint32_t modifiers)
 {
     const struct kui_node *n = &ui->nodes[i];
     struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
                          .source = KUI_SOURCE_PERSON, .what = what, .x = x - n->r.x,
-                         .y = y - n->r.y, .value = value, .last = last };
+                         .y = y - n->r.y, .value = value, .last = last,
+                         .modifiers = modifiers };
+    if (what == KUI_WHAT_DOWN || what == KUI_WHAT_DRAG || what == KUI_WHAT_UP)
+        m.button = ui->press_button;    /* 1.3: which button the press holds */
     post(ui, &m);
+}
+
+/* 1.3: a tracked element's press that a button holds (KUI_ALL_BUTTONS:
+ * the first button down owns the drag). */
+static bool track_held(const struct kui_ui *ui)
+{
+    return ui->press_button != 0 && tracked(ui, node_of(ui, ui->pressed));
+}
+
+/* (the modifiers of the press: a drag's and a release's are the press's) */
+static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
+                      int64_t value, int64_t last)
+{
+    track_msg_mods(ui, i, what, x, y, value, last, ui->press_mods);
 }
 
 /* ---------------------------------------------------------- share bars -- */
@@ -1607,6 +1862,12 @@ static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
         m.element = ui->nodes[n->parent].id;
     } else if (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK)) {
         m.msg = n->p.msg;
+    } else if (n->p.flags & KUI_ASKS_MENU) {
+        m.msg = n->p.msg;               /* 1.1: a control that asks */
+        m.value = n->p.value;
+    } else if (n->kind == KUI_LIST && (n->p.flags & KUI_DRAG_ITEMS)) {
+        m.msg = n->p.msg;               /* 1.1: the list's empty room: no item */
+        m.value = -1;
     }
     if (m.msg == 0 || (n->p.flags & KUI_DISABLED))
         return false;
@@ -1619,6 +1880,8 @@ static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
 static bool menu_key(struct kui_ui *ui, int32_t f, enum kui_source source, uint32_t agent)
 {
     const struct kui_node *n = &ui->nodes[f];
+    if ((n->p.flags & KUI_ASKS_MENU) && n->kind != KUI_LIST && n->kind != KUI_SHAREBAR)
+        return menu_request(ui, f, n->r.x, n->r.y + n->r.h, source, agent);   /* 1.1 */
     if ((n->kind != KUI_LIST && n->kind != KUI_SHAREBAR) || n->p.msg == 0)
         return false;
     struct gfx_rect at = n->r;
@@ -2117,6 +2380,16 @@ static bool double_click(struct kui_ui *ui, int32_t i, const struct kui_event *e
         kui__edit_word(ui, i);
         return true;
     }
+    if (n->kind == KUI_SPLITTER && n->p.msg != 0) {
+        /* 1.1: fit the column to what it shows (Search's headers): the
+         * program decides; .value is the size now */
+        struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                             .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_ACTIVATE,
+                             .value = n->p.value };
+        post(ui, &m);
+        ui->slid = 0;                   /* the drag that may follow starts afresh */
+        return true;
+    }
     return false;
 }
 
@@ -2272,6 +2545,142 @@ static int32_t shortcut_target(const struct kui_ui *ui, uint32_t shortcut)
             return (int32_t)i;
     }
     return KUI_NONE;
+}
+
+/* 1.1 (TK7): Left or Right in a menu that hangs from a menu bar's title
+ * (not a submenu: those open and close with Right and Left): the
+ * neighbouring title is pressed, so its menu opens in place of this one,
+ * as in every desktop's menu bar. */
+static void menu_bar_step(struct kui_ui *ui, int32_t item, bool back)
+{
+    int32_t l = ui->nodes[item].in_layer;
+    if (l == KUI_NONE || ui->nodes[l].p.anchor == 0)
+        return;
+    int32_t title = node_of(ui, ui->nodes[l].p.anchor);
+    if (title == KUI_NONE || ui->nodes[title].kind != KUI_MENU_TITLE ||
+        ui->nodes[title].in_layer != KUI_NONE)
+        return;
+    int32_t to = group_neighbour(ui, title, back);
+    if (to == KUI_NONE || to == title || ui->nodes[to].p.msg == 0)
+        return;
+    /* (the keys stay on this item: when its menu goes, they go back where
+     * they came from, and the new menu takes them from there) */
+    press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+}
+
+/* -------------------------------------------- Kovalen Look (K570) -- */
+
+/* A title of the window's own menu bar (not one inside a pop-up). */
+static bool bar_title(const struct kui_node *n)
+{
+    return n->kind == KUI_MENU_TITLE && n->in_layer == KUI_NONE && n->part == NULL;
+}
+
+/* The window's menu bar: the first one in the window (the owner, 23
+ * December 2026: a large app may have a second or third bar - a tool
+ * pane's, a document's - and only the first goes to the panel; the others
+ * stay in the window as they are). A bar is a row outside the pop-ups
+ * whose first child is a menu title (kui_menubar). The nodes are in tree
+ * order, so the first found is the topmost in the description; the walk
+ * stops there, early in the tree. */
+static bool bar_row(const struct kui_ui *ui, const struct kui_node *n)
+{
+    return n->in_layer == KUI_NONE && n->kind == KUI_ROW && n->first != KUI_NONE &&
+           bar_title(&ui->nodes[n->first]);
+}
+
+static int32_t window_bar(const struct kui_ui *ui)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (bar_row(ui, &ui->nodes[i]))
+            return (int32_t)i;
+    return KUI_NONE;
+}
+
+/* A title of the window's menu bar (the one the panel shows). */
+static bool window_title(int32_t bar, const struct kui_node *n)
+{
+    return bar != KUI_NONE && bar_title(n) && n->parent == bar;
+}
+
+uint32_t kui__menubar(const struct kui_ui *ui, struct kui__bar_title out[KUI__BAR_MAX])
+{
+    uint32_t count = 0;
+    int32_t bar = window_bar(ui);
+    for (uint32_t i = 0; i < ui->node_count && count < KUI__BAR_MAX; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (!window_title(bar, n))
+            continue;
+        out[count++] = (struct kui__bar_title){
+            .text = kui__text(ui, n), .len = n->text_len,
+            .access_at = n->access != 0 ? n->access_at : UINT32_MAX,
+            .enabled = !(n->p.flags & KUI_DISABLED) && n->p.msg != 0,
+            .open = n->p.checked,
+            .focused = ui->focus == n->id && ui->focus_visible && n->id != 0,
+        };
+    }
+    return count;
+}
+
+void kui__menubar_host(struct kui_ui *ui, uint32_t count, const int32_t *x, int32_t y)
+{
+    if (count > KUI__BAR_MAX || (count > 0 && x == NULL))
+        count = 0;                      /* nonsense: the window keeps its bar */
+    ui->hosted_count = count;
+    for (uint32_t i = 0; i < KUI__BAR_MAX; i++)
+        ui->hosted_x[i] = i < count ? (x[i] < 0 ? 0 : x[i]) : 0;
+    ui->hosted_y = count > 0 && y > 0 ? y : 0;
+    ui->everything = true;              /* the bar went or came back */
+}
+
+bool kui__bar_hosted(const struct kui_ui *ui, const struct kui_node *n)
+{
+    /* only the window's bar: the others stay (the cheap test first, so the
+     * walk runs only for the few bar rows) */
+    return ui->hosted_count > 0 && bar_row(ui, n) && window_bar(ui) == (int32_t)(n - ui->nodes);
+}
+
+int32_t kui__bar_index(const struct kui_ui *ui, int32_t t)
+{
+    if (ui->hosted_count == 0 || t == KUI_NONE)
+        return -1;
+    int32_t bar = window_bar(ui);
+    if (!window_title(bar, &ui->nodes[t]))
+        return -1;                      /* a title of another bar: in the window */
+    int32_t index = 0;
+    for (int32_t i = 0; i < t; i++)
+        if (window_title(bar, &ui->nodes[i]))
+            index++;
+    return index < (int32_t)ui->hosted_count ? index : -1;
+}
+
+bool kui__menubar_open(struct kui_ui *ui, int32_t index)
+{
+    if (ui->hosted_count == 0 || index < -1 || index >= (int32_t)ui->hosted_count)
+        return false;
+    if (index == -1) {
+        bool any = false;
+        for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--)
+            if (ui->nodes[ui->layers[k]].p.variant == KUI_LAYER_MENU) {
+                layer_close(ui, ui->layers[k]);
+                any = true;
+            }
+        return any;
+    }
+    int32_t seen = 0;
+    int32_t bar = window_bar(ui);
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        if (!window_title(bar, n) || seen++ != index)
+            continue;
+        if ((n->p.flags & KUI_DISABLED) || n->p.msg == 0 || n->p.checked)
+            return false;               /* can't, or open already */
+        /* as a click on the title: the focus stays where it is (the menu
+         * takes the keys while it is open, and gives them back) */
+        press(ui, (int32_t)i, KUI_SOURCE_PERSON, 0, 0, 0);
+        return true;
+    }
+    return false;
 }
 
 /* The window's keys for its menus and commands, after the focused element
@@ -2438,6 +2847,8 @@ enum kui_cursor kui_cursor(const kui_ui *ui)
     if (i == KUI_NONE)
         return KUI_CURSOR_ARROW;
     const struct kui_node *n = &ui->nodes[i];
+    if (n->p.cursor != KUI_CURSOR_ARROW)
+        return (enum kui_cursor)n->p.cursor;  /* 1.1: the element's own */
     if (n->kind == KUI_SPLITTER)
         return n->p.variant == KUI_SPLIT_ROWS ? KUI_CURSOR_RESIZE_UD : KUI_CURSOR_RESIZE_LR;
     if (kui__is_text(n->kind) && ui->over == 0)     /* not over a chevron or the eye */
@@ -2459,6 +2870,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     bool caret_off = ui->caret_off;
     if (e->time_ms != 0)
         ui->now = e->time_ms;
+    ui->key_mods = e->kind == KUI_EV_KEY_DOWN ? e->modifiers : 0;
     if (e->kind == KUI_EV_KEY_DOWN || e->kind == KUI_EV_TEXT || e->kind == KUI_EV_POINTER_DOWN) {
         ui->blink_restart = true;           /* the caret shows while one types */
         ui->caret_off = false;
@@ -2495,6 +2907,27 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
             break;
         }
+        if (held != KUI_NONE && ui->nodes[held].kind == KUI_ITEM) {
+            /* 1.1: an item of a KUI_DRAG_ITEMS list moved far enough with
+             * the button held is dragged: the program starts the drag,
+             * and the press ends here (its release chooses nothing) */
+            int32_t l = list_above(ui, held);
+            int32_t far = kui__px(ui, 6);
+            int32_t dx = e->x - ui->press_x, dy = e->y - ui->press_y;
+            if (drag_list(ui, l) && ui->nodes[held].p.value >= 0 &&
+                (dx > far || -dx > far || dy > far || -dy > far)) {
+                const struct kui_node *ln = &ui->nodes[l];
+                struct kui_msg m = { .size = sizeof m, .msg = ln->p.msg, .element = ln->id,
+                                     .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_DRAG,
+                                     .value = ui->nodes[held].p.value, .x = ui->press_x,
+                                     .y = ui->press_y, .modifiers = ui->press_mods };
+                post(ui, &m);
+                ui->pressed = 0;
+                ui->click_id = 0;           /* no double-click after a drag */
+                result |= KUI_HANDLED;
+                break;
+            }
+        }
         int32_t i = target_at(ui, e->x, e->y);
         int32_t was = node_of(ui, ui->hot);
         if (tracked(ui, was) && was != i)
@@ -2519,12 +2952,35 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     case KUI_EV_MODIFIERS:
         break;
     case KUI_EV_POINTER_DOWN: {
+        if (track_held(ui)) {           /* 1.3: another button during a drag:
+                                           the press keeps its place and keys */
+            result |= KUI_HANDLED;
+            break;
+        }
         ui->focus_visible = ui->focus_always;
         ui->press_mods = e->modifiers;
+        ui->press_x = e->x;
+        ui->press_y = e->y;
         tip_hide(ui);
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
             result |= KUI_HANDLED;
             break;
+        }
+        if (e->button == 2 || e->button == 3) {
+            /* 1.3: a KUI_ALL_BUTTONS element takes the right and middle
+             * buttons as it takes the left: a press, a drag, a release */
+            int32_t i = target_at(ui, e->x, e->y);
+            if (tracked(ui, i) && (ui->nodes[i].p.flags & KUI_ALL_BUTTONS) &&
+                !(kui__state(ui, i) & KUI_ST_DISABLED)) {
+                ui->hot = ui->pressed = ui->nodes[i].id;
+                ui->press_button = (uint8_t)e->button;
+                if (kui__focusable(&ui->nodes[i]))
+                    ui->focus = ui->nodes[i].id;
+                ui->click_id = 0;       /* no double-click across buttons */
+                track_msg(ui, i, KUI_WHAT_DOWN, e->x, e->y, 0, 1);
+                result |= KUI_HANDLED;
+                break;
+            }
         }
         if (e->button == 3) {           /* a right-click: a menu about it */
             int32_t i = target_at(ui, e->x, e->y);
@@ -2534,6 +2990,21 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                               : ui->nodes[i].kind == KUI_SHARE ? ui->nodes[i].parent : i;
                 if (owner != KUI_NONE && kui__focusable(&ui->nodes[owner]))
                     ui->focus = ui->nodes[owner].id;
+                result |= KUI_HANDLED;
+            }
+            break;
+        }
+        if (e->button == 2) {           /* the middle button (1.1) */
+            int32_t i = target_at(ui, e->x, e->y);
+            if (i != KUI_NONE && ui->nodes[i].p.msg != 0 &&
+                !(kui__state(ui, i) & KUI_ST_DISABLED) &&
+                (kui__focusable(&ui->nodes[i]) || tracked(ui, i))) {
+                const struct kui_node *n = &ui->nodes[i];
+                struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                                     .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_MIDDLE,
+                                     .value = n->p.value, .x = e->x - n->r.x,
+                                     .y = e->y - n->r.y, .modifiers = e->modifiers };
+                post(ui, &m);
                 result |= KUI_HANDLED;
             }
             break;
@@ -2570,6 +3041,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->slid = sp->id;
                 ui->slid_value = sp->p.value;
             }
+            ui->press_button = tracked(ui, i) ? 1 : 0;
             if (tracked(ui, i)) {       /* its press, with the clicks so far */
                 kui_id last_click = ui->click_id;
                 bool twice = !double_click(ui, i, e) && last_click == ui->nodes[i].id &&
@@ -2599,13 +3071,44 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_POINTER_UP: {
+        if (track_held(ui)) {           /* let go, wherever the pointer is */
+            if (e->button != ui->press_button) {
+                result |= KUI_HANDLED;  /* 1.3: not the button that holds it */
+                break;
+            }
+            int32_t held = node_of(ui, ui->pressed);
+            int32_t i = target_at(ui, e->x, e->y);
+            ui->reveal = 0;
+            track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
+            ui->pressed = 0;
+            ui->press_button = 0;
+            int32_t far = kui__px(ui, 6);
+            int32_t dx = e->x - ui->press_x, dy = e->y - ui->press_y;
+            if (e->button == 3 && dx <= far && -dx <= far && dy <= far && -dy <= far)
+                menu_request(ui, held, e->x, e->y, KUI_SOURCE_PERSON, 0);  /* 1.3: a
+                                                   right-click that didn't drag */
+            result |= KUI_HANDLED;
+            break;
+        }
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
         ui->reveal = 0;
         int32_t held = node_of(ui, ui->pressed);
-        if (tracked(ui, held)) {        /* let go, wherever the pointer is */
+        if (tracked(ui, held)) {        /* (a press it took before it tracked) */
             track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
+            ui->pressed = 0;
+            result |= KUI_HANDLED;
+            break;
+        }
+        if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
+            drag_list(ui, i)) {
+            /* 1.1: a click on a KUI_DRAG_ITEMS list's empty room */
+            const struct kui_node *n = &ui->nodes[i];
+            struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                                 .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_PRESS,
+                                 .value = -1, .modifiers = ui->press_mods };
+            post(ui, &m);
             ui->pressed = 0;
             result |= KUI_HANDLED;
             break;
@@ -2633,11 +3136,21 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         tip_hide(ui);
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
         int32_t under = target_at(ui, e->x, e->y);
-        if (tracked(ui, under) && delta != 0) {     /* the element's own wheel */
-            track_msg(ui, under, KUI_WHAT_WHEEL, e->x, e->y, delta, 0);
+        bool sideways = e->button == KUI_WHEEL_SIDEWAYS;
+        /* a sideways wheel only to an element that asked for it: 1.0
+         * programs read a wheel as up and down (.last is new in 1.1) */
+        if (tracked(ui, under) && delta != 0 &&
+            (!sideways || (ui->nodes[under].p.flags & KUI_SIDEWAYS_WHEEL))) {     /* the element's own wheel, with
+                                                       the wheel's own modifiers
+                                                       (1.1: Ctrl zooms, Shift goes
+                                                       sideways) */
+            track_msg_mods(ui, under, KUI_WHAT_WHEEL, e->x, e->y, delta,
+                           sideways ? KUI_WHEEL_SIDEWAYS : 0, e->modifiers);
             result |= KUI_HANDLED;
             break;
         }
+        if (sideways)
+            break;                      /* kui's own boxes scroll up and down only */
         if (under != KUI_NONE && ui->nodes[under].kind == KUI_TEXTAREA && delta != 0) {
             struct kui_edit *ed = kui__edit_of(ui, under);
             if (ed != NULL) {               /* kept in range by kui__edit_scroll */
@@ -2696,6 +3209,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             else if (e->key == KUI_KEY_LEFT && ui->nodes[f].in_layer != KUI_NONE &&
                      ui->nodes[ui->nodes[f].in_layer].p.placement == KUI_PLACE_RIGHT)
                 layer_close(ui, ui->nodes[f].in_layer);        /* back out of a submenu */
+            else
+                menu_bar_step(ui, f, e->key == KUI_KEY_LEFT);  /* 1.1: the next menu */
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && e->modifiers == 0 && (fk == KUI_TAB || fk == KUI_MENU_TITLE) &&
                    (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT)) {
@@ -2715,6 +3230,12 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             if (ui->nodes[f].p.msg != 0)
                 press(ui, f, KUI_SOURCE_PERSON, 0, 0, 0);
             result |= KUI_HANDLED;
+        } else if (f != KUI_NONE && (ui->nodes[f].p.flags & KUI_ARROWS_OUT) &&
+                   e->modifiers == 0 &&
+                   ((e->key >= KUI_KEY_UP && e->key <= KUI_KEY_DOWN) ||
+                    e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT ||
+                    e->key == KUI_KEY_SPACE)) {
+            /* 1.1: the program's (keys_msg), not the list's nor a scroll */
         } else if (f != KUI_NONE && ui->nodes[f].kind == KUI_LIST && list_key(ui, f, e, &moved)) {
             ui->focus_visible = true;
             result |= KUI_HANDLED;
@@ -2822,6 +3343,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             const struct kui_node *t = &ui->nodes[node_of(ui, ui->pressed)];
             track_msg(ui, node_of(ui, ui->pressed), KUI_WHAT_UP, t->r.x, t->r.y, 0, 0);
         }
+        ui->press_button = 0;
         tip_hide(ui);
         ui->tip_over = ui->tip_blocked = 0;
         ui->menu_hover = 0;
@@ -2896,7 +3418,7 @@ uint64_t kui_messages_lost(const kui_ui *ui)
 
 /* ------------------------------------------------------------ actions -- */
 
-int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
+static int act_inner(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
             uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)
@@ -2936,7 +3458,8 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
             return ui->msg_count > before ? 0 : -ENOSPC;
         }
         bool asks = n->kind == KUI_ITEM || n->kind == KUI_SHARE ||
-                    (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK));
+                    (n->kind == KUI_CUSTOM && (n->p.flags & KUI_TRACK)) ||
+                    (n->p.flags & KUI_ASKS_MENU) != 0;
         if (!asks)
             return -ENOSYS;
         if (menu_request(ui, i, n->r.x, n->r.y + n->r.h, source, agent))
@@ -2946,6 +3469,190 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
     default:
         return -ENOSYS;
     }
+}
+
+/* ------------------------------------------------------------- agents -- */
+
+static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,
+                           uint32_t agent);
+static int act_choose_inner(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                            enum kui_source source, uint32_t agent);
+
+int kui_set_agents(kui_ui *ui, enum kui_agents mode)
+{
+    if (ui == NULL || mode > KUI_AGENTS_OFF)
+        return -EINVAL;
+    if (ui->agents != mode) {
+        ui->agents = mode;
+        kui__changed(ui);               /* the meaning tree says it */
+    }
+    return 0;
+}
+
+enum kui_agents kui_agents(const kui_ui *ui)
+{
+    return ui->agents;
+}
+
+const char *kui_refusal(const kui_ui *ui)
+{
+    return ui->refusal != NULL ? ui->refusal : "";
+}
+
+void kui_set_agent_watch(kui_ui *ui, kui_agent_watch_fn watch, void *user)
+{
+    ui->agent_watch = watch;
+    ui->agent_watch_user = watch != NULL ? user : NULL;
+}
+
+/* The element, or a container around it, is the person's alone. */
+bool kui__person_only(const struct kui_ui *ui, int32_t i)
+{
+    for (; i != KUI_NONE; i = ui->nodes[i].parent)
+        if (ui->nodes[i].p.flags & KUI_PERSON_ONLY)
+            return true;
+    return false;
+}
+
+/* Could the person reach node i now, with the pointer or the keys? Not
+ * behind a dialog (modal: it takes every point and every key), and not
+ * in the window behind an open pop-up (a menu, a drop-down, a flyout: a
+ * press outside it only closes it). An agent gets no more than that: it
+ * must not press, type into or choose in what the person can't see to
+ * use - e.g. queue a paste behind a question, then answer it elsewhere. */
+static bool person_could_reach(const struct kui_ui *ui, int32_t i)
+{
+    int32_t floor_k = -1;               /* the highest dialog's place, if any */
+    bool popup = false;
+    for (uint32_t k = 0; k < ui->layer_count; k++) {
+        const struct kui_node *layer = &ui->nodes[ui->layers[k]];
+        if (!layer_takes_keys(layer))
+            continue;
+        popup = true;
+        if (layer->p.variant == KUI_LAYER_DIALOG)
+            floor_k = (int32_t)k;
+    }
+    if (!popup)
+        return true;
+    int32_t l = ui->nodes[i].in_layer;
+    if (l == KUI_NONE)
+        return false;                   /* the window, behind the pop-up */
+    for (uint32_t k = 0; k < ui->layer_count; k++)
+        if (ui->layers[k] == l)
+            return kui__layer_takes_input(&ui->nodes[l]) && (int32_t)k >= floor_k;
+    return false;
+}
+
+/* The agent rules, before the rules every source has: 0, or the refusal
+ * (and its words in ui->refusal). An element that isn't there is left to
+ * the call itself (-ENOENT). */
+static int agent_gate(struct kui_ui *ui, kui_id id, enum kui_source source)
+{
+    if (source != KUI_SOURCE_AGENT)
+        return 0;
+    if (ui->agents == KUI_AGENTS_OFF) {
+        ui->refusal = "agents are off in this window";
+        return -EACCES;
+    }
+    if (ui->agents == KUI_AGENTS_PAUSED) {
+        ui->refusal = "agents are paused in this window";
+        return -EAGAIN;
+    }
+    int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
+    if (i != KUI_NONE && kui__person_only(ui, i)) {
+        ui->refusal = "the element is for the person only";
+        return -EACCES;
+    }
+    if (i != KUI_NONE && !person_could_reach(ui, i)) {
+        ui->refusal = "the element is behind an open dialog or menu: only what is on top can "
+                      "be used";
+        return -EACCES;
+    }
+    return 0;
+}
+
+/* The words for a refusal the call itself made. */
+static const char *refusal_words(const struct kui_ui *ui, kui_id id, int r)
+{
+    switch (r) {
+    case 0:       return "";
+    case -EINVAL: return "the request is not valid";
+    case -ENOENT: return "no such element in the window now";
+    case -EPERM: {
+        int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
+        if (i != KUI_NONE && ui->nodes[i].kind == KUI_PASSWORD)
+            return "a password box takes only the person's own typing";
+        return "the element is disabled";
+    }
+    case -ENOSYS: return "the element has no such action";
+    case -ERANGE: return "the value is out of the element's range";
+    case -E2BIG:  return "the text is longer than the box takes";
+    case -ENOSPC: return "the window is busy: its message queue is full";
+    case -ENOMEM: return "out of memory";
+    default:      return "refused";
+    }
+}
+
+/* After a kui_act* call: its words, and the watcher told of an agent's. */
+static int acted(struct kui_ui *ui, int r, bool gated, enum kui_source source, uint32_t agent,
+                 const struct kui_agent_act *what)
+{
+    if (!gated)
+        ui->refusal = refusal_words(ui, what->element, r);
+    if (source == KUI_SOURCE_AGENT && ui->agent_watch != NULL) {
+        struct kui_agent_act a = *what;
+        a.size = sizeof a;
+        a.agent = agent;
+        a.result = r;
+        a.refusal = kui_refusal(ui);
+        ui->agent_watch(ui->agent_watch_user, &a);
+    }
+    return r;
+}
+
+int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source source,
+            uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_inner(ui, id, action, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT, .element = id, .action = action };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_value_inner(ui, id, value, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_VALUE, .element = id, .value = value };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+                   enum kui_source source, uint32_t agent)
+{
+    int r = agent_gate(ui, list, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = act_choose_inner(ui, list, what, value, last, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_CHOOSE, .element = list, .action = what,
+                               .value = value, .last = last };
+    return acted(ui, r, gated, source, agent, &a);
+}
+
+int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum kui_source source,
+                 uint32_t agent)
+{
+    int r = agent_gate(ui, id, source);
+    bool gated = r < 0;
+    if (!gated)
+        r = kui__act_text(ui, id, text, length, source, agent);
+    struct kui_agent_act a = { .kind = KUI_AGENT_ACT_TEXT, .element = id,
+                               .value = (int64_t)length };
+    return acted(ui, r, gated, source, agent, &a);
 }
 
 /* -------------------------------------------------------- looking back -- */
@@ -2959,9 +3666,50 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out)
     return true;
 }
 
+int kui_reveal(kui_ui *ui, kui_id id)
+{
+    int32_t i = node_of(ui, id);
+    if (i == KUI_NONE)
+        return -ENOENT;
+    if (reveal(ui, i))
+        diff_more(ui);
+    return 0;
+}
+
 kui_id kui_focused(const kui_ui *ui)
 {
     return ui->focus;
+}
+
+int kui_list_reveal(kui_ui *ui, kui_id list, uint32_t index)
+{
+    if (ui == NULL || list == 0)
+        return -EINVAL;
+    ui->reveal_list = list;
+    ui->reveal_index = index;
+    return 0;
+}
+
+int kui_focus_soon(kui_ui *ui, kui_id id)
+{
+    if (ui == NULL || id == 0)
+        return -EINVAL;
+    int32_t i = node_of(ui, id);
+    int32_t top = top_layer(ui);
+    if (i != KUI_NONE && ui->ended && (top == KUI_NONE || within(ui, i, top))) {
+        if (kui__focusable(&ui->nodes[i]) && ui->focus != id) {
+            if (ui->focus != 0)
+                kui__edit_leave(ui, ui->focus);
+            ui->focus = id;
+            ui->focus_visible = true;
+            reveal(ui, i);
+            diff_more(ui);
+        }
+        ui->focus_soon = 0;
+        return 0;
+    }
+    ui->focus_soon = id;
+    return 0;
 }
 
 void kui_frame_points(const kui_ui *ui, int32_t *width, int32_t *height)
@@ -2978,7 +3726,7 @@ uint32_t kui_element_count(const kui_ui *ui)
     return ui->ended ? ui->node_count : 0;
 }
 
-int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
+static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)
         return -EINVAL;
@@ -3007,6 +3755,9 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
     if (n->kind == KUI_LIST) {          /* choose an item */
         if (value < 0 || value >= (int64_t)n->p.count)
             return -ERANGE;
+        /* 1.1: and bring it into sight, as the keys do (Search's arrows in
+         * its search box; an agent's choice the person should see) */
+        (void)list_reveal(ui, i, (uint32_t)value);     /* (its message re-describes) */
         return list_choose(ui, i, (uint32_t)value, KUI_WHAT_PRESS, source, agent) ? 0 : -ENOSPC;
     }
     ui->slid = 0;
@@ -3014,7 +3765,7 @@ int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source, 
                  source, agent) ? 0 : -ENOSPC;
 }
 
-int kui_act_choose(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
+static int act_choose_inner(kui_ui *ui, kui_id list, uint32_t what, int64_t value, int64_t last,
                    enum kui_source source, uint32_t agent)
 {
     if (source > KUI_SOURCE_AGENT)

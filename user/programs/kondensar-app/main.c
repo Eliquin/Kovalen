@@ -18,19 +18,24 @@
 
 #define WINDOW_W        820
 #define WINDOW_H        540
-#define DOUBLE_CLICK_MS 450
 #define STATUS_MS       6000
 
 struct app app;
-static uint64_t status_until;
 
 /* -------------------------------------------------------- small helps -- */
 
+/* The status line says `text` for a while (STATUS_MS), then the
+ * archive's summary again. */
 static void set_status(const char *text, bool error)
 {
     strlcpy(app.status, text, sizeof app.status);
     app.status_error = error;
-    status_until = uptime_ms() + STATUS_MS;
+    if (app.kui == NULL)
+        return;
+    if (app.status_timer > 0)
+        kui_timer_stop(app.kui, app.status_timer);
+    int id = kui_timer_start(app.kui, MSG_STATUS_GONE, STATUS_MS, false);
+    app.status_timer = id > 0 ? id : 0;
 }
 
 static void set_title(void)
@@ -40,21 +45,22 @@ static void set_title(void)
         snprintf(title, sizeof title, "%s - Kondensar", path_last(app.path));
     else
         strlcpy(title, "Kondensar", sizeof title);
-    if (app.window != NULL)
-        wm_window_set_title(app.window, title);
+    if (app.kui != NULL)
+        kui_set_title(app.kui, title);
 }
 
 static void sheet_open(enum sheet_kind kind, enum sheet_purpose purpose, const char *title,
                        const char *text)
 {
+    uint32_t generation = app.sheet.generation + 1;   /* a new dialog: new focus */
     memset(&app.sheet, 0, sizeof app.sheet);
+    app.sheet.generation = generation;
     app.sheet.kind = kind;
     app.sheet.purpose = purpose;
     strlcpy(app.sheet.title, title, sizeof app.sheet.title);
     strlcpy(app.sheet.text, text != NULL ? text : "", sizeof app.sheet.text);
     app.sheet.default_button = 0;
     app.sheet.cancel_button = -1;
-    app.hover.kind = app.pressed.kind = HIT_NONE;
 }
 
 static void sheet_buttons(int count, const char *a, const char *b, const char *c, const char *d)
@@ -92,6 +98,19 @@ static void start_folder(char *out, size_t size)
 
 /* ------------------------------------------------------------- the jobs -- */
 
+/* Wake update when the job writes to its pipe (progress, a question,
+ * the end). A watch fires once: poll_job arms it again. Without the pipe
+ * (it couldn't be made) or a watch, a 100 ms timer looks instead. */
+#define JOB_POLL_MS 100
+static void watch_job(void)
+{
+    if (app.kui == NULL || app.job == NULL)
+        return;
+    if (app.wake[0] >= 0 && kui_watch(app.kui, app.wake[0], MSG_JOB) == 0)
+        return;
+    kui_timer_start(app.kui, MSG_JOB, JOB_POLL_MS, false);
+}
+
 static bool job_begin(struct job *j)
 {
     j->wake = app.wake[1];
@@ -109,6 +128,7 @@ static bool job_begin(struct job *j)
                : "Creating", NULL);
     sheet_buttons(1, "Cancel", NULL, NULL, NULL);
     app.sheet.default_button = -1;
+    watch_job();
     return true;
 }
 
@@ -121,8 +141,7 @@ static void close_archive(void)
     if (app.archive != NULL)
         kz_close(app.archive);
     app.archive = NULL;
-    app.top = 0;
-    app.focus = app.anchor = -1;
+    app.focus = -1;
 }
 
 static void open_archive(const char *path)
@@ -286,7 +305,6 @@ static void create_open(const char *const *sources, size_t count)
     c->selected = -1;
     c->format = KZ_FORMAT_ZIP;
     c->level = 6;
-    c->focus = 0;
     for (size_t i = 0; i < count; i++)
         add_source(sources[i]);
     char suggestion[FILE_PATH_MAX];
@@ -319,7 +337,6 @@ static void create_set_format(enum kz_format format)
     if (c->path.length > 0) {
         path_with_format(c->path.text, format, path, sizeof path);
         field_set(&c->path, path);
-        c->path.anchor = c->path.cursor;
     }
 }
 
@@ -393,7 +410,6 @@ static void install_archive(kz_archive *a, const char *path)
         return;
     }
     app.focus = app.tree.row_count > 0 ? 0 : -1;
-    app.anchor = app.focus;
     set_title();
 }
 
@@ -568,6 +584,8 @@ static void poll_job(void)
     while (file_read(app.wake[0], drain, sizeof drain) > 0) {
     }
     job_snapshot(app.job, &app.view);
+    if (!app.view.done)
+        watch_job();
     if (app.view.asking && app.sheet.kind != SHEET_EXISTS) {
         char text[FILE_PATH_MAX + 80];
         snprintf(text, sizeof text, "%s is already there. Keep it, replace it with the one "
@@ -601,7 +619,6 @@ static void poll_job(void)
 static void sheet_close(void)
 {
     app.sheet.kind = SHEET_NONE;
-    app.hover.kind = app.pressed.kind = HIT_NONE;
 }
 
 static void sheet_choose(int button)
@@ -703,20 +720,36 @@ static void sheet_choose(int button)
 
 /* ---------------------------------------------------------- the tools -- */
 
+/* Open by typing a path: when there is no desktop to ask (the system
+ * file chooser needs one). */
+static void prompt_open(void)
+{
+    char folder[FILE_PATH_MAX], initial[FILE_PATH_MAX];
+    start_folder(folder, sizeof folder);
+    snprintf(initial, sizeof initial, "%s/", strcmp(folder, "/") == 0 ? "" : folder);
+    sheet_open(SHEET_PROMPT, FOR_OPEN, "Open an archive",
+               "The archive's path (.zip, .tar, .tar.gz, .tgz or .gz):");
+    sheet_buttons(2, "Open", "Cancel", NULL, NULL);
+    field_set(&app.sheet.field, initial);
+}
+
 static void run_tool(enum tool t)
 {
     if (!tool_enabled(t))
         return;
     switch (t) {
     case TOOL_OPEN: {
-        char folder[FILE_PATH_MAX], initial[FILE_PATH_MAX];
+        /* The system's file chooser (TK5): it answers with MSG_CHOSEN. */
+        char folder[FILE_PATH_MAX];
         start_folder(folder, sizeof folder);
-        snprintf(initial, sizeof initial, "%s/", strcmp(folder, "/") == 0 ? "" : folder);
-        sheet_open(SHEET_PROMPT, FOR_OPEN, "Open an archive",
-                   "The archive's path (.zip, .tar, .tar.gz, .tgz or .gz):");
-        sheet_buttons(2, "Open", "Cancel", NULL, NULL);
-        field_set(&app.sheet.field, initial);
-        app.sheet.field.anchor = app.sheet.field.cursor;
+        int r = app.kui != NULL ? kui_choose(app.kui, MSG_CHOSEN, WM_CHOOSE_OPEN, folder, NULL,
+                                             "zip tar gz tgz")
+                                : -ENOSYS;
+        if (r == -ENOSYS || r == -EINVAL)   /* no desktop, or no kui_run (a test) */
+            prompt_open();
+        else if (r < 0)
+            set_status(r == -EBUSY ? "A file chooser is open already."
+                                   : "The file chooser couldn't be opened.", true);
         break;
     }
     case TOOL_EXTRACT:
@@ -733,35 +766,39 @@ static void run_tool(enum tool t)
     }
 }
 
+/* The file chooser's answer: the path is what Kondensar uses (it opens
+ * and writes files itself, as the person's program), so the handle it
+ * was given is closed again. */
+static void chosen(const struct kui_msg *m)
+{
+    if (m->value >= 0)
+        handle_close((int)m->value);
+    if (m->value < 0) {
+        if (m->value != -ECANCELED)
+            set_status("The file chooser failed.", true);
+        return;
+    }
+    char path[FILE_PATH_MAX];
+    if (m->text == NULL || m->text_len == 0 || m->text_len >= sizeof path) {
+        set_status("That path is too long.", true);
+        return;
+    }
+    memcpy(path, m->text, m->text_len);
+    path[m->text_len] = '\0';
+    if (m->x == WM_CHOOSE_OPEN) {
+        if (app.job == NULL && app.sheet.kind == SHEET_NONE)
+            open_archive(path);
+    } else if (m->x == WM_CHOOSE_FOLDER) {
+        if (app.sheet.kind == SHEET_PROMPT && app.sheet.purpose == FOR_EXTRACT_TO)
+            field_set(&app.sheet.field, path);
+    }
+}
+
 /* -------------------------------------------------------- the list -- */
 
-static struct layout current_layout(void)
+static bool row_ok(int64_t row)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
-    struct layout l;
-    layout_compute(&l, s->width, s->height);
-    return l;
-}
-
-static void scroll_to(long top)
-{
-    struct layout l = current_layout();
-    long max = (long)app.tree.row_count - visible_rows(&l);
-    if (top > max)
-        top = max;
-    if (top < 0)
-        top = 0;
-    app.top = top;
-}
-
-static void ensure_visible(long row)
-{
-    struct layout l = current_layout();
-    long rows = visible_rows(&l);
-    if (row < app.top)
-        scroll_to(row);
-    else if (rows > 0 && row >= app.top + rows)
-        scroll_to(row - rows + 1);
+    return row >= 0 && row < (int64_t)app.tree.row_count;
 }
 
 static void clear_selection(void)
@@ -770,9 +807,11 @@ static void clear_selection(void)
         app.tree.nodes[k].selected = false;
 }
 
-static void select_range(long from, long to)
+/* Mark rows from..to (either order); `only`: unmark the rest first. */
+static void select_range(long from, long to, bool only)
 {
-    clear_selection();
+    if (only)
+        clear_selection();
     if (from > to) {
         long t = from;
         from = to;
@@ -783,10 +822,10 @@ static void select_range(long from, long to)
             app.tree.nodes[app.tree.rows[r]].selected = true;
 }
 
-/* Expand or collapse the folder on `row`, keeping it where it is. */
+/* Expand or collapse the folder on `row`; the current row stays on it. */
 static void toggle_folder(long row, int how)          /* how: -1 close, 1 open, 0 flip */
 {
-    if (row < 0 || row >= (long)app.tree.row_count)
+    if (!row_ok(row))
         return;
     int32_t k = app.tree.rows[row];
     struct tree_node *nd = &app.tree.nodes[k];
@@ -803,324 +842,255 @@ static void toggle_folder(long row, int how)          /* how: -1 close, 1 open, 
     for (size_t r = 0; r < app.tree.row_count; r++)
         if (app.tree.rows[r] == k)
             app.focus = (long)r;
-    if (app.anchor >= (long)app.tree.row_count)
-        app.anchor = app.focus;
-    scroll_to(app.top);
+    if (!row_ok(app.focus))
+        app.focus = app.tree.row_count > 0 ? 0 : -1;
 }
 
-static void move_focus(long to, uint16_t modifiers)
+/* Only `row` chosen, and the current one. */
+static void choose_row(long row)
 {
-    if (app.tree.row_count == 0)
+    if (!row_ok(row))
         return;
-    if (to < 0)
-        to = 0;
-    if (to >= (long)app.tree.row_count)
-        to = (long)app.tree.row_count - 1;
-    if (modifiers & MOD_SHIFT) {
-        if (app.anchor < 0)
-            app.anchor = app.focus >= 0 ? app.focus : to;
-        select_range(app.anchor, to);
-    } else if (!(modifiers & MOD_CTRL)) {
-        app.anchor = to;
-        select_range(to, to);
-    }
-    app.focus = to;
-    ensure_visible(to);
+    select_range(row, row, true);
+    app.focus = row;
 }
 
-/* ------------------------------------------------------------ input -- */
-
-static bool ctrl_key(const struct input_event *e, enum key_code key)
+/* What the list said (kui_msg.what, TK3c's several-at-once list). */
+static void list_message(const struct kui_msg *m)
 {
-    return (e->modifiers & MOD_CTRL) && e->key == key;
-}
-
-static void sheet_key(const struct input_event *e)
-{
-    struct sheet *sh = &app.sheet;
-    if (e->key == KEY_ESCAPE) {
-        if (sh->cancel_button >= 0)
-            sheet_choose(sh->cancel_button);
+    long last = (long)app.tree.row_count - 1;
+    long v = (long)m->value;
+    if (m->what == KUI_WHAT_ALL) {
+        select_range(0, last, true);
         return;
     }
-    if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        if (sh->kind == SHEET_CREATE && app.create.focus == 1) {
-            if (app.create.add.length > 0 && add_source(app.create.add.text))
-                field_set(&app.create.add, "");
-            return;
-        }
-        if (sh->default_button >= 0)
-            sheet_choose(sh->default_button);
+    if (!row_ok(m->value))
         return;
-    }
-    switch (sh->kind) {
-    case SHEET_PROMPT:
-        field_key(&sh->field, e);
-        return;
-    case SHEET_DRY_RUN:
-        if (e->key == KEY_DOWN && sh->scroll + ui_sheet_list_rows() < (long)app.summary.line_count)
-            sh->scroll++;
-        if (e->key == KEY_UP && sh->scroll > 0)
-            sh->scroll--;
-        return;
-    case SHEET_EXISTS:
-        if (e->key == KEY_SPACE)
-            sh->for_all = !sh->for_all;
-        return;
-    case SHEET_CREATE: {
-        struct create_form *c = &app.create;
-        if (e->key == KEY_TAB) {
-            c->focus = 1 - c->focus;
-            return;
-        }
-        if (e->key == KEY_DELETE && c->focus == 1 && c->add.length == 0 && c->selected >= 0) {
-            memmove(c->sources[c->selected], c->sources[c->selected + 1],
-                    (c->count - (size_t)c->selected - 1) * sizeof *c->sources);
-            c->count--;
-            if (c->selected >= (long)c->count)
-                c->selected = (long)c->count - 1;
-            return;
-        }
-        if ((e->modifiers & MOD_ALT) && e->key >= KEY_1 && e->key <= KEY_4) {
-            create_set_format(e->key == KEY_1 ? KZ_FORMAT_ZIP : e->key == KEY_2 ? KZ_FORMAT_TAR
-                              : e->key == KEY_3 ? KZ_FORMAT_TAR_GZ : KZ_FORMAT_GZIP);
-            return;
-        }
-        field_key(c->focus == 0 ? &c->path : &c->add, e);
-        return;
-    }
-    default:
-        return;
-    }
-}
-
-static void on_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    if (app.sheet.kind != SHEET_NONE) {
-        sheet_key(e);
-        return;
-    }
-    if (ctrl_key(e, KEY_Q) || ctrl_key(e, KEY_W)) {
-        app.quit = true;
-        return;
-    }
-    static const struct { enum key_code key; enum tool tool; } shortcuts[] = {
-        { KEY_O, TOOL_OPEN }, { KEY_E, TOOL_EXTRACT }, { KEY_T, TOOL_TEST },
-        { KEY_N, TOOL_CREATE },
-    };
-    for (size_t i = 0; i < sizeof shortcuts / sizeof shortcuts[0]; i++)
-        if (ctrl_key(e, shortcuts[i].key)) {
-            run_tool(shortcuts[i].tool);
-            return;
-        }
-    if (ctrl_key(e, KEY_A)) {
-        select_range(0, (long)app.tree.row_count - 1);
-        return;
-    }
-    struct layout l = current_layout();
-    long page = visible_rows(&l) > 1 ? visible_rows(&l) - 1 : 1;
-    long focus = app.focus;
-    switch (e->key) {
-    case KEY_UP:        move_focus(focus - 1, e->modifiers); break;
-    case KEY_DOWN:      move_focus(focus + 1, e->modifiers); break;
-    case KEY_PAGE_UP:   move_focus(focus - page, e->modifiers); break;
-    case KEY_PAGE_DOWN: move_focus(focus + page, e->modifiers); break;
-    case KEY_HOME:      move_focus(0, e->modifiers); break;
-    case KEY_END:       move_focus((long)app.tree.row_count - 1, e->modifiers); break;
-    case KEY_RIGHT:
-        if (focus >= 0) {
-            const struct tree_node *nd = &app.tree.nodes[app.tree.rows[focus]];
-            if (nd->folder && !nd->expanded)
-                toggle_folder(focus, 1);
-            else if (nd->folder && nd->first_child >= 0)
-                move_focus(focus + 1, 0);
-        }
+    const struct tree_node *nd = &app.tree.nodes[app.tree.rows[v]];
+    switch (m->what) {
+    case KUI_WHAT_PRESS:
+        choose_row(v);
         break;
-    case KEY_LEFT:
-        if (focus >= 0) {
-            const struct tree_node *nd = &app.tree.nodes[app.tree.rows[focus]];
-            if (nd->folder && nd->expanded) {
-                toggle_folder(focus, -1);
-            } else if (nd->parent > 0) {
-                for (long r = focus - 1; r >= 0; r--)
-                    if (app.tree.rows[r] == nd->parent) {
-                        move_focus(r, 0);
-                        break;
-                    }
-            }
-        }
+    case KUI_WHAT_TOGGLE: {
+        struct tree_node *it = &app.tree.nodes[app.tree.rows[v]];
+        it->selected = !it->selected;
+        app.focus = v;
         break;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        if (focus >= 0 && app.tree.nodes[app.tree.rows[focus]].folder)
-            toggle_folder(focus, 0);
+    }
+    case KUI_WHAT_RANGE:
+    case KUI_WHAT_RANGE_ADD: {
+        long end = m->last < 0 ? 0 : m->last > last ? last : (long)m->last;
+        select_range(v, end, m->what == KUI_WHAT_RANGE);
+        app.focus = end;
+        break;
+    }
+    case KUI_WHAT_CURRENT:
+        app.focus = v;
+        break;
+    case KUI_WHAT_ACTIVATE:             /* Enter, or a double-click */
+        app.focus = v;
+        if (nd->folder)
+            toggle_folder(v, 0);
         else if (app.archive != NULL)
             run_tool(TOOL_EXTRACT);
         break;
-    case KEY_SPACE:
-        if (focus >= 0) {
-            struct tree_node *nd = &app.tree.nodes[app.tree.rows[focus]];
-            nd->selected = !nd->selected;
-            app.anchor = focus;
-        }
+    case KUI_WHAT_EXPAND:               /* Right */
+        if (nd->folder && !nd->expanded)
+            toggle_folder(v, 1);
+        else if (nd->folder && nd->first_child >= 0)
+            choose_row(v + 1);
         break;
-    case KEY_ESCAPE:
-        clear_selection();
+    case KUI_WHAT_COLLAPSE:             /* Left: close it, or up to its folder */
+        if (nd->folder && nd->expanded) {
+            toggle_folder(v, -1);
+        } else if (nd->parent > 0) {
+            for (long r = v - 1; r >= 0; r--)
+                if (app.tree.rows[r] == nd->parent) {
+                    choose_row(r);
+                    break;
+                }
+        }
         break;
     default:
         break;
     }
 }
 
-static void sheet_pointer(const struct input_event *e, struct hit h)
+/* ---------------------------------------------------------- the sheets -- */
+
+static void remove_source(long row)
 {
-    bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    struct create_form *c = &app.create;
+    if (row < 0 || row >= (long)c->count)
+        return;
+    memmove(c->sources[row], c->sources[row + 1],
+            (c->count - (size_t)row - 1) * sizeof *c->sources);
+    c->count--;
+    if (c->selected >= (long)c->count)
+        c->selected = (long)c->count - 1;
+}
+
+static void add_typed(void)
+{
+    struct create_form *c = &app.create;
+    if (c->add.length > 0 && add_source(c->add.text))
+        field_set(&c->add, "");
+}
+
+static void sheet_message(const struct kui_msg *m)
+{
     struct sheet *sh = &app.sheet;
     struct create_form *c = &app.create;
-    if (e->wheel != 0) {
-        long max = sh->kind == SHEET_DRY_RUN ? (long)app.summary.line_count
-                                             : (long)app.create.count;
-        sh->scroll -= e->wheel * 2;
-        if (sh->scroll > max - ui_sheet_list_rows())
-            sh->scroll = max - ui_sheet_list_rows();
-        if (sh->scroll < 0)
-            sh->scroll = 0;
-    }
-    if (app.dragging_level) {
-        struct gfx_rect r = ui_level_rect();
-        c->level = (int)((look_slider_value_at(r, e->x) * 9 + 500) / 1000);
-        if (up)
-            app.dragging_level = false;
+    switch (m->msg) {
+    case MSG_SHEET:
+        if (m->what == KUI_WHAT_CLOSE && sh->cancel_button >= 0)        /* Esc */
+            sheet_choose(sh->cancel_button);
         return;
-    }
-    if (down) {
-        app.pressed = h;
-        switch (h.kind) {
-        case HIT_FIELD:
-            if (sh->kind == SHEET_CREATE)
-                c->focus = 0;
-            break;
-        case HIT_ADD_FIELD:
-            c->focus = 1;
-            break;
-        case HIT_FORMAT:
-            create_set_format(h.index == 0 ? KZ_FORMAT_ZIP : h.index == 1 ? KZ_FORMAT_TAR
-                              : h.index == 2 ? KZ_FORMAT_TAR_GZ : KZ_FORMAT_GZIP);
-            break;
-        case HIT_LEVEL:
-            if (c->format != KZ_FORMAT_TAR) {
-                app.dragging_level = true;
-                c->level = (int)((look_slider_value_at(ui_level_rect(), e->x) * 9 + 500) / 1000);
-            }
-            break;
-        case HIT_SOURCE:
-            c->selected = h.index;
-            break;
-        case HIT_SOURCE_REMOVE:
-            if (h.index >= 0 && h.index < (long)c->count) {
-                memmove(c->sources[h.index], c->sources[h.index + 1],
-                        (c->count - (size_t)h.index - 1) * sizeof *c->sources);
-                c->count--;
-                c->selected = -1;
-            }
-            break;
-        case HIT_CHECK:
-            sh->for_all = !sh->for_all;
-            break;
-        default:
-            break;
-        }
+    case MSG_BUTTON:
+        if (m->value >= 0 && m->value < sh->button_count)
+            sheet_choose((int)m->value);
         return;
-    }
-    if (up) {
-        struct hit pressed = app.pressed;
-        app.pressed.kind = HIT_NONE;
-        if (pressed.kind != h.kind || pressed.index != h.index)
+    case MSG_FIELD:
+        if (sh->kind == SHEET_PROMPT)
+            field_take(&sh->field, m->text, m->text_len);
+        else if (sh->kind == SHEET_CREATE)
+            field_take(&c->path, m->text, m->text_len);
+        else
             return;
-        if (h.kind == HIT_BUTTON)
-            sheet_choose((int)h.index);
-        else if (h.kind == HIT_ADD_BUTTON && c->add.length > 0) {
-            if (add_source(c->add.text))
-                field_set(&c->add, "");
-        }
+        if (m->value == KUI_EDIT_SUBMIT && sh->default_button >= 0)       /* Enter */
+            sheet_choose(sh->default_button);
+        return;
+    case MSG_ADD_FIELD:
+        if (sh->kind != SHEET_CREATE)
+            return;
+        field_take(&c->add, m->text, m->text_len);
+        if (m->value == KUI_EDIT_SUBMIT)
+            add_typed();
+        return;
+    case MSG_ADD:
+        if (sh->kind == SHEET_CREATE)
+            add_typed();
+        return;
+    case MSG_SOURCE:
+        if (sh->kind == SHEET_CREATE && m->value >= 0 && m->value < (int64_t)c->count)
+            c->selected = (long)m->value;
+        return;
+    case MSG_REMOVE:
+        if (sh->kind == SHEET_CREATE)
+            remove_source((long)m->value);
+        return;
+    case MSG_FORMAT: {
+        static const enum kz_format formats[4] = { KZ_FORMAT_ZIP, KZ_FORMAT_TAR,
+                                                   KZ_FORMAT_TAR_GZ, KZ_FORMAT_GZIP };
+        if (sh->kind == SHEET_CREATE && m->value >= 0 && m->value < 4)
+            create_set_format(formats[m->value]);
+        return;
+    }
+    case MSG_LEVEL:
+        if (sh->kind == SHEET_CREATE && c->format != KZ_FORMAT_TAR)
+            c->level = m->value < 0 ? 0 : m->value > 9 ? 9 : (int)m->value;
+        return;
+    case MSG_FOR_ALL:
+        if (sh->kind == SHEET_EXISTS)
+            sh->for_all = m->value != 0;
+        return;
+    case MSG_LINES:
+        if (sh->kind == SHEET_DRY_RUN && m->value >= 0 &&
+            m->value < (int64_t)app.summary.line_count)
+            sh->line = (long)m->value;
+        return;
+    case MSG_CHOOSE: {
+        if (sh->kind != SHEET_PROMPT || app.kui == NULL)
+            return;
+        char folder[FILE_PATH_MAX];
+        path_folder(sh->field.text, folder, sizeof folder);
+        int r = kui_choose(app.kui, MSG_CHOSEN, WM_CHOOSE_FOLDER, folder, NULL, NULL);
+        if (r < 0)
+            set_status(r == -ENOSYS || r == -EINVAL
+                       ? "There is no desktop to choose with: type the folder."
+                       : "The file chooser couldn't be opened.", true);
+        return;
+    }
+    default:
+        return;
     }
 }
 
-static void list_pointer(const struct input_event *e, struct hit h)
+/* Keys no element used: Esc clears the choice; Delete takes the chosen
+ * source out of Create's list. */
+static void key_message(const struct kui_msg *m)
 {
-    bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    struct layout l = current_layout();
-    if (e->wheel != 0)
-        scroll_to(app.top - e->wheel * 3);
-    if (app.dragging_thumb) {
-        struct look_scrollbar sb = list_scrollbar(&l);
-        scroll_to((long)look_scrollbar_position_at(&sb, e->y - app.drag_offset));
-        if (up)
-            app.dragging_thumb = false;
+    if (m->what != KUI_WHAT_KEY)
+        return;
+    if (app.sheet.kind == SHEET_CREATE) {
+        if (m->value == KUI_KEY_DELETE && m->last == 0 && app.create.selected >= 0)
+            remove_source(app.create.selected);
         return;
     }
-    if (down) {
-        app.pressed = h;
-        switch (h.kind) {
-        case HIT_SCROLL_THUMB: {
-            struct look_scrollbar sb = list_scrollbar(&l);
-            app.dragging_thumb = true;
-            app.drag_offset = e->y - look_scrollbar_thumb(&sb).y;
-            break;
+    if (app.sheet.kind == SHEET_NONE && m->value == KUI_KEY_ESCAPE && m->last == 0)
+        clear_selection();
+}
+
+/* -------------------------------------------------------------- update -- */
+
+static const struct start_args *starting;       /* for MSG_START          */
+static void begin(const struct start_args *args);
+
+void kz_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)state;
+    (void)user;
+    app.version++;
+    if (m->msg >= MSG_FOLD) {           /* a folder's chevron */
+        uint32_t row = m->msg - MSG_FOLD;
+        if (app.sheet.kind == SHEET_NONE && row_ok(row)) {
+            app.focus = (long)row;
+            toggle_folder((long)row, m->value ? 1 : -1);
         }
-        case HIT_SCROLL_TRACK:
-            scroll_to(app.top + (h.index == LOOK_SCROLL_PAGE_BACK ? -1 : 1) *
-                      (visible_rows(&l) - 1));
+    } else if (m->msg >= MSG_SHEET) {
+        if (app.sheet.kind != SHEET_NONE)
+            sheet_message(m);
+    } else {
+        switch (m->msg) {
+        case MSG_START:
+            kui_act(kui_app_ui(a), kz_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
+            if (starting != NULL)
+                begin(starting);
+            starting = NULL;
             break;
-        case HIT_EXPANDER:
-            toggle_folder(h.index, 0);
+        case MSG_KEYS:
+            key_message(m);
             break;
-        case HIT_ROW: {
-            uint64_t now = uptime_ms();
-            bool twice = h.index == app.last_click_row && now - app.last_click < DOUBLE_CLICK_MS;
-            app.last_click = now;
-            app.last_click_row = h.index;
-            if (e->modifiers & MOD_CTRL) {
-                struct tree_node *nd = &app.tree.nodes[app.tree.rows[h.index]];
-                nd->selected = !nd->selected;
-                app.focus = app.anchor = h.index;
-            } else {
-                move_focus(h.index, e->modifiers & MOD_SHIFT);
+        case MSG_CLOSE:
+            app.quit = true;
+            break;
+        case MSG_TOOL:
+            if (m->value >= 0 && m->value < TOOL_COUNT)
+                run_tool((enum tool)m->value);
+            break;
+        case MSG_ROW:
+            if (app.sheet.kind == SHEET_NONE)
+                list_message(m);
+            break;
+        case MSG_JOB:
+            poll_job();
+            break;
+        case MSG_STATUS_GONE:
+            if (m->value == app.status_timer) {
+                app.status[0] = '\0';
+                app.status_timer = 0;
             }
-            if (twice && app.tree.nodes[app.tree.rows[h.index]].folder)
-                toggle_folder(h.index, 0);
             break;
-        }
-        case HIT_LIST:
-            clear_selection();
+        case MSG_CHOSEN:
+            if (m->what == KUI_WHAT_CHOSEN)
+                chosen(m);
             break;
         default:
             break;
         }
-        return;
     }
-    if (up) {
-        struct hit pressed = app.pressed;
-        app.pressed.kind = HIT_NONE;
-        if (h.kind == HIT_TOOL && pressed.kind == HIT_TOOL && pressed.index == h.index)
-            run_tool((enum tool)h.index);
-    }
-}
-
-static void on_pointer(const struct input_event *e)
-{
-    app.pointer_x = e->x;
-    app.pointer_y = e->y;
-    struct hit h = ui_hit(e->x, e->y);
-    app.hover = h;
-    if (app.sheet.kind != SHEET_NONE)
-        sheet_pointer(e, h);
-    else
-        list_pointer(e, h);
+    if (app.quit)
+        kui_quit(a, 0);
 }
 
 /* ------------------------------------------------------------- start -- */
@@ -1163,56 +1133,32 @@ static void begin(const struct start_args *args)
     }
 }
 
+/* Before the first frame: the app's handle for timers, watches and the
+ * chooser, then MSG_START (the list gets the keys, the work begins). */
+int kz_setup(kui_app *a, void *user)
+{
+    (void)user;
+    app.kui = a;
+    return kui_post(a, MSG_START, 0);
+}
+
 static int run(struct start_args *args)
 {
-    int err = 0;
-    app.focus = app.anchor = -1;
-    app.last_click_row = -1;
-    app.focused = true;
-    app.visible = true;
+    app.focus = -1;
     app.mode = args->mode;
     find_home();
-    if (pipe_create(app.wake, PIPE_NONBLOCK) < 0) {
+    if (pipe_create(app.wake, PIPE_NONBLOCK) < 0)
         app.wake[0] = app.wake[1] = -1;
-    }
+    starting = args;
     bool small = args->mode == START_EXTRACT_HERE;
-    app.window = wm_window_open("Kondensar", small ? 560 : WINDOW_W, small ? 300 : WINDOW_H,
-                                WM_FLAG_RESIZABLE, "archive", &err);
-    if (app.window == NULL) {
-        printf("kondensar-app: can't open a window: %s\n", error_name(err));
-        return 1;
-    }
-    begin(args);
-    ui_draw();
-    while (!app.quit) {
-        uint64_t timeout = app.job != NULL ? 100 : app.status[0] ? 1000 : TIMEOUT_FOREVER;
-        struct wm_event e;
-        uint32_t ready = 0;
-        int r = app.wake[0] >= 0 ? wm_wait_event_or(&e, timeout, app.wake[0], &ready)
-                                 : wm_wait_event(&e, timeout);
-        if (r < 0)
-            break;
-        while (r == 1 && !app.quit) {
-            switch (e.type) {
-            case WM_EVENT_KEY:     on_key(&e.input); break;
-            case WM_EVENT_POINTER: on_pointer(&e.input); break;
-            case WM_EVENT_CLOSE:   app.quit = true; break;
-            case WM_EVENT_GONE:    app.quit = true; app.window = NULL; break;
-            case WM_EVENT_RESIZE:  scroll_to(app.top); break;
-            case WM_EVENT_VISIBLE: app.visible = e.on; break;
-            case WM_EVENT_FOCUS:   app.focused = e.on; break;
-            default:               break;
-            }
-            if (app.quit)
-                break;
-            r = wm_wait_event(&e, 0);
-        }
-        poll_job();
-        if (app.status[0] != '\0' && uptime_ms() > status_until && app.job == NULL)
-            app.status[0] = '\0';
-        if (!app.quit)
-            ui_draw();
-    }
+    struct kui_app_def def = {
+        .size = sizeof def, .title = "Kondensar", .icon = "archive",
+        .width = small ? 560 : WINDOW_W, .height = small ? 300 : WINDOW_H, .resizable = true,
+        .state = &app, .view = kz_view, .update = kz_update, .keys_msg = MSG_KEYS,
+        .close_msg = MSG_CLOSE, .setup = kz_setup,
+    };
+    int r = kui_run_app(&def);
+    app.kui = NULL;                     /* gone with kui_run_app */
     /* A job still running: stop it, and wait (it deletes what it was
      * writing). */
     if (app.job != NULL) {
@@ -1228,13 +1174,62 @@ static int run(struct start_args *args)
     summary_free(&app.summary);
     free(app.pending_indices);
     free(app.create.sources);
-    if (app.window != NULL)
-        wm_window_close(app.window);
     if (app.wake[0] >= 0) {
         handle_close(app.wake[0]);
         handle_close(app.wake[1]);
     }
+    if (r < 0) {
+        printf("kondensar-app: can't open a window: %s\n", error_name(r));
+        return 1;
+    }
     return 0;
+}
+
+/* ------------------------------------------------------ golden scenes -- */
+
+/* The window in fixed states, described by kz_view and drawn by the
+ * toolkit with no window (kui_app_create, as kui_run would draw it).
+ * Whatever the scenes changed is put back as a fresh start, so the
+ * scenes can run in any order. */
+int kzapp_scene(int which, struct gfx_surface *s, const char *archive)
+{
+    close_archive();
+    memset(&app.sheet, 0, sizeof app.sheet);
+    app.status[0] = '\0';
+    int result = 0;
+    if (which >= 1) {
+        kz_archive *a = NULL;
+        struct kz_result r;
+        if (kz_open(archive, NULL, &a, &r) != KZ_OK) {
+            result = -1;
+        } else {
+            install_archive(a, archive);
+            toggle_folder(0, 1);        /* the first folder, open */
+            choose_row(1);              /* the second row, chosen */
+        }
+    }
+    if (which == 2 && result == 0)
+        message(FOR_NOTHING, "Extracted", "3 files were extracted to /home/ana/Downloads.");
+    if (result == 0) {
+        struct kui_app_def def = { .size = sizeof def, .state = &app, .view = kz_view,
+                                   .update = kz_update };
+        kui_app *a = NULL;
+        result = kui_app_create(&def, &a);
+        if (result == 0)
+            result = kui_app_frame(a, s->width, s->height);
+        if (result == 0) {
+            kui_act(kui_app_ui(a), kz_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
+            struct kui_event none = { .size = sizeof none };
+            kui_app_event(a, &none);
+            result = kui_app_frame(a, s->width, s->height);
+        }
+        if (result == 0)
+            kui_paint(kui_app_ui(a), s, true);
+        kui_app_destroy(a);
+    }
+    close_archive();
+    memset(&app.sheet, 0, sizeof app.sheet);
+    return result < 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -1249,11 +1244,11 @@ int main(int argc, char **argv)
                "usage: kondensar-app [ARCHIVE]\n"
                "       kondensar-app --extract-here ARCHIVE | --extract-to ARCHIVE\n"
                "       kondensar-app --compress PATH... | --compress-list FILE\n"
-               "       kondensar-app --selftest\n", why);
+               "       kondensar-app --selftest [--golden-out FOLDER]\n", why);
         return code;
     }
     if (args.mode == START_SELFTEST)
-        return kzapp_selftest();
+        return kzapp_selftest(args.golden_out[0] != '\0' ? args.golden_out : NULL);
     if (args.list_file[0] != '\0') {
         int err = args_read_list(&args, args.list_file, cwd);
         /* Files' own list (/tmp/kondensar-list-*): read once, then gone.

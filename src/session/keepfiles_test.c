@@ -220,6 +220,17 @@ static void body(struct ktest_context *ktest_ctx)
     memset(&req, 0, sizeof req);
     strlcpy(req.password, ROOT_PW, sizeof req.password);
     KCHECK_EQ(keepfiles_start(&req, &user), -EPERM);
+    /* An agent, even with root's cred and password: the person's alone
+     * (security review, 23 December 2026), before any other check. */
+    struct cred agent = root;
+    agent.agent = 1;
+    KCHECK_EQ(keepfiles_start(&req, &agent), -EACCES);
+    KCHECK_EQ(keepfiles_choose(DISK_KEEP_NOT_NOW, &agent), -EACCES);
+    KCHECK_EQ(keepfiles_choose(DISK_KEEP_ASK_AGAIN, &agent), -EACCES);
+    struct disk_keep_status agents;
+    KCHECK_EQ(keepfiles_status(&agents, &agent), -EACCES);
+    info_as(&root, &k);
+    KCHECK_EQ(k.state, DISK_KEEP_FREE);              /* nothing started */
     strlcpy(req.password, "wrong", sizeof req.password);
     KCHECK_EQ(keepfiles_start(&req, &root), -EACCES);
     info_as(&root, &k);
@@ -556,4 +567,20 @@ KTEST(keepfiles_unmounts_only_the_sticks_boot_partitions)
     keepfiles_test_mode(false);
     KCHECK(!vault_scan());
     homes_refresh();
+}
+
+/* START's password answers (security review, 23 December 2026): before,
+ * every refusal of account_check_password read as a wrong password, so
+ * root kept waiting after wrong ones was told "not root's password" and
+ * the window's "wait a little" was never said. */
+KTEST(keepfiles_says_wait_and_service_errors_apart_from_a_wrong_password)
+{
+    KCHECK_EQ(keepfiles_password_answer(0), 0);
+    KCHECK_EQ(keepfiles_password_answer(-EACCES), -EACCES);
+    KCHECK_EQ(keepfiles_password_answer(-ENOKEY), -EACCES);
+    KCHECK_EQ(keepfiles_password_answer(-EAGAIN), -EAGAIN);
+    KCHECK_EQ(keepfiles_password_answer(-EHOSTDOWN), -EIO);
+    KCHECK_EQ(keepfiles_password_answer(-ETIMEDOUT), -EIO);
+    KCHECK_EQ(keepfiles_password_answer(-ENOMEM), -EIO);
+    KCHECK_EQ(keepfiles_password_answer(1), -EIO);      /* never a yes */
 }

@@ -2,11 +2,9 @@
  * view_diagnostics.c - the Diagnostics page: every check diagnose.c
  * made, worst first, each with its result and the explanation; the
  * checks that cannot be made yet (fans, battery, AC adapter, ...) are
- * listed too, in grey, with the reason.
+ * listed too, in grey, with the reason. Ctrl+C copies the list as text.
  */
 #include "sysmon.h"
-
-static int64_t diag_total;
 
 static const enum severity order[] = { SEV_PROBLEM, SEV_ATTENTION, SEV_INFO, SEV_OK,
                                        SEV_UNCHECKED };
@@ -22,94 +20,87 @@ static const char *section_name(enum severity s)
     }
 }
 
-/* Draws (or only measures) the whole list from y; returns its height. */
-static int32_t layout_list(struct gfx_surface *s, int32_t x, int32_t y, int32_t w, bool draw)
+static struct mark_paint marks[FINDINGS_MAX];
+
+static void finding_card(kui_ui *ui, uint32_t i, const struct finding *f)
+{
+    enum severity sev = (enum severity)f->severity;
+    severity_painter(&marks[i], sev);
+    char name[200];
+    snprintf(name, sizeof name, "%s, %s: %s", severity_name(sev), f->area, f->title);
+    /* The card with the severity's colour down its left edge. */
+    view_card(ui, KUI_KEY_N("finding", i), .width = KUI_GROW, .gap = 0, .name = name,
+             .pad = { .left = 1, .right = 16, .top = 1, .bottom = 1 }) {
+        kui_row(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 0) {
+            kui_box(ui, KUI_KEY("edge"), .width = KUI_FIXED(4), .height = KUI_GROW,
+                    .radius = 2, .background = KUI_TOKEN(severity_token(sev)));
+            kui_column(ui, KUI_KEY("mark-box"), .width = KUI_FIXED(47),
+                       .pad = { .left = 15, .top = 11 }) {
+                kui_custom(ui, KUI_KEY("mark"), .width = KUI_FIXED(21), .height = KUI_FIXED(21),
+                           .painter = &marks[i].painter, .name = severity_name(sev));
+            }
+            kui_column(ui, KUI_KEY("text"), .width = KUI_GROW, .gap = 4,
+                       .pad = { .top = 11, .bottom = 12 }) {
+                kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .align_y = KUI_CENTER,
+                        .gap = 8) {
+                    view_pill(ui, kui_key("area"), f->area, view_tint(ui, KUI_C_TEXT, 0x14), 0);
+                    kui_text(ui, f->title, KUI_KEY("title"), .width = KUI_GROW,
+                             .font = KUI_FONT(KUI_F_STRONG));
+                }
+                kui_text(ui, f->detail, KUI_KEY("detail"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .color = KUI_TOKEN(sev == SEV_UNCHECKED ? KUI_C_TEXT_3 : KUI_C_TEXT_2));
+            }
+        }
+    }
+}
+
+void diagnostics_view(kui_ui *ui)
 {
     const struct snapshot *snap = app.snap;
-    int32_t start = y;
-    int32_t text_w = w - 64;
-    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
-        unsigned count = 0;
-        for (uint32_t i = 0; i < snap->finding_count; i++)
-            count += snap->findings[i].severity == order[k];
-        if (count == 0)
-            continue;
-        if (draw) {
-            char title[64];
-            snprintf(title, sizeof title, "%s (%u)", section_name(order[k]), count);
-            gfx_draw_text(s, fonts.medium, x + 2, y + 8, title, LOOK_TEXT);
-        }
-        y += 38;
-        for (uint32_t i = 0; i < snap->finding_count; i++) {
-            const struct finding *f = &snap->findings[i];
-            if (f->severity != order[k])
-                continue;
-            int32_t h = 12 + 20 + text_height(fonts.normal, text_w, f->detail) + 12;
-            if (draw && y + h >= s->clip.y && y < s->clip.y + s->clip.h) {
-                struct gfx_rect r = gfx_rect_make(x, y, w, h);
-                look_card(s, r);
-                uint32_t color = severity_color((enum severity)f->severity);
-                gfx_fill_round_rect(s, gfx_rect_make(x + 1, y + 1, 4, h - 2), 2, color);
-                /* The mark: a check, an exclamation mark, an i, or a dash. */
-                float cx = (float)x + 30.5f, cy = (float)y + 22.5f;
-                gfx_fill_circle(s, cx, cy, 10.0f, gfx_with_alpha(color, 0x40));
-                switch (f->severity) {
-                case SEV_OK:
-                    gfx_draw_line_smooth(s, cx - 5, cy, cx - 1.5f, cy + 3.5f, 1.8f, color);
-                    gfx_draw_line_smooth(s, cx - 1.5f, cy + 3.5f, cx + 5, cy - 4, 1.8f, color);
-                    break;
-                case SEV_PROBLEM:
-                case SEV_ATTENTION:
-                    gfx_draw_line_smooth(s, cx, cy - 5.5f, cx, cy + 1.5f, 2.0f, color);
-                    gfx_fill_circle(s, cx, cy + 5, 1.3f, color);
-                    break;
-                case SEV_INFO:
-                    gfx_fill_circle(s, cx, cy - 5, 1.3f, color);
-                    gfx_draw_line_smooth(s, cx, cy - 1.5f, cx, cy + 5.5f, 2.0f, color);
-                    break;
-                default:
-                    gfx_draw_line_smooth(s, cx - 5, cy, cx + 5, cy, 2.0f, color);
-                    break;
-                }
-                int32_t tx = x + 52;
-                int32_t aw = gfx_text_width(fonts.small, f->area) + 16;
-                struct gfx_rect pill = gfx_rect_make(tx, y + 12, aw, 18);
-                gfx_fill_round_rect(s, pill, 9, gfx_rgba(0xFF, 0xFF, 0xFF, 0x14));
-                gfx_draw_text_in(s, fonts.small, pill, f->area, GFX_ALIGN_CENTER, LOOK_TEXT_2);
-                gfx_draw_text_fit(s, fonts.bold, tx + aw + 8, y + 12, f->title,
-                                  text_w - aw - 8, LOOK_TEXT);
-                gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(tx, y + 32, text_w, h),
-                                      f->detail, GFX_ALIGN_LEFT,
-                                      f->severity == SEV_UNCHECKED ? LOOK_TEXT_3 : LOOK_TEXT_2);
-            }
-            y += h + 8;
-        }
-    }
-    return y - start;
-}
-
-void diagnostics_draw(struct gfx_surface *s, const struct layout *l)
-{
-    if (app.snap == NULL) {
-        gfx_draw_text_in(s, fonts.normal, l->body, "Measuring...", GFX_ALIGN_CENTER, LOOK_TEXT_3);
+    if (snap == NULL) {
+        view_note(ui, "Measuring...");
         return;
     }
-    struct gfx_rect b = l->body;
-    int32_t x = b.x + 12, w = b.w - 24 - LOOK_SCROLLBAR_SIZE;
-    diag_total = layout_list(s, x, 0, w, false) + 8;
-    scroll_by(&app.diag_scroll, 0, diag_total, b.h);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, b);
-    layout_list(s, x, b.y - (int32_t)app.diag_scroll, w, true);
-    s->clip = saved;
-    struct look_scrollbar bar = {
-        .rect = gfx_rect_make(b.x + b.w - LOOK_SCROLLBAR_SIZE, b.y, LOOK_SCROLLBAR_SIZE, b.h),
-        .vertical = true, .total = diag_total, .visible = b.h, .position = app.diag_scroll,
-    };
-    look_scrollbar_draw(s, &bar);
+    kui_scroll(ui, KUI_KEY("diagnostics"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_column(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 8, .pad = { .right = 12, .bottom = 8 }) {
+            for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
+                unsigned count = 0;
+                for (uint32_t i = 0; i < snap->finding_count; i++)
+                    count += snap->findings[i].severity == order[k];
+                if (count == 0)
+                    continue;
+                char title[64];
+                snprintf(title, sizeof title, "%s (%u)", section_name(order[k]), count);
+                view_heading(ui, kui_key_n("section", k), title);
+                for (uint32_t i = 0; i < snap->finding_count && i < FINDINGS_MAX; i++)
+                    if (snap->findings[i].severity == order[k])
+                        finding_card(ui, i, &snap->findings[i]);
+            }
+        }
+    }
 }
 
-bool diagnostics_pointer(const struct layout *l, const struct input_event *e)
+void diagnostics_copy(void)
 {
-    return page_scroll_pointer(&app.diag_scroll, diag_total, l, e);
+    const struct snapshot *snap = app.snap;
+    if (snap == NULL) {
+        app_message(true, "Nothing measured yet; try again in a second.");
+        return;
+    }
+    static char text[FINDINGS_MAX * 480];
+    size_t n = 0;
+    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
+        for (uint32_t i = 0; i < snap->finding_count; i++) {
+            const struct finding *f = &snap->findings[i];
+            if (f->severity != order[k] || n + 1 >= sizeof text)
+                continue;
+            int w = snprintf(text + n, sizeof text - n, "[%s] %s: %s\n    %s\n",
+                             severity_name((enum severity)f->severity), f->area, f->title,
+                             f->detail);
+            if (w < 0)
+                break;
+            n += (size_t)w < sizeof text - n ? (size_t)w : sizeof text - n - 1;
+        }
+    }
+    app_copy_text("the diagnostics", text, n);
 }

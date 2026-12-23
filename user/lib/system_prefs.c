@@ -34,6 +34,7 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
     p->text_size = system_prefs_text_size(settings_get_int(s, "accessibility", "text_size", 100));
     p->reduce_motion = settings_get_bool(s, "accessibility", "reduce_motion", false);
     p->focus_always = settings_get_bool(s, "accessibility", "focus_always", false);
+    p->high_contrast = settings_get_bool(s, "accessibility", "high_contrast", false);
     p->week_start = system_week_start_days[pick(s, "regional", "week_start",
                                                 system_week_start_names, 3, 0)];
     p->date_format = pick(s, "regional", "date_format", system_date_format_names, 3,
@@ -76,6 +77,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
     PUT(settings_set_int(s, "accessibility", "text_size", p->text_size));
     PUT(settings_set_bool(s, "accessibility", "reduce_motion", p->reduce_motion));
     PUT(settings_set_bool(s, "accessibility", "focus_always", p->focus_always));
+    PUT(settings_set_bool(s, "accessibility", "high_contrast", p->high_contrast));
     PUT(settings_set_string(s, "regional", "week_start",
                             system_week_start_names[week_start_index(p->week_start)]));
     PUT(settings_set_string(s, "regional", "date_format",

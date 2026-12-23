@@ -113,7 +113,7 @@ laptop.
   the `desktop` itself, and test programs (on the test ISO only: `make test`
   boots `build/kovalen-test.iso`; `kovalen.iso` carries only the programs above)
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
-  **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
+  **Files** (an explorer on kui, the toolkit: a sidebar of
   places - Home, Desktop, Recent, Starred, Trash, your starred folders - and the
   drives by friendly name ("Local disk", "DATA (USB drive)", "System
   (memory)") with a slim bar of how full each is, and an **eject**
@@ -129,11 +129,16 @@ laptop.
   Esc to cancel (a copy is counted first: it shows how much is done, and
   one that can't fit is refused before it writes anything); a real
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
-  deletes for good); right-click menus everywhere, and a **Properties**
+  deletes for good); **Undo** (Ctrl+Z) of the last renames, moves, copies,
+  moves to the Trash and new items (an undo never deletes for good);
+  `files --json [FOLDER]` gives a folder as JSON for programs and agents; right-click menus everywhere, and a **Properties**
   window: size, dates, volume space, and the owner / group / everyone
-  permissions, editable by the file's owner. Built not to freeze: a slow
-  folder is read on a thread of its own while the window says how far it
-  got (Esc stops it), and filtering and sorting work in memory - with
+  permissions, editable by the file's owner. An agent can drive every
+  control through kui's meaning tree, but deleting, emptying the Trash,
+  running a program, opening a terminal, changing permissions and pasting
+  into another account's home stay the person's (refused with the rule
+  that decided). Built not to freeze: a slow folder is read as a kui task
+  while the window says how far it got (Esc stops it), and filtering and sorting work in memory - with
   5000 entries a search keystroke costs about 1 ms instead of reading the
   folder again; the folder shown follows changes made elsewhere. Problems
   go into the kernel log (`log problems`) and into its own,
@@ -152,17 +157,24 @@ laptop.
   selection to move, copy, resize, rotate, flip, crop and paste; zoom
   from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
   tiles a change touched; opens BMP, PNG, JPEG and GIF pictures; BMP
-  files saved safely), **Photos** (`imgview`, after the Windows 10 Photos
+  files saved safely; on Kovalen UI with Paste from, drag and drop, a
+  right-click menu, recent files and what agents may do said and
+  undoable), **Photos** (`imgview`, after the Windows 10 Photos
   app: a dark window that is all picture, a tool bar that hides itself,
   arrows at the edges and the arrow keys for the folder's other pictures,
   sorted as in Files and preloaded; smooth zoom at the pointer with the
   wheel, a slider or + and -, fit and 100 % with a double-click, drag to
   pan; rotate and flip, and save that; animated GIFs; an information pane
   with the camera data and place; a filmstrip and a grid of the whole
-  folder; slideshow (F5) and full screen (F11); copy, open in Paint, set
-  as desktop background, move to the Trash. Pictures are decoded by two
-  helper processes into shared memory, so the window never waits and a
-  broken file can only crash a helper), **Music** (MP3, FLAC
+  folder, searched by name and sorted by name, date or size; slideshow
+  (F5, with its own controls) and full screen (F11); copy the picture or
+  its path, open in Paint, set as desktop background, move to the Trash
+  (asked first); a menu bar (File, Edit, View, Go) that can be hidden. Built on
+  Kovalen UI: every button and menu item has a name and keys, it follows
+  the light or dark theme and the scale, and an agent may look around
+  but never delete or overwrite. Pictures are decoded by two helper
+  processes into shared memory, so the window never waits and a broken
+  file can only crash a helper), **Music** (MP3, FLAC
   and WAV with decoders written from scratch - MPEG-1/2/2.5 Layer III with
   LAME/Xing gapless trimming, every FLAC subframe type, PCM up to 32-bit
   and float; songs resampled to 48 kHz and played gaplessly from seconds
@@ -204,8 +216,13 @@ laptop.
   Show Search, Index now, when it last indexed, Settings and Quit - and
   **Ctrl+Space** anywhere on the desktop shows it with the search
   selected, or starts it), **Task Manager** (laid out like
-  Windows 11's: a process table with 13 columns to choose from, search by
-  name, PID or path, grouped into your processes, Kovalen's (the kernel,
+  Windows 11's: a process table with 15 columns to choose from - Disk and
+  Network each program's own traffic, told only for your own programs
+  (K14) - search by name, PID or path, Run new task (Ctrl+N: a program
+  and its arguments, started as you; only programs in a trusted place
+  run; the person's own button, never an agent's), `taskmgr --json` for
+  programs and agents (processors, memory, every program with its CPU,
+  memory and traffic, disks, adapters), grouped into your processes, Kovalen's (the kernel,
   process 1, the services and everything run by root or a service account)
   and other people's, each group folding away and sorted on its own; the
   kernel's own threads one row each under the Kernel line - name, CPU and
@@ -614,7 +631,9 @@ laptop.
     `hw usb`, `hw sensors`, `hw watchdog`, `hw interrupts`, `hw thermal`,
     `hw power`, `hw firmware`, `hw all`) and
     `boot` the boot check, Secure Boot, the policy, the boot options and
-    each boot step's time; both print `sysmon --print PART`
+    each boot step's time; both print `sysmon --print PART`, and
+    `sysmon --json` gives the verdict, the findings, every sensor, the
+    drivers and the services as JSON for programs and agents
   - `power` shows the processor's power profile, Speed Shift, idle
     states and clocks; `power saver|balanced|performance` and `power
     battery-saver on|off` change them (root or the person logged in);
@@ -897,6 +916,9 @@ Read the files in the order the computer runs them:
 | 56 | `user/wm/protocol.h`, `user/wm/wm.c` | **Windows:** a protocol of messages and shared memory; paced presenting; frame callbacks; whole frames (flip) and full screen windows; the window list; one library for desktop and full screen |
 | 57 | `user/programs/desktop/desktop.h`, `main.c` | **The window manager:** a server that trusts no one; one wait for everything |
 | 58 | `user/programs/desktop/compose.c`, `windows.c`, `winlist.c` | Compositing from damage on a frame clock (one frame per refresh, precise sleeps, honest about tearing); window frames, dragging, snapping, focus; one window list for the panel, Alt+Tab and other programs, and who may control whose windows |
+| 58a | `user/programs/desktop/dialogs.c` | The desktop's own dialogs on kui without a client: a headless kui app per window, painted into a surface the desktop owns, input translated by hand; a fixed pool and a plain fallback so "X has stopped working" shows with no memory to spare |
+| 58b | `user/programs/desktop/shelllook.c`, `shellscene.c` | The shell's colours from the person's kui theme and accent (panel, drop-downs, title bars), with "a little of the text colour" tints that work on light and dark; a fixed scene on a fixed clock that draws the whole Pantheon screen as golden pictures |
+| 58c | `user/lib/panel_items.c`, `user/programs/settings/page_panel.c` | The Pantheon panel's items: eleven items in three zones, read forgivingly from desktop.conf so a later widget slots in; the Settings page that arranges them, the person's alone |
 | 59 | `user/programs/desktop/layout.c`, `panel.c`, `launcher.c`, `taskbar.c`, `startmenu.c`, `ui.c` | A shell's look, two ways: a top panel and launcher, or glass, a Start menu and thumbnails |
 | 60 | `src/arch/x86_64/percpu.h`, `lapic.c`, `smp.h`, `smp.c`, `ap_entry.asm`, `tlb_stats.h`, `tlb.c` | **Several processors:** each CPU's own data, starting the others, messages between CPUs, TLB shootdowns, lazy CPUs, and counting where shootdowns come from |
 | 61 | `src/sched/sched.c` (top), `src/sync/spinlock.c` | A run queue per CPU: the lock order, the lock handed across the switch, waking a thread that is still leaving its CPU; spinlocks that wait safely |
@@ -905,8 +927,8 @@ Read the files in the order the computer runs them:
 | 64 | `src/lib/elf_symbols.c`, `src/lib/crash_report.c`, `src/arch/x86_64/idt.c` | Crash reports that explain themselves: function names, addresses in words |
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
-| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes |
-| 68 | `user/programs/files/files.h`, `view.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
+| 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c`, `ui.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes; the window as a kui view, the text as one custom element |
+| 68 | `user/programs/files/files.h`, `view.c`, `update.c`, `commands.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer on kui (the view describes the window, the update answers messages; folder reads, copies, counts and ejects are kui tasks); copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 | 71 | `user/include/settings.h`, `res/defaults/desktop.conf` | **Settings:** what a program sees - layers, types, the file format |
@@ -931,7 +953,7 @@ Read the files in the order the computer runs them:
 | 82e | `src/fs/ext4_htree.c` | **Folder indexes (htree):** Linux's name hashes, a B-tree of hash ranges two or three levels deep, splitting a full leaf, and what "continued" means when two names share a hash |
 | 82f | `src/fs/ext4_grow.c` | **Growing a volume:** new block groups, the resize inode's odd lists, and growing in steps that each commit whole through the journal |
 | 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
-| 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
+| 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** kui menus built from one list of commands; Properties as a kui window counting a huge folder as a task (a queue, not recursion); showing only what the kernel would allow, and the permission boxes the person's alone |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
@@ -962,7 +984,7 @@ Read the files in the order the computer runs them:
 | 111 | `user/programs/calendar/calapp.h`, `model.c`, `views.c`, `editor.c`, `main.c`, `selftest.c` | **Calendar:** month, week and day views drawn from one list of hit targets, dragging in a time grid, an editor that validates before it saves; `calendar --selftest` checks the whole library |
 | 112 | `user/programs/paint/paint.h`, `history.c`, `image.c` | **Paint:** a picture core without a window; undo that saves 64x64 tiles and swaps them back, bounded in steps and bytes; what to do when undo memory runs out |
 | 113 | `user/programs/paint/raster.c`, `select.c` | Drawing every pixel through one span function; Bresenham lines, shapes sampled at pixel centres, a scanline flood fill in bounded memory; floating selections |
-| 114 | `user/programs/paint/view.c`, `tools.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable |
+| 114 | `user/programs/paint/view.c`, `tools.c`, `ui.c`, `main.c` | Zoom as eighths and coordinate maps that round-trip; repainting only damaged rectangles; coalescing pointer moves; shapes that stay adjustable; the window on kui (the view and the update), with what agents may and may not do |
 | 115 | `src/net/inet.h`, `ip.c` | **IPv4 for sockets:** routing (on the link or via the gateway), a queue for packets waiting on ARP, fragment reassembly that is bounded, refuses overlaps and options, and allocates outside its interrupts-off lock (handing out its own buffer: no copy), 0.0.0.0 refused but for a DHCP answer, rate-limited ICMP errors; loopback and the "inet" thread; the lock order. `ip_bench.c`: what each costs |
 | 116 | `src/abi/socket.h`, `src/net/socket.c` | **Sockets:** one system call, handles that `handle_wait` understands, two lifetimes (the program's handle and TCP's own), ports and who may bind them, timeouts and non-blocking mode, never trusting a user pointer |
 | 117 | `src/net/udp.c`, `tcp_out.c` | **UDP**, and the sending half of TCP: initial sequence numbers by keyed hash, MSS and window scaling, RFC 7323 timestamps (TSval and TSecr), the windows we advertise, Nagle, the congestion window, retransmission timing |
@@ -1018,7 +1040,7 @@ Read the files in the order the computer runs them:
 | 167 | `user/lib/stdio.c` (THREADS) | **A lock a signal handler can't deadlock on:** a futex lock owned by a thread, recursive through a counter raised before taking it; what "async-signal-safe" means |
 | 168 | `src/abi/memory.h`, `src/mm/fault.c`, `src/mm/user_memory.c`, `src/mm/page_cache.c`, `src/proc/process_memory.c`, `src/sync/futex.c` (keys), `src/proc/memory_test.c` | **Memory on demand:** a mapping that only reserves, a page given at the first touch; promising RAM when mapping so a program is told "no" while it still can be; a fault the kernel takes under a spinlock refused, not slept in; one page cache per file shared by every mapping and by `read`, kept after the last close for the next read (within a budget, dropped when the file is deleted or renamed and when its volume is unmounted, locked or pulled out: `src/fs/page_cache_test.c`); copy-on-write; writing back through the file system's own write path; futexes keyed by the shared object, not the address; programs mapped from their files (`src/proc/elf_file.c`): every copy of a program runs the same frames of code, and a running program's file can't be written (`-ETXTBSY`) |
 | 169 | `src/abi/hwinfo.h`, `src/proc/syscall_hwinfo.c`, `src/drivers/sensors/` (`msr_safe.asm`, `cpu_sensors.c`, `smbios.c`) | **Reading hardware without trusting it:** an `rdmsr` that turns a #GP into an error through the exception table; deciding from CPUID and the model which registers exist; per-CPU registers read by each CPU in its own tick; a versioned answer an older program can still read; SMBIOS parsed with every length checked (and fuzzed); serials for root only |
-| 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view_sensors.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
+| 170 | `user/programs/sysmon/` (`model.c`, `sample.c`, `diagnose.c`, `view.c`, `view_sensors.c`, `json.c`, `selftest.c`) | **The System Monitor:** raw registers into degrees, volts, MHz and watts (TjMax minus the readout, APERF/MPERF, RAPL with its 32-bit wrap); ranges with a source and an amber band; statistics and 10-minute rings; a sampler thread handing finished snapshots to the window through three buffers; testing that hand-over for torn reads |
 | 171 | `src/drivers/audio/mixer.h`, `mixer.c`, `audio.c`, `src/abi/audio.h` (STREAMS) | **A sound mixer:** a ring per stream with one writer and one reader, resampling with an integer phase so 44.1 kHz never drifts, volume curves and glides, a saturating sum; staying a few ms ahead of the hardware, underruns that play silence, a clock from the device's position, a null output when there is no card |
 | 172 | `src/arch/x86_64/vectors.h`, `irq_vector.h`, `irq_vector.c`, `irq_vector_test.c` | **Vectors handed out at run time:** a pool of interrupt numbers with a handler and context each, freeing one while it may still fire, counting every interrupt, choosing a processor |
 | 173 | `src/drivers/pci_msi.h`, `pci_msi.c`, `pci_msi_test.c` | **Interrupts by message (MSI, MSI-X):** an interrupt as a memory write, the MSI-X table and its masks, and never trusting a new mechanism before it proved itself once - with the way back when it does not |
@@ -1181,8 +1203,11 @@ Ctrl+H adds Replace (Replace all is one undo step), Ctrl+G goes to a line
 undone a word at a time. Tab and Shift+Tab indent and unindent the
 selected lines, Enter keeps the indentation, Home goes to the first
 non-blank; Ctrl+L selects the line, double- and triple-click a word and a
-line, and dragging past an edge scrolls. View has word wrap (Alt+Z) and
-zoom (Ctrl+Plus / Minus / 0, or Ctrl+wheel); Format shows and changes the
+line, and dragging past an edge scrolls. Format has word wrap (Alt+Z)
+and Font (the size: 12, 14, 16, 20 or 24 points, with a preview; the
+family is JetBrains Mono, since the editor keeps every letter one column
+wide); View has the zoom on top of that size (Ctrl+Plus / Minus / 0, or
+Ctrl+wheel). Format also shows and changes the
 line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
 ones are kept as they are) and the byte order mark. Bytes that are not
 valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
@@ -1194,8 +1219,18 @@ reloaded (or, with unsaved changes, Notepad asks); a deleted one is
 noticed. While there are unsaved changes, Notepad keeps a copy in
 `/config/notepad-recovery` every few seconds of quiet; if it crashes or
 the machine goes off, the next Notepad offers to restore the text. The
-status bar shows the line and column, the size, the line ending,
-encoding and zoom.
+status bar (View > Status bar hides it) shows the line and column, the
+size, the line ending, encoding and zoom. A right click (or Shift+F10, or
+the menu key) opens Undo, Cut, Copy, Paste, Delete, Select all and Find;
+F5 types the time and date. Notepad is made with the toolkit (kui), so
+every menu item, button and field is named for screen readers and
+agents: an agent can read the text on screen, find, go to a line,
+change the text only with Replace and Replace all (each one Ctrl+Z step,
+and the status line says so) and change the view (word wrap, zoom, the
+status bar); New, Open, Save, Reload, Exit, the clipboard, Undo and
+Redo, Delete, Indent, Time/date, line endings and the "save the
+changes?" questions are the person's alone. `notepad --json` prints the settings, the recent files and any
+unsaved texts left behind, without opening a window.
 
 **Kondensar - archives.** `kondensar` opens, tests, unpacks and makes
 archives, at the console and in the rescue console (from the kernel

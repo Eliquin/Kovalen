@@ -1,9 +1,16 @@
 /*
- * view.c - the workspace: where the picture is shown, zoomed and scrolled.
+ * view.c - the canvas element: where the picture is shown, zoomed and
+ * scrolled.
  *
- * LAYOUT, top to bottom: the menu bar, the tool bar, the workspace (a
- * dark area with the canvas at its top-left, scroll bars when the canvas
- * doesn't fit), the status bar. Full screen shows only the picture.
+ * LAYOUT: the canvas is one kui custom element (ui.c) between the ribbon
+ * and the status bar. Inside it, the workspace - a ground with the
+ * canvas at its top-left - and scroll bars where the canvas doesn't fit.
+ * Every position here is the element's pixels from its top-left (its
+ * painter draws into a surface whose (0, 0) is that corner). Full screen
+ * shows only the picture.
+ *
+ * COLOURS come from the theme (view_colors): the dark theme keeps today's
+ * ground (#1B1B1D) and scroll bars; the light one a light grey ground.
  *
  * ZOOM is a whole number of EIGHTHS (8 = 100%), from 1 (12.5%) to 64
  * (800%). Integer zoom keeps the coordinate maps exact: see paint.h.
@@ -12,8 +19,8 @@
  * pixel under its corner.
  *
  * DRAWING ONLY WHAT IS NEEDED. Changes are noted as damaged rectangles
- * (view_damage), and painting is done per rectangle with the surface's
- * clip set to it: a stroke on a 4000 x 3000 picture repaints a few
+ * (view_damage), which become the element's changed parts for kui, and
+ * painting is done per rectangle with the surface's clip set to it: a stroke on a 4000 x 3000 picture repaints a few
  * hundred window pixels, not the window. view_render_canvas draws only
  * the visible part of the picture, from a column table worked out once
  * per call and rows copied whole when zoomed in - no allocation, no
@@ -180,22 +187,10 @@ static void clamp_scroll(void)
 void view_layout(void)
 {
     struct view *v = &app.view;
-    int32_t top = 0, bottom = v->height;
     struct gfx_rect none = gfx_rect_make(0, 0, 0, 0);
-    v->menu_bar = v->toolbar = v->status = none;
     v->hbar.rect = v->vbar.rect = none;
-    if (!app.full_screen) {
-        v->menu_bar = gfx_rect_make(0, 0, v->width, MENU_BAR_H);
-        v->toolbar = gfx_rect_make(0, MENU_BAR_H, v->width, TOOLBAR_H);
-        top = MENU_BAR_H + TOOLBAR_H;
-        if (app.status_bar && v->height - top > STATUS_H + 40) {
-            v->status = gfx_rect_make(0, v->height - STATUS_H, v->width, STATUS_H);
-            bottom = v->status.y;
-        }
-    }
-    if (bottom < top)
-        bottom = top;
-    struct gfx_rect ws = gfx_rect_make(0, top, v->width, bottom - top);
+    struct gfx_rect ws = gfx_rect_make(0, 0, v->width > 0 ? v->width : 0,
+                                       v->height > 0 ? v->height : 0);
     if (!app.full_screen) {
         /* Scroll bars where the content doesn't fit; one of them takes
          * room from the other direction, so decide twice. */
@@ -204,31 +199,33 @@ void view_layout(void)
             need_h = content_w() > ws.w - (need_v ? SCROLLBAR : 0);
             need_v = content_h() > ws.h - (need_h ? SCROLLBAR : 0);
         }
-        if (need_v) {
+        if (need_v && ws.w > SCROLLBAR) {
             v->vbar.rect = gfx_rect_make(ws.x + ws.w - SCROLLBAR, ws.y, SCROLLBAR,
                                          ws.h - (need_h ? SCROLLBAR : 0));
             ws.w -= SCROLLBAR;
         }
-        if (need_h) {
+        if (need_h && ws.h > SCROLLBAR) {
             v->hbar.rect = gfx_rect_make(ws.x, ws.y + ws.h - SCROLLBAR, ws.w, SCROLLBAR);
             ws.h -= SCROLLBAR;
         }
     }
-    if (ws.w < 0)
-        ws.w = 0;
-    if (ws.h < 0)
-        ws.h = 0;
     v->workspace = ws;
     clamp_scroll();
-    v->hbar.vertical = false;
+    v->hbar.size = v->vbar.size = sizeof v->hbar;
+    v->hbar.across = true;
     v->hbar.total = content_w();
     v->hbar.visible = ws.w;
+    v->hbar.page = (int64_t)ws.w * 9 / 10;     /* a page keeps a tenth in sight */
     v->hbar.position = v->scroll_x;
-    v->vbar.vertical = true;
+    v->vbar.across = false;
     v->vbar.total = content_h();
     v->vbar.visible = ws.h;
+    v->vbar.page = (int64_t)ws.h * 9 / 10;
     v->vbar.position = v->scroll_y;
-    toolbar_layout();
+    if (gfx_rect_empty(v->hbar.rect))
+        v->hbar.hot = KUI_SCROLLBAR_NONE, v->hbar.dragging = false;
+    if (gfx_rect_empty(v->vbar.rect))
+        v->vbar.hot = KUI_SCROLLBAR_NONE, v->vbar.dragging = false;
 }
 
 /* ---------------------------------------------------------- scrolling -- */
@@ -298,10 +295,8 @@ void view_zoom_fit(void)
 {
     struct view *v = &app.view;
     /* The room without scroll bars (fitting removes them). */
-    int32_t top = app.full_screen ? 0 : MENU_BAR_H + TOOLBAR_H;
-    int32_t bottom = v->status.h > 0 ? v->status.y : v->height;
     int64_t room_w = v->width - 2 * CANVAS_PAD - HANDLE_SIZE;
-    int64_t room_h = bottom - top - 2 * CANVAS_PAD - HANDLE_SIZE;
+    int64_t room_h = v->height - 2 * CANVAS_PAD - HANDLE_SIZE;
     int32_t z = ZOOM_MAX;
     while (z > ZOOM_MIN && (ceil_div((int64_t)app.img.width * z, ZOOM_ONE) > room_w ||
                             ceil_div((int64_t)app.img.height * z, ZOOM_ONE) > room_h))
@@ -310,6 +305,50 @@ void view_zoom_fit(void)
     v->scroll_x = v->scroll_y = 0;
     view_layout();
     view_damage_all();
+}
+
+/* The slider's scale: 0-500 is 12.5% to 100%, 500-1000 is 100% to 800%,
+ * so 100% sits in the middle as in Windows' Paint. */
+uint32_t zoom_to_permille(int32_t zoom)
+{
+    if (zoom <= ZOOM_MIN)
+        return 0;
+    if (zoom >= ZOOM_MAX)
+        return 1000;
+    if (zoom <= ZOOM_ONE)
+        return (uint32_t)((zoom - ZOOM_MIN) * 500 / (ZOOM_ONE - ZOOM_MIN));
+    return (uint32_t)(500 + (zoom - ZOOM_ONE) * 500 / (ZOOM_MAX - ZOOM_ONE));
+}
+
+int32_t zoom_from_permille(uint32_t permille)
+{
+    if (permille > 1000)
+        permille = 1000;
+    if (permille <= 500)
+        return ZOOM_MIN + (int32_t)((permille * (ZOOM_ONE - ZOOM_MIN) + 250) / 500);
+    return ZOOM_ONE + (int32_t)(((permille - 500) * (ZOOM_MAX - ZOOM_ONE) + 250) / 500);
+}
+
+void zoom_text(int32_t zoom, char *out, size_t size)
+{
+    if ((zoom * 100) % ZOOM_ONE == 0)
+        snprintf(out, size, "%d%%", (int)(zoom * 100 / ZOOM_ONE));
+    else
+        snprintf(out, size, "%d.%d%%", (int)(zoom * 100 / ZOOM_ONE),
+                 (int)(zoom * 1000 / ZOOM_ONE % 10));
+}
+
+/* ----------------------------------------------------------- colours -- */
+
+void view_colors(struct view_colors *c, const struct kui_theme *theme, bool dark)
+{
+    /* The canvas sits on a ground darker than the window in the dark
+     * theme (today's #1B1B1D) and a little darker than the window in the
+     * light one, so the white page stands out in both. */
+    c->ground = dark ? gfx_rgb(0x1B, 0x1B, 0x1D) : gfx_rgb(0xE3, 0xE5, 0xE8);
+    c->edge = dark ? gfx_rgba(0x00, 0x00, 0x00, 0x90) : gfx_rgba(0x00, 0x00, 0x00, 0x40);
+    c->ink = kui_theme_color(theme, KUI_C_TEXT);
+    c->grid = gfx_rgba(0x80, 0x80, 0x80, 0x70);
 }
 
 /* ----------------------------------------------------------- drawing -- */
@@ -355,11 +394,11 @@ void view_render_canvas(struct gfx_surface *dst, struct gfx_rect clip, int32_t o
     }
 }
 
-/* A handle: a small white square with a dark edge. */
-static void handle_paint(struct gfx_surface *s, struct gfx_rect r)
+/* A handle: a small white square with a dark edge (on any picture). */
+void view_handle_paint(struct gfx_surface *s, struct gfx_rect r)
 {
-    gfx_fill_rect(s, r, COLOR_HANDLE);
-    gfx_draw_rect(s, r, 1, COLOR_HANDLE_EDGE);
+    gfx_fill_rect(s, r, gfx_rgb(0xFF, 0xFF, 0xFF));
+    gfx_draw_rect(s, r, 1, gfx_rgb(0x30, 0x30, 0x30));
 }
 
 /* The pixel grid: a line on every picture pixel edge (zoomed in). */
@@ -371,22 +410,31 @@ static void grid_paint(struct gfx_surface *s, struct gfx_rect clip)
     int32_t x0 = view_to_canvas_x(c.x), x1 = view_to_canvas_x(c.x + c.w - 1);
     int32_t y0 = view_to_canvas_y(c.y), y1 = view_to_canvas_y(c.y + c.h - 1);
     for (int32_t x = x0; x <= x1 + 1; x++)
-        gfx_draw_vline(s, view_from_canvas_x(x), c.y, c.h, COLOR_GRID);
+        gfx_draw_vline(s, view_from_canvas_x(x), c.y, c.h, app.view.colors.grid);
     for (int32_t y = y0; y <= y1 + 1; y++)
-        gfx_draw_hline(s, c.x, view_from_canvas_y(y), c.w, COLOR_GRID);
+        gfx_draw_hline(s, c.x, view_from_canvas_y(y), c.w, app.view.colors.grid);
 }
 
 /* A dotted rectangle outline (the new canvas size while dragging). */
 static void dotted_rect(struct gfx_surface *s, struct gfx_rect r)
 {
+    uint32_t ink = app.view.colors.ink;
     for (int32_t x = r.x; x < r.x + r.w; x += 2) {
-        gfx_put_pixel(s, x, r.y, LOOK_TEXT);
-        gfx_put_pixel(s, x, r.y + r.h - 1, LOOK_TEXT);
+        gfx_put_pixel(s, x, r.y, ink);
+        gfx_put_pixel(s, x, r.y + r.h - 1, ink);
     }
     for (int32_t y = r.y; y < r.y + r.h; y += 2) {
-        gfx_put_pixel(s, r.x, y, LOOK_TEXT);
-        gfx_put_pixel(s, r.x + r.w - 1, y, LOOK_TEXT);
+        gfx_put_pixel(s, r.x, y, ink);
+        gfx_put_pixel(s, r.x + r.w - 1, y, ink);
     }
+}
+
+/* A scroll bar: kui's (1.4), the same as its own scroll containers', on
+ * the canvas's ground. */
+static void scrollbar_paint(struct gfx_surface *s, const struct kui_scrollbar *sb)
+{
+    gfx_fill_rect(s, sb->rect, app.view.colors.ground);
+    kui_scrollbar_paint(s, sb, 0, 0, app.view.bar_theme, app.scale > 0 ? app.scale : 100);
 }
 
 void view_paint_workspace(struct gfx_surface *s, struct gfx_rect clip)
@@ -406,8 +454,8 @@ void view_paint_workspace(struct gfx_surface *s, struct gfx_rect clip)
                           canvas.h),
         };
         for (int i = 0; i < 4; i++)
-            gfx_fill_rect(s, gfx_rect_intersect(around[i], c), COLOR_WORKSPACE);
-        gfx_draw_rect(s, gfx_rect_inset(canvas, 1), 1, COLOR_CANVAS_EDGE);
+            gfx_fill_rect(s, gfx_rect_intersect(around[i], c), v->colors.ground);
+        gfx_draw_rect(s, gfx_rect_inset(canvas, 1), 1, v->colors.edge);
         view_render_canvas(s, c, view_origin_x(), view_origin_y(), v->zoom, &app.img);
         if (app.grid && v->zoom >= ZOOM_GRID)
             grid_paint(s, c);
@@ -416,7 +464,7 @@ void view_paint_workspace(struct gfx_surface *s, struct gfx_rect clip)
             dotted_rect(s, view_rect_from_canvas(gfx_rect_make(0, 0, app.canvas_w,
                                                                app.canvas_h)));
         for (int i = 0; i < 3; i++)
-            handle_paint(s, view_canvas_handle(i));
+            view_handle_paint(s, view_canvas_handle(i));
         gfx_set_clip(s, saved);
     }
     /* The scroll bars, and the square where they meet. */
@@ -424,17 +472,13 @@ void view_paint_workspace(struct gfx_surface *s, struct gfx_rect clip)
         struct gfx_rect bars = gfx_rect_union(v->hbar.rect, v->vbar.rect);
         struct gfx_rect b = gfx_rect_intersect(clip, gfx_rect_union(bars, v->workspace));
         gfx_set_clip(s, gfx_rect_intersect(b, saved));
-        if (!gfx_rect_empty(v->hbar.rect)) {
-            gfx_fill_rect(s, v->hbar.rect, COLOR_WORKSPACE);
-            look_scrollbar_draw(s, &v->hbar);
-        }
-        if (!gfx_rect_empty(v->vbar.rect)) {
-            gfx_fill_rect(s, v->vbar.rect, COLOR_WORKSPACE);
-            look_scrollbar_draw(s, &v->vbar);
-        }
+        if (!gfx_rect_empty(v->hbar.rect))
+            scrollbar_paint(s, &v->hbar);
+        if (!gfx_rect_empty(v->vbar.rect))
+            scrollbar_paint(s, &v->vbar);
         if (!gfx_rect_empty(v->hbar.rect) && !gfx_rect_empty(v->vbar.rect))
             gfx_fill_rect(s, gfx_rect_make(v->vbar.rect.x, v->hbar.rect.y, SCROLLBAR, SCROLLBAR),
-                          COLOR_WORKSPACE);
+                          v->colors.ground);
         gfx_set_clip(s, saved);
     }
 }

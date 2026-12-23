@@ -39,8 +39,8 @@
 #include "security.h"
 
 enum {
-    ID_UNINSTALL = 1, ID_STORAGE,
-    ID_DELETE_DATA = 10, ID_CANCEL, ID_OK,
+    ID_UNINSTALL = 1, ID_STORAGE, ID_STARTUP, ID_FILTER,
+    ID_DELETE_DATA, ID_CANCEL, ID_OK,
 };
 
 #define APPS_SHOWN   64
@@ -227,7 +227,6 @@ static uint64_t work(uint64_t now)
     struct app_row *r = &rows[size_next++];
     r->size = folder_size(r->path, 0);
     r->size_known = true;
-    app_redraw();
     return now;
 }
 
@@ -281,13 +280,10 @@ static void job_done(bool finished, const char *answer)
         job.result == UNINSTALL_NO_PLACE) {
         /* Done, or nothing left to try here: back to the (new) list. */
         sheet.open = false;
-        controls.focus_id = -1;
         app_toast(job.result != UNINSTALL_DONE, "%s", job.message);
     } else {
         snprintf(sheet.error, sizeof sheet.error, "%s", job.message);
-        control_focus(ID_CANCEL, 0);
     }
-    app_redraw();
 }
 
 /* Root's dialog answered (rootwork.c): 0 when `settings --uninstall-app`
@@ -304,12 +300,9 @@ static void root_done(int status)
             app_toast(false, "%s was uninstalled. People's data of it is kept in ~/AppData/%s.",
                       job.title, job.name);
         sheet.open = false;
-        controls.focus_id = -1;
     } else {
         snprintf(sheet.error, sizeof sheet.error, "%s", root_work_text(status));
-        control_focus(ID_CANCEL, 0);
     }
-    app_redraw();
 }
 
 /* Start `uninstall` for job.name as root; 0 or the error (job.message
@@ -329,7 +322,7 @@ static int start_job(void)
     return err;
 }
 
-/* ------------------------------------------------------------- sheets -- */
+/* ------------------------------------------------------------- dialog -- */
 
 static void open_sheet(const struct app_row *r)
 {
@@ -341,8 +334,6 @@ static void open_sheet(const struct app_row *r)
     sheet.error[0] = '\0';
     sheet.working = false;
     sheet.open = true;
-    control_focus(ID_CANCEL, 0);
-    app_redraw();
 }
 
 static void close_sheet(void)
@@ -350,13 +341,6 @@ static void close_sheet(void)
     if (sheet.working)
         return;                         /* let the shell or the dialog finish */
     sheet.open = false;
-    controls.focus_id = -1;
-    app_redraw();
-}
-
-static bool sheet_open(void)
-{
-    return sheet.open;
 }
 
 static void submit(void)
@@ -381,187 +365,205 @@ static void submit(void)
         sheet.working = true;
         sheet.error[0] = '\0';
     }
-    app_redraw();
 }
 
-static void draw_sheet(struct gfx_surface *s, struct gfx_rect panel)
+static void view_sheet(kui_ui *ui)
 {
-    /* Drawn twice: once to measure the height (into an empty clip), then
-     * for real in a box that fits (as Users' sheets). */
-    for (int pass = 0; pass < 2; pass++) {
-        static int32_t height = 300;
-        int count_before = controls.count;
-        struct gfx_rect saved = s->clip;
-        struct gfx_rect box;
-        if (pass == 0) {
-            s->clip = gfx_rect_make(0, 0, 0, 0);
-            box = gfx_rect_make(panel.x + (panel.w - 440) / 2, panel.y, 440, height);
-            if (box.w > panel.w - 24)
-                box.w = panel.w - 24;
-        } else {
-            box = draw_sheet_box(s, panel, 440, height, "Uninstall App");
-        }
-        int32_t x = box.x + 22, w = box.w - 44;
-        int32_t y = box.y + 54;
-        char text[320];
-        const struct app_row *r = find_row(sheet.name);
-        snprintf(text, sizeof text, "Uninstall %s%s%s? The app is removed for everyone on "
-                 "this computer.", sheet.title, r != NULL && r->version[0] ? " " : "",
-                 r != NULL ? r->version : "");
-        y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 80), text,
-                                   GFX_ALIGN_LEFT, COLOR_TEXT) + 14;
-
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x, y, w - 60, 24),
-                         "Also delete everyone's data of it", GFX_ALIGN_LEFT, COLOR_TEXT);
-        ui_switch(s, x + w, y + 12, ID_DELETE_DATA, sheet.delete_data, !sheet.working);
-        y += 30;
-        snprintf(text, sizeof text, sheet.delete_data
-                 ? "Every account's ~/AppData/%s and everything in it is deleted too."
-                 : "People's data of it, in ~/AppData/%s, is kept: installing it again "
-                   "finds it there.", sheet.name);
-        y = draw_note(s, x - 2, y, w + 4, text) + 12;
-
-        if (sheet.running) {
-            snprintf(text, sizeof text, "%s is open right now. It keeps running until it is "
-                     "closed, but can't be started again, and files of its folder may be "
-                     "gone for it.", sheet.title);
-            int32_t h = gfx_text_wrapped_height(fonts.normal, text, w - 36) + 16;
-            struct gfx_rect warn = gfx_rect_make(x, y, w, h);
-            gfx_fill_round_rect(s, warn, 8, gfx_rgba(0xF0, 0xB4, 0x3C, 0x26));
-            gfx_draw_round_rect(s, warn, 8, 1, gfx_rgba(0xF0, 0xB4, 0x3C, 0x80));
-            gfx_fill_circle(s, (float)(x + 16), (float)(y + 17), 7.0f, COLOR_WARNING);
-            gfx_draw_text_in(s, fonts.bold, gfx_rect_make(x + 9, y + 10, 14, 14), "!",
-                             GFX_ALIGN_CENTER, gfx_rgb(0x30, 0x20, 0x00));
-            gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x + 32, y + 8, w - 36, h),
-                                  text, GFX_ALIGN_LEFT, COLOR_TEXT);
-            y += h + 12;
-        }
-
-        if (!is_root())
-            y = draw_note(s, x - 2, y, w + 4, "Only the administrator may remove apps: the "
-                          "system asks for root's password in a window of its own.") + 12;
-
-        if (sheet.error[0] != '\0') {
-            y += gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_make(x, y, w, 60), sheet.error,
-                                       GFX_ALIGN_LEFT, COLOR_DANGER) + 10;
-        }
-        const char *label = sheet.working ? "Working..." : "Uninstall";
-        int32_t ok_w = button_width(label) + 8, cancel_w = button_width("Cancel") + 8;
-        int32_t right = box.x + box.w - 22;
-        ui_button(s, gfx_rect_make(right - ok_w, y, ok_w, 32), ID_OK, 0, label, BUTTON_DANGER,
-                  !sheet.working);
-        ui_button(s, gfx_rect_make(right - ok_w - 10 - cancel_w, y, cancel_w, 32), ID_CANCEL, 0,
-                  "Cancel", BUTTON_NORMAL, !sheet.working);
-        if (sheet.working) {
-            draw_spinner(s, (float)(right - ok_w - 10 - cancel_w - 22), (float)y + 16.0f, 9.0f);
-            app_animate();
-        }
-        y += 32 + 20;
-        s->clip = saved;
-        if (pass == 0) {
-            height = y - box.y;
-            controls.count = count_before;  /* the measuring pass adds none */
-        }
+    if (!sheet.open)
+        return;
+    kui_dialog_open(ui, KUI_P(.flags = PAGE_DIALOG_FLAGS, .key = kui_key("uninstall"), .msg = PM(ID_CANCEL),
+                              .width = KUI_FIXED(440), .gap = 10), "Uninstall App");
+    char text[320];
+    const struct app_row *r = find_row(sheet.name);
+    snprintf(text, sizeof text, "Uninstall %s%s%s? The app is removed for everyone on this "
+             "computer.", sheet.title, r != NULL && r->version[0] ? " " : "",
+             r != NULL ? r->version : "");
+    kui_text(ui, text, .key = kui_key("question"), .flags = KUI_WRAP, .width = KUI_GROW);
+    kui_row(ui, .key = kui_key("data"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+        kui_text(ui, "Also delete everyone's data of it", .width = KUI_GROW);
+        kui_switch(ui, "", .key = kui_key("switch"), .name = "Also delete everyone's data",
+                   .checked = sheet.delete_data, .msg = PM(ID_DELETE_DATA),
+                   .flags = sheet.working ? KUI_DISABLED : 0);
     }
-}
-
-/* The sheet has no field: its buttons and the switch take keys in
- * main.c, as everywhere. */
-static bool key(const struct input_event *e)
-{
-    (void)e;
-    return false;
+    snprintf(text, sizeof text, sheet.delete_data
+             ? "Every account's ~/AppData/%s and everything in it is deleted too."
+             : "People's data of it, in ~/AppData/%s, is kept: installing it again finds it "
+               "there.", sheet.name);
+    kui_text(ui, text, .key = kui_key("data-note"), .flags = KUI_WRAP, .width = KUI_GROW,
+             .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+    if (sheet.running) {
+        snprintf(text, sizeof text, "%s is open right now. It keeps running until it is "
+                 "closed, but can't be started again, and files of its folder may be gone "
+                 "for it.", sheet.title);
+        part_status(ui, text, DOT_WARNING);
+    }
+    if (!is_root())
+        kui_text(ui, "Only the administrator may remove apps: the system asks for root's "
+                     "password in a window of its own.", .key = kui_key("root-note"),
+                 .flags = KUI_WRAP, .width = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+    if (sheet.error[0] != '\0')
+        part_status(ui, sheet.error, DOT_DANGER);
+    kui_row(ui, .key = kui_key("buttons"), .width = KUI_GROW, .gap = 8, .align_x = KUI_END,
+            .align_y = KUI_CENTER) {
+        if (sheet.working)
+            kui_spinner(ui, .key = kui_key("busy"), .name = "Working");
+        kui_button(ui, "Cancel", .key = kui_key("cancel"), .msg = PM(ID_CANCEL),
+                   .flags = sheet.working ? KUI_DISABLED : 0);
+        kui_button(ui, sheet.working ? "Working..." : "Uninstall", .key = kui_key("ok"),
+                   .msg = PM(ID_OK), .variant = KUI_BUTTON_DANGER,
+                   .flags = sheet.working ? KUI_DISABLED : 0);
+    }
+    kui_close(ui);
 }
 
 /* --------------------------------------------------------------- page -- */
 
 /* A small tile for an app: a rounded square in a colour of its name,
- * with its initial. */
-static void draw_app_tile(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
-                          const char *title)
+ * with its initial (a painter; user: the row). */
+static uint32_t title_hash(const char *title)
 {
-    static const uint32_t colors[] = {
-        0xFF2D7DD2, 0xFF8E5CD6, 0xFFD6714B, 0xFF3FA56B, 0xFFC94B8A, 0xFF4BA3B8, 0xFFB89A3B,
-    };
     uint32_t hash = 2166136261u;
     for (const char *p = title; *p != '\0'; p++)
         hash = (hash ^ (uint8_t)*p) * 16777619u;
-    gfx_fill_round_rect(s, gfx_rect_make(x, y, size, size), size / 4,
-                        colors[hash % (sizeof colors / sizeof colors[0])]);
+    return hash;
+}
+
+static void paint_tile(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
+{
+    (void)theme;
+    (void)scale;
+    static const uint32_t colors[] = {
+        0xFF2D7DD2, 0xFF8E5CD6, 0xFFD6714B, 0xFF3FA56B, 0xFFC94B8A, 0xFF4BA3B8, 0xFFB89A3B,
+    };
+    const char *title = user;
+    int32_t size = r.w < r.h ? r.w : r.h;
+    struct gfx_rect tile = gfx_rect_make(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size,
+                                         size);
+    gfx_fill_round_rect(s, tile, size / 4,
+                        colors[title_hash(title) % (sizeof colors / sizeof colors[0])]);
     char initial[2] = { title[0] >= 'a' && title[0] <= 'z' ? (char)(title[0] - 32) : title[0],
                         0 };
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(x, y, size, size), initial, GFX_ALIGN_CENTER,
-                     gfx_rgb(0xFF, 0xFF, 0xFF));
+    gfx_draw_text_in(s, fonts.bold, tile, initial, GFX_ALIGN_CENTER, gfx_rgb(0xFF, 0xFF, 0xFF));
 }
 
-#define APP_ROW_H 56
+static struct kui_painter tile_painters[APPS_SHOWN];
+static char filter[48];             /* the search box over the list      */
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+/* Does the row match the search box (its title or name, ignoring case)? */
+static bool matches(const struct app_row *r)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
-    char text[200];
+    if (filter[0] == '\0')
+        return true;
+    const char *fields[] = { r->title, r->name };
+    size_t n = strlen(filter);
+    for (int f = 0; f < 2; f++)
+        for (const char *p = fields[f]; *p != '\0'; p++) {
+            size_t k = 0;
+            while (k < n && p[k] != '\0' && (p[k] | 0x20) == (filter[k] | 0x20))
+                k++;
+            if (k == n)
+                return true;
+        }
+    return false;
+}
 
-    y = draw_heading(s, x, y, w, "Installed apps");
+static void view(kui_ui *ui)
+{
+    char text[200];
+    part_heading(ui, "Installed apps");
     if (list_status == -ENODEV) {
-        struct gfx_rect card = gfx_rect_make(x, y, w, ROW_H + 8);
-        draw_card(s, card);
-        int32_t bw = button_width("Storage...");
-        draw_row(s, gfx_rect_make(x, y + 4, w - bw - 24, ROW_H), "No apps here",
-                 "Apps go next to your files, and they are not kept on this stick.", NULL);
-        ui_button(s, gfx_rect_make(x + w - bw - 14, y + (card.h - 30) / 2, bw, 30), ID_STORAGE,
-                  0, "Storage...", BUTTON_NORMAL, true);
-        y += card.h + 12;
-        y = draw_note(s, x, y, w, "Settings > Storage > \"Keep your files on this stick\" sets "
-                      "that up; then apps can be installed.");
+        part_card_open(ui, "none");
+        part_action(ui, "No apps here",
+                    "Apps go next to your files, and they are not kept on this stick.",
+                    "Storage...", ID_STORAGE, 0, PART_NORMAL, true);
+        part_close(ui);
+        part_note(ui, "Settings > Storage > \"Keep files on this stick\" sets that up; then "
+                      "apps can be installed.");
     } else if (list_status < 0) {
-        struct gfx_rect card = gfx_rect_make(x, y, w, ROW_H);
-        draw_card(s, card);
-        snprintf(text, sizeof text, "%s", error_name((int)list_status));
-        draw_row(s, card, "The list of apps could not be read", text, NULL);
-        y += card.h + 12;
+        part_card_open(ui, "error");
+        part_value(ui, "The list of apps could not be read", error_name((int)list_status),
+                   NULL);
+        part_close(ui);
     } else if (row_count == 0) {
-        struct gfx_rect card = gfx_rect_make(x, y, w, ROW_H + 8);
-        draw_card(s, card);
-        draw_row(s, gfx_rect_make(x, y + 4, w, ROW_H), "No apps installed",
-                 "To install one, open its .kapp file in Files and choose Install.", NULL);
-        y += card.h + 12;
+        part_card_open(ui, "none");
+        part_value(ui, "No apps installed",
+                   "To install one, open its .kapp file in Files and choose Install.", NULL);
+        part_close(ui);
     } else {
-        struct gfx_rect card = gfx_rect_make(x, y, w, row_count * APP_ROW_H);
-        draw_card(s, card);
-        int32_t bw = button_width("Uninstall...");
+        uint64_t total = 0;
+        bool all_known = true;
+        for (int i = 0; i < row_count; i++) {
+            total += rows[i].size;
+            all_known &= rows[i].size_known;
+        }
+        char size[24];
+        format_size(total, size, sizeof size);
+        snprintf(text, sizeof text, "%d app%s%s%s", row_count, row_count == 1 ? "" : "s",
+                 all_known ? ", " : "", all_known ? size : "");
+        kui_row(ui, .key = kui_key("tools"), .width = KUI_GROW, .gap = 10,
+                .align_y = KUI_CENTER) {
+            kui_field(ui, filter, .key = kui_key("filter"), .variant = KUI_FIELD_SEARCH,
+                      .placeholder = "Search apps", .name = "Search apps",
+                      .msg = PM(ID_FILTER), .max_length = sizeof filter - 1,
+                      .width = KUI_FIXED(240));
+            kui_box(ui, .width = KUI_GROW);
+            kui_text(ui, text, .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        part_card_open(ui, "apps");
+        int shown = 0;
         for (int i = 0; i < row_count; i++) {
             const struct app_row *r = &rows[i];
-            int32_t ry = y + i * APP_ROW_H;
-            if (i > 0)
-                draw_separator(s, x + 60, ry, w - 74);
-            draw_app_tile(s, x + 16, ry + (APP_ROW_H - 32) / 2, 32, r->title);
-            char size[24] = "";
+            if (!matches(r))
+                continue;
+            if (shown++ > 0)
+                part_line(ui);
+            char sz[24] = "";
             if (r->size_known)
-                format_size(r->size, size, sizeof size);
-            snprintf(text, sizeof text, "%s%s%s \xC2\xB7 %s%s%s%s", r->name,
-                     r->version[0] ? " " : "", r->version,
-                     r->size_known ? size : "adding up...", " \xC2\xB7 ", r->path,
-                     r->running ? " \xC2\xB7 open now" : "");
-            draw_row(s, gfx_rect_make(x + 48, ry, w - 48 - bw - 24, APP_ROW_H), r->title, text,
-                     NULL);
-            ui_button(s, gfx_rect_make(x + w - bw - 14, ry + (APP_ROW_H - 30) / 2, bw, 30),
-                      ID_UNINSTALL, i, "Uninstall...", BUTTON_NORMAL,
-                      !shell_busy() && !root_work_busy());
+                format_size(r->size, sz, sizeof sz);
+            snprintf(text, sizeof text, "%s%s%s, %s, %s%s", r->name, r->version[0] ? " " : "",
+                     r->version, r->size_known ? sz : "adding up...", r->path,
+                     r->running ? ", open now" : "");
+            struct kui_painter *tp = &tile_painters[i];
+            tp->paint = paint_tile;
+            tp->user = rows[i].title;
+            tp->version = title_hash(r->title) | 1;
+            /* keyed by the app's name: a removed app takes only its row */
+            kui_row(ui, KUI_KEY_N("app", title_hash(r->name)), .width = KUI_GROW, .gap = 12,
+                    .min_height = 56, .align_y = KUI_CENTER,
+                    .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
+                    .name = r->title) {
+                kui_custom(ui, .painter = tp, .width = KUI_FIXED(32), .height = KUI_FIXED(32),
+                           .name = r->title);
+                kui_column(ui, .width = KUI_GROW, .gap = 2) {
+                    kui_text(ui, r->title, .flags = KUI_WRAP, .width = KUI_GROW);
+                    kui_text(ui, text, .font = KUI_FONT(KUI_F_CAPTION),
+                             .color = KUI_TOKEN(KUI_C_TEXT_3), .flags = KUI_WRAP,
+                             .width = KUI_GROW);
+                }
+                kui_button(ui, "Uninstall...", .key = kui_key("ctl"),
+                           .msg = PMC(ID_UNINSTALL, i),
+                           .flags = !shell_busy() && !root_work_busy() ? 0 : KUI_DISABLED);
+            }
         }
-        y += card.h + 12;
-        if (size_next < row_count)
-            app_animate();              /* "adding up..." becomes a size  */
+        if (shown == 0)
+            part_value(ui, "No app matches", filter, NULL);
+        part_close(ui);
     }
-
-    y = draw_note(s, x, y, w, "Uninstalling removes an app for everyone (the system asks for "
-                  "root's password unless you are root). People's data of it, in ~/AppData, is kept "
-                  "unless you choose to delete it.");
-    y = draw_note(s, x, y + 6, w, "In the Terminal: 'apps' lists them, 'install FILE.kapp' "
-                  "adds one and 'uninstall NAME' removes one (as root, or with sudo).");
-    return y - area.y;
+    part_card_open(ui, "startup");
+    part_action(ui, "Startup apps", "Programs that start when you log in", "Open", ID_STARTUP,
+                0, PART_NORMAL, true);
+    part_close(ui);
+    part_note(ui, "Uninstalling removes an app for everyone (the system asks for root's "
+                  "password unless you are root). People's data of it, in ~/AppData, is kept "
+                  "unless you choose to delete it. In the Terminal: 'apps' lists them, "
+                  "'install FILE.kapp' adds one and 'uninstall NAME' removes one (as root, or "
+                  "with sudo).");
+    view_sheet(ui);
 }
 
-static void activate(int id, int value)
+static void update(int id, int value, const struct kui_msg *m)
 {
     switch (id) {
     case ID_UNINSTALL:
@@ -571,9 +573,15 @@ static void activate(int id, int value)
     case ID_STORAGE:
         app_show_page("storage");
         break;
+    case ID_STARTUP:
+        app_show_page("apps/startup");
+        break;
+    case ID_FILTER:
+        part_text(m, filter, sizeof filter);
+        break;
     case ID_DELETE_DATA:
         if (!sheet.working)
-            sheet.delete_data = !sheet.delete_data;
+            sheet.delete_data = m->value != 0;
         break;
     case ID_CANCEL:
         close_sheet();
@@ -584,7 +592,6 @@ static void activate(int id, int value)
     default:
         break;
     }
-    app_redraw();
 }
 
 /* ------------------------------------------------------ without a window -- */
@@ -648,15 +655,11 @@ const struct page page_apps = {
     .keywords = "Installed apps|Uninstall=Installed apps|Remove app=Installed apps|"
                 "Delete app=Installed apps|Applications=Installed apps|"
                 "Programs=Installed apps|kapp=Installed apps|Install=Installed apps|"
-                "AppData=Installed apps",
+                "AppData=Installed apps|Search apps=Installed apps|Startup apps",
     .icon = ICON_APPS,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
-    .key_press = key,
+    .view = view,
+    .update = update,
     .tick = tick,
-    .work = work,
-    .sheet_open = sheet_open,
-    .draw_sheet = draw_sheet,
-    .close_sheet = close_sheet,
+    .work = work,    .person_only = true,
 };

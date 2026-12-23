@@ -17,6 +17,8 @@
 #include "kovalen.h"
 #include "settings.h"
 #include "terminal.h"
+#include "app.h"
+#include "golden.h"
 
 static int failures, checks;
 
@@ -496,8 +498,40 @@ static void test_schemes_and_prefs(void)
     settings_close(s);
 }
 
-int terminal_selftest(void)
+/* The window drawn headless through kui (main.c's scenes), its pixels
+ * hashed. Taken on the old window before the move to kui (TK7) and
+ * compared side by side after it: the text, the tabs and the scroll bar
+ * look as before; the find bar, the menu and Preferences are kui's own
+ * controls (the owner kept kui's look, 23 December 2026). Since kui 1.4
+ * the scroll bar is kui's (4 pixels at rest, kui's thumb colour) instead
+ * of look's (6 pixels). A changed hash is printed with the new number;
+ * the picture is looked at (--golden-out) before the number here
+ * changes. */
+static void test_pictures(void)
 {
+    static const struct { const char *name; uint64_t expected; } scenes[SCENE_COUNT] = {
+        [SCENE_TABS]  = { "tabs", 0xc868333c3168e932ull },
+        [SCENE_FIND]  = { "find", 0xf320e86386e97d1full },
+        [SCENE_MENU]  = { "menu", 0x78cb0738b3672db4ull },
+        [SCENE_PREFS] = { "prefs", 0x9eb0ab614470ab85ull },
+    };
+    for (int i = 0; i < SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        char what[48];
+        snprintf(what, sizeof what, "scene %s drawn", scenes[i].name);
+        check_int(what, 0, terminal_scene(i, &s));
+        if (s.pixels == NULL)
+            continue;
+        snprintf(what, sizeof what, "the picture %s", scenes[i].name);
+        check_int(what, 0, golden_check("terminal", scenes[i].name, &s, scenes[i].expected));
+        free(s.pixels);
+    }
+}
+
+int terminal_selftest(const char *golden_out)
+{
+    if (golden_out != NULL)
+        golden_set_output(golden_out);
     struct grid g;
     memset(&g, 0, sizeof g);
     test_grid(&g);
@@ -507,6 +541,12 @@ int terminal_selftest(void)
     grid_free(&g);
     test_tabs();
     test_schemes_and_prefs();
+    test_pictures();
+    /* the window itself, driven headless through kui (main.c) */
+    int window = terminal_window_selftest();
+    checks++;
+    if (window != 0)
+        failures++;
 
     if (failures == 0)
         printf("terminal selftest: all %d checks passed\n", checks);

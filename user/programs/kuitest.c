@@ -69,6 +69,11 @@ int main(int argc, char **argv)
     bool have_light = load_theme("/res/themes/light.theme", &light);
     if (have_dark && memcmp(&dark, kui_theme_builtin(), sizeof dark) != 0)
         fail("dark.theme differs from the built-in theme", 0);
+    /* TK9: the shipped high-contrast file is the one compiled in */
+    struct kui_theme contrast;
+    if (load_theme("/res/themes/high-contrast.theme", &contrast) &&
+        memcmp(&contrast, kui_theme_builtin_high_contrast(), sizeof contrast) != 0)
+        fail("high-contrast.theme differs from the built-in theme", 0);
     if (!have_dark || !have_light)
         return failures;
 
@@ -298,10 +303,40 @@ int main(int argc, char **argv)
         }
         kui_destroy(ui);
     }
+    /* TK9: every scene in high contrast */
+    for (size_t g = 0; g < SAMPLE_CONTRAST_GOLDENS; g++) {
+        const struct sample_contrast_golden *gold = &sample_contrast_goldens[g];
+        kui_ui *ui = NULL;
+        int e = kui_create(NULL, &ui);
+        if (e < 0) {
+            fail("kui_create", e);
+            continue;
+        }
+        struct sample state;
+        int32_t w = 0, h = 0;
+        e = sample_contrast_scene(ui, &state, gold, &picture, &w, &h);
+        if (e < 0) {
+            fail(gold->name, e);
+            kui_destroy(ui);
+            continue;
+        }
+        struct gfx_surface s;
+        e = gfx_surface_alloc(&s, w, h);
+        if (e < 0) {
+            fail("gfx_surface_alloc", e);
+        } else {
+            kui_paint(ui, &s, true);
+            if (golden_check("kuitest", gold->name, &s, gold->hash) < 0)
+                failures++;
+            gfx_surface_free(&s);
+        }
+        kui_destroy(ui);
+    }
     if (failures == 0)
         printf("kuitest: all checks passed (%u pictures)\n",
                (unsigned)(SAMPLE_GOLDENS + SAMPLE_CONTROL_GOLDENS + SAMPLE_WIDGET_GOLDENS +
                           SAMPLE_TEXT_GOLDENS + SAMPLE_LIST_GOLDENS + SAMPLE_SHELL_GOLDENS +
-                          SAMPLE_LAYOUT_GOLDENS + SAMPLE_CHOOSE_GOLDENS));
+                          SAMPLE_LAYOUT_GOLDENS + SAMPLE_CHOOSE_GOLDENS +
+                          SAMPLE_CONTRAST_GOLDENS));
     return failures;
 }

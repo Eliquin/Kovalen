@@ -134,7 +134,11 @@ Additions keep version 1 (old apps never send or expect them):
 * **`WM_EV_SETTINGS` (126)**, `struct wm_ev_settings`: the person's
   system-wide choices (`struct system_choices`, 20 bytes: theme, accent,
   scale, text size, reduce motion, focus ring, week start, date format,
-  temperature unit, agent requests; K481). The desktop sends it right
+  temperature unit, agent requests; K481; high contrast, in what was the
+  first reserved byte, TK9). An app built before TK9 checked that byte
+  was zero, so while high contrast is on its library refuses the
+  message and the app keeps the choices it had (it would not draw in
+  high contrast anyway); rebuilt against this SDK it follows. The desktop sends it right
   after `WM_EV_WELCOME` and again on every change. A kui app follows it
   without code; another app reads `wm_system_choices()` (after
   `wm_connect()`, or once a window is open) and handles
@@ -180,7 +184,9 @@ This builds what a musl app links against, then writes
   wrapper. Programs built with it are static and carry the Kovalen mark
   (docs/MUSL.md).
 * The bridge, `libkovalen-musl.a`: windows, drawing, sound and settings
-  for a musl program (docs/MUSL.md section 3.1).
+  for a musl program (docs/MUSL.md section 3.1), Kovalen UI (`kui/kui.h`,
+  docs/TOOLKIT.md) and the reference-picture check (`golden.h`) for an
+  app's self-test.
 * FFmpeg's and dav1d's static libraries (docs/MUSL.md section 8.5).
   `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch them into
   `external/` and check their checksums.
@@ -292,7 +298,8 @@ allows (`settings_get_*` with a default value). Its user settings go to
 An app can be one Lua script with Kovalen UI (docs/TOOLKIT.md section 8;
 what a script can use is in `user/musl/kuilua/kuilua.h`). Its folder
 holds only `app.conf` and `main.lua` (and other `.lua` files it
-`require`s, from its own folder only). `apps/lua-template` is the
+`require`s, from its own folder only, and the layout file `app.styles`
+names for its style classes and templates). `apps/lua-template` is the
 template to copy, `apps/lua-counter` (48 lines) and `apps/lua-todo` the
 samples. Pack it with the runner as its program:
 
@@ -318,6 +325,91 @@ the same binding on the build machine (`make kuilua-host-test`).
 A script that fails (a Lua error, a property kui refuses, over 64 MiB,
 one call over 3 seconds) stops, and its window says what went wrong and
 offers Quit; the reason goes to standard error, and the app exits 1.
+
+### Apps in C on Kovalen UI (TK8b)
+
+kui's C interface is frozen at **1.0** (23 December 2026): from then on
+it only grows, so an app built against 1.0 keeps building
+(docs/TOOLKIT.md section 7b). An app that uses something added later in
+1.x can check `kui_version_minor()` at run time (1.1: titles, tray,
+watched handles, drag and drop, more windows; 1.2: frames paced by the
+screen, full screen and a hidden pointer, for players and games; 1.3:
+`KUI_ALL_BUTTONS`, right- and middle-button drags on a drawing area,
+`kui_msg.button` saying which; 1.4: `struct kui_scrollbar`, kui's
+scroll bar for a custom element that scrolls itself, drawn and driven
+by `kui_scrollbar_paint` and `kui_scrollbar_pointer`; 1.5: high
+contrast, below).
+
+**High contrast (1.5, TK9).** A person can turn on Settings >
+Accessibility > High contrast. Every kui app then draws in "High
+contrast black" whatever it asked for, with no code of its own: its own
+theme and the accent are set aside, and **its literal colours give
+way** - a `KUI_ARGB` background, edge or text colour (in props, classes,
+templates) is replaced by the theme's colour for that role, a control
+whose face went gets an edge, a disabled control is a green outline
+with green text, and text always reads at 7:1 on what is under it. Name
+colours by token (`KUI_TOK(KUI_C_...)`) and they keep their meaning
+there. What is truly content - a colour swatch, a chart's series, a
+label's own colour that means something - takes `KUI_CONTENT_COLORS`
+(`content-colors="true"` in a layout file) and keeps its colours;
+swatches, shares and pictures are never recoloured. An app's own theme
+can't replace High contrast black while the person has it on: only its
+sizes and fonts are used. A custom painter
+(`kui_custom`) draws its own pixels, so it asks `kui_high_contrast(ui)`
+and, when true, draws with the theme's tokens (`kui_get_theme`), solid
+edges and no shadows or see-through fills. Test it: draw a scene after
+`kui_app_follow` with `.high_contrast = true` and keep its picture.
+
+An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
+compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.
+Two folders show it, built exactly like this, with nothing from Kovalen
+but `build/app-sdk.mk`:
+
+* `apps/c-template`: the smallest whole app to copy - a window, a
+  message, a self-test with a reference picture - with its `Makefile`.
+* `apps/contacts`: **Contacts**, the toolkit's sample (a list of
+  people, found by typing, added and changed in a dialog, deleted with a
+  confirmation). It shows each part a real app needs:
+
+  | Part | Where |
+  |---|---|
+  | state, view, update (TOOLKIT.md section 7) | `app.h`, `app.c` |
+  | a list of thousands, drawn only where it is seen | `view_list` |
+  | a dialog with fields, a problem shown under them, Esc to close | `view_dialog` |
+  | reading the file off the UI thread (`kui_task_start`) | `load_work`, `loaded` |
+  | saving safely, one save at a time (`file_save_atomic`, docs/SAFE_SAVING.md) | `save`, `store.c` |
+  | the file read as hostile input: limits, refusals, a fuzzer | `model.c`, `tools/fuzz/kui/fuzz_contacts.c` |
+  | a file it can't read is shown and never saved over | `loaded` (PHASE_BROKEN) |
+  | the keyboard: Ctrl+N, Del, Enter in the list, Esc | `contacts_view` |
+  | agents: allowed to find, add and change; Delete is the person's (`KUI_PERSON_ONLY`) | `view_person`, `view_dialog` |
+  | the self-test: model, the window headless, pictures in both themes | `selftest.c` |
+
+Its `Makefile` is the one to start from:
+
+```make
+HERE := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+SDK ?= ../../build/app-sdk.mk
+include $(SDK)
+$(OBJ)/%.o: $(HERE)%.c $(SDK) $(KOVALEN_MUSL_DEPS)
+	$(KOVALEN_MUSL_CC) -O2 -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+$(PKG)/myapp: $(OBJECTS)
+	$(KOVALEN_MUSL_CC) -o $@ $(OBJECTS) $(KOVALEN_MUSL_LIBS)
+# then app.conf and licenses/musl.txt (MUSL_COPYRIGHT) into $(PKG), and
+	$(KOVALEN_MAKE_KAPP) $(PKG) myapp.kapp
+```
+
+`make -C apps/contacts SDK=/abs/build/app-sdk.mk OUT=/abs/out` makes
+`OUT/contacts.kapp`; Kovalen's own build calls it the same way. The
+program carries musl, so the package carries musl's notice.
+
+**The self-test runs on the build machine too.** Kovalen UI also builds
+for the build machine (`-DKUI_HOST`), so a C app's view, update and
+self-test can run there under the sanitizers, as Contacts' do
+(`tests/host/contacts_test.c`, `make contacts-host-test`): the same
+picture hashes as on Kovalen, as the fonts and the drawing code are the
+same. Keep the few calls only Kovalen has (`kui_run_app`,
+`kui_system_theme`, `golden_check`, `file_save_atomic`) in `main.c` and
+a small store file, as Contacts does.
 
 ## 3. Testing an app: its self-test, run by Kovalen
 

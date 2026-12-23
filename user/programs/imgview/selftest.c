@@ -27,6 +27,7 @@
  * `imgview --bench` runs only the big speed measurements.
  */
 #include "selftest.h"
+#include "golden.h"
 
 #define TEST_DIR "/tmp/photos-selftest"
 
@@ -986,6 +987,32 @@ static bool check_helper_pictures(struct folder *f, const struct helper_files *h
     return true;
 }
 
+/* A helper that dies in the middle of a picture (its process ended from
+ * outside, as a crash would): the loader notices without being told, the
+ * picture either says it can't be shown or is decoded again by a new
+ * helper, and the next picture loads as usual. */
+static bool dying_helper(struct folder *f)
+{
+    int photo = 5, small = 0;
+    int spawns = loader_spawn_count();
+    loader_forget(photo);
+    loader_set_current(photo, 800, 600);
+    CHECK(loader_kill_helpers() >= 1);
+    CHECK(pump(entry_settled, &photo, 30000));
+    const struct cache_entry *e = loader_entry(photo);
+    CHECK(e->state == ENTRY_READY || (e->state == ENTRY_FAILED && loader_status_crashed(e->status)));
+    char text[400];
+    if (e->state == ENTRY_FAILED) {
+        describe_failure(f->names[photo], e->status, e->format, text, sizeof text);
+        CHECK(text[0] != '\0');
+    }
+    loader_forget(small);
+    CHECK(show(f, small));
+    CHECK(loader_entry(small)->state == ENTRY_READY);
+    CHECK(loader_spawn_count() > spawns);
+    return true;
+}
+
 static bool test_helpers(void)
 {
     struct helper_files hf = { 0 };
@@ -1025,6 +1052,8 @@ static bool test_helpers(void)
             printf("imgview selftest: preloading or thumbnails went wrong\n");
         int spawns = loader_spawn_count();
         ok = ok && spawns >= 1 && spawns <= 2;
+        if (ok)
+            ok = dying_helper(&f);
     }
     loader_shutdown();
     folder_free(&f);
@@ -1279,6 +1308,285 @@ int photos_save_only(const char *path, const char *number)
     return 1;
 }
 
+/* --------------------------------------------------------- the order -- */
+
+/* The grid's orders: by name, by date, by size, each either way, stable
+ * (ties by name), and nothing leaked. */
+static bool test_sort(void)
+{
+    static const struct { const char *name; size_t size; } files[] = {
+        { "b.png", 30 }, { "A.png", 10 }, { "c 10.png", 20 }, { "c 9.png", 20 },
+    };
+    dir_create(TEST_DIR "/s");
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char path[FILE_PATH_MAX], data[32];
+        memset(data, 'x', sizeof data);
+        snprintf(path, sizeof path, TEST_DIR "/s/%s", files[i].name);
+        CHECK(write_file(path, data, files[i].size));
+    }
+    size_t before = heap_blocks();
+    struct folder f = { 0 };
+    CHECK(folder_read(&f, TEST_DIR "/s") == 0 && f.count == 4);
+    /* by name (the folder's own order): natural, any case */
+    CHECK(strcmp(f.names[0], "A.png") == 0 && strcmp(f.names[1], "b.png") == 0 &&
+          strcmp(f.names[2], "c 9.png") == 0 && strcmp(f.names[3], "c 10.png") == 0);
+    CHECK(f.bytes[0] == 10 && f.bytes[1] == 30);
+    CHECK(folder_sort(&f, PHOTO_SORT_SIZE, false) == 0);
+    CHECK(strcmp(f.names[0], "A.png") == 0 && strcmp(f.names[1], "c 9.png") == 0 &&
+          strcmp(f.names[2], "c 10.png") == 0 && strcmp(f.names[3], "b.png") == 0);
+    CHECK(folder_sort(&f, PHOTO_SORT_SIZE, true) == 0);
+    /* (equal sizes stay A to Z) */
+    CHECK(strcmp(f.names[0], "b.png") == 0 && strcmp(f.names[1], "c 9.png") == 0 &&
+          strcmp(f.names[2], "c 10.png") == 0 && strcmp(f.names[3], "A.png") == 0);
+    CHECK(folder_sort(&f, PHOTO_SORT_DATE, false) == 0);
+    for (int i = 1; i < f.count; i++)
+        CHECK(f.modified[i - 1] <= f.modified[i]);
+    CHECK(folder_sort(&f, PHOTO_SORT_NAME, true) == 0);
+    CHECK(strcmp(f.names[0], "c 10.png") == 0 && strcmp(f.names[3], "A.png") == 0);
+    CHECK(folder_sort(&f, PHOTO_SORT_COUNT, false) == -EINVAL);
+    /* each name kept its own size and time */
+    for (int i = 0; i < f.count; i++)
+        for (size_t k = 0; k < sizeof files / sizeof files[0]; k++)
+            if (strcmp(f.names[i], files[k].name) == 0)
+                CHECK(f.bytes[i] == files[k].size);
+    /* an insert keeps the order it is put in by name */
+    CHECK(folder_sort(&f, PHOTO_SORT_NAME, false) == 0);
+    int at = folder_insert(&f, "B 2.png");
+    CHECK(at >= 0 && f.count == 5 && f.bytes[at] == 0 && strcmp(f.names[at], "B 2.png") == 0);
+    for (int i = 1; i < f.count; i++)
+        CHECK(photo_name_compare(f.names[i - 1], f.names[i]) < 0);
+    folder_free(&f);
+    CHECK(heap_blocks() == before);
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char path[FILE_PATH_MAX];
+        snprintf(path, sizeof path, TEST_DIR "/s/%s", files[i].name);
+        file_delete(path);
+    }
+    dir_delete(TEST_DIR "/s");
+    /* the actions' refusals say why */
+    char message[300];
+    CHECK(!action_delete(TEST_DIR "/no such picture.png", message, sizeof message));
+    CHECK(strstr(message, "no longer exists") != NULL);
+    return true;
+}
+
+/* -------------------------------------------------------------- window -- */
+
+static void win_step(kui_app *a)
+{
+    photos_scene_step(a, app.scene_now);
+}
+
+static int win_act(kui_app *a, kui_id id, enum kui_action what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    return r;
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t modifiers)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = modifiers, .time_ms = app.scene_now };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_type(kui_app *a, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text), .time_ms = app.scene_now };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_deliver(kui_app *a, uint32_t msg, int64_t value, enum kui_source source)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value, .source = source,
+                         .agent = source == KUI_SOURCE_AGENT ? 7 : 0 };
+    kui_app_deliver(a, &m);
+    win_step(a);
+}
+
+static bool win_meaning_has(kui_app *a, const char *what)
+{
+    static char meaning[128 * 1024];
+    size_t n = kui_meaning(kui_app_ui(a), meaning, sizeof meaning);
+    if (n == 0 || n >= sizeof meaning)
+        return false;
+    meaning[n] = '\0';
+    return strstr(meaning, what) != NULL;
+}
+
+static bool window_checks(kui_app *a)
+{
+    kui_ui *ui = kui_app_ui(a);
+    CHECK(app.current == 7 && strcmp(kui_app_title(a), "Lighthouse.jpg - Photos") == 0);
+    /* Everything has a name an agent or a screen reader can find. */
+    CHECK(win_meaning_has(a, "Next picture") && win_meaning_has(a, "Rotate right") &&
+          win_meaning_has(a, "Lighthouse.jpg, 1200 x 800"));
+
+    /* An agent may look around: the next picture, a turn, the info pane. */
+    CHECK(win_act(a, ui_command_id(CMD_NEXT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.current == 8);
+    CHECK(win_act(a, ui_command_id(CMD_PREV), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.current == 7);
+    CHECK(win_act(a, ui_command_id(CMD_ROTATE_RIGHT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.turn.quarter == 1);
+    CHECK(win_act(a, ui_command_id(CMD_INFO), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.info_open && win_meaning_has(a, "Dimensions"));
+
+    /* ... but never delete, overwrite or change the desktop: refused by
+     * kui with the rule's words, and nothing happens. */
+    CHECK(win_act(a, ui_command_id(CMD_DELETE), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(kui_refusal(ui) != NULL && kui_refusal(ui)[0] != '\0');
+    CHECK(app.dialog == DIALOG_NONE);
+    CHECK(win_act(a, ui_command_id(CMD_SAVE_TURN), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_command_id(CMD_BACKGROUND), KUI_ACT_PRESS, KUI_SOURCE_AGENT) ==
+          -EACCES);
+    CHECK(app.turn.quarter == 1 && app.toast[0] == '\0');
+    /* the second lock: an agent's message that got past kui does nothing */
+    win_deliver(a, PM_COMMAND, CMD_DELETE, KUI_SOURCE_AGENT);
+    CHECK(app.dialog == DIALOG_NONE);
+
+    /* The person's Delete asks first; an agent's yes does not delete;
+     * Esc says no. */
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK(app.dialog == DIALOG_DELETE && win_meaning_has(a, "Move to the Trash?") == action_trash_available());
+    win_deliver(a, PM_DIALOG, 1, KUI_SOURCE_AGENT);
+    CHECK(app.dialog == DIALOG_NONE && app.folder.count == 12);
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK(app.dialog == DIALOG_DELETE);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(app.dialog == DIALOG_NONE && app.folder.count == 12);
+
+    /* The zoom moves with the screen (kui_frames, 1.2): while it moves
+     * the window asks for frames, each frame is one step, and when it
+     * is there it asks for none (a still window costs nothing). */
+    CHECK(kui_app_frames(a) == 0 && !app.zoom_anim);
+    double from = app.view.scale;
+    win_type(a, "+");
+    CHECK(app.zoom_anim && app.zoom_paced && kui_app_frames(a) == PM_FRAME);
+    double to = app.zoom_to;
+    CHECK(to > from);
+    struct kui_msg frame = { .size = sizeof frame, .msg = PM_FRAME, .what = KUI_WHAT_FRAME,
+                             .source = KUI_SOURCE_PROGRAM };
+    app.scene_now += 16;
+    frame.value = (int64_t)app.scene_now * 1000000;
+    kui_app_deliver(a, &frame);
+    win_step(a);
+    CHECK(app.zoom_anim && app.view.scale > from && app.view.scale < to);   /* a step */
+    /* a frame an agent made up moves nothing */
+    double at = app.view.scale;
+    struct kui_msg fake = frame;
+    fake.source = KUI_SOURCE_AGENT;
+    app.scene_now += 16;
+    kui_app_deliver(a, &fake);
+    win_step(a);
+    CHECK(app.view.scale == at);
+    for (int i = 0; i < 40 && app.zoom_anim; i++) {
+        app.scene_now += 16;
+        frame.value = (int64_t)app.scene_now * 1000000;
+        kui_app_deliver(a, &frame);
+        win_step(a);
+    }
+    CHECK(!app.zoom_anim && near(app.view.scale, to));
+    CHECK(kui_app_frames(a) == 0 && !app.zoom_paced);
+    /* a zoom cut short (Fit) stops the frames too */
+    win_type(a, "+");
+    CHECK(kui_app_frames(a) == PM_FRAME);
+    win_deliver(a, PM_COMMAND, CMD_FIT, KUI_SOURCE_PERSON);
+    CHECK(!app.zoom_anim && app.view.fitted && kui_app_frames(a) == 0);
+
+    /* Keys: H flips, Ctrl+R turns, 0 fits, F11 and Esc. */
+    win_type(a, "h");
+    CHECK(app.turn.mirror);
+    struct turn before = app.turn;
+    win_key(a, 'r', KUI_MOD_CTRL);
+    CHECK(app.turn.quarter != before.quarter || app.turn.mirror != before.mirror);
+    win_key(a, KUI_KEY_F11, 0);
+    CHECK(app.immersive);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!app.immersive);
+    win_key(a, KUI_KEY_RIGHT, 0);
+    CHECK(app.current == 8);
+    win_key(a, KUI_KEY_HOME, 0);
+    CHECK(app.current == 0);
+
+    /* The grid: G, a search that leaves one, an agent opening it. */
+    win_type(a, "g");
+    CHECK(app.mode == MODE_GRID);
+    CHECK(kui_act_text(ui, ui_filter_id(), "LIGHT", 5, KUI_SOURCE_AGENT, 7) == 0);
+    win_step(a);
+    CHECK(app.shown_count == 1 && strcmp(app.folder.names[app.shown[0]], "Lighthouse.jpg") == 0);
+    CHECK(win_meaning_has(a, "1 of 12 pictures"));
+    CHECK(kui_act_choose(ui, ui_grid_id(), KUI_WHAT_ACTIVATE, 0, 0, KUI_SOURCE_AGENT, 7) == 0);
+    win_step(a);
+    CHECK(app.mode == MODE_PHOTO && app.current == 7);
+
+    /* A new order keeps the same picture shown. */
+    win_deliver(a, PM_SORT_PICK, PHOTO_SORT_NAME * 2 + 1, KUI_SOURCE_PERSON);
+    CHECK(prefs.descending && strcmp(app.folder.names[app.current], "Lighthouse.jpg") == 0);
+    CHECK(strcmp(app.folder.names[0], "Waves.gif") == 0);
+
+    /* Esc with nothing open closes Photos. */
+    int code = -1;
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(kui_app_done(a, &code) && code == 0);
+    return true;
+}
+
+static bool test_window(void)
+{
+    kui_app *a = NULL;
+    CHECK(photos_scene_open(&a, true) == 0);
+    bool ok = window_checks(a);
+    photos_scene_close(a);
+    return ok;
+}
+
+/* ------------------------------------------------------------ pictures -- */
+
+/* The window drawn headless in fixed scenes (main.c's photos_scene), its
+ * pixels hashed: the golden pictures (golden.h). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static bool test_golden(void)
+{
+    static const char *const names[PHOTOS_SCENE_COUNT] = {
+        [PHOTOS_SCENE_PHOTO] = "photo", [PHOTOS_SCENE_INFO] = "info",
+        [PHOTOS_SCENE_GRID] = "grid", [PHOTOS_SCENE_MENU] = "menu",
+        [PHOTOS_SCENE_DELETE] = "delete", [PHOTOS_SCENE_MENUBAR] = "menubar",
+        [PHOTOS_SCENE_SLIDESHOW] = "slideshow",
+    };
+    /* [dark][scene]: the light theme's (row 0), then the dark one's */
+    static const uint64_t expected[2][PHOTOS_SCENE_COUNT] = {
+        { 0x46d22759f5a842b9, 0x63e03b23537eee77, 0x04c952ceaa72d487, 0xed5e35032be21c94,
+          0xb522aaea918046c4, 0xe2c6431d4b245c3d, 0xff10c64a20ae30d9 },
+        { 0x170c0fbf544eb66a, 0x05bf19402e969722, 0x57064f64d7114360, 0xe7584d631896cfdb,
+          0x26576a611ca9fd0a, 0xe6f82b26b3d27cd5, 0x72997071beaf4d2b },
+    };
+    bool ok = true;
+    for (int dark = 1; dark >= 0; dark--)
+        for (int i = 0; i < PHOTOS_SCENE_COUNT; i++) {
+            char name[32];
+            snprintf(name, sizeof name, "%s%s", names[i], dark ? "" : "-light");
+            struct gfx_surface s;
+            int r = photos_scene(i, dark != 0, &s);
+            checks++;
+            if (r < 0) {
+                printf("imgview selftest: scene %s: %s\n", name, error_name(r));
+                ok = false;
+                continue;
+            }
+            checks++;
+            if (golden_check("photos", name, &s, expected[dark][i]) < 0)
+                ok = false;
+            gfx_surface_free(&s);
+        }
+    return ok;
+}
+
 int photos_selftest(bool big)
 {
     dir_create(TEST_DIR);
@@ -1301,6 +1609,9 @@ int photos_selftest(bool big)
         { "helpers", test_helpers },
         { "words", test_words },
         { "saving a turn", test_save_turn },
+        { "order", test_sort },
+        { "window, keys and agents", test_window },
+        { "golden pictures", test_golden },
         { "speed", test_speed },
     };
     int failed = 0;

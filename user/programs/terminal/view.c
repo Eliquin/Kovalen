@@ -284,33 +284,35 @@ static void draw_row(struct view *v, struct gfx_surface *s, struct gfx_rect clip
     }
 }
 
-size_t view_draw_text(struct view *v, struct gfx_surface *s, struct gfx_rect area,
-                      const struct tab *t, uint64_t top, struct gfx_rect *rects, size_t max)
+/* (Re)make the record of what is shown when the grid's size changed.
+ * False: no memory (nothing is shown until there is). */
+static bool shown_fits(struct view *v, int32_t cols, int32_t rows)
+{
+    if (v->shown != NULL && v->shown_cols == cols && v->shown_rows == rows)
+        return true;
+    free(v->shown);
+    v->shown = malloc((size_t)cols * (size_t)rows * sizeof *v->shown);
+    v->shown_cols = cols;
+    v->shown_rows = rows;
+    v->shown_valid = false;
+    if (v->shown == NULL) {
+        v->shown_cols = v->shown_rows = 0;
+        return false;
+    }
+    return true;
+}
+
+size_t view_update(struct view *v, struct gfx_rect area, const struct tab *t, uint64_t top,
+                   struct gfx_rect *bands, size_t max, bool *all)
 {
     const struct grid *g = &t->grid;
     int32_t cols = g->cols, rows = g->rows;
-    if (max == 0 || gfx_rect_empty(area) || v->cache == NULL)
+    *all = false;
+    if (max == 0 || gfx_rect_empty(area) || v->cache == NULL || !shown_fits(v, cols, rows))
         return 0;
-    /* (Re)make the record of what is shown when the size changed. */
-    if (v->shown == NULL || v->shown_cols != cols || v->shown_rows != rows) {
-        free(v->shown);
-        v->shown = malloc((size_t)cols * (size_t)rows * sizeof *v->shown);
-        v->shown_cols = cols;
-        v->shown_rows = rows;
-        v->shown_valid = false;
-        if (v->shown == NULL) {
-            v->shown_cols = v->shown_rows = 0;
-            return 0;
-        }
-    }
-    struct gfx_rect clip = gfx_rect_intersect(area, gfx_surface_rect(s));
-    size_t count = 0;
     bool everything = !v->shown_valid;
-    if (everything) {
-        gfx_fill_rect(s, clip, 0xFF000000u | v->scheme->background);
-        rects[count++] = clip;
-    }
-    int32_t x0 = area.x + PAD, y0 = area.y + PAD;
+    *all = everything;
+    size_t count = 0;
     struct shown_cell row[GRID_MAX_COLS];
     int32_t run_start = -1;             /* first row of a run of changed rows */
     for (int32_t r = 0; r <= rows; r++) {
@@ -319,27 +321,68 @@ size_t view_draw_text(struct view *v, struct gfx_surface *s, struct gfx_rect are
             row_look(v, t, top + (uint64_t)r, row);
             struct shown_cell *was = v->shown + (size_t)r * (size_t)cols;
             changed = everything || memcmp(was, row, (size_t)cols * sizeof *row) != 0;
-            if (changed) {
-                draw_row(v, s, clip, x0, y0 + r * v->cell_h, row, cols, everything);
+            if (changed)
                 memcpy(was, row, (size_t)cols * sizeof *row);
-            }
         }
-        /* Changed rows next to each other make one rectangle. */
+        /* Changed rows next to each other make one band. */
         if (changed && run_start < 0)
             run_start = r;
         if (!changed && run_start >= 0) {
             if (!everything) {
-                struct gfx_rect band = gfx_rect_intersect(
-                    gfx_rect_make(area.x, y0 + run_start * v->cell_h, area.w,
-                                  (r - run_start) * v->cell_h), clip);
+                struct gfx_rect band = gfx_rect_make(0, PAD + run_start * v->cell_h, area.w,
+                                                     (r - run_start) * v->cell_h);
                 if (count < max)
-                    rects[count++] = band;
+                    bands[count++] = band;
                 else
-                    rects[max - 1] = gfx_rect_union(rects[max - 1], band);
+                    bands[max - 1] = gfx_rect_union(bands[max - 1], band);
             }
             run_start = -1;
         }
     }
     v->shown_valid = true;
     return count;
+}
+
+void view_paint(struct view *v, struct gfx_surface *s, struct gfx_rect area)
+{
+    struct gfx_rect clip = gfx_rect_intersect(gfx_rect_intersect(area, s->clip),
+                                              gfx_surface_rect(s));
+    if (gfx_rect_empty(clip))
+        return;
+    gfx_fill_rect(s, clip, 0xFF000000u | v->scheme->background);
+    if (v->shown == NULL || !v->shown_valid || v->cache == NULL)
+        return;
+    int32_t x0 = area.x + PAD, y0 = area.y + PAD;
+    /* only the rows the clip reaches */
+    int32_t first = (clip.y - y0) / v->cell_h, last = (clip.y + clip.h - 1 - y0) / v->cell_h;
+    if (first < 0)
+        first = 0;
+    if (last >= v->shown_rows)
+        last = v->shown_rows - 1;
+    for (int32_t r = first; r <= last; r++)
+        draw_row(v, s, clip, x0, y0 + r * v->cell_h,
+                 v->shown + (size_t)r * (size_t)v->shown_cols, v->shown_cols, true);
+}
+
+size_t view_draw_text(struct view *v, struct gfx_surface *s, struct gfx_rect area,
+                      const struct tab *t, uint64_t top, struct gfx_rect *rects, size_t max)
+{
+    bool all;
+    size_t n = view_update(v, area, t, top, rects, max, &all);
+    struct gfx_rect saved = s->clip;
+    if (all) {
+        view_paint(v, s, area);
+        if (max > 0)
+            rects[0] = gfx_rect_intersect(area, gfx_surface_rect(s));
+        return max > 0 ? 1 : 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        rects[i].x += area.x;
+        rects[i].y += area.y;
+        rects[i] = gfx_rect_intersect(rects[i], area);
+        s->clip = gfx_rect_intersect(saved, rects[i]);
+        view_paint(v, s, area);
+    }
+    s->clip = saved;
+    return n;
 }

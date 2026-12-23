@@ -9,7 +9,7 @@
 # kernel crashed, hung, or reset before finishing.
 #
 # Two SATA disks are attached, so the storage code is tested on "hardware":
-#   build/test-disk.img     256 MiB, an MBR partition formatted FAT32 BY THE
+#   build/test-disk.img     512 MiB, an MBR partition formatted FAT32 BY THE
 #                           HOST (mkfs.fat) and holding HELLO.TXT. The kernel
 #                           must mount it at /disk, read the file and write
 #                           one; afterwards the host's fsck.fat checks the
@@ -132,10 +132,13 @@ DISK_ARGS=(-device ahci,id=ahci)
 HAVE_HOST_DISK=0
 if [ -n "${MKFS}" ] && command -v mcopy >/dev/null 2>&1; then
     rm -f "${HOST_DISK}" "${HOST_DISK}.part"
-    # 256 MiB: the fixtures (about 27 MiB), the golden pictures the apps
-    # self-tests save in "Kovalen Golden" (63 MiB at TK6, more with each app
-    # moved to kui) and the tests' own work; 64 MiB ran out at TK6.
-    HOST_DISK_MB=256
+    # 512 MiB: the fixtures (about 27 MiB), the golden pictures the apps
+    # self-tests save in "Kovalen Golden" (63 MiB at TK6, about 212 MiB at
+    # TK7 with every app on kui) and the tests' own work; 64 MiB ran out at
+    # TK6, 256 MiB at TK7. Sparse, so the host pays only what is written.
+    # Kondensar's "no space" archive (tests/make-kondensar-archives.py)
+    # must stay bigger than this disk.
+    HOST_DISK_MB=512
     truncate -s "${HOST_DISK_MB}M" "${HOST_DISK}"
     # One partition, type 0x0C (FAT32 LBA), from 1 MiB to the end.
     printf 'label: dos\nstart=%d, type=c\n' "${PART_START}" | \

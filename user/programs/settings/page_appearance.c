@@ -1,6 +1,6 @@
 /*
- * page_appearance.c - Appearance: how windows look, and the desktop's
- * layout.
+ * page_appearance.c - Personalisation (once "Appearance"): how windows
+ * look, and the desktop's layout. Its sub-page is Wallpaper.
  *
  * How windows look (K481): the system-wide choices of the "system"
  * domain (system_prefs.h, res/defaults/system.conf) - the theme (dark,
@@ -22,8 +22,8 @@
  *
  * Writing them is all it takes: the desktop reads its settings again
  * every two seconds (desktop/main.c) and rebuilds itself. The choice is
- * shown as two "radio cards", each with a small drawing of that desktop,
- * as macOS shows Light and Dark.
+ * shown as two cards, each with a small drawing of that desktop (a kui
+ * custom element; pressing it chooses) and a radio button.
  */
 #include "settingsapp.h"
 #include "kui/theme.h"
@@ -51,10 +51,6 @@ static bool icons_only(void)
 static bool pinned_shown(void)
 {
     return settings_get_bool(app.desktop, "launcher", "show_pinned", true);
-}
-
-static void enter(void)
-{
 }
 
 /* A tiny desktop: wallpaper, a window, and the panel or the taskbar. */
@@ -106,255 +102,202 @@ static void draw_preview(struct gfx_surface *s, struct gfx_rect r, bool top_pane
     gfx_draw_round_rect(s, r, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x20));
 }
 
-static void radio_card(struct gfx_surface *s, struct gfx_rect r, int value, bool selected,
-                       const char *title, const char *text)
+/* The preview's painter: `user` is 1 for Pantheon (the panel on top). */
+static void paint_preview(void *user, struct gfx_surface *s, struct gfx_rect r,
+                          const struct kui_theme *theme, uint32_t scale)
 {
-    bool hover = control_hovered(ID_STYLE, value);
-    gfx_fill_round_rect(s, r, 10, hover && !selected ? gfx_rgb(0x38, 0x38, 0x38) : COLOR_CARD);
-    gfx_draw_round_rect(s, r, 10, selected ? 2 : 1,
-                        selected ? COLOR_ACCENT
-                                 : hover ? gfx_rgba(0x90, 0x90, 0x90, 0xA0) : COLOR_CARD_BORDER);
-    int32_t pw = r.w - 28;
-    int32_t ph = pw * 10 / 16;
-    struct gfx_rect preview = gfx_rect_make(r.x + 14, r.y + 14, pw, ph);
-    draw_preview(s, preview, value == 0);
-    if (selected)
-        draw_check_badge(s, (float)(preview.x + preview.w - 12), (float)(preview.y + preview.h - 12),
-                         9.0f);
-    int32_t y = preview.y + preview.h + 10;
-    gfx_draw_text_fit(s, fonts.bold, r.x + 16, y, title, r.w - 32, COLOR_TEXT);
-    gfx_draw_text_wrapped(s, fonts.small,
-                          gfx_rect_make(r.x + 16, y + fonts.bold->line_height + 2, r.w - 32, 34),
-                          text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    if (control_focused(ID_STYLE, value) && controls.focus_visible)
-        draw_focus_ring(s, r, 10);
-    control_add(r, ID_STYLE, value, CONTROL_CHOICE, true);
+    (void)theme;
+    (void)scale;
+    draw_preview(s, r, user != NULL);
 }
 
-/* "07:00 - 19:00" and the like: a light or dark span's first hour. */
-static void hour_row(struct gfx_surface *s, struct gfx_rect row, int id, const char *label,
-                     const char *detail, unsigned hour, bool enabled)
-{
-    draw_row(s, gfx_rect_make(row.x, row.y, row.w - 200, row.h), label, detail, NULL);
-    int32_t bw = 34, right = row.x + row.w - 14, cy = row.y + row.h / 2;
-    ui_button(s, gfx_rect_make(right - bw, cy - 15, bw, 30), id, 1, "+", BUTTON_NORMAL, enabled);
-    char text[8];
-    snprintf(text, sizeof text, "%02u:00", hour);
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(right - bw - 70, row.y, 70, row.h), text,
-                     GFX_ALIGN_CENTER, enabled ? COLOR_TEXT : COLOR_DISABLED);
-    ui_button(s, gfx_rect_make(right - 2 * bw - 70, cy - 15, bw, 30), id, -1, "-",
-              BUTTON_NORMAL, enabled);
-}
+static const struct kui_painter preview_pantheon = { .paint = paint_preview, .user = (void *)1 };
+static const struct kui_painter preview_classic = { .paint = paint_preview, .user = NULL };
 
-/* The accents: a row of coloured circles, the chosen one ringed and
- * checked. */
-static int32_t accent_row(struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                          unsigned chosen)
+/* A layout to choose: its picture (pressing it chooses too), a radio
+ * button with its name, and a line about it. */
+static void layout_card(kui_ui *ui, int value, bool selected, const char *title,
+                        const char *text)
 {
-    const int32_t d = 28, gap = 12;
-    for (unsigned i = 0; i < SYSTEM_ACCENT_COUNT; i++) {
-        struct gfx_rect r = gfx_rect_make(x + (int32_t)i * (d + gap), y, d, d);
-        if (r.x + r.w > x + w)
-            break;
-        float cx = (float)r.x + d / 2.0f, cy = (float)r.y + d / 2.0f;
-        bool hover = control_hovered(ID_ACCENT, (int)i);
-        gfx_fill_circle(s, cx, cy, d / 2.0f - (hover ? 0.0f : 1.0f), kui_accent_swatch(i));
-        if (i == chosen) {
-            gfx_draw_circle(s, cx, cy, d / 2.0f + 3.0f, 2.0f, COLOR_TEXT);
-            draw_check_badge(s, cx, cy, 7.0f);
-        }
-        if (control_focused(ID_ACCENT, (int)i) && controls.focus_visible)
-            draw_focus_ring(s, gfx_rect_inset(r, -5), d / 2 + 5);
-        control_add(r, ID_ACCENT, (int)i, CONTROL_CHOICE, true);
+    kui_column(ui, KUI_KEY_N("layout", (uint64_t)value), .width = KUI_GROW, .max_width = 300,
+               .gap = 8, .pad = KUI_EDGES(12), .radius = 10,
+               .background = KUI_TOKEN(KUI_C_CARD),
+               .border = KUI_TOKEN(selected ? KUI_C_ACCENT : KUI_C_CARD_BORDER)) {
+        kui_custom(ui, .painter = value == 0 ? &preview_pantheon : &preview_classic,
+                   .width = KUI_GROW, .height = KUI_FIXED(150), .msg = PMC(ID_STYLE, value),
+                   .name = title);
+        kui_radio(ui, title, .checked = selected, .msg = PMC(ID_STYLE, value));
+        kui_text(ui, text, .flags = KUI_WRAP, .width = KUI_GROW,
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2));
     }
-    return y + d;
 }
 
-static int32_t draw_windows(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
+/* "07:00": a light or dark span's first hour, typed or stepped. */
+static void hour_row(kui_ui *ui, int id, const char *label, const char *detail, unsigned hour,
+                     bool enabled)
+{
+    part_row_open(ui, label, detail);
+    kui_time_picker(ui, .key = kui_key("ctl"), .name = label, .value = (int32_t)hour * 60,
+                    .min = 0, .max = 23 * 60, .step = 60, .msg = PM(id),
+                    .flags = enabled ? 0 : KUI_DISABLED);
+    part_close(ui);
+}
+
+static void view_windows(kui_ui *ui)
 {
     struct system_prefs p;
     app_system_prefs(&p);
     bool automatic = p.theme == SYSTEM_THEME_AUTO;
 
-    y = draw_heading(s, x, y, w, "Colours");
+    part_heading(ui, "Colours");
     /* The hours are always shown (search finds them), and take changes
      * only with Automatic, the one theme that reads them. */
-    struct gfx_rect card = gfx_rect_make(x, y, w, 3 * ROW_H + 8);
-    draw_card(s, card);
+    part_card_open(ui, "colours");
     static const char *const themes[] = { "Dark", "Light", "Automatic" };
-    struct gfx_rect row = gfx_rect_make(x, y + 4, w, ROW_H);
-    draw_row(s, gfx_rect_make(row.x, row.y, w - 290, row.h), "Theme",
-             automatic ? "Light by day, dark in the evening" : "Dark or light windows", NULL);
-    ui_segmented(s, x + w - 14, row.y + row.h / 2, ID_THEME, themes, 3, p.theme, true);
-    row.y += ROW_H;
-    draw_separator(s, x + 16, row.y, w - 32);
-    hour_row(s, row, ID_LIGHT_FROM, "Light from", automatic ? NULL : "With Automatic",
+    part_choices(ui, "Theme",
+                 automatic ? "Light by day, dark in the evening" : "Dark or light windows",
+                 ID_THEME, themes, 3, p.theme, true);
+    part_line(ui);
+    hour_row(ui, ID_LIGHT_FROM, "Light from", automatic ? NULL : "With Automatic",
              p.light_from, automatic);
-    row.y += ROW_H;
-    draw_separator(s, x + 16, row.y, w - 32);
-    hour_row(s, row, ID_DARK_FROM, "Dark from",
+    part_line(ui);
+    hour_row(ui, ID_DARK_FROM, "Dark from",
              !automatic ? "With Automatic"
              : p.light_from == p.dark_from ? "The same hour: always dark" : NULL,
              p.dark_from, automatic);
-    y += card.h + 12;
+    part_close(ui);
 
-    y = draw_heading(s, x, y, w, "Accent colour");
-    card = gfx_rect_make(x, y, w, 28 + 32);
-    draw_card(s, card);
-    accent_row(s, x + 20, y + 16, w - 160, p.accent);
-    /* the chosen one by name (a colour alone says nothing to some) */
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(x + w - 130, y, 116, card.h),
-                     accent_titles[p.accent < SYSTEM_ACCENT_COUNT ? p.accent : 0],
-                     GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    anchor_add("Accent colour", card);
-    y += card.h + 12;
+    part_heading(ui, "Accent colour");
+    part_card_open(ui, "accent");
+    part_row_open(ui, "Accent", accent_titles[p.accent < SYSTEM_ACCENT_COUNT ? p.accent : 0]);
+    uint32_t swatches[SYSTEM_ACCENT_COUNT];
+    for (unsigned i = 0; i < SYSTEM_ACCENT_COUNT; i++)
+        swatches[i] = kui_accent_swatch(i);
+    kui_colours(ui, kui_key("ctl"), swatches, SYSTEM_ACCENT_COUNT,
+                p.accent < SYSTEM_ACCENT_COUNT ? (int32_t)p.accent : 0, PM(ID_ACCENT), 0);
+    part_close(ui);
+    part_close(ui);
 
-    y = draw_heading(s, x, y, w, "Size");
-    card = gfx_rect_make(x, y, w, ROW_H + 8);
-    draw_card(s, card);
+    part_heading(ui, "Size");
+    part_card_open(ui, "size");
     static const char *const scales[SYSTEM_SCALE_CHOICE_COUNT] = {
         "100%", "125%", "150%", "175%", "200%" };
     int chosen = 0;
     for (int i = 0; i < SYSTEM_SCALE_CHOICE_COUNT; i++)
         if (system_scale_choices[i] == p.scale)
             chosen = i;
-    row = gfx_rect_make(x, y + 4, w, ROW_H);
-    draw_row(s, gfx_rect_make(row.x, row.y, w - 320, row.h), "Window size",
-             "Controls, text and spacing together", NULL);
-    ui_segmented(s, x + w - 14, row.y + row.h / 2, ID_SCALE, scales, SYSTEM_SCALE_CHOICE_COUNT,
-                 chosen, true);
-    y += card.h + 12;
-    return draw_note(s, x, y, w,
-                     "Windows made with Kovalen UI change at once. The desktop's panel and the "
-                     "apps not yet moved to it keep their dark look for now.") + 12;
+    part_choices(ui, "Window size", "Controls, text and spacing together", ID_SCALE, scales,
+                 SYSTEM_SCALE_CHOICE_COUNT, chosen, true);
+    part_close(ui);
+    part_note(ui, "Every window changes at once; the desktop within two seconds.");
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static void view(kui_ui *ui)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
     bool is_pantheon = pantheon();
 
-    y = draw_windows(s, x, y, w);
+    view_windows(ui);
 
-    y = draw_heading(s, x, y, w, "Desktop layout");
-    int32_t gap = 16;
-    int32_t card_w = (w - gap) / 2;
-    if (card_w > 300)
-        card_w = 300;
-    int32_t card_h = (card_w - 28) * 10 / 16 + 14 + 10 + 13 + 2 + 34 + 10;
-    radio_card(s, gfx_rect_make(x, y, card_w, card_h), 0, is_pantheon, "Pantheon",
-               "A thin panel along the top: Applications, the open apps, the clock");
-    radio_card(s, gfx_rect_make(x + card_w + gap, y, card_w, card_h), 1, !is_pantheon,
-               "Classic", "A taskbar along the bottom with a Start menu, as in Windows 7");
-    anchor_add("Desktop layout", gfx_rect_make(x, y, 2 * card_w + gap, card_h));
-    y += card_h + 24;
+    part_heading(ui, "Desktop layout");
+    kui_row(ui, KUI_KEY("layouts"), .width = KUI_GROW, .gap = 16) {
+        layout_card(ui, 0, is_pantheon, "Pantheon",
+                    "A thin panel along the top: Applications, the open apps, the clock");
+        layout_card(ui, 1, !is_pantheon, "Classic",
+                    "A taskbar along the bottom with a Start menu, as in Windows 7");
+    }
 
-    y = draw_heading(s, x, y, w, "Panel");
-    struct gfx_rect card = gfx_rect_make(x, y, w, ROW_H + 8);
-    draw_card(s, card);
+    part_heading(ui, "Panel");
+    part_card_open(ui, "panel");
     static const char *const labels[] = { "Icons and titles", "Icons only" };
-    struct gfx_rect row = gfx_rect_make(x, y + 4, w, ROW_H);
-    draw_row(s, gfx_rect_make(row.x, row.y, w - 260, row.h), "Open apps",
-             is_pantheon ? "How the panel lists the apps that are open"
-                         : "Only in the Pantheon layout",
-             NULL);
-    ui_segmented(s, x + w - 14, row.y + row.h / 2, ID_WINDOW_LIST, labels, 2,
-                 icons_only() ? 1 : 0, is_pantheon);
-    y += card.h + 12;
+    part_choices(ui, "Open apps",
+                 is_pantheon ? "How the panel lists the apps that are open"
+                             : "Only in the Pantheon layout",
+                 ID_WINDOW_LIST, labels, 2, icons_only() ? 1 : 0, is_pantheon);
+    part_close(ui);
 
-    y = draw_heading(s, x, y, w, "Applications launcher");
-    card = gfx_rect_make(x, y, w, ROW_H + 8);
-    draw_card(s, card);
-    row = gfx_rect_make(x, y + 4, w, ROW_H);
-    draw_row(s, gfx_rect_make(row.x, row.y, w - 80, row.h), "Pinned apps beside the apps",
-             is_pantheon ? "A list of the apps you pinned, at the launcher's right"
-                         : "Only in the Pantheon layout",
-             NULL);
-    ui_switch(s, x + w - 14, row.y + row.h / 2, ID_PINNED, pinned_shown(), is_pantheon);
-    anchor_add("Applications launcher", card);
-    y += card.h + 12;
-    y = draw_note(s, x, y, w,
-                  "The desktop shows a change within two seconds. You can also right-click "
+    part_heading(ui, "Applications launcher");
+    part_card_open(ui, "launcher");
+    part_switch(ui, "Pinned apps beside the apps",
+                is_pantheon ? "A list of the apps you pinned, at the launcher's right"
+                            : "Only in the Pantheon layout",
+                ID_PINNED, pinned_shown(), is_pantheon);
+    part_close(ui);
+    part_note(ui, "The desktop shows a change within two seconds. You can also right-click "
                   "the panel or the taskbar to switch the layout.");
-    return y - area.y;
 }
 
-/* An hour one step on (+1 / -1), round the clock. */
-static uint8_t hour_step(uint8_t hour, int value)
-{
-    return (uint8_t)((hour + (value < 0 ? 23 : 1)) % 24);
-}
-
-static void activate_windows(int id, int value)
+static void update_windows(int id, int choice, const struct kui_msg *m)
 {
     struct system_prefs p;
     app_system_prefs(&p);
     struct system_prefs was = p;
+    int64_t v = m->value;
     switch (id) {
     case ID_THEME:
-        if (value >= SYSTEM_THEME_DARK && value <= SYSTEM_THEME_AUTO)
-            p.theme = (uint8_t)value;
+        if (choice >= SYSTEM_THEME_DARK && choice <= SYSTEM_THEME_AUTO)
+            p.theme = (uint8_t)choice;
         break;
     case ID_LIGHT_FROM:
-        if (p.theme == SYSTEM_THEME_AUTO)   /* only Automatic reads the hours */
-            p.light_from = hour_step(p.light_from, value);
+        if (p.theme == SYSTEM_THEME_AUTO && v >= 0 && v < 24 * 60)  /* only Automatic reads it */
+            p.light_from = (uint8_t)(v / 60);
         break;
     case ID_DARK_FROM:
-        if (p.theme == SYSTEM_THEME_AUTO)
-            p.dark_from = hour_step(p.dark_from, value);
+        if (p.theme == SYSTEM_THEME_AUTO && v >= 0 && v < 24 * 60)
+            p.dark_from = (uint8_t)(v / 60);
         break;
     case ID_ACCENT:
-        if (value >= 0 && value < (int)SYSTEM_ACCENT_COUNT)
-            p.accent = (uint8_t)value;
+        if (v >= 0 && v < (int)SYSTEM_ACCENT_COUNT)
+            p.accent = (uint8_t)v;
         break;
     case ID_SCALE:
-        if (value >= 0 && value < SYSTEM_SCALE_CHOICE_COUNT)
-            p.scale = (uint16_t)system_scale_choices[value];
+        if (choice >= 0 && choice < SYSTEM_SCALE_CHOICE_COUNT)
+            p.scale = (uint16_t)system_scale_choices[choice];
         break;
     default:
         return;
     }
     if (memcmp(&p, &was, sizeof p) != 0)
         app_save_system(&p);
-    app_redraw();
 }
 
-static void activate(int id, int value)
+static void update(int id, int choice, const struct kui_msg *m)
 {
     if (id >= ID_THEME) {
-        activate_windows(id, value);
+        update_windows(id, choice, m);
         return;
     }
     if (id == ID_STYLE) {
-        if ((value == 0) == pantheon())
+        if ((choice == 0) == pantheon())
             return;
-        settings_set_string(app.desktop, "layout", "style", value == 0 ? "pantheon" : "classic");
+        settings_set_string(app.desktop, "layout", "style", choice == 0 ? "pantheon" : "classic");
         app_save_desktop();
     } else if (id == ID_WINDOW_LIST && pantheon()) {
-        if ((value == 1) == icons_only())
+        if ((choice == 1) == icons_only())
             return;
-        settings_set_string(app.desktop, "layout", "window_list", value == 1 ? "icons" : "titles");
+        settings_set_string(app.desktop, "layout", "window_list",
+                            choice == 1 ? "icons" : "titles");
         app_save_desktop();
     } else if (id == ID_PINNED && pantheon()) {
-        settings_set_bool(app.desktop, "launcher", "show_pinned", !pinned_shown());
+        if ((m->value != 0) == pinned_shown())
+            return;
+        settings_set_bool(app.desktop, "launcher", "show_pinned", m->value != 0);
         app_save_desktop();
     }
-    app_redraw();
 }
 
 const struct page page_appearance = {
-    .name = "Appearance",
-    .key = "appearance",
-    .keywords = "Colours|Theme|Dark=Theme|Light=Theme|Automatic=Theme|Night=Theme|"
-                "Light from|Dark from|Accent colour|Colour=Accent colour|Color=Accent colour|"
-                "Size|Window size|Scale=Window size|Zoom=Window size|Bigger=Window size|"
-                "Desktop layout|Pantheon=Desktop layout|Classic=Desktop layout|"
-                "Taskbar=Desktop layout|Start menu=Desktop layout|Look=Desktop layout|"
-                "Panel|Open apps|Icons only=Open apps|Icons and titles=Open apps|"
-                "Window list=Open apps|Applications launcher|Pinned apps=Applications launcher|"
-                "Start menu pins=Applications launcher",
+    .name = "Personalisation",
+    .key = "personalisation",
+    .aliases = "appearance|personalization",
+    .keywords = "Appearance=Colours|Colours|Theme|Dark=Theme|Light=Theme|Automatic=Theme|"
+                "Night=Theme|Light from|Dark from|Accent colour|Colour=Accent colour|"
+                "Color=Accent colour|Size|Window size|Scale=Window size|Zoom=Window size|"
+                "Bigger=Window size|Desktop layout|Pantheon=Desktop layout|"
+                "Classic=Desktop layout|Taskbar=Desktop layout|Start menu=Desktop layout|"
+                "Look=Desktop layout|Panel|Open apps|Icons only=Open apps|"
+                "Icons and titles=Open apps|Window list=Open apps|Applications launcher|"
+                "Pinned apps=Applications launcher|Start menu pins=Applications launcher",
     .icon = ICON_APPEARANCE,
-    .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
 };

@@ -26,6 +26,7 @@ static const char *const key_names[] = {
     [KUI_KEY_F1] = "F1", [KUI_KEY_F2] = "F2", [KUI_KEY_F3] = "F3", [KUI_KEY_F4] = "F4",
     [KUI_KEY_F5] = "F5", [KUI_KEY_F6] = "F6", [KUI_KEY_F7] = "F7", [KUI_KEY_F8] = "F8",
     [KUI_KEY_F9] = "F9", [KUI_KEY_F10] = "F10", [KUI_KEY_F11] = "F11", [KUI_KEY_F12] = "F12",
+    [KUI_KEY_INSERT] = "Insert",                     /* 1.1 */
 };
 #define NAMED (sizeof key_names / sizeof key_names[0])
 #define MODS  (KUI_MOD_SHIFT | KUI_MOD_CTRL | KUI_MOD_ALT)

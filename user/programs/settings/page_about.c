@@ -1,5 +1,7 @@
 /*
- * page_about.c - About: what this computer and this Kovalen are.
+ * page_about.c - About and its two sub-pages, Software and Hardware:
+ * what this Kovalen and this computer are. One set of facts, read here,
+ * three views of it (so Copy Details always has all of it).
  *
  * Where each fact comes from:
  *   kernel name,      the shell's `info` command, run once in the hidden
@@ -29,16 +31,15 @@
  *                     version and licence; Open shows its licence text in
  *                     Notepad
  *
- * All the values are put into words by compose() into one table; the
- * page is redrawn once a second only if a word changed (the uptime does,
- * a minute at a time after the first one). "Copy Details" puts the same
- * table on the clipboard as text ("Processor: ..."), for a bug report or
- * a forum question.
+ * All the values are put into words by compose() into one table, again
+ * once a second (kui repaints only the words that changed). "Copy
+ * Details" puts the whole table, this start included, on the clipboard as
+ * text ("Processor: ..."), for a bug report or a forum question.
  */
 #include "settingsapp.h"
 #include "clipboard.h"
 
-enum { ID_COPY = 1, ID_LICENCE };
+enum { ID_COPY = 1, ID_LICENCE, ID_OPEN };
 
 /* The details table: labels fixed, values composed. */
 enum {
@@ -231,7 +232,6 @@ static void info_done(bool finished, const char *answer)
         info_state = INFO_FAILED;
     }
     compose();
-    app_redraw();
 }
 
 static uint64_t work(uint64_t now)
@@ -249,11 +249,9 @@ static uint64_t work(uint64_t now)
     if (err < 0) {
         info_state = INFO_FAILED;
         compose();
-        app_redraw();
         return UINT64_MAX;
     }
     info_state = INFO_ASKING;
-    app_redraw();
     return UINT64_MAX;
 }
 
@@ -390,28 +388,30 @@ static bool tick(void)
     return compose();
 }
 
-/* ---- drawing ---- */
+/* ---- the views ---- */
 
-#define LICENCE_ROW_H 52                /* a name, and its version and licence */
-
-/* The Kovalen mark: the boot screen's blue, as a rounded tile with the
- * name's first letter. */
-static void draw_logo(struct gfx_surface *s, int32_t x, int32_t y, int32_t size)
+/* The Kovalen mark: the boot screen's blue, as a rounded tile with a "K"
+ * and a cursor block (a painter, drawn at the element's size). */
+static void paint_logo(void *user, struct gfx_surface *s, struct gfx_rect r,
+                       const struct kui_theme *theme, uint32_t scale)
 {
-    struct gfx_rect r = gfx_rect_make(x, y, size, size);
-    gfx_draw_shadow(s, r, size / 4, 12, gfx_rgba(0, 0, 0, 0x70));
+    (void)user;
+    (void)theme;
+    (void)scale;
+    int32_t size = r.w < r.h ? r.w : r.h;
+    int32_t x = r.x + (r.w - size) / 2, y = r.y + (r.h - size) / 2;
+    struct gfx_rect tile = gfx_rect_make(x, y, size, size);
     /* A rounded tile with a top-to-bottom gradient: the tile is drawn in
      * 2-pixel bands, each clipped to its band in its own colour, so the
      * corners stay smooth (gfx_fill_gradient only fills rectangles). */
     struct gfx_rect saved = s->clip;
     for (int32_t band = 0; band < size; band += 2) {
         gfx_set_clip(s, gfx_rect_intersect(saved, gfx_rect_make(x, y + band, size, 2)));
-        gfx_fill_round_rect(s, r, size / 4, gfx_mix(gfx_rgb(0x7A, 0xB2, 0xFF),
-                                                    gfx_rgb(0x1F, 0x5F, 0xB0),
-                                                    (uint32_t)(band * 255 / size)));
+        gfx_fill_round_rect(s, tile, size / 4, gfx_mix(gfx_rgb(0x7A, 0xB2, 0xFF),
+                                                       gfx_rgb(0x1F, 0x5F, 0xB0),
+                                                       (uint32_t)(band * 255 / size)));
     }
     s->clip = saved;
-    /* A "K" and a cursor block after it, drawn as strokes. */
     float u = (float)size / 16.0f;
     float lx = (float)x + 4.5f * u, ty = (float)y + 3.5f * u, by = (float)y + 12.0f * u;
     float my = (ty + by) / 2.0f;
@@ -420,112 +420,148 @@ static void draw_logo(struct gfx_surface *s, int32_t x, int32_t y, int32_t size)
                          gfx_rgb(0xFF, 0xFF, 0xFF));
     gfx_draw_line_smooth(s, lx + 0.4f * u, my, lx + 4.2f * u, by, 1.8f * u,
                          gfx_rgb(0xFF, 0xFF, 0xFF));
-    gfx_fill_round_rect(s, gfx_rect_make((int32_t)((float)x + 10.0f * u), (int32_t)(by - 1.3f * u),
-                                         (int32_t)(2.6f * u), (int32_t)(2.2f * u)),
+    gfx_fill_round_rect(s, gfx_rect_make((int32_t)((float)x + 10.0f * u),
+                                         (int32_t)(by - 1.3f * u), (int32_t)(2.6f * u),
+                                         (int32_t)(2.2f * u)),
                         2, gfx_rgba(0xFF, 0xFF, 0xFF, 0xD0));
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static const struct kui_painter logo_painter = { .paint = paint_logo, .version = 1 };
+
+static bool asking(void)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
-
-    /* The name, big, and Copy Details at its right. */
-    struct gfx_rect hero = gfx_rect_make(x, y, w, 124);
-    draw_card(s, hero);
-    draw_logo(s, x + 26, y + 26, 72);
-    int32_t bw = button_width("Copy Details");
-    bool room = w >= 460;               /* else the button goes under the card */
-    int32_t text_w = w - 140 - (room ? bw + CARD_PAD : 0);
-    gfx_draw_text(s, fonts.large, x + 120, y + 26, OS_NAME, COLOR_TEXT);
-    char version_line[80];
-    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
-        snprintf(version_line, sizeof version_line, "Kernel %s \xC2\xB7 x86-64", kernel_version);
-    else
-        strlcpy(version_line, "x86-64", sizeof version_line);
-    gfx_draw_text(s, fonts.normal, x + 122, y + 26 + fonts.large->line_height + 2,
-                  version_line, COLOR_TEXT_2);
-    gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(x + 122, y + 84, text_w, 34),
-                          "A small operating system written to learn how they work, every "
-                          "part of it.", GFX_ALIGN_LEFT, COLOR_TEXT_3);
-    struct gfx_rect copy = room ? gfx_rect_make(x + w - CARD_PAD - bw, y + 26, bw, LOOK_BUTTON_H)
-                                : gfx_rect_make(x, y + hero.h + GAP_AFTER_CARD, bw,
-                                                LOOK_BUTTON_H);
-    ui_button(s, copy, ID_COPY, 0, "Copy Details", BUTTON_NORMAL, true);
-    anchor_add("Copy Details", copy);
-    y += hero.h + (room ? 0 : GAP_AFTER_CARD + LOOK_BUTTON_H) + GAP_SECTION;
-
-    /* The details: a table, with spinners where `info` hasn't answered. */
-    y = draw_heading(s, x, y, w, "This computer");
-    const char *texts[ROW_COUNT];
-    for (int i = 0; i < ROW_COUNT; i++)
-        texts[i] = values[i];
-    int32_t top = y;
-    y = draw_table(s, x, y, w, labels, texts, ROW_COUNT);
-    if (info_state == INFO_ASKING || info_state == INFO_NOT_ASKED) {
-        static const int waiting[] = { ROW_VERSION, ROW_KERNEL, ROW_MACHINE };
-        for (size_t i = 0; i < sizeof waiting / sizeof waiting[0]; i++)
-            draw_spinner(s, (float)(x + w - CARD_PAD - 9),
-                         (float)(top + waiting[i] * ROW_H + ROW_H / 2), 7.0f);
-        app_animate();
-    }
-    y = draw_note(s, x, y, w,
-                  "Memory is what Kovalen manages - a little less than the virtual machine "
-                  "has, as the firmware and the kernel keep some. The Task Manager shows "
-                  "what each program uses; in the Terminal, 'info', 'mem' and 'cpus' tell "
-                  "more. Storage shows the disks' space.") + GAP_SECTION;
-
-    /* How this start was checked. */
-    y = draw_heading(s, x, y, w, "This start");
-    anchor_add("Secure Boot", gfx_rect_make(x, y, w, ROW_H));
-    const char *boot_labels[] = { "Secure Boot", "Boot files", "Boot policy", "Boot options" };
-    const char *boot_values[] = { boot_secure, boot_files, boot_policy, boot_options };
-    y = draw_table(s, x, y, w, boot_labels, boot_values, 4);
-    y = draw_note(s, x, y, w, "Boot options are the boot menu entry's (safe mode, writing "
-                  "to USB disks...). Docs: docs/SECURE_BOOT.md.") + GAP_SECTION;
-
-    /* Other people's work on the stick, and the licence of each. */
-    y = draw_heading(s, x, y, w, "Third-party licences");
-    if (licence_count == 0) {
-        struct gfx_rect card = gfx_rect_make(x, y, w, LICENCE_ROW_H);
-        draw_card(s, card);
-        draw_row(s, card, "The list of licences could not be read", LICENCE_INDEX_PATH,
-                 error_name(licence_error));
-        y += card.h + GAP_AFTER_CARD;
-    } else {
-        struct gfx_rect card = gfx_rect_make(x, y, w, licence_count * LICENCE_ROW_H);
-        draw_card(s, card);
-        int32_t bw = button_width("Open");
-        for (int i = 0; i < licence_count; i++) {
-            const struct licence_entry *e = &licences[i];
-            int32_t ry = y + i * LICENCE_ROW_H;
-            if (i > 0)
-                draw_separator(s, x + 14, ry, w - 28);
-            char detail[sizeof e->version + sizeof e->licence + 8];
-            if (e->version[0] != '\0')
-                snprintf(detail, sizeof detail, "%s \xC2\xB7 %s", e->version, e->licence);
-            else
-                strlcpy(detail, e->licence, sizeof detail);
-            draw_row(s, gfx_rect_make(x, ry, w - bw - 24, LICENCE_ROW_H), e->name, detail, NULL);
-            ui_button(s, gfx_rect_make(x + w - bw - 14, ry + (LICENCE_ROW_H - 30) / 2, bw, 30),
-                      ID_LICENCE, i, "Open", BUTTON_NORMAL, true);
-        }
-        y += card.h + GAP_AFTER_CARD;
-    }
-    y = draw_note(s, x, y, w, "Kovalen is under the MIT licence; these parts of it are other "
-                  "people's work, under their own. Open shows a licence's text in Notepad. "
-                  "All of them are in /res/licenses, where INDEX.txt also says what each "
-                  "part is used for and where its source comes from.");
-    return y - area.y;
+    return info_state == INFO_ASKING || info_state == INFO_NOT_ASKED;
 }
 
-/* "Label: value" lines, for the clipboard. */
+/* Rows of the table by their numbers; a spinner where `info` hasn't
+ * answered yet. */
+static void rows(kui_ui *ui, const char *key, const int *which, int count)
+{
+    part_card_open(ui, key);
+    for (int i = 0; i < count; i++) {
+        int r = which[i];
+        if (i > 0)
+            part_line(ui);
+        bool waiting = asking() && (r == ROW_VERSION || r == ROW_KERNEL || r == ROW_MACHINE);
+        if (waiting) {
+            part_row_open(ui, labels[r], NULL);
+            kui_spinner(ui, .key = kui_key("ctl"), .name = "Asking");
+            part_close(ui);
+        } else {
+            part_value(ui, labels[r], NULL, values[r]);
+        }
+    }
+    part_close(ui);
+}
+
+static void view_about(kui_ui *ui)
+{
+    char version_line[80];
+    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
+        snprintf(version_line, sizeof version_line, "Kernel %s, x86-64", kernel_version);
+    else
+        strlcpy(version_line, "x86-64", sizeof version_line);
+    kui_row(ui, .key = part_anchor_key("Copy Details"), .width = KUI_GROW, .gap = 20,
+            .align_y = KUI_CENTER, .background = KUI_TOKEN(KUI_C_CARD),
+            .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8,
+            .pad = { .left = 24, .right = 16, .top = 20, .bottom = 20 }, .name = OS_NAME) {
+        kui_custom(ui, .painter = &logo_painter, .width = KUI_FIXED(72),
+                   .height = KUI_FIXED(72), .name = "Kovalen");
+        kui_column(ui, .width = KUI_GROW, .gap = 4) {
+            kui_text(ui, OS_NAME, .font = KUI_FONT(KUI_F_DISPLAY));
+            kui_text(ui, version_line, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_text(ui, "An operating system for people and AI, written from the kernel up.",
+                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3),
+                     .flags = KUI_WRAP, .width = KUI_GROW);
+        }
+        kui_button(ui, "Copy Details", .key = kui_key("copy"), .msg = PM(ID_COPY),
+                   .name = "Copy the details to the clipboard");
+    }
+    part_heading(ui, "At a glance");
+    static const int glance[] = { ROW_PROCESSOR, ROW_MEMORY, ROW_SCREEN, ROW_UPTIME };
+    rows(ui, "glance", glance, 4);
+    part_card_open(ui, "more");
+    part_action(ui, "Software", "The kernel, how this start was checked, the licences",
+                "Open", ID_OPEN, 0, PART_NORMAL, true);
+    part_line(ui);
+    part_action(ui, "Hardware", "The processor, memory, screen, disks, network and sound",
+                "Open", ID_OPEN, 1, PART_NORMAL, true);
+    part_close(ui);
+    part_note(ui, "Copy Details puts every fact on these pages on the clipboard as text, for "
+                  "a bug report or a question.");
+}
+
+static void view_software(kui_ui *ui)
+{
+    part_heading(ui, "Kovalen");
+    static const int which[] = { ROW_VERSION, ROW_KERNEL, ROW_UPTIME, ROW_PROGRAMS, ROW_LOG };
+    rows(ui, "kernel", which, 5);
+    part_note(ui, "The kernel's name is an element and the number of changes it has had. In "
+                  "the Terminal, 'info' and 'log problems' tell more.");
+
+    /* How this start was checked. */
+    part_heading(ui, "This start");
+    const char *const boot_labels[] = { "Secure Boot", "Boot files", "Boot policy",
+                                        "Boot options" };
+    const char *const boot_values[] = { boot_secure, boot_files, boot_policy, boot_options };
+    part_table(ui, "boot", boot_labels, boot_values, 4);
+    part_note(ui, "Boot options are the boot menu entry's (safe mode, writing to USB "
+                  "disks...). Docs: docs/SECURE_BOOT.md.");
+
+    /* Other people's work on the stick, and the licence of each. */
+    part_heading(ui, "Third-party licences");
+    part_card_open(ui, "licences");
+    if (licence_count == 0)
+        part_value(ui, "The list of licences could not be read", LICENCE_INDEX_PATH,
+                   error_name(licence_error));
+    for (int i = 0; i < licence_count; i++) {
+        const struct licence_entry *e = &licences[i];
+        if (i > 0)
+            part_line(ui);
+        char detail[sizeof e->version + sizeof e->licence + 8];
+        if (e->version[0] != '\0')
+            snprintf(detail, sizeof detail, "%s, %s", e->version, e->licence);
+        else
+            strlcpy(detail, e->licence, sizeof detail);
+        part_action(ui, e->name, detail, "Open", ID_LICENCE, i, PART_NORMAL, true);
+    }
+    part_close(ui);
+    part_note(ui, "Kovalen is under the MIT licence; these parts of it are other people's "
+                  "work, under their own. Open shows a licence's text in Notepad. All of them "
+                  "are in /res/licenses, where INDEX.txt also says what each part is used "
+                  "for and where its source comes from.");
+}
+
+static void view_hardware(kui_ui *ui)
+{
+    part_heading(ui, "This computer");
+    static const int which[] = { ROW_MACHINE, ROW_PROCESSOR, ROW_CORES, ROW_MEMORY,
+                                 ROW_SCREEN, ROW_DISKS, ROW_NETWORK, ROW_SOUND };
+    rows(ui, "hardware", which, 8);
+    part_note(ui, "Memory is what Kovalen manages: a little less than the computer has, as "
+                  "the firmware and the kernel keep some. The Task Manager shows what each "
+                  "program uses; System Monitor has every device; in the Terminal, 'mem' and "
+                  "'cpus' tell more. Storage shows the disks' space.");
+}
+
+/* "Label: value" lines, for the clipboard: everything, boot included. */
 static void copy_details(void)
 {
-    char text[ROW_COUNT * (VALUE_MAX + 24) + 16];
+    char text[(ROW_COUNT + 4) * (VALUE_MAX + 24) + HWINFO_BOOT_OPTIONS_MAX + 16];
     size_t used = 0;
     for (int i = 0; i < ROW_COUNT && used < sizeof text; i++) {
         int n = snprintf(text + used, sizeof text - used, "%s: %s\n", labels[i],
                          values[i][0] ? values[i] : "(not known yet)");
+        if (n < 0)
+            break;
+        used += (size_t)n;
+    }
+    const char *const boot_labels[] = { "Secure Boot", "Boot files", "Boot policy",
+                                        "Boot options" };
+    const char *const boot_values[] = { boot_secure, boot_files, boot_policy, boot_options };
+    for (int i = 0; i < 4 && used < sizeof text; i++) {
+        int n = snprintf(text + used, sizeof text - used, "%s: %s\n", boot_labels[i],
+                         boot_values[i]);
         if (n < 0)
             break;
         used += (size_t)n;
@@ -539,30 +575,59 @@ static void copy_details(void)
         app_toast(false, "The details are on the clipboard.");
 }
 
-static void activate(int id, int value)
+static void update(int id, int value, const struct kui_msg *m)
 {
+    (void)m;
     if (id == ID_COPY)
         copy_details();
     else if (id == ID_LICENCE)
         open_licence(value);
-    app_redraw();
+    else if (id == ID_OPEN)
+        app_show_page(value == 0 ? "about/software" : "about/hardware");
 }
 
 const struct page page_about = {
     .name = "About",
     .key = "about",
-    .keywords = "Copy Details|Version=Kernel|Kernel|Built|Build=Built|Machine|"
-                "Virtual machine=Machine|Processor|CPU=Processor|Cores=Processor cores|"
-                "Memory|RAM=Memory|Screen|Resolution=Screen|Disks|Network adapter|"
-                "Sound device|Uptime=Running for|Running for|Programs|Kernel log|"
-                "System=This computer|Secure Boot|Boot options=Secure Boot|"
-                "Boot files=Secure Boot|This start=Secure Boot|Third-party licences|"
-                "Licences=Third-party licences|Licenses=Third-party licences|"
-                "Open source=Third-party licences|Copyright=Third-party licences",
+    .aliases = "system|info",
+    .keywords = "Copy Details|At a glance|Software|Hardware|Version=Software|"
+                "System=At a glance",
     .icon = ICON_ABOUT,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view_about,
+    .update = update,
+    .tick = tick,
+    .work = work,
+};
+
+const struct page page_software = {
+    .name = "Software",
+    .key = "about/software",
+    .aliases = "software|licences|licenses",
+    .keywords = "Kernel|Version=Kernel|Built|Build=Built|Running for|Uptime=Running for|"
+                "Programs|Kernel log|Secure Boot|Boot options|Boot files|Boot policy|"
+                "This start|Third-party licences|Licences=Third-party licences|"
+                "Licenses=Third-party licences|Open source=Third-party licences|"
+                "Copyright=Third-party licences",
+    .icon = ICON_SOFTWARE,
+    .enter = enter,
+    .view = view_software,
+    .update = update,
+    .tick = tick,
+    .work = work,
+};
+
+const struct page page_hardware = {
+    .name = "Hardware",
+    .key = "about/hardware",
+    .aliases = "hardware|specs",
+    .keywords = "This computer|Machine|Virtual machine=Machine|Processor|CPU=Processor|"
+                "Cores=Processor cores|Processor cores|Memory|RAM=Memory|Screen|"
+                "Resolution=Screen|Disks|Network adapter|Sound device",
+    .icon = ICON_HARDWARE,
+    .enter = enter,
+    .view = view_hardware,
+    .update = update,
     .tick = tick,
     .work = work,
 };

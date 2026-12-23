@@ -89,8 +89,8 @@ static bool flat(void)
 
 static int32_t top_size(const struct window *w)
 {
-    if (w->fullscreen)
-        return 0;
+    if (w->fullscreen || klook_hides_title(w))
+        return 0;                       /* no title bar (Kovalen Look: the panel's) */
     if (flat())
         return w->maximized ? FLAT_MAX_TITLE_HEIGHT : FLAT_TITLE_HEIGHT;
     return w->maximized ? MAX_TITLE_HEIGHT : TITLE_HEIGHT;
@@ -132,7 +132,7 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
-    if (w->fullscreen)
+    if (w->fullscreen || klook_hides_title(w))
         return gfx_rect_make(0, 0, 0, 0);       /* no title bar */
     if (flat()) {
         /* All three on the right, as on Windows: minimize, maximize,
@@ -533,6 +533,7 @@ void window_destroy(struct window *w)
 {
     if (w == NULL || !w->used)
         return;
+    klook_window_gone(w);
     window_damage(w);
     dnd_window_gone(w);                     /* a drag from it, or over it */
     winlist_changed(w, WM_CHANGE_CLOSED);   /* while its entry can still be read */
@@ -683,6 +684,27 @@ void window_set_frame(struct window *w, struct gfx_rect frame)
     w->frame = frame;
     window_damage(w);
     request_buffer(w);
+}
+
+/* Kovalen Look took the title bar away, or gave it back (klook.c): the
+ * contents are a new size, though the frame isn't. */
+void window_look_changed(struct window *w)
+{
+    window_damage(w);
+    request_buffer(w);
+}
+
+void windows_begin_move(struct window *w, int32_t x, int32_t y)
+{
+    if (w == NULL || drag.kind != DRAG_NONE)
+        return;
+    memset(&drag, 0, sizeof drag);
+    drag.kind = DRAG_MOVE;
+    drag.w = w;
+    drag.part = PART_TITLE;
+    drag.start_x = x;
+    drag.start_y = y;
+    drag.start_frame = w->frame;
 }
 
 /* The layout changed (layout.c): the frames have new borders and title
@@ -1001,8 +1023,19 @@ static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum
         gfx_fill_circle(s, cx, cy, 11.0f, pressed ? gfx_rgb(0xA0, 0x28, 0x1C)
                                                   : gfx_rgb(0xD8, 0x3B, 0x2B));
     else if (hot)
-        gfx_fill_circle(s, cx, cy, 11.0f, gfx_rgba(255, 255, 255, pressed ? 0x3A : 0x22));
-    uint32_t c = active || hot ? gfx_rgb(0xEC, 0xEC, 0xEC) : gfx_rgb(0x8A, 0x8A, 0x8A);
+        gfx_fill_circle(s, cx, cy, 11.0f,
+                        shell_state_face(shell_state_of(true, pressed), pressed ? 0x3A : 0x22));
+    /* The glyph: a soft white on dark (as before), the theme's text on
+     * a light one; white on the red close. */
+    uint32_t c = look.dark ? (active || hot ? gfx_rgb(0xEC, 0xEC, 0xEC) : gfx_rgb(0x8A, 0x8A, 0x8A))
+               : hot && part == PART_CLOSE ? gfx_rgb(0xFF, 0xFF, 0xFF)
+               : active || hot ? look.text : look.text_3;
+    window_flat_glyph(s, cx, cy, part, w->maximized, c);
+}
+
+void window_flat_glyph(struct gfx_surface *s, float cx, float cy, enum frame_part part,
+                       bool maximized, uint32_t c)
+{
     const float wd = 1.6f;
     if (part == PART_CLOSE) {
         float d = 4.5f;
@@ -1010,7 +1043,7 @@ static void draw_flat_button(struct gfx_surface *s, const struct window *w, enum
         gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, wd, c);
     } else if (part == PART_MINIMIZE) {
         gfx_draw_line_smooth(s, cx - 5.0f, cy + 0.5f, cx + 5.0f, cy + 0.5f, wd, c);
-    } else if (!w->maximized) {
+    } else if (!maximized) {
         /* Maximize: a diagonal with arrow heads at both ends, pointing out. */
         float d = 5.0f, a = 3.5f;
         gfx_draw_line_smooth(s, cx - d, cy + d, cx + d, cy - d, wd, c);
@@ -1050,7 +1083,7 @@ static int32_t draw_system_mark(struct gfx_surface *s, struct gfx_rect f, int32_
     struct gfx_rect badge = gfx_rect_make(x, f.y + (title_h - bh) / 2, bw, bh);
     if (badge.x + badge.w >= limit)
         return x;
-    gfx_fill_round_rect(s, badge, bh / 2, active ? ACCENT : gfx_rgb(0x3A, 0x4A, 0x5C));
+    gfx_fill_round_rect(s, badge, bh / 2, active ? look.accent : gfx_rgb(0x3A, 0x4A, 0x5C));
     gfx_draw_text_in(s, desktop.font_bold, badge, badge_text, GFX_ALIGN_CENTER,
                      gfx_rgb(0xFF, 0xFF, 0xFF));
     return badge.x + badge.w + 8;
@@ -1066,11 +1099,12 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
     if (!w->maximized) {
         struct gfx_rect sh = f;
         sh.y += SHADOW_OFFSET;
-        gfx_draw_shadow(s, sh, radius, SHADOW_BLUR, gfx_rgba(0, 0, 0, active ? 0xA8 : 0x60));
+        gfx_draw_shadow(s, sh, radius, SHADOW_BLUR,
+                        active ? look.window_shadow : look.window_shadow_away);
     }
     /* The header bar (and the 1-pixel sides), where the contents don't
      * cover them: one flat colour, a touch lighter when active. */
-    uint32_t bar = active ? gfx_rgb(0x30, 0x30, 0x30) : gfx_rgb(0x27, 0x27, 0x27);
+    uint32_t bar = active ? look.title_bar : look.title_bar_away;
     struct gfx_rect saved = s->clip;
     struct gfx_rect strips[4] = {
         gfx_rect_make(f.x, f.y, f.w, content.y - f.y),
@@ -1088,11 +1122,13 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
     }
     gfx_set_clip(s, saved);
     /* A faint light line along the top, the edge, a line under the bar. */
-    gfx_draw_hline(s, f.x + radius, f.y + 1, f.w - 2 * radius,
-                   gfx_rgba(255, 255, 255, active ? 0x1C : 0x10));
+    if (look.dark && !look.high_contrast)   /* (a light bar needs no shine; high
+                                               contrast has none) */
+        gfx_draw_hline(s, f.x + radius, f.y + 1, f.w - 2 * radius,
+                       shell_tint(active ? 0x1C : 0x10));
     if (!w->maximized)
-        gfx_draw_round_rect(s, f, radius, 1, gfx_rgba(0, 0, 0, active ? 0xC0 : 0x90));
-    gfx_draw_hline(s, content.x, content.y - 1, content.w, gfx_rgba(0, 0, 0, 0x60));
+        gfx_draw_round_rect(s, f, radius, 1, active ? look.window_edge : look.window_edge_away);
+    gfx_draw_hline(s, content.x, content.y - 1, content.w, look.toolbar_line);
 
     /* The title, bold and centred (in the room between the buttons). */
     int32_t title_h = top_size(w);
@@ -1118,7 +1154,7 @@ static void draw_flat_frame(struct gfx_surface *s, const struct window *w, bool 
         x = lo;
     if (hi - x > 0)
         gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(x, f.y, hi - x, title_h), title,
-                         GFX_ALIGN_LEFT, active ? FLAT_TEXT : gfx_rgb(0x9A, 0x9A, 0x9A));
+                         GFX_ALIGN_LEFT, active ? FLAT_TEXT : look.text_3);
     for (int i = 0; i < 3; i++)
         draw_flat_button(s, w, parts[i], active);
 }

@@ -15,7 +15,8 @@
  * side, bad arguments from user mode.
  * Finally the task manager program checks its own arithmetic
  * (`taskmgr --selftest`: counter deltas, ring buffers, sorting, filter,
- * rates and units, the memory composition, columns and menus).
+ * rates and units, the memory composition, columns and menus) and its
+ * reference pictures.
  */
 #include <stdint.h>
 #include "proc/process.h"
@@ -31,6 +32,7 @@
 #include "lib/errno.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
+#include "fs/vfs.h"
 #include "lib/string.h"
 #include "test/ktest.h"
 
@@ -538,5 +540,10 @@ KTEST(task_manager_program_passes_its_selftest)
 {
     /* Counter deltas with wrap-around and stalls, ring buffers, sorting
      * stability, the filter (user/programs/taskmgr/model.c). */
-    KCHECK_EQ(RUN("taskmgr", "--selftest"), 0);
+    /* With the host disk there, its reference pictures are saved for a
+     * person to see (user/include/golden.h; tests/run-tests.sh). */
+    if (vfs_mounted_at("/disk") != NULL)
+        KCHECK_EQ(RUN("taskmgr", "--selftest", "--golden-out", "/disk/Kovalen Golden"), 0);
+    else
+        KCHECK_EQ(RUN("taskmgr", "--selftest"), 0);
 }

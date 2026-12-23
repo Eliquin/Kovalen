@@ -5,21 +5,20 @@
  *   files PATH         open PATH (a folder; for a file, its folder)
  *   files --properties PATH
  *                      the Properties window of PATH (properties.c)
- *   files --selftest   check the non-drawing core in /tmp, print what
- *                      failed, exit 0 when everything passed
+ *   files --selftest   check the core in /tmp and the window headless,
+ *                      print what failed, exit 0 when everything passed
  *
  * WHAT IT IS
- * A window showing one folder at a time, in the desktop's dark, flat
- * Pantheon style (after elementary OS's Files and Pear OS):
+ * A window showing one folder at a time, a kui window (TK7: the
+ * toolkit's look, from the theme; docs/TOOLKIT.md):
  *
  *   +----------------+---------------------------------------------------+
- *   | (<) (>) (^)    | [Home > projects > notes]  [Search]  [=][::] [...]|
- *   |  Home          |  Name                 Modified        Type   Size |
- *   |  Recent        |  [] drafts            2026-12-03 ...  Folder      |
- *   |  Starred       |  [] notes.txt         2026-12-04 ...  Text   2 KB |
- *   |  Trash         |                                                   |
+ *   |  Home          | (<) (>) (^) Home > projects > notes [Search] [=][::][...]|
+ *   |  Recent        |  Name                 Modified        Type   Size |
+ *   |  Starred       |  [] drafts            2026-12-03 ...  Folder      |
+ *   |  Trash         |  [] notes.txt         2026-12-04 ...  Text   2 KB |
  *   |  ------------  |                                                   |
- *   |  DRIVES        |                                                   |
+ *   |  Drives        |                                                   |
  *   |  System (mem.) |                                                   |
  *   |  ====-------   |                                                   |
  *   |  Local disk    |                                                   |
@@ -49,7 +48,7 @@
  * folder, the place or the drive; Properties (Alt+Enter) shows its size,
  * dates and permissions, and lets its owner change them. Items are
  * dragged out to other windows and the desktop, and dropped in onto the
- * list, a folder or a place (main.c, "DRAG AND DROP").
+ * list, a folder or a place (commands.c, "DRAG AND DROP").
  *
  * THE FILES, from the bottom up
  *   ../../fileops/  the core, shared with the desktop (fileops.h, in
@@ -58,39 +57,59 @@
  *                delete whole trees, with a report of every failure),
  *                trash.c (the Trash, the home and Desktop folders) and
  *                drop.c (what a drag and drop does: copy or move).
- *   loader.c     reading a folder on a thread of its own (slow disks).
- *   jobs.c       copying, moving and deleting on a thread of their own.
+ *   loader.c     reading a folder: the work of a kui task (slow disks).
+ *   jobs.c       copying, moving and deleting: the work of a kui task.
  *   log.c        Files' own log of problems, and the note a crash leaves.
  *   volumes.c    the drives: finding them, their friendly names, which
  *                may be ejected or unmounted.
- *   selftest.c   `files --selftest`: exercises the core and volumes.c in
- *                /tmp.
- *   widgets.c    the look: palette, fonts, icons and line-art glyphs,
- *                buttons, usage bars, the text field's drawing.
- *   dialog.c     the modal boxes drawn inside our own window: messages,
- *                "are you sure?", "type a name".
- *   menu.c       the right-click menu (with one level of submenus),
- *                also drawn inside the window.
+ *   widgets.c    the pictures: file icons and line-art glyphs for kui.
+ *   dialog.c     the boxes (kui dialogs): messages, "are you sure?",
+ *                "type a name".
+ *   menu.c       the right-click menu (a kui menu, one level of submenus).
+ *   view.c       the view: the whole window described for kui from `app`.
+ *   update.c     the update: every message (keys, clicks, an agent's
+ *                actions, timers, tasks) turned into a call below.
+ *   commands.c   what can be done: the commands and their jobs, Undo,
+ *                the drives, drag and drop, the right-click menus.
+ *   json.c       `files --json [FOLDER]`: a folder as JSON, no window,
+ *                for programs and agents.
+ *   main.c       the state: history, status, selection, the remembered
+ *                lists, the places, reading folders, starting programs,
+ *                the settings, and main().
  *   properties.c the Properties window (`files --properties PATH`): a
- *                separate process with its own window.
- *   view.c       the layout of the window and how every part is drawn.
- *   main.c       start-up, the event loop, the keyboard and the mouse,
- *                the places, and the commands (open, rename, paste...).
+ *                separate process with its own kui window.
+ *   scene.c      the window headless in a made-up home: its reference
+ *                pictures, and the app the window's self-test drives.
+ *   selftest.c   `files --selftest`: the core in /tmp, the window by
+ *                keys, clicks and agents' actions, the pictures.
  *
- * The first ten never draw, and the last six never touch a file except
- * through the first ten. That split is what makes the core testable by
- * the kernel's test suite (src/proc/files_test.c).
+ * The core never draws, and the window never touches a file except
+ * through it. That split is what makes the core testable by the kernel's
+ * test suite (src/proc/files_test.c).
  *
  * THE WINDOW NEVER FREEZES
- * Reading a folder runs on a thread of its own (loader.c) when it takes
- * more than a moment: the window keeps painting, says how many entries
- * were read so far, and Esc (or closing it) stops the read. Copying,
- * moving and deleting run on a worker thread too (jobs.c, one job at a
- * time): the status bar shows how far it got, everything else in the
- * window goes on as usual, Esc cancels (at the next file or the next
- * 64 KiB), and closing the window cancels and waits for the worker to
- * stop. When the job ends, the folder shown is read again. Filtering (the search field) and sorting work on
- * the folder as read - in memory, never reading the disk again.
+ * Reading a folder is a kui task (loader.c, on a worker): the window
+ * keeps answering, says how many entries were read so far, and Esc (or
+ * closing it) stops the read. Copying, moving and deleting are a kui task
+ * too (jobs.c, one job at a time), and so are Delete's count and
+ * ejecting a drive: the status bar shows how far it got, everything else
+ * goes on as usual, Esc cancels (at the next file or the next 64 KiB),
+ * and closing the window cancels and waits for the worker to stop. When
+ * the job ends, the folder shown is read again. Filtering (the search
+ * field) and sorting work on the folder as read - in memory, never
+ * reading the disk again. Nothing polls: kui timers look at the drives
+ * and the folder every 2 s, and at the programs we started.
+ *
+ * PEOPLE AND AGENTS (docs/AI.md 3.1)
+ * Every control is named in kui's meaning tree, and what the window can
+ * do is there as its commands (view.c), so an agent can see and use the
+ * window as the person does. What only the person may do is
+ * KUI_PERSON_ONLY wherever it is offered - deleting (for good, or to the
+ * Trash), emptying the Trash, running a program, opening a terminal,
+ * installing an app, pasting into another account's home, changing
+ * permissions (properties.c) - and the questions before them; the code
+ * that does it checks again (app.agent). kui refuses an agent's press,
+ * saying which rule decided.
  *
  * WHEN SOMETHING GOES WRONG
  * The user gets a sentence (a message box, or the status bar), and the
@@ -109,7 +128,7 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
-#include "look/edit.h"
+#include "kui/kui.h"
 
 #include "fileops/fileops.h"
 
@@ -117,36 +136,43 @@
 /* ============================================================== loader.c */
 
 /*
- * A folder read on a thread of its own, so a slow disk (a USB stick, a
- * folder of thousands of entries) never freezes the window: the event
- * loop goes on painting and listening (Esc cancels) while the reader
- * works. The job is shared by the two threads and freed by whichever
- * lets go of it last, so abandoning a read that is still going is safe.
+ * A folder read off the window's thread, so a slow disk (a USB stick, a
+ * folder of thousands of entries) never freezes the window: folder_read_work
+ * is the work of a kui task (kui runs it on a worker and brings its end
+ * back as a message). The window fills in `path` (and `climb`), starts
+ * it, may cancel it (folder_read_cancel), shows `progress` meanwhile,
+ * and takes the result when the message comes.
  */
-struct folder_job;
-/* Start reading `path`. 0 and *out, or -ENOMEM / -EAGAIN (no thread:
- * the caller reads it itself, as before). */
-int  folder_job_start(struct folder_job **out, const char *path);
-/* Wait up to `timeout_ms` for it to finish: true when it has. */
-bool folder_job_wait(struct folder_job *job, uint64_t timeout_ms);
-/* Entries read so far. */
-uint32_t folder_job_progress(const struct folder_job *job);
-/* Finished: take the result (the listing, or the error) and free the
- * job. */
-int  folder_job_finish(struct folder_job *job, struct listing *out);
-/* Not wanted any more: tell the reader to stop, and let go. */
-void folder_job_abandon(struct folder_job *job);
-/* Jobs still alive (both threads' share), for the self-test. */
-unsigned folder_jobs_alive(void);
+struct folder_read {
+    /* Inputs: set before the task starts, then only read by the worker. */
+    char              path[FILE_PATH_MAX];
+    bool              climb;            /* gone? then its nearest parent  */
+                                        /* that can be listed (a reload)   */
+    /* Shared while it runs. */
+    volatile uint32_t cancel;           /* set by the window             */
+    volatile uint32_t progress;         /* entries read so far           */
+    /* Results: the worker's until the task's message arrives. */
+    int               result;           /* 0, or why it couldn't be read  */
+    int               first_error;      /* climbing: why `path` couldn't  */
+    char              shown[FILE_PATH_MAX];  /* the folder actually read  */
+    struct listing    listing;          /* the window takes it over      */
+    uint64_t          took_ms;
+};
+/* The work (kui_task_fn): `data` is a struct folder_read. Returns its
+ * result (0 or a negative error; -ECANCELED when stopped). `task` may be
+ * NULL (the self-test runs it directly). */
+int64_t folder_read_work(void *data, const kui_task *task);
+/* Ask the worker to stop at its next entry. */
+void folder_read_cancel(struct folder_read *read);
 
 /* ================================================================ jobs.c */
 
 /*
- * Copying, moving and deleting on a worker thread, one job at a time, so
- * the window stays live during a long copy (see jobs.c for what the two
- * threads share). The window fills in the inputs, starts it, shows its
- * progress, may cancel it, and - once it has finished - reads the
- * results and frees it.
+ * Copying, moving and deleting as a kui task, one job at a time, so the
+ * window stays live during a long copy (see jobs.c for what the two
+ * threads share). The window fills in the inputs, starts the task, shows
+ * its progress, may cancel it, and - once the task's message came -
+ * reads the results and frees it.
  */
 enum file_job_kind {
     FILE_JOB_TRANSFER,      /* paste or drop: copy (or move) into dest  */
@@ -168,7 +194,7 @@ struct file_job_progress {
 };
 
 struct file_job {
-    /* Inputs: set by the window before file_job_start, then only read. */
+    /* Inputs: set by the window before the task starts, then only read. */
     enum file_job_kind kind;
     char   (*paths)[FILE_PATH_MAX];     /* what to work on (the job's own)   */
     size_t   count;
@@ -178,11 +204,16 @@ struct file_job {
                                         /* can't fit                         */
     char     trash[FILE_PATH_MAX];      /* the Trash (not for a transfer)    */
     char     trash_files[FILE_PATH_MAX];/* its files folder (delete)         */
+    char   (*names)[FILE_NAME_MAX];     /* a transfer (an undo): each path's */
+                                        /* name to have in dest; NULL: its   */
+                                        /* own (the job frees it)            */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
     bool    *done;                      /* per path: done completely         */
     char   (*made)[FILE_NAME_MAX];      /* a transfer: names now in dest     */
+    char   (*landed)[FILE_NAME_MAX];    /* per path, once done: its name in  */
+                                        /* dest, or in the Trash (for Undo)  */
     size_t   made_count;
     size_t   refused;                   /* a transfer: paste_problem said no */
     char     refusals[JOB_REFUSALS][REPORT_LINE_MAX];
@@ -195,30 +226,22 @@ struct file_job {
     mutex_t  lock;                      /* guards `progress`                 */
     struct file_job_progress progress;
     volatile uint32_t cancel;           /* set by the window                 */
-    volatile uint32_t finished;         /* set by the worker, last           */
-    thread_t thread;
-    bool     started;                   /* the window's: a thread to join    */
 };
 
 /* A new job of `kind` over `paths` (malloc'ed: the job owns them from now
  * on, also when this fails). NULL: out of memory. */
 struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_MAX],
                               size_t count);
-/* Start its worker. 0, or the error of thread_create (nothing was done). */
-int  file_job_start(struct file_job *job);
-/* Has the worker finished? Then the results may be read. */
-bool file_job_finished(const struct file_job *job);
+/* The work (on a kui task's worker, or the self-test's thread): do the
+ * job, filling in its results. 0, or -ECANCELED when it was cancelled. */
+int64_t file_job_run(struct file_job *job);
 /* Ask it to stop (at the next file or 64 KiB), and whether that was asked. */
 void file_job_cancel(struct file_job *job);
 bool file_job_cancelling(const struct file_job *job);
 /* A copy of how far it got. */
 void file_job_progress(struct file_job *job, struct file_job_progress *out);
-/* Wait for the worker to end, and join it. */
-void file_job_wait(struct file_job *job);
-/* Wait for it (if it still runs) and free it. NULL is fine. */
+/* Free it (its work must have returned). NULL is fine. */
 void file_job_free(struct file_job *job);
-/* The self-test: workers wait before they begin while held. */
-void file_jobs_hold(bool hold);
 
 /* ================================================================= log.c */
 
@@ -335,6 +358,17 @@ void mount_problem_text(int err, const char *name, char *out, size_t size);
 /* `files --properties PATH`: the Properties window (its own window and
  * event loop; returns the exit code). */
 int  properties_main(const char *path);
+/* Its window headless, for the self-test: a real file's page (destroy
+ * the app); what the boxes now say, the last Apply's message, and the
+ * folder count; the ids of a permission box (bit n: mode 0400 >> n) and
+ * of a footer button ("ok", "cancel", "apply"). */
+int      properties_open_headless(const char *path, kui_app **out);
+uint32_t properties_mode(void);
+const char *properties_message(void);
+bool     properties_counting(void);
+void     properties_counts(uint32_t *files, uint32_t *folders);
+kui_id   properties_perm_id(int bit);
+kui_id   properties_button_id(const char *key);
 
 /* ============================================================ selftest.c */
 
@@ -342,157 +376,141 @@ int  files_selftest(void);
 /* `files --selftest-links FOLDER`: copying a tree with symbolic links onto
  * a FAT volume's folder skips them (kernel test src/fs/link_test.c). */
 int  files_selftest_links(const char *fat);
+int  files_selftest_case(const char *folder);   /* on ext4: case-only renames */
 /* `files --selftest-crash LOG`: crashes on purpose (the self-test checks
  * the crash guard's line). */
 int  files_selftest_crash(const char *log);
 
 /* ============================================================== widgets.c */
 
-#define ICON_SIZE      16       /* the list view's icons                    */
-#define ICON_BIG       48       /* the icon view's                          */
+/* The pictures kui shows (TK7): file icons from /res (folder.bmp,
+ * file.bmp, image.bmp, app.bmp, disk.bmp, 48 x 48), shrunk for the list,
+ * and line-art symbols drawn white at the window's scale (kui tints a
+ * white picture as a shape in its control's colour: they follow the
+ * theme). A missing or broken picture file gets a drawn stand-in: never
+ * NULL once icons_init ran. */
 enum icon_id { ICON_FOLDER, ICON_FILE, ICON_IMAGE, ICON_APP, ICON_DISK, ICON_COUNT };
-
-struct ui_fonts {
-    const struct gfx_font *normal;      /* 13 px */
-    const struct gfx_font *bold;        /* 13 px semibold */
-    const struct gfx_font *small;       /* 11 px */
-    const struct gfx_font *medium;      /* 16 px semibold: headings */
-};
-extern struct ui_fonts fonts;
-
-void ui_init(void);
-/* An icon (16 x 16, transparent), loaded from /res once; a drawn stand-in
- * if the file is missing. Never NULL. */
-const struct gfx_surface *icon(enum icon_id id);
-/* The same at 48 x 48, for the icon view. Never NULL. */
-const struct gfx_surface *icon_big(enum icon_id id);
-enum icon_id icon_for_kind(enum item_kind kind);
-/* Shrink a picture into a smaller surface, averaging (good for icons). */
-void icon_shrink(struct gfx_surface *dst, const struct gfx_surface *src);
-/* The picture behind an icon ("/res/folder.bmp"). */
-const char *icon_file(enum icon_id id);
-
-/* The palette: the desktop's Pantheon look, dark and flat (the Settings
- * app, user/programs/settings/settingsapp.h, uses the same). */
-#define COLOR_SIDEBAR       gfx_rgb(0x24, 0x24, 0x26)
-#define COLOR_CONTENT       gfx_rgb(0x2C, 0x2C, 0x2C)
-#define COLOR_TOOLBAR       gfx_rgb(0x2C, 0x2C, 0x2C)
-#define COLOR_CARD          gfx_rgb(0x33, 0x33, 0x33)
-#define COLOR_CARD_BORDER   gfx_rgba(0x50, 0x50, 0x50, 0x90)
-#define COLOR_SEPARATOR     gfx_rgba(0x80, 0x80, 0x80, 0x40)
-#define COLOR_LINE          gfx_rgb(0x1C, 0x1C, 0x1E)  /* between the panes */
-#define COLOR_TEXT          gfx_rgb(0xFF, 0xFF, 0xFF)
-#define COLOR_GREY_TEXT     gfx_rgb(0xC5, 0xC5, 0xC5)
-#define COLOR_FAINT_TEXT    gfx_rgb(0x9A, 0x9A, 0x9A)
-#define COLOR_DISABLED      gfx_rgb(0x70, 0x70, 0x70)
-#define COLOR_HOVER         gfx_rgba(0xFF, 0xFF, 0xFF, 0x14)
-#define COLOR_PRESSED       gfx_rgba(0xFF, 0xFF, 0xFF, 0x26)
-#define COLOR_PILL          gfx_rgba(0xFF, 0xFF, 0xFF, 0x22)    /* sidebar selection */
-#define COLOR_ACCENT        gfx_rgb(0x2D, 0x7D, 0xD2)
-#define COLOR_ACCENT_HOVER  gfx_rgb(0x3B, 0x8B, 0xE0)
-#define COLOR_SELECTION     gfx_rgba(0x2D, 0x7D, 0xD2, 0xB0)
-#define COLOR_SELECTION_DIM gfx_rgba(0xFF, 0xFF, 0xFF, 0x26)  /* list not focused */
-#define COLOR_FIELD         gfx_rgba(0x00, 0x00, 0x00, 0x40)
-#define COLOR_FIELD_BORDER  gfx_rgba(0x80, 0x80, 0x80, 0x60)
-#define COLOR_WARNING       gfx_rgb(0xF0, 0x9A, 0x3C)
-#define COLOR_ERROR         gfx_rgb(0xF0, 0x5A, 0x50)
-#define COLOR_GOOD          gfx_rgb(0x4C, 0xC3, 0x6E)
-#define COLOR_STAR          gfx_rgb(0xF5, 0xC2, 0x42)
-
-/* Line-art symbols, drawn from shapes (sharp at any size): the
- * sidebar's places and drives, the toolbar's buttons. Centred on
- * (cx, cy), `size` pixels across. */
 enum glyph {
     GLYPH_HOME, GLYPH_RECENT, GLYPH_STAR, GLYPH_STAR_FILLED, GLYPH_TRASH, GLYPH_TRASH_FULL,
     GLYPH_FOLDER, GLYPH_COMPUTER, GLYPH_MEMORY, GLYPH_DISK, GLYPH_USB, GLYPH_SYSTEM,
     GLYPH_SEARCH, GLYPH_LIST, GLYPH_GRID, GLYPH_MENU, GLYPH_BACK, GLYPH_FORWARD, GLYPH_UP,
     GLYPH_CLOSE, GLYPH_CHEVRON, GLYPH_CHECK, GLYPH_LOCK, GLYPH_SORT_UP, GLYPH_SORT_DOWN,
-    GLYPH_EJECT,
+    GLYPH_EJECT, GLYPH_COUNT
 };
-void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float size,
-                uint32_t color);
+/* Make the pictures for `scale` (percent; nothing to do when it is the
+ * scale they were made for). */
+void icons_init(uint32_t scale);
+/* A file icon: the list's (16 points), the icon view's (48 points). */
+const struct gfx_surface *icon(enum icon_id id);
+const struct gfx_surface *icon_big(enum icon_id id);
+/* A symbol, white, 16 points. */
+const struct gfx_surface *glyph_image(enum glyph g);
+enum icon_id icon_for_kind(enum item_kind kind);
 /* The glyph for a volume of this kind. */
 enum glyph volume_glyph(enum volume_kind kind);
+/* Shrink a picture into a smaller surface, averaging (good for icons). */
+void icon_shrink(struct gfx_surface *dst, const struct gfx_surface *src);
+/* The picture behind an icon ("/res/folder.bmp"). */
+const char *icon_file(enum icon_id id);
+/* Draw symbol g, centred on (cx, cy), `size` pixels across. */
+void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float size,
+                uint32_t color);
 
-/* A flat round (toolbar) or rounded button: only a faint pill when
- * hovered or pressed. */
-void draw_flat_button(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool hover,
-                      bool pressed);
-/* A push button (dialogs): accent-filled when it is the default, red
- * when `danger`. */
-void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bool hover,
-                 bool pressed, bool is_default, bool enabled);
-void draw_danger_button(struct gfx_surface *s, struct gfx_rect r, const char *label,
-                        bool hover, bool pressed);
-/* A slim rounded usage bar: accent, orange when nearly full, red when
- * full; a faint track for what is free. */
-void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille);
-/* The bar of a volume: as above, or grey when it is read-only. */
-void draw_volume_bar(struct gfx_surface *s, struct gfx_rect r, const struct fs_info *fs);
-/* A dark flyout (menus, tooltips): rounded, a hair border, a shadow. */
-void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
-/* A small check box (Properties). */
-void draw_check_box(struct gfx_surface *s, struct gfx_rect box, bool checked, bool enabled,
-                    bool hot);
+/* ======================================================== the messages */
 
-/* A one-line text field: the shared editing (look/edit.h: the caret by
- * UTF-8 characters, Shift and Ctrl+A to select, Ctrl+C / X / V; Enter,
- * Esc and Tab are left to the owner) on a buffer of FIELD_MAX bytes. It
- * is drawn here - a box in a dialog, just the text in the path bar and
- * the search field - scrolled as little as keeps the caret in sight:
- * `*scroll` (pixels hidden on the left) is the field's own, kept by the
- * owner, 0 for a new text. */
-#define FIELD_MAX FILE_PATH_MAX
-/* Put the caret where (x) was clicked in the text area `inner`, scrolled
- * by `scroll`; `extend` keeps the anchor. */
-void field_click(struct look_edit *f, int32_t scroll, struct gfx_rect inner, int32_t x,
-                 bool extend);
-/* A boxed field (dialogs): field_inner(r) is where its text goes. */
-void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct look_edit *f,
-                int32_t *scroll, bool focused);
-struct gfx_rect field_inner(struct gfx_rect r);
-/* Just the text, caret and selection, in the area `inner` (no box). */
-void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, const struct look_edit *f,
-                     int32_t *scroll, bool focused);
+/* Every message of the window (view.c sends them, update.c and
+ * dialog.c / menu.c take them). */
+enum files_msg {
+    MSG_NONE,
+    MSG_KEYS,               /* keys and typing no element used            */
+    MSG_CLOSE,              /* the window's close (the app's close_msg)   */
+    MSG_BACK, MSG_FORWARD, MSG_UP, MSG_REFRESH_BUTTON,
+    MSG_CRUMB,              /* a crumb: .value its number                 */
+    MSG_EDIT_PATH,          /* type a path (a click beside the crumbs)    */
+    MSG_ADDRESS,            /* the typed path's field                     */
+    MSG_SEARCH,             /* the search field                           */
+    MSG_VIEW_LIST, MSG_VIEW_ICONS,
+    MSG_FOLDER_MENU,        /* the toolbar's "..." button                 */
+    MSG_PLACE,              /* a place or drive: .value its number        */
+    MSG_EJECT,              /* a drive's eject button: .value the place   */
+    MSG_HEAD,               /* a column's heading: .value the column      */
+    MSG_LIST,               /* the folder's list (KUI_MULTI)              */
+    MSG_CARDS,              /* the Computer page's cards                  */
+    MSG_STATUS_CLOSE,       /* the error bar's close                      */
+    MSG_COMMAND,            /* a window command (kui_command): .value     */
+    MSG_MENU,               /* the open menu: closed (KUI_WHAT_CLOSE)     */
+    MSG_MENU_ITEM,          /* ... an item: .value its number             */
+    MSG_SUBMENU,            /* ... a submenu's item opens it              */
+    MSG_SUBMENU_CLOSE,
+    MSG_SUBMENU_ITEM,       /* ... an item of the submenu                 */
+    MSG_DIALOG,             /* the open box: closed (KUI_WHAT_CLOSE)      */
+    MSG_DIALOG_BUTTON,      /* ... a button: .value its number            */
+    MSG_DIALOG_FIELD,       /* ... its text field                         */
+    MSG_DROP,               /* drags from other windows (kui_accept_drops) */
+    MSG_LOADED,             /* a folder read (a task) is done             */
+    MSG_LOAD_TICK,          /* while a read takes long: its progress      */
+    MSG_JOB_DONE,           /* the job (a task) is done                   */
+    MSG_JOB_TICK,           /* its progress, now and then                 */
+    MSG_COUNTED,            /* Delete's count (a task) is done            */
+    MSG_WATCH,              /* every 2 s: the drives, the folder          */
+    MSG_STATUS_TICK,        /* a status message's time is up             */
+    MSG_CHILDREN,           /* programs we started: collect their ends    */
+    MSG_SHOWN,              /* the window came to the front (shown_msg)   */
+    MSG_EJECTED,            /* ejecting drives (a task) is done           */
+    MSG_STEP_ASIDE,         /* standalone: our window is closed, run it   */
+};
 
 /* =============================================================== dialog.c */
 
 /*
- * One modal box at a time, drawn over the dimmed window. When the user
- * picks a button (Enter = the first, Esc = the last), `done` is called
- * with the button's number and, for a box with a text field, what was
- * typed. It returns true to close the box, or false to keep it open -
+ * One modal box at a time, a kui dialog over the window. When the
+ * person picks a button (Enter = the first, Esc = the last), `done` is
+ * called with the button's number and, for a box with a text field, what
+ * was typed. It returns true to close the box, or false to keep it open -
  * after dialog_set_error() said what is wrong with the text. `done` may
  * open another box (a message saying how it went): that one stays.
+ * A box asking about what can't be undone (dialog_ask_danger) has a red
+ * first button that only the person may press (KUI_PERSON_ONLY): an
+ * agent's press is refused, and Esc or Cancel stay theirs too.
  */
 #define DIALOG_TEXT_MAX 900
+#define DIALOG_FIELD_MAX FILE_PATH_MAX
 typedef bool (*dialog_done)(int button, const char *text);
 void dialog_message(const char *title, const char *text);
 void dialog_ask(const char *title, const char *text, const char *yes, const char *no,
                 dialog_done done);
-/* The same, with the first button red: for what can't be undone. */
 void dialog_ask_danger(const char *title, const char *text, const char *yes, const char *no,
                        dialog_done done);
+/* A box with a text field, `initial` in it with its first `select_to`
+ * bytes chosen (a rename chooses the name, not the extension). */
 void dialog_input(const char *title, const char *prompt, const char *initial,
                   size_t select_to, dialog_done done);
 bool dialog_open(void);
-/* Input while a dialog is open (it takes all of it). */
-void dialog_key(const struct input_event *e);
-void dialog_pointer(const struct input_event *e);
-void dialog_draw(struct gfx_surface *s);
 /* The input field's error line (e.g. "names can't contain /"), shown
  * under the field; the box stays open. */
 void dialog_set_error(const char *text);
+/* Close it without an answer (a scene starting afresh). */
+void dialog_close(void);
+/* The box (kui_dialog), and its messages (true: it was one of them). */
+void dialog_view(kui_ui *ui);
+bool dialog_update(kui_app *app, const struct kui_msg *m);
+/* The field's and the first button's ids (the self-test). */
+kui_id dialog_field_id(void);
+kui_id dialog_button_id(int button);
+/* The open box's title and text (the self-test). */
+const char *dialog_title(void);
+const char *dialog_text(void);
 
 /* ================================================================= menu.c */
 
 /*
- * The right-click menu, drawn inside the window over everything. Items
- * are copied (labels must be string constants, or live as long as the
- * menu). `chosen` gets the item's `action` after the menu has closed.
- * While it is open it takes all input: give it every key and pointer
- * event. An item may open a submenu (one level): `submenu` points to
+ * The right-click menu (a kui menu at a point, with one level of
+ * submenus). Items are copied (labels must be string constants, or live
+ * as long as the menu). `chosen` gets the item's `action` after the menu
+ * has closed. An item may open a submenu: `submenu` points to
  * `submenu_count` items, which must stay valid while the menu is open.
+ * A `person_only` item (deleting, emptying the Trash, running a
+ * program, opening a terminal) can't be pressed by an agent.
  */
 struct menu_item {
     const char *label;          /* NULL: a separator line            */
@@ -501,31 +519,34 @@ struct menu_item {
     bool        enabled;
     bool        bold;           /* the default action (double-click) */
     bool        checked;        /* a check mark in front             */
-    bool        danger;         /* red: can't be undone              */
+    bool        danger;         /* can't be undone                   */
     const struct menu_item *submenu;
     int         submenu_count;
+    bool        person_only;    /* KUI_PERSON_ONLY                   */
 };
 typedef void (*menu_chosen)(int action);
+/* Open it at (x, y), pixels in the window; `name` for the meaning tree. */
 void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
-               menu_chosen chosen);
+               menu_chosen chosen, const char *name);
 bool menu_is_open(void);
 void menu_close(void);
-void menu_key(const struct input_event *e);
-void menu_pointer(const struct input_event *e);
-void menu_draw(struct gfx_surface *s);
+void menu_view(kui_ui *ui);
+bool menu_update(const struct kui_msg *m);
+/* Item n of the open menu (or of its submenu), for the self-test. */
+kui_id menu_item_id(int n);
+kui_id submenu_item_id(int n);
+/* The number of the item with this action in the open menu (-1: none). */
+int  menu_find(int action);
+/* ... and in the submenu of item `parent`. */
+int  submenu_find(int parent, int action);
 
 /* ================================================================= view.c */
 
-#define TOOLBAR_H    48     /* Back / Forward / Up, the path, search     */
-#define STATUS_H     28
 #define SIDEBAR_W    212
-#define PLACE_H      34     /* a place in the sidebar                    */
-#define DRIVE_H      44     /* a drive: its name and a usage bar         */
-#define HEADER_H     28     /* the list's column headings                */
+#define DRIVE_H      44     /* a drive in the sidebar: name and usage bar */
 #define ROW_H        28
 #define CELL_W       112    /* the icon view                             */
 #define CELL_H       100
-#define SCROLLBAR_W  12
 #define CARD_W       260    /* the Computer page                         */
 #define CARD_H       96
 
@@ -547,20 +568,8 @@ enum command {
     CMD_INVERT_SELECTION,
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
+    CMD_UNDO,                                           /* Ctrl+Z       */
     CMD_COUNT
-};
-
-/* Things on screen the pointer can be over (hover / press). */
-enum hit_kind {
-    HIT_NONE, HIT_BACK, HIT_FORWARD, HIT_UP, HIT_CRUMB, HIT_PATHBAR, HIT_SEARCH,
-    HIT_SEARCH_CLEAR, HIT_VIEW_LIST, HIT_VIEW_ICONS, HIT_MENU_BUTTON, HIT_CLOSE,
-    HIT_PLACE, HIT_HEADER, HIT_ROW, HIT_LIST_EMPTY, HIT_SCROLL_THUMB, HIT_SCROLL_TRACK,
-    HIT_CARD,
-    HIT_EJECT,              /* a drive's eject button (index: the place)  */
-};
-struct hit {
-    enum hit_kind kind;
-    int           index;    /* crumb, place, column, item, card */
 };
 
 /* The sidebar: places, then the drives. */
@@ -574,41 +583,39 @@ enum place_kind {
 #define MAX_BOOKMARKS 6
 struct place {
     uint8_t  kind;          /* enum place_kind                            */
-    int8_t   volume;        /* PLACE_DRIVE: index in ui.volumes           */
+    int8_t   volume;        /* PLACE_DRIVE: index in app.volumes          */
     char     path[FILE_PATH_MAX];   /* or a TAG_*                         */
     char     label[64];
 };
 
 enum column { COL_NAME, COL_DATE, COL_TYPE, COL_SIZE, COL_COUNT };
 
-/* Everything the window shows. One instance, `ui`, lives in main.c. */
+/* Where a drop would go (drag and drop), outlined while a drag is over. */
+enum target_kind { TARGET_NONE, TARGET_ITEM, TARGET_PLACE, TARGET_FOLDER };
+struct target {
+    enum target_kind kind;
+    long             index;     /* the item or the place                  */
+};
+
+/* Everything the window shows. One instance, `app`, lives in main.c. */
 struct explorer {
-    struct wm_window *window;
-    bool              visible;          /* not minimized                */
-    bool              focused;          /* the window has the keyboard  */
+    kui_app          *kapp;             /* the kui app (NULL: before)    */
     enum view_mode    mode;
     struct listing    list;
     enum sort_key     sort;
     bool              descending;
     bool              icons;            /* the icon view, not the list  */
     bool              in_trash;         /* the folder is in the Trash   */
-    /* The list / icons. */
-    long              focus;            /* the item with the focus box, -1 */
-    long              anchor;           /* start of a Shift selection      */
-    long              top;              /* first LINE shown (a row, or a row
-                                         * of icons)                       */
-    size_t            selected;         /* how many are selected           */
+    /* The list / icons: the selection is the items' own flags. */
+    long              focus;            /* the current item, -1           */
+    long              anchor;           /* start of a Shift selection     */
+    size_t            selected;         /* how many are selected          */
     uint64_t          selected_bytes;
-    /* The path bar: buttons, or (editing) a text field. */
-    bool              address_focused;
-    struct look_edit  address;          /* on address_text               */
-    char              address_text[FIELD_MAX];
-    int32_t           address_scroll;
+    /* The path bar: crumbs, or (editing) a text field. */
+    bool              address_editing;
+    char              address_text[FILE_PATH_MAX];
     /* The search field: filters what the folder shows. */
-    bool              search_focused;
-    struct look_edit  search;           /* on search_text                */
-    char              search_text[FIELD_MAX];
-    int32_t           search_scroll;
+    char              search_text[FILE_PATH_MAX];
     /* The sidebar. */
     struct place      places[MAX_PLACES];
     int               place_count;
@@ -620,83 +627,79 @@ struct explorer {
     bool              trash_full;
     /* The Computer page: the card with the keyboard focus. */
     int               card_focus;
-    /* Pointer state. */
-    struct hit        hover, pressed;
-    int32_t           pointer_x, pointer_y;
-    bool              dragging_thumb;
-    int32_t           drag_offset;      /* pointer to thumb top            */
-    /* Drag and drop (main.c, "DRAG AND DROP"): what a drop now would go
-     * into - a folder row (HIT_ROW), a place (HIT_PLACE) or the folder
-     * shown (HIT_LIST_EMPTY) - drawn highlighted; HIT_NONE: nothing. */
-    struct hit        drop;
+    /* Drag and drop: what a drop now would go into (commands.c). */
+    struct target     drop;
     /* The status bar's message (replaces the counts for a while). */
     char              status[160];
     bool              status_is_error;
     uint64_t          status_until;
+    bool              loading;          /* a folder is being read         */
     /* The volume shown (refreshed with the listing). */
     int               volume;           /* index in volumes, -1: none      */
     bool              read_only;        /* the folder can't be changed     */
     bool              is_root;          /* running as root: may unmount    */
                                         /* fixed disks too                 */
+    /* Shown headless from a made-up state (scene.c and the window's
+     * self-test): nothing is asked of the desktop or the disk. */
+    bool              scene;
+    /* Headless (the window's self-test, scenes): real folders may be
+     * read and changed, but no program is started and the desktop is not
+     * asked (no toasts, no drags): what would have been started is
+     * written down instead (the self-test reads it): "notepad notes.txt;" */
+    bool              headless;
+    char              scene_log[400];
+    /* The window's size in points, from the last frame (remembered when
+     * Files closes). */
+    int32_t           width, height;
+    /* The message being handled came from an agent (kui_msg.source):
+     * what only the person may do is refused again in the work itself. */
+    bool              agent;
+    /* The folder shown is in another account's home: pasting there hands
+     * things over, so it is the person's to do. */
+    bool              foreign;
 };
-extern struct explorer ui;
+extern struct explorer app;
 
-/* The path bar's buttons ("breadcrumbs"): the first stands for where the
- * path starts (Home, Computer, Trash...), then one per folder. */
+/* The path bar's crumbs: the first stands for where the path starts
+ * (Home, Computer, Trash...), then one per folder. */
 #define MAX_CRUMBS 24
 struct crumb {
-    struct gfx_rect rect;               /* empty: left out (no room)      */
     char            label[64];
     char            target[FILE_PATH_MAX];   /* where clicking it goes      */
-    int8_t          glyph;                   /* -1: none                    */
 };
-extern struct crumb crumbs[MAX_CRUMBS];
-extern int crumb_count;
+/* The crumbs of what is shown now; returns their count. */
+int  view_crumbs(struct crumb *out, int max);
 
-struct layout {
-    struct gfx_rect toolbar, back, forward, up, pathbar, search, view_list, view_icons,
-                    menu_button, close;
-    struct gfx_rect sidebar, content, header, rows, scrollbar, status;
-    int32_t col_x[COL_COUNT], col_w[COL_COUNT];
-    int     columns;            /* items per line: 1 for the list           */
-    int32_t line_h;             /* ROW_H or CELL_H                          */
-    int32_t place_y[MAX_PLACES], place_h[MAX_PLACES];
-};
-void layout_compute(struct layout *l, int32_t width, int32_t height);
-struct gfx_rect scroll_thumb(const struct layout *l);
-/* Whole lines that fit; how many lines the items need. */
-long visible_rows(const struct layout *l);
-long total_lines(const struct layout *l);
-/* Where item `index` is drawn (may be outside the visible area). */
-struct gfx_rect item_rect(const struct layout *l, long index);
-/* The Computer page's card `i`. */
-struct gfx_rect card_rect(const struct layout *l, int i);
-struct hit hit_test(int32_t x, int32_t y);
+/* The window's kui description (the app's view), and the templates it
+ * uses (the app's setup). */
+void files_view(kui_ui *ui, const void *state, void *user);
+int  view_templates(kui_ui *ui);
 const char *command_label(enum command c);
 bool command_enabled(enum command c);
+/* Only the person may run it (an agent's press is refused). */
+/* What Ctrl+Z would undo ("Undo rename"), or NULL (commands.c, UNDO). */
+const char *undo_label(void);
+bool command_person_only(enum command c);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);
-
-/* Damage tracking: what to repaint before the next present. Regions are
- * cheap to repaint (a few dozen rows at most); single items even
- * cheaper, which is what moving the selection with the arrows needs. */
-#define DIRTY_NAV     (1u << 0)
-#define DIRTY_PLACES  (1u << 1)
-#define DIRTY_LIST    (1u << 2)
-#define DIRTY_STATUS  (1u << 3)
-#define DIRTY_ALL     0xFu
-void invalidate(unsigned regions);
-void invalidate_row(long index);
-/* Repaint what is dirty and present it. */
-void view_flush(void);
 /* The listing shown was replaced or filtered: what the view keeps about
  * its items (the Trash's "Original location" texts) is out of date. */
 void view_listing_changed(void);
-
-/* Scroll so line `top` is the first shown (clamped), or just enough for
- * item `index` to be fully visible. */
-void list_scroll_to(long top);
-void list_ensure_visible(long index);
+/* Where things are: what a drop at (x, y) (pixels in the window) would
+ * land on; the place under it; and the ids of the parts the self-test
+ * and the menus at the keyboard's place use. */
+struct target view_target_at(kui_ui *ui, int32_t x, int32_t y);
+kui_id view_list_id(void);
+kui_id view_item_id(long index);
+kui_id view_place_id(int place);
+kui_id view_eject_id(int place);
+kui_id view_card_id(int card);
+kui_id view_head_id(enum column c);
+kui_id view_button_id(const char *key);     /* the toolbar's "back", "up"... */
+kui_id view_address_id(void);
+kui_id view_search_id(void);
+kui_id view_command_id(enum command c);   /* the window's command (meaning tree) */
+kui_id view_crumb_bar_id(void);
 
 /* =============================================================== main.c */
 
@@ -707,5 +710,155 @@ void set_status(const char *text, bool error);
 void navigate(const char *path, bool remember);
 /* Is the item at `path` starred? */
 bool is_starred(const char *path);
+/* Full screen, without the desktop (never in a scene). */
+bool files_standalone(void);
+/* The app's definition (kui_app_def) for a window of w x h points. */
+struct kui_app_def files_app_def(int32_t w, int32_t h);
+
+/* ------------------------------------------------------------------------
+ * Shared by the explorer's own parts: main.c (the state, the selection,
+ * reading folders, the places, starting programs, the settings),
+ * commands.c (what can be done: the commands and their jobs, the menus,
+ * drives, drag and drop) and update.c (the messages: keys, the pointer's,
+ * the timers').
+ */
+extern struct settings *files_prefs;
+#define STATUS_SHOW_MS   6000   /* a message in the status bar, this long */
+#define LOAD_SLOW_LOG_MS 1500   /* a read or sort this slow is logged     */
+/* A kui timer of the app (0 headless before the app exists); stop one
+ * (*id is cleared). */
+int  files_timer(uint32_t msg, uint32_t ms, bool repeat);
+void files_timer_stop(int *id);
+/* A line in the status bar that stays while work goes on. */
+void show_progress(const char *text);
+void status_tick(void);
+/* The app's first turn: the places and the first folder; and, should that
+ * folder fail to open, the root behind its message. */
+void files_start(void);
+void files_start_fallback(void);
+void clear_status_if(const char *text);
+/* The selection (the items' own flags, counted). */
+void set_selected(long i, bool on);
+void clear_selection(void);
+void set_focus(long i);
+void select_only(long i);
+void select_range(long from, long to, bool add);
+long primary_item(void);
+bool primary_path(char *out);
+/* Full paths of the selected items, in a new block (free it); NULL with a
+ * message if there's no memory or a path doesn't fit. */
+char (*selected_paths(size_t *count))[FILE_PATH_MAX];
+void select_names(const char *const *names, size_t count, const char *focus_name);
+bool selection_all_starred(void);
+/* The remembered lists. */
+void load_starred(void);
+void set_starred(const char *path, bool on);
+void remember_recent(const char *path);
+/* The sidebar's places and the drives. */
+void load_places(void);
+bool drive_gone(const char *path);
+/* Reading: every folder read is a task; these start one (the newest one
+ * wins), and the rest happens when it is done (load_done). */
+void reload(const char *const *select, size_t count);
+void reload_refocus(long focus);
+void go_history(int direction);
+void go_up(void);
+void leave_drive(const char *why);
+bool load_pending(void);
+bool load_stop(void);
+void load_done(const struct kui_msg *m);
+void load_tick(void);
+void rebuild_view(void);
+void resort(void);
+/* The search box's text changed (`text`, `length` bytes). */
+void search_set(const char *text, size_t length);
+/* Was the folder shown changed elsewhere since it was read? */
+bool folder_changed_outside(void);
+uint64_t files_last_load(void);
+/* Programs we start. */
+bool launch_with(const char *program, const char *option, const char *argument,
+                 const char *target);
+void launch(const char *program, const char *argument, const char *target);
+void show_properties(const char *path);
+void open_item(long index);
+void children_tick(void);
+void step_aside_tick(void);
+void children_quit(void);
+unsigned selection_archive_actions(void);
+bool extract_here_possible(void);
+void kondensar_extract(bool here);
+void kondensar_compress(void);
+void install_app(void);
+bool terminal_possible(const char *folder);
+void open_terminal(const char *folder);
+void terminal_folder(char *out);
+/* commands.c */
+bool job_running(void);
+bool job_cancel(void);
+void job_done(const struct kui_msg *m);
+void job_tick(void);
+void job_quit(void);
+void run_pending(void);
+void counted(const struct kui_msg *m);
+bool count_cancel(void);
+void ejected(const struct kui_msg *m);
+void watch_tick(void);
+void open_context_menu(int32_t x, int32_t y);
+void open_place_menu(int place, int32_t x, int32_t y);
+void open_card_menu(int card, int32_t x, int32_t y);
+void open_volume(int i);
+void eject_drive(const char *path);
+void start_drag(void);
+void drop_message(const struct kui_msg *m);
+void set_view(bool icons);
+void sort_by(enum sort_key key, bool flip_if_same);
+void commands_quit(void);
+/* update.c: the app's update and setup. */
+void files_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
+int  files_setup(kui_app *a, void *user);
+
+/* scene.c's ways in (main.c): show `fresh` as if it had just been read
+ * (taken over), star a path without saving it, open the menu of what is
+ * selected at (x, y), and let go of everything again. */
+void files_scene_install(struct listing *fresh);
+void files_scene_star(const char *path);
+void files_scene_menu(int32_t x, int32_t y);
+void files_scene_clear(void);
+
+/* ============================================================== scene.c */
+
+/* The reference pictures (golden.h): the window in a made-up home. */
+enum files_scene {
+    FILES_SCENE_LIST, FILES_SCENE_ICONS, FILES_SCENE_MENU, FILES_SCENE_COMPUTER,
+    FILES_SCENE_PROPERTIES, FILES_SCENE_COUNT
+};
+#define SCENE_W 900
+#define SCENE_H 580
+/* Draw scene `which` into a fresh `out` (free it with gfx_surface_free).
+ * 0 or -ENOMEM. */
+int  files_scene(int which, struct gfx_surface *out);
+/* The made-up home, shown in a headless window (`out`, kui_app_destroy
+ * it with files_scene_close): the window's self-test drives it. */
+int  files_scene_open(kui_app **out);
+void files_scene_step(kui_app *a, uint64_t now_ms);
+void files_scene_close(kui_app *a);
+/* Files headless on a real folder (main.c): the window's self-test copies,
+ * deletes and refuses in /tmp through it. Close it with files_scene_close. */
+/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window. */
+int  files_json(int argc, char **argv);
+/* Copy or move `paths` into `dest`, as a drop does (commands.c). */
+void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move);
+/* The message being handled came from an agent: say that `what` is the
+ * person's to do (status line and log) and return true; else false. */
+bool agent_refused(const char *what);
+/* Would opening item `index` run it (a program, or a file holding one)? */
+bool item_runs_itself(long index);
+/* Is Delete's count running (commands.c; the self-test asks)? */
+bool count_pending(void);
+/* The self-test's: use this Trash instead of the home's (NULL: the home's). */
+void files_use_trash(const char *trash);
+int  files_headless_open(const char *folder, kui_app **out);
+/* The Properties window of a made-up notes.txt (properties.c). */
+int  properties_scene(struct gfx_surface *out);
 
 #endif

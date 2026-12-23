@@ -1,5 +1,6 @@
 /*
- * page_power.c - Power: the battery, the charger and the lid.
+ * page_power.c - Power & Battery: the battery, the charger, the power
+ * mode and the lid.
  *
  * The kernel's power service reads them (HWINFO_POWER, abi/hwinfo.h
  * "power") and makes every decision itself: this page shows what it
@@ -111,202 +112,173 @@ static void format_minutes(char *out, size_t size, uint32_t minutes)
         snprintf(out, size, "%u h %02u min", minutes / 60, minutes % 60);
 }
 
-static int32_t draw(struct gfx_surface *s, struct gfx_rect area)
+static const struct hwinfo_battery *first_battery(void)
 {
-    int32_t x = area.x, w = area.w, y = area.y;
-    char line[96], value[64];
-    bool battery = battery_present();
+    for (uint32_t i = 0; battery_present() && i < pw.battery_count && i < HWINFO_BATTERIES_MAX;
+         i++)
+        if (pw.batteries[i].flags & HWINFO_BAT_PRESENT)
+            return &pw.batteries[i];
+    return NULL;
+}
+
+static void view(kui_ui *ui)
+{
+    char line[128], value[64];
+    const struct hwinfo_battery *b = first_battery();
     if (!have_pw || !(pw.flags & HWINFO_POWER_SERVICE)) {
-        y = draw_hero(s, x, y, w, ICON_POWER, "Power",
-                      "The firmware's power tables can't be read on this computer",
-                      COLOR_TEXT_3);
-    } else if (!battery) {
-        y = draw_hero(s, x, y, w, ICON_POWER, "Power",
-                      (pw.flags & HWINFO_POWER_AC_ONLINE) ? "No battery - running on mains power"
-                                                          : "No battery found",
-                      COLOR_TEXT_3);
+        part_hero(ui, ICON_POWER, "Power",
+                  "The firmware's power tables can't be read on this computer", DOT_GREY);
+    } else if (b == NULL) {
+        part_hero(ui, ICON_POWER, "Power",
+                  (pw.flags & HWINFO_POWER_AC_ONLINE) ? "No battery: running on mains power"
+                                                      : "No battery found", DOT_GREY);
     } else {
         if (percent_known(pw.percent))
-            snprintf(line, sizeof line, "%u%% - %s", (pw.percent + 5) / 10,
+            snprintf(line, sizeof line, "%u %%, %s", (pw.percent + 5) / 10,
                      state_name(pw.state));
         else
             strlcpy(line, state_name(pw.state), sizeof line);
         bool low = percent_known(pw.percent) && pw.percent <= 100 &&
                    pw.state == HWINFO_POWER_STATE_DISCHARGING;
-        y = draw_hero(s, x, y, w, ICON_POWER, "Battery", line, low ? COLOR_WARNING : COLOR_GOOD);
+        part_hero(ui, ICON_POWER, "Battery", line, low ? DOT_WARNING : DOT_GOOD);
     }
-    y += GAP_SECTION - GAP_AFTER_CARD;
 
     /* The battery: a card of facts, or one row saying there is none. */
-    y = draw_heading(s, x, y, w, "Battery");
-    int rows = 1;
-    const struct hwinfo_battery *b = NULL;
-    for (uint32_t i = 0; battery && i < pw.battery_count && i < HWINFO_BATTERIES_MAX; i++)
-        if (pw.batteries[i].flags & HWINFO_BAT_PRESENT) {
-            b = &pw.batteries[i];
-            break;
-        }
-    if (b != NULL)
-        rows = 4;
-    struct gfx_rect card = gfx_rect_make(x, y, w, 56 * rows);
-    draw_card(s, card);
+    part_heading(ui, "Battery");
+    part_card_open(ui, "battery");
     if (b == NULL) {
-        draw_row(s, gfx_rect_make(x, y, w, 56), "Charge",
-                 "A laptop's battery shows here", "none");
-        anchor_add("Charge", gfx_rect_make(x, y, w, 56));
-        y += 56;
+        part_value(ui, "Charge", "A laptop's battery shows here", "None");
     } else {
         if (percent_known(pw.percent))
-            snprintf(value, sizeof value, "%u%%", (pw.percent + 5) / 10);
+            snprintf(value, sizeof value, "%u %%", (pw.percent + 5) / 10);
         else
-            strlcpy(value, "unknown", sizeof value);
-        draw_row(s, gfx_rect_make(x, y, w, 56), "Charge", state_name(pw.state), value);
-        anchor_add("Charge", gfx_rect_make(x, y, w, 56));
-        y += 56;
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+            strlcpy(value, "Unknown", sizeof value);
+        part_value(ui, "Charge", state_name(pw.state), value);
+        if (percent_known(pw.percent))
+            kui_row(ui, .key = kui_key("charge-bar"), .width = KUI_GROW,
+                    .pad = { .left = 14, .right = 14, .bottom = 10 }) {
+                kui_progress(ui, .name = "Battery charge", .value = (int32_t)pw.percent,
+                             .min = 0, .max = 1000, .width = KUI_GROW);
+            }
+        part_line(ui);
         format_minutes(value, sizeof value, pw.minutes);
-        draw_row(s, gfx_rect_make(x, y, w, 56),
-                 pw.state == HWINFO_POWER_STATE_CHARGING ? "Full in" : "Time left",
-                 "From what the battery draws now", value);
-        y += 56;
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        part_value(ui, pw.state == HWINFO_POWER_STATE_CHARGING ? "Full in" : "Time left",
+                   "From what the battery draws now", value);
+        part_line(ui);
         if (b->wear != HWINFO_POWER_UNKNOWN)
-            snprintf(value, sizeof value, "%u%% of new", b->wear >= 1000 ? 0
-                                                         : (1000 - b->wear + 5) / 10);
+            snprintf(value, sizeof value, "%u %% of new", b->wear >= 1000 ? 0
+                                                          : (1000 - b->wear + 5) / 10);
         else
-            strlcpy(value, "unknown", sizeof value);
+            strlcpy(value, "Unknown", sizeof value);
         if (b->full_mwh != HWINFO_POWER_UNKNOWN && b->design_mwh != HWINFO_POWER_UNKNOWN)
             snprintf(line, sizeof line, "Holds %u.%u Wh of %u.%u Wh when new",
                      b->full_mwh / 1000, (b->full_mwh % 1000) / 100, b->design_mwh / 1000,
                      (b->design_mwh % 1000) / 100);
         else
             strlcpy(line, "What it holds against when it was new", sizeof line);
-        draw_row(s, gfx_rect_make(x, y, w, 56), "Health", line, value);
-        y += 56;
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
+        part_value(ui, "Health", line, value);
+        part_line(ui);
         if (b->cycles != HWINFO_POWER_UNKNOWN && b->cycles != 0)
             snprintf(value, sizeof value, "%u", b->cycles);
         else
-            strlcpy(value, "not counted", sizeof value);
-        snprintf(line, sizeof line, "%s%s%s", b->manufacturer, b->manufacturer[0] ? " " : "",
+            strlcpy(value, "Not counted", sizeof value);
+        char maker[sizeof b->manufacturer + sizeof b->model + 2];
+        snprintf(maker, sizeof maker, "%.*s%s%.*s", (int)sizeof b->manufacturer,
+                 b->manufacturer, b->manufacturer[0] ? " " : "", (int)sizeof b->model,
                  b->model[0] ? b->model : "Battery");
-        draw_row(s, gfx_rect_make(x, y, w, 56), "Charge cycles", line, value);
-        y += 56;
+        part_value(ui, "Charge cycles", maker, value);
     }
-    anchor_add("Health", gfx_rect_make(x, card.y, w, card.h));
-    y += GAP_AFTER_CARD;
-    if (pw.flags & HWINFO_POWER_AC_PRESENT) {
-        snprintf(line, sizeof line, "Charger: %s.",
-                 (pw.flags & HWINFO_POWER_AC_ONLINE) ? "plugged in" : "not plugged in");
-        y = draw_note(s, x, y, w, line);
+    if (have_pw && (pw.flags & HWINFO_POWER_AC_PRESENT)) {
+        part_line(ui);
+        part_value(ui, "Charger", NULL,
+                   (pw.flags & HWINFO_POWER_AC_ONLINE) ? "Plugged in" : "Not plugged in");
     }
-    y += GAP_SECTION;
-
-    /* The lid. */
-    y = draw_heading(s, x, y, w, "Lid");
-    static const char *const labels[2] = { "Shut down", "Do nothing" };
-    int32_t seg_w = segmented_width(labels, 2);
-    bool narrow = w - seg_w - 2 * CARD_PAD < 200;
-    int32_t row_h = narrow ? 92 : 60;
-    card = gfx_rect_make(x, y, w, row_h);
-    draw_card(s, card);
-    draw_row(s, gfx_rect_make(x, y, narrow ? w : w - seg_w - 20, narrow ? 50 : row_h),
-             "When the lid closes",
-             (pw.flags & HWINFO_POWER_LID_PRESENT) ? "Kovalen never sleeps: it shuts down cleanly"
-                                                   : "This computer has no lid", NULL);
-    anchor_add("When the lid closes", gfx_rect_make(x, y, w, row_h));
-    ui_segmented(s, x + w - CARD_PAD, narrow ? y + 66 : y + row_h / 2, ID_LID, labels, 2,
-                 lid_nothing() ? 1 : 0, app.desktop != NULL);
-    y += row_h + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "Do nothing is for working with the lid shut on an external screen. It holds "
-                  "while you are logged in; after you log out a closed lid shuts down again.") +
-        GAP_SECTION;
+    part_close(ui);
 
     /* The processor's power mode. */
-    y = draw_heading(s, x, y, w, "Power mode");
-    {
-        static const char *const modes[HWINFO_PROFILE_COUNT] = { "Power saver", "Balanced",
-                                                                  "Performance" };
-        int32_t mode_w = segmented_width(modes, HWINFO_PROFILE_COUNT);
-        bool tight = w - mode_w - 2 * CARD_PAD < 220;
-        int32_t mode_h = tight ? 92 : 60;
-        card = gfx_rect_make(x, y, w, mode_h + 56);
-        draw_card(s, card);
-        const char *detail = "How fast the processor may run, and how much power it may draw";
-        if (have_cpu() && !(pw.cpu.flags & HWINFO_CPUPM_HWP))
-            detail = "This processor has no Speed Shift: its firmware sets the clock";
-        draw_row(s, gfx_rect_make(x, y, tight ? w : w - mode_w - 20, tight ? 50 : mode_h),
-                 "Power mode", detail, NULL);
-        anchor_add("Power mode", gfx_rect_make(x, y, w, mode_h));
-        ui_segmented(s, x + w - CARD_PAD, tight ? y + 66 : y + mode_h / 2, ID_PROFILE, modes,
-                     HWINFO_PROFILE_COUNT, (int)chosen_profile(), app.desktop != NULL);
-        y += mode_h;
-        draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-        draw_row(s, gfx_rect_make(x, y, w - 60, 56), "Use Power saver on battery",
-                 "Back to your choice when the charger is plugged in", NULL);
-        anchor_add("Use Power saver on battery", gfx_rect_make(x, y, w, 56));
-        ui_switch(s, x + w - CARD_PAD, y + 28, ID_SAVER, saver_on_battery(), app.desktop != NULL);
-        y += 56 + GAP_AFTER_CARD;
-        if (have_cpu()) {
-            const struct hwinfo_cpu_power *c = &pw.cpu;
-            char idle[32];
-            if (c->cstate_count > 0)
-                snprintf(idle, sizeof idle, "%s", c->cstates[c->cstate_count - 1].name);
-            else
-                strlcpy(idle, "C1", sizeof idle);
-            snprintf(line, sizeof line, "In force now: %s%s. Speed Shift %s; idle down to %s.",
-                     c->profile == HWINFO_PROFILE_SAVER ? "Power saver"
-                     : c->profile == HWINFO_PROFILE_PERFORMANCE ? "Performance" : "Balanced",
-                     c->profile != c->profile_chosen ? " (on battery)" : "",
-                     (c->flags & HWINFO_CPUPM_HWP_ON) ? "on"
-                     : (c->flags & HWINFO_CPUPM_HWP) ? "off" : "not available", idle);
-            y = draw_note(s, x, y, w, line);
-        }
-        y += GAP_SECTION;
+    part_heading(ui, "Power mode");
+    part_card_open(ui, "mode");
+    static const char *const modes[HWINFO_PROFILE_COUNT] = { "Power saver", "Balanced",
+                                                              "Performance" };
+    const char *detail = "How fast the processor may run, and how much power it may draw";
+    if (have_cpu() && !(pw.cpu.flags & HWINFO_CPUPM_HWP))
+        detail = "This processor has no Speed Shift: its firmware sets the clock";
+    part_choices(ui, "Power mode", detail, ID_PROFILE, modes, HWINFO_PROFILE_COUNT,
+                 (int)chosen_profile(), app.desktop != NULL);
+    part_line(ui);
+    part_switch(ui, "Use Power saver on battery",
+                "Back to your choice when the charger is plugged in", ID_SAVER,
+                saver_on_battery(), app.desktop != NULL);
+    part_close(ui);
+    if (have_cpu()) {
+        const struct hwinfo_cpu_power *c = &pw.cpu;
+        char idle[32];
+        if (c->cstate_count > 0 && c->cstate_count <= HWINFO_CSTATES_MAX)
+            snprintf(idle, sizeof idle, "%.*s", (int)sizeof c->cstates[0].name,
+                     c->cstates[c->cstate_count - 1].name);
+        else
+            strlcpy(idle, "C1", sizeof idle);
+        snprintf(line, sizeof line, "In force now: %s%s. Speed Shift %s; idle down to %s.",
+                 c->profile == HWINFO_PROFILE_SAVER ? "Power saver"
+                 : c->profile == HWINFO_PROFILE_PERFORMANCE ? "Performance" : "Balanced",
+                 c->profile != c->profile_chosen ? " (on battery)" : "",
+                 (c->flags & HWINFO_CPUPM_HWP_ON) ? "on"
+                 : (c->flags & HWINFO_CPUPM_HWP) ? "off" : "not available", idle);
+        part_note(ui, line);
     }
 
+    /* The lid. */
+    part_heading(ui, "Lid");
+    part_card_open(ui, "lid");
+    static const char *const labels[2] = { "Shut down", "Do nothing" };
+    part_choices(ui, "When the lid closes",
+                 have_pw && (pw.flags & HWINFO_POWER_LID_PRESENT)
+                     ? "Kovalen never sleeps: it shuts down cleanly"
+                     : "This computer has no lid", ID_LID, labels, 2, lid_nothing() ? 1 : 0,
+                 app.desktop != NULL);
+    part_close(ui);
+    part_note(ui, "Do nothing is for working with the lid shut on an external screen. It holds "
+                  "while you are logged in; after you log out a closed lid shuts down again.");
+
     /* Low battery: fixed. */
-    y = draw_heading(s, x, y, w, "Low battery");
+    part_heading(ui, "Low battery");
     uint32_t lo = have_pw && pw.warn_low ? pw.warn_low : 10;
     uint32_t vlo = have_pw && pw.warn_very_low ? pw.warn_very_low : 5;
     uint32_t off = have_pw && pw.shutdown_at ? pw.shutdown_at : 2;
-    card = gfx_rect_make(x, y, w, 56 * 3);
-    draw_card(s, card);
-    snprintf(value, sizeof value, "%u%%", lo);
-    draw_row(s, gfx_rect_make(x, y, w, 56), "Warning", "A notification: plug in the charger",
-             value);
-    anchor_add("Low battery", gfx_rect_make(x, y, w, 56 * 3));
-    y += 56;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-    snprintf(value, sizeof value, "%u%%", vlo);
-    draw_row(s, gfx_rect_make(x, y, w, 56), "Urgent warning",
-             "A message that stays until the charger is in", value);
-    y += 56;
-    draw_separator(s, x + CARD_PAD, y, w - 2 * CARD_PAD);
-    snprintf(value, sizeof value, "%u%%", off);
-    draw_row(s, gfx_rect_make(x, y, w, 56), "Shut down",
-             "Cleanly, before the battery cuts out", value);
-    anchor_add("Shut down", gfx_rect_make(x, y, w, 56));
-    y += 56 + GAP_AFTER_CARD;
-    y = draw_note(s, x, y, w,
-                  "Only while running on the battery. Plugging in the charger cancels the "
+    char v1[16], v2[16], v3[16];
+    snprintf(v1, sizeof v1, "%u %%", lo);
+    snprintf(v2, sizeof v2, "%u %%", vlo);
+    snprintf(v3, sizeof v3, "%u %%", off);
+    part_card_open(ui, "low");
+    part_value(ui, "Warning", "A notification: plug in the charger", v1);
+    part_line(ui);
+    part_value(ui, "Urgent warning", "A message that stays until the charger is in", v2);
+    part_line(ui);
+    part_value(ui, "Shut down", "Cleanly, before the battery cuts out", v3);
+    part_close(ui);
+    part_note(ui, "Only while running on the battery. Plugging in the charger cancels the "
                   "warnings. If the firmware says the battery is critical sooner, Kovalen shuts "
                   "down then.");
-    return y - area.y;
 }
 
-static void activate(int id, int value)
+static void taken(int err)
 {
+    if (err < 0 && err != -ENODEV)
+        app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
+}
+
+static void update(int id, int value, const struct kui_msg *m)
+{
+    if (app.desktop == NULL)
+        return;
     if (id == ID_LID && (value == 0 || value == 1) && (value == 1) != lid_nothing()) {
         settings_set_string(app.desktop, "power", "lid", value == 1 ? "nothing" : "shutdown");
         if (app_save_desktop()) {
             /* The desktop hands it over too, within 2 s; do it now. */
             int err = power_policy(POWER_POLICY_LID,
                                    value == 1 ? HWINFO_LID_NOTHING : HWINFO_LID_SHUT_DOWN);
-            if (err < 0 && err != -ENODEV)
-                app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
-            else
+            taken(err);
+            if (err >= 0 || err == -ENODEV)
                 app_toast(false, value == 1 ? "Closing the lid does nothing now."
                                             : "Closing the lid shuts Kovalen down.");
         }
@@ -314,37 +286,30 @@ static void activate(int id, int value)
     if (id == ID_PROFILE && value >= 0 && value < (int)HWINFO_PROFILE_COUNT &&
         (uint32_t)value != chosen_profile()) {
         settings_set_string(app.desktop, "power", "profile", profile_keys[value]);
-        if (app_save_desktop()) {
-            int err = power_policy(POWER_POLICY_CPU_PROFILE, (uint64_t)value);
-            if (err < 0)
-                app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
-        }
+        if (app_save_desktop())
+            taken(power_policy(POWER_POLICY_CPU_PROFILE, (uint64_t)value));
     }
-    if (id == ID_SAVER) {
-        bool on = !saver_on_battery();
+    if (id == ID_SAVER && (m->value != 0) != saver_on_battery()) {
+        bool on = m->value != 0;
         settings_set_bool(app.desktop, "power", "saver_on_battery", on);
-        if (app_save_desktop()) {
-            int err = power_policy(POWER_POLICY_SAVER_ON_BATTERY, on ? 1 : 0);
-            if (err < 0)
-                app_toast(true, "Saved, but the kernel didn't take it: %s.", error_name(err));
-        }
+        if (app_save_desktop())
+            taken(power_policy(POWER_POLICY_SAVER_ON_BATTERY, on ? 1 : 0));
     }
     have_pw = power_status(&pw) == 0;
-    app_redraw();
 }
 
 const struct page page_power = {
-    .name = "Power",
+    .name = "Power & Battery",
     .key = "power",
+    .aliases = "battery",
     .keywords = "Battery=Charge|Charge|Charging=Charge|Time left=Charge|Health|Wear=Health|"
-                "Cycles=Health|When the lid closes|Lid=When the lid closes|"
+                "Cycles=Health|Charger|When the lid closes|Lid=When the lid closes|"
                 "Laptop=When the lid closes|Low battery|Shut down|Shutdown=Shut down|"
                 "Power mode|Profile=Power mode|Performance=Power mode|Power saver=Power mode|"
                 "Battery saver=Use Power saver on battery|Use Power saver on battery",
     .icon = ICON_POWER,
-    .group_end = false,
     .enter = enter,
-    .draw = draw,
-    .activate = activate,
+    .view = view,
+    .update = update,
     .tick = tick,
 };

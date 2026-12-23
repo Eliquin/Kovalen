@@ -148,7 +148,7 @@ static void draw_lock(struct gfx_surface *s, float cx, float cy, uint32_t color)
 static void draw_wifi_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     const struct net_wifi_status *w = &ns.wifi;
-    uint32_t dim = gfx_rgba(255, 255, 255, 0x40);
+    uint32_t dim = shell_track(0x40);           /* the bars not lit */
     bool connected = w->state == NET_WIFI_CONNECTED;
     int lit = !connected ? 0 : w->quality >= 75 ? 4 : w->quality >= 50 ? 3
                              : w->quality >= 25 ? 2 : 1;
@@ -173,7 +173,7 @@ void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
         return;
     }
     bool online = ns.status.state == NET_STATE_ONLINE;
-    uint32_t c = online ? color : gfx_rgba(255, 255, 255, 0x80);
+    uint32_t c = online ? color : shell_tint(0x80);
     gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx - 3, (int32_t)cy - 8, 7, 6), 1, 1, c);
     gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx - 9, (int32_t)cy + 3, 7, 6), 1, 1, c);
     gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx + 3, (int32_t)cy + 3, 7, 6), 1, 1, c);
@@ -364,16 +364,20 @@ static void pill_button(struct gfx_surface *s, struct gfx_rect r, const char *la
     if (s == NULL)
         return;
     bool hover = hovered(kind, 0);
-    uint32_t fill = primary ? (hover ? gfx_mix(ACCENT, gfx_rgb(255, 255, 255), 85) : ACCENT)
-                            : gfx_rgba(255, 255, 255, hover ? 0x40 : 0x24);
-    gfx_fill_round_rect(s, r, r.h / 2, fill);
-    gfx_draw_text_in(s, desktop.font, r, label, GFX_ALIGN_CENTER, FLAT_TEXT);
+    if (primary)
+        gfx_fill_round_rect(s, r, r.h / 2,
+                            hover ? gfx_mix(look.accent, gfx_rgb(255, 255, 255), 85) : look.accent);
+    else
+        shell_round_state(s, r, r.h / 2, hover ? SHELL_HOVER : SHELL_REST, hover ? 0x40 : 0x24,
+                          true);
+    gfx_draw_text_in(s, desktop.font, r, label, GFX_ALIGN_CENTER,
+                     primary ? look.on_accent : FLAT_TEXT);
 }
 
 static void separator(struct gfx_surface *s, int32_t *y)
 {
     if (s != NULL)
-        gfx_draw_hline(s, P.x + 14, *y + 4, P.w - 28, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+        gfx_draw_hline(s, P.x + 14, *y + 4, P.w - 28, look.separator);
     *y += 10;
 }
 
@@ -408,7 +412,7 @@ static void layout_selected(struct gfx_surface *s, int32_t *y, const struct net_
         return;
     }
     if (!(b->flags & NET_WIFI_BSS_SUPPORTED)) {
-        small_line(s, y, security_text(b->security), gfx_rgb(0xFF, 0xB0, 0x80));
+        small_line(s, y, security_text(b->security), (look.dark ? gfx_rgb(0xFF, 0xB0, 0x80) : look.warning));
         *y += 6;
         return;
     }
@@ -416,9 +420,9 @@ static void layout_selected(struct gfx_surface *s, int32_t *y, const struct net_
         struct gfx_rect f = gfx_rect_make(x, *y + 2, w - 96, 26);
         add_hit(HIT_FIELD, 0, f);
         if (s != NULL) {
-            gfx_fill_round_rect(s, f, 6, gfx_rgba(255, 255, 255, 0x22));
+            gfx_fill_round_rect(s, f, 6, look.high_contrast ? look.field : shell_tint(0x22));
             gfx_draw_round_rect(s, f, 6, 1, wf.field_focus ? FLAT_ACCENT
-                                                           : gfx_rgba(255, 255, 255, 0x50));
+                                                           : shell_line(0x50));
             struct gfx_rect t = gfx_rect_make(f.x + 8, f.y, f.w - 16, f.h);
             if (wf.password.length == 0) {
                 gfx_draw_text_in(s, desktop.font, t, "Password", GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
@@ -463,7 +467,7 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
         gfx_draw_text_in(s, desktop.font_small,
                          gfx_rect_make(P.x + 66, *y + 1, sc.x - P.x - 70, 26), w->device,
                          GFX_ALIGN_LEFT, FLAT_TEXT_DIM);
-        gfx_fill_round_rect(s, sw, 10, on ? ACCENT : gfx_rgba(255, 255, 255, 0x30));
+        gfx_fill_round_rect(s, sw, 10, on ? look.accent : shell_track(0x30));
         gfx_fill_circle(s, on ? (float)(sw.x + sw.w - 10) : (float)(sw.x + 10),
                         (float)sw.y + 10.0f, 7.0f, FLAT_TEXT);
         if (can_scan) {
@@ -477,14 +481,14 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
     *y += 28;
     /* What it is doing, or why it can't. */
     bool failed = (w->flags & NET_WIFI_FLAG_FAILED) || w->state == NET_WIFI_UNAVAILABLE;
-    uint32_t red = gfx_rgb(0xFF, 0x8A, 0x80);
+    uint32_t red = look.dark ? gfx_rgb(0xFF, 0x8A, 0x80) : look.danger;
     char text[112];
     if (w->state == NET_WIFI_CONNECTED || w->state == NET_WIFI_CONNECTING ||
         w->state == NET_WIFI_HANDSHAKE)
         snprintf(text, sizeof text, "%s: %s", wifi_state_text(w), w->ssid);
     else
         strlcpy(text, wifi_state_text(w), sizeof text);
-    small_line(s, y, text, w->state == NET_WIFI_CONNECTED ? gfx_rgb(0x7E, 0xD3, 0x8A)
+    small_line(s, y, text, w->state == NET_WIFI_CONNECTED ? (look.dark ? gfx_rgb(0x7E, 0xD3, 0x8A) : look.good)
                                                          : FLAT_TEXT_DIM);
     if (w->message[0] && (failed || w->state == NET_WIFI_STARTING))
         small_line(s, y, w->message, failed ? red : FLAT_TEXT_DIM);
@@ -507,13 +511,20 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
         struct gfx_rect r = gfx_rect_make(P.x + 8, *y, P.w - 16, LIST_ROW);
         add_hit(HIT_ROW, i, r);
         if (s != NULL) {
-            if (i == wf.selected)
-                gfx_fill_round_rect(s, r, 6, gfx_rgba(255, 255, 255, 0x18));
-            else if (hovered(HIT_ROW, i))
+            /* high contrast: the chosen network has a white edge (its
+             * row keeps white marks), the hovered one the hover face */
+            if (i == wf.selected && look.high_contrast) {
+                if (hovered(HIT_ROW, i))
+                    draw_flat_hover(s, r, 6, false);
+                gfx_draw_round_rect(s, r, 6, 2, look.text);
+            } else if (i == wf.selected) {
+                gfx_fill_round_rect(s, r, 6, shell_tint(0x18));
+            } else if (hovered(HIT_ROW, i)) {
                 draw_flat_hover(s, r, 6, false);
+            }
             float mid = (float)r.y + (float)r.h / 2.0f;
             draw_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
-                           gfx_rgba(255, 255, 255, 0x40));
+                           shell_track(0x40));
             if (b->security != NET_WIFI_SEC_OPEN)
                 draw_lock(s, (float)r.x + 34.0f, mid, FLAT_TEXT_DIM);
             const char *note = is_current(b) ? wifi_state_text(w)
@@ -546,7 +557,7 @@ static int32_t layout(struct gfx_surface *s)
                          "Network", GFX_ALIGN_LEFT, FLAT_TEXT);
         gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(P.x + 48, P.y + 28, 240, 16),
                          state_text(), GFX_ALIGN_LEFT,
-                         ns.status.state == NET_STATE_ONLINE ? gfx_rgb(0x7E, 0xD3, 0x8A)
+                         ns.status.state == NET_STATE_ONLINE ? (look.dark ? gfx_rgb(0x7E, 0xD3, 0x8A) : look.good)
                                                              : FLAT_TEXT_DIM);
     }
     int32_t y = P.y + 52;
@@ -828,8 +839,9 @@ void net_flyout_toggle(struct gfx_rect anchor)
         x = desktop.width - 4 - FLYOUT_W;
     if (x < 4)
         x = 4;
-    P = gfx_rect_make(x, desktop.work.y + 4, FLYOUT_W, 100);
-    P.h = layout(NULL);
+    P = panel_flyout(anchor, x, FLYOUT_W, 100);
+    P = panel_flyout(anchor, x, FLYOUT_W, layout(NULL));   /* now its height is known */
+    layout(NULL);                       /* its rows, where it really is */
     struct popup p = {
         .kind = POPUP_NETWORK,
         .rect = P,

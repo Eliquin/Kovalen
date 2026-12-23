@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kui/kui.h"
+#include "kui/internal.h"
 #include "programs/kui_examples.h"
 
 bool kui_host_fonts(const char *path);
@@ -92,6 +93,7 @@ static void catalog_doc(FILE *f)
 {
     uint32_t pc, ec;
     const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    const struct kui_cat_hint *hints = kui_catalog_hints(NULL);
     const struct kui_cat_element *els = kui_catalog(&ec);
     fprintf(f, "# The Kovalen UI catalogue\n\n"
                "Every element a view can hold and every property it can be given, as the\n"
@@ -102,8 +104,8 @@ static void catalog_doc(FILE *f)
                "## Properties\n\n"
                "A layout file writes each as an attribute; \"bindable\" ones may be\n"
                "`{name}`, the program's value each frame.\n\n"
-               "| Property | Value | Default | Bindable | What it is |\n"
-               "|---|---|---|---|---|\n");
+               "| Property | Value | Default | Bindable | Section | What it is |\n"
+               "|---|---|---|---|---|---|\n");
     for (uint32_t i = 0; i < pc; i++) {
         const struct kui_cat_prop *p = &props[i];
         char type[200];
@@ -126,10 +128,19 @@ static void catalog_doc(FILE *f)
         case KUI_CAT_WORDS:  snprintf(type, sizeof type, "any of: %s", p->choices); break;
         default:             snprintf(type, sizeof type, "?"); break;
         }
-        fprintf(f, "| `%s`%s | %s | %s | %s | %s |\n", p->name,
+        static const char *const groups[] = { "?", "identity", "content", "value", "behaviour",
+                                              "layout", "look", "people and agents", "parts" };
+        const struct kui_cat_hint *h = &hints[i];
+        char how[160];
+        snprintf(how, sizeof how, "%s%s%s%s%s", groups[h->group < 9 ? h->group : 0],
+                 (h->flags & KUI_CAT_H_STATE) ? "; the person changes it" : "",
+                 (h->flags & KUI_CAT_H_DATA) ? "; the program's data" : "",
+                 (h->flags & KUI_CAT_H_DERIVED) ? "; left out: " : "",
+                 (h->flags & KUI_CAT_H_DERIVED) ? h->derived : "");
+        fprintf(f, "| `%s`%s | %s | %s | %s | %s | %s |\n", p->name,
                 (p->flags & KUI_CAT_PART) ? " (template parts)" : "", type,
                 p->fallback[0] != '\0' ? p->fallback : "-",
-                (p->flags & KUI_CAT_BINDABLE) ? "yes" : "", p->summary);
+                (p->flags & KUI_CAT_BINDABLE) ? "yes" : "", how, p->summary);
     }
     fprintf(f, "\nLengths: `auto` (as big as the content), `*` or `N*` (a share of the room\n"
                "left), points, or a size token. Edges: `N`, `X,Y` or `L,T,R,B` points.\n"
@@ -156,8 +167,25 @@ static void catalog_doc(FILE *f)
                     (e->flags & KUI_CAT_CHECKABLE) ? "; can be checked" : "");
         if (e->variants != NULL)
             fprintf(f, "- Variants: %s\n", e->variants);
-        if (e->message != NULL)
-            fprintf(f, "- Sends: %s\n", e->message);
+        uint32_t mn;
+        const struct kui_cat_message *ms = kui_catalog_messages(e->name, &mn);
+        static const char *const whats[] = { "PRESS", "ACTIVATE", "EXPAND", "COLLAPSE", "CLOSE",
+            "TOGGLE", "RANGE", "RANGE_ADD", "ALL", "CURRENT", "KEY", "TEXT", "HOVER", "LEAVE",
+            "DOWN", "DRAG", "UP", "WHEEL", "MENU", "CHOSEN", "SAVED", "TASK" };
+        if (mn > 0)
+            fprintf(f, "- Sends (its msg, with .what):\n");
+        for (uint32_t k = 0; k < mn; k++) {
+            fprintf(f, "  - `%s`: %s", ms[k].what < 22 ? whats[ms[k].what] : "?", ms[k].when);
+            if (ms[k].value != NULL)
+                fprintf(f, "; .value %s", ms[k].value);
+            if (ms[k].text != NULL)
+                fprintf(f, "; .text %s", ms[k].text);
+            if (ms[k].last != NULL)
+                fprintf(f, "; .last %s", ms[k].last);
+            if (ms[k].xy != NULL)
+                fprintf(f, "; .x, .y %s", ms[k].xy);
+            fprintf(f, "\n");
+        }
         if (e->states != 0) {
             fprintf(f, "- States:");
             const char *st = kui_catalog_states();
@@ -176,7 +204,7 @@ static void catalog_doc(FILE *f)
         fprintf(f, "- Properties:");
         bool first = true;
         for (uint32_t k = 0; k < pc; k++)
-            if (e->props & (1ull << k)) {
+            if (kui_catalog_has(e, k)) {
                 fprintf(f, "%s `%s`", first ? "" : ",", props[k].name);
                 first = false;
             }
@@ -189,7 +217,66 @@ static void test_catalogue(const char *doc_path)
     uint32_t pc, ec;
     const struct kui_cat_prop *props = kui_catalog_props(&pc);
     const struct kui_cat_element *els = kui_catalog(&ec);
-    CHECK(pc <= 64, "%u properties: more than one bit mask holds", pc);
+    /* TK8a: a designer's hints - one per property, each with a section and
+     * an editor that fits its type; derived ones say from what */
+    uint32_t hc;
+    const struct kui_cat_hint *hints = kui_catalog_hints(&hc);
+    CHECK(hc == pc, "%u hints for %u properties", hc, pc);
+    for (uint32_t i = 0; i < pc && i < hc; i++) {
+        const struct kui_cat_hint *h = &hints[i];
+        const struct kui_cat_prop *p = &props[i];
+        CHECK(h->group >= KUI_CAT_G_IDENTITY && h->group <= KUI_CAT_G_PART &&
+              h->editor >= KUI_CAT_ED_NUMBER && h->editor <= KUI_CAT_ED_ELEMENT,
+              "%s: no section or editor", p->name);
+        CHECK((h->group == KUI_CAT_G_PART) == ((p->flags & KUI_CAT_PART) != 0),
+              "%s: the part section is for part-only properties", p->name);
+        CHECK(((h->flags & KUI_CAT_H_DERIVED) != 0) == (h->derived != NULL),
+              "%s: derived, and from what", p->name);
+        bool fits;
+        switch (p->type) {
+        case KUI_CAT_INT:      fits = h->editor == KUI_CAT_ED_NUMBER; break;
+        case KUI_CAT_BOOL:     fits = h->editor == KUI_CAT_ED_TOGGLE; break;
+        case KUI_CAT_LENGTH:   fits = h->editor == KUI_CAT_ED_LENGTH; break;
+        case KUI_CAT_EDGES:    fits = h->editor == KUI_CAT_ED_EDGES; break;
+        case KUI_CAT_COLOR:    fits = h->editor == KUI_CAT_ED_COLOR; break;
+        case KUI_CAT_CHOICE:   fits = h->editor == KUI_CAT_ED_CHOICE; break;
+        case KUI_CAT_WORDS:    fits = h->editor == KUI_CAT_ED_WORDS; break;
+        case KUI_CAT_SHORTCUT: fits = h->editor == KUI_CAT_ED_SHORTCUT; break;
+        case KUI_CAT_TEXT:     fits = h->editor == KUI_CAT_ED_TEXT || h->editor == KUI_CAT_ED_CLASSES;
+                               break;
+        case KUI_CAT_NAME:     fits = h->editor == KUI_CAT_ED_NAME || h->editor == KUI_CAT_ED_MESSAGE ||
+                                      h->editor == KUI_CAT_ED_TEMPLATE ||
+                                      h->editor == KUI_CAT_ED_ELEMENT;
+                               break;
+        default:               fits = false; break;
+        }
+        CHECK(fits, "%s: editor %u doesn't fit type %u", p->name, h->editor, p->type);
+    }
+    /* every element's messages: grouped in the catalogue's order, a known
+     * what, and present exactly for the elements that send something */
+    uint32_t mc;
+    const struct kui_cat_message *msgs = kui_catalog_messages(NULL, &mc);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < ec; i++) {
+        uint32_t n;
+        const struct kui_cat_message *mine = kui_catalog_messages(els[i].name, &n);
+        CHECK((els[i].message != NULL) == (n > 0), "%s: %s, but %u messages listed", els[i].name,
+              els[i].message != NULL ? els[i].message : "sends nothing", n);
+        if (n == 0)
+            continue;
+        CHECK(mine == &msgs[at], "%s's messages out of the catalogue's order", els[i].name);
+        for (uint32_t k = 0; k < n; k++) {
+            CHECK(mine[k].what <= KUI_WHAT_TASK && mine[k].when != NULL,
+                  "%s: a message without a known what or a when", els[i].name);
+            for (uint32_t j = 0; j < k; j++)
+                CHECK(mine[j].what != mine[k].what, "%s: what %u twice", els[i].name,
+                      mine[k].what);
+        }
+        at = (uint32_t)(mine - msgs) + n;
+    }
+    CHECK(at == mc, "%u messages belong to no element", mc - at);
+    CHECK(kui_catalog_messages("nosuch", &mc) == NULL && mc == 0, "no such element");
+    CHECK(pc <= 128, "%u properties: more than kui's two-word sets hold", pc);
     for (uint32_t i = 0; i < pc; i++) {
         CHECK(props[i].name != NULL && props[i].summary != NULL && props[i].fallback != NULL,
               "property %u is incomplete", i);
@@ -225,7 +312,7 @@ static void test_catalogue(const char *doc_path)
     for (uint32_t i = 0; i < ec; i++) {
         const struct kui_cat_element *e = &els[i];
         CHECK(kui_catalog_find(e->name) == e, "%s twice, or not found", e->name);
-        CHECK((e->props >> pc) == 0, "%s: a property past the list", e->name);
+        CHECK(pc >= 64 || (e->props >> pc) == 0, "%s: a property past the list", e->name);
         CHECK(e->variants == NULL || (e->props & (1ull << 4)), "%s: variants without variant",
               e->name);
         CHECK(e->summary != NULL && e->role != NULL, "%s is incomplete", e->name);
@@ -346,6 +433,115 @@ static void test_counter(const struct kui_theme *dark)
     }
     CHECK(counter_selftest() == 0, "the counter's self-test, both ways");
     kui_layout_free(layout);
+}
+
+/* -------------------------------------- the preview and inspector -- */
+
+/* TK8c: the counter's file previewed without its app - samples for its
+ * bound values - draws the C counter's pixels exactly; what has no
+ * sample is named; a slot is a placeholder; bad options are refused. */
+static void test_preview(const struct kui_theme *dark)
+{
+    kui_layout *layout = NULL;
+    struct kui_layout_error e;
+    CHECK(kui_layout_load(counter_layout_xml, sizeof counter_layout_xml - 1, &layout, &e) == 0,
+          "the counter's file");
+    if (layout == NULL)
+        return;
+    struct counter s = { .count = 7 };
+    kui_ui *a = new_ui();
+    kui_set_theme(a, dark);
+    kui_set_scale(a, 150);
+    kui_begin(a, 400, 300);
+    counter_view(a, &s, NULL);
+    CHECK(kui_end(a) == 0, "C view");
+    struct canvas ca, cb;
+    canvas_init(&ca, 400, 300);
+    canvas_init(&cb, 400, 300);
+    kui_paint(a, &ca.s, true);
+    static const struct kui_preview_sample samples[] = {
+        { "count", "7" }, { "nothing", "false" }, { "counting", "false" },
+    };
+    char missing[256] = "x";
+    struct kui_preview p = { .size = sizeof p, .theme = dark, .scale = 150, .samples = samples,
+                             .sample_count = 3, .missing = missing,
+                             .missing_size = sizeof missing };
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0, "the preview");
+    CHECK(memcmp(ca.pixels, cb.pixels, 400 * 300 * 4) == 0,
+          "the preview draws other pixels than the C counter");
+    CHECK(missing[0] == '\0', "nothing missing: %s", missing);
+    /* the same file previewed twice more: it installs into each preview */
+    p.sample_count = 1;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0, "a second preview");
+    CHECK(strcmp(missing, "nothing counting") == 0, "missing: %s", missing);
+    struct kui_preview_sample bad = { "count", "seven" };
+    p.samples = &bad;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == 0 && strstr(missing, "nothing") != NULL,
+          "a text sample stays text: %s", missing);
+    p.scale = 20;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == -EINVAL, "a scale of 20%%");
+    p.scale = 100;
+    p.size = 4;
+    CHECK(kui_layout_preview(layout, &p, &cb.s) == -EINVAL, "an old size");
+    CHECK(kui_layout_preview(NULL, &p, &cb.s) == -EINVAL, "no file");
+    kui_layout_free(layout);
+
+    /* a slot: never the program's code, a placeholder with its name */
+    static const char slotted[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <column key=\"top\" width=\"*\" height=\"*\">\n"
+        "    <slot key=\"rows\"/>\n"
+        "  </column>\n"
+        "</kui-layout>\n";
+    CHECK(kui_layout_load(slotted, sizeof slotted - 1, &layout, &e) == 0,
+          "the slotted file: line %u: %s", e.line, e.message);
+    if (layout != NULL) {
+        struct kui_preview q = { .size = sizeof q };
+        CHECK(kui_layout_preview(layout, &q, &cb.s) == 0, "a slot's preview");
+        bool marked = false;            /* the placeholder's frame is drawn */
+        for (size_t i = 0; i < 400 * 300 && !marked; i++)
+            marked = cb.pixels[i] != cb.pixels[0];
+        CHECK(marked, "the slot's placeholder is drawn");
+        kui_layout_free(layout);
+    }
+    free(ca.pixels);
+    free(cb.pixels);
+
+    /* the inspector: off unless allowed; then one element's facts */
+    kui_id add = EXAMPLE_ID("counter", "buttons", "add");
+    char *text = NULL;
+    size_t length = 0;
+    CHECK(!kui_inspect_allowed(a) && kui_inspect(a, add, &text, &length) == -EACCES && text == NULL,
+          "the inspector is off");
+    kui_set_inspect(a, true);
+    CHECK(kui_inspect(a, add, &text, &length) == 0 && text != NULL, "inspect Add one");
+    if (text != NULL) {
+        CHECK(strncmp(text, "kui-inspect 1\nelement button\n", 29) == 0 &&
+              strstr(text, "\nfont = ") == NULL &&
+              strstr(text, "\ntext = Add one\n") != NULL &&
+              strstr(text, "\nvariant = primary\n") != NULL &&
+              strstr(text, "\nrect ") != NULL && strstr(text, "\nmsg ") != NULL &&
+              strlen(text) == length, "the inspector's text:\n%s", text);
+        free(text);
+    }
+    CHECK(kui_inspect(a, 12345, &text, &length) == -ENOENT, "no such element");
+    kui_destroy(a);
+
+    /* a password box's text never comes out */
+    kui_ui *pw = new_ui();
+    kui_set_inspect(pw, true);
+    kui_begin(pw, 300, 100);
+    kui_password(pw, "hunter2", KUI_KEY("pw"), .msg = 1, .name = "Password");
+    CHECK(kui_end(pw) == 0, "password frame");
+    CHECK(kui_inspect(pw, kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("pw")),
+                      &text, &length) == 0 && text != NULL, "inspect a password box");
+    if (text != NULL) {
+        CHECK(strstr(text, "hunter2") == NULL && strstr(text, "(hidden)") != NULL,
+              "the password came out:\n%s", text);
+        free(text);
+    }
+    kui_destroy(pw);
 }
 
 /* ------------------------------------------- elements by name (TK6) -- */
@@ -790,7 +986,7 @@ static void test_every(const struct kui_theme *dark)
     kui_ui *ui = new_ui();
     kui_set_theme(ui, dark);
     CHECK(kui_layout_install(ui, l) == 0, "install");
-    CHECK(kui_layout_install(ui, l) == -EINVAL, "install twice");
+    CHECK(kui_layout_install(ui, l) == -EEXIST, "install twice");
     bool open = true;
     struct kui_layout_binding b = { .size = sizeof b, .msgs = every_msgs, .msg_count = 4,
                                     .user = &open, .text = every_text, .number = every_number,
@@ -872,6 +1068,377 @@ static void refused(const char *text, size_t length, int error, uint32_t line, c
 }
 
 #define REFUSED(text, line, why) refused((text), sizeof(text) - 1, -EINVAL, (line), (why))
+
+
+/* K523: installing a layout file is all or nothing. Its second class's
+ * name is already taken in the ui: the install is refused and leaves no
+ * class or template behind - the first class's name is free again. */
+static void test_install_all_or_nothing(void)
+{
+    static const char body[] =
+        "<kui-layout version=\"1\">\n"
+        "  <class name=\"first\"><set font=\"strong\"/></class>\n"
+        "  <class name=\"taken\"><set font=\"strong\"/></class>\n"
+        "  <template name=\"t\"><stack><text source=\"label\"/></stack></template>\n"
+        "  <row/>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    kui_ui *ui = new_ui();
+    CHECK(kui_class_add(ui, "taken", NULL, 0) == 0, "the clashing class");
+    uint32_t classes = ui->class_count, templates = ui->template_count;
+    CHECK(kui_layout_install(ui, l) == -EEXIST, "a taken name refused");
+    CHECK(ui->class_count == classes && ui->template_count == templates,
+          "a refused install left %u classes, %u templates (was %u, %u)", ui->class_count,
+          ui->template_count, classes, templates);
+    CHECK(kui_class_add(ui, "first", NULL, 0) == 0, "the first class's name is free again");
+    kui_destroy(ui);
+    /* on a ui without the clash it installs, and fully */
+    ui = new_ui();
+    classes = ui->class_count;
+    templates = ui->template_count;
+    CHECK(kui_layout_install(ui, l) == 0, "install");
+    CHECK(ui->class_count == classes + 2 && ui->template_count == templates + 1,
+          "installed %u classes, %u templates", ui->class_count - classes,
+          ui->template_count - templates);
+    kui_destroy(ui);
+    /* no room: refused before anything is added */
+    ui = new_ui();
+    char name[16];
+    for (uint32_t i = ui->class_count; i < KUI_MAX_CLASSES - 1; i++) {
+        snprintf(name, sizeof name, "c%u", i);
+        kui_class_add(ui, name, NULL, 0);
+    }
+    classes = ui->class_count;
+    r = kui_layout_install(ui, l);
+    CHECK(r == -E2BIG && ui->class_count == classes,
+          "one class's room for two: refused (%d), nothing added (%u, was %u)", r,
+          ui->class_count, classes);
+    kui_destroy(ui);
+    kui_layout_free(l);
+}
+
+/* K528: one file in several uis at once, each using its own template ids
+ * (the uis have different templates before it); twice in one ui refused;
+ * a ui destroyed and a new file loaded (perhaps at the same address) is
+ * still told apart. */
+static void test_install_many(void)
+{
+    static const char body[] =
+        "<kui-layout version=\"1\">\n"
+        "  <class name=\"loud\"><set font=\"strong\"/></class>\n"
+        "  <template name=\"t\"><stack><text source=\"label\"/></stack></template>\n"
+        "  <button text=\"Go\" template=\"t\" classes=\"loud\"/>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    CHECK(kui_layout_load(body, strlen(body), &l, &e) == 0, "load: %s", e.message);
+    if (l == NULL)
+        return;
+    const struct kui_template *t = kui_layout_template(l, "t");
+    kui_ui *a = new_ui(), *b = new_ui();
+    uint32_t spare;
+    CHECK(kui_template_add(b, t, &spare) == 0 && kui_template_add(b, t, &spare) == 0,
+          "b has two templates first");
+    CHECK(kui_layout_install(a, l) == 0 && kui_layout_install(b, l) == 0, "installed in both");
+    CHECK(kui_layout_install(a, l) == -EEXIST, "twice in one ui refused");
+    kui_ui *uis[2] = { a, b };
+    uint32_t want[2] = { a->template_count, b->template_count };
+    for (int i = 0; i < 2; i++) {
+        kui_begin(uis[i], 200, 60);
+        CHECK(kui_layout_view(uis[i], l, NULL) == 0, "view %d", i);
+        kui_end(uis[i]);
+        uint32_t got = 0;
+        for (uint32_t n = 0; n < uis[i]->node_count; n++)
+            if (uis[i]->nodes[n].kind == KUI_BUTTON)
+                got = uis[i]->nodes[n].p.template_id;
+        CHECK(got == want[i], "ui %d: the button's template %u, want %u", i, got, want[i]);
+    }
+    kui_destroy(a);
+    kui_layout_free(l);
+    /* a new file is a new file, wherever it lands */
+    l = NULL;
+    CHECK(kui_layout_load(body, strlen(body), &l, &e) == 0, "reload");
+    kui_begin(b, 200, 60);
+    CHECK(kui_layout_view(b, l, NULL) == -ENOENT, "a new file isn't installed in b");
+    kui_end(b);
+    kui_destroy(b);
+    /* the limit */
+    kui_ui *c = new_ui();
+    kui_layout *files[KUI_MAX_LAYOUTS + 1];
+    static const char empty[] = "<kui-layout version=\"1\"><row/></kui-layout>";
+    int r = 0;
+    for (int i = 0; i <= KUI_MAX_LAYOUTS; i++) {
+        files[i] = NULL;
+        CHECK(kui_layout_load(empty, strlen(empty), &files[i], &e) == 0, "load %d", i);
+        r = files[i] == NULL ? -1 : kui_layout_install(c, files[i]);
+        CHECK(r == (i < KUI_MAX_LAYOUTS ? 0 : -E2BIG), "file %d: %d", i, r);
+    }
+    for (int i = 0; i <= KUI_MAX_LAYOUTS; i++)
+        kui_layout_free(files[i]);
+    kui_destroy(c);
+    kui_layout_free(l);
+}
+
+
+/* TK8a: person-only in a file: the column and the button in it are the
+ * person's; an agent's press is refused, the person's isn't; saving gives
+ * the same bytes. */
+static void test_person_only(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <column key=\"danger\" person-only=\"true\">\n"
+        "    <button key=\"wipe\" msg=\"wipe\">Wipe</button>\n"
+        "  </column>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    static const struct kui_layout_msg msgs[] = { { "wipe", 7 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 200, 100);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    static char text[4096];
+    kui_meaning(ui, text, sizeof text);
+    const char *wipe = strstr(text, "name=\"Wipe\"");
+    CHECK(wipe != NULL && strstr(wipe, " for=person") != NULL, "the button is the person's");
+    /* its id, from the meaning tree, as an agent would find it */
+    unsigned long long raw = 0;
+    const char *at = wipe != NULL ? wipe : text;
+    while (at > text && strncmp(at, " id=", 4) != 0)
+        at--;
+    CHECK(sscanf(at, " id=%llx", &raw) == 1, "the button's id");
+    kui_id id = (kui_id)raw;
+    CHECK(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == -EACCES, "an agent's press");
+    CHECK(kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0, "the person's: %s",
+          kui_refusal(ui));
+    kui_destroy(ui);
+    kui_layout_free(l);
+}
+
+
+/* TK9: content-colors in a file and through kui_element (the Lua path):
+ * the 65th property, past 1.0's mask. Read, saved back byte for byte, and
+ * under high contrast the marked box keeps its red while the other gives
+ * way; refused where an element has no colours and on a template's part. */
+static void test_content_colors(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <row key=\"r\">\n"
+        "    <box key=\"kept\" width=\"20\" height=\"10\" background=\"#FFFF0000\" content-colors=\"true\"/>\n"
+        "    <box key=\"gone\" width=\"20\" height=\"10\" background=\"#FFFF0000\"/>\n"
+        "  </row>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    kui_ui *ui = new_ui();
+    struct kui_choices c = *kui_get_choices(NULL);
+    c.high_contrast = true;
+    CHECK(kui_set_choices(ui, &c) == 0, "high contrast on");
+    struct kui_layout_binding b = { .size = sizeof b };
+    kui_begin(ui, 60, 20);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    struct canvas cv;
+    canvas_init(&cv, 60, 20);
+    kui_paint(ui, &cv.s, true);
+    CHECK((cv.pixels[5 * 60 + 10] & 0xFFFFFFu) == 0xFF0000u, "content-colors: still red (%06x)",
+          cv.pixels[5 * 60 + 10] & 0xFFFFFFu);
+    uint32_t window = kui_get_theme(ui)->color[KUI_C_WINDOW] & 0xFFFFFFu;
+    CHECK((cv.pixels[5 * 60 + 30] & 0xFFFFFFu) == window, "the other: the window (%06x)",
+          cv.pixels[5 * 60 + 30] & 0xFFFFFFu);
+    free(cv.pixels);
+    /* kui_element, as Lua's ui:box{...} passes it */
+    char why[160];
+    kui_begin(ui, 60, 20);
+    struct kui_attr yes[] = { { "key", "k" }, { "background", "#00FF00" },
+                              { "content-colors", "true" } };
+    CHECK(kui_element(ui, "box", yes, 3, 0, NULL, why, sizeof why) == 0, "kui_element: %s", why);
+    struct kui_attr no[] = { { "content-colors", "true" } };
+    CHECK(kui_element(ui, "separator", no, 1, 0, NULL, why, sizeof why) == -EINVAL &&
+          strstr(why, "no property") != NULL, "a separator has no colours: %s", why);
+    kui_end(ui);
+    kui_destroy(ui);
+    kui_layout_free(l);
+    REFUSED(HEAD "<separator content-colors=\"true\"/></kui-layout>", 2, "no property");
+    REFUSED(HEAD "<template name=\"t\"><stack content-colors=\"true\"/></template></kui-layout>",
+            2, "no property");
+    REFUSED(HEAD "<box content-colors=\"maybe\"/></kui-layout>", 2, "");
+    const struct kui_cat_element *box = kui_catalog_find("box");
+    uint32_t pc = 0;
+    const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    CHECK(pc == 65 && strcmp(props[64].name, "content-colors") == 0 &&
+          kui_catalog_has(box, 64) && !kui_catalog_has(kui_catalog_find("separator"), 64),
+          "the catalogue lists it, past the 64-bit mask");
+}
+
+/* K532: an element's pointer shape in a file (the 64th property, after
+ * the part-only ones): read, saved back byte for byte, shown over the
+ * element; an unknown shape refused; and kui_catalog_has answers as the
+ * 1.0 mask does for every element and property. */
+static void test_cursor_in_files(void)
+{
+    static const char body[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <row key=\"r\">\n"
+        "    <button key=\"grip\" msg=\"m\" cursor=\"resize-lr\">Grip</button>\n"
+        "    <button key=\"plain\" msg=\"m\">Plain</button>\n"
+        "  </row>\n"
+        "</kui-layout>\n";
+    kui_layout *l = NULL;
+    struct kui_layout_error e;
+    int r = kui_layout_load(body, strlen(body), &l, &e);
+    CHECK(r == 0, "load: %d, line %u: %s", r, e.line, e.message);
+    if (r != 0)
+        return;
+    char *saved = NULL;
+    size_t saved_len = 0;
+    CHECK(kui_layout_save(l, &saved, &saved_len) == 0 && saved_len == strlen(body) &&
+          memcmp(saved, body, saved_len) == 0, "saved again: %.*s", (int)saved_len,
+          saved != NULL ? saved : "");
+    free(saved);
+    static const struct kui_layout_msg msgs[] = { { "m", 5 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 100);
+    CHECK(kui_layout_view(ui, l, &b) == 0, "view");
+    CHECK(kui_end(ui) == 0, "end");
+    kui_id row = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("r"));
+    struct gfx_rect grip = { 0 }, plain = { 0 };
+    CHECK(kui_rect_of(ui, kui_child_id(row, kui_key("grip")), &grip) &&
+          kui_rect_of(ui, kui_child_id(row, kui_key("plain")), &plain), "both buttons");
+    struct kui_event m = { .size = sizeof m, .kind = KUI_EV_POINTER_MOVE, .x = grip.x + 5,
+                           .y = grip.y + 5 };
+    kui_event(ui, &m);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_RESIZE_LR, "over the grip: %d", (int)kui_cursor(ui));
+    m.x = plain.x + 5;
+    m.y = plain.y + 5;
+    kui_event(ui, &m);
+    CHECK(kui_cursor(ui) == KUI_CURSOR_ARROW, "over the plain button");
+    kui_destroy(ui);
+    kui_layout_free(l);
+
+    static const char bad[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<kui-layout version=\"1\">\n"
+        "  <box cursor=\"sideways\"/>\n"
+        "</kui-layout>\n";
+    CHECK(kui_layout_load(bad, strlen(bad), &l, &e) == -EINVAL && l == NULL,
+          "an unknown shape is refused");
+
+    uint32_t pc = 0, ec = 0;
+    const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    const struct kui_cat_element *els = kui_catalog(&ec);
+    uint32_t cursor = pc;
+    for (uint32_t i = 0; i < pc; i++)
+        if (strcmp(props[i].name, "cursor") == 0)
+            cursor = i;
+    CHECK(cursor == 63, "cursor is the 1.0 mask's last property (%u of %u)", cursor, pc);
+    for (uint32_t i = 0; i < ec; i++) {
+        for (uint32_t p = 0; p < pc && p < 64; p++)
+            CHECK(kui_catalog_has(&els[i], p) == (((els[i].props >> p) & 1) != 0),
+                  "%s, %s: the call and the mask agree", els[i].name, props[p].name);
+        /* past the mask: content-colors goes with a colour property */
+        uint64_t colours = (1ull << KUI__P_BACKGROUND) | (1ull << KUI__P_BORDER) |
+                           (1ull << KUI__P_COLOR);
+        CHECK(kui_catalog_has(&els[i], KUI__P_CONTENT_COLORS) == ((els[i].props & colours) != 0),
+              "%s: content-colors with its colours", els[i].name);
+        CHECK(!kui_catalog_has(&els[i], pc) && !kui_catalog_has(&els[i], UINT32_MAX),
+              "%s: past the catalogue", els[i].name);
+    }
+    CHECK(!kui_catalog_has(NULL, 0), "no element");
+    const struct kui_cat_element *button = kui_catalog_find("button");
+    CHECK(kui_catalog_has(button, cursor), "a button takes a cursor");
+}
+
+
+/* TK8a: what elements really send is what the catalogue lists. Each input
+ * element a file may hold, alone in a column with a msg, is pressed (as
+ * the program would, kui_act) and its message's what looked up in the
+ * catalogue's list for it. Elements that need a parent of their own (a
+ * tab in tabs, ...) or have no press are counted apart. */
+static void test_messages_listed(void)
+{
+    uint32_t ec;
+    const struct kui_cat_element *els = kui_catalog(&ec);
+    static const struct kui_layout_msg msgs[] = { { "go", 9 } };
+    struct kui_layout_binding b = { .size = sizeof b, .msgs = msgs, .msg_count = 1 };
+    uint32_t pressed = 0, alone = 0;
+    for (uint32_t i = 0; i < ec; i++) {
+        const struct kui_cat_element *e = &els[i];
+        if (!(e->flags & KUI_CAT_IN_FILES) || !(e->flags & KUI_CAT_INPUT) || e->message == NULL ||
+            !(e->props & (1ull << KUI__P_MSG)))
+            continue;
+        char body[512];
+        snprintf(body, sizeof body,
+                 "<kui-layout version=\"1\">\n<column>\n<%s key=\"x\" msg=\"go\">%s</%s>\n"
+                 "</column>\n</kui-layout>\n", e->name,
+                 e->content == KUI_CAT_LABEL ? "A" : "", e->name);
+        kui_layout *l = NULL;
+        struct kui_layout_error err;
+        if (kui_layout_load(body, strlen(body), &l, &err) != 0) {
+            alone++;                    /* needs its own parent */
+            continue;
+        }
+        kui_ui *ui = new_ui();
+        kui_begin(ui, 300, 200);
+        int r = kui_layout_view(ui, l, &b);
+        kui_end(ui);
+        kui_id id = 0;
+        for (uint32_t n = 0; n < ui->node_count; n++)
+            if (ui->nodes[n].kind == e->kind && ui->nodes[n].part == NULL)
+                id = ui->nodes[n].id;
+        struct kui_msg m;
+        if (r == 0 && id != 0 && kui_act(ui, id, KUI_ACT_PRESS, KUI_SOURCE_PROGRAM, 0) == 0 &&
+            kui_message(ui, &m)) {
+            pressed++;
+            uint32_t n;
+            const struct kui_cat_message *listed = kui_catalog_messages(e->name, &n);
+            bool found = false;
+            for (uint32_t k = 0; k < n; k++)
+                found |= listed[k].what == m.what;
+            CHECK(found, "%s sent what %u, which the catalogue doesn't list", e->name, m.what);
+            CHECK(m.msg == 9, "%s sent msg %u", e->name, m.msg);
+        } else {
+            alone++;
+        }
+        kui_destroy(ui);
+        kui_layout_free(l);
+    }
+    CHECK(pressed >= 12, "only %u elements pressed (%u not alone)", pressed, alone);
+    if (getenv("KUI_LAYOUT_VERBOSE") != NULL)
+        printf("messages: %u elements pressed, %u need more around them\n", pressed, alone);
+}
 
 static void test_refusals(void)
 {
@@ -1193,10 +1760,17 @@ int main(int argc, char **argv)
         return 2;
     test_catalogue(argv[3]);
     test_counter(&dark);
+    test_preview(&dark);
     test_elements(&dark);
     test_builtin_templates();
     test_every(&dark);
     test_refusals();
+    test_install_all_or_nothing();
+    test_install_many();
+    test_person_only();
+    test_content_colors();
+    test_cursor_in_files();
+    test_messages_listed();
     if (failures != 0) {
         fprintf(stderr, "kui_layout_test: %d checks failed\n", failures);
         return 1;

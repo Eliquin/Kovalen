@@ -8,6 +8,7 @@
 #include "app.h"
 #include "lib/crc32.h"
 #include "startup.h"
+#include "golden.h"
 
 static int checks, failed;
 
@@ -610,21 +611,21 @@ static void test_columns(void)
 
 static void test_tray_and_shortcut(void)
 {
-    struct wm_tray_menu_item items[TRAY_ITEM_COUNT];
+    struct tray_line items[TRAY_ITEM_COUNT];
     tray_menu_items(items, false, "Indexed 2 hours ago");
-    CHECK(TRAY_ITEM_COUNT <= WM_TRAY_MENU_ITEMS, "fits a menu message");
+    CHECK(TRAY_ITEM_COUNT <= KUI_TRAY_ITEMS_MAX, "fits a menu");
     CHECK(strcmp(items[TRAY_SHOW].label, "Show Search") == 0 &&
-          (items[TRAY_SHOW].flags & WM_TRAY_ITEM_BOLD), "Show Search, bold");
+          (items[TRAY_SHOW].flags & KUI_TRAY_ITEM_BOLD), "Show Search, bold");
     CHECK(strcmp(items[TRAY_INDEX_NOW].label, "Index now") == 0 &&
-          !(items[TRAY_INDEX_NOW].flags & WM_TRAY_ITEM_DISABLED), "Index now");
+          !(items[TRAY_INDEX_NOW].flags & KUI_TRAY_ITEM_DISABLED), "Index now");
     CHECK(strcmp(items[TRAY_STATUS].label, "Indexed 2 hours ago") == 0 &&
-          (items[TRAY_STATUS].flags & WM_TRAY_ITEM_DISABLED), "the status, greyed");
-    CHECK(items[TRAY_SEPARATOR].flags & WM_TRAY_ITEM_SEPARATOR, "a separator");
+          (items[TRAY_STATUS].flags & KUI_TRAY_ITEM_DISABLED), "the status, greyed");
+    CHECK(items[TRAY_SEPARATOR].flags & KUI_TRAY_ITEM_SEPARATOR, "a separator");
     CHECK(strcmp(items[TRAY_SETTINGS].label, "Settings") == 0 &&
           strcmp(items[TRAY_QUIT].label, "Quit") == 0, "Settings, Quit");
-    tray_menu_items(items, true, "Indexing... 1,234 found and a very long tail that is cut");
-    CHECK(items[TRAY_INDEX_NOW].flags & WM_TRAY_ITEM_DISABLED, "greyed while indexing");
-    CHECK(strlen(items[TRAY_STATUS].label) < WM_TRAY_LABEL_MAX, "a long status is cut");
+    tray_menu_items(items, true, "Indexing... 1,234 found and a very long tail that is cut \xC3\xA9t\xC3\xA9");
+    CHECK(items[TRAY_INDEX_NOW].flags & KUI_TRAY_ITEM_DISABLED, "greyed while indexing");
+    CHECK(strlen(items[TRAY_STATUS].label) < KUI_TRAY_LABEL_MAX, "a long status is cut");
 
     CHECK(search_prefs_is_hotkey(KEY_SPACE, MOD_LEFT_CTRL, KEY_ACTION_PRESS), "Ctrl+Space");
     CHECK(search_prefs_is_hotkey(KEY_SPACE, MOD_RIGHT_CTRL | MOD_NUM_LOCK, KEY_ACTION_PRESS),
@@ -673,6 +674,32 @@ static void test_format(void)
     CHECK(strlen(t) < 4, "cut: %s", t);
 }
 
+/* The window drawn headless (main.c's scenes), its pixels hashed: the
+ * pictures of Search on kui (TK7; taken before the move, compared, and
+ * the owner keeps kui's look). A changed hash is
+ * printed with the new number; the picture is looked at (--golden-out)
+ * before the number here changes. */
+static void test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[SEARCH_SCENE_COUNT] = {
+        [SEARCH_SCENE_RESULTS] = { "results", 0x018087dbe5f1bc21ull },
+        [SEARCH_SCENE_MENU]    = { "menu", 0x9b682566ee71bba8ull },
+        [SEARCH_SCENE_EMPTY]   = { "empty", 0x50d50cd6e2eeaa14ull },
+        [SEARCH_SCENE_OPTIONS] = { "settings", 0x2ff4fa21bfac4dc2ull },
+        [SEARCH_SCENE_FOLDERS] = { "folders", 0x9602c0c03ab26257ull },
+    };
+    for (int i = 0; i < SEARCH_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = search_scene(i, &s);
+        CHECK(r == 0, "scene %s drawn: %d", scenes[i].name, r);
+        if (r < 0)
+            continue;
+        CHECK(golden_check("search", scenes[i].name, &s, scenes[i].expected) == 0,
+              "the picture %s", scenes[i].name);
+        free(s.pixels);
+    }
+}
+
 int search_selftest(void)
 {
     printf("search self-test\n");
@@ -688,6 +715,12 @@ int search_selftest(void)
     test_columns();
     test_tray_and_shortcut();
     test_format();
+    test_pictures();
+    /* the window, as a person uses it (main.c) */
+    int window = search_window_selftest();
+    checks++;
+    if (window > 0)
+        failed += window;
     printf("  %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }

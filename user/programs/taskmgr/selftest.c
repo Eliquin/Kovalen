@@ -11,7 +11,9 @@
  *
  * What is checked: the ring buffers, CPU deltas, rates and graph scales,
  * which graph sample is under the pointer, sorting and searching (all
- * thirteen columns), the column chooser and its layout, process trees,
+ * the columns), each program's traffic rates (the Disk and Network
+ * columns) and the JSON writer (`--json`: escaping, hostile names, a
+ * buffer too small), the column chooser and its layout, process trees,
  * which menu items apply, the memory composition bar, every number
  * format; the Processes page's groups (whose is what, the grouped and
  * folded views, the kernel's line), the Services page's list built from
@@ -22,6 +24,8 @@
  * (src/proc/taskman_test.c) runs this.
  */
 #include "taskmgr.h"
+#include "golden.h"
+#include "gfx/system.h"
 
 static int failures;
 static int checks;
@@ -1395,6 +1399,585 @@ static void test_startup(void)
     settings_close(s);
 }
 
+/* ------------------------------------------- traffic, Run, JSON (TK7) -- */
+
+/* A row with traffic counters, for rows_compute_io. */
+static struct proc_row io_row(int64_t pid, bool known, uint64_t disk, uint64_t net)
+{
+    struct proc_row r;
+    memset(&r, 0, sizeof r);
+    r.pid = pid;
+    r.io_known = known;
+    r.disk_bytes = disk;
+    r.net_bytes = net;
+    return r;
+}
+
+static void test_traffic(void)
+{
+    struct proc_row old[3] = { io_row(5, true, 1000, 0), io_row(7, false, 0, 0),
+                               io_row(9, true, 5000, 900) };
+    struct proc_row now[5] = { io_row(5, true, 3000, 500), io_row(6, true, 400, 40),
+                               io_row(7, true, 100, 100), io_row(8, false, 0, 0),
+                               io_row(9, true, 4000, 1900) };
+    rows_compute_io(now, 5, NULL, 0, 1000);            /* no baseline: nothing */
+    for (int i = 0; i < 5; i++)
+        CHECK(!now[i].io_rated);
+    rows_compute_io(now, 5, old, 3, 1000);
+    CHECK(now[0].io_rated);
+    CHECK_EQ(now[0].disk_rate, 2000);
+    CHECK_EQ(now[0].net_rate, 500);
+    CHECK(now[1].io_rated);                             /* started since: all of it */
+    CHECK_EQ(now[1].disk_rate, 400);
+    CHECK(!now[2].io_rated);                            /* no counters last time */
+    CHECK(!now[3].io_rated);                            /* not told (another account) */
+    CHECK(now[4].io_rated);
+    CHECK_EQ(now[4].disk_rate, 0);                      /* went backwards: 0, not 2^64 */
+    CHECK_EQ(now[4].net_rate, 1000);
+    rows_compute_io(now, 5, old, 3, 0);                 /* no time passed */
+    CHECK(!now[0].io_rated);
+
+    /* sorting: not told sorts below 0 B/s */
+    struct proc_row a = io_row(1, true, 0, 0), b = io_row(2, false, 0, 0);
+    a.io_rated = true;
+    CHECK(row_compare(&a, &b, COLUMN_DISK) > 0);
+    CHECK(row_compare(&b, &a, COLUMN_NETWORK) < 0);
+    a.disk_rate = 10;
+    struct proc_row c = a;
+    c.disk_rate = 20;
+    CHECK(row_compare(&a, &c, COLUMN_DISK) < 0);
+
+    /* the columns: off by default, chosen by their words */
+    CHECK((columns_default() & (COLUMN_BIT(COLUMN_DISK) | COLUMN_BIT(COLUMN_NETWORK))) == 0);
+    const char *words[] = { "disk", "network" };
+    uint32_t shown = columns_from_words(words, 2);
+    CHECK(shown & COLUMN_BIT(COLUMN_DISK));
+    CHECK(shown & COLUMN_BIT(COLUMN_NETWORK));
+    CHECK(shown & COLUMN_BIT(COLUMN_NAME));
+
+    /* the cells: a rate; "-" when not told; nothing while the first
+     * sample is the only one */
+    char text[64];
+    a.disk_rate = 2048;
+    a.net_rate = 1000;
+    processes_cell_text(&a, COLUMN_DISK, text, sizeof text);
+    char want[64];
+    format_bytes_rate(2048, want, sizeof want);
+    CHECK_STR(text, want);
+    processes_cell_text(&a, COLUMN_NETWORK, text, sizeof text);
+    format_bits_rate(8000, want, sizeof want);
+    CHECK_STR(text, want);
+    processes_cell_text(&b, COLUMN_DISK, text, sizeof text);
+    CHECK_STR(text, "-");
+    struct proc_row first = io_row(3, true, 10, 10);
+    processes_cell_text(&first, COLUMN_NETWORK, text, sizeof text);
+    CHECK_STR(text, "");
+    first.finished = true;
+    first.io_known = false;
+    processes_cell_text(&first, COLUMN_DISK, text, sizeof text);
+    CHECK_STR(text, "");                                /* ended: nothing, not "-" */
+}
+
+static void test_json_string(void)
+{
+    char out[64];
+    CHECK_EQ(json_string(out, sizeof out, "plain", SIZE_MAX), 7);
+    CHECK_STR(out, "\"plain\"");
+    json_string(out, sizeof out, "a\"b\\c\n\x01\x7f", SIZE_MAX);
+    CHECK_STR(out, "\"a\\\"b\\\\c\\u000a\\u0001\\u007f\"");
+    json_string(out, sizeof out, "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80", SIZE_MAX);
+    CHECK_STR(out, "\"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"");    /* UTF-8 kept */
+    json_string(out, sizeof out, "\xFF", SIZE_MAX);
+    CHECK_STR(out, "\"\\ufffd\"");
+    json_string(out, sizeof out, "\xC0\x80", SIZE_MAX);       /* overlong NUL */
+    CHECK_STR(out, "\"\\ufffd\\ufffd\"");
+    json_string(out, sizeof out, "\xED\xA0\x80", SIZE_MAX);   /* a surrogate */
+    CHECK_STR(out, "\"\\ufffd\\ufffd\\ufffd\"");
+    json_string(out, sizeof out, "\xE2\x82", SIZE_MAX);       /* cut short */
+    CHECK_STR(out, "\"\\ufffd\\ufffd\"");
+    json_string(out, sizeof out, "abc", 2);                   /* the length counts */
+    CHECK_STR(out, "\"ab\"");
+    /* too small: cut whole, never half an escape, and still quoted */
+    CHECK_EQ(json_string(out, 8, "abcdefgh", SIZE_MAX), 7);
+    CHECK_STR(out, "\"abcde\"");
+    CHECK_EQ(json_string(out, 8, "abc\"def", SIZE_MAX), 7);
+    CHECK_STR(out, "\"abc\\\"\"");
+    CHECK_EQ(json_string(out, 7, "abc\"def", SIZE_MAX), 5);
+    CHECK_STR(out, "\"abc\"");
+    CHECK_EQ(json_string(out, 2, "x", SIZE_MAX), 0);
+    CHECK_STR(out, "");
+}
+
+/* The brackets of a JSON text pair up outside its strings, and every
+ * string ends: enough to tell a cut or broken document. */
+static bool json_balanced(const char *text)
+{
+    char stack[16];
+    size_t depth = 0;
+    bool in_string = false;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (in_string) {
+            if (*p == '\\' && p[1] != '\0')
+                p++;
+            else if (*p == '"')
+                in_string = false;
+            else if ((unsigned char)*p < 0x20)
+                return false;
+            continue;
+        }
+        if (*p == '"')
+            in_string = true;
+        else if (*p == '{' || *p == '[') {
+            if (depth == sizeof stack)
+                return false;
+            stack[depth++] = *p == '{' ? '}' : ']';
+        } else if (*p == '}' || *p == ']') {
+            if (depth == 0 || stack[--depth] != *p)
+                return false;
+        }
+    }
+    return depth == 0 && !in_string;
+}
+
+/* The JSON document of the scene's made-up machine. */
+static void test_json_document(void)
+{
+    static char doc[384 * 1024];
+    size_t n = taskmgr_json(&app.monitor, app.our_uid, doc, sizeof doc);
+    CHECK(n > 0);
+    CHECK_EQ(strlen(doc), n);
+    CHECK(json_balanced(doc));
+    static const char start[] = "{\"format\":\"kovalen.taskmgr/1\",";
+    CHECK(strncmp(doc, start, sizeof start - 1) == 0);
+    CHECK(strstr(doc, "\"cpu\":{\"count\":4,\"percent\":24.0,\"per_cpu\":[41.2,18.8,9.5,26.3]")
+          != NULL);
+    CHECK(strstr(doc, "{\"pid\":109,\"parent\":105,\"name\":\"spin\",\"user\":\"alice\","
+                      "\"uid\":1000,\"group\":\"yours\",\"state\":\"running\","
+                      "\"cpu_percent\":24.7,") != NULL);
+    CHECK(strstr(doc, "\"network_bits_per_s\":7372800}") != NULL);
+    /* another account's traffic: null (not told), never 0 */
+    const char *securityk = strstr(doc, "\"name\":\"securityk\"");
+    CHECK(securityk != NULL);
+    const char *traffic = securityk != NULL ? strstr(securityk, "\"disk_bytes_per_s\":")
+                                            : NULL;
+    CHECK(traffic != NULL && strncmp(traffic, "\"disk_bytes_per_s\":null", 23) == 0);
+    CHECK(strstr(doc, "\"kind\":\"init\"") != NULL);
+    CHECK(strstr(doc, "\"kind\":\"service\"") != NULL);
+    /* a buffer too small: nothing, never a cut document */
+    static char small[512];
+    CHECK_EQ(taskmgr_json(&app.monitor, app.our_uid, small, sizeof small), 0);
+    CHECK_STR(small, "");
+    /* a name with quotes and a control character stays one string */
+    struct proc_row keep = app.monitor.rows[8];
+    strlcpy(app.monitor.rows[8].name, "sp\"in\x01", sizeof app.monitor.rows[8].name);
+    n = taskmgr_json(&app.monitor, app.our_uid, doc, sizeof doc);
+    CHECK(n > 0 && json_balanced(doc));
+    CHECK(strstr(doc, "\"name\":\"sp\\\"in\\u0001\"") != NULL);
+    app.monitor.rows[8] = keep;
+}
+
+/* On this machine: each program's traffic when asked for (K14 says the
+ * kernel tells our own), what asking costs, and Run new task's refusals
+ * (none of them starts anything). */
+static void test_live(void)
+{
+    static struct monitor live;
+    memset(&live, 0, sizeof live);
+    /* What asking costs: ten whole samples each way, by the clock. */
+    uint64_t t0 = uptime_ns();
+    for (int i = 0; i < 10; i++)
+        monitor_sample(&live);
+    uint64_t t1 = uptime_ns();
+    live.want_io = true;
+    for (int i = 0; i < 10; i++)
+        monitor_sample(&live);
+    uint64_t t2 = uptime_ns();
+    sleep_ms(50);
+    monitor_sample(&live);
+    uint64_t plain = (t1 - t0) / 10000, asked = (t2 - t1) / 10000;
+    const struct proc_row *self = NULL;
+    for (size_t i = 0; i < live.row_count; i++)
+        if (live.rows[i].pid == getpid())
+            self = &live.rows[i];
+    CHECK(self != NULL);
+    if (self != NULL) {
+        CHECK(self->io_known);
+        CHECK(self->io_rated);
+    }
+    printf("taskmgr selftest: a whole sample took %lu us, %lu us with each program's "
+           "traffic (%zu programs)\n", (unsigned long)plain, (unsigned long)asked,
+           live.row_count);
+
+    char why[160];
+    bool was_scene = app.scene;
+    app.scene = false;
+    CHECK(app_run_command("no-such-program-here", why, sizeof why) == -ENOENT);
+    CHECK_STR(why, "there is no program /bin/no-such-program-here");
+    CHECK(app_run_command("initk", why, sizeof why) == -EINVAL);
+    CHECK(strstr(why, "part of the system") != NULL);
+    CHECK(app_run_command("notepad \"open", why, sizeof why) == -EINVAL);
+    CHECK_STR(why, "a quote is not closed");
+    CHECK(app_run_command("../bin/x", why, sizeof why) == -EINVAL);
+    CHECK(app_run_command("   ", why, sizeof why) == -EINVAL);
+    app.scene = was_scene;
+}
+
+/* ------------------------------------------------------------ the window -- */
+
+/*
+ * The window as a person (and an agent) uses it, without a screen
+ * (kui_app_*, scene.c's made-up machine): the rail and the page keys, the
+ * table's keys and clicks, sorting, the column menu from a right-click on
+ * a heading, typing to search, the process menu by keyboard and by
+ * right-click, End task with its confirmation (Esc, then Enter), the
+ * Properties box (Enter closes it), the Performance cards, the Services
+ * and Startup apps pages, the Settings page's radios, and Ctrl+Q. In a
+ * scene nothing reaches the system: main.c writes what it would have
+ * done into app.scene_log, and the checks read it.
+ */
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    win_time += 20;
+    scene_step(a, win_time);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(a, &e);
+    win_step(a);
+    win_step(a);                        /* app_focus_later's timer */
+}
+
+static void win_text(kui_app *a, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    kui_app_event(a, &e);
+    win_step(a);
+    win_step(a);
+}
+
+static void win_click_at(kui_app *a, int32_t x, int32_t y, uint32_t button)
+{
+    static const uint32_t kinds[] = { KUI_EV_POINTER_MOVE, KUI_EV_POINTER_DOWN,
+                                      KUI_EV_POINTER_UP };
+    for (size_t i = 0; i < 3; i++) {
+        win_time += 400;                /* never a double-click */
+        struct kui_event e = { .size = sizeof e, .kind = kinds[i], .x = x, .y = y,
+                               .button = button, .time_ms = win_time };
+        kui_app_event(a, &e);
+        win_step(a);
+    }
+}
+
+static bool win_click(kui_app *a, kui_id id, uint32_t button)
+{
+    struct gfx_rect r = { 0 };
+    if (!kui_rect_of(kui_app_ui(a), id, &r) || r.w <= 0 || r.h <= 0)
+        return false;
+    win_click_at(a, r.x + r.w / 2, r.y + r.h / 2, button);
+    return true;
+}
+
+static int win_act(kui_app *a, kui_id id, int what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    win_step(a);
+    return r;
+}
+
+static kui_id win_id(const char *const *path, size_t count, const char *key, long n)
+{
+    kui_id id = view_id(path, count);
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static kui_id layer_item(const char *layer, long generation, const char *key, long n)
+{
+    kui_id id = kui_child_id(app_root_id(), generation < 0 ? kui_key(layer)
+                                                           : kui_key_n(layer, (uint64_t)generation));
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static const char *const rail_path[] = { "tm", "body", "rail", "items" };
+static const char *const header_path[] = { "tm", "body", "content", "header" };
+static const char *const heads_path[] = { "tm", "body", "content", "page", "processes",
+                                          "heads" };
+static const char *const settings_speed_path[] = { "tm", "body", "content", "page",
+                                                   "settings", "sections", "left", "speed" };
+
+/* Whether the scene's log has the entry `what` (whole: "end 109" is not
+ * "suspend 109"). */
+static bool log_has(const char *what)
+{
+    size_t n = strlen(what);
+    for (const char *p = app.scene_log; (p = strstr(p, what)) != NULL; p++)
+        if ((p == app.scene_log || p[-1] == ';') && (p[n] == '\0' || p[n] == ';'))
+            return true;
+    return false;
+}
+
+static void test_window(void)
+{
+    kui_app *a = NULL;
+    int r = scene_open(&a);
+    CHECK_EQ(r, 0);
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    win_step(a);
+    test_json_document();
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+    CHECK(app.view_count > 9);          /* nine programs, the groups, the kernel */
+    CHECK(app.body_w > 600 && app.body_h > 400);
+
+    /* the rail: a click on Performance, Ctrl+Tab on to Services, Ctrl+1 back */
+    CHECK(win_click(a, win_id(rail_path, 4, "page", PAGE_PERFORMANCE), 1));
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    win_key(a, KUI_KEY_TAB, KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SERVICES);
+    win_key(a, KUI_KEY_TAB, KUI_MOD_CTRL | KUI_MOD_SHIFT);
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    win_key(a, '1', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+
+    /* the table: a click selects spin; Down moves on; End task follows */
+    kui_id list = processes_list_id();
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+    CHECK_EQ(app.selected_pid, 109);
+    CHECK_EQ(kui_focused(ui), list);
+    win_key(a, KUI_KEY_HOME, 0);
+    CHECK(app.selected_pid != 109 || app.focus_header >= 0);
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+
+    /* sorting: a heading's click, again reverses; Ctrl+Up ascending */
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_CPU), 1));
+    CHECK_EQ(app.sort_key, COLUMN_CPU);
+    CHECK(app.sort_descending);
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_CPU), 1));
+    CHECK(!app.sort_descending);
+    CHECK_EQ(app.selected_pid, 109);    /* the selection is a pid: it follows */
+
+    /* a right-click on a heading: the column menu; PID hidden, then shown */
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NAME), 3));
+    CHECK_EQ(app.menu, MENU_COLUMNS);
+    bool had_pid = (app.columns & COLUMN_BIT(COLUMN_PID)) != 0;
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "col", COLUMN_PID),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+    CHECK_EQ((app.columns & COLUMN_BIT(COLUMN_PID)) != 0, !had_pid);
+    app_toggle_column(COLUMN_PID);
+    /* an agent asks for the same menu (KUI_ASKS_MENU): the same answer */
+    CHECK_EQ(win_act(a, win_id(heads_path, 6, "head", COLUMN_CPU), KUI_ACT_MENU,
+                     KUI_SOURCE_AGENT), 0);
+    CHECK_EQ(app.menu, MENU_COLUMNS);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+
+    /* the menu by keyboard (Shift+F10 on the table), Suspend from it */
+    CHECK_EQ(win_act(a, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_F10, KUI_MOD_SHIFT);
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_SUSPEND),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK(log_has("suspend 109"));
+    CHECK_STR(app.message, "spin (PID 109) is suspended: it uses no processor time until "
+                           "you resume it.");
+    /* a right-click on notepad: selected, its menu; Esc closes it */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 3));
+    CHECK_EQ(app.selected_pid, 107);
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+
+    /* End task: Del asks; Esc keeps it; an agent can't press End; Enter ends */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(!log_has("end 109"));
+    CHECK(win_click(a, win_id(header_path, 4, "end", -1), 1));     /* the End task button */
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    uint32_t generation = 0;
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    kui_id end_button = kui_child_id(layer_item("dialog", generation, "buttons", -1),
+                                     kui_key("first"));
+    CHECK_EQ(win_act(a, end_button, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    CHECK(!log_has("end 109"));
+    win_key(a, KUI_KEY_ENTER, 0);       /* the keys start on End */
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("end 109"));
+    CHECK_STR(app.message, "spin (PID 109) was ended.");
+
+    /* Properties: Alt+Enter; the keys on Close, so Enter closes it */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 1));
+    win_key(a, KUI_KEY_ENTER, KUI_MOD_ALT);
+    CHECK_EQ(dialog_open_kind(), DIALOG_PROPERTIES);
+    CHECK_EQ(kui_focused(ui), dialog_default_id());
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+
+    /* Run new task: Ctrl+N opens it with the keys in the field; an agent
+     * can type there but never run it (the button, Enter); a bad line
+     * says why; the person's Enter runs it */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    generation = 0;
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    kui_id field = layer_item("dialog", generation, "command", -1);
+    kui_id run_button = kui_child_id(layer_item("dialog", generation, "buttons", -1),
+                                     kui_key("first"));
+    CHECK_EQ(kui_focused(ui), field);
+    static const char typed[] = "notepad /home/alice/todo.txt";
+    CHECK_EQ(kui_act_text(ui, field, typed, sizeof typed - 1, KUI_SOURCE_AGENT, 7), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, run_button, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    win_act(a, field, KUI_ACT_PRESS, KUI_SOURCE_AGENT);     /* refused, or no submit */
+    CHECK(!log_has("run /bin/notepad"));
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    CHECK_EQ(kui_act_text(ui, field, "notepad \"x", 10, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);            /* refused: stays, says why */
+    struct gfx_rect problem_rect;
+    CHECK(kui_rect_of(ui, layer_item("dialog", generation, "problem", -1), &problem_rect));
+    CHECK(!log_has("run /bin/notepad"));
+    CHECK_EQ(kui_act_text(ui, field, typed, sizeof typed - 1, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("run /bin/notepad"));
+    CHECK_STR(app.message, "Started notepad /home/alice/todo.txt.");
+    /* the header's button opens it too; Esc closes it */
+    CHECK(win_click(a, win_id(header_path, 4, "run", -1), 1));
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+
+    /* the Disk and Network columns: chosen from the column menu, their
+     * cells show the scene's traffic ("-" for the services: not told) */
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NAME), 3));
+    CHECK_EQ(app.menu, MENU_COLUMNS);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "col", COLUMN_NETWORK),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK(app.columns & COLUMN_BIT(COLUMN_NETWORK));
+    struct gfx_rect head_rect;
+    CHECK(kui_rect_of(ui, win_id(heads_path, 6, "head", COLUMN_NETWORK), &head_rect));
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NETWORK), 1));
+    CHECK_EQ(app.sort_key, COLUMN_NETWORK);
+    app_toggle_column(COLUMN_NETWORK);
+    app.sort_key = COLUMN_NAME;
+    app.sort_descending = false;
+    processes_refresh_view();
+    win_step(a);
+
+    /* type to search: the box takes the text, the table shows spin only */
+    CHECK_EQ(win_act(a, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_text(a, "sp");
+    CHECK_STR(app.filter, "sp");
+    CHECK_EQ(kui_focused(ui), view_search_id());
+    size_t programs = 0;
+    for (size_t i = 0; i < app.view_count; i++)
+        if (VIEW_IS_ROW(app.view[i]))
+            programs++;
+    CHECK_EQ(programs, 1);
+    CHECK_EQ(kui_act_text(ui, view_search_id(), "", 0, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_STR(app.filter, "");
+
+    /* ending ourselves closes the window (written down: "quit") */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 108)), 1));
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(log_has("quit"));
+    CHECK(!log_has("end 108"));
+
+    /* Performance: Down on the cards picks Memory */
+    win_key(a, '2', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    CHECK_EQ(win_act(a, performance_cards_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_DOWN, 0);
+    CHECK_EQ(app.perf_selected, 1);
+
+    /* Services: a click selects diskk; Start is refused for a user, saying why */
+    win_key(a, '3', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SERVICES);
+    CHECK(win_click(a, kui_child_id(services_list_id(), kui_key_n("service", 4)), 1));
+    CHECK_STR(app.service_selected, "diskk");
+    app.message[0] = '\0';
+    services_do(SERVICE_START);
+    win_step(a);
+    CHECK(app.message[0] != '\0');
+    CHECK(!services_sending());
+
+    /* Startup apps: the switch says it can't save in a scene (no file) */
+    win_key(a, '4', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_STARTUP);
+    app.message[0] = '\0';
+    win_key(a, KUI_KEY_INSERT, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+
+    /* Settings: the Slow radio */
+    win_key(a, '5', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SETTINGS);
+    CHECK(win_click(a, kui_child_id(win_id(settings_speed_path, 8, "speed-row", SPEED_SLOW),
+                                    kui_key_n("speed", SPEED_SLOW)), 1));
+    CHECK_EQ(app.speed, SPEED_SLOW);
+    CHECK_STR(app.message, "Updating every 4 seconds.");
+
+    /* the commands: agents find F5 and Ctrl+Q; Ctrl+Q closes */
+    app.scene_log[0] = '\0';
+    win_key(a, 'q', KUI_MOD_CTRL);
+    CHECK(log_has("quit"));
+    scene_close(a);
+}
+
+/* The window drawn headless (scene.c), its pixels hashed: the pictures
+ * of the Task Manager on kui (TK7; compared side by side with the ones
+ * its old code drew). A changed hash is printed with the new number; the
+ * picture is looked at (--golden-out) before the number here changes. */
+static void test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[TASKMGR_SCENE_COUNT] = {
+        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x9f0320ad37c1d02cull },
+        [TASKMGR_SCENE_MENU]      = { "menu", 0xc2208c6be573e120ull },
+        [TASKMGR_SCENE_CPU]       = { "cpu", 0x47efb8e8eb4a4a53ull },
+        [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
+        [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
+        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
+        [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
+        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
+    };
+    for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = taskmgr_scene(i, &s);
+        CHECK(r == 0);
+        if (r < 0)
+            continue;
+        CHECK(golden_check("taskmgr", scenes[i].name, &s, scenes[i].expected) == 0);
+        gfx_surface_free(&s);
+    }
+}
+
 int selftest_run(void)
 {
     failures = 0;
@@ -1417,6 +2000,11 @@ int selftest_run(void)
     test_services();
     test_startup();
     test_startup_impact();
+    test_traffic();
+    test_json_string();
+    test_live();
+    test_window();
+    test_pictures();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);
     return failures;
