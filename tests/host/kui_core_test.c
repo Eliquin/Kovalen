@@ -4305,6 +4305,84 @@ static void asks_update(kui_app *app, void *state, const struct kui_msg *m, void
     s->x = m->x;
 }
 
+/* 1.1, for Search: a list item chosen by the program (or an agent)
+ * comes into sight, as the keys bring it; a double-click on a splitter
+ * asks the program to fit the column (KUI_WHAT_ACTIVATE). */
+static uint32_t reveal_pick = 0;
+static void reveal_frame(kui_ui *ui, struct kui_range *seen)
+{
+    kui_begin(ui, 300, 200);
+    kui_column(ui, KUI_KEY("c"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_row(ui, KUI_KEY("h"), .width = KUI_GROW, .height = KUI_FIXED(24)) {
+            kui_header(ui, "Name", KUI_KEY("name"), .width = KUI_FIXED(120), .msg = 5);
+            kui_splitter(ui, KUI_KEY("edge"), .value = 120, .msg = 6);
+            kui_header(ui, "Size", KUI_KEY("size"), .width = KUI_GROW, .msg = 7);
+        }
+        struct kui_range in;
+        kui_list(ui, in, KUI_KEY("l"), .width = KUI_GROW, .height = KUI_GROW, .count = 500,
+                 .item_height = 20, .value = (int32_t)reveal_pick, .msg = 4) {
+            *seen = in;
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("item", i))
+                    kui_text(ui, "row");
+        }
+    }
+    kui_end(ui);
+}
+
+static void test_search_needs(void)
+{
+    kui_ui *ui = NULL;
+    struct kui_config config = { .size = sizeof config };
+    CHECK(kui_create(&config, &ui) == 0, "search needs: kui_create");
+    struct kui_range seen = { 0 };
+    reveal_frame(ui, &seen);
+    CHECK(seen.first == 0 && seen.count < 20, "the top rows in sight: %u+%u", seen.first,
+          seen.count);
+    kui_id root = kui_child_id(0, kui_key("kui-root"));
+    kui_id c = kui_child_id(root, kui_key("c"));
+    kui_id list = kui_child_id(c, kui_key("l"));
+    CHECK(kui_act_value(ui, list, 300, KUI_SOURCE_PROGRAM, 0) == 0, "choose row 300");
+    struct kui_msg m;
+    CHECK(kui_message(ui, &m) && m.msg == 4 && m.value == 300, "its message");
+    reveal_pick = 300;
+    reveal_frame(ui, &seen);
+    CHECK(seen.first <= 300 && seen.first + seen.count > 300, "row 300 in sight: %u+%u",
+          seen.first, seen.count);
+    CHECK(kui_act_value(ui, list, 2, KUI_SOURCE_AGENT, 3) == 0 && kui_message(ui, &m) &&
+          m.value == 2 && m.source == KUI_SOURCE_AGENT, "an agent goes back to row 2");
+    reveal_pick = 2;
+    reveal_frame(ui, &seen);
+    CHECK(seen.first <= 2, "row 2 in sight again: %u", seen.first);
+
+    /* the splitter: one press nothing; two quick ones, a fit */
+    struct gfx_rect edge;
+    CHECK(kui_rect_of(ui, kui_child_id(kui_child_id(c, kui_key("h")), kui_key("edge")), &edge),
+          "the splitter is there");
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE,
+                           .x = edge.x + edge.w / 2, .y = edge.y + edge.h / 2, .time_ms = 1000 };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.button = 1;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    bool any = false;
+    while (kui_message(ui, &m))
+        any = true;
+    CHECK(!any, "one press, no move: nothing sent");
+    e.time_ms = 1200;
+    e.kind = KUI_EV_POINTER_DOWN;
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.msg == 6 && m.what == KUI_WHAT_ACTIVATE && m.value == 120 &&
+          m.source == KUI_SOURCE_PERSON, "a double-click: fit (what %u value %lld)", m.what,
+          (long long)m.value);
+    CHECK(!kui_message(ui, &m), "and nothing else");
+    kui_destroy(ui);
+}
+
 /* 1.1: several windows (Search's settings) - one state, one update, each
  * window its own elements and view; messages say which window; undo is
  * the app's; a closed window's memory goes outside any update. */
@@ -4895,6 +4973,7 @@ int main(int argc, char **argv)
     CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
     test_window_asks();
     test_several_windows();
+    test_search_needs();
     test_line_clip();
     test_layout();
     test_ids();

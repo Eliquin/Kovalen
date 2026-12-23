@@ -2254,6 +2254,16 @@ static bool double_click(struct kui_ui *ui, int32_t i, const struct kui_event *e
         kui__edit_word(ui, i);
         return true;
     }
+    if (n->kind == KUI_SPLITTER && n->p.msg != 0) {
+        /* 1.1: fit the column to what it shows (Search's headers): the
+         * program decides; .value is the size now */
+        struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                             .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_ACTIVATE,
+                             .value = n->p.value };
+        post(ui, &m);
+        ui->slid = 0;                   /* the drag that may follow starts afresh */
+        return true;
+    }
     return false;
 }
 
@@ -3311,6 +3321,9 @@ static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source
     if (n->kind == KUI_LIST) {          /* choose an item */
         if (value < 0 || value >= (int64_t)n->p.count)
             return -ERANGE;
+        /* 1.1: and bring it into sight, as the keys do (Search's arrows in
+         * its search box; an agent's choice the person should see) */
+        (void)list_reveal(ui, i, (uint32_t)value);     /* (its message re-describes) */
         return list_choose(ui, i, (uint32_t)value, KUI_WHAT_PRESS, source, agent) ? 0 : -ENOSPC;
     }
     ui->slid = 0;
