@@ -22,14 +22,17 @@
  *     selftest.c  `notepad --selftest`: exercises all of the above, and
  *                 times it on a 50 MB file.
  *
- *   THE USER INTERFACE
- *     widgets.c   the document font at each zoom step (the one-line fields
- *                 of the dialogs and the find bar are look/edit.h's).
- *     view.c      the editor's window: layout, word wrap, painting only
- *                 what changed, scrolling, hit testing.
- *     chrome.c    the menus, the find bar, the status bar, the dialogs.
- *     main.c      the program: arguments, settings, the event loop,
- *                 keyboard and mouse commands, the File actions.
+ *   THE USER INTERFACE (Kovalen UI, kui: docs/TOOLKIT.md; TK7)
+ *     widgets.c   the document font at each zoom step and scale.
+ *     view.c      the editor: layout, word wrap, painting only what
+ *                 changed, scrolling, hit testing, its scroll bars.
+ *     ui.c        the window described for kui each frame: the menus,
+ *                 the find bar, the editor (a custom element kui asks
+ *                 view.c to paint), the status bar, the dialogs, and
+ *                 what agents read (the meaning tree).
+ *     main.c      the program: arguments, settings, kui's messages (the
+ *                 keyboard and mouse in the text, the menus, the File
+ *                 actions, the timers), the golden pictures' scenes.
  *
  * TEXT MODEL
  * The document is a sequence of BYTES holding UTF-8 text. Lines are
@@ -59,8 +62,7 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
-#include "look/look.h"
-#include "look/edit.h"
+#include "kui/kui.h"
 
 /* ------------------------------------------------------------ limits -- */
 
@@ -615,76 +617,100 @@ int  notepad_selftest(void);
  * made-up document and nothing read from the machine. 0 or -errno. */
 enum {
     NOTEPAD_SCENE_TEXT, NOTEPAD_SCENE_MENU, NOTEPAD_SCENE_FIND, NOTEPAD_SCENE_SAVE,
-    NOTEPAD_SCENE_WRAP, NOTEPAD_SCENE_COUNT
+    NOTEPAD_SCENE_WRAP, NOTEPAD_SCENE_CONTEXT, NOTEPAD_SCENE_GO_TO, NOTEPAD_SCENE_COUNT
 };
 int  notepad_scene(int which, struct gfx_surface *out);
+/* The window's self-test (selftest.c) drives the same headless app: a
+ * scene with `text` (length bytes) as the file `path` (NULL: Untitled),
+ * saved, the caret at the start; steps of its clock (timers, a frame);
+ * describing it again after state was set from outside; and its end
+ * (everything freed, the state back to nothing). The shopping list the
+ * pictures show, for tests that want it. */
+int  notepad_scene_open(kui_app **out, const char *text, size_t length, const char *path);
+void notepad_scene_step(kui_app *a, uint64_t now);
+void notepad_scene_poke(kui_app *a);
+void notepad_scene_close(kui_app *a);
+const char *notepad_scene_text(size_t *length);
+/* `notepad --json` into out (size bytes): its length, or -E2BIG (nothing:
+ * refused whole) or -EINVAL. Reads the settings, the recent files and
+ * the recovery folder; changes nothing. */
+int  notepad_json(char *out, size_t size);
 /* `notepad --selftest save PATH N`: a text made from N saved to PATH with
  * doc_save (the power-cut test, src/proc/safe_save_test.c). 0 or 1. */
 int  notepad_save_only(const char *path, const char *number);
 
-/* ------------------------------------------ widgets (widgets.c) -- */
+/* ------------------------------------------------ the fonts (widgets.c) -- */
 
-/* Colours: the desktop's dark Pantheon look (look/look.h), with the
- * document on a darker "editor" ground. */
-#define COLOR_TEXT          gfx_rgb(0xE8, 0xE8, 0xE8)   /* the document's text   */
-#define COLOR_PAPER         LOOK_EDITOR                 /* behind it             */
-#define COLOR_CONTROL_CHAR  gfx_rgb(0x70, 0x70, 0x70)   /* a control character   */
-#define COLOR_SELECTION     LOOK_SELECTION
-#define COLOR_SELECTION_DIM LOOK_SELECTION_DIM          /* the window is not focused */
-#define COLOR_MATCH         gfx_rgba(0xF0, 0xB4, 0x3C, 0x60)    /* find: other matches */
-#define COLOR_ERROR         gfx_rgb(0xFF, 0x7B, 0x72)
-#define COLOR_WRAP_MARK     gfx_rgb(0x50, 0x50, 0x50)
-
+/*
+ * The document's font. Everything else Notepad shows - the menus, the
+ * find bar, the status bar, the dialogs - is Kovalen UI's (kui), in the
+ * person's theme, text size and scale; only the text itself is drawn
+ * here, in a monospaced font so a column is a column.
+ */
 struct fonts {
-    const struct gfx_font *ui;          /* Sans 13: menus, buttons, status */
-    const struct gfx_font *ui_bold;
     const struct gfx_font *text;        /* Mono: the document              */
     int32_t cell;                       /* width of one character, pixels  */
     int32_t line;                       /* height of one text row, pixels:
-                                           the font's line plus LINE_GAP   */
+                                           the font's line plus the gap    */
+    uint32_t scale;                     /* the window's, percent (100: 1:1) */
 };
 extern struct fonts fonts;
 
-/* Extra pixels between text rows (half above, half below the letters):
+/* Extra points between text rows (half above, half below the letters):
  * the font's own line height is tight for reading a whole page. */
 #define LINE_GAP 5
 
-/* The text sizes Notepad has (zoom steps), in pixels; 14 is 100 %. */
+/* The text sizes Notepad has (zoom steps), in points; 14 is 100 %. */
 #define ZOOM_STEPS 5
 extern const int32_t zoom_sizes[ZOOM_STEPS];
 #define ZOOM_DEFAULT_SIZE 14
-/* The document font of the zoom step nearest `size`; sets fonts.text,
- * fonts.cell and fonts.line. Returns the size used. */
-int32_t fonts_set_text_size(int32_t size);
+/* The document font of the zoom step nearest `size`, drawn at the
+ * window's `scale` (percent): sets fonts.text, .cell, .line and .scale.
+ * Returns the zoom step used (in points, unscaled). */
+int32_t fonts_set_text_size(int32_t size, uint32_t scale);
+/* Points to pixels at the font's scale. */
+int32_t np_px(int32_t points);
 
-/* A one-line text field (dialogs, the find bar) is the shared one
- * (look/edit.h: the editing, drawn by look_field) on a buffer of
- * FIELD_MAX bytes. */
-#define FIELD_MAX FILE_PATH_MAX
+/* ------------------------------------------------- the editor (view.c) -- */
 
-/* Scrollbars: the shared look's slim ones (look/look.h). */
-#define SCROLLBAR_SIZE LOOK_SCROLLBAR_SIZE
+/* Layout, in points. */
+#define TEXT_PAD_X     10               /* left margin inside the text area */
+#define SCROLLBAR_SIZE 12               /* the gutter a thin bar sits in    */
 
-/* ------------------------------------------------- the view (view.c) -- */
+/* The thin overlay scroll bars of kui's look (DEFAULT_LOOK batch 2 B):
+ * a 4-point thumb with round ends on the paper, 6 points and a faint
+ * track under the pointer, brighter while dragged. */
+enum scroll_part {
+    SCROLL_NONE, SCROLL_PAGE_BACK, SCROLL_PAGE_FORWARD, SCROLL_THUMB,
+};
+struct scrollbar {
+    struct gfx_rect rect;               /* in the editor; empty: not shown  */
+    bool     vertical;
+    int64_t  total, visible, position;
+    enum scroll_part hot;               /* under the pointer / pressed      */
+    bool     pressed;
+};
+struct gfx_rect  scrollbar_thumb(const struct scrollbar *sb);
+enum scroll_part scrollbar_hit(const struct scrollbar *sb, int32_t x, int32_t y);
+/* The position that puts the thumb's start at pixel `at` along the bar. */
+int64_t          scrollbar_position_at(const struct scrollbar *sb, int32_t at);
 
-/* Layout constants. */
-#define MENU_BAR_H   LOOK_MENU_BAR_H
-#define STATUS_H     26
-#define TEXT_PAD_X   10                 /* left margin inside the text area */
-#define FIND_ROW_H   38                 /* one row of the find bar         */
-
+/*
+ * The editor: the text, its scroll bars, in the editor element's own
+ * pixels (0,0 its top left; kui places it under the menu and find bars).
+ */
 struct view {
     const struct document *doc;         /* the document shown              */
-    struct wm_window   *window;
-    struct gfx_surface *surface;
-    int32_t  width, height;
-    bool     focused, visible;
+    struct gfx_surface *surface;        /* while painting: the element's   */
+    int32_t  width, height;             /* the element's size, pixels      */
+    bool     focused;                   /* the text has the keys           */
+    bool     searching;                 /* ...or the find bar: the match is
+                                           still shown as the selection   */
     bool     wrap;                      /* word wrap on                    */
-    int32_t  find_h;                    /* the find bar's height (0: closed) */
 
     /* Areas, from view_layout(). */
-    struct gfx_rect menu_bar, find, text, status, corner;
-    struct look_scrollbar vbar, hbar;
+    struct gfx_rect text, corner;
+    struct scrollbar vbar, hbar;
     int32_t  rows;                      /* whole text rows that fit        */
     int32_t  wrap_width;                /* columns per row when wrapping   */
 
@@ -699,12 +725,19 @@ struct view {
     size_t   highlight_length;
     unsigned highlight_flags;
 
-    /* What must be repainted before the next present. */
+    /* The theme's colours for the text (view_set_colors). */
+    uint32_t paper, ink, control, selection, selection_away, match, wrap_mark;
+    uint32_t scroll_thumb, scroll_near, scroll_drag, scroll_track;
+
+    /* What must be repainted: kui is given these as the element's changed
+     * parts, so typing a letter repaints one row. */
     struct gfx_rect damage[16];
     int      damage_count;
 };
 
 void view_layout(struct view *v, const struct document *doc);
+/* The theme's colours (kui_theme_color), set by the painter. */
+void view_set_colors(struct view *v, const struct kui_theme *theme);
 /* Note that r must be repainted / that lines [first, last] must be. */
 void view_damage(struct view *v, struct gfx_rect r);
 void view_damage_all(struct view *v);
@@ -717,17 +750,25 @@ void view_center_caret(struct view *v, const struct document *doc);
 void view_scroll_to(struct view *v, const struct document *doc, int64_t top, int64_t x);
 /* Scroll by `rows` screen rows (word wrap: rows of wrapped lines). */
 void view_scroll_rows(struct view *v, const struct document *doc, int64_t rows);
-/* Document position under a point of the window (clamped to the text). */
+/* Document position under a point of the editor (clamped to the text). */
 size_t view_pos_at(const struct view *v, const struct document *doc, int32_t x, int32_t y);
 /* Up/Down by `rows` screen rows from the caret, at the goal column. */
 size_t view_vertical(struct view *v, struct document *doc, int64_t rows);
-/* Paint the editor proper (text, scrollbars) inside clip. */
+/* Paint the text (and its scroll bars) inside clip, on v->surface. */
 void view_paint_text(struct view *v, const struct document *doc, struct gfx_rect clip);
 void view_paint_scrollbars(struct view *v);
 /* Word wrap on or off (keeps the caret in view). */
 void view_set_wrap(struct view *v, const struct document *doc, bool wrap);
+/* The screen rows shown, for the meaning tree (agents read the text
+ * there): at most `max`, each [start, end) of the document; how many. */
+int  view_rows_shown(const struct view *v, const struct document *doc, size_t *starts,
+                     size_t *ends, int max);
+/* Where the caret is drawn (its top, in the editor) and how high; false
+ * when it is not on the screen. */
+bool view_caret_point(const struct view *v, const struct document *doc, int32_t *x, int32_t *y,
+                      int32_t *h);
 
-/* -------------------------------------- the application (main.c) -- */
+/* ------------------------------------------- the application (main.c) -- */
 
 /* Everything the menus can do (also reached by keyboard shortcuts). */
 enum command {
@@ -737,18 +778,23 @@ enum command {
     CMD_FIND, CMD_FIND_NEXT, CMD_FIND_PREVIOUS, CMD_REPLACE, CMD_GO_TO,
     CMD_WORD_WRAP, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET,
     CMD_EOL_LF, CMD_EOL_CRLF, CMD_EOL_CR, CMD_BOM, CMD_AUTO_INDENT, CMD_SPACES,
+    CMD_TIME_DATE, CMD_STATUS_BAR,
     CMD_RECENT_FIRST,                   /* File menu: the recent files,    */
     CMD_RECENT_LAST = CMD_RECENT_FIRST + 7, /* newest first (RECENT_MAX) */
+    CMD_COUNT
 };
 
 /* Files opened or saved lately, remembered in the settings (recent.files)
  * and listed in the File menu. */
 #define RECENT_MAX 8
 
-/* The in-window dialogs: a message with buttons, or a path to type. */
+/* The dialogs (kui dialogs over the dimmed window): a message with
+ * buttons, or a line to type. */
 enum dialog_kind { DIALOG_NONE, DIALOG_MESSAGE, DIALOG_PROMPT };
 enum dialog_icon { ICON_INFO, ICON_WARNING, ICON_ERROR, ICON_QUESTION };
 #define DIALOG_BUTTONS 3
+/* The field of a prompt holds a path (or a line number). */
+#define FIELD_MAX FILE_PATH_MAX
 
 struct dialog {
     enum dialog_kind kind;
@@ -758,92 +804,112 @@ struct dialog {
     char             text[600];
     const char      *buttons[DIALOG_BUTTONS];
     int              button_count;
-    int              focus;             /* the button Enter presses         */
+    int              focus;             /* the default button (Enter)       */
     int              cancel;            /* the button Esc means             */
-    int              hover, pressed;    /* buttons under / held by the mouse */
-    struct look_edit field;             /* DIALOG_PROMPT, on field_text     */
-    char             field_text[FIELD_MAX];
+    bool             person_only;       /* it decides about the person's
+                                           work: agents can't answer it   */
+    char             field[FIELD_MAX];  /* DIALOG_PROMPT                    */
     char             error[200];        /* DIALOG_PROMPT: shown under it    */
-    struct gfx_rect  rect;              /* where it is (dialog_layout)      */
+    uint64_t         generation;        /* a new dialog is a new layer      */
 };
 
 /* The find bar, docked over the text: Find, and with `replace` a second
  * row for Replace. Typing searches as you type. */
-enum find_part {
-    FIND_NONE = -1, FIND_FIELD, REPLACE_FIELD, FIND_TOGGLE_CASE, FIND_TOGGLE_WORD,
-    FIND_TOGGLE_WRAP, FIND_PREV, FIND_NEXT, FIND_REPLACE_ONE, FIND_REPLACE_ALL, FIND_CLOSE,
-    FIND_PARTS
-};
 struct find_bar {
     bool             open;
     bool             replace;           /* the Replace row is shown         */
-    int              focus;             /* FIND_FIELD or REPLACE_FIELD      */
-    int              hover, pressed;    /* enum find_part under / held      */
-    struct look_edit find, with;        /* on find_text, with_text          */
-    char             find_text[FIELD_MAX], with_text[FIELD_MAX];
+    char             find[FIND_MAX + 1], with[FIND_MAX + 1];
+    size_t           find_length, with_length;
     bool             match_case, whole_word, wrap;
-    bool             not_found;         /* the field turns red              */
+    bool             not_found;
     size_t           origin;            /* where typing-to-search starts    */
 };
 
 #define MENU_COUNT 5
 
+/* What the window's elements send (kui_msg.msg). */
+enum message {
+    MSG_NONE, MSG_CLOSE, MSG_KEYS, MSG_CHOICES, MSG_EDITOR, MSG_MENU_TITLE, MSG_MENU_CLOSE,
+    MSG_COMMAND, MSG_FIND_TEXT, MSG_WITH_TEXT, MSG_FIND_CASE, MSG_FIND_WORD, MSG_FIND_WRAP,
+    MSG_FIND_PREVIOUS, MSG_FIND_NEXT, MSG_FIND_CLOSE, MSG_REPLACE_ONE, MSG_REPLACE_ALL,
+    MSG_DIALOG, MSG_DIALOG_BUTTON, MSG_DIALOG_FIELD, MSG_CHOOSER, MSG_TICK, MSG_FOCUS, MSG_SHOWN,
+};
+
+/* Who gets the keys next (app.want_focus; a field that just appeared is
+ * laid out a frame later). */
+enum focus_target { FOCUS_NONE, FOCUS_TEXT, FOCUS_FIND, FOCUS_WITH, FOCUS_DIALOG };
+
 struct app {
+    kui_app        *kui;                /* NULL: not running (a core test)  */
     struct document doc;
     struct view     view;
     int             menu_open;          /* -1, or which menu is down        */
-    int             menu_hover;         /* item under the pointer/keyboard  */
-    int             menu_bar_hover;     /* title under the pointer, or -1   */
+    uint64_t        menu_generation;
     struct dialog   dialog;
     struct find_bar find;
     char            status[200];        /* a passing message in the status bar */
     bool            status_is_error;
-    int32_t         text_size;          /* the document font's size (zoom)  */
+    bool            status_bar;         /* shown (View > Status bar)        */
+    int32_t         text_size;          /* the zoom step, points            */
     bool            auto_indent;        /* Enter keeps the indentation      */
     bool            insert_spaces;      /* Tab types spaces                 */
-    bool            scene;              /* drawing a golden picture: no window,
-                                         * no clipboard, no full screen      */
+    bool            window_active;      /* the window has the keyboard      */
+    enum focus_target want_focus;
+    int             focus_tries;        /* ...tried this often (not laid out) */
+    bool            select_field;       /* ...and its text all selected     */
+    bool            context_open;       /* the edit menu at (x, y), window px */
+    int32_t         context_x, context_y;
+    size_t          start_line;         /* FILE:LINE, once the editor is sized */
+    int32_t         window_w, window_h; /* the window, points (remembered)  */
+    uint32_t        scale;              /* the window's, percent            */
+    uint64_t        painted;            /* the editor's painter ran         */
+    uint64_t        damage_for;         /* ...the damage below is since     */
+    uint64_t        editor_version;     /* its painter's version            */
+    struct gfx_rect changed[16];        /* the editor's parts to repaint    */
+    int             changed_count;      /* 0 with changed_all: all of it    */
+    bool            changed_all;
+    bool            scene;              /* drawing a golden picture: no
+                                           clipboard, no machine, fixed time */
+    uint64_t        scene_now;          /* a scene's (and a self-test's) clock */
+    bool            scene_chooser;      /* the test plays the file chooser  */
+    uint32_t        scene_requests;     /* ...its requests so far           */
+    char            scene_log[256];     /* what a scene would have done      */
 };
 extern struct app app;
 
-/* ------------------------------ menus, status bar, dialogs (chrome.c) -- */
+/* The clock the app runs on: uptime_ms, or a scene's made-up one. */
+uint64_t app_now(void);
+/* The menus' contents (main.c): enabled, checked, the label. */
+bool command_enabled(enum command c);
+bool command_checked(enum command c);
+/* Open `path` in the window as File > Open does (true), or say why not
+ * in detail (false: the document is unchanged). */
+bool app_open_file(const char *path, char *detail, size_t size);
+/* `path` was opened or saved: first in the recent files (and in the
+ * settings, if there are any). */
+void app_remember_file(const char *path);
+/* The recent files, newest first; how many. */
+size_t app_recent(const char *const **paths);
+/* The status bar's left part: a passing message, else the document's
+ * state; *error when it is an error. */
+const char *app_status_text(bool *error);
+/* The kui app's description, for kui_run_app and the scenes. */
+struct kui_app_def notepad_app_def(int32_t width, int32_t height);
+void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
 
-void            menu_bar_paint(struct gfx_surface *s);
-struct gfx_rect menu_title_rect(int menu);
-struct gfx_rect menu_popup_rect(int menu);
-/* The popup plus its shadow: what opening or closing it changes. */
-struct gfx_rect menu_extent(int menu);
-int             menu_title_at(int32_t x, int32_t y);
-void            menu_popup_paint(struct gfx_surface *s);
-void            menu_open(int menu, bool select_first);
-void            menu_close(void);
-/* Input while a menu is open: the command chosen, or CMD_NONE. For the
- * pointer, *consumed says whether the event was the menu's (else the
- * caller handles it as usual - a click elsewhere closes the menu AND
- * acts, like in Windows). */
-enum command    menu_key(const struct input_event *e);
-enum command    menu_pointer(const struct input_event *e, bool *consumed);
-bool            command_enabled(enum command c);
-/* Show these paths (newest first, at most RECENT_MAX) in the File menu. */
-void            menu_set_recent(const char *const *paths, size_t count);
+/* ------------------------------------------- the window (ui.c) -- */
 
-void            status_paint(struct gfx_surface *s);
-
-/* The find bar's parts: where each is, which is under a point. */
-struct gfx_rect find_part_rect(int part);
-int             find_part_at(int32_t x, int32_t y);
-void            find_bar_paint(struct gfx_surface *s);
-
-/* Open a dialog (replacing any other); `buttons` are labels. */
-void dialog_message(int purpose, enum dialog_icon icon, const char *title, const char *text,
-                    const char *const *buttons, int count, int focus, int cancel);
-void dialog_prompt(int purpose, const char *title, const char *text, const char *value);
-void dialog_close(void);
-void dialog_layout(void);
-void dialog_paint(struct gfx_surface *s);
-/* Input for the open dialog: the button chosen (0, 1, 2), or -1 if none
- * yet. Esc chooses the cancel button. */
-int  dialog_key(const struct input_event *e);
-int  dialog_pointer(const struct input_event *e);
+void    notepad_view(kui_ui *ui, const void *state, void *user);
+/* The ids the program and its tests need. */
+kui_id  ui_root_id(void);
+kui_id  ui_editor_id(void);
+kui_id  ui_find_field_id(void);
+kui_id  ui_with_field_id(void);
+kui_id  ui_menu_title_id(int menu);
+kui_id  ui_menu_item_id(enum command c);
+kui_id  ui_dialog_id(void);
+kui_id  ui_dialog_button_id(int index);
+kui_id  ui_dialog_field_id(void);
+kui_id  ui_context_item_id(enum command c);
 
 #endif

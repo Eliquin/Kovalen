@@ -330,7 +330,14 @@ static void pointer_event(struct runner *r, uint32_t win, const struct input_eve
     }
     if (in->wheel != 0) {
         e.kind = KUI_EV_WHEEL;
+        e.button = 0;                   /* (not a button's: up and down) */
         e.delta = -in->wheel;           /* the toolkit's + is down */
+        send(r->app, win, &e);
+    }
+    if (in->hwheel != 0) {              /* 1.1: a sideways wheel, + right */
+        e.kind = KUI_EV_WHEEL;
+        e.button = KUI_WHEEL_SIDEWAYS;
+        e.delta = in->hwheel;
         send(r->app, win, &e);
     }
 }

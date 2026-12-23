@@ -1568,7 +1568,7 @@ static struct gfx_surface perf_surface;
 
 static bool view_for(struct view *v, const struct document *doc, bool wrap)
 {
-    fonts_set_text_size(ZOOM_DEFAULT_SIZE);
+    fonts_set_text_size(ZOOM_DEFAULT_SIZE, 100);
     if (perf_pixels == NULL) {
         perf_pixels = malloc(800 * 600 * sizeof(uint32_t));
         if (perf_pixels == NULL ||
@@ -1580,8 +1580,9 @@ static bool view_for(struct view *v, const struct document *doc, bool wrap)
     v->surface = &perf_surface;
     v->width = perf_surface.width;
     v->height = perf_surface.height;
-    v->focused = v->visible = true;
+    v->focused = true;
     v->wrap = wrap;
+    view_set_colors(v, kui_system_theme(true));
     view_layout(v, doc);
     return v->rows > 10;
 }
@@ -1879,6 +1880,404 @@ static bool test_replace_speed(void)
     return true;
 }
 
+/* -------------------------------------------------------------- window -- */
+
+/*
+ * THE WINDOW, headless (main.c's scenes): the same app kui_run shows,
+ * driven the way a person and an agent drive it - the platform's key
+ * events (the editor takes them raw, as kui_run hands them over), kui's
+ * pointer events at the elements' places, and kui_act from an agent. The
+ * checks look at the state and at what kui shows (focus, title, the
+ * meaning tree), never at private parts of the view.
+ */
+static uint64_t win_time = 1000;
+
+/* Does the document's text start with `prefix`? */
+static bool doc_starts(const struct document *doc, const char *prefix)
+{
+    char copy[64];
+    size_t n = strlen(prefix);
+    if (n > sizeof copy || doc_length(doc) < n)
+        return false;
+    tb_copy(&doc->text, 0, n, copy);
+    return memcmp(copy, prefix, n) == 0;
+}
+
+static void win_step(kui_app *a)
+{
+    /* two frames a millisecond apart, as kui_run gives them: a focus the
+     * program asked for before its element was laid out (a 1 ms retry,
+     * apply_focus) lands in the second */
+    win_time += 1;
+    notepad_scene_step(a, win_time);
+    win_time += 1;
+    notepad_scene_step(a, win_time);
+}
+
+/* A key as kui_run gives it: to the editor raw while it has the keys,
+ * else translated for kui (the key, then the character typed). */
+static void win_key_event(kui_app *a, uint32_t key, uint32_t codepoint, uint32_t mods)
+{
+    win_time += 5;
+    struct input_event in = { .type = INPUT_EVENT_KEY, .action = KEY_ACTION_PRESS, .key = key,
+                              .codepoint = codepoint, .modifiers = mods, .time_ms = win_time };
+    if (!kui_app_raw_key(a, &in, sizeof in)) {
+        uint32_t kmods = 0;
+        uint32_t k = kui_key_of_event(&in, sizeof in, &kmods);
+        if (k != 0) {
+            struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = k,
+                                   .modifiers = kmods, .time_ms = win_time };
+            kui_app_event(a, &e);
+        }
+        if (codepoint >= 0x20 && !(mods & (MOD_CTRL | MOD_LEFT_ALT))) {
+            char bytes[8];
+            size_t n = gfx_utf8_encode(codepoint, bytes);
+            struct kui_event t = { .size = sizeof t, .kind = KUI_EV_TEXT, .text = bytes,
+                                   .text_len = (uint32_t)n, .time_ms = win_time };
+            kui_app_event(a, &t);
+        }
+    }
+    win_step(a);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    win_key_event(a, key, 0, mods);
+}
+
+/* Ctrl/Alt + a letter: the key and its plain character, as the input
+ * system gives them. */
+static void win_chord(kui_app *a, char letter, uint32_t mods)
+{
+    win_key_event(a, (uint32_t)(KEY_A + (letter - 'a')), (uint32_t)letter, mods);
+}
+
+static void win_type(kui_app *a, const char *text)
+{
+    for (const char *p = text; *p != '\0'; p++)
+        win_key_event(a, *p == ' ' ? KEY_SPACE : *p >= 'a' && *p <= 'z'
+                                       ? (uint32_t)(KEY_A + (*p - 'a')) : 0,
+                      (uint8_t)*p, 0);
+}
+
+static void win_pointer(kui_app *a, uint32_t kind, int32_t x, int32_t y, uint32_t button,
+                        int32_t delta, uint32_t mods, uint64_t gap)
+{
+    win_time += gap;
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = button,
+                           .delta = delta, .modifiers = mods, .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_click_at(kui_app *a, int32_t x, int32_t y, uint32_t button, uint64_t gap)
+{
+    win_pointer(a, KUI_EV_POINTER_MOVE, x, y, 0, 0, 0, gap);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x, y, button, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_UP, x, y, button, 0, 0, 1);
+}
+
+static bool win_click(kui_app *a, kui_id id)
+{
+    struct gfx_rect r = { 0 };
+    if (!kui_rect_of(kui_app_ui(a), id, &r) || r.w <= 0 || r.h <= 0)
+        return false;
+    win_click_at(a, r.x + r.w / 2, r.y + r.h / 2, 1, 600);
+    return true;
+}
+
+static int win_act(kui_app *a, kui_id id, enum kui_action what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    return r;
+}
+
+static bool win_meaning_has(kui_app *a, const char *what)
+{
+    static char meaning[256 * 1024];
+    size_t n = kui_meaning(kui_app_ui(a), meaning, sizeof meaning);
+    if (n == 0 || n >= sizeof meaning)
+        return false;
+    meaning[n] = '\0';
+    return strstr(meaning, what) != NULL;
+}
+
+/* Where the editor is in the window, and a point in its text. */
+static bool editor_point(kui_app *a, size_t line, size_t column, int32_t *x, int32_t *y)
+{
+    struct gfx_rect r;
+    if (!kui_rect_of(kui_app_ui(a), ui_editor_id(), &r))
+        return false;
+    *x = r.x + app.view.text.x + np_px(TEXT_PAD_X) + (int32_t)column * fonts.cell +
+         fonts.cell / 4;
+    *y = r.y + app.view.text.y + (int32_t)line * fonts.line + fonts.line / 2;
+    return true;
+}
+
+static bool test_window(void)
+{
+    size_t length;
+    const char *list = notepad_scene_text(&length);
+    kui_app *a = NULL;
+    CHECK(notepad_scene_open(&a, list, length, TEST_DIR "/list.txt") == 0);
+    kui_ui *ui = kui_app_ui(a);
+    win_step(a);
+
+    /* The text has the keys; typing goes in raw; the title says so. */
+    CHECK(kui_focused(ui) == ui_editor_id());
+    CHECK(strcmp(kui_app_title(a), "list.txt - Notepad") == 0);
+    win_type(a, "hi ");
+    CHECK(doc_starts(&app.doc, "hi Shopping"));
+    CHECK(strcmp(kui_app_title(a), "*list.txt - Notepad") == 0);
+    win_chord(a, 'z', MOD_CTRL);
+    CHECK(doc_starts(&app.doc, "Shopping") && !doc_modified(&app.doc));
+    CHECK(strcmp(kui_app_title(a), "list.txt - Notepad") == 0);
+
+    /* Agents read what is on the screen, and where the caret is. */
+    CHECK(win_meaning_has(a, "Shopping list"));
+    CHECK(win_meaning_has(a, "Caret at line 1, column 1 of 11 lines"));
+
+    /* The menus: Alt+F from the text, Right to the next one, Esc back. */
+    win_chord(a, 'f', MOD_LEFT_ALT);
+    CHECK(app.menu_open == 0);
+    CHECK(kui_focused(ui) != ui_editor_id());
+    win_key(a, KEY_RIGHT, 0);
+    win_step(a);
+    CHECK(app.menu_open == 1);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.menu_open == -1 && kui_focused(ui) == ui_editor_id());
+    /* F10: the File menu; a click on its title closes it again. */
+    win_key(a, KEY_F10, 0);
+    CHECK(app.menu_open == 0);
+    CHECK(win_click(a, ui_menu_title_id(0)) && app.menu_open == -1);
+
+    /* An agent may open a menu but not use the File menu's items. */
+    CHECK(win_act(a, ui_menu_title_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.menu_open == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_NEW), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(win_act(a, ui_menu_item_id(CMD_EXIT), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(!kui_app_done(a, NULL));
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.menu_open == -1);
+
+    /* Find: Ctrl+F, typing searches as you type, Enter the next one. */
+    win_chord(a, 'f', MOD_CTRL);
+    CHECK(app.find.open && kui_focused(ui) == ui_find_field_id());
+    win_type(a, "the");
+    CHECK(app.find.find_length == 3 && memcmp(app.find.find, "the", 3) == 0);
+    size_t first = doc_sel_start(&app.doc);
+    CHECK(doc_has_selection(&app.doc) && first == (size_t)(strstr(list, "the") - list));
+    win_key(a, KEY_ENTER, 0);
+    CHECK(doc_sel_start(&app.doc) > first);
+    win_key(a, KEY_ENTER, MOD_SHIFT);
+    CHECK(doc_sel_start(&app.doc) == first);
+    /* Alt+C: match case; Esc closes the bar, the keys back to the text. */
+    win_chord(a, 'c', MOD_LEFT_ALT);
+    CHECK(app.find.match_case);
+    win_chord(a, 'c', MOD_LEFT_ALT);
+    CHECK(!app.find.match_case);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(!app.find.open && kui_focused(ui) == ui_editor_id());
+    /* Ctrl+F again: the selection is what to find, all selected. */
+    win_chord(a, 'f', MOD_CTRL);
+    CHECK(app.find.open && kui_focused(ui) == ui_find_field_id());
+    win_type(a, "x");               /* replaces "the": nothing matches */
+    CHECK(app.find.find_length == 1 && app.find.not_found);
+    CHECK(win_meaning_has(a, "No results"));
+    win_key(a, KEY_ESCAPE, 0);
+
+    /* Replace all, by an agent: one step, undone by the person. */
+    win_chord(a, 'h', MOD_CTRL);
+    CHECK(app.find.open && app.find.replace);
+    CHECK(kui_act_text(ui, ui_find_field_id(), "the", 3, KUI_SOURCE_PERSON, 0) == 0);
+    win_step(a);
+    CHECK(kui_act_text(ui, ui_with_field_id(), "THE", 3, KUI_SOURCE_PERSON, 0) == 0);
+    win_step(a);
+    kui_id all = kui_child_id(kui_child_id(kui_child_id(kui_child_id(ui_root_id(),
+                 kui_key("notepad")), kui_key("findbar")), kui_key_n("row", 1)), kui_key("all"));
+    CHECK(win_act(a, all, KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(strstr(app.status, "An agent replaced 9 matches") != NULL);
+    CHECK(doc_modified(&app.doc));
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(kui_focused(ui) == ui_editor_id());
+    win_chord(a, 'z', MOD_CTRL);
+    CHECK(!doc_modified(&app.doc));
+
+    /* Go to line: the number all selected, typing replaces it. */
+    win_chord(a, 'g', MOD_CTRL);
+    CHECK(app.dialog.kind == DIALOG_PROMPT && kui_focused(ui) == ui_dialog_field_id());
+    win_type(a, "5");
+    CHECK(strcmp(app.dialog.field, "5") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(app.dialog.kind == DIALOG_NONE);
+    CHECK(tb_line_of(&app.doc.text, app.doc.caret) == 4);
+    CHECK(kui_focused(ui) == ui_editor_id());
+
+    /* The mouse: a click puts the caret, a double-click takes a word,
+     * a third click the line; Ctrl+wheel zooms; the right button opens
+     * the edit menu. */
+    int32_t x, y;
+    CHECK(editor_point(a, 0, 1, &x, &y));
+    win_click_at(a, x, y, 1, 600);
+    CHECK(app.doc.caret == 1 && !doc_has_selection(&app.doc));
+    win_click_at(a, x, y, 1, 50);
+    CHECK(doc_sel_start(&app.doc) == 0 && doc_sel_end(&app.doc) == 8);     /* "Shopping" */
+    win_click_at(a, x, y, 1, 50);
+    CHECK(doc_sel_start(&app.doc) == 0 &&
+          doc_sel_end(&app.doc) == tb_line_start(&app.doc.text, 1));
+    int32_t size = app.text_size;
+    win_pointer(a, KUI_EV_WHEEL, x, y, 0, -1, KUI_MOD_CTRL, 600);
+    CHECK(app.text_size > size);
+    win_key(a, KEY_0, MOD_CTRL);
+    CHECK(app.text_size == ZOOM_DEFAULT_SIZE);
+    win_click_at(a, x, y, 3, 600);
+    CHECK(app.context_open);
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(!app.context_open && kui_focused(ui) == ui_editor_id());
+    win_key(a, KEY_MENU, 0);
+    CHECK(app.context_open);
+    win_key(a, KEY_ESCAPE, 0);
+
+    /* F5: the time and date (a scene's clock: 23 December 2026). */
+    win_key(a, KEY_HOME, MOD_CTRL);
+    win_key(a, KEY_F5, 0);
+    CHECK(doc_starts(&app.doc, "14:05 2026-12-23Shopping"));
+    win_chord(a, 'z', MOD_CTRL);
+
+    /* View > Status bar: off and on, remembered in the state. */
+    CHECK(app.status_bar);
+    win_chord(a, 'v', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_STATUS_BAR), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(!app.status_bar && app.menu_open == -1);
+    win_chord(a, 'v', MOD_LEFT_ALT);
+    CHECK(win_act(a, ui_menu_item_id(CMD_STATUS_BAR), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    CHECK(app.status_bar);
+
+    /* Closing with unsaved changes asks; agents can't answer that. */
+    win_type(a, "z");
+    win_chord(a, 'q', MOD_CTRL);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && app.dialog.person_only);
+    CHECK(kui_focused(ui) == ui_dialog_button_id(0));
+    CHECK(win_act(a, ui_dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == -EACCES);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE && !kui_app_done(a, NULL));
+    win_key(a, KEY_RIGHT, 0);
+    CHECK(kui_focused(ui) == ui_dialog_button_id(1));
+    win_key(a, KEY_ESCAPE, 0);              /* Cancel */
+    CHECK(app.dialog.kind == DIALOG_NONE && doc_modified(&app.doc) && !kui_app_done(a, NULL));
+    kui_app_close(a);                       /* the window's X: the same question */
+    win_step(a);
+    CHECK(app.dialog.kind == DIALOG_MESSAGE);
+    win_type(a, "d");                       /* D: Don't save */
+    CHECK(kui_app_done(a, NULL));
+    notepad_scene_close(a);
+
+    /* Save as through the system's chooser (the test plays the desktop):
+     * the file handed over is written, committed, then the document has
+     * its name. */
+    CHECK(notepad_scene_open(&a, "draft\n", 6, NULL) == 0);
+    app.scene_chooser = true;
+    win_step(a);
+    win_chord(a, 's', MOD_CTRL);
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0);
+    CHECK(strstr(app.scene_log, "untitled.txt") != NULL);
+    file_delete(TEST_DIR "/chosen.txt");
+    int h = file_open(TEST_DIR "/chosen.txt", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    static const char chosen_path[] = TEST_DIR "/chosen.txt";
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_CHOOSER, .source = KUI_SOURCE_PROGRAM,
+                         .what = KUI_WHAT_CHOSEN, .value = h, .last = app.scene_requests,
+                         .x = WM_CHOOSE_SAVE, .text = chosen_path,
+                         .text_len = sizeof chosen_path - 1 };
+    CHECK(kui_app_deliver(a, &m));
+    CHECK(strcmp(app.scene_log, "save finish commit") == 0);
+    CHECK(file_is(TEST_DIR "/chosen.txt", "draft\n", 6));
+    struct kui_msg done = { .size = sizeof done, .msg = MSG_CHOOSER,
+                            .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SAVED, .value = 0,
+                            .last = app.scene_requests };
+    CHECK(kui_app_deliver(a, &done));
+    win_step(a);
+    CHECK(strcmp(app.doc.path, chosen_path) == 0 && !doc_modified(&app.doc));
+    CHECK(strcmp(kui_app_title(a), "chosen.txt - Notepad") == 0);
+    /* A stale answer (another request) is ignored, its handle closed. */
+    h = file_open(TEST_DIR "/chosen.txt", FILE_READ);
+    CHECK(h >= 0);
+    m.value = h;
+    m.last = 99;
+    CHECK(kui_app_deliver(a, &m));
+    CHECK(strcmp(app.doc.path, chosen_path) == 0);
+    /* --json: the recent files, escaped (a quote, a tab, a byte that
+     * isn't UTF-8); and a buffer too small refuses it whole. */
+    app_remember_file("/tmp/a\"b\tc\xFF.txt");
+    static char json[8192];
+    int n = notepad_json(json, sizeof json);
+    CHECK(n > 0 && (size_t)n == strlen(json));
+    static const char head[] = "{\"format\":\"kovalen.notepad/1\",\"settings\":{";
+    CHECK(strncmp(json, head, sizeof head - 1) == 0);
+    CHECK(strstr(json, "\"/tmp/a\\\"b\\u0009c\xEF\xBF\xBD.txt\"") != NULL);
+    CHECK(strstr(json, "\"" TEST_DIR "/chosen.txt\"") != NULL);
+    CHECK(strstr(json, "\"status_bar\":true") != NULL && json[n - 1] == '}');
+    CHECK(notepad_json(json, 40) == -E2BIG && json[0] == '\0');
+    notepad_scene_close(a);
+    file_delete(TEST_DIR "/chosen.txt");
+    return true;
+}
+
+/*
+ * The window with a 5 MB file: opening it (read, the line index, the
+ * first frame through kui), the first key in its middle and the keys
+ * after, each with its frame painted, and paging down - the costs a
+ * person feels. The bounds catch work that grows with the file.
+ */
+static bool test_window_speed(void)
+{
+    static const char line[] =
+        "The quick brown fox jumps over the lazy dog, line after line of it.\n";
+    size_t line_length = sizeof line - 1;
+    size_t lines = 5u * 1024 * 1024 / line_length;
+    int handle = file_open(TEST_DIR "/five.txt", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(handle >= 0);
+    static char chunk[64 * 1024];
+    size_t per = sizeof chunk / line_length, written = 0;
+    for (size_t i = 0; i < per; i++)
+        memcpy(chunk + i * line_length, line, line_length);
+    while (written < lines) {
+        size_t n = lines - written < per ? lines - written : per;
+        CHECK(file_write(handle, chunk, n * line_length) == (long)(n * line_length));
+        written += n;
+    }
+    handle_close(handle);
+    kui_app *a = NULL;
+    CHECK(notepad_scene_open(&a, NULL, 0, NULL) == 0);
+    char detail[200];
+    uint64_t start = uptime_ns();
+    CHECK(app_open_file(TEST_DIR "/five.txt", detail, sizeof detail));
+    win_step(a);
+    uint64_t open_ms = ms_since(start);
+    report("window: open 5 MB and paint it", open_ms);
+    CHECK(tb_lines(&app.doc.text) == lines + 1);
+    doc_move(&app.doc, tb_line_start(&app.doc.text, lines / 2) + 10, false, false);
+    win_step(a);
+    start = uptime_ns();
+    win_type(a, "x");
+    uint64_t first_ms = ms_since(start);
+    report("window: first key in the middle, painted", first_ms);
+    start = uptime_ns();
+    for (int i = 0; i < 200; i++)
+        win_type(a, "y");
+    uint64_t keys_ms = ms_since(start);
+    report("window: 200 more keys there, each painted", keys_ms);
+    start = uptime_ns();
+    for (int i = 0; i < 50; i++)
+        win_key(a, KEY_PAGE_DOWN, 0);
+    uint64_t pages_ms = ms_since(start);
+    report("window: 50 pages down, each painted", pages_ms);
+    CHECK(open_ms < 4000 && first_ms < 500 && keys_ms < 4000 && pages_ms < 4000);
+    notepad_scene_close(a);
+    file_delete(TEST_DIR "/five.txt");
+    return true;
+}
+
 /* ------------------------------------------------------------ pictures -- */
 
 /* The window drawn headless (main.c's notepad_scene), its pixels hashed:
@@ -1888,11 +2287,13 @@ static bool test_replace_speed(void)
 static bool test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[NOTEPAD_SCENE_COUNT] = {
-        [NOTEPAD_SCENE_TEXT] = { "text", 0x0618684da86a33dcull },
-        [NOTEPAD_SCENE_MENU] = { "menu", 0x2aeaa5219655174full },
-        [NOTEPAD_SCENE_FIND] = { "find", 0xd364a6178faa5d92ull },
-        [NOTEPAD_SCENE_SAVE] = { "save", 0xc1a1030dd98df438ull },
-        [NOTEPAD_SCENE_WRAP] = { "wrap", 0x7e0af8ab8e0b36d2ull },
+        [NOTEPAD_SCENE_TEXT] = { "text", 0x9c467a1cf5c54e34ull },
+        [NOTEPAD_SCENE_MENU] = { "menu", 0x6158191022f16e82ull },
+        [NOTEPAD_SCENE_FIND] = { "find", 0x212503f63a47d46dull },
+        [NOTEPAD_SCENE_SAVE] = { "save", 0xaa41b3ea7e3d5195ull },
+        [NOTEPAD_SCENE_WRAP] = { "wrap", 0x666dbc30a24021dfull },
+        [NOTEPAD_SCENE_CONTEXT] = { "context", 0x9e31aaea7f1aaf13ull },
+        [NOTEPAD_SCENE_GO_TO] = { "go-to", 0x13e2ad63ea225f71ull },
     };
     bool ok = true;
     for (int i = 0; i < NOTEPAD_SCENE_COUNT; i++) {
@@ -1963,6 +2364,8 @@ int notepad_selftest(void)
         { "50 MB file",             test_big_file },
         { "10 MB line",             test_long_line },
         { "replace all speed",      test_replace_speed },
+        { "the window",             test_window },
+        { "the window with 5 MB",   test_window_speed },
         { "golden pictures",        test_pictures },
     };
     int failed = 0;

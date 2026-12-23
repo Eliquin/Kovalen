@@ -884,8 +884,20 @@ list's item does (`KUI_WHAT_MENU`, .value its .value, .x and .y in the
 window) - by a right-click, the Menu key or Shift+F10 while it has the
 keys, or `kui_act` MENU - so a right-click on a table's header opens the
 column chooser; and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
-"add a startup app"). Opt-in and new: no 1.0 app's element asks. Still
-to come: 4 (drag
+"add a startup app"). Opt-in and new: no 1.0 app's element asks. For
+Notepad (its editor is a custom element with `KUI_RAW_KEYS`, `KUI_TRACK`
+and `KUI_TELL_SIZE`, drawn by Notepad's own view; addition 6 stays the
+owner's to design): `kui_text_select` puts a text control's selection
+(the find bar and a prompt open with their text all selected, so typing
+replaces it, as before kui); a `KUI_TRACK` element's wheel message
+carries the wheel's own modifiers (it carried the last press's: Ctrl
+zooms, Shift scrolls sideways), and a sideways wheel comes as
+`KUI_EV_WHEEL` with `.button` `KUI_WHEEL_SIDEWAYS` (kui_run sends the
+platform's `hwheel` so; `.last` of the message says it; kui's own boxes
+scroll up and down only and leave it); and Left or Right in a menu that
+hangs from a menu bar's title presses the neighbouring title, so the
+next menu opens in its place (a submenu's Right and Left are as
+before). Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

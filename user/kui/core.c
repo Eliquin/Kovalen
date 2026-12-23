@@ -1667,15 +1667,22 @@ static bool tracked(const struct kui_ui *ui, int32_t i)
     return i != KUI_NONE && (ui->nodes[i].p.flags & KUI_TRACK) != 0;
 }
 
-static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
-                      int64_t value, int64_t last)
+static void track_msg_mods(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
+                           int64_t value, int64_t last, uint32_t modifiers)
 {
     const struct kui_node *n = &ui->nodes[i];
     struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
                          .source = KUI_SOURCE_PERSON, .what = what, .x = x - n->r.x,
                          .y = y - n->r.y, .value = value, .last = last,
-                         .modifiers = ui->press_mods };
+                         .modifiers = modifiers };
     post(ui, &m);
+}
+
+/* (the modifiers of the press: a drag's and a release's are the press's) */
+static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, int32_t y,
+                      int64_t value, int64_t last)
+{
+    track_msg_mods(ui, i, what, x, y, value, last, ui->press_mods);
 }
 
 /* ---------------------------------------------------------- share bars -- */
@@ -2441,6 +2448,27 @@ static int32_t shortcut_target(const struct kui_ui *ui, uint32_t shortcut)
     return KUI_NONE;
 }
 
+/* 1.1 (TK7): Left or Right in a menu that hangs from a menu bar's title
+ * (not a submenu: those open and close with Right and Left): the
+ * neighbouring title is pressed, so its menu opens in place of this one,
+ * as in every desktop's menu bar. */
+static void menu_bar_step(struct kui_ui *ui, int32_t item, bool back)
+{
+    int32_t l = ui->nodes[item].in_layer;
+    if (l == KUI_NONE || ui->nodes[l].p.anchor == 0)
+        return;
+    int32_t title = node_of(ui, ui->nodes[l].p.anchor);
+    if (title == KUI_NONE || ui->nodes[title].kind != KUI_MENU_TITLE ||
+        ui->nodes[title].in_layer != KUI_NONE)
+        return;
+    int32_t to = group_neighbour(ui, title, back);
+    if (to == KUI_NONE || to == title || ui->nodes[to].p.msg == 0)
+        return;
+    /* (the keys stay on this item: when its menu goes, they go back where
+     * they came from, and the new menu takes them from there) */
+    press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
+}
+
 /* The window's keys for its menus and commands, after the focused element
  * had its chance: F10 or Alt alone (the menu bar takes the keys, or gives
  * them back), Alt+letter (a menu opens), a shortcut. */
@@ -2818,11 +2846,18 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         tip_hide(ui);
         int64_t delta = e->delta < -100 ? -100 : e->delta > 100 ? 100 : e->delta;
         int32_t under = target_at(ui, e->x, e->y);
-        if (tracked(ui, under) && delta != 0) {     /* the element's own wheel */
-            track_msg(ui, under, KUI_WHAT_WHEEL, e->x, e->y, delta, 0);
+        bool sideways = e->button == KUI_WHEEL_SIDEWAYS;
+        if (tracked(ui, under) && delta != 0) {     /* the element's own wheel, with
+                                                       the wheel's own modifiers
+                                                       (1.1: Ctrl zooms, Shift goes
+                                                       sideways) */
+            track_msg_mods(ui, under, KUI_WHAT_WHEEL, e->x, e->y, delta,
+                           sideways ? KUI_WHEEL_SIDEWAYS : 0, e->modifiers);
             result |= KUI_HANDLED;
             break;
         }
+        if (sideways)
+            break;                      /* kui's own boxes scroll up and down only */
         if (under != KUI_NONE && ui->nodes[under].kind == KUI_TEXTAREA && delta != 0) {
             struct kui_edit *ed = kui__edit_of(ui, under);
             if (ed != NULL) {               /* kept in range by kui__edit_scroll */
@@ -2881,6 +2916,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             else if (e->key == KUI_KEY_LEFT && ui->nodes[f].in_layer != KUI_NONE &&
                      ui->nodes[ui->nodes[f].in_layer].p.placement == KUI_PLACE_RIGHT)
                 layer_close(ui, ui->nodes[f].in_layer);        /* back out of a submenu */
+            else
+                menu_bar_step(ui, f, e->key == KUI_KEY_LEFT);  /* 1.1: the next menu */
             result |= KUI_HANDLED;
         } else if (f != KUI_NONE && e->modifiers == 0 && (fk == KUI_TAB || fk == KUI_MENU_TITLE) &&
                    (e->key == KUI_KEY_LEFT || e->key == KUI_KEY_RIGHT)) {
