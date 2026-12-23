@@ -16,6 +16,10 @@
  * Scale changes may also turn the person's high contrast on or off (1.5:
  * forced colours, the always-shown ring), with literal colours in the
  * elements' properties, so the damage promise is checked there too.
+ * 1.4: custom elements draw kui_scrollbar bars from the input's numbers
+ * (any, to 2^63), and every message of the window is also given to a
+ * copy of a bar (kui_scrollbar_pointer): its position must stay in range,
+ * and a bar painted anywhere must touch nothing outside itself.
  * A frame is at most 512 elements, so a run stays fast.
  */
 #include <errno.h>
@@ -60,6 +64,87 @@ static void paint_by_state(void *user, struct gfx_surface *s, struct gfx_rect r,
                         : (state & KUI_ST_PRESSED) ? 0xFF00FF00u : 0xFF202020u);
 }
 static const struct kui_painter state_painter = { .paint_state = paint_by_state };
+
+/* 1.4: scroll bars in custom elements, each its own numbers and painter
+ * (the version follows the numbers, so the diff redraws them). */
+#define FUZZ_BARS 8
+static struct kui_scrollbar bars[FUZZ_BARS];
+static struct kui_painter bar_painters[FUZZ_BARS];
+static uint32_t bar_count;
+
+static void paint_bar(void *user, struct gfx_surface *s, struct gfx_rect r,
+                      const struct kui_theme *theme, uint32_t scale)
+{
+    const struct kui_scrollbar *sb = user;
+    gfx_fill_rect(s, r, theme->color[KUI_C_CARD]);
+    kui_scrollbar_paint(s, sb, r.x, r.y, theme, scale);
+}
+
+static int64_t wild(struct reader *r)
+{
+    uint8_t how = byte(r);
+    switch (how % 4) {
+    case 0: return (int64_t)(int8_t)byte(r);
+    case 1: return (int64_t)((uint64_t)byte(r) << (byte(r) % 56));
+    case 2: return INT64_MAX - byte(r);
+    default: return INT64_MIN + byte(r);
+    }
+}
+
+static void read_bar(struct reader *r, struct kui_scrollbar *sb)
+{
+    memset(sb, 0, sizeof *sb);
+    sb->size = (byte(r) & 7) == 0 ? 4 : sizeof *sb;     /* sometimes a wrong size */
+    sb->rect = gfx_rect_make((int8_t)byte(r), (int8_t)byte(r), byte(r) % 40, byte(r) % 90);
+    sb->across = byte(r) & 1;
+    sb->total = wild(r);
+    sb->visible = wild(r);
+    sb->position = wild(r);
+    sb->page = wild(r);
+    sb->hot = byte(r) % 5;                                  /* 4: out of range */
+    sb->dragging = byte(r) & 1;
+    sb->grab = (int32_t)(int16_t)(byte(r) << 8 | byte(r));
+}
+
+/* A bar's version: its numbers, so a changed bar is drawn again. */
+static uint64_t bar_version(const struct kui_scrollbar *sb)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint8_t *p = (const uint8_t *)sb;
+    for (size_t i = 0; i < sizeof *sb; i++)
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* Any bar, anywhere: nothing outside it changes, and the position the
+ * pointer leaves is in range. */
+static void check_bar(struct reader *r)
+{
+    static uint32_t pixels[32 * 32];
+    struct gfx_surface s;
+    gfx_surface_init(&s, pixels, 32, 32, 32);
+    memset(pixels, 0x5A, sizeof pixels);
+    struct kui_scrollbar sb;
+    read_bar(r, &sb);
+    int32_t dx = (int8_t)byte(r), dy = (int8_t)byte(r);
+    kui_scrollbar_paint(&s, &sb, dx, dy, NULL, 100 + byte(r) % 4 * 100);
+    struct gfx_rect at = gfx_rect_make(sb.rect.x + dx, sb.rect.y + dy, sb.rect.w, sb.rect.h);
+    for (int32_t y = 0; y < 32; y++)
+        for (int32_t x = 0; x < 32; x++)
+            if (!gfx_rect_contains(at, x, y) && pixels[y * 32 + x] != 0x5A5A5A5Au)
+                abort();
+    struct kui_msg m = { .size = sizeof m, .what = KUI_WHAT_HOVER + byte(r) % 6,
+                         .button = byte(r) % 4 };
+    int32_t x = (int32_t)(int16_t)(byte(r) << 8 | byte(r));
+    int32_t y = (int32_t)(int16_t)(byte(r) << 8 | byte(r));
+    uint32_t did = kui_scrollbar_pointer(&sb, &m, x, y, 100);
+    if (did & KUI_SCROLLBAR_MOVED) {
+        int64_t total = sb.total > 0 ? sb.total : 0;
+        int64_t visible = sb.visible < 0 ? 0 : sb.visible > total ? total : sb.visible;
+        if (sb.position < 0 || sb.position > total - visible)
+            abort();
+    }
+}
 
 /* A small picture for images and icon buttons (premultiplied pixels). */
 static uint32_t picture_pixels[5 * 3] = {
@@ -208,6 +293,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* the clipboard starts the same for every input, so each replays alike */
     memcpy(clip_text, clip_start, sizeof clip_start - 1);
     clip_size = sizeof clip_start - 1;
+    bar_count = 0;
     struct kui_config config = { .size = sizeof config, .max_elements = 512,
                                  .text_bytes = 4096 };
     kui_ui *ui = NULL;
@@ -367,8 +453,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p.placeholder = "Type here";
                 p.max_length = byte(&r) % 64;     /* 0: the default */
             }
-            switch (byte(&r) % 35) {
+            switch (byte(&r) % 37) {
             case 0: kui_custom_p(ui, &p); break;
+            case 35:                    /* 1.4: a custom element with a scroll bar */
+                if (bar_count < FUZZ_BARS) {
+                    struct kui_scrollbar *sb = &bars[bar_count];
+                    read_bar(&r, sb);
+                    bar_painters[bar_count] = (struct kui_painter){
+                        .paint = paint_bar, .user = sb, .version = bar_version(sb) };
+                    p.painter = &bar_painters[bar_count++];
+                }
+                kui_custom_p(ui, &p);
+                break;
+            case 36:                    /* 1.4: a bar alone, anywhere */
+                check_bar(&r);
+                break;
             case 1: kui_box_p(ui, &p); break;
             case 2: kui_mark_p(ui, &p); break;
             case 3: kui_control_n(ui, KUI_CHECKBOX, &p, "Check", 5); break;
@@ -544,8 +643,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             uint8_t what = byte(&r), at = byte(&r), last = byte(&r);
             kui_act_choose(ui, id, what % 12, (int64_t)at - 2, (int64_t)last - 2, source % 4, 1);
             struct kui_msg m;
-            while (kui_message(ui, &m))
-                ;
+            while (kui_message(ui, &m)) {
+                /* 1.4: each message to a copy of a bar (the drawn ones
+                 * stay as described: their pixels are the diff's) */
+                if (bar_count > 0) {
+                    struct kui_scrollbar sb = bars[m.msg % bar_count];
+                    uint32_t did = kui_scrollbar_pointer(&sb, &m, m.x, m.y, 100);
+                    int64_t total = sb.total > 0 ? sb.total : 0;
+                    int64_t visible = sb.visible < 0 ? 0 : sb.visible > total ? total : sb.visible;
+                    if ((did & KUI_SCROLLBAR_MOVED) &&
+                        (sb.position < 0 || sb.position > total - visible))
+                        abort();
+                }
+            }
             if (!building)
                 check_paint(ui, &inc);
             break;

@@ -405,6 +405,7 @@ void  menu_close(void);
 void  music_view(kui_ui *ui, const void *state, void *user);
 kui_id ui_list_id(void);
 kui_id ui_search_id(void);
+kui_id ui_view_id(int view);
 kui_id ui_bar_id(const char *key);    /* "play", "seek", "volume", "mute"... */
 int   ui_setup(kui_ui *ui);         /* the app's templates                */
 

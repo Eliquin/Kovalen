@@ -211,14 +211,21 @@ void view_layout(void)
     }
     v->workspace = ws;
     clamp_scroll();
-    v->hbar.vertical = false;
+    v->hbar.size = v->vbar.size = sizeof v->hbar;
+    v->hbar.across = true;
     v->hbar.total = content_w();
     v->hbar.visible = ws.w;
+    v->hbar.page = (int64_t)ws.w * 9 / 10;     /* a page keeps a tenth in sight */
     v->hbar.position = v->scroll_x;
-    v->vbar.vertical = true;
+    v->vbar.across = false;
     v->vbar.total = content_h();
     v->vbar.visible = ws.h;
+    v->vbar.page = (int64_t)ws.h * 9 / 10;
     v->vbar.position = v->scroll_y;
+    if (gfx_rect_empty(v->hbar.rect))
+        v->hbar.hot = KUI_SCROLLBAR_NONE, v->hbar.dragging = false;
+    if (gfx_rect_empty(v->vbar.rect))
+        v->vbar.hot = KUI_SCROLLBAR_NONE, v->vbar.dragging = false;
 }
 
 /* ---------------------------------------------------------- scrolling -- */
@@ -341,10 +348,6 @@ void view_colors(struct view_colors *c, const struct kui_theme *theme, bool dark
     c->ground = dark ? gfx_rgb(0x1B, 0x1B, 0x1D) : gfx_rgb(0xE3, 0xE5, 0xE8);
     c->edge = dark ? gfx_rgba(0x00, 0x00, 0x00, 0x90) : gfx_rgba(0x00, 0x00, 0x00, 0x40);
     c->ink = kui_theme_color(theme, KUI_C_TEXT);
-    c->thumb = kui_theme_color(theme, KUI_C_SCROLL_THUMB);
-    c->thumb_near = kui_theme_color(theme, KUI_C_SCROLL_THUMB_NEAR);
-    c->thumb_drag = kui_theme_color(theme, KUI_C_SCROLL_THUMB_DRAG);
-    c->track = kui_theme_color(theme, KUI_C_SCROLL_TRACK);
     c->grid = gfx_rgba(0x80, 0x80, 0x80, 0x70);
 }
 
@@ -426,30 +429,12 @@ static void dotted_rect(struct gfx_surface *s, struct gfx_rect r)
     }
 }
 
-/* A scroll bar in the theme's colours: the shared look's shape (a thin
- * pill along the far edge, thicker with the pointer on it, the track
- * only then), kui's colours. */
-static void scrollbar_paint(struct gfx_surface *s, const struct look_scrollbar *sb)
+/* A scroll bar: kui's (1.4), the same as its own scroll containers', on
+ * the canvas's ground. */
+static void scrollbar_paint(struct gfx_surface *s, const struct kui_scrollbar *sb)
 {
-    const struct view_colors *c = &app.view.colors;
-    struct gfx_rect r = sb->rect;
-    gfx_fill_rect(s, r, c->ground);
-    bool active = sb->hot != LOOK_SCROLL_NONE || sb->pressed;
-    if (active) {
-        struct gfx_rect t = gfx_rect_make(r.x + 2, r.y + 2, r.w - 4, r.h - 4);
-        gfx_fill_round_rect(s, t, (sb->vertical ? t.w : t.h) / 2, c->track);
-    }
-    struct gfx_rect thumb = look_scrollbar_thumb(sb);
-    if (gfx_rect_empty(thumb))
-        return;
-    int32_t thick = active ? 8 : 6;
-    struct gfx_rect pill = sb->vertical
-        ? gfx_rect_make(r.x + r.w - 2 - thick, thumb.y, thick, thumb.h)
-        : gfx_rect_make(thumb.x, r.y + r.h - 2 - thick, thumb.w, thick);
-    uint32_t color = sb->hot == LOOK_SCROLL_THUMB && sb->pressed ? c->thumb_drag
-                   : active                                      ? c->thumb_near
-                                                                 : c->thumb;
-    gfx_fill_round_rect(s, pill, thick / 2, color);
+    gfx_fill_rect(s, sb->rect, app.view.colors.ground);
+    kui_scrollbar_paint(s, sb, 0, 0, app.view.bar_theme, app.scale > 0 ? app.scale : 100);
 }
 
 void view_paint_workspace(struct gfx_surface *s, struct gfx_rect clip)

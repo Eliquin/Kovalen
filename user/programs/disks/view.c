@@ -558,7 +558,7 @@ static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
                 snprintf(tip, sizeof tip, "%s.", why);
                 kui_button(ui, action_names[ACT_RETRY_WRITES], KUI_KEY("retry"),
                            .msg = MSG_ACTION, .value = ACT_RETRY_WRITES,
-                           .width = KUI_FIXED(look_button_width(action_names[ACT_RETRY_WRITES])),
+                           .width = KUI_FIT,
                            .height = KUI_FIXED(26), .flags = ok ? 0 : KUI_DISABLED,
                            .tooltip = ok ? NULL : tip);
                 kui_box(ui, .width = KUI_FIXED(6));
@@ -567,7 +567,7 @@ static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
                 kui_button(ui, action_names[ACT_DISCARD_WRITES], KUI_KEY("discard"),
                            .msg = MSG_ACTION, .value = ACT_DISCARD_WRITES,
                            .variant = KUI_BUTTON_DANGER,
-                           .width = KUI_FIXED(look_button_width(action_names[ACT_DISCARD_WRITES])),
+                           .width = KUI_FIT,
                            .height = KUI_FIXED(26), .flags = ok ? 0 : KUI_DISABLED,
                            .tooltip = ok ? NULL : tip);
             }

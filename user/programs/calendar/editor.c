@@ -253,10 +253,10 @@ static void confirm_view(kui_ui *ui)
     kui_box(ui, .height = KUI_GROW);
     kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .gap = 10, .align_x = KUI_END) {
         kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_CF_CANCEL,
-                   .width = KUI_FIXED(look_button_width("Cancel")),
+                   .width = KUI_FIT,
                    .height = KUI_FIXED(LOOK_BUTTON_H));
         kui_button(ui, "Delete", KUI_KEY("delete"), .msg = MSG_CF_DELETE,
-                   .variant = KUI_BUTTON_DANGER, .width = KUI_FIXED(look_button_width("Delete")),
+                   .variant = KUI_BUTTON_DANGER, .width = KUI_FIT,
                    .height = KUI_FIXED(LOOK_BUTTON_H));
     }
     kui_close(ui);
@@ -339,14 +339,14 @@ void editor_view(kui_ui *ui)
             if (ed->existing)
                 kui_button(ui, "Delete", KUI_KEY("delete"), .msg = MSG_ED_DELETE,
                            .variant = KUI_BUTTON_DANGER,
-                           .width = KUI_FIXED(look_button_width("Delete")),
+                           .width = KUI_FIT,
                            .height = KUI_FIXED(LOOK_BUTTON_H));
             kui_box(ui, .width = KUI_GROW);
             kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_ED_CANCEL,
-                       .width = KUI_FIXED(look_button_width("Cancel")),
+                       .width = KUI_FIT,
                        .height = KUI_FIXED(LOOK_BUTTON_H));
             kui_button(ui, "Save", KUI_KEY("save"), .msg = MSG_ED_SAVE, .variant = KUI_BUTTON_PRIMARY,
-                       .width = KUI_FIXED(look_button_width("Save")),
+                       .width = KUI_FIT,
                        .height = KUI_FIXED(LOOK_BUTTON_H));
         }
     }

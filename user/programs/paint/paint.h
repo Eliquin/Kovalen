@@ -58,7 +58,6 @@
 #include "wm/wm.h"
 #include "settings.h"
 #include "clipboard.h"
-#include "look/look.h"
 #include "kui/kui.h"
 
 /* ------------------------------------------------------------ limits -- */
@@ -544,7 +543,8 @@ enum handle { H_NONE = -1, H_NW, H_N, H_NE, H_E, H_SE, H_S, H_SW, H_W };
  */
 #define CANVAS_PAD    10            /* workspace edge to the canvas        */
 #define HANDLE_SIZE   7
-#define SCROLLBAR     LOOK_SCROLLBAR_SIZE
+/* kui's room for a scroll bar (1.4), in the canvas's pixels. */
+#define SCROLLBAR     kui_scaled(KUI_SCROLLBAR_ROOM, app.scale > 0 ? app.scale : 100)
 
 /* Zoom is a number of EIGHTHS: 8 = 100%, 1 = 12.5%, 64 = 800%. */
 #define ZOOM_MIN      1
@@ -557,14 +557,14 @@ struct view_colors {
     uint32_t ground;                /* around the canvas                   */
     uint32_t edge;                  /* the canvas's shadow line            */
     uint32_t ink;                   /* dotted outlines                     */
-    uint32_t thumb, thumb_near, thumb_drag, track;
     uint32_t grid;
 };
 
 struct view {
     int32_t  width, height;         /* the canvas element, pixels          */
     struct gfx_rect workspace;      /* from view_layout()                  */
-    struct look_scrollbar vbar, hbar;
+    struct kui_scrollbar vbar, hbar;  /* kui's bars (1.4), drawn by kui      */
+    const struct kui_theme *bar_theme;  /* while painting: the canvas's theme */
     struct view_colors colors;
 
     int32_t  zoom;                  /* eighths                             */

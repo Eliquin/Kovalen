@@ -1995,6 +1995,13 @@ static bool test_window(void)
     CHECK(scene_open(&win_app) == 0);
     scene_step(win_app, &win_clock, NULL);
 
+    /* the sidebar: a click on each view opens it (each used to open Songs:
+     * every item sent the same message) */
+    for (int v = VIEW_COUNT - 1; v >= 0; v--) {
+        CHECK(win_act(ui_view_id(v), KUI_ACT_PRESS) == 0);
+        CHECK(app.view == (enum view)v);
+    }
+
     /* the views: Ctrl+2 Albums (4 tiles), Home and Enter open the first */
     win_focus_list();
     win_key('2', KUI_MOD_CTRL);

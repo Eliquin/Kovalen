@@ -544,6 +544,8 @@ enum photos_msg {
     PM_TICK,                        /* the timer: something is due           */
     PM_SCENE,                       /* the scenes: state was set from outside,
                                        describe the window again           */
+    PM_FRAME,                       /* kui_frames (1.2): a frame is coming;
+                                       the zoom moves with the screen      */
 };
 
 #define FILTER_MAX 64
@@ -577,6 +579,7 @@ struct app {
     bool     rough;                 /* draw fast now, smoothly when settled */
     uint64_t refine_at;
     bool     zoom_anim;
+    bool     zoom_paced;            /* kui_frames is on for it (else a timer) */
     double   zoom_from, zoom_to, zoom_px, zoom_py;
     uint64_t zoom_start;
 

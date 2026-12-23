@@ -6,7 +6,8 @@
  * (kui__visual); controls are trees of parts from their templates
  * (templates.c), so this file draws only a few kinds of thing: a face
  * (fill, edge, corners), text, a mark, a program's custom drawing, the
- * thin overlay scroll bar and the focus ring (look_focus_ring's shape).
+ * thin overlay scroll bar (its arithmetic shared with scrollbar.c) and
+ * the focus ring (look_focus_ring's shape).
  * The ring is the toolkit's, not a template's: an app can't hide it
  * (TOOLKIT.md 6b). Sizes are points scaled with kui__px.
  *
@@ -570,14 +571,15 @@ static void scroll_bar(const struct kui_ui *ui, struct gfx_surface *s, const str
     int32_t track = n->r.h - 2 * inset;
     if (track <= 0)
         return;
-    int64_t th = (int64_t)track * n->r.h / n->content_h;
-    if (th < kui__px(ui, 24))
-        th = kui__px(ui, 24);
-    if (th > track)
-        th = track;
-    int64_t y = n->r.y + inset + ((int64_t)track - th) * r->scroll_y / r->scroll_max;
-    struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, (int32_t)y, w,
-                                          (int32_t)th);
+    /* the same arithmetic as 1.4's kui_scrollbar (scrollbar.c), so a
+     * custom element's bar at rest is this one */
+    int32_t at, th;
+    kui__scroll_thumb(track, kui__px(ui, 24), n->r.h, n->content_h, r->scroll_y, r->scroll_max,
+                      &at, &th);
+    if (th <= 0)
+        return;
+    struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, n->r.y + inset + at, w,
+                                          th);
     gfx_fill_round_rect(s, thumb, w / 2, ui->theme.color[KUI_C_SCROLL_THUMB]);
 }
 

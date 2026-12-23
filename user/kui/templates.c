@@ -24,7 +24,9 @@
  *            before the label: Disks' tool bar.
  *   link     the light accent, underlined (and lighter) under the pointer.
  *   badge    a count: an accent pill, 18 points tall, Sans 11 white; a
- *            status: look_badge's round sign (i, !, x, ?) on its colour.
+ *            status: look_badge's round sign (i, !, x, ?) on its colour,
+ *            20 points by default and round at any size, the sign half
+ *            the badge's height (never under the subtitle font).
  *   progress Settings' bar: 8 points, round ends, a faint track, the
  *            accent fill (100 points wide unless given a width); the
  *            warning or danger colours at the program's
@@ -358,8 +360,14 @@ static const struct kui_part badge_count_parts[] = {
       SETTERS(white_ink) },
 };
 
+/* A status badge is round at any size (owner, 23 December 2026; K577):
+ * a radius far past any badge's half (the most a layout file can write,
+ * so the template still saves and loads), which the drawing clamps to half
+ * the shorter side - a circle for a square badge, a pill for a wide one.
+ * Its sign grows with it (style.c, badge_sign). */
+#define ROUND_RADIUS KUI_THEME_SIZE_MAX   /* 512: the most a layout file can say */
 static const struct kui_setter round_badge[] = {
-    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, 10),
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_POINTS, ROUND_RADIUS),
 };
 #define STATUS_BADGE(name, face, sign)                                               \
     static const struct kui_part name[] = {                                          \

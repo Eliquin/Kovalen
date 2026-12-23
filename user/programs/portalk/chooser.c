@@ -334,6 +334,14 @@ static kui_id id_of(const char *const *path, size_t count)
     return id;
 }
 
+/* A place in the sidebar. Which one is pressed comes from the element: kui
+ * sends a nav item's .value as 1, whichever it is. */
+kui_id chooser_place_id(int i)
+{
+    static const char *const places[] = { "chooser", "body", "side", "places" };
+    return kui_child_id(id_of(places, 4), kui_key_n("place", (uint64_t)i));
+}
+
 int chooser_focus(kui_ui *ui, const struct chooser *c)
 {
     static const char *const name[] = { "chooser", "bottom", "name-row", "name" };
@@ -380,8 +388,9 @@ void chooser_update(kui_app *app, void *state, const struct kui_msg *m, void *us
     int done = 0;
     switch (m->msg) {
     case MSG_PLACE:
-        if (m->value >= 0 && m->value < c->place_count)
-            chooser_go(c, c->places[m->value].path);
+        for (int i = 0; i < c->place_count; i++)
+            if (m->element == chooser_place_id(i))
+                chooser_go(c, c->places[i].path);
         break;
     case MSG_CRUMB: {
         char path[FILE_PATH_MAX];
@@ -511,7 +520,7 @@ static void sidebar(kui_ui *ui, const struct chooser *c)
                      .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
             for (int i = 0; i < c->place_count; i++)
                 kui_nav(ui, c->places[i].name, KUI_KEY_N("place", (uint64_t)i),
-                        .msg = MSG_PLACE, .value = i, .width = KUI_GROW,
+                        .msg = MSG_PLACE, .width = KUI_GROW,
                         .checked = strcmp(c->folder, c->places[i].path) == 0);
         }
         kui_box(ui, .width = KUI_FIXED(1), .height = KUI_GROW,
