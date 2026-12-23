@@ -33,8 +33,8 @@
  * sizes added up for each folder. Extract takes the selection (or
  * everything): a dry run first (kz_extract with dry_run) shows what would
  * be written, skipped or refused, and only "Extract" writes. A job runs on
- * a worker thread (job.c); its progress callback posts to the window
- * through a pipe, the window shows a bar and Cancel, and "this file
+ * a worker thread (job.c); its progress callback writes to a pipe the
+ * window watches (kui_watch), the window shows a bar and Cancel, and "this file
  * exists" (ask_existing) becomes a question with Skip, Overwrite, Rename
  * and "for all". Errors show kz_result's message.
  *
@@ -43,8 +43,9 @@
  *               dry run's summary, names (no drawing, no window)
  *   job.c       the worker thread: open, dry run, extract, test, create
  *   selftest.c  `--selftest`: core.c and job.c, for real in /tmp
- *   ui.c        drawing and hit testing: the list, the sheets
- *   main.c      start-up, the event loop, the actions
+ *   ui.c        the window through the toolkit (kz_view): the list, the
+ *               sheets (kui dialogs)
+ *   main.c      start-up, kui's update (kz_update), the actions
  * The kernel's tests run the self-test (src/proc/kondensar_app_test.c).
  */
 #ifndef KZAPP_H
@@ -56,6 +57,7 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "look/look.h"
+#include "kui/kui.h"
 
 #define EXIT_USAGE 2
 
@@ -320,23 +322,55 @@ int kzapp_scene(int which, struct gfx_surface *s, const char *archive);
 
 /* ================================================== ui.c and main.c */
 
+/* The window is drawn by the toolkit (kui, TK7): ui.c describes it from
+ * `struct app` each frame (kz_view), main.c changes the state when a
+ * message comes (kz_update). The look is the one the window always had:
+ * a 52-point tool bar, a 28-point header, 26-point rows indented 18 a
+ * level, a 28-point status line; the sheets are kui dialogs. */
 #define TOOLBAR_H   52
 #define HEADER_H    28
 #define ROW_H       26
 #define STATUS_H    28
-#define INDENT      18          /* per level of the tree                  */
 
-/* A one-line text field's contents (drawn with look_field). */
+/* What the elements send (kui_msg.msg). */
+enum kz_msg {
+    MSG_NONE,
+    MSG_START,              /* posted by setup: the first turn            */
+    MSG_KEYS,               /* keys no element used (Esc in the list)     */
+    MSG_CLOSE,              /* the window's X                             */
+    MSG_TOOL,               /* a tool bar button: .value enum tool        */
+    MSG_ROW,                /* the list: what (PRESS, TOGGLE, RANGE ...)  */
+    MSG_JOB,                /* the job's pipe is readable (kui_watch)     */
+    MSG_STATUS_GONE,        /* the status line's time is up (a timer)     */
+    MSG_CHOSEN,             /* the system file chooser answered           */
+    MSG_SHEET,              /* the dialog itself (Esc: KUI_WHAT_CLOSE)    */
+    MSG_BUTTON,             /* a sheet's button: .value its index         */
+    MSG_FIELD,              /* the prompt's field / Create's archive      */
+    MSG_ADD_FIELD,          /* Create's "a file or folder to add"         */
+    MSG_ADD,                /* Create's Add                               */
+    MSG_SOURCE,             /* Create's list of what goes in              */
+    MSG_REMOVE,             /* ... a row's remove button: .value the row  */
+    MSG_FORMAT,             /* Create's format: .value 0-3                */
+    MSG_LEVEL,              /* Create's level slider                      */
+    MSG_FOR_ALL,            /* "already there": the check box             */
+    MSG_CHOOSE,             /* the prompt's Choose... (a folder)          */
+    MSG_LINES,              /* "Extract?": its list of lines (no action)  */
+    MSG_FOLD,               /* a folder's chevron: MSG_FOLD + its row     */
+};
+/* The most rows a tree shows: MSG_FOLD + row must stay a uint32_t. */
+#define ROWS_MAX    (UINT32_MAX - MSG_FOLD - 1)
+
+/* A one-line text field's contents (a kui field shows and edits it). */
 struct field {
     char   text[FILE_PATH_MAX];
-    size_t length, cursor, anchor;
+    size_t length;
 };
 void field_set(struct field *f, const char *text);
-/* Typing, Backspace, Delete, arrows, Home, End, Ctrl+A: true if the key
- * was the field's. */
-bool field_key(struct field *f, const struct input_event *e);
+/* The field from a kui text message (UTF-8 kept whole; too long: cut at
+ * a character's start). */
+void field_take(struct field *f, const char *text, size_t length);
 
-/* The modal boxes ("sheets"), drawn over the dimmed window. */
+/* The modal boxes ("sheets"): kui dialogs over the dimmed window. */
 enum sheet_kind {
     SHEET_NONE,
     SHEET_MESSAGE,          /* text and one or two buttons                */
@@ -355,6 +389,7 @@ enum sheet_purpose {
 struct sheet {
     enum sheet_kind kind;
     enum sheet_purpose purpose;
+    uint32_t generation;                    /* a new dialog: a new key     */
     char  title[96];
     char  text[1400];
     char  buttons[SHEET_BUTTONS][24];
@@ -363,7 +398,7 @@ struct sheet {
     int   default_button, cancel_button;    /* Enter, Esc (-1: none)       */
     bool  danger;                           /* the default button is red   */
     struct field field;                     /* PROMPT                      */
-    long  scroll;                           /* DRY_RUN's lines, CREATE's list */
+    long  line;                             /* DRY_RUN: the current line   */
     bool  for_all;                          /* EXISTS                      */
 };
 
@@ -372,43 +407,25 @@ struct create_form {
     size_t count;
     long   selected;                        /* -1: none                    */
     struct field path, add;
-    int    focus;                           /* 0: the archive, 1: add      */
     enum kz_format format;
     int    level;
 };
 
-enum hit_kind {
-    HIT_NONE, HIT_TOOL, HIT_ROW, HIT_EXPANDER, HIT_LIST, HIT_SCROLL_THUMB, HIT_SCROLL_TRACK,
-    HIT_BUTTON,             /* a sheet's button (index)                    */
-    HIT_FIELD,              /* the prompt's field / create: the archive    */
-    HIT_ADD_FIELD, HIT_ADD_BUTTON, HIT_SOURCE, HIT_SOURCE_REMOVE, HIT_FORMAT, HIT_LEVEL,
-    HIT_CHECK, HIT_SHEET_LIST, HIT_SHEET,   /* elsewhere on the sheet      */
-};
-struct hit {
-    enum hit_kind kind;
-    long index;
-};
 enum tool { TOOL_OPEN, TOOL_EXTRACT, TOOL_TEST, TOOL_CREATE, TOOL_COUNT };
 
 struct app {
-    struct wm_window *window;
-    bool   quit, visible, focused;
+    kui_app *kui;                           /* NULL in the golden scenes   */
+    bool   quit;
     enum start_mode mode;
     char   home[FILE_PATH_MAX];
+    uint64_t version;                       /* painters draw again         */
     /* The archive shown. */
     kz_archive *archive;
     char   path[FILE_PATH_MAX];
     const struct kz_entry **entries;
     size_t entry_count;
     struct tree tree;
-    long   top, focus, anchor;              /* rows                        */
-    /* The pointer. */
-    struct hit hover, pressed;
-    int32_t pointer_x, pointer_y;
-    bool   dragging_thumb, dragging_level;
-    int32_t drag_offset;
-    uint64_t last_click;
-    long   last_click_row;
+    long   focus;                           /* the list's current row      */
     /* The job running (NULL: none) and what the window last saw of it. */
     struct job *job;
     struct job_view view;
@@ -423,28 +440,21 @@ struct app {
     struct create_form create;
     char   status[240];
     bool   status_error;
+    int    status_timer;                    /* kui timer id, 0: none       */
 };
 extern struct app app;
 
-/* What is where (ui.c); main.c tests the pointer with the same layout. */
-struct layout {
-    struct gfx_rect toolbar, tools[TOOL_COUNT], header, list, scrollbar, status;
-    int32_t name_x, size_x, packed_x, date_x;       /* right edges for numbers */
-    bool    show_date;
-};
-void layout_compute(struct layout *l, int32_t width, int32_t height);
-long visible_rows(const struct layout *l);
-struct look_scrollbar list_scrollbar(const struct layout *l);
 const char *tool_label(enum tool t);
 bool tool_enabled(enum tool t);
-struct hit ui_hit(int32_t x, int32_t y);
-/* The rectangle of a sheet's slider (CREATE's level), for dragging. */
-struct gfx_rect ui_level_rect(void);
-/* Draw everything and present it. */
-void ui_draw(void);
-/* What ui_draw shows, into any surface (the golden scenes). */
-void ui_paint(struct gfx_surface *s);
-/* Lines the sheet's list shows (DRY_RUN) / sources (CREATE). */
-long ui_sheet_list_rows(void);
+/* The window from `struct app` (ui.c): kui's view function. */
+void kz_view(kui_ui *ui, const void *state, void *user);
+/* What a message does (main.c): kui's update function. */
+void kz_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
+/* kui's setup (main.c): remembers the app, posts MSG_START. */
+int kz_setup(kui_app *a, void *user);
+/* The list's id, to give it the keys (ui.c). */
+kui_id kz_list_id(void);
+/* The text Create's level line shows. */
+void level_text(const struct create_form *c, char *out, size_t size);
 
 #endif
