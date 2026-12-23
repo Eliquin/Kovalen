@@ -4665,6 +4665,67 @@ static void test_middle_and_modifiers(void)
     kui_destroy(ui);
 }
 
+/* TK7: KUI_TELL_SIZE. The size reaches update before the frame is drawn
+ * (kui_app_frame describes it again), again only when it changes, and
+ * never to a custom without the flag (Disks' close button has a .msg). */
+struct size_state {
+    int32_t w, h;                       /* told */
+    int     told, plain, views;
+    int32_t seen_w;                     /* what the last view saw */
+};
+
+static void size_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)user;
+    struct size_state *st = (struct size_state *)(uintptr_t)state;
+    static const struct kui_painter pa = { 0 };
+    st->views++;
+    st->seen_w = st->w;
+    kui_row(ui, KUI_KEY("r"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_custom(ui, KUI_KEY("grid"), .width = KUI_GROW, .height = KUI_GROW, .painter = &pa,
+                   .msg = 1, .flags = KUI_TELL_SIZE);
+        kui_custom(ui, KUI_KEY("plain"), .width = KUI_FIXED(40), .height = KUI_GROW,
+                   .painter = &pa, .msg = 2);
+    }
+}
+
+static void size_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)user;
+    struct size_state *st = state;
+    if (m->msg == 2)
+        st->plain++;
+    if (m->msg == 1 && m->what == KUI_WHAT_SIZE) {
+        st->w = (int32_t)m->value;
+        st->h = (int32_t)m->last;
+        st->told++;
+    }
+}
+
+static void test_tell_size(void)
+{
+    static struct size_state st;
+    struct kui_app_def def = { .size = sizeof def, .state = &st, .view = size_view,
+                               .update = size_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "size: create");
+    if (app == NULL)
+        return;
+    CHECK(kui_app_frame(app, 300, 200) == 0, "size: frame");
+    CHECK(st.told == 1 && st.w == 260 && st.h == 200 && st.seen_w == 260 && st.views == 2,
+          "size: told, and the frame described again with it");
+    kui_app_frame(app, 300, 200);
+    struct kui_event none = { .size = sizeof none };
+    kui_app_event(app, &none);
+    kui_app_frame(app, 300, 200);
+    CHECK(st.told == 1 && st.views == 2, "size: the same size is not told again");
+    kui_app_frame(app, 400, 150);
+    CHECK(st.told == 2 && st.w == 360 && st.h == 150 && st.seen_w == 360, "size: a new size");
+    CHECK(st.plain == 0, "size: a custom without the flag hears nothing");
+    kui_app_destroy(app);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -4721,6 +4782,7 @@ int main(int argc, char **argv)
     test_changed_parts();
     test_raw_keys();
     test_middle_and_modifiers();
+    test_tell_size();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

@@ -94,6 +94,8 @@ struct kui_record {
     struct gfx_rect shown;              /* vis when last drawn                */
     uint64_t look;                      /* paint hash when last drawn         */
     uint64_t version;                   /* a custom's painter version then    */
+    int32_t  sized_w, sized_h;          /* a custom's size last told (1.1
+                                           KUI_WHAT_SIZE); -1: never         */
     uint32_t anchor;                    /* a KUI_MULTI list: where Shift ranges
                                            start, + 1 (0: none)              */
     bool     fresh;                     /* new this frame: nothing to compare */
@@ -169,6 +171,7 @@ struct kui_ui {
     /* drawing */
     struct gfx_damage damage;
     bool     everything;                /* theme, scale or size changed       */
+    bool     sized;                     /* this frame told a custom its size  */
 
     /* input */
     kui_id   hot, pressed, focus;

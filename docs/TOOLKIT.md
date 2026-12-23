@@ -830,7 +830,12 @@ Only the person's keys: agents still act through kui_act. Pointer
 messages of a `KUI_TRACK` element carry the modifiers held
 (`kui_msg.modifiers`: Terminal's Shift+click), the middle button on an
 element with a message sends `KUI_WHAT_MIDDLE` (a tab closes so), and
-`KUI_MARK_PLUS` draws a new tab's "+". Still
+`KUI_MARK_PLUS` draws a new tab's "+". A custom element with
+`KUI_TELL_SIZE` hears its laid-out size (`KUI_WHAT_SIZE`, .value width
+and .last height in pixels) when it is new or changes; kui_app_frame
+takes that message at once and describes the frame again, so Terminal's
+grid fits before anything is drawn. Opt-in, because 1.0 apps use a
+custom element with a message as a button (Disks' close). Still
 to come: 2 (several windows), 4 (drag and drop), 6 (the document
 element, the owner's design first) and 7's opening animation.
 

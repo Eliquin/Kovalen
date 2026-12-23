@@ -204,6 +204,8 @@ void kui_app_set_wake(kui_app *app, void (*wake)(void *user), void *user)
 
 /* ----------------------------------------------------------- the loop -- */
 
+static void take_messages(struct kui_app *app);
+
 int kui_app_frame(kui_app *app, int32_t width, int32_t height)
 {
     if (!app->dirty && width == app->width && height == app->height)
@@ -213,7 +215,20 @@ int kui_app_frame(kui_app *app, int32_t width, int32_t height)
     app->height = height;
     kui_begin(app->ui, width, height);
     app->def.view(app->ui, app->def.state, app->def.user);
-    return kui_end(app->ui);
+    int r = kui_end(app->ui);
+    /* 1.1: a custom element was told its new size (KUI_WHAT_SIZE): let
+     * the app take it now and describe the frame again, once, so what is
+     * drawn already fits (Terminal's grid). */
+    if (r == 0 && app->ui->sized && !app->in_update) {
+        take_messages(app);
+        if (app->dirty && !app->done) {
+            app->dirty = false;
+            kui_begin(app->ui, width, height);
+            app->def.view(app->ui, app->def.state, app->def.user);
+            r = kui_end(app->ui);
+        }
+    }
+    return r;
 }
 
 /* Keep a step: the state before this update, made by message m. */

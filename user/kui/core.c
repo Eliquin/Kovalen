@@ -265,6 +265,30 @@ void kui_destroy(kui_ui *ui)
     free(ui);
 }
 
+/* 1.1: each KUI_TELL_SIZE custom element hears its laid-out size when
+ * it is new or changed (KUI_WHAT_SIZE). Posted, so a full queue only
+ * delays it to the next frame (the size stays untold until it fits). */
+static void tell_sizes(struct kui_ui *ui)
+{
+    ui->sized = false;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (!(n->p.flags & KUI_TELL_SIZE))  /* (a custom with a message: take_props) */
+            continue;
+        struct kui_record *r = &ui->records.slots[n->record];
+        if (r->sized_w == n->r.w && r->sized_h == n->r.h)
+            continue;
+        struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                             .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SIZE,
+                             .value = n->r.w, .last = n->r.h };
+        if (!post(ui, &m))
+            continue;
+        r->sized_w = n->r.w;
+        r->sized_h = n->r.h;
+        ui->sized = true;
+    }
+}
+
 /* The look changed under a finished frame (scale, theme): lay it out
  * again and note each element's new area, so the next frame's damage
  * covers where things are now drawn - a pop-up's shadow at 200% reaches
@@ -274,6 +298,7 @@ static void restyled(struct kui_ui *ui)
     ui->everything = true;
     if (ui->ended) {
         kui__layout(ui);
+        tell_sizes(ui);
         kui__changed(ui);
     }
 }
@@ -476,7 +501,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->kind != KUI_LIST)
         n->p.flags &= ~KUI_MULTI;
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
-        n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS);  /* only a custom with a message */
+        n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS | KUI_TELL_SIZE);  /* only a custom
+                                                                       with a message */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -1380,16 +1406,20 @@ int kui_end(kui_ui *ui)
             r->shown = was->shown;
             r->look = was->look;
             r->version = was->version;
+            r->sized_w = was->sized_w;
+            r->sized_h = was->sized_h;
             r->edit = was->edit;        /* moved, not shared */
             was->edit = NULL;
             r->fresh = false;
         } else {
             r->fresh = true;
+            r->sized_w = r->sized_h = -1;
         }
     }
     ui->ended = true;
     kui__edit_sync(ui);
     kui__layout(ui);
+    tell_sizes(ui);
     kui__edit_scroll(ui);
 
     /* a list of several at once: the focus ring is round its current item */

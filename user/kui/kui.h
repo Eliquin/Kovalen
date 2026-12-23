@@ -428,8 +428,11 @@ enum kui_button_style {
                                            tab switch, a menu key). Only the
                                            person's keys: agents act through
                                            kui_act, never through this */
+#define KUI_TELL_SIZE  (1u << 8)        /* 1.1 (TK7): a custom element with a
+                                           .msg hears its laid-out size
+                                           (KUI_WHAT_SIZE) */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0xFFu        /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x1FFu       /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1202,6 +1205,12 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
  * takes clicks (a control, a KUI_TRACK custom element): .value its
  * .value. A browser's or a terminal's tab closes so. */
 #define KUI_WHAT_MIDDLE    27
+/* 1.1 (TK7): a KUI_TELL_SIZE custom element was laid out at a new size (or
+ * for the first time): .value its width, .last its height, in pixels.
+ * Terminal fits its grid, a canvas its picture. Sent from kui_end, source
+ * PROGRAM; kui_app_frame takes it at once and describes the frame again,
+ * so the first picture drawn already has the new size. */
+#define KUI_WHAT_SIZE      28
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
