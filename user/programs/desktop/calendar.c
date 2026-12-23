@@ -209,7 +209,7 @@ static int32_t agenda_top(void)
 static bool today_shown(void)
 {
     struct cal_date d;
-    cal_now(&d, NULL, NULL);
+    desktop_cal_now(&d, NULL, NULL);
     return cp.zoom != 0 || !cal_same(cp.sel, d) || cp.year != d.year || cp.month != d.month;
 }
 
@@ -254,7 +254,7 @@ static int32_t total_height(int rows)
 static struct cal_date today(void)
 {
     struct cal_date d;
-    cal_now(&d, NULL, NULL);
+    desktop_cal_now(&d, NULL, NULL);
     return d;
 }
 
@@ -336,7 +336,7 @@ static void draw_header(struct gfx_surface *s, const struct palette *pal)
     int64_t now;
     struct cal_date d;
     int minute;
-    cal_now(&d, &minute, &now);
+    desktop_cal_now(&d, &minute, &now);
     char text[64];
     snprintf(text, sizeof text, "%02d:%02d:%02d", minute / 60, minute % 60, (int)(now % 60));
     gfx_draw_text_in(s, desktop.font_huge, time_rect(), text, GFX_ALIGN_CENTER, pal->ink);
@@ -670,7 +670,7 @@ static void add_event(void)
     text_box_clear(&cp.add);
     cp.message[0] = '\0';
     int64_t now = 0;
-    unix_time(&now);
+    desktop_unix_time(&now);
     reminders_changed(now);
     refresh();
 }
@@ -914,7 +914,7 @@ void calendar_toggle(void)
     store_open();
     if (cal_store_refresh(&store) > 0) {  /* the app may have changed it  */
         int64_t now = 0;
-        unix_time(&now);
+        desktop_unix_time(&now);
         reminders_changed(now);
     }
     memset(&cp.add, 0, sizeof cp.add);
@@ -962,7 +962,7 @@ void calendar_toggle(void)
 static void reminders_check(void)
 {
     int64_t now = 0;
-    if (unix_time(&now) < 0)
+    if (desktop_unix_time(&now) < 0)
         return;                         /* no clock: no reminders          */
     if (!store_ready) {
         store_open();
@@ -1002,7 +1002,7 @@ uint64_t calendar_tick(uint64_t next)
         /* At the start of the next minute (a little after: the clock
          * second has surely turned). */
         int64_t now = 0;
-        unix_time(&now);
+        desktop_unix_time(&now);
         int64_t into = now % 60;
         rem.next_check = desktop.now + (uint64_t)(60 - into) * 1000 + 200;
     }

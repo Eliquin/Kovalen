@@ -1201,6 +1201,15 @@ int main(int argc, char **argv)
              * icons' places, or the copy queue. */
             return icons_selftest(argv[2]);
         } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc >= 3 &&
+                   strcmp(argv[2], "shell") == 0) {
+            /* The Pantheon screen and its drop-downs, without a screen. */
+            for (int k = 3; k < argc; k++)
+                if (!golden_option(argc, argv, &k)) {
+                    printf("usage: desktop --selftest shell [--golden-out DIR]\n");
+                    return 2;
+                }
+            return shell_scene();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc >= 3 &&
                    strcmp(argv[2], "dialogs") == 0) {
             /* The desktop's own dialogs without a screen: their pictures
              * (and, with --golden-out DIR, saved there). */
@@ -1229,6 +1238,7 @@ int main(int argc, char **argv)
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
                    "       desktop --selftest [trash-rename | places | jobs]\n"
                    "       desktop --selftest dialogs [--golden-out DIR]\n"
+                   "       desktop --selftest shell [--golden-out DIR]\n"
                    "                         the desktop's dialogs and their pictures\n"
                    "                         check the desktop icons' rules in /tmp (or only\n"
                    "                         a drop on the Trash and the rename box, the\n"

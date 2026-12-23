@@ -102,7 +102,7 @@ static void clock_text(char *out, size_t size)
     static const char *const months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     int64_t seconds = 0;
-    unix_time(&seconds);
+    desktop_unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
     char time[16];
@@ -854,6 +854,26 @@ static void activate_part(enum part p)
     damage(panel_rect());
 }
 
+/* The panel's parts by their stable names (the shell scene, and the
+ * item list of the panel's settings to come): "apps", "windows",
+ * "clock", "keyboard", "tray", "power", "battery", "bell", "network",
+ * "volume", "desktop". False for an unknown name. */
+bool panel_open_part(const char *name)
+{
+    static const struct { const char *name; enum part part; } names[] = {
+        { "apps", PART_APPS }, { "windows", PART_WINDOWS }, { "clock", PART_CLOCK },
+        { "keyboard", PART_KEYBOARD }, { "tray", PART_TRAY }, { "power", PART_POWER },
+        { "battery", PART_BATTERY }, { "bell", PART_BELL }, { "network", PART_NETWORK },
+        { "volume", PART_VOLUME }, { "desktop", PART_DESKTOP },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(names[i].name, name) == 0) {
+            activate_part(names[i].part);
+            return true;
+        }
+    return false;
+}
+
 bool panel_pointer(const struct input_event *e)
 {
     bool inside = gfx_rect_contains(panel_rect(), e->x, e->y);
@@ -919,7 +939,7 @@ uint64_t panel_tick(void)
         damage(panel_rect());
     }
     int64_t seconds = 0;
-    unix_time(&seconds);
+    desktop_unix_time(&seconds);
     uint64_t next = (uint64_t)(60 - seconds % 60) * 1000;
     if (next > 2000)
         next = 2000;

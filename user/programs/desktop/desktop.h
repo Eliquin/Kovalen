@@ -607,7 +607,24 @@ struct desktop {
     int64_t            pid;
     uint32_t           refresh_mhz;     /* the screen's refresh rate       */
     bool               stats_overlay;   /* Super+F: frame times on screen  */
+    int64_t            fixed_time;      /* the shell scene's clock (shellscene.c):
+                                           0 = the real one                 */
 };
+
+/* The time now (seconds since 1970) for what the shell shows: the
+ * clock's, or the shell scene's fixed one. 0 or the clock's error. */
+int desktop_unix_time(int64_t *out);
+/* cal_now on that clock (calendar.h's types; calendar.c). */
+struct cal_date;
+bool desktop_cal_now(struct cal_date *today, int *minute_of_day, int64_t *seconds);
+/* `desktop --selftest shell` (shellscene.c): the Pantheon screen, its
+ * panel and each drop-down, as pictures. The number that differ. */
+int shell_scene(void);
+/* Open a panel part's drop-down by its name ("apps", "clock" ...;
+ * panel.c). False for an unknown name. */
+bool panel_open_part(const char *name);
+/* Everything a frame draws, into s's clip (compose.c). */
+void compose_scene(struct gfx_surface *s);
 
 extern struct desktop desktop;
 

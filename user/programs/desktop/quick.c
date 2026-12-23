@@ -258,7 +258,7 @@ static void quick_draw(struct gfx_surface *s)
     int32_t tx = p.x + PAD + 56;
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(tx, header_y() + 14, 180, 20),
                      user_name(), GFX_ALIGN_LEFT, FLAT_TEXT);
-    uint64_t minutes = uptime_ms() / 60000;
+    uint64_t minutes = desktop.now / 60000;
     char up[48];
     if (minutes < 60)
         snprintf(up, sizeof up, "Up %lu min", (unsigned long)minutes);

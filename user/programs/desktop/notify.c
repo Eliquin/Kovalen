@@ -136,7 +136,7 @@ void notify(const char *title, const char *body, const char *icon)
     copy_clean(n->body, body, sizeof n->body);
     copy_clean(n->icon, icon, sizeof n->icon);
     int64_t seconds = 0;
-    unix_time(&seconds);
+    desktop_unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
     snprintf(n->when, sizeof n->when, "%02u:%02u", dt.hour, dt.minute);

@@ -90,7 +90,7 @@ static struct gfx_rect show_desktop_rect(void)
 static void clock_text(char *time_line, char *date_line, size_t size, struct date_time *out)
 {
     int64_t seconds = 0;
-    unix_time(&seconds);
+    desktop_unix_time(&seconds);
     struct date_time dt;
     time_from_unix(seconds, &dt);
     desktop_clock_time(&dt, time_line, size, true);
