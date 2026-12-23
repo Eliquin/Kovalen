@@ -79,6 +79,9 @@ struct wm_window {
     bool               rearm;           /* ask for the next frame on the
                                            next wm_wait_event              */
     uint32_t           cursor;          /* the last WM_SET_CURSOR sent      */
+    struct wm_menubar  menubar;         /* the last WM_MENUBAR sent         */
+    bool               menubar_sent;
+    struct wm_menubar_info menubar_in;  /* the last WM_EV_MENUBAR's places  */
 };
 
 enum mode { NOT_CONNECTED, ON_DESKTOP, STANDALONE };
@@ -860,6 +863,32 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_MENUBAR: {
+        const struct wm_ev_menubar *m = (const struct wm_ev_menubar *)data;
+        if (w == NULL || size < (long)sizeof *m || m->count > WM_MENUBAR_MAX)
+            break;
+        memset(&w->menubar_in, 0, sizeof w->menubar_in);
+        w->menubar_in.count = m->count;
+        w->menubar_in.index = -1;
+        w->menubar_in.top = m->count > 0 && m->top > 0 ? m->top : 0;
+        for (uint32_t i = 0; i < m->count; i++)
+            w->menubar_in.x[i] = m->x[i];
+        e.type = WM_EVENT_MENUBAR;
+        e.menubar = w->menubar_in;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_MENU_OPEN: {
+        const struct wm_ev_menu_open *m = (const struct wm_ev_menu_open *)data;
+        if (w == NULL || size < (long)sizeof *m || m->index < -1 ||
+            m->index >= (int32_t)w->menubar_in.count)
+            break;                      /* out of the look, or no such title */
+        e.type = WM_EVENT_MENU_OPEN;
+        e.menubar = w->menubar_in;
+        e.menubar.index = m->index;
+        push_event(&e);
+        break;
+    }
     case WM_EV_SUMMON:
         if (size < (long)sizeof(struct wm_ev_summon))
             break;
@@ -1329,6 +1358,37 @@ int wm_window_set_title(struct wm_window *w, const char *title)
     copy_text(t.title, title, sizeof t.title);
     int err = port_send(wm.server, &t, sizeof t, NO_HANDLE, 0);
     return err == -EAGAIN ? 0 : err;    /* a lost title is not worth failing for */
+}
+
+int wm_window_set_menubar(struct wm_window *w, const struct wm_menu_title *titles,
+                          uint32_t count)
+{
+    if (w == NULL || !w->used || count > WM_MENUBAR_MAX || (count > 0 && titles == NULL))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return 0;                       /* no panel to show it in */
+    struct wm_menubar m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MENUBAR;
+    m.header.window = w->id;
+    m.count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        copy_text(m.titles[i].text, titles[i].text, sizeof m.titles[i].text);
+        m.titles[i].flags = titles[i].flags & WM_MENU_FLAGS_KNOWN;
+        size_t len = strlen(m.titles[i].text);
+        m.titles[i].access_at = titles[i].access_at < len ? titles[i].access_at
+                                                          : WM_MENU_NO_ACCESS;
+    }
+    if (w->menubar_sent && memcmp(&m, &w->menubar, sizeof m) == 0)
+        return 0;                       /* nothing new: no message */
+    int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err == -EAGAIN)
+        return 0;                       /* a full queue: sent again next change */
+    if (err < 0)
+        return err;
+    w->menubar = m;
+    w->menubar_sent = true;
+    return 0;
 }
 
 int wm_window_set_fullscreen(struct wm_window *w, bool on)

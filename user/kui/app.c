@@ -1023,6 +1023,48 @@ bool kui__app_tray_event(kui_app *app, uint32_t id, uint32_t what, int64_t value
     return true;
 }
 
+static struct window *window_of(const kui_app *app, uint32_t id);
+
+/* Kovalen Look (K570): the window's ui, 0 the main one. */
+static kui_ui *look_ui(kui_app *app, uint32_t window)
+{
+    if (window == 0)
+        return app->ui;
+    struct window *w = window_of(app, window);
+    return w != NULL ? w->ui : NULL;
+}
+
+static void look_dirty(kui_app *app, uint32_t window)
+{
+    if (window == 0) {
+        app->dirty = true;
+        return;
+    }
+    struct window *w = window_of(app, window);
+    if (w != NULL)
+        w->dirty = true;
+}
+
+void kui__app_menubar_host(kui_app *app, uint32_t window, uint32_t count, const int32_t *x,
+                           int32_t y)
+{
+    kui_ui *ui = look_ui(app, window);
+    if (ui == NULL)
+        return;
+    kui__menubar_host(ui, count, x, y);
+    look_dirty(app, window);
+}
+
+bool kui__app_menu_open(kui_app *app, uint32_t window, int32_t index)
+{
+    kui_ui *ui = look_ui(app, window);
+    if (ui == NULL || app->done || app->in_update || !kui__menubar_open(ui, index))
+        return false;
+    take_messages(app);                 /* the app opens (or closes) its menu now */
+    look_dirty(app, window);
+    return true;
+}
+
 bool kui__app_summon(kui_app *app)
 {
     if (app->def.summon_msg == 0 || app->done || app->in_update)

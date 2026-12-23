@@ -215,6 +215,8 @@ static int32_t natural_height(const struct kui_ui *ui, const struct kui_node *n)
         h += pad_y(ui, n);
     if (n->p.height.mode == KUI_SIZE_FIXED || n->p.height.mode == KUI_SIZE_TOKEN)
         h = fixed(ui, n->p.height);
+    if (kui__bar_hosted(ui, n))
+        return 0;                       /* Kovalen Look: the panel shows it */
     return limit(ui, h, n->p.min_height, n->p.max_height);
 }
 
@@ -658,6 +660,11 @@ static void place_layer(struct kui_ui *ui, int32_t l)
     int32_t anchor = kui__node_of(ui, n->p.anchor);
     if (anchor != KUI_NONE)
         a = ui->nodes[anchor].r;
+    /* Kovalen Look: a title shown in the panel - its menu hangs from the
+     * window's top, under the title there */
+    int32_t on_panel = kui__bar_index(ui, anchor);
+    if (on_panel >= 0)
+        a = gfx_rect_make(ui->hosted_x[on_panel], ui->hosted_y, 0, 0);
     int64_t x = 0, y = 0;
     switch (n->p.placement) {
     case KUI_PLACE_ABOVE:                   /* above; below if there is no room */

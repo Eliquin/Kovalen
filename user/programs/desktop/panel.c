@@ -62,6 +62,7 @@ enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_TRAY, PART_K
 #define BATTERY_W   34          /* the battery: a little wider          */
 
 static enum part hover, pressed;
+static int32_t apps_press_y;    /* Kovalen Look: where the app's name was taken */
 /* The press closed this part's own pop-up: its release must not open it
  * again (clicking a button toggles its pop-up). */
 static bool pressed_closed_it;
@@ -73,7 +74,7 @@ static bool pressed_closed_it;
  * (panel_items.h). drag_size is the thickness while the person drags
  * the inner edge (0 otherwise); it is saved when they let go. */
 static struct panel_shape shape = { PANEL_EDGE_TOP, PANEL_HEIGHT_DEFAULT, PANEL_WIDTH_DEFAULT,
-                                    true, false, PANEL_GAP_DEFAULT };
+                                    true, false, PANEL_GAP_DEFAULT, false };
 static int32_t drag_size;
 static bool revealed;           /* auto-hide: the pointer brought it out */
 static uint64_t hide_at;        /* auto-hide: when it goes again (0: not set) */
@@ -357,6 +358,7 @@ void panel_items_reread(void)
                      settings_get_bool(st, "panel", "locked", true),
                      settings_get_bool(st, "panel", "autohide", false),
                      settings_get_int(st, "panel", "gap", PANEL_GAP_DEFAULT));
+    sh.kovalen_look = settings_get_bool(st, "panel", "kovalen_look", false);
     if (drag_size == 0)                 /* (not under the person's drag) */
         shape_take(&sh, !first);
 }
@@ -411,8 +413,25 @@ static int32_t part_width(enum part p)
 {
     if (!panel_items_shown(panel_arrangement(), (int)p - 1))
         return 0;
+    /* Kovalen Look (the owner, 23 December 2026): the middle of the panel
+     * is all the app's menus' - what stands in the centre zone (the
+     * clock, by default) steps aside while an app is in the look */
+    if (klook_window() != NULL) {
+        enum panel_zone z;
+        int at;
+        panel_items_where(panel_arrangement(), (int)p - 1, &z, &at);
+        if (z == PANEL_CENTRE)
+            return 0;
+    }
     switch (p) {
-    case PART_APPS:     return gfx_text_width(desktop.font_bold, "Applications") + 22;
+    case PART_APPS: {
+        /* Kovalen Look: the app's name, while it is in the look */
+        const char *name = klook_app_name();
+        if (name == NULL)
+            return gfx_text_width(desktop.font_bold, "Applications") + 22;
+        int32_t w = gfx_text_width(desktop.font_bold, name);
+        return (w < 200 ? w : 200) + 22;
+    }
     case PART_WINDOWS:  return windows_width();
     case PART_CLOCK: {
         char text[48];
@@ -535,6 +554,32 @@ static void layout(struct gfx_rect rects[PART_LAST + 1])
         rects[p] = part_at_pos(pos, len);
         if (len > 0)
             pos += len + 4;
+    }
+}
+
+void panel_look_spans(struct gfx_rect *bar, int32_t *from, int32_t *to, int32_t *end)
+{
+    const struct panel_items *a = panel_arrangement();
+    struct gfx_rect rects[PART_LAST + 1];
+    layout(rects);
+    *bar = full_rect();
+    *from = 4;
+    *end = desktop.width;
+    for (int i = 0; i < a->count[PANEL_START]; i++) {
+        struct gfx_rect r = rects[a->order[PANEL_START][i] + 1];
+        if (!gfx_rect_empty(r) && r.x + r.w + 4 > *from)
+            *from = r.x + r.w + 4;
+    }
+    for (int i = 0; i < a->count[PANEL_END]; i++) {
+        struct gfx_rect r = rects[a->order[PANEL_END][i] + 1];
+        if (!gfx_rect_empty(r) && r.x < *end)
+            *end = r.x;
+    }
+    *to = *end;
+    for (int i = 0; i < a->count[PANEL_CENTRE]; i++) {
+        struct gfx_rect r = rects[a->order[PANEL_CENTRE][i] + 1];
+        if (!gfx_rect_empty(r) && r.x < *to)
+            *to = r.x;
     }
 }
 
@@ -881,8 +926,9 @@ void panel_draw(struct gfx_surface *s)
             draw_apps_glyph(s, (float)ar.x + (float)ar.w / 2.0f, (float)ar.y + (float)ar.h / 2.0f,
                             FLAT_TEXT);
         else
-            gfx_draw_text_in(s, desktop.font_bold, ar, "Applications", GFX_ALIGN_CENTER,
-                             FLAT_TEXT);
+            gfx_draw_text_in(s, desktop.font_bold, gfx_rect_inset(ar, 4),
+                             klook_app_name() != NULL ? klook_app_name() : "Applications",
+                             GFX_ALIGN_CENTER, FLAT_TEXT);
     }
     struct gfx_rect wr = windows_rect();
     if (!gfx_rect_empty(wr)) {
@@ -941,6 +987,7 @@ void panel_draw(struct gfx_surface *s)
         draw_power_glyph(s, CX(pr), CY(pr) + 1.0f, FLAT_TEXT);
 #undef CX
 #undef CY
+    klook_draw(s);                       /* Kovalen Look: an app's menu bar */
 }
 
 /* Settings, at one of its pages. */
@@ -1476,6 +1523,25 @@ bool panel_pointer(const struct input_event *e)
 {
     bool inside = gfx_rect_contains(panel_rect(), e->x, e->y);
     enum part p = inside ? part_at(e->x, e->y) : PART_NOTHING;
+    /* Kovalen Look: dragging the app's name down takes the window off
+     * the top, as its title bar would */
+    struct window *lw = klook_window();
+    if (lw != NULL && pressed == PART_APPS && (e->buttons & BUTTON_LEFT) &&
+        e->y - apps_press_y >= 6) {
+        pressed = PART_NOTHING;
+        damage(panel_rect());
+        if (popup.kind != POPUP_NONE)
+            popup_close();
+        windows_begin_move(lw, e->x, e->y);
+        return true;
+    }
+    if (inside && klook_pointer(e, p != PART_NOTHING)) {
+        if (hover != PART_NOTHING) {
+            hover = PART_NOTHING;
+            damage(panel_rect());
+        }
+        return true;
+    }
     if (p != hover) {
         hover = p;
         damage(panel_rect());
@@ -1502,6 +1568,7 @@ bool panel_pointer(const struct input_event *e)
     if (down) {
         if (e->buttons & BUTTON_LEFT) {
             pressed = p;
+            apps_press_y = e->y;
             /* Did this press just close the part's own pop-up? */
             pressed_closed_it = p != PART_NOTHING && desktop.closed_by_press == part_popup(p) &&
                                 desktop.closed_by_press != POPUP_NONE;

@@ -30,6 +30,8 @@
 
 #define KUI_NONE        (-1)
 #define KUI_MAX_LAYERS  16              /* pop-ups at once                     */
+#define KUI__BAR_MAX    10              /* menu bar titles the panel can show
+                                           (WM_MENUBAR_MAX)                   */
 #define KUI_PX_LIMIT    (1 << 20)       /* no size or offset beyond this      */
 
 struct kui_node {
@@ -218,6 +220,12 @@ struct kui_ui {
                                            closed) already                   */
     bool     alt_held;                  /* access keys are underlined         */
     kui_id   menubar_from;              /* where the keys were before F10     */
+    /* Kovalen Look (K570): the desktop's panel shows the window's menu
+     * bar. Meanwhile the bar takes no room here and a title's menu opens
+     * at hosted_x[its index], at the window's top. */
+    uint32_t hosted_count;              /* 0: the window has its own bar      */
+    int32_t  hosted_x[KUI__BAR_MAX];
+    int32_t  hosted_y;
     uint32_t tick_did;                  /* kui_tick_did                       */
     uint32_t press_mods;                /* modifiers when the pointer went down */
     int32_t  press_x, press_y;          /* 1.1: where it went down (a drag's start) */
@@ -302,6 +310,27 @@ struct kui__tray {
     struct { uint32_t flags; char label[KUI_TRAY_LABEL_MAX]; } items[KUI_TRAY_ITEMS_MAX];
 };
 uint32_t kui__app_title_serial(const kui_app *app);
+/* Kovalen Look (K570): a menu bar's titles, as the panel shows them -
+ * the window's own (not in a pop-up), in order, at most KUI__BAR_MAX. */
+struct kui__bar_title {
+    const char *text;                   /* in the frame's text, not NUL-ended  */
+    uint32_t    len;
+    uint32_t    access_at;              /* its access key's byte, or UINT32_MAX */
+    bool        enabled, open, focused;
+};
+uint32_t kui__menubar(const struct kui_ui *ui, struct kui__bar_title out[KUI__BAR_MAX]);
+void     kui__menubar_host(struct kui_ui *ui, uint32_t count, const int32_t *x, int32_t y);
+bool     kui__menubar_open(struct kui_ui *ui, int32_t index);
+/* Node n is a menu bar the panel shows now (it takes no room). */
+bool     kui__bar_hosted(const struct kui_ui *ui, const struct kui_node *n);
+/* Title node t's index on the bar while hosted, or -1. */
+int32_t  kui__bar_index(const struct kui_ui *ui, int32_t t);
+/* Kovalen Look (K570, wm/protocol.h): window 0 is the main one. Host:
+ * count 0 gives the window its bar back. Open: the person chose title
+ * `index` in the panel (-1: close the window's menus). */
+void     kui__app_menubar_host(kui_app *app, uint32_t window, uint32_t count, const int32_t *x,
+                               int32_t y);
+bool     kui__app_menu_open(kui_app *app, uint32_t window, int32_t index);
 bool     kui__app_take_front(kui_app *app);
 const struct kui__tray *kui__app_tray_of(const kui_app *app, uint32_t id);
 /* The watched handles, in the order they were added: how many (<= max). */

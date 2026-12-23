@@ -817,6 +817,7 @@ static void test_anchors(void)
         { "personalisation/panel", "Position", -EACCES },
         { "personalisation/panel", "Hide automatically", -EACCES },
         { "personalisation/panel", "Gap to its menus", -EACCES },
+        { "personalisation/panel", "Kovalen Look", -EACCES },
     };
     for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
         kui_app *a = NULL;
@@ -1355,7 +1356,7 @@ static void test_pictures(void)
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x29aef18edfc5ae9aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x3b1c62a4a8824042ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0xacf46f12e5bcf1deull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;

@@ -828,6 +828,28 @@ static struct extra *extra_of(struct runner *r, uint32_t id)
 
 /* Frame and paint every window that is open. False: stop (an error the
  * frame can't be drawn after, or the desktop is gone). */
+/* Kovalen Look (K570): tell the desktop the menu bar's titles, so the
+ * panel can show them while the window is maximized. Sent by the library
+ * only when they changed (a cheap compare each frame). */
+_Static_assert(KUI__BAR_MAX == WM_MENUBAR_MAX, "the panel's titles are kui's");
+
+static void publish_menubar(struct wm_window *window, const kui_ui *ui)
+{
+    struct kui__bar_title t[KUI__BAR_MAX];
+    struct wm_menu_title out[WM_MENUBAR_MAX];
+    uint32_t count = kui__menubar(ui, t);
+    memset(out, 0, sizeof out);
+    for (uint32_t i = 0; i < count; i++) {
+        size_t len = t[i].len < WM_MENU_TEXT_MAX - 1 ? t[i].len : WM_MENU_TEXT_MAX - 1;
+        memcpy(out[i].text, t[i].text, len);
+        out[i].flags = (uint8_t)((t[i].enabled ? WM_MENU_ENABLED : 0) |
+                                 (t[i].open ? WM_MENU_OPEN : 0) |
+                                 (t[i].focused ? WM_MENU_FOCUSED : 0));
+        out[i].access_at = t[i].access_at < len ? (uint8_t)t[i].access_at : WM_MENU_NO_ACCESS;
+    }
+    (void)wm_window_set_menubar(window, out, count);    /* lost: sent again next change */
+}
+
 static bool draw_all(struct runner *r)
 {
     if (r->window != NULL) {
@@ -847,6 +869,7 @@ static bool draw_all(struct runner *r)
         if (paint(r->window, kui_app_ui(r->app), r->all) == -EPIPE)
             return false;               /* the desktop is gone */
         r->all = false;
+        publish_menubar(r->window, kui_app_ui(r->app));
         /* K486: our first frame is presented; the next frame the desktop
          * composes holds it. One callback says when (only if asked for). */
         if (r->shown_msg != 0 && !r->on_screen && !r->frame_asked &&
@@ -862,6 +885,7 @@ static bool draw_all(struct runner *r)
         if (paint(x->window, ui, x->all) == -EPIPE)
             return false;
         x->all = false;
+        publish_menubar(x->window, ui);
         set_cursor(x->window, ui, &x->cursor);
     }
     return true;
@@ -917,6 +941,17 @@ static void window_event(struct runner *r, uint32_t win, const struct wm_event *
     case WM_EVENT_DRAG_DONE:
         if (win == 0)
             drag_event(r, ev);
+        break;
+    case WM_EVENT_MENUBAR:
+        /* in the look (or out): the bar goes to the panel (or comes back) */
+        kui__app_menubar_host(r->app, win, ev->menubar.count, ev->menubar.x, ev->menubar.top);
+        if (win == 0)
+            r->all = true;
+        else if (x != NULL)
+            x->all = true;
+        break;
+    case WM_EVENT_MENU_OPEN:
+        (void)kui__app_menu_open(r->app, win, ev->menubar.index);
         break;
     case WM_EVENT_CLOSE:
         if (win == 0)

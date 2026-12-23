@@ -4512,6 +4512,69 @@ static void np_frame(kui_ui *ui)
     kui_end(ui);
 }
 
+/* Kovalen Look (K570): the panel shows the window's menu bar. The bar's
+ * titles are listed as the runner publishes them; hosted, the bar takes
+ * no room, a title the panel clicks is pressed as the person's and its
+ * menu hangs at the panel's x and top; -1 closes the menus; nonsense is
+ * refused; and the bar comes back when the window leaves the look. */
+static void test_kovalen_look(void)
+{
+    kui_ui *ui = NULL;
+    struct kui_config config = { .size = sizeof config };
+    CHECK(kui_create(&config, &ui) == 0, "look: kui_create");
+    np_open = -1;
+    np_frame(ui);
+    np_frame(ui);
+    kui_id w = kui_child_id(root_id(), kui_key("w"));
+    kui_id f = kui_child_id(w, kui_key("f"));
+    kui_id bar = kui_child_id(w, kui_key("bar"));
+    struct kui__bar_title t[KUI__BAR_MAX];
+    struct kui_msg m;
+    CHECK(kui__menubar(ui, t) == 3, "look: three titles");
+    CHECK(t[0].len == 4 && memcmp(t[0].text, "File", 4) == 0 && t[0].access_at == 0 &&
+          t[0].enabled && !t[0].open && !t[0].focused, "look: File, its F the access key");
+    CHECK(t[2].len == 4 && memcmp(t[2].text, "View", 4) == 0, "look: in order");
+    struct gfx_rect before, after, menu;
+    CHECK(kui_rect_of(ui, f, &before), "look: the field is there");
+
+    const int32_t x[3] = { 100, 150, 200 };
+    kui__menubar_host(ui, 3, x, 5);
+    np_frame(ui);
+    CHECK(kui_rect_of(ui, f, &after) && after.y < before.y,
+          "look: hosted, the bar takes no room (the field moved up)");
+    CHECK(!kui__menubar_open(ui, 3) && !kui__menubar_open(ui, -2), "look: no such title");
+    CHECK(kui__menubar_open(ui, 1), "look: the panel opens Edit");
+    CHECK(kui_message(ui, &m) && m.msg == 11 && m.source == KUI_SOURCE_PERSON &&
+          m.element == kui_child_id(bar, kui_key_n("t", 1)),
+          "look: ...as the person's press of the title");
+    np_open = 1;
+    np_frame(ui);
+    CHECK(kui_rect_of(ui, kui_child_id(root_id(), kui_key_n("menu", 1)), &menu) &&
+          menu.x == 150 && menu.y == 5, "look: its menu hangs at the panel's x and top");
+    CHECK(kui__menubar(ui, t) == 3 && t[1].open && !t[0].open, "look: Edit is open");
+    CHECK(!kui__menubar_open(ui, 1), "look: open already: nothing");
+    CHECK(kui__menubar_open(ui, -1), "look: -1 closes the menus");
+    CHECK(kui_message(ui, &m) && m.msg == 15, "look: ...with the menu's close message");
+    np_open = -1;
+    np_frame(ui);
+    CHECK(!kui__menubar_open(ui, -1), "look: no menu open: nothing to close");
+    /* the keys on the bar (F10): the panel is told which title has them */
+    key(ui, KUI_KEY_F10, 0);
+    np_frame(ui);
+    CHECK(kui__menubar(ui, t) == 3 && t[0].focused && !t[1].focused,
+          "look: F10 puts the keys on File (shown in the panel)");
+    key(ui, KUI_KEY_ESCAPE, 0);
+    np_frame(ui);
+    kui__menubar_host(ui, 0, NULL, 0);
+    np_frame(ui);
+    CHECK(kui_rect_of(ui, f, &after) && after.y == before.y, "look: out of it, the bar is back");
+    kui__menubar_host(ui, KUI__BAR_MAX + 1, x, 0);
+    np_frame(ui);
+    CHECK(kui_rect_of(ui, f, &after) && after.y == before.y && !kui__menubar_open(ui, 0),
+          "look: too many titles: refused, the bar stays");
+    kui_destroy(ui);
+}
+
 static void test_notepad_needs(void)
 {
     kui_ui *ui = NULL;
@@ -5784,6 +5847,7 @@ int main(int argc, char **argv)
     test_focus_soon();
     test_list_reveal();
     test_tile_gap_and_nav_detail();
+    test_kovalen_look();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

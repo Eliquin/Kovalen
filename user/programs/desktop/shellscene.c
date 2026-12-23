@@ -20,6 +20,8 @@
 #include "golden.h"
 #include "lib/time.h"
 #include "calendar.h"
+#include "kui/kui.h"
+#include "kui/internal.h"       /* the runner's side of Kovalen Look, by hand */
 
 int desktop_unix_time(int64_t *out)
 {
@@ -109,6 +111,179 @@ static void open_for(const char *name)
         panel_open_part("volume");
     else if (strcmp(name, "shell-tray") == 0)
         panel_open_part("tray");
+}
+
+/* ------------------------------------------- Kovalen Look (K570) -- */
+
+/* A stand-in app for the look's pictures: a real kui menu bar and menu
+ * (as Notepad's), in a window of the desktop's own, with the kui
+ * runner's part of the protocol done by hand (what WM_EV_MENUBAR and
+ * WM_EV_MENU_OPEN do in run/kovalen.c). So the pictures show the real
+ * thing: the bar gone from the window, its titles in the panel, and the
+ * app's own menu hanging from the window's top under its title. */
+enum { LOOK_MSG_TITLE = 1, LOOK_MSG_CLOSE, LOOK_MSG_ITEM };
+struct look_app { int titles; int open; uint32_t generation; };
+
+static const char *const look_short[] = { "&File", "&Edit", "F&ormat", "&View", "&Help" };
+/* (long enough that ten overflow even with the middle of the panel free) */
+static const char *const look_long[] = { "&File and folders", "&Edit and select",
+                                         "&Selection tools", "&View options", "&Navigate to",
+                                         "&Refactor code", "&Build project", "R&un and debug",
+                                         "&Terminal panes", "&Help and feedback" };
+
+static const char *look_title(const struct look_app *a, int i)
+{
+    return a->titles == 5 ? look_short[i] : look_long[i];
+}
+
+static kui_id look_title_id(int i)
+{
+    kui_id page = kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("page"));
+    return kui_child_id(kui_child_id(page, kui_key("bar")), kui_key_n("t", (uint64_t)i));
+}
+
+static void look_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)user;
+    const struct look_app *a = state;
+    kui_column(ui, KUI_KEY("page"), .width = KUI_GROW, .height = KUI_GROW,
+               .background = KUI_TOKEN(KUI_C_WINDOW)) {
+        kui_menubar(ui, KUI_KEY("bar")) {
+            for (int i = 0; i < a->titles; i++)
+                kui_menu_title(ui, look_title(a, i), .key = kui_key_n("t", (uint64_t)i),
+                               .checked = a->open == i, .msg = LOOK_MSG_TITLE);
+        }
+        kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW,
+                   .pad = KUI_EDGES(16), .gap = 6, .background = KUI_TOKEN(KUI_C_FIELD)) {
+            kui_text(ui, "Shopping, Saturday", KUI_KEY("l1"));
+            kui_text(ui, "- bread, butter, two lemons", KUI_KEY("l2"));
+            kui_text(ui, "- the long cable for the printer", KUI_KEY("l3"));
+        }
+    }
+    if (a->open >= 0)
+        kui_menu(ui, .key = kui_key_n("menu", a->generation), .anchor = look_title_id(a->open),
+                 .msg = LOOK_MSG_CLOSE, .name = "menu") {
+            kui_menu_item(ui, "&New", KUI_KEY_N("i", 0), .detail = "Ctrl+N",
+                          .msg = LOOK_MSG_ITEM);
+            kui_menu_item(ui, "&Open\xE2\x80\xA6", KUI_KEY_N("i", 1), .detail = "Ctrl+O",
+                          .msg = LOOK_MSG_ITEM);
+            kui_menu_item(ui, "&Save", KUI_KEY_N("i", 2), .detail = "Ctrl+S",
+                          .msg = LOOK_MSG_ITEM);
+            kui_menu_separator(ui);
+            kui_menu_item(ui, "E&xit", KUI_KEY_N("i", 3), .detail = "Ctrl+Q",
+                          .msg = LOOK_MSG_ITEM);
+        }
+}
+
+static void look_update_app(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)user;
+    struct look_app *a = state;
+    if (m->msg == LOOK_MSG_TITLE) {
+        for (int i = 0; i < a->titles; i++)
+            if (m->element == look_title_id(i))
+                a->open = m->value != 0 ? i : -1;
+        a->generation++;
+    } else {
+        a->open = -1;
+    }
+}
+
+/* The look's window: the stand-in drawn into it at its contents' size. */
+static void look_paint(struct window *w, kui_app *app)
+{
+    struct gfx_rect c = window_content(w);
+    if (w->shown.width != c.w || w->shown.height != c.h) {
+        gfx_surface_free(&w->shown);
+        if (gfx_surface_alloc(&w->shown, c.w, c.h) < 0)
+            return;
+    }
+    /* the runner's part: the panel's places, as WM_EV_MENUBAR gives them */
+    kui__app_menubar_host(app, 0, w->look_sent, w->look_x, w->look_top);
+    (void)kui_app_frame(app, c.w, c.h);
+    kui_paint(kui_app_ui(app), &w->shown, true);
+}
+
+/* Publish the stand-in's titles as its runner would (WM_MENUBAR). */
+static void look_publish(struct window *w, kui_app *app)
+{
+    struct kui__bar_title t[KUI__BAR_MAX];
+    uint32_t n = kui__menubar(kui_app_ui(app), t);
+    struct wm_menubar m;
+    memset(&m, 0, sizeof m);
+    m.count = n;
+    for (uint32_t i = 0; i < n; i++) {
+        size_t len = t[i].len < WM_MENU_TEXT_MAX - 1 ? t[i].len : WM_MENU_TEXT_MAX - 1;
+        memcpy(m.titles[i].text, t[i].text, len);
+        m.titles[i].flags = (uint8_t)((t[i].enabled ? WM_MENU_ENABLED : 0) |
+                                      (t[i].open ? WM_MENU_OPEN : 0) |
+                                      (t[i].focused ? WM_MENU_FOCUSED : 0));
+        m.titles[i].access_at = t[i].access_at < len ? (uint8_t)t[i].access_at
+                                                     : WM_MENU_NO_ACCESS;
+    }
+    klook_menubar(w, &m);
+}
+
+static int look_shots(struct gfx_surface *screen, struct window *win)
+{
+    static const struct {
+        const char *name;
+        int titles, open;               /* open: a title clicked in the panel, or -1 */
+        bool light, more;               /* more: "..." clicked                       */
+        uint64_t expected;
+    } shots[] = {
+        { "shell-look", 5, -1, false, false, 0xc262ebea1841e0bdull },
+        { "shell-look-file", 5, 0, false, false, 0xe2540981b56d4887ull },
+        { "shell-look-view", 5, 3, true, false, 0x806a95604c383365ull },
+        { "shell-look-more", 10, -1, false, true, 0xf24d0b65b24f5d5dull },
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof shots / sizeof shots[0]; i++) {
+        struct look_app state = { shots[i].titles, -1, 0 };
+        struct kui_app_def def = { .size = sizeof def, .title = "Notes", .resizable = true,
+                                   .state = &state, .state_size = 0, .view = look_view,
+                                   .update = look_update_app };
+        kui_app *app = NULL;
+        if (kui_app_create(&def, &app) < 0) {
+            printf("desktop shell scene: the look's stand-in app could not start\n");
+            return 1;
+        }
+        desktop.choices.dark = !shots[i].light;
+        shell_look_refresh();
+        struct kui_choices k = { .size = sizeof k, .dark = !shots[i].light, .scale = 100,
+                                 .text_size = 100, .week_start = 1 };
+        (void)kui_app_follow(app, &k, kui_system_theme(k.dark));
+        popup_close();
+        menu_close();
+        /* the first frame (its own bar), then the look takes the window */
+        (void)kui_app_frame(app, 640, 400);
+        look_publish(win, app);
+        klook_update();
+        look_paint(win, app);
+        if (shots[i].open >= 0) {
+            (void)kui__app_menu_open(app, 0, shots[i].open);    /* the panel's click */
+            look_paint(win, app);
+            look_publish(win, app);
+        }
+        if (shots[i].more) {
+            /* the panel's "..." button, pressed where it is drawn */
+            struct gfx_rect r = klook_more_rect();
+            struct input_event e = { .type = INPUT_EVENT_POINTER, .x = r.x + r.w / 2,
+                                     .y = r.y + r.h / 2, .buttons = BUTTON_LEFT,
+                                     .changed = BUTTON_LEFT };
+            if (gfx_rect_empty(r) || !klook_pointer(&e, false))
+                failures++;             /* ten titles must overflow at 1280 px */
+        }
+        klook_update();
+        look_paint(win, app);
+        gfx_reset_clip(screen);
+        compose_scene(screen);
+        if (golden_check("desktop", shots[i].name, screen, shots[i].expected) < 0)
+            failures++;
+        kui_app_destroy(app);
+    }
+    return failures;
 }
 
 int shell_scene(void)
@@ -231,6 +406,25 @@ int shell_scene(void)
             failures++;
     }
     popup_close();
+    /* K570: Kovalen Look, the panel at the top with the usual items and a
+     * maximized app on top */
+    struct panel_shape look_shape;
+    panel_shape_read(&look_shape, "top", 28, 56, true, false, 4);
+    look_shape.kovalen_look = true;
+    panel_shape_use(&look_shape);
+    desktop.work = panel_work_area();
+    struct window *notes = scene_window("Notes", "notepad", 200, 120, 640, 400);
+    if (notes == NULL) {
+        failures++;
+    } else {
+        notes->restore = notes->frame;
+        notes->maximized = true;
+        window_set_frame(notes, desktop.work);
+        window_activate(notes);
+        failures += look_shots(&screen, notes);
+    }
+    popup_close();
+    menu_close();
     printf("desktop shell scene: %s\n", failures == 0 ? "all pictures as expected" : "FAILED");
     return failures > 100 ? 100 : failures;
 }

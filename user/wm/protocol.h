@@ -139,6 +139,8 @@ enum wm_request {
     WM_PORTAL_PORT,     /* 30: attach: SEND to the portal's own port, where
                            a save's WM_EV_PORTAL_FINISH goes              */
     WM_PORTAL_SAVED,    /* 31: a save was finished (struct wm_portal_saved) */
+    WM_MENUBAR,         /* 32: our window's menu bar titles (struct wm_menubar):
+                           the panel may show them (KOVALEN LOOK, below) */
 };
 
 struct wm_hello {
@@ -747,6 +749,10 @@ enum wm_event_kind {
                                file or folder)                             */
     WM_EV_SAVED,            /* 129: the answer to WM_SAVE_FINISH           */
     WM_EV_PORTAL_FINISH,    /* 130: to a portal's own port: finish a save   */
+    WM_EV_MENUBAR,          /* 131: the panel shows your menu bar, or stops
+                               (struct wm_ev_menubar)                      */
+    WM_EV_MENU_OPEN,        /* 132: open (or close) one of its menus
+                               (struct wm_ev_menu_open)                    */
 };
 
 struct wm_ev_welcome {
@@ -862,6 +868,76 @@ struct wm_ev_tray_menu {
  * for Ctrl+Space (user/include/search_prefs.h) - and the desktop has
  * already raised and focused its window, if it has one. */
 #define WM_SUMMON_SHORTCUT  1u
+/*
+ * KOVALEN LOOK (the owner's design, PLAN.md K570). With the panel's
+ * "Kovalen Look" on, the focused, maximized window has no title bar: its
+ * menu bar's titles are shown in the panel, after the open-apps button,
+ * and the panel's Applications text becomes the app's name.
+ *
+ *   - A program that has a menu bar says what its titles are with
+ *     WM_MENUBAR whenever they change (text, enabled, open): count 0 for
+ *     none. The desktop keeps the last one per window and uses it only
+ *     while the window is in the look; a program that never sends one
+ *     keeps its own title bar and menu bar (Paint, Photos).
+ *   - WM_EV_MENUBAR tells the window it has entered the look (count > 0:
+ *     x[i] is where title i's menu opens, in the window's pixels - under
+ *     its title in the panel, or under the panel's "..." for a title that
+ *     didn't fit; `top` how far down they hang) or left it (count 0). Meanwhile the program hides its
+ *     own menu bar; the window's size changes with WM_EV_RESIZE as usual.
+ *   - WM_EV_MENU_OPEN: the person clicked title `index` in the panel (or
+ *     moved onto it with another menu open): open that menu at x[index]
+ *     and `top` in the window, right under the panel. -1: close the
+ *     window's menus (a click elsewhere on the panel).
+ *   - The keyboard is unchanged: Alt, F10 and Alt+letter are the
+ *     program's, which opens the menus itself; WM_MENU_FOCUSED shows the
+ *     panel where the keys are.
+ *
+ * The texts are the program's: the panel shows them in its own theme,
+ * cut to fit, and only ever beside the app's name - an app can't pass
+ * its menus off as the system's.
+ */
+#define WM_MENUBAR_MAX      10      /* titles                                */
+#define WM_MENU_TEXT_MAX    20      /* bytes of a title, UTF-8, with the '\0' */
+#define WM_MENU_ENABLED     (1u << 0)
+#define WM_MENU_OPEN        (1u << 1)   /* its menu is open now               */
+#define WM_MENU_FOCUSED     (1u << 2)   /* the keys are on it (F10, Alt)      */
+#define WM_MENU_FLAGS_KNOWN (WM_MENU_ENABLED | WM_MENU_OPEN | WM_MENU_FOCUSED)
+#define WM_MENU_NO_ACCESS   0xFF        /* access_at: no access key           */
+
+struct wm_menu_title {
+    char    text[WM_MENU_TEXT_MAX];     /* without its access key's '&'      */
+    uint8_t flags;                      /* WM_MENU_*                         */
+    uint8_t access_at;                  /* the byte of its Alt+letter in text
+                                           (underlined while the keys are on
+                                           the bar), or WM_MENU_NO_ACCESS     */
+    uint8_t reserved[2];                /* zero                              */
+};
+_Static_assert(sizeof(struct wm_menu_title) == 24, "a menu title is part of the protocol");
+
+struct wm_menubar {                     /* WM_MENUBAR                        */
+    struct wm_header     header;
+    uint32_t             count;         /* 0..WM_MENUBAR_MAX                 */
+    uint32_t             reserved;      /* zero                              */
+    struct wm_menu_title titles[WM_MENUBAR_MAX];
+};
+_Static_assert(sizeof(struct wm_menubar) <= 256, "one message");
+
+struct wm_ev_menubar {                  /* WM_EV_MENUBAR                     */
+    struct wm_header header;
+    uint32_t         count;             /* 0: out of the look                */
+    int32_t          top;               /* where the menus hang from: 0, or
+                                           below an auto-hiding panel that
+                                           covers the window's top          */
+    int32_t          x[WM_MENUBAR_MAX]; /* where each title's menu opens     */
+};
+_Static_assert(sizeof(struct wm_ev_menubar) <= 256, "one message");
+
+struct wm_ev_menu_open {                /* WM_EV_MENU_OPEN                   */
+    struct wm_header header;
+    int32_t          index;             /* a title, or -1: close the menus   */
+    uint32_t         reserved;
+};
+
 struct wm_ev_summon {
     struct wm_header header;        /* window = 0                            */
     uint32_t reason;                /* WM_SUMMON_*                           */

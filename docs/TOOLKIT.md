@@ -937,7 +937,18 @@ nothing in 1.0, so `KUI_WHEEL_SIDEWAYS` is 0x100, not a button's number;
 and Left or Right in a menu that
 hangs from a menu bar's title presses the neighbouring title, so the
 next menu opens in its place (a submenu's Right and Left are as
-before). Still to come: 4 (drag
+before). `kui_text_select` (one function since Files and Notepad met):
+-EINVAL without a ui or id, -ENOSYS for an element of the last frame
+that has no text; otherwise done at once when the control is drawn and
+its text is in, or kept for the next `kui_end`; a range widens to whole
+letters and keeps its direction, a bare caret inside a letter goes back
+to its start. **Kovalen Look** (K570, no API: the runner and the
+desktop do it, wm/protocol.h "KOVALEN LOOK"): every kui app's menu bar
+(its `KUI_MENU_TITLE` row) is published to the desktop after each
+paint; while the panel shows it, the row takes no room, a title the
+panel clicks is pressed as the person's (the app's own handler opens
+its menu, as for a click) and that menu hangs at the panel's x and
+top. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
 and drop), 6 (the document element, the owner's design first) and 7's
 opening animation.
 

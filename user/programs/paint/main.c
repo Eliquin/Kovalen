@@ -1483,6 +1483,8 @@ static void on_event(const struct wm_event *e)
         break;
     case WM_EVENT_FRAME:        /* never asks for frames */
     case WM_EVENT_WINDOW_LIST:  /* nor watches the windows */
+    case WM_EVENT_MENUBAR:      /* nor tells the panel its menus (K570): */
+    case WM_EVENT_MENU_OPEN:    /* it keeps its title bar and menu bar */
     case WM_EVENT_TRAY_MENU:     /* no tray menus */
     case WM_EVENT_SUMMON:        /* only Search is summoned */
     case WM_EVENT_DRAG_ENTER:    /* takes no drops: not answering */

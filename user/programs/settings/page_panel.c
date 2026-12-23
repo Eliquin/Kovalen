@@ -33,7 +33,7 @@
 #include "panel_items.h"
 
 enum { ID_EARLIER = 1, ID_LATER, ID_ZONE, ID_SHOW, ID_RESET,
-       ID_EDGE, ID_SIZE, ID_LOCK, ID_AUTOHIDE, ID_GAP };
+       ID_EDGE, ID_SIZE, ID_LOCK, ID_AUTOHIDE, ID_GAP, ID_LOOK };
 
 /* (shell stage 3) Where the panel is and how it behaves. */
 static void shape_now(struct panel_shape *sh)
@@ -44,6 +44,7 @@ static void shape_now(struct panel_shape *sh)
                      settings_get_bool(app.desktop, "panel", "locked", true),
                      settings_get_bool(app.desktop, "panel", "autohide", false),
                      settings_get_int(app.desktop, "panel", "gap", PANEL_GAP_DEFAULT));
+    sh->kovalen_look = settings_get_bool(app.desktop, "panel", "kovalen_look", false);
 }
 
 static void shape_rows(kui_ui *ui, bool can_save)
@@ -89,6 +90,16 @@ static void shape_rows(kui_ui *ui, bool can_save)
     kui_spinbox(ui, .key = kui_key("ctl"), .name = "Gap to its menus", .value = sh.gap,
                 .min = 0, .max = PANEL_GAP_MAX, .step = 1, .msg = PM(ID_GAP), .flags = person);
     part_close(ui);
+    part_line(ui);
+    /* K570: only along the top (kept, but greyed, at another edge) */
+    bool top = sh.edge == PANEL_EDGE_TOP;
+    part_row_open(ui, "Kovalen Look",
+                  top ? "A maximized app's menus and window buttons move into the panel, "
+                        "and its title bar goes"
+                      : "Needs the panel at the top");
+    kui_switch(ui, "", .key = kui_key("ctl"), .name = "Kovalen Look", .checked = sh.kovalen_look,
+               .msg = PM(ID_LOOK), .flags = person | (top ? 0 : KUI_DISABLED));
+    part_close(ui);
     part_close(ui);
 }
 
@@ -113,6 +124,11 @@ static void shape_save(int id, int64_t value)
     }
     case ID_LOCK:     e = settings_set_bool(app.desktop, "panel", "locked", value != 0); break;
     case ID_AUTOHIDE: e = settings_set_bool(app.desktop, "panel", "autohide", value != 0); break;
+    case ID_LOOK:
+        if (sh.edge != PANEL_EDGE_TOP)
+            return;                     /* greyed: a stale click */
+        e = settings_set_bool(app.desktop, "panel", "kovalen_look", value != 0);
+        break;
     case ID_GAP:
         e = settings_set_int(app.desktop, "panel", "gap",
                              value < 0 ? 0 : value > PANEL_GAP_MAX ? PANEL_GAP_MAX : value);

@@ -520,6 +520,14 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             window_set_content_size(w, m->width, m->height);
         break;
     }
+    case WM_MENUBAR: {
+        /* Kovalen Look: kept per window, shown only while it is in the look */
+        const struct wm_menubar *m = data;
+        struct window *w = owned(c, h->window);
+        if (size == sizeof *m && w != NULL && m->count <= WM_MENUBAR_MAX)
+            klook_menubar(w, m);
+        break;
+    }
     case WM_SET_TITLE: {
         struct wm_set_title *m = data;
         struct window *w = owned(c, h->window);
@@ -1272,6 +1280,9 @@ int main(int argc, char **argv)
     while (!desktop.quit) {
         desktop.now = uptime_ms();
         desktop.now_ns = uptime_ns();
+        /* Kovalen Look follows the windows: the last round's events may
+         * have maximized, raised or closed the one in it. */
+        klook_update();
 
         /* Timed things: the clock, delayed pop-ups, "(Not Responding)",
          * finished programs. Each says when it next needs us. */

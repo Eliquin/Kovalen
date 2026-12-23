@@ -8,7 +8,7 @@
  *   panel --json     for programs and agents (docs/AI.md 3.1):
  *     {"command":"panel","version":1,"layout":"pantheon",
  *      "position":"top","height":28,"width":56,"size":28,"locked":true,
- *      "autohide":false,"gap":4,
+ *      "autohide":false,"gap":4,"kovalen_look":false,"kovalen_look_in_use":false,
  *      "items":[{"name":"apps","title":"Applications","about":"...",
  *                "zone":"start","place":0,"shown":true,"can_hide":false,
  *                "needs_device":false}, ...],
@@ -17,7 +17,9 @@
  *     "size" is the one in use ("height" along the top or bottom, "width"
  *     at a side); a hidden item has "zone":"hidden" and "place":-1;
  *     "needs_device" items (battery, network, sound) are drawn only when
- *     the computer has one. Keys may be added within version 1.
+ *     the computer has one. "kovalen_look" is the setting (K570);
+ *     "kovalen_look_in_use" says it takes effect (it needs the panel at
+ *     the top). Keys may be added within version 1.
  *
  * Read only, on purpose: the panel is the person's. It is changed in
  * Settings > Personalisation > Panel (every control there person-only,
@@ -56,6 +58,7 @@ static void read_state(struct settings *s, struct state *st)
                      settings_get_bool(s, "panel", "locked", true),
                      settings_get_bool(s, "panel", "autohide", false),
                      settings_get_int(s, "panel", "gap", PANEL_GAP_DEFAULT));
+    st->shape.kovalen_look = settings_get_bool(s, "panel", "kovalen_look", false);
     panel_items_read(&st->items, settings_get_string(s, "panel", "start", NULL),
                      settings_get_string(s, "panel", "centre", NULL),
                      settings_get_string(s, "panel", "end", NULL),
@@ -79,6 +82,8 @@ static void print_json(const struct state *st)
     json_bool(&c, "locked", sh->locked);
     json_bool(&c, "autohide", sh->autohide);
     json_int(&c, "gap", sh->gap);
+    json_bool(&c, "kovalen_look", sh->kovalen_look);
+    json_bool(&c, "kovalen_look_in_use", panel_shape_look(sh) && !st->classic);
     json_array(&c, "items");
     for (int item = 0; item < PANEL_ITEM_COUNT; item++) {
         const struct panel_item_info *in = panel_item_info(item);
@@ -122,6 +127,10 @@ static void print_words(const struct state *st)
                   side ? "wide" : "tall", sh->locked ? "locked" : "unlocked",
                   sh->autohide ? "hides automatically" : "always shown", (int)sh->gap,
                   st->classic ? " (not in use: the Classic layout is chosen)" : "");
+    if (sh->kovalen_look)
+        command_print(&c, "Kovalen Look: on%s\n", panel_shape_look(sh)
+                      ? " (a maximized app's menus are in the panel)"
+                      : " (not in use: it needs the panel at the top)");
     static const char *const across[PANEL_ZONES] = { "Left:", "Centre:", "Right:" };
     static const char *const down[PANEL_ZONES] = { "Top:", "Middle:", "Bottom:" };
     for (int z = 0; z < PANEL_ZONES; z++)
@@ -147,6 +156,8 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_contains(out, "\"command\":\"panel\"") &&
                             command_contains(out, "\"version\":1") &&
                             command_contains(out, "\"position\":") &&
+                            command_contains(out, "\"kovalen_look\":") &&
+                            command_contains(out, "\"kovalen_look_in_use\":") &&
                             command_contains(out, "\"changed_by\":\"person\"") &&
                             command_contains(out, "\"ok\":true"), "--json keys");
     for (int item = 0; item < PANEL_ITEM_COUNT; item++) {

@@ -97,6 +97,10 @@ bool panel_items_valid(const struct panel_items *p);
  *   autohide = false      it hides at its edge; touching the edge brings it
  *   gap      = 4          px between the panel and what opens from it
  *                         (its drop-downs); 0 = touching
+ *   kovalen_look = false  (K570) a maximized app's menu bar and window
+ *                         buttons move into the panel, its title bar goes;
+ *                         only with the panel at the top (kept, but not
+ *                         used, at another edge). Read by the caller.
  *
  * Out-of-range numbers are pulled into range, an unknown position is
  * the top: never an error, as the items above. */
@@ -116,6 +120,7 @@ struct panel_shape {
     int32_t         height, width;      /* each in its own range             */
     bool            locked, autohide;
     int32_t         gap;
+    bool            kovalen_look;       /* the setting; see panel_shape_look */
 };
 
 void panel_shape_read(struct panel_shape *s, const char *position, int64_t height,
@@ -129,6 +134,11 @@ static inline bool panel_edge_vertical(enum panel_edge edge)
 static inline int32_t panel_shape_thickness(const struct panel_shape *s)
 {
     return panel_edge_vertical(s->edge) ? s->width : s->height;
+}
+/* Kovalen Look is in use: on, and the panel at the top. */
+static inline bool panel_shape_look(const struct panel_shape *s)
+{
+    return s->kovalen_look && s->edge == PANEL_EDGE_TOP;
 }
 /* A size dragged to `px`, pulled into the edge's range. */
 int32_t panel_size_clamp(enum panel_edge edge, int64_t px);

@@ -266,4 +266,5 @@ void panel_shape_read(struct panel_shape *s, const char *position, int64_t heigh
     s->locked = locked;
     s->autohide = autohide;
     s->gap = gap < 0 ? 0 : gap > PANEL_GAP_MAX ? PANEL_GAP_MAX : (int32_t)gap;
+    s->kovalen_look = false;            /* the caller reads it (one key) */
 }

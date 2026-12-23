@@ -2515,6 +2515,88 @@ static void menu_bar_step(struct kui_ui *ui, int32_t item, bool back)
     press(ui, to, KUI_SOURCE_PERSON, 0, 0, 0);
 }
 
+/* -------------------------------------------- Kovalen Look (K570) -- */
+
+/* A title of the window's own menu bar (not one inside a pop-up). */
+static bool bar_title(const struct kui_node *n)
+{
+    return n->kind == KUI_MENU_TITLE && n->in_layer == KUI_NONE && n->part == NULL;
+}
+
+uint32_t kui__menubar(const struct kui_ui *ui, struct kui__bar_title out[KUI__BAR_MAX])
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < ui->node_count && count < KUI__BAR_MAX; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (!bar_title(n))
+            continue;
+        out[count++] = (struct kui__bar_title){
+            .text = kui__text(ui, n), .len = n->text_len,
+            .access_at = n->access != 0 ? n->access_at : UINT32_MAX,
+            .enabled = !(n->p.flags & KUI_DISABLED) && n->p.msg != 0,
+            .open = n->p.checked,
+            .focused = ui->focus == n->id && ui->focus_visible && n->id != 0,
+        };
+    }
+    return count;
+}
+
+void kui__menubar_host(struct kui_ui *ui, uint32_t count, const int32_t *x, int32_t y)
+{
+    if (count > KUI__BAR_MAX || (count > 0 && x == NULL))
+        count = 0;                      /* nonsense: the window keeps its bar */
+    ui->hosted_count = count;
+    for (uint32_t i = 0; i < KUI__BAR_MAX; i++)
+        ui->hosted_x[i] = i < count ? (x[i] < 0 ? 0 : x[i]) : 0;
+    ui->hosted_y = count > 0 && y > 0 ? y : 0;
+    ui->everything = true;              /* the bar went or came back */
+}
+
+bool kui__bar_hosted(const struct kui_ui *ui, const struct kui_node *n)
+{
+    return ui->hosted_count > 0 && n->in_layer == KUI_NONE && n->kind == KUI_ROW &&
+           n->first != KUI_NONE && bar_title(&ui->nodes[n->first]);
+}
+
+int32_t kui__bar_index(const struct kui_ui *ui, int32_t t)
+{
+    if (ui->hosted_count == 0 || t == KUI_NONE || !bar_title(&ui->nodes[t]))
+        return -1;
+    int32_t index = 0;
+    for (int32_t i = 0; i < t; i++)
+        if (bar_title(&ui->nodes[i]))
+            index++;
+    return index < (int32_t)ui->hosted_count ? index : -1;
+}
+
+bool kui__menubar_open(struct kui_ui *ui, int32_t index)
+{
+    if (ui->hosted_count == 0 || index < -1 || index >= (int32_t)ui->hosted_count)
+        return false;
+    if (index == -1) {
+        bool any = false;
+        for (int32_t k = (int32_t)ui->layer_count - 1; k >= 0; k--)
+            if (ui->nodes[ui->layers[k]].p.variant == KUI_LAYER_MENU) {
+                layer_close(ui, ui->layers[k]);
+                any = true;
+            }
+        return any;
+    }
+    int32_t seen = 0;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        struct kui_node *n = &ui->nodes[i];
+        if (!bar_title(n) || seen++ != index)
+            continue;
+        if ((n->p.flags & KUI_DISABLED) || n->p.msg == 0 || n->p.checked)
+            return false;               /* can't, or open already */
+        /* as a click on the title: the focus stays where it is (the menu
+         * takes the keys while it is open, and gives them back) */
+        press(ui, (int32_t)i, KUI_SOURCE_PERSON, 0, 0, 0);
+        return true;
+    }
+    return false;
+}
+
 /* The window's keys for its menus and commands, after the focused element
  * had its chance: F10 or Alt alone (the menu bar takes the keys, or gives
  * them back), Alt+letter (a menu opens), a shortcut. */

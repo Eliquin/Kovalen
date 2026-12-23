@@ -294,6 +294,11 @@ struct window {
     /* A window of the system's file chooser (portal.c): the desktop
      * draws the system mark on it, which no program can. */
     bool                system;
+    /* Kovalen Look (klook.c): the program's menu bar titles (WM_MENUBAR,
+     * checked and cleaned), and what the window was last told. */
+    struct wm_menubar   menubar;
+    uint32_t            look_sent;      /* titles it was told the panel has */
+    int32_t             look_x[WM_MENUBAR_MAX], look_top;
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -765,6 +770,35 @@ struct date_time;
 void desktop_clock_time(const struct date_time *dt, char *out, size_t size,
                         bool may_show_seconds);
 bool desktop_clock_seconds(void);
+
+/* Kovalen Look (K570, the owner's design; klook.c): with the panel at the
+ * top and the setting on, the topmost window, when it is maximized and
+ * has told us its menu bar, loses its title bar; its menu titles sit in
+ * the panel after the open-apps button, small window buttons before the
+ * end zone, titles that don't fit under a "..." button, and the
+ * Applications button shows the app's name. */
+void klook_update(void);                         /* the main loop, each round */
+bool klook_hides_title(const struct window *w);
+const char *klook_app_name(void);                /* NULL: not in the look */
+struct window *klook_window(void);
+void klook_menubar(struct window *w, const struct wm_menubar *m);  /* WM_MENUBAR */
+void klook_draw(struct gfx_surface *s);
+/* The pointer on the panel: true if the look used it. `on_part`: over
+ * one of the panel's own parts (they keep their clicks). */
+bool klook_pointer(const struct input_event *e, bool on_part);
+void klook_window_gone(struct window *w);
+struct gfx_rect klook_more_rect(void);          /* "...", or empty (the scene) */
+/* panel.c: the panel's whole rectangle (out, even while hidden), the
+ * free stretch after the start zone (from) up to the centre zone (to),
+ * and where the end zone starts (end). */
+void panel_look_spans(struct gfx_rect *bar, int32_t *from, int32_t *to, int32_t *end);
+/* windows.c: the frame changed for Kovalen Look (no title bar, or back) */
+void window_look_changed(struct window *w);
+/* windows.c: start moving w as if its title bar were taken at (x, y) */
+void windows_begin_move(struct window *w, int32_t x, int32_t y);
+/* windows.c: the flat frame's button glyphs, centred at (cx, cy) */
+void window_flat_glyph(struct gfx_surface *s, float cx, float cy, enum frame_part part,
+                       bool maximized, uint32_t color);
 
 /* ----------------------------------------------------------- quick.c -- */
 

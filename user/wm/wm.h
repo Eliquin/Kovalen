@@ -101,6 +101,20 @@ enum wm_event_type {
     WM_EVENT_CHOSEN,        /* the answer to wm_choose: choose (window NULL) */
     WM_EVENT_SAVED,         /* the answer to wm_save_finish: choose.request,
                                choose.status (window NULL)               */
+    WM_EVENT_MENUBAR,       /* the panel shows our menu bar (menubar.count
+                               > 0, menubar.x) or stops (count 0)       */
+    WM_EVENT_MENU_OPEN,     /* open menu menubar.index at menubar.x[it]
+                               (-1: close our menus)                    */
+};
+
+/* WM_EVENT_MENUBAR / WM_EVENT_MENU_OPEN (Kovalen Look, protocol.h). The
+ * x of each title's menu, in the window's pixels, as the last MENUBAR
+ * event gave them (kept by the library, so MENU_OPEN has them too). */
+struct wm_menubar_info {
+    uint32_t count;                 /* 0: the window is out of the look     */
+    int32_t  index;                 /* MENU_OPEN: the title, or -1          */
+    int32_t  top;                   /* the menus' top, in the window        */
+    int32_t  x[WM_MENUBAR_MAX];
 };
 
 /* WM_EVENT_CHOSEN / WM_EVENT_SAVED (TK5a; protocol.h WM_CHOOSE). With
@@ -161,6 +175,7 @@ struct wm_event {
     struct wm_window_entry entry;       /* WINDOW_LIST: the window, now      */
     struct wm_drag_info drag;           /* DRAG_*, DROP                      */
     struct wm_choose_info choose;       /* CHOSEN, SAVED                     */
+    struct wm_menubar_info menubar;     /* MENUBAR, MENU_OPEN                */
 };
 
 /*
@@ -213,6 +228,14 @@ int wm_window_set_fullscreen(struct wm_window *window, bool on);
 
 /* Change the title bar's text (UTF-8; cut to WM_TITLE_MAX - 1 bytes). */
 int wm_window_set_title(struct wm_window *window, const char *title);
+
+/* Kovalen Look: our menu bar's titles, for the panel to show while the
+ * window is maximized (protocol.h, KOVALEN LOOK). `count` up to
+ * WM_MENUBAR_MAX (0: none); texts are cut to WM_MENU_TEXT_MAX - 1 bytes
+ * on a whole letter, unknown flags dropped. Sent only when it differs
+ * from the last one sent for the window. 0, -EINVAL, or -EPIPE. */
+int wm_window_set_menubar(struct wm_window *window, const struct wm_menu_title *titles,
+                          uint32_t count);
 
 /* Ask for the contents at a new size (pixels): a WM_EVENT_RESIZE answers
  * if it changed. The desktop keeps the window on the screen, and leaves a
