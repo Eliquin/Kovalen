@@ -53,7 +53,7 @@ static void place_menu(int32_t x, int32_t y)
     int32_t h = 2 * LOOK_MENU_PAD;
     for (int i = 0; i < menu.count; i++)
         h += item_height(&menu.items[i]);
-    struct gfx_surface *s = wm_window_surface(app.window);
+    struct gfx_surface *s = app_surface();
     int32_t w = s ? s->width : 800, wh = s ? s->height : 600;
     if (x + MENU_W > w - 4)
         x = w - 4 - MENU_W;
@@ -90,7 +90,7 @@ void menu_open_for_row(long row, int32_t x, int32_t y)
         add_item("Remove from queue", "Del", ACT_REMOVE_FROM_QUEUE, true);
     }
     add_separator();
-    add_item("Open file location", NULL, ACT_OPEN_LOCATION, !wm_standalone());
+    add_item("Open file location", NULL, ACT_OPEN_LOCATION, !app_standalone());
     add_item("Properties", "Alt+Enter", ACT_PROPERTIES, true);
     place_menu(x, y);
 }
@@ -346,7 +346,13 @@ void dialog_refresh(void)
         snprintf(candidates[n++], MUSIC_PATH_MAX, "/disk%d", d);
     for (int i = 0; i < n && dlg.suggest_count < SUGGEST_MAX; i++) {
         struct file_info info;
-        if (file_stat(candidates[i], &info) < 0 || info.type != FILE_TYPE_DIR)
+        /* a scene's folders "exist" whatever disks this computer has */
+        bool there = app.scene ? strncmp(candidates[i], "/home/", 6) == 0 ||
+                                 strcmp(candidates[i], "/disk0") == 0 ||
+                                 strcmp(candidates[i], "/disk1") == 0
+                               : file_stat(candidates[i], &info) == 0 &&
+                                 info.type == FILE_TYPE_DIR;
+        if (!there)
             continue;
         bool have = false;
         for (size_t f = 0; f < app.lib.folder_count; f++)
@@ -590,7 +596,7 @@ static void press(int b)
 
 void dialog_pointer(const struct input_event *e)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
+    struct gfx_surface *s = app_surface();
     if (s == NULL)
         return;
     struct layout l;

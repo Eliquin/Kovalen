@@ -484,7 +484,7 @@ static void clamp_scroll(const struct layout *l)
 
 static bool current_layout(struct layout *l)
 {
-    struct gfx_surface *s = app.window ? wm_window_surface(app.window) : NULL;
+    struct gfx_surface *s = app_surface();
     if (s == NULL)
         return false;
     layout_compute(s, l);

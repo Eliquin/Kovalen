@@ -39,6 +39,7 @@
  * The layout test uses geometry only; it does not open a display or draw.
  */
 #include "music.h"
+#include "golden.h"
 
 #define TEST_DIR "/tmp/music-selftest"
 
@@ -1715,6 +1716,39 @@ static bool test_speed(void)
     return true;
 }
 
+/* ----------------------------------------------------------- pictures -- */
+
+/* The window drawn headless (scenes.c), its pixels hashed: the pictures
+ * Music keeps as it moves to kui (TK7). A changed hash is printed with
+ * the new number; the picture is looked at (--golden-out) before the
+ * number here changes. */
+static bool test_pictures(void)
+{
+    static const struct { const char *name; uint64_t expected; } scenes[MUSIC_SCENE_COUNT] = {
+        [MUSIC_SCENE_SONGS]      = { "songs", 0x16d11e9a21a9102dull },
+        [MUSIC_SCENE_ALBUMS]     = { "albums", 0xac78dfffbc10eb2eull },
+        [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0xae977f22964aa9e9ull },
+        [MUSIC_SCENE_PROPERTIES] = { "properties", 0xcec0484ea915947eull },
+        [MUSIC_SCENE_FOLDERS]    = { "folders", 0x3c907669de642c5dull },
+    };
+    bool ok = true;
+    for (int i = 0; i < MUSIC_SCENE_COUNT; i++) {
+        struct gfx_surface s;
+        int r = music_scene(i, &s);
+        checks++;
+        if (r < 0) {
+            printf("music selftest: FAILED: scene %s: %s\n", scenes[i].name, error_name(-r));
+            ok = false;
+            continue;
+        }
+        checks++;
+        if (golden_check("music", scenes[i].name, &s, scenes[i].expected) < 0)
+            ok = false;
+        free(s.pixels);
+    }
+    return ok;
+}
+
 /* --------------------------------------------------------------- main -- */
 
 int music_selftest(int argc, char **argv)
@@ -1725,7 +1759,7 @@ int music_selftest(int argc, char **argv)
         { "formats", test_formats }, { "wav", test_wav }, { "flac", test_flac },
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
-        { "fuzz", test_fuzz }, { "speed", test_speed },
+        { "fuzz", test_fuzz }, { "speed", test_speed }, { "pictures", test_pictures },
     };
     int failed = 0;
     uint64_t start = uptime_ms();

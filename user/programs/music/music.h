@@ -227,6 +227,11 @@ struct app {
 
     unsigned  dirty;
     uint64_t  draw_us;
+
+    /* A reference scene (scenes.c): drawn headless into scene_surface,
+     * from a made-up library, with no desktop asked anything. */
+    bool      scene;
+    struct gfx_surface *scene_surface;
 };
 
 extern struct app app;
@@ -261,6 +266,22 @@ int   add_library_folder(const char *path);
 void  playback_message_for(const struct song *s, int err, char *out, size_t size);
 bool  song_can_play(const struct song *s, char *why, size_t size);
 uint64_t now_ms(void);
+/* The surface drawn into: the window's, or a scene's (NULL: none). */
+struct gfx_surface *app_surface(void);
+/* No desktop (a scene says there is one, so its pictures don't depend on
+ * where the self-test runs). */
+bool  app_standalone(void);
+
+/* scenes.c: the window drawn headless in a fixed state, for the
+ * reference pictures (selftest.c hashes them; TK7). */
+enum music_scene {
+    MUSIC_SCENE_SONGS, MUSIC_SCENE_ALBUMS, MUSIC_SCENE_QUEUE_MENU,
+    MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS, MUSIC_SCENE_COUNT
+};
+#define MUSIC_SCENE_W 1040
+#define MUSIC_SCENE_H 680
+/* 0 and *out (its pixels the caller's to free), or a negative error. */
+int   music_scene(int which, struct gfx_surface *out);
 
 /* view.c */
 void layout_compute(const struct gfx_surface *s, struct layout *l);

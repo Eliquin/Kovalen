@@ -46,6 +46,7 @@
  * looks at files that changed.
  */
 #include "music.h"
+#include "golden.h"
 
 struct app app;
 
@@ -69,6 +70,18 @@ static const char *const repeat_keys[3] = { "off", "all", "one" };
 uint64_t now_ms(void)
 {
     return uptime_ms();
+}
+
+struct gfx_surface *app_surface(void)
+{
+    if (app.scene)
+        return app.scene_surface;
+    return app.window != NULL ? wm_window_surface(app.window) : NULL;
+}
+
+bool app_standalone(void)
+{
+    return !app.scene && wm_standalone();
 }
 
 void app_invalidate(unsigned what)
@@ -875,7 +888,7 @@ static void reap_children(void)
 
 static void open_location(const struct song *s)
 {
-    if (wm_standalone()) {
+    if (app_standalone()) {
         app_message(false, "Files can't be opened beside Music without the desktop.");
         return;
     }
@@ -1128,7 +1141,7 @@ static void select_item(long i)
 
 static void open_keyboard_menu(void)
 {
-    struct gfx_surface *s = wm_window_surface(app.window);
+    struct gfx_surface *s = app_surface();
     if (s == NULL || app.selected < 0)
         return;
     struct layout l;
@@ -1471,7 +1484,7 @@ static int usage(void)
 {
     printf("usage: music                 open Music\n"
            "       music FILE...         play these files (MP3, FLAC, WAV)\n"
-           "       music --selftest [fast]\n"
+           "       music --selftest [fast] [--golden-out DIR]\n"
            "                             check the decoders and the player (exit code\n"
            "                             0: all passed)\n");
     return 2;
@@ -1592,7 +1605,13 @@ int main(int argc, char **argv)
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return music_save_only(argv[3], argv[4]);
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
-        if (argc > 3 || (argc == 3 && strcmp(argv[2], "fast") != 0))
+        /* --selftest [fast] [--golden-out DIR] */
+        int i = 2;
+        if (i < argc && strcmp(argv[i], "fast") == 0)
+            i++;
+        if (i < argc && golden_option(argc, argv, &i))
+            i++;
+        if (i != argc)
             return usage();
         return music_selftest(argc, argv);
     }
