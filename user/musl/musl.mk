@@ -134,15 +134,29 @@ KOVALEN_MUSL_OBJECTS := $(patsubst user/%.c,$(KOVALEN_MUSL_DIR)/%.o,$(KOVALEN_MU
                         $(patsubst src/lib/%.c,$(KOVALEN_MUSL_DIR)/srclib/%.o,$(KOVALEN_MUSL_SRCLIB))
 .PHONY: kovalen-musl
 kovalen-musl: $(KOVALEN_MUSL_LIB)
+# -MD, not -MMD (K529): KOVALEN_MUSL_CFLAGS finds Kovalen's own headers
+# (kui/kui.h, gfx/gfx.h, ...) through -idirafter, which makes them system
+# headers to gcc, and -MMD leaves system headers out of the .d file. With
+# -MMD a header change rebuilt nothing in the bridge, so kui-lua and every
+# .kapp were linked from objects built against the old header (a wrong
+# picture, or a crash when a struct's layout had moved). -MD lists every
+# header, musl's included (those change only with libc.a, which every
+# object already depends on).
 $(KOVALEN_MUSL_DIR)/%.o: user/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/musl/musl.mk
 	@echo "  MUSLCC $< (bridge)"
 	@mkdir -p $(dir $@)
-	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MMD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
 $(KOVALEN_MUSL_DIR)/srclib/%.o: src/lib/%.c $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/musl/musl.mk
 	@echo "  MUSLCC $< (bridge)"
 	@mkdir -p $(dir $@)
-	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MMD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror -MD -MP $(KOVALEN_MUSL_CFLAGS) -c $< -o $@
+# The library is made only when kui's core lists its headers: the guard
+# against K529 coming back (a flag or a search path changed so that the
+# .d files lose Kovalen's headers again).
 $(KOVALEN_MUSL_LIB): $(KOVALEN_MUSL_OBJECTS)
+	@grep -q '$(abspath user/kui/kui.h)\|user/kui/kui.h' $(KOVALEN_MUSL_DIR)/kui/core.d || \
+	    { echo "musl.mk: $(KOVALEN_MUSL_DIR)/kui/core.d doesn't list kui/kui.h:" \
+	           "the bridge would not be rebuilt when a header changes (K529)"; exit 1; }
 	@echo "  AR   $@"
 	@rm -f $@
 	@ar rcs $@ $(KOVALEN_MUSL_OBJECTS)
