@@ -11,6 +11,9 @@
  * reader), with no sound device, no desktop and no clock in the
  * picture: the position is a fixed "resume" point, nothing plays, so the
  * same scene is the same pixels in every run.
+ *
+ * The same headless app (scene_open, scene_step...) is what the window
+ * self-test in selftest.c drives with keys, clicks and kui_act.
  */
 #include "music.h"
 
@@ -82,17 +85,14 @@ static char *scene_cache(size_t *length)
 }
 
 /* A made-up app: the library, the queue and the settings a scene has. */
-static int scene_begin(struct gfx_surface *out)
+static int scene_library(void)
 {
-    memset(&app, 0, sizeof app);
-    app.selected = app.hover = app.group_open = app.drag_row = app.last_click_row = -1;
-    app.decode_index = -1;
-    app.visible = app.focused = true;
+    app_reset();
     app.scene = true;
-    app.scene_surface = out;
     app.visualiser = true;
-    app.volume = 70;
     app.sort = SORT_TITLE;
+    app.window_w = MUSIC_SCENE_W;
+    app.window_h = MUSIC_SCENE_H;
     strlcpy(app.home, "/home/ana", sizeof app.home);
     queue_init(&app.queue, 12345);
     library_init(&app.lib);
@@ -110,20 +110,15 @@ static int scene_begin(struct gfx_surface *out)
     return err;
 }
 
-static void scene_end(void)
+static uint32_t id_titled(const char *title)
 {
-    menu_close();
-    dialog_close();
-    covers_free();
-    library_groups_free(app.groups, app.group_count);
-    free(app.tiles);
-    free(app.rows);
-    library_free(&app.lib);
-    queue_free(&app.queue);
-    memset(&app, 0, sizeof app);
+    for (size_t i = 0; i < app.lib.count; i++)
+        if (strcmp(song_title(&app.lib.songs[i]), title) == 0)
+            return app.lib.songs[i].id;
+    return 0;
 }
 
-static long row_titled(const char *title)
+long scene_row_titled(const char *title)
 {
     for (size_t r = 0; r < app.row_count; r++) {
         const struct song *s = row_song((long)r);
@@ -131,14 +126,6 @@ static long row_titled(const char *title)
             return (long)r;
     }
     return -1;
-}
-
-static uint32_t id_titled(const char *title)
-{
-    for (size_t i = 0; i < app.lib.count; i++)
-        if (strcmp(song_title(&app.lib.songs[i]), title) == 0)
-            return app.lib.songs[i].id;
-    return 0;
 }
 
 /* The queue: these songs, the second one current and stopped 1:23 in. */
@@ -155,10 +142,74 @@ static void scene_queue(void)
     }
 }
 
-static void key(uint16_t code)
+int scene_open(kui_app **out)
 {
-    struct input_event e = { .type = INPUT_EVENT_KEY, .key = code, .action = KEY_ACTION_PRESS };
-    menu_key(&e);
+    *out = NULL;
+    int err = scene_library();
+    if (err < 0) {
+        app_free();
+        return err;
+    }
+    scene_queue();
+    struct kui_app_def def = music_app_def();
+    def.width = MUSIC_SCENE_W;
+    def.height = MUSIC_SCENE_H;
+    err = kui_app_create(&def, out);
+    if (err < 0) {
+        app_free();
+        return err;
+    }
+    app.kui = *out;
+    app_set_view(VIEW_SONGS);
+    return kui_app_frame(*out, MUSIC_SCENE_W, MUSIC_SCENE_H);
+}
+
+/* Time passes (timers, posts), the messages reach update, the frame is
+ * described and painted - what kui_run does with a window. */
+void scene_step(kui_app *a, uint64_t *clock, struct gfx_surface *s)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_tick(a, *clock);
+    kui_app_event(a, &none);
+    kui_app_frame(a, MUSIC_SCENE_W, MUSIC_SCENE_H);
+    if (s != NULL)
+        kui_paint(kui_app_ui(a), s, true);
+}
+
+void scene_close(kui_app *a)
+{
+    if (a != NULL)
+        kui_app_destroy(a);
+    app.kui = NULL;
+    app_free();
+}
+
+uint32_t scene_event(kui_app *a, uint32_t kind, uint32_t key, uint32_t mods, int32_t x,
+                     int32_t y, uint64_t *clock)
+{
+    *clock += 20;
+    struct kui_event e = { .size = sizeof e, .kind = kind, .key = key, .modifiers = mods,
+                           .x = x, .y = y, .button = 1, .time_ms = *clock };
+    return kui_app_event(a, &e);
+}
+
+/* The middle of an element, in pixels (false: not laid out). */
+bool scene_center(kui_app *a, kui_id id, int32_t *x, int32_t *y)
+{
+    struct gfx_rect r;
+    if (!kui_rect_of(kui_app_ui(a), id, &r) || r.w <= 0 || r.h <= 0)
+        return false;
+    *x = r.x + r.w / 2;
+    *y = r.y + r.h / 2;
+    return true;
+}
+
+/* The state was changed by hand (a scene, a test): the next frame
+ * describes it again, as after any message. */
+void scene_changed(kui_app *a)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_NONE, .source = KUI_SOURCE_PROGRAM };
+    kui_app_deliver(a, &m);
 }
 
 int music_scene(int which, struct gfx_surface *out)
@@ -168,22 +219,29 @@ int music_scene(int which, struct gfx_surface *out)
     if (pixels == NULL)
         return -ENOMEM;
     gfx_surface_init(out, pixels, MUSIC_SCENE_W, MUSIC_SCENE_H, MUSIC_SCENE_W);
-    int err = scene_begin(out);
+    kui_app *a = NULL;
+    int err = scene_open(&a);
     if (err < 0) {
-        scene_end();
+        scene_close(a);
         free(pixels);
         memset(out, 0, sizeof *out);
         return err;
     }
-    scene_queue();
+    uint64_t clock = 1000;
+    scene_step(a, &clock, NULL);
     switch (which) {
-    case MUSIC_SCENE_SONGS:
-        app_set_view(VIEW_SONGS);
-        app.selected = row_titled("Ferry at Dawn");
-        app.hover = row_titled("Low Tide Signals");
-        app.hot = HIT_ROW;
-        app.hot_index = (int)app.hover;
+    case MUSIC_SCENE_SONGS: {
+        app.selected = scene_row_titled("Ferry at Dawn");
+        scene_changed(a);
+        scene_step(a, &clock, NULL);
+        /* the pointer on "Low Tide Signals" */
+        long hover = scene_row_titled("Low Tide Signals");
+        struct gfx_rect list;
+        if (hover >= 0 && kui_rect_of(kui_app_ui(a), ui_list_id(), &list))
+            scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, list.x + list.w / 2,
+                        list.y + (int32_t)hover * ROW_H + ROW_H / 2, &clock);
         break;
+    }
     case MUSIC_SCENE_ALBUMS:
         app_set_view(VIEW_ALBUMS);
         app.selected = 1;
@@ -192,26 +250,27 @@ int music_scene(int which, struct gfx_surface *out)
     case MUSIC_SCENE_QUEUE_MENU:
         app_set_view(VIEW_QUEUE);
         app.selected = 3;
+        scene_changed(a);
+        scene_step(a, &clock, NULL);
         menu_open_for_row(3, 420, 260);
-        key(KEY_DOWN);
-        key(KEY_DOWN);
+        scene_changed(a);
+        scene_step(a, &clock, NULL);
+        /* kui's menu opens on its first item: one Down is Play next */
+        scene_event(a, KUI_EV_KEY_DOWN, KUI_KEY_DOWN, 0, 0, 0, &clock);
         break;
     case MUSIC_SCENE_PROPERTIES:
-        app_set_view(VIEW_SONGS);
-        app.selected = row_titled("Harbour Lights");
+        app.selected = scene_row_titled("Harbour Lights");
         dialog_properties(app.selected);
         break;
     default:
-        app_set_view(VIEW_SONGS);
         dialog_folders();
         break;
     }
-    struct layout l;
-    layout_compute(out, &l);
-    gfx_reset_clip(out);
-    view_draw(out, &l, DIRTY_ALL);
-    dialog_draw(out, &l);
-    menu_draw(out);
-    scene_end();
+    scene_changed(a);
+    scene_step(a, &clock, NULL);
+    clock += 5;                         /* a focus asked for after the frame */
+    scene_step(a, &clock, NULL);
+    scene_step(a, &clock, out);
+    scene_close(a);
     return 0;
 }

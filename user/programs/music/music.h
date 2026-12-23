@@ -1,25 +1,35 @@
 /*
- * music.h - Music's window: what main.c, view.c and dialogs.c share.
+ * music.h - Music's window on Kovalen UI (kui): what its files share.
  *
  * core.h is everything that has no window (decoders, engine, library,
- * queue). This adds the application on top of it:
+ * queue). This adds the application on top of it, in the toolkit's
+ * declarative pattern (docs/TOOLKIT.md section 5): one state, `app`, a
+ * view that describes the window from it, and an update that changes it
+ * for each message.
  *
- *   main.c     the event loop, the commands (play, next, queue edits...),
- *              keyboard shortcuts, the command line, settings, and the
- *              glue between the queue and the engine
- *   view.c     the layout, drawing (sidebar, song table, album tiles,
- *              the now-playing bar, the visualiser, covers) and the
- *              pointer: what is under it, clicks, drags, the wheel
- *   dialogs.c  the right-click menu, Properties and the Library folders
- *              dialog
+ *   main.c      the update: every message, key and timer, the program's
+ *               life (settings, the command line, the tray, the title)
+ *   commands.c  what the person can ask for (play, next, queue edits,
+ *               sorting, the library's folders...) and the glue between
+ *               the queue and the engine; the same calls for the pointer,
+ *               the keys, the menus, the tray and agents (kui_act)
+ *   ui.c        the view: sidebar, header, the song table or the tiles,
+ *               the now-playing bar, the right-click menu and the dialogs
+ *   art.c       what is drawn by Music itself (custom painters): the
+ *               icons, the covers or initials, the playing mark, the
+ *               visualiser, the transport buttons
+ *   dialogs.c   Properties and Library folders: their state and actions
+ *   scenes.c    the window headless: the reference pictures and the
+ *               window self-test (a person's clicks and keys, as messages)
  *
- * ONE THREAD, NEVER BLOCKED. Kovalen programs have no threads, so the
- * loop interleaves everything in small slices: feed the sound driver and
- * decode a little ahead (player_pump, a few milliseconds), scan a little
- * of the library (library_scan_step, a time budget), draw what changed,
- * then wait for input with a timeout short enough to come back before
- * the driver's 0.7 s buffer runs dry. Decoding keeps seconds of sound in
- * the engine's ring, so even a slow redraw can't make the sound stutter.
+ * ONE THREAD, AND THE SOUND FIRST. Kovalen programs keep their state on
+ * one thread, so the engine is fed by a kui timer: every PUMP_MS while
+ * playing, player_pump decodes a few milliseconds ahead and gives the
+ * driver what it can take. The driver holds 0.7 s and the engine's ring
+ * seconds more, so even a slow frame can't make the sound stutter; the
+ * library is scanned the same way, a few milliseconds per timer tick.
+ * Nothing else runs on a timer unless it shows something that changes:
+ * the visualiser only while it plays, the message strip once.
  */
 #ifndef MUSIC_H
 #define MUSIC_H
@@ -27,29 +37,32 @@
 #include "core.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
-#include "gfx/bmp.h"
 #include "gfx/image.h"
-#include "gfx/system.h"
-#include "wm/wm.h"
+#include "gfx/system.h"          /* gfx_surface_alloc */
 #include "settings.h"
-#include "look/look.h"
+#include "kui/kui.h"
 
 /* ------------------------------------------------------------- layout -- */
+/* Points (pixels at 100%): the sizes of the window as it was before kui. */
 
 #define SIDE_W          212         /* the sidebar                           */
 #define BAR_H           92          /* the now-playing bar at the bottom     */
 #define HEADER_H        72          /* a view's title area                   */
-#define MESSAGE_H       34
 #define TABLE_HEAD_H    30
 #define ROW_H           30
 #define TILE_W          150
 #define TILE_H          196
 #define TILE_GAP        18
-#define MUSIC_SCROLLBAR_EDGE_GAP 8
-#define MUSIC_SCROLLBAR_LIST_GAP 4
 #define NAV_ITEM_H      34
 #define WINDOW_W_MIN    640
 #define WINDOW_H_MIN    440
+#define WINDOW_W_DEFAULT 1040
+#define WINDOW_H_DEFAULT 680
+
+/* The library's scan, in slices of the tick (milliseconds): short while
+ * music plays (the sound comes first), longer when nothing does. */
+#define SCAN_SLICE_PLAYING_MS 8
+#define SCAN_SLICE_MS         30
 
 enum view { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS, VIEW_QUEUE, VIEW_COUNT };
 
@@ -57,64 +70,57 @@ enum view { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS, VIEW_QUEUE, VIE
 enum column { COL_NUMBER, COL_TITLE, COL_ARTIST, COL_ALBUM, COL_YEAR, COL_TIME,
               COL_FORMAT, COL_COUNT };
 
-/* Buttons and other things the pointer can be over. */
-enum hit {
-    HIT_NONE,
-    HIT_SEARCH, HIT_NAV,                /* + index: a view                  */
-    HIT_FOLDERS_BUTTON,
-    HIT_PLAY_ALL, HIT_SHUFFLE_ALL, HIT_BACK, HIT_CLEAR_QUEUE,
-    HIT_COLUMN,                         /* a heading (index: the column)    */
-    HIT_ROW,                            /* index: the row                   */
-    HIT_TILE,                           /* index: the group                 */
-    HIT_SCROLLBAR,
-    HIT_COVER, HIT_TITLE,
-    HIT_SHUFFLE, HIT_PREV, HIT_PLAY, HIT_NEXT, HIT_REPEAT,
-    HIT_SEEK, HIT_MUTE, HIT_VOLUME, HIT_VISUALISER,
+/* The table's columns at a list width (points): x and width of each, 0
+ * for a column left out (narrow windows drop Format, Year, then Album). */
+struct columns {
+    int32_t x[COL_COUNT + 1];
+    int32_t w[COL_COUNT];
 };
+void columns_for(int32_t list_w, struct columns *c);
 
-struct layout {
-    struct gfx_rect all, side, main, bar;
-    struct gfx_rect search, folders_button, status;
-    struct gfx_rect nav[VIEW_COUNT];
-    struct gfx_rect header, play_all, shuffle_all, back, clear_queue;
-    struct gfx_rect message;
-    struct gfx_rect body;               /* the table or the tiles           */
-    struct gfx_rect table_head;         /* empty for tiles                  */
-    struct gfx_rect list;               /* the scrolling part               */
-    int32_t col_x[COL_COUNT + 1];       /* column edges (col_w 0: hidden)   */
-    int32_t col_w[COL_COUNT];
-    int32_t tiles_per_row;
-    struct gfx_rect scrollbar;
-    /* The now-playing bar. */
-    struct gfx_rect cover, title, artist;
-    struct gfx_rect shuffle, prev, play, next, repeat;
-    struct gfx_rect seek, time_now, time_total;
-    struct gfx_rect visualiser, mute, volume;
+/* ------------------------------------------------------------ messages -- */
+
+enum msg {
+    MSG_NONE,
+    MSG_KEYS,                   /* keys and typing no element used          */
+    MSG_CLOSE,                  /* the window's X                           */
+    MSG_SHOWN,                  /* in front of the person (1) or not (0)     */
+    MSG_TICK,                   /* timer: feed the engine, scan, visualiser */
+    MSG_HOUSE,                  /* timer: the volume set elsewhere, Files,
+                                   a shutdown asked                         */
+    MSG_FOCUS,                  /* timer: the list takes the keys          */
+    MSG_COVERS,                 /* timer: the view loads more covers        */
+    MSG_MESSAGE_GONE,           /* timer: the message strip's time is up     */
+    MSG_MESSAGE_CLOSE,          /* its close button                         */
+    MSG_SEEK_DONE,              /* timer: the seek bar was let go           */
+    MSG_WIDTH,                  /* the main area's width (KUI_TELL_SIZE)     */
+    MSG_HEIGHT,                 /* the window's height (KUI_TELL_SIZE)       */
+    MSG_SEARCH,                 /* the search box                           */
+    MSG_VIEW,                   /* a view in the sidebar (+ enum view)       */
+    MSG_FOLDERS_BUTTON = MSG_VIEW + VIEW_COUNT,
+    MSG_PLAY_ALL, MSG_SHUFFLE_ALL, MSG_BACK, MSG_CLEAR_QUEUE,
+    MSG_SORT,                   /* a column's header (+ enum column)         */
+    MSG_PICK = MSG_SORT + COL_COUNT,    /* the list: chosen, opened, menu    */
+    MSG_NOW,                    /* the cover and title in the bar            */
+    MSG_SHUFFLE, MSG_PREV, MSG_PLAY, MSG_NEXT, MSG_REPEAT,
+    MSG_SEEK, MSG_MUTE, MSG_VOLUME, MSG_VISUALISER,
+    MSG_MENU,                   /* the menu went away                       */
+    MSG_ACTION,                 /* a menu item (value: enum action)          */
+    MSG_DIALOG,                 /* a dialog went away (Esc)                  */
+    MSG_DLG_DONE,               /* its Close or Done                        */
+    MSG_DLG_ADD, MSG_DLG_FIELD, MSG_DLG_RESCAN, MSG_DLG_BROWSE, MSG_DLG_CHOSEN,
+    MSG_DLG_REMOVE,             /* + a folder's index                       */
+    MSG_DLG_SUGGEST = MSG_DLG_REMOVE + LIBRARY_MAX_FOLDERS,   /* + index     */
+    MSG_TRAY = MSG_DLG_SUGGEST + 16,
+    MSG_COUNT
 };
+/* A tracked element's messages carry no value of the program's, so a queue
+ * row's (dragged to reorder) and a tile's (one click opens it) say which
+ * in the message number: the base + the row or tile. */
+#define MSG_ROW_BASE    0x01000000u
+#define MSG_TILE_BASE   0x02000000u
+#define MSG_INDEX_LIMIT 0x00FFFFFFu
 
-/* -------------------------------------------------------------- state -- */
-
-#define DIRTY_SIDE  (1u << 0)
-#define DIRTY_MAIN  (1u << 1)
-#define DIRTY_BAR   (1u << 2)
-#define DIRTY_VIS   (1u << 3)       /* only the visualiser (the bar has it) */
-#define DIRTY_ALL   (DIRTY_SIDE | DIRTY_MAIN | DIRTY_BAR)
-
-#define SEARCH_MAX  96
-#define MESSAGE_MAX 240
-#define VIS_BARS    20
-
-/* Covers, decoded and shrunk once, kept for the tiles and the bar. */
-#define COVER_SIZE  128
-#define COVER_SLOTS 40
-#define COVER_FILE_MAX (8u * 1024 * 1024)
-
-struct cover_slot {
-    uint32_t song_id;               /* 0: free                               */
-    bool     failed;                /* not a picture we can show             */
-    uint64_t used;                  /* for evicting the oldest               */
-    struct gfx_surface image;       /* COVER_SIZE square                     */
-};
 
 /* Menu actions. */
 enum action {
@@ -124,7 +130,26 @@ enum action {
     ACT_COUNT
 };
 
+/* -------------------------------------------------------------- state -- */
+
+#define SEARCH_MAX  96
+#define MESSAGE_MAX 240
+#define VIS_BARS    20
 #define MENU_ITEMS_MAX 12
+
+/* Covers, decoded and shrunk once, kept for the tiles and the bar. */
+#define COVER_SIZE  128
+#define COVER_SLOTS 96              /* a screenful of tiles and more     */
+#define COVER_LOADS_PER_VIEW 2      /* files read per frame, at most     */
+#define COVER_FILE_MAX (8u * 1024 * 1024)
+
+struct cover_slot {
+    uint32_t song_id;               /* 0: free                               */
+    bool     failed;                /* not a picture we can show             */
+    uint64_t used;                  /* for evicting the oldest               */
+    struct gfx_surface image;       /* COVER_SIZE square                     */
+};
+
 struct menu_item {
     const char *label;              /* NULL: a separator                    */
     const char *shortcut;
@@ -132,14 +157,17 @@ struct menu_item {
     bool enabled;
 };
 
+enum dialog_kind { DIALOG_NONE, DIALOG_PROPERTIES, DIALOG_FOLDERS };
+#define PROP_LINES   16
+#define SUGGEST_MAX  10
+
 struct app {
-    struct wm_window *window;
-    bool visible, focused, quit;
+    kui_app *kui;
     struct settings *prefs;
+    bool      scene;                    /* headless (scenes.c): no desktop  */
+    bool      in_front;                 /* the person sees it (MSG_SHOWN)   */
 
     struct library    lib;
-    uint64_t          scan_ui_ms;    /* scanning: next status redraw (10 Hz) */
-
     struct play_queue queue;
     struct player     player;
     bool              have_player;      /* player_init worked               */
@@ -161,31 +189,31 @@ struct app {
     uint32_t  rows_queue_version;
     bool      rows_stale;               /* the view, search or sort changed */
     uint64_t  rows_made_ms;
+    uint32_t  list_generation;          /* a new list: back to its top      */
     enum sort_column sort;
     bool      descending;
+    enum sort_column saved_sort;        /* while a group is open            */
+    bool      saved_descending;
     char      search[SEARCH_MAX];
     size_t    search_length;
-    bool      search_focused;
+    uint64_t  header_ms;                /* the rows' total length, made once */
+    size_t    library_songs;            /* the sidebar's totals, counted     */
+    uint64_t  library_ms;               /* again when lib.version changes    */
+    uint32_t  counted_version;
+    bool      counted;
 
     long      selected;                 /* row (or tile), -1 = none         */
-    long      hover;                    /* row or tile under the pointer    */
-    int64_t   scroll;                   /* pixels                           */
-    struct look_scrollbar sb;
-    enum hit  hot;                      /* the button under the pointer     */
-    int       hot_index;
-    enum hit  pressed;                  /* a button held down               */
-    int32_t   scroll_grab;              /* dragging the thumb: where on it  */
-    uint64_t  last_click_ms;
-    long      last_click_row;
+    int32_t   main_w;                   /* the main area, points (MSG_WIDTH) */
+    int32_t   window_w, window_h;       /* the window, points (for settings) */
     /* Dragging a queue row to reorder it. */
     long      drag_row;                 /* -1: none                         */
-    int32_t   drag_start_y;
     bool      dragging;
     long      drop_row;
-    /* The seek bar and the volume, while dragged. */
+    int32_t   drag_y;                   /* where it was pressed (pixels)    */
+    /* The seek bar while it is moved: the place shown, sought when let go. */
     bool      seek_dragging;
     uint32_t  seek_permille;
-    bool      volume_dragging;
+    int       seek_timer;
 
     /* Sound. */
     bool      no_device;
@@ -195,55 +223,90 @@ struct app {
     long      decode_index;             /* queue position the engine decodes */
     uint32_t  resume_ms;                /* stopped: Play starts here        */
     bool      ended;                    /* played to the end                */
-    uint64_t  shown_position;           /* last drawn, in seconds           */
+    uint64_t  shown_position;           /* the second shown in the bar      */
+
+    /* Timers running (their ids; 0: none). */
+    int       tick_timer;
+    uint32_t  tick_ms;                  /* the tick's period                */
+    int       house_timer, message_timer, focus_timer, cover_timer;
+    kui_id    focus_id;                 /* what MSG_FOCUS focuses (0: list)  */
 
     /* Covers. */
     struct cover_slot covers[COVER_SLOTS];
     uint64_t  cover_clock;
-    unsigned  cover_loads;              /* this frame (a budget)            */
-    bool      covers_pending;
+    uint64_t  view_stamp;               /* the views described so far        */
+    int       cover_loads;              /* covers read in this view          */
+    bool      covers_pending;           /* some waited for the next view     */
 
     /* The visualiser. */
     bool      visualiser;
     uint8_t   vis_level[VIS_BARS];      /* 0..255                           */
-    uint64_t  vis_next_ms;
 
-    /* Messages (a strip above the list). */
+    /* Messages (an info bar above the list). */
     char      message[MESSAGE_MAX];
     bool      message_error;
-    uint64_t  message_until;
 
     /* Notifications on a new song. */
     bool      notify;
     uint64_t  notified_ms;
 
+    /* The title and the tray icon, as last asked for. */
+    char      title_shown[KUI_TITLE_MAX];
+    char      tray_shown[KUI_TRAY_TIP_MAX];
+
     /* Programs we started (Files): reaped so they don't linger. */
     int64_t   children[8];
     size_t    child_count;
 
+    /* The right-click menu. */
+    bool      menu_open;
+    bool      menu_tile;                /* for a tile (group), not a song   */
+    long      menu_target;
+    int32_t   menu_x, menu_y;
+    uint32_t  menu_generation;          /* a new menu: kui forgets the old  */
+    int       menu_count;
+    struct menu_item menu[MENU_ITEMS_MAX];
+
+    /* The dialog open (dialogs.c). */
+    enum dialog_kind dialog;
+    uint32_t  dialog_generation;        /* a new dialog: kui forgets the old */
+    char      prop_title[TAG_TEXT_MAX];
+    char      prop_label[PROP_LINES][24];
+    char      prop_value[PROP_LINES][MUSIC_PATH_MAX];
+    int       prop_lines;
+    uint32_t  prop_song_id;
+    char      field[MUSIC_PATH_MAX];    /* Library folders: the path typed  */
+    char      suggest[SUGGEST_MAX][MUSIC_PATH_MAX];
+    int       suggest_count;
+    char      problem[160];
+
     /* Settings remembered. */
     char      last_folder[MUSIC_PATH_MAX];
     char      home[MUSIC_PATH_MAX];
-
-    unsigned  dirty;
-    uint64_t  draw_us;
-
-    /* A reference scene (scenes.c): drawn headless into scene_surface,
-     * from a made-up library, with no desktop asked anything. */
-    bool      scene;
-    struct gfx_surface *scene_surface;
+    int32_t   width, height;            /* the window's, points             */
 };
 
 extern struct app app;
 
-/* main.c */
-void app_invalidate(unsigned what);
-void app_message(bool error, const char *format, ...) __attribute__((format(printf, 2, 3)));
-void app_set_view(enum view v);
-void app_refresh_rows(bool force);
+/* commands.c */
+uint64_t now_ms(void);
+bool  app_standalone(void);
+void  app_message(bool error, const char *format, ...) __attribute__((format(printf, 2, 3)));
+void  app_message_clear(void);
+void  app_set_view(enum view v);
+void  app_refresh_rows(bool force);
+void  app_count_library(void);
+bool  showing_tiles(void);
+long  item_count(void);
 const struct song *row_song(long row);
 long  row_song_index(long row);
+const struct song *song_by_id(uint32_t id);
 const struct song *current_song(void);
+uint64_t current_length_ms(void);
+uint64_t current_position_ms(void);
+bool  row_is_current(long row);
+bool  play_queue_index(long j, uint64_t start_ms, bool skip);
+extern const struct player_next music_next_track;
 void  cmd_play_row(long row);
 void  cmd_play_pause(void);
 void  cmd_next(void);
@@ -260,20 +323,83 @@ void  cmd_back(void);
 void  cmd_play_all(bool shuffle);
 void  cmd_clear_queue(void);
 void  cmd_queue_move(long from, long to);
+void  cmd_queue_remove_row(long row);
+void  cmd_search(const char *text, size_t length);
+void  cmd_show_current(void);
 void  do_action(enum action a, long row);
+void  check_audio(void);
+void  engine_pump(void);
+void  scan_step(uint32_t budget_ms);
+void  reap_children(void);
 void  library_folders_changed(void);
 int   add_library_folder(const char *path);
 void  playback_message_for(const struct song *s, int err, char *out, size_t size);
 bool  song_can_play(const struct song *s, char *why, size_t size);
-uint64_t now_ms(void);
-/* The surface drawn into: the window's, or a scene's (NULL: none). */
-struct gfx_surface *app_surface(void);
-/* No desktop (a scene says there is one, so its pictures don't depend on
- * where the self-test runs). */
-bool  app_standalone(void);
+void  update_title(void);
+void  update_tray(void);
+void  menu_open_for_row(long row, int32_t x, int32_t y);
+void  menu_open_for_tile(long tile, int32_t x, int32_t y);
+void  menu_close(void);
 
-/* scenes.c: the window drawn headless in a fixed state, for the
- * reference pictures (selftest.c hashes them; TK7). */
+/* ui.c */
+void  music_view(kui_ui *ui, const void *state, void *user);
+kui_id ui_list_id(void);
+kui_id ui_search_id(void);
+kui_id ui_bar_id(const char *key);    /* "play", "seek", "volume", "mute"... */
+int   ui_setup(kui_ui *ui);         /* the app's templates                */
+
+/* art.c */
+enum icon { ICON_PLAY, ICON_PAUSE, ICON_PREV, ICON_NEXT, ICON_SPEAKER, ICON_NOTE, ICON_FOLDER,
+            ICON_PERSON, ICON_DISC, ICON_LIST, ICON_COUNT };
+void  icon_draw(struct gfx_surface *s, enum icon which, int32_t x, int32_t y, int32_t size,
+                uint32_t color);
+int   icon_surface(enum icon which, int32_t size, struct gfx_surface *out);
+void  icons_free(void);
+void  draw_shuffle(struct gfx_surface *s, struct gfx_rect r, uint32_t color, uint32_t scale);
+/* Pictures for kui's image elements (white shapes kui colours), made at
+ * the window's scale and kept; their version for .image_version. */
+const struct gfx_surface *nav_icon(enum view v);
+const struct gfx_surface *folder_icon(void);
+const struct gfx_surface *button_icon(bool shuffle);
+const struct gfx_surface *big_note_icon(void);
+uint64_t icons_version(void);
+void  covers_free(void);
+const struct gfx_surface *cover_for(const struct song *s);
+bool  visualiser_update(void);      /* true: the levels changed */
+
+/* What a picture painter shows, copied in the view (art.c's painters run
+ * when kui paints, later). */
+enum { ART_COVER, ART_ARTIST, ART_FOLDER };
+struct art_ref {
+    uint32_t song_id;               /* 0: none                               */
+    const struct gfx_surface *cover;    /* NULL: the initials                 */
+    uint32_t cover_id;
+    uint8_t  kind;                  /* ART_...                               */
+    int32_t  radius;                /* points                                */
+    char     name[TAG_TEXT_MAX * 2];    /* the initials and their colour     */
+    char     text[TAG_TEXT_MAX * 2];
+    char     sub[TAG_TEXT_MAX * 2 + 8];
+};
+struct mark_ref {
+    uint8_t  height[3];
+    uint32_t color;
+};
+enum bar_painter { BP_SHUFFLE, BP_PREV, BP_PLAY, BP_NEXT, BP_REPEAT, BP_MUTE, BP_VIS, BP_LOGO,
+                   BAR_PAINTERS };
+const struct kui_painter *bar_painter(enum bar_painter which);
+void  art_painter(struct kui_painter *p, struct art_ref *ref);
+void  now_painter(struct kui_painter *p, struct art_ref *ref);
+void  mark_painter(struct kui_painter *p, struct mark_ref *m, bool playing, uint32_t color);
+
+/* dialogs.c */
+void  dialog_properties(long row);
+void  dialog_folders(void);
+void  dialog_close(void);
+void  dialog_refresh(void);
+bool  dialog_update(const struct kui_msg *m);
+void  dialog_view(kui_ui *ui, struct art_ref *ref, struct kui_painter *painter);
+
+/* scenes.c */
 enum music_scene {
     MUSIC_SCENE_SONGS, MUSIC_SCENE_ALBUMS, MUSIC_SCENE_QUEUE_MENU,
     MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS, MUSIC_SCENE_COUNT
@@ -282,34 +408,26 @@ enum music_scene {
 #define MUSIC_SCENE_H 680
 /* 0 and *out (its pixels the caller's to free), or a negative error. */
 int   music_scene(int which, struct gfx_surface *out);
+/* The headless app the scenes and the window self-test use: made up from
+ * the scene's library and queue (scene_open), stepped as kui_run would
+ * (scene_step: time, messages, a frame; painted when s is given), given
+ * input (scene_event: a kui_event of `kind` at the clock), and closed. */
+int   scene_open(kui_app **out);
+void  scene_step(kui_app *a, uint64_t *clock, struct gfx_surface *s);
+uint32_t scene_event(kui_app *a, uint32_t kind, uint32_t key, uint32_t mods, int32_t x,
+                     int32_t y, uint64_t *clock);
+bool  scene_center(kui_app *a, kui_id id, int32_t *x, int32_t *y);
+long  scene_row_titled(const char *title);
+void  scene_changed(kui_app *a);
+void  scene_close(kui_app *a);
 
-/* view.c */
-void layout_compute(const struct gfx_surface *s, struct layout *l);
-void view_draw(struct gfx_surface *s, const struct layout *l, unsigned dirty);
-void view_pointer(const struct input_event *e);
-void view_scroll_to_row(long row);
-void view_update_visualiser(void);
-long view_page_rows(void);
-void covers_free(void);
-const struct gfx_surface *cover_for(const struct song *s);
-void draw_cover_or_initials(struct gfx_surface *s, struct gfx_rect r, const struct song *song,
-                            const char *name, int32_t radius);
-
-/* dialogs.c */
-bool menu_is_open(void);
-void menu_open_for_row(long row, int32_t x, int32_t y);
-void menu_open_for_tile(long tile, int32_t x, int32_t y);
-void menu_close(void);
-void menu_draw(struct gfx_surface *s);
-bool menu_pointer(const struct input_event *e);
-bool menu_key(const struct input_event *e);
-bool dialog_is_open(void);
-void dialog_properties(long row);
-void dialog_folders(void);
-void dialog_close(void);
-void dialog_draw(struct gfx_surface *s, const struct layout *l);
-void dialog_pointer(const struct input_event *e);
-void dialog_key(const struct input_event *e);
-void dialog_refresh(void);
+/* main.c */
+struct kui_app_def music_app_def(void);
+void  arm_timers(void);
+void  focus_list_soon(void);
+void  focus_soon(kui_id id);      /* 0: the list */
+void  music_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
+void  app_reset(void);
+void  app_free(void);
 
 #endif

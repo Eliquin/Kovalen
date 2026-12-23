@@ -107,43 +107,23 @@ static const struct test_file *test_file(const char *name)
 /* The scrolling controls must remain inside the client area at every size. */
 static bool test_layout(void)
 {
-    enum view old_view = app.view;
-    long old_group = app.group_open;
-    struct gfx_surface surface = { 0 };
-    struct layout layout;
-    static const int32_t sizes[][2] = {
-        { 640, 480 }, { 1040, 680 }, { 1920, 1080 },
-    };
-    bool ok = true;
-#define LAYOUT_CHECK(condition)                                                   \
-    do {                                                                          \
-        checks++;                                                                 \
-        if (!(condition)) {                                                       \
-            printf("music selftest: FAILED at selftest.c:%d: %s\n", __LINE__,    \
-                   #condition);                                                   \
-            ok = false;                                                           \
-        }                                                                         \
-    } while (0)
-
-    app.group_open = -1;
-    for (int v = 0; v < VIEW_COUNT; v++) {
-        app.view = (enum view)v;
-        for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
-            surface.width = sizes[i][0];
-            surface.height = sizes[i][1];
-            layout_compute(&surface, &layout);
-            LAYOUT_CHECK(layout.scrollbar.w == LOOK_SCROLLBAR_SIZE);
-            LAYOUT_CHECK(layout.scrollbar.x + layout.scrollbar.w <=
-                         surface.width - MUSIC_SCROLLBAR_EDGE_GAP);
-            LAYOUT_CHECK(layout.list.x + layout.list.w + MUSIC_SCROLLBAR_LIST_GAP <=
-                         layout.scrollbar.x);
-        }
+    /* The song table's columns (ui.c), as before kui: the fixed ones, the
+     * text ones sharing the rest, Format, Year and Album left out in turn
+     * as the list narrows, and nothing wider than the list. */
+    for (int32_t lw = 300; lw <= 2400; lw += 7) {
+        struct columns c;
+        columns_for(lw, &c);
+        CHECK(c.w[COL_NUMBER] == 44 && c.w[COL_TIME] == 60);
+        CHECK((c.w[COL_ALBUM] > 0) == (lw >= 470));
+        CHECK((c.w[COL_YEAR] > 0) == (lw >= 600));
+        CHECK((c.w[COL_FORMAT] > 0) == (lw >= 680));
+        CHECK(c.w[COL_TITLE] >= c.w[COL_ARTIST] && c.w[COL_ARTIST] > 0);
+        for (int i = 0; i < COL_COUNT; i++)
+            CHECK(c.x[i + 1] == c.x[i] + c.w[i] && c.w[i] >= 0);
+        if (lw >= 420)
+            CHECK(c.x[COL_COUNT] <= lw && c.x[COL_COUNT] >= lw - 2);
     }
-
-    app.view = old_view;
-    app.group_open = old_group;
-#undef LAYOUT_CHECK
-    return ok;
+    return true;
 }
 
 /* Decode a whole track into new memory; returns frames (or < 0). */
@@ -1725,11 +1705,11 @@ static bool test_speed(void)
 static bool test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[MUSIC_SCENE_COUNT] = {
-        [MUSIC_SCENE_SONGS]      = { "songs", 0x16d11e9a21a9102dull },
-        [MUSIC_SCENE_ALBUMS]     = { "albums", 0xac78dfffbc10eb2eull },
-        [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0xae977f22964aa9e9ull },
-        [MUSIC_SCENE_PROPERTIES] = { "properties", 0xcec0484ea915947eull },
-        [MUSIC_SCENE_FOLDERS]    = { "folders", 0x3c907669de642c5dull },
+        [MUSIC_SCENE_SONGS]      = { "songs", 0x86d7d09482a95e9full },
+        [MUSIC_SCENE_ALBUMS]     = { "albums", 0xbff521508e26c690ull },
+        [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0x4fcc1bb8d3c57322ull },
+        [MUSIC_SCENE_PROPERTIES] = { "properties", 0x455d432556cf25a5ull },
+        [MUSIC_SCENE_FOLDERS]    = { "folders", 0x92ea52373e005325ull },
     };
     bool ok = true;
     for (int i = 0; i < MUSIC_SCENE_COUNT; i++) {
@@ -1749,6 +1729,290 @@ static bool test_pictures(void)
     return ok;
 }
 
+/* ------------------------------------------------------------ window -- */
+
+/* An element's id from its keys below the window's root. */
+static kui_id path_id(const char *const *keys, size_t count)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    for (size_t i = 0; i < count; i++)
+        id = kui_child_id(id, kui_key(keys[i]));
+    return id;
+}
+#define PATH(...) path_id((const char *const[]){ __VA_ARGS__ },                      \
+                          sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *))
+
+static kui_id column_id(enum column c)
+{
+    kui_id head = PATH("music", "body", "top", "main", "head");
+    return kui_child_id(head, kui_key_n("col", (uint64_t)c));
+}
+
+static kui_id dialog_part(const char *const *keys, size_t count)
+{
+    kui_id id = kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                             kui_key_n("dialog", app.dialog_generation));
+    for (size_t i = 0; i < count; i++)
+        id = kui_child_id(id, kui_key(keys[i]));
+    return id;
+}
+#define DIALOG(...) dialog_part((const char *const[]){ __VA_ARGS__ },                \
+                                sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *))
+
+static uint32_t id_of_title(const char *title)
+{
+    for (size_t i = 0; i < app.lib.count; i++)
+        if (strcmp(song_title(&app.lib.songs[i]), title) == 0)
+            return app.lib.songs[i].id;
+    return 0;
+}
+
+static kui_app *win_app;
+static uint64_t win_clock;
+static struct fake_card *win_card;
+
+static void win_key(uint32_t key, uint32_t mods)
+{
+    scene_event(win_app, KUI_EV_KEY_DOWN, key, mods, 0, 0, &win_clock);
+    scene_step(win_app, &win_clock, NULL);
+}
+
+static void win_text(const char *t)
+{
+    win_clock += 20;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = t,
+                           .text_len = strlen(t), .time_ms = win_clock };
+    kui_app_event(win_app, &e);
+    scene_step(win_app, &win_clock, NULL);
+}
+
+static int win_act(kui_id id, enum kui_action action)
+{
+    int r = kui_act(kui_app_ui(win_app), id, action, KUI_SOURCE_PERSON, 0);
+    scene_step(win_app, &win_clock, NULL);
+    return r;
+}
+
+static void win_focus_list(void)
+{
+    win_act(ui_list_id(), KUI_ACT_FOCUS);
+}
+
+/* Time passes while the pretend card plays: the tick feeds the engine. */
+static void win_play(uint32_t ms)
+{
+    for (uint32_t t = 0; t < ms; t += 40) {
+        win_clock += 40;
+        scene_step(win_app, &win_clock, NULL);
+        fake_run(win_card, 40 * 48);
+    }
+}
+
+/* The window as a person uses it, without a screen: the views and their
+ * keys, sorting, search, choosing, playing through a pretend sound card
+ * (Space, next, previous, seek, the tray), the volume keys, a queue row
+ * dragged, the right-click menu, Properties, Library folders refusing a
+ * path that isn't there, and the window's X. */
+static bool test_window(void)
+{
+    remove_tree(TEST_DIR, 0);
+    CHECK(dir_create(TEST_DIR) == 0);
+    CHECK(write_track(TEST_DIR "/One.wav", 48000, 48000 * 8, 21) == 0);
+    CHECK(write_track(TEST_DIR "/Two.wav", 48000, 48000 * 8, 22) == 0);
+    win_card = calloc(1, sizeof *win_card);
+    CHECK(win_card != NULL);
+    win_card->capture_max = 0;
+    win_clock = 1000;
+    win_app = NULL;
+    CHECK(scene_open(&win_app) == 0);
+    scene_step(win_app, &win_clock, NULL);
+
+    /* the views: Ctrl+2 Albums (4 tiles), Home and Enter open the first */
+    win_focus_list();
+    win_key('2', KUI_MOD_CTRL);
+    CHECK(app.view == VIEW_ALBUMS && app.tile_count == 4);
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    CHECK(app.selected == 0);
+    win_key(KUI_KEY_ENTER, 0);
+    CHECK(app.group_open >= 0 && app.row_count == 3 &&
+          strcmp(app.group_name, "Glass Orchard") == 0);
+    win_key(KUI_KEY_BACKSPACE, 0);
+    CHECK(app.group_open < 0 && app.tile_count == 4);
+    win_key('1', KUI_MOD_CTRL);
+    CHECK(app.view == VIEW_SONGS && app.row_count == 12);
+
+    /* sorting: Title again is the other way */
+    CHECK(app.sort == SORT_TITLE && !app.descending);
+    CHECK(win_act(column_id(COL_TITLE), KUI_ACT_PRESS) == 0);
+    CHECK(app.sort == SORT_TITLE && app.descending);
+    CHECK(strcmp(song_title(row_song(0)), "Velvet Static") == 0);
+    CHECK(win_act(column_id(COL_ARTIST), KUI_ACT_PRESS) == 0);
+    CHECK(app.sort == SORT_ARTIST && !app.descending);
+    CHECK(win_act(column_id(COL_TITLE), KUI_ACT_PRESS) == 0);
+    CHECK(app.sort == SORT_TITLE && !app.descending);
+
+    /* search, by the box (as an agent types it) and Esc from the list */
+    CHECK(kui_act_text(kui_app_ui(win_app), ui_search_id(), "orchard", 7, KUI_SOURCE_AGENT,
+                       7) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.search_length == 7 && app.row_count == 3);
+    win_focus_list();
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(app.search_length == 0 && app.row_count == 12);
+    win_key('f', KUI_MOD_CTRL);
+    CHECK(kui_focused(kui_app_ui(win_app)) == ui_search_id());
+
+    /* choosing with the keys: the arrows are the player's (kui 1.1
+     * KUI_ARROWS_OUT), Shift+arrows and the page keys choose */
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    CHECK(app.selected == 0);
+    win_key(KUI_KEY_DOWN, KUI_MOD_SHIFT);
+    CHECK(app.selected == 1);
+    win_key(KUI_KEY_END, 0);
+    CHECK(app.selected == 11);
+    win_key(KUI_KEY_UP, KUI_MOD_SHIFT);
+    CHECK(app.selected == 10);
+    uint32_t volume = app.volume;
+    win_key(KUI_KEY_UP, 0);
+    CHECK(app.volume == volume + 5 && app.selected == 10);
+    win_key(KUI_KEY_DOWN, 0);
+    CHECK(app.volume == volume);
+    win_text("m");
+    CHECK(app.muted);
+    win_text("m");
+    CHECK(!app.muted);
+    bool shuffle = app.queue.shuffle;
+    win_text("s");
+    CHECK(app.queue.shuffle != shuffle);
+    win_text("s");
+    CHECK(app.queue.shuffle == shuffle);
+    win_text("r");
+    CHECK(app.queue.repeat == REPEAT_ALL);
+    win_text("r");
+    CHECK(app.queue.repeat == REPEAT_ONE);
+    win_text("r");
+    CHECK(app.queue.repeat == REPEAT_OFF);
+
+    /* playing: two real files through the pretend card */
+    struct audio_out out = { win_card, fake_info, fake_play, fake_fade };
+    player_free(&app.player);
+    CHECK(player_init(&app.player, &out, &music_next_track) == 0);
+    app.have_player = true;
+    long one = library_add_file(&app.lib, TEST_DIR "/One.wav", true);
+    long two = library_add_file(&app.lib, TEST_DIR "/Two.wav", true);
+    CHECK(one >= 0 && two >= 0);
+    uint32_t ids[2] = { app.lib.songs[one].id, app.lib.songs[two].id };
+    CHECK(queue_set(&app.queue, ids, 2, 0) == 0);
+    app.resume_ms = 0;
+    app.decode_index = 0;
+    win_key(KUI_KEY_SPACE, 0);
+    CHECK(app.player.state == PLAYER_PLAYING && app.queue.current == 0);
+    CHECK(strstr(kui_app_title(win_app), "One") != NULL);
+    CHECK(app.tick_timer > 0 && app.tick_ms == 40);
+    win_play(1000);
+    uint64_t at = player_position_ms(&app.player);
+    CHECK(at >= 600 && at <= 1400);
+    CHECK(win_card->starved == 0);
+    win_key(KUI_KEY_RIGHT, 0);                  /* 5 s on */
+    at = player_position_ms(&app.player);
+    CHECK(at >= 5600 && at <= 6600);
+    win_key(KUI_KEY_RIGHT, KUI_MOD_CTRL);       /* the next song */
+    win_play(200);
+    CHECK(app.queue.current == 1 && strstr(kui_app_title(win_app), "Two") != NULL);
+    win_key(KUI_KEY_LEFT, KUI_MOD_CTRL);        /* under 3 s in: the one before */
+    win_play(200);
+    CHECK(app.queue.current == 0);
+    win_key(KUI_KEY_SPACE, 0);
+    win_play(300);
+    CHECK(app.player.state == PLAYER_PAUSED && app.tick_ms == 250);
+    /* the tray's left click plays again */
+    struct kui_msg tray = { .size = sizeof tray, .msg = MSG_TRAY, .what = KUI_WHAT_TRAY,
+                            .source = KUI_SOURCE_PERSON, .x = 1 };
+    CHECK(kui_app_deliver(win_app, &tray));
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.player.state == PLAYER_PLAYING);
+    CHECK(kui_app_tray(win_app, 0) == MSG_TRAY);
+    /* the bar's Play, as an agent presses it */
+    CHECK(win_act(ui_bar_id("play"), KUI_ACT_PRESS) == 0);
+    CHECK(app.player.state == PLAYER_PAUSED);
+
+    /* the queue: a row dragged two rows down with the pointer */
+    uint32_t ids3[3] = { app.lib.songs[one].id, app.lib.songs[two].id,
+                         id_of_title("Velvet Static") };
+    CHECK(queue_set(&app.queue, ids3, 3, 0) == 0);
+    win_key('5', KUI_MOD_CTRL);
+    CHECK(app.view == VIEW_QUEUE && app.row_count == 3);
+    struct gfx_rect list;
+    CHECK(kui_rect_of(kui_app_ui(win_app), ui_list_id(), &list));
+    int32_t x = list.x + list.w / 2, y0 = list.y + ROW_H / 2;
+    scene_event(win_app, KUI_EV_POINTER_DOWN, 0, 0, x, y0, &win_clock);
+    scene_step(win_app, &win_clock, NULL);
+    scene_event(win_app, KUI_EV_POINTER_MOVE, 0, 0, x, y0 + ROW_H, &win_clock);
+    scene_event(win_app, KUI_EV_POINTER_MOVE, 0, 0, x, y0 + 2 * ROW_H, &win_clock);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.dragging && app.drop_row == 2);
+    scene_event(win_app, KUI_EV_POINTER_UP, 0, 0, x, y0 + 2 * ROW_H, &win_clock);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(app.queue.items[2] == ids3[0] && app.queue.items[0] == ids3[1]);
+    CHECK(!app.dragging);
+    /* Delete removes the chosen row; Alt+Up moves one */
+    win_focus_list();
+    win_key(KUI_KEY_END, 0);
+    win_key(KUI_KEY_UP, KUI_MOD_ALT);
+    CHECK(app.queue.items[1] == ids3[0]);
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_DELETE, 0);
+    CHECK(app.queue.count == 2);
+
+    /* the right-click menu, by the Menu key; Properties from it; Esc */
+    win_key('1', KUI_MOD_CTRL);
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_MENU, 0);
+    CHECK(app.menu_open && app.menu_target == 0);
+    int props = -1;
+    for (int i = 0; i < app.menu_count; i++)
+        if (app.menu[i].label != NULL && app.menu[i].action == ACT_PROPERTIES)
+            props = i;
+    CHECK(props >= 0);
+    kui_id menu = kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                               kui_key_n("menu", app.menu_generation));
+    CHECK(win_act(kui_child_id(menu, kui_key_n("item", (uint64_t)props)), KUI_ACT_PRESS) == 0);
+    CHECK(!app.menu_open && app.dialog == DIALOG_PROPERTIES && app.prop_lines > 5);
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(app.dialog == DIALOG_NONE);
+    win_key(KUI_KEY_ENTER, KUI_MOD_ALT);
+    CHECK(app.dialog == DIALOG_PROPERTIES);
+    CHECK(win_act(DIALOG("buttons", "close"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NONE);
+
+    /* Library folders: a path that isn't there is refused, saying why */
+    CHECK(win_act(PATH("music", "body", "top", "side", "manage", "folders-button"),
+                  KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_FOLDERS);
+    size_t folders = app.lib.folder_count;
+    CHECK(kui_act_text(kui_app_ui(win_app), DIALOG("content", "add", "path"), "/no/such/music",
+                       14, KUI_SOURCE_PERSON, 0) == 0);
+    scene_step(win_app, &win_clock, NULL);
+    CHECK(win_act(DIALOG("content", "add", "add-button"), KUI_ACT_PRESS) == 0);
+    CHECK(app.lib.folder_count == folders && app.problem[0] != '\0');
+    CHECK(win_act(DIALOG("buttons", "done"), KUI_ACT_PRESS) == 0);
+    CHECK(app.dialog == DIALOG_NONE);
+
+    /* the window's X */
+    kui_app_close(win_app);
+    scene_step(win_app, &win_clock, NULL);
+    int code = -1;
+    CHECK(kui_app_done(win_app, &code) && code == 0);
+    scene_close(win_app);
+    win_app = NULL;
+    free(win_card);
+    remove_tree(TEST_DIR, 0);
+    return true;
+}
+
 /* --------------------------------------------------------------- main -- */
 
 int music_selftest(int argc, char **argv)
@@ -1759,7 +2023,7 @@ int music_selftest(int argc, char **argv)
         { "formats", test_formats }, { "wav", test_wav }, { "flac", test_flac },
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
-        { "fuzz", test_fuzz }, { "speed", test_speed }, { "pictures", test_pictures },
+        { "fuzz", test_fuzz }, { "speed", test_speed }, { "pictures", test_pictures }, { "window", test_window },
     };
     int failed = 0;
     uint64_t start = uptime_ms();
