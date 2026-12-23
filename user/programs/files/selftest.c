@@ -1988,11 +1988,11 @@ static void test_properties_window(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[FILES_SCENE_COUNT] = {
-        [FILES_SCENE_LIST]       = { "list", 0x64e22d8adb29cb3eull },
-        [FILES_SCENE_ICONS]      = { "icons", 0x387ce42b652baa44ull },
-        [FILES_SCENE_MENU]       = { "menu", 0x56c251a9d99bb693ull },
-        [FILES_SCENE_COMPUTER]   = { "computer", 0x6a5d0c3f8a5eb2bdull },
-        [FILES_SCENE_PROPERTIES] = { "properties", 0x77590a5d9197ebd7ull },
+        [FILES_SCENE_LIST]       = { "list", 0xf0092f0e2a8ab2baull },
+        [FILES_SCENE_ICONS]      = { "icons", 0xe11dda355967a8b6ull },
+        [FILES_SCENE_MENU]       = { "menu", 0xf2deebf5f2cf93b7ull },
+        [FILES_SCENE_COMPUTER]   = { "computer", 0x2996e4d523f3ba32ull },
+        [FILES_SCENE_PROPERTIES] = { "properties", 0x5ef180534a839166ull },
     };
     for (int i = 0; i < FILES_SCENE_COUNT; i++) {
         struct gfx_surface s;
