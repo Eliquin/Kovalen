@@ -1,8 +1,15 @@
 /*
- * app.h - the Terminal WINDOW's state, shared by the parts that draw it
- * and handle its input: main.c (the event loop, keys, mouse, commands),
- * chrome.c (the tab strip, the find bar, the scroll bar), menu.c (the
- * right-click menu) and dialog.c (Preferences).
+ * app.h - the Terminal WINDOW's state, shared by main.c (the update: keys,
+ * the pointer, shells, commands, timers) and ui.c (the view: what kui
+ * shows, and the painters of the text, the tabs and the scroll bar).
+ *
+ * The window is a Kovalen UI (kui) app (TK7; docs/TOOLKIT.md). Its text
+ * area is a custom element that takes the keyboard raw (KUI_RAW_KEYS: the
+ * kernel's key events go to the shell untouched, so a program gets every
+ * key), follows the pointer (KUI_TRACK) and hears its size
+ * (KUI_TELL_SIZE: the grid fits it). The tabs and the scroll bar are
+ * custom elements too, drawn as before; the find bar, the menu and
+ * Preferences are kui's own controls.
  *
  * The models underneath - grid, finder, tab list, schemes, preferences -
  * are in terminal.h and know nothing of the window.
@@ -15,24 +22,9 @@
 #include "gfx/font.h"
 #include "look/look.h"
 #include "wm/wm.h"
+#include "kui/kui.h"
 #include "settings.h"
 #include "terminal.h"
-
-/* What the pointer is over (or pressed on) outside the text. */
-enum hot {
-    HOT_NONE,
-    HOT_TEXT,
-    HOT_TAB,                        /* index: which tab                    */
-    HOT_TAB_CLOSE,                  /* index: which tab's X                */
-    HOT_NEW_TAB,                    /* the "+"                             */
-    HOT_STRIP,                      /* the strip's empty part              */
-    HOT_FIND_FIELD,
-    HOT_FIND_CASE,
-    HOT_FIND_UP,
-    HOT_FIND_DOWN,
-    HOT_FIND_CLOSE,
-    HOT_SCROLLBAR,
-};
 
 /* Things to do, from the menu, the keys or the find bar. */
 enum command {
@@ -41,96 +33,140 @@ enum command {
     CMD_FONT_BIGGER, CMD_FONT_SMALLER, CMD_FONT_RESET, CMD_PREFERENCES,
 };
 
+/* The messages of the view (ui.c) and the timers to the update (main.c). */
+enum {
+    MSG_TEXT = 1,                   /* the text area: raw keys, the pointer,
+                                       its size, its menu                   */
+    MSG_TAB,                        /* a tab (.value its index)             */
+    MSG_NEW_TAB,                    /* the "+"                              */
+    MSG_STRIP,                      /* the strip's empty part (a double-
+                                       click opens a tab)                   */
+    MSG_SCROLL,                     /* the scroll bar                       */
+    MSG_FIND_TEXT,                  /* the find field: edited, Enter        */
+    MSG_FIND_CASE,
+    MSG_FIND_UP,
+    MSG_FIND_DOWN,
+    MSG_FIND_CLOSE,
+    MSG_MENU,                       /* the menu closed (Esc, outside)       */
+    MSG_COMMAND,                    /* a menu item: .value enum command     */
+    MSG_PREFS,                      /* Preferences closed                   */
+    MSG_PREF_BLINK,                 /* the switches: .value what it becomes */
+    MSG_PREF_FLASH,
+    MSG_PREF_SOUND,
+    MSG_PREF_COPY_SELECT,
+    MSG_SHELL,                      /* a shell is readable (kui_watch)      */
+    MSG_KEYS,                       /* keys no element used (the find bar's) */
+    MSG_SHOWN,                      /* the window is in front, or not       */
+    MSG_BLINK,                      /* timers                               */
+    MSG_FLASH_END,
+    MSG_NOTICE_END,
+    MSG_AUTOSCROLL,
+    MSG_RESEARCH,
+    MSG_REAP,
+    MSG_CLOSE,                      /* the window's X                       */
+};
+/* Preferences' choices: the message is the base + the choice's index (a
+ * segment's or a custom element's press carries no value of its own). */
+enum {
+    MSG_SCHEME_0 = 100,             /* + the scheme's index                 */
+    MSG_FONT_0 = 110,               /* + 0 small, 1 large                   */
+    MSG_CURSOR_0 = 120,             /* + enum cursor_shape                  */
+    MSG_SCROLLBACK_0 = 130,         /* + prefs_scrollback_choices' index    */
+    MSG_CLICK_0 = 140,              /* + enum right_click                   */
+    MSG_CHOICES_END = 150,
+};
+enum { FOCUS_TEXT, FOCUS_FIND };      /* app.want_focus                     */
+
 #define MAX_CHILDREN 8              /* Files windows started, not yet ended */
+#define TAB_POINTS_MAX 220          /* a tab's width, points                */
+#define TAB_POINTS_MIN 56
+#define NEW_TAB_POINTS 30           /* the "+"                              */
+#define CLOSE_POINTS   20           /* a tab's x                            */
+#define BANDS_MAX      16
 
 struct app {
-    struct wm_window *window;
-    struct gfx_surface *scene;      /* drawing headless (terminal_scene):
-                                       the window's pixels; NULL: a window */
+    kui_app *kui;                   /* NULL until the app runs              */
     struct view       view;
     struct tab_list   tabs;
     struct prefs      prefs;
     struct settings  *settings;
-    bool     focused, visible;
-    bool     dirty_all;             /* redraw everything                    */
-    bool     dirty_text;            /* the text may have changed            */
-    bool     quit;
+    bool     focused;               /* the window is the active one         */
+    bool     scene;                 /* drawing a reference picture          */
+    bool     quit;                  /* the last tab went                    */
+    int      want_focus;            /* FOCUS_... once it is laid out; -1    */
+
+    /* The text area, in pixels (KUI_WHAT_SIZE), and the window's scale. */
+    int32_t  area_w, area_h;
+    uint32_t scale;
+    /* The rows that changed since the text was last drawn (view_update),
+     * relative to the text area; ui.c keeps them until its painter ran. */
+    struct gfx_rect bands[BANDS_MAX];
+    uint32_t band_count;
+    uint64_t text_version;          /* the text painter's                    */
+    uint64_t painted;               /* text painter runs                     */
+    bool     bands_all;             /* ... all of it changed                 */
+    uint64_t bands_for;             /* `painted` when bands[] was started    */
 
     /* The pointer. */
-    int32_t  mouse_x, mouse_y;
-    uint32_t buttons;
-    enum hot hot, pressed;
-    int      hot_index, pressed_index;
-    struct look_scrollbar scrollbar;
+    struct look_scrollbar scrollbar; /* in the scroll bar element           */
     int32_t  thumb_grab;            /* pointer y - thumb y while dragging   */
+    bool     thumb_held;
+    int32_t  pointer_x, pointer_y;  /* in the text area, last seen           */
+    bool     text_held;             /* the left button is down on the text  */
+    int      tab_hot;               /* the tab under the pointer, -1        */
+    bool     tab_close_hot;         /* ... and on its x                      */
+    int      tab_pressed;           /* the tab whose x is held, -1           */
     uint64_t last_click_ms;
     struct grid_pos last_click_at;
     int      click_count;           /* 1, 2 (word), 3 (line)                */
     int      autoscroll;            /* dragging a selection past an edge    */
+    int      autoscroll_timer;
 
-    bool     find_focus;            /* typing goes to the find field        */
+    /* What is open. */
+    bool     menu_open;
+    int32_t  menu_x, menu_y;        /* pixels, in the window                */
+    uint64_t menu_generation;       /* a new key each time: opens fresh     */
+    bool     prefs_open;
+    uint64_t prefs_generation;
 
     /* Feedback. */
-    uint64_t flash_until;           /* the bell's flash, until then         */
-    char     notice[160];           /* a short message at the bottom        */
-    uint64_t notice_until;
-    uint64_t blink_at;              /* the cursor blinks next then          */
+    bool     flashing;              /* the bell's flash                     */
+    int      flash_timer;
+    char     notice[160];           /* a short message over the text        */
+    int      notice_timer;
+    int      blink_timer;
+    int      research_timer;
+    uint64_t last_search_ms;
     bool     has_audio;
     uint64_t last_beep;
 
     int64_t  children[MAX_CHILDREN];
     int      child_count;
+    int      reap_timer;
 };
 
 extern struct app app;
 
 /* main.c */
-/* The pixels the window is drawn into (the scene's, headless). */
-struct gfx_surface *app_surface(void);
 /* Draw scene `which` (SCENE_*) headless into a new surface *s (the caller
  * frees s->pixels): the reference pictures (selftest.c). 0, or -ENOMEM. */
 enum { SCENE_TABS, SCENE_FIND, SCENE_MENU, SCENE_PREFS, SCENE_COUNT };
 int terminal_scene(int which, struct gfx_surface *s);
-void app_command(enum command command);
-/* New preferences (from the dialog): applied at once, and saved. */
-void app_apply_prefs(const struct prefs *p);
-void app_notice(const char *text);
-/* Where the text area is now. */
-struct gfx_rect app_text_area(void);
+/* The window driven headless, as a person would (selftest.c): the number
+ * of checks that failed. */
+int terminal_window_selftest(void);
+/* The first line shown in tab t (its scrolling clamped). */
+uint64_t app_view_top(struct tab *t);
 
-/* chrome.c */
-struct gfx_rect chrome_tab_rect(int index);
-struct gfx_rect chrome_tab_close_rect(int index);
-struct gfx_rect chrome_new_tab_rect(void);
-struct gfx_rect chrome_find_bar(void);
-struct gfx_rect chrome_find_field(void);
-struct gfx_rect chrome_find_case(void);
-struct gfx_rect chrome_find_up(void);
-struct gfx_rect chrome_find_down(void);
-struct gfx_rect chrome_find_close(void);
-/* What is at (x, y) of the window; *index for tabs. */
-enum hot chrome_hit(int32_t x, int32_t y, int *index);
-/* Lay out the scroll bar for the active tab (app.scrollbar). */
-void chrome_update_scrollbar(void);
-void chrome_draw_tabs(struct gfx_surface *s);
-void chrome_draw_find(struct gfx_surface *s);
-void chrome_draw_scrollbar(struct gfx_surface *s);
-void chrome_draw_notice(struct gfx_surface *s);
-
-/* menu.c: the right-click menu, at (x, y) of the window. */
-void menu_open(int32_t x, int32_t y);
-bool menu_is_open(void);
-void menu_close(void);
-void menu_draw(struct gfx_surface *s);
-void menu_pointer(const struct input_event *e, int32_t x, int32_t y);
-void menu_key(const struct input_event *e);
-
-/* dialog.c: Preferences. */
-void dialog_open(void);
-bool dialog_is_open(void);
-void dialog_close(void);
-void dialog_draw(struct gfx_surface *s);
-void dialog_pointer(const struct input_event *e, int32_t x, int32_t y);
-void dialog_key(const struct input_event *e);
+/* ui.c */
+void terminal_view(kui_ui *ui, const void *state, void *user);
+/* The ids of the text area and the find field (focus, tests). */
+kui_id ui_text_id(void);
+kui_id ui_find_field_id(void);
+kui_id ui_tab_id(int index);
+/* Lay out the scroll bar for the active tab (app.scrollbar), h pixels. */
+void ui_update_scrollbar(int32_t h);
+/* Is (x, y) of a tab w x h pixels on its x? */
+bool ui_tab_close_at(int32_t x, int32_t y, int32_t w, int32_t h);
 
 #endif

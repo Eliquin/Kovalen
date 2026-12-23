@@ -1,10 +1,12 @@
 /*
- * main.c - the Terminal window. See terminal.h and app.h.
+ * main.c - the Terminal window: a Kovalen UI app (app.h; the view is
+ * ui.c). This file is its update - what keys, the pointer, the shells'
+ * output and the timers do - and its start. See terminal.h for the models.
  *
  *     terminal              a shell in your home folder
  *     terminal /disk/docs   ... starting in that folder
- *     terminal --selftest   check the models and the window's pictures
- *                           (selftest.c; --golden-out DIR saves them)
+ *     terminal --selftest   check the models and the window (selftest.c;
+ *                           --golden-out DIR saves its pictures)
  *     terminal --flood [N]  print N lines fast (bench.c; for measuring)
  *     terminal --bench      measure parsing and drawing (bench.c)
  *
@@ -22,21 +24,25 @@
  *   Ctrl+V, Ctrl+Shift+V, Shift+Insert   paste (Ctrl+V: not while a program
  *                                     reads keys raw - an editor gets it;
  *                                     the other two still paste)
- *
- * RAW MODE: the keys go to the kernel as key events either way, and the
- * terminal's console mode (proc/console_mode.h) decides what they become:
- * arrows and function keys as escape sequences, Enter as '\r' or '\n',
- * Ctrl+C as an interrupt or a byte. The window only needs the mode for
- * Ctrl+V (reads_raw).
  *   Ctrl+Shift+A                      select all
- *   Ctrl+Shift+F                      find (Enter: the match above,
- *                                     Shift+Enter: below; Esc closes)
+ *   Ctrl+Shift+F                      find (Enter: the match above, Up and
+ *                                     Down; Esc closes)
  *   Ctrl+= / Ctrl+- / Ctrl+0          bigger / smaller / default text
  *   Ctrl+,                            preferences
  *   Menu key, Shift+F10               the menu
  *   Shift+Page Up / Down              scroll back / forward by a page
  *   Shift+Home / End                  to the oldest line / back to the end
  *   Ctrl+Shift+Up / Down              scroll by a line
+ *
+ * RAW KEYS: the text area takes the keyboard raw (KUI_RAW_KEYS), so the
+ * kernel's key events reach the shell untouched and the terminal's
+ * console mode (proc/console_mode.h) decides what they become: arrows and
+ * function keys as escape sequences, Enter as '\r' or '\n', Ctrl+C as an
+ * interrupt or a byte. The window only needs the mode for Ctrl+V
+ * (reads_raw). The shortcuts above are checked first, by the key kui
+ * would make of the event (kui_key_of_event), the same way as when the
+ * find bar has the keys and kui hands over the keys it didn't use.
+ *
  * MOUSE
  *   wheel                             scroll back
  *   drag                              select (past the top or bottom: the
@@ -45,17 +51,17 @@
  *   Shift+click                       extend the selection to there
  *   right-click                       the menu (or, in Preferences: copy
  *                                     the selection, or paste)
- *   on a tab: click shows it, middle-click or its x closes it; "+" or a
- *   double-click on the strip opens one
+ *   on a tab: click shows it, middle-click or its x closes it, the wheel
+ *   goes through them; "+" or a double-click on the strip opens one
  *
  * `exit` (or closing the tab) ends that tab's shell, and its programs are
  * stopped; the window closes with its last tab.
  *
- * KEEPING UP WITH A FLOOD of output: shell output is taken in batches
- * (READ_BUDGET bytes, then a frame is drawn), window events always come
- * first (wm_wait_event_any returns those before more output), and only
- * the rows that changed are drawn (view.c). So keys, scrolling and
- * closing work while a program prints as fast as it can.
+ * KEEPING UP WITH A FLOOD of output: each shell is watched (kui_watch);
+ * when it is readable, up to READ_BUDGET bytes are taken, then the frame
+ * is drawn and the shell watched again, so keys, scrolling and closing
+ * get their turn while a program prints as fast as it can. Only the rows
+ * that changed are drawn (ui.c, view.c).
  */
 #include "app.h"
 #include "clipboard.h"
@@ -69,8 +75,11 @@
 #define NOTICE_MS     3500
 #define AUTOSCROLL_MS 50
 #define FIND_EVERY_MS 250           /* re-search while output streams in   */
+#define REAP_MS       2000          /* collect Files windows that ended    */
 #define DOUBLE_CLICK_MS 400
 #define BEEP_FRAMES   (48000 / 12)  /* about 80 ms                         */
+#define DEFAULT_COLS  90
+#define DEFAULT_ROWS  28
 
 struct app app;
 
@@ -102,43 +111,65 @@ static bool installed_app_command(const char *name)
     return true;
 }
 
-static uint64_t last_search_ms;
+/* ------------------------------------------------------------ timers -- */
 
-/* ------------------------------------------------------------ helpers -- */
-
-struct gfx_surface *app_surface(void)
+/* (Re)start a timer kept in *id: stopped first, so there is one. */
+static void timer(int *id, uint32_t msg, uint32_t ms, bool repeat)
 {
-    return app.scene != NULL ? app.scene : wm_window_surface(app.window);
+    if (app.kui == NULL)
+        return;
+    if (*id > 0)
+        kui_timer_stop(app.kui, *id);
+    int r = kui_timer_start(app.kui, msg, ms, repeat);
+    *id = r > 0 ? r : 0;
 }
 
-static struct gfx_surface *surface(void)
+static void timer_stop(int *id)
 {
-    return app_surface();
+    if (*id > 0 && app.kui != NULL)
+        kui_timer_stop(app.kui, *id);
+    *id = 0;
 }
 
-struct gfx_rect app_text_area(void)
+/* The cursor shows, and blinks from now (if it blinks). */
+static void blink_restart(void)
 {
+    app.view.cursor_on = true;
     struct tab *t = tabs_active(&app.tabs);
-    return view_text_area(surface(), t != NULL && t->find_open);
+    if (app.focused && app.prefs.cursor_blink && t != NULL && !t->ended && !app.scene)
+        timer(&app.blink_timer, MSG_BLINK, BLINK_MS, true);
+    else
+        timer_stop(&app.blink_timer);
 }
 
-void app_notice(const char *text)
+static void app_notice(const char *text)
 {
     strlcpy(app.notice, text, sizeof app.notice);
-    app.notice_until = uptime_ms() + NOTICE_MS;
-    app.dirty_all = true;
+    timer(&app.notice_timer, MSG_NOTICE_END, NOTICE_MS, false);
 }
 
-/* The grid size that fits a tab (its find bar takes some height). */
+/* ----------------------------------------------------------- helpers -- */
+
+/* The grid that fits the text area now (a typical one before it is laid
+ * out). */
+static void grid_size(int32_t *cols, int32_t *rows)
+{
+    *cols = DEFAULT_COLS;
+    *rows = DEFAULT_ROWS;
+    if (app.area_w > 0 && app.area_h > 0) {
+        *cols = (app.area_w - 2 * PAD) / app.view.cell_w;
+        *rows = (app.area_h - 2 * PAD) / app.view.cell_h;
+    }
+    if (*cols < 1)
+        *cols = 1;
+    if (*rows < 1)
+        *rows = 1;
+}
+
 static void fit_tab(struct tab *t)
 {
-    struct gfx_rect area = view_text_area(surface(), t->find_open);
-    int32_t cols = (area.w - 2 * PAD) / app.view.cell_w;
-    int32_t rows = (area.h - 2 * PAD) / app.view.cell_h;
-    if (cols < 1)
-        cols = 1;
-    if (rows < 1)
-        rows = 1;
+    int32_t cols, rows;
+    grid_size(&cols, &rows);
     if (cols != t->grid.cols || rows != t->grid.rows)
         grid_resize(&t->grid, cols, rows);
 }
@@ -148,7 +179,6 @@ static void fit_all(void)
     for (int i = 0; i < app.tabs.count; i++)
         fit_tab(app.tabs.tabs[i]);
     view_invalidate(&app.view);
-    app.dirty_all = true;
 }
 
 static uint64_t max_back(const struct tab *t)
@@ -156,7 +186,7 @@ static uint64_t max_back(const struct tab *t)
     return grid_top(&t->grid) - grid_oldest(&t->grid);
 }
 
-static uint64_t view_top(struct tab *t)
+uint64_t app_view_top(struct tab *t)
 {
     if (t->back > max_back(t))
         t->back = max_back(t);
@@ -173,32 +203,29 @@ static void scroll_by(struct tab *t, int64_t lines)
         uint64_t forward = (uint64_t)-lines;
         t->back = t->back > forward ? t->back - forward : 0;
     }
-    app.dirty_text = true;
 }
 
 /* Show `line` (a find match): scroll so it is a third of the way down. */
 static void scroll_to_line(struct tab *t, uint64_t line)
 {
-    uint64_t top = view_top(t);
+    uint64_t top = app_view_top(t);
     if (line >= top && line < top + (uint64_t)t->grid.rows)
         return;
     uint64_t want = line > (uint64_t)t->grid.rows / 3 ? line - (uint64_t)t->grid.rows / 3 : 0;
     if (want < grid_oldest(&t->grid))
         want = grid_oldest(&t->grid);
     t->back = want < grid_top(&t->grid) ? grid_top(&t->grid) - want : 0;
-    view_top(t);                        /* (clamps) */
-    app.dirty_text = true;
+    app_view_top(t);                    /* (clamps) */
 }
 
-/* The cell under a point of the window (clamped to the text). `round`:
- * to the nearest cell edge (where a character selection starts), else
- * the cell the point is in. */
+/* The cell under a point of the text area (clamped to the text).
+ * `round`: to the nearest cell edge (where a character selection
+ * starts), else the cell the point is in. */
 static struct grid_pos cell_at(struct tab *t, int32_t x, int32_t y, bool round)
 {
-    struct gfx_rect area = app_text_area();
-    int32_t dx = x - area.x - PAD + (round ? app.view.cell_w / 2 : 0);
+    int32_t dx = x - PAD + (round ? app.view.cell_w / 2 : 0);
     int32_t col = dx < 0 ? 0 : dx / app.view.cell_w;
-    int32_t dy = y - area.y - PAD;
+    int32_t dy = y - PAD;
     int32_t row = dy < 0 ? 0 : dy / app.view.cell_h;
     if (col > t->grid.cols)
         col = t->grid.cols;
@@ -206,13 +233,13 @@ static struct grid_pos cell_at(struct tab *t, int32_t x, int32_t y, bool round)
         col = t->grid.cols - 1;
     if (row >= t->grid.rows)
         row = t->grid.rows - 1;
-    return (struct grid_pos){ view_top(t) + (uint64_t)row, col };
+    return (struct grid_pos){ app_view_top(t) + (uint64_t)row, col };
 }
 
 static void update_title(void)
 {
     struct tab *t = tabs_active(&app.tabs);
-    char label[64], title[96];
+    char label[64], title[KUI_TITLE_MAX];
     if (t == NULL) {
         strlcpy(title, "Terminal", sizeof title);
     } else {
@@ -222,19 +249,41 @@ static void update_title(void)
         else
             snprintf(title, sizeof title, "%s \xE2\x80\x94 Terminal", label);
     }
-    if (app.window != NULL)
-        wm_window_set_title(app.window, title);
+    if (app.kui != NULL && kui_set_title(app.kui, title) < 0)
+        kui_set_title(app.kui, "Terminal");     /* a program's odd title */
+}
+
+/* Give the keyboard to the text or the find field. One that isn't in the
+ * last frame yet (the find bar just opened) gets it once it is laid out:
+ * the text area changes size with the bar, and that message does it
+ * (on_text). */
+static void focus(int what)
+{
+    if (app.kui == NULL)
+        return;
+    kui_id id = what == FOCUS_FIND ? ui_find_field_id() : ui_text_id();
+    int r = kui_act(kui_app_ui(app.kui), id, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
+    app.want_focus = r == -ENOENT ? what : -1;
 }
 
 /* ------------------------------------------------------------- tabs -- */
+
+static void watch(struct tab *t)
+{
+    if (app.kui != NULL && t->shell >= 0 && !t->ended)
+        kui_watch(app.kui, t->shell, MSG_SHELL);
+}
 
 static void tab_destroy(struct tab *t)
 {
     if (t == NULL)
         return;
     /* Closing the handle hangs up: the shell ends, its programs stop. */
-    if (t->shell >= 0)
+    if (t->shell >= 0) {
+        if (app.kui != NULL)
+            kui_unwatch(app.kui, t->shell);
         handle_close(t->shell);
+    }
     grid_free(&t->grid);
     finder_free(&t->find);
     free(t);
@@ -255,9 +304,8 @@ static void new_tab(const char *folder)
     }
     t->shell = -1;
     finder_init(&t->find);
-    struct gfx_rect area = view_text_area(surface(), false);
-    int32_t cols = (area.w - 2 * PAD) / app.view.cell_w;
-    int32_t rows = (area.h - 2 * PAD) / app.view.cell_h;
+    int32_t cols, rows;
+    grid_size(&cols, &rows);
     if (grid_init(&t->grid, cols, rows, app.prefs.scrollback) < 0) {
         free(t);
         app_notice("No memory for another tab.");
@@ -289,13 +337,14 @@ static void new_tab(const char *folder)
         } else {
             app_notice(text);
         }
-        app.dirty_all = true;
         return;
     }
     tabs_add(&app.tabs, t);
+    watch(t);
     view_invalidate(&app.view);
-    app.dirty_all = true;
     update_title();
+    blink_restart();
+    focus(FOCUS_TEXT);
 }
 
 /* A new tab starts where the shown one's shell is. */
@@ -311,14 +360,19 @@ static void close_tab(int index)
     if (t == NULL)
         return;
     tab_destroy(t);
-    if (app.tabs.count == 0)
+    app.tab_hot = app.tab_pressed = -1;
+    app.text_held = false;
+    if (app.tabs.count == 0) {
         app.quit = true;
-    app.find_focus = false;
-    app.hot = app.pressed = HOT_NONE;
+        if (app.kui != NULL)
+            kui_quit(app.kui, 0);
+        return;
+    }
     view_invalidate(&app.view);
-    app.dirty_all = true;
-    if (!app.quit)
-        update_title();
+    update_title();
+    blink_restart();
+    struct tab *now = tabs_active(&app.tabs);
+    focus(now != NULL && now->find_open ? FOCUS_FIND : FOCUS_TEXT);
 }
 
 static void activate(int index)
@@ -327,10 +381,12 @@ static void activate(int index)
         return;
     tabs_activate(&app.tabs, index);
     struct tab *t = tabs_active(&app.tabs);
-    app.find_focus = t->find_open;
+    fit_tab(t);                         /* the window may have changed */
     view_invalidate(&app.view);
-    app.dirty_all = true;
     update_title();
+    blink_restart();
+    /* its find bar (and so the text area's size) comes with it */
+    focus(t->find_open ? FOCUS_FIND : FOCUS_TEXT);
 }
 
 /* ---------------------------------------------------------- clipboard -- */
@@ -353,10 +409,8 @@ static void copy_selection(struct tab *t, bool keep)
         app_notice("That is too much text for the clipboard.");
     else if (err < 0)
         app_notice("The text could not be copied.");
-    if (!keep) {
+    if (!keep)
         t->selected = false;
-        app.dirty_text = true;
-    }
 }
 
 static void send_text(struct tab *t, const char *text, size_t length)
@@ -398,7 +452,6 @@ static void paste(struct tab *t)
     send_text(t, text, n);
     free(text);
     t->back = 0;
-    app.dirty_text = true;
 }
 
 /* ------------------------------------------------------------- find -- */
@@ -406,39 +459,32 @@ static void paste(struct tab *t)
 static void find_search(struct tab *t, bool pick)
 {
     finder_run(&t->find, &t->grid);
-    last_search_ms = uptime_ms();
+    app.last_search_ms = uptime_ms();
     if (pick) {
         /* Start from the bottom of what is shown, going up. */
-        finder_pick_near(&t->find, view_top(t) + (uint64_t)t->grid.rows - 1, t->grid.cols);
+        finder_pick_near(&t->find, app_view_top(t) + (uint64_t)t->grid.rows - 1, t->grid.cols);
         if (t->find.current >= 0)
             scroll_to_line(t, finder_current_line(&t->find, t->grid.cols));
     }
-    app.dirty_all = true;
+    view_invalidate(&app.view);         /* the matches are marked */
 }
 
 static void find_open(struct tab *t)
 {
     if (!t->find_open) {
         t->find_open = true;
-        fit_tab(t);
         if (t->find.query[0] != '\0')
             find_search(t, true);
     }
-    /* Everything in the field selected: typing replaces it. */
-    t->find_anchor = 0;
-    t->find_cursor = strlen(t->find.query);
-    app.find_focus = true;
     view_invalidate(&app.view);
-    app.dirty_all = true;
+    focus(FOCUS_FIND);                  /* (asked again once it is there) */
 }
 
 static void find_close(struct tab *t)
 {
     t->find_open = false;
-    app.find_focus = false;
-    fit_tab(t);
     view_invalidate(&app.view);
-    app.dirty_all = true;
+    focus(FOCUS_TEXT);
 }
 
 static void find_step(struct tab *t, int direction)
@@ -448,136 +494,27 @@ static void find_step(struct tab *t, int direction)
     finder_step(&t->find, direction);
     if (t->find.current >= 0)
         scroll_to_line(t, finder_current_line(&t->find, t->grid.cols));
-    app.dirty_all = true;
+    view_invalidate(&app.view);
 }
 
-static size_t utf8_back(const char *s, size_t at)
+/* While output streams in, the count is kept up to date a few times a
+ * second (not on every chunk). */
+static void find_keep_up(struct tab *t)
 {
-    while (at > 0 && ((unsigned char)s[--at] & 0xC0) == 0x80)
-        ;
-    return at;
-}
-
-static size_t utf8_forward(const char *s, size_t at)
-{
-    size_t length = strlen(s);
-    if (at >= length)
-        return length;
-    at++;
-    while (at < length && ((unsigned char)s[at] & 0xC0) == 0x80)
-        at++;
-    return at;
-}
-
-/* Put `text` in place of the field's selection. */
-static void field_insert(struct tab *t, const char *text, size_t n)
-{
-    char *q = t->find.query;
-    size_t a = t->find_anchor < t->find_cursor ? t->find_anchor : t->find_cursor;
-    size_t b = t->find_anchor < t->find_cursor ? t->find_cursor : t->find_anchor;
-    size_t length = strlen(q);
-    if (length - (b - a) + n + 1 > FIND_QUERY_MAX)
+    if (t == NULL || !t->find_open || t->find.query[0] == '\0' ||
+        !finder_stale(&t->find, &t->grid))
         return;
-    memmove(q + a + n, q + b, length - b + 1);
-    memcpy(q + a, text, n);
-    t->find_cursor = t->find_anchor = a + n;
-}
-
-/* A key while the find field has the keyboard. True if it was used. */
-static bool find_key(struct tab *t, const struct input_event *e)
-{
-    bool shift = (e->modifiers & MOD_SHIFT) != 0;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
-    char *q = t->find.query;
-    size_t length = strlen(q);
-    bool changed = false;
-    switch (e->key) {
-    case KEY_ESCAPE:
-        find_close(t);
-        return true;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        find_step(t, shift ? 1 : -1);   /* Enter: up (older); Shift: down */
-        return true;
-    case KEY_UP:
-        find_step(t, -1);
-        return true;
-    case KEY_DOWN:
-        find_step(t, 1);
-        return true;
-    case KEY_TAB:
-        app.find_focus = false;         /* back to the shell */
-        app.dirty_all = true;
-        return true;
-    case KEY_LEFT:
-        t->find_cursor = utf8_back(q, t->find_cursor);
-        if (!shift)
-            t->find_anchor = t->find_cursor;
-        break;
-    case KEY_RIGHT:
-        t->find_cursor = utf8_forward(q, t->find_cursor);
-        if (!shift)
-            t->find_anchor = t->find_cursor;
-        break;
-    case KEY_HOME:
-        t->find_cursor = 0;
-        if (!shift)
-            t->find_anchor = 0;
-        break;
-    case KEY_END:
-        t->find_cursor = length;
-        if (!shift)
-            t->find_anchor = length;
-        break;
-    case KEY_BACKSPACE:
-    case KEY_DELETE:
-        if (t->find_anchor == t->find_cursor) {
-            if (e->key == KEY_BACKSPACE)
-                t->find_anchor = utf8_back(q, t->find_cursor);
-            else
-                t->find_anchor = utf8_forward(q, t->find_cursor);
-        }
-        field_insert(t, "", 0);
-        changed = true;
-        break;
-    default:
-        if (ctrl && e->key == KEY_A) {
-            t->find_anchor = 0;
-            t->find_cursor = length;
-            break;
-        }
-        if (ctrl && e->key == KEY_V) {
-            size_t n;
-            char *text = clipboard_get_text(&n, NULL);
-            if (text != NULL) {
-                /* One line of it, without control characters. */
-                size_t k = 0;
-                while (k < n && text[k] != '\n' && text[k] != '\r' && k < FIND_QUERY_MAX - 1)
-                    k++;
-                field_insert(t, text, k);
-                free(text);
-                changed = true;
-            }
-            break;
-        }
-        if (ctrl || (e->modifiers & MOD_LEFT_ALT) || e->codepoint < 0x20 ||
-            e->codepoint == 0x7F)
-            return false;               /* not for the field */
-        char utf8[4];
-        size_t n = gfx_utf8_encode(e->codepoint, utf8);
-        if (n > 0) {
-            field_insert(t, utf8, n);
-            changed = true;
-        }
-        break;
-    }
-    if (changed)
-        find_search(t, true);
-    app.dirty_all = true;
-    return true;
+    uint64_t now = uptime_ms();
+    if (now - app.last_search_ms >= FIND_EVERY_MS)
+        find_search(t, false);
+    else if (app.research_timer == 0)
+        timer(&app.research_timer, MSG_RESEARCH,
+              (uint32_t)(FIND_EVERY_MS - (now - app.last_search_ms)), false);
 }
 
 /* ---------------------------------------------------------- commands -- */
+
+static void app_apply_prefs(const struct prefs *p);
 
 static void set_font(int32_t size)
 {
@@ -598,11 +535,13 @@ static void reap_children(void)
         }
         i++;
     }
+    if (app.child_count == 0)
+        timer_stop(&app.reap_timer);
 }
 
 static void open_files_here(struct tab *t)
 {
-    if (t->grid.cwd[0] != '/')
+    if (t->grid.cwd[0] != '/' || app.scene)
         return;
     reap_children();
     if (app.child_count == MAX_CHILDREN) {
@@ -618,9 +557,19 @@ static void open_files_here(struct tab *t)
         return;
     }
     app.children[app.child_count++] = pid;
+    if (app.reap_timer == 0)
+        timer(&app.reap_timer, MSG_REAP, REAP_MS, true);
 }
 
-void app_command(enum command command)
+static void open_menu(int32_t x, int32_t y)
+{
+    app.menu_open = true;
+    app.menu_x = x;
+    app.menu_y = y;
+    app.menu_generation++;
+}
+
+static void app_command(enum command command)
 {
     struct tab *t = tabs_active(&app.tabs);
     switch (command) {
@@ -633,10 +582,8 @@ void app_command(enum command command)
             paste(t);
         break;
     case CMD_SELECT_ALL:
-        if (t != NULL) {
+        if (t != NULL)
             tab_select_all(t);
-            app.dirty_text = true;
-        }
         break;
     case CMD_FIND:
         if (t != NULL)
@@ -649,7 +596,7 @@ void app_command(enum command command)
             t->selected = false;
             if (t->find_open)
                 find_search(t, false);
-            app.dirty_all = true;
+            view_invalidate(&app.view);
         }
         break;
     case CMD_NEW_TAB:
@@ -675,8 +622,9 @@ void app_command(enum command command)
         break;
     }
     case CMD_PREFERENCES:
-        menu_close();
-        dialog_open();
+        app.menu_open = false;
+        app.prefs_open = true;
+        app.prefs_generation++;
         break;
     }
 }
@@ -697,7 +645,8 @@ static void save_prefs(const struct prefs *was)
     }
 }
 
-void app_apply_prefs(const struct prefs *p)
+/* New preferences: applied at once, in every tab, and saved. */
+static void app_apply_prefs(const struct prefs *p)
 {
     struct prefs was = app.prefs;
     app.prefs = *p;
@@ -708,8 +657,6 @@ void app_apply_prefs(const struct prefs *p)
         fit_all();
     }
     app.view.cursor = p->cursor;
-    app.view.cursor_on = true;
-    app.blink_at = uptime_ms() + BLINK_MS;
     if (was.scrollback != p->scrollback) {
         for (int i = 0; i < app.tabs.count; i++) {
             struct tab *t = app.tabs.tabs[i];
@@ -724,8 +671,27 @@ void app_apply_prefs(const struct prefs *p)
     if (p->bell_sound && !app.has_audio)
         app.prefs.bell_sound = false;
     view_invalidate(&app.view);
-    app.dirty_all = true;
+    blink_restart();
     save_prefs(&was);
+}
+
+/* A choice in Preferences (MSG_SCHEME_0 ... MSG_CHOICES_END). */
+static void pref_choice(uint32_t msg)
+{
+    struct prefs p = app.prefs;
+    if (msg >= MSG_SCHEME_0 && msg < MSG_SCHEME_0 + SCHEME_COUNT)
+        strlcpy(p.scheme, schemes[msg - MSG_SCHEME_0].id, sizeof p.scheme);
+    else if (msg == MSG_FONT_0 || msg == MSG_FONT_0 + 1)
+        p.font_size = msg == MSG_FONT_0 ? PREFS_FONT_SMALL : PREFS_FONT_LARGE;
+    else if (msg >= MSG_CURSOR_0 && msg <= MSG_CURSOR_0 + CURSOR_UNDERLINE)
+        p.cursor = (enum cursor_shape)(msg - MSG_CURSOR_0);
+    else if (msg >= MSG_SCROLLBACK_0 && msg < MSG_SCROLLBACK_0 + PREFS_SCROLLBACK_CHOICES)
+        p.scrollback = prefs_scrollback_choices[msg - MSG_SCROLLBACK_0];
+    else if (msg == MSG_CLICK_0 || msg == MSG_CLICK_0 + 1)
+        p.right_click = msg == MSG_CLICK_0 ? RIGHT_CLICK_MENU : RIGHT_CLICK_COPY_PASTE;
+    else
+        return;
+    app_apply_prefs(&p);
 }
 
 /* -------------------------------------------------------------- bell -- */
@@ -737,8 +703,10 @@ static void ring(void)
 {
     uint64_t now = uptime_ms();
     if (app.prefs.bell_flash) {
-        app.flash_until = now + FLASH_MS;
-        app.dirty_all = true;
+        app.flashing = true;
+        app.text_version++;             /* the flash covers all of the text */
+        app.bands_all = true;
+        timer(&app.flash_timer, MSG_FLASH_END, FLASH_MS, false);
     }
     if (app.prefs.bell_sound && app.has_audio && now - app.last_beep > 250) {
         if (!beep_made) {
@@ -750,7 +718,107 @@ static void ring(void)
     }
 }
 
-/* ------------------------------------------------------------- input -- */
+/* ------------------------------------------------------------- keys -- */
+
+/* The menu at the cursor (Menu key, Shift+F10): in the window. */
+static void menu_at_cursor(struct tab *t)
+{
+    struct gfx_rect text;
+    if (app.kui == NULL || !kui_rect_of(kui_app_ui(app.kui), ui_text_id(), &text))
+        text = gfx_rect_make(0, 0, app.area_w, app.area_h);
+    int32_t x = text.x + PAD + t->grid.col * app.view.cell_w;
+    int64_t row = (int64_t)(grid_top(&t->grid) + (uint64_t)t->grid.row) -
+                  (int64_t)app_view_top(t);
+    if (row < 0 || row >= t->grid.rows)
+        row = t->grid.rows / 2;
+    open_menu(x, text.y + PAD + (int32_t)(row + 1) * app.view.cell_h);
+}
+
+/* The window's shortcuts, by kui's key (KUI_KEY_..., 'a'-'z', '0'-'9',
+ * '=', '+', '-', ',') and modifiers. `raw`: from the text area (Ctrl+V
+ * then pastes only when no program reads keys raw; from the find field
+ * kui pastes itself). True if it was one. */
+static bool shortcut(struct tab *t, uint32_t key, uint32_t mods, bool raw)
+{
+    bool ctrl = (mods & KUI_MOD_CTRL) != 0, shift = (mods & KUI_MOD_SHIFT) != 0;
+    bool alt = (mods & KUI_MOD_ALT) != 0;
+    /* Tabs. */
+    if (ctrl && shift && !alt && key == 't') {
+        app_command(CMD_NEW_TAB);
+        return true;
+    }
+    if (ctrl && shift && !alt && key == 'w') {
+        app_command(CMD_CLOSE_TAB);
+        return true;
+    }
+    if (ctrl && !alt && key == KUI_KEY_TAB) {
+        int index = (app.tabs.active + (shift ? -1 : 1) + app.tabs.count) % app.tabs.count;
+        activate(index);
+        return true;
+    }
+    if (ctrl && !shift && !alt && (key == KUI_KEY_PAGE_UP || key == KUI_KEY_PAGE_DOWN)) {
+        int index = app.tabs.active + (key == KUI_KEY_PAGE_DOWN ? 1 : -1);
+        activate((index + app.tabs.count) % app.tabs.count);
+        return true;
+    }
+    if (ctrl && !shift && !alt && key >= '1' && key <= '9') {
+        activate(key == '9' ? app.tabs.count - 1 : (int)(key - '1'));
+        return true;
+    }
+    /* Copy, paste, select, find. */
+    if (raw && ctrl && !alt && key == 'c' && (shift || t->selected)) {
+        copy_selection(t, false);
+        return true;
+    }
+    if (raw && ctrl && !alt && key == 'v' && (shift || !reads_raw(t))) {
+        paste(t);
+        return true;
+    }
+    if (ctrl && shift && !alt && key == 'a') {
+        app_command(CMD_SELECT_ALL);
+        return true;
+    }
+    if (ctrl && shift && !alt && key == 'f') {
+        find_open(t);
+        return true;
+    }
+    /* Text size, preferences, the menu. */
+    if (ctrl && !alt && (key == '=' || key == '+')) {
+        app_command(CMD_FONT_BIGGER);
+        return true;
+    }
+    if (ctrl && !alt && key == '-') {
+        app_command(CMD_FONT_SMALLER);
+        return true;
+    }
+    if (ctrl && !shift && !alt && key == '0') {
+        app_command(CMD_FONT_RESET);
+        return true;
+    }
+    if (ctrl && !alt && key == ',') {
+        app_command(CMD_PREFERENCES);
+        return true;
+    }
+    if (key == KUI_KEY_MENU || (shift && !ctrl && key == KUI_KEY_F10)) {
+        menu_at_cursor(t);
+        return true;
+    }
+    /* Scrolling. */
+    int64_t page = t->grid.rows > 1 ? t->grid.rows - 1 : 1;
+    if (shift && !ctrl && (key == KUI_KEY_PAGE_UP || key == KUI_KEY_PAGE_DOWN)) {
+        scroll_by(t, key == KUI_KEY_PAGE_UP ? page : -page);
+        return true;
+    }
+    if (shift && !ctrl && (key == KUI_KEY_HOME || key == KUI_KEY_END)) {
+        t->back = key == KUI_KEY_HOME ? max_back(t) : 0;
+        return true;
+    }
+    if (ctrl && shift && (key == KUI_KEY_UP || key == KUI_KEY_DOWN)) {
+        scroll_by(t, key == KUI_KEY_UP ? 1 : -1);
+        return true;
+    }
+    return false;
+}
 
 static bool is_modifier(uint16_t key)
 {
@@ -759,363 +827,262 @@ static bool is_modifier(uint16_t key)
            key == KEY_LEFT_SUPER || key == KEY_RIGHT_SUPER;
 }
 
-/* The menu at the cursor (Menu key, Shift+F10). */
-static void menu_at_cursor(struct tab *t)
+/* A key event while the text area has the keyboard. */
+static void raw_key(const struct input_event *e)
 {
-    struct gfx_rect area = app_text_area();
-    int32_t x = area.x + PAD + t->grid.col * app.view.cell_w;
-    int64_t row = (int64_t)(grid_top(&t->grid) + (uint64_t)t->grid.row) - (int64_t)view_top(t);
-    if (row < 0 || row >= t->grid.rows)
-        row = t->grid.rows / 2;
-    menu_open(x, area.y + PAD + (int32_t)(row + 1) * app.view.cell_h);
-}
-
-static void on_key(const struct input_event *e)
-{
-    if (dialog_is_open()) {
-        dialog_key(e);
-        return;
-    }
-    if (menu_is_open()) {
-        menu_key(e);
-        return;
-    }
     if (e->action == KEY_ACTION_RELEASE)
         return;
     struct tab *t = tabs_active(&app.tabs);
     if (t == NULL)
         return;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
-    bool shift = (e->modifiers & MOD_SHIFT) != 0;
-    bool alt = (e->modifiers & MOD_ALT) != 0;
-
-    /* Tabs. */
-    if (ctrl && shift && !alt && e->key == KEY_T) {
-        app_command(CMD_NEW_TAB);
+    uint32_t mods;
+    uint32_t key = kui_key_of_event(e, sizeof *e, &mods);
+    if (key != 0 && shortcut(t, key, mods, true))
         return;
-    }
-    if (ctrl && shift && !alt && e->key == KEY_W) {
-        app_command(CMD_CLOSE_TAB);
-        return;
-    }
-    if (ctrl && !alt && e->key == KEY_TAB) {
-        tabs_cycle(&app.tabs, shift ? -1 : 1);
-        int index = app.tabs.active;
-        app.tabs.active = -1;           /* (so activate() sees a change) */
-        activate(index);
-        return;
-    }
-    if (ctrl && !shift && !alt && (e->key == KEY_PAGE_UP || e->key == KEY_PAGE_DOWN)) {
-        int index = app.tabs.active + (e->key == KEY_PAGE_DOWN ? 1 : -1);
-        activate((index + app.tabs.count) % app.tabs.count);
-        return;
-    }
-    if (ctrl && !shift && !alt && e->key >= KEY_1 && e->key <= KEY_9) {
-        int index = e->key == KEY_9 ? app.tabs.count - 1 : (int)(e->key - KEY_1);
-        activate(index);
-        return;
-    }
-    /* Copy, paste, select, find. */
-    if (ctrl && !alt && e->key == KEY_C && (shift || t->selected)) {
-        copy_selection(t, false);
-        return;
-    }
-    if ((ctrl && !alt && e->key == KEY_V && !(app.find_focus && t->find_open) &&
-         (shift || !reads_raw(t))) ||
-        (shift && !ctrl && e->key == KEY_INSERT)) {
+    if ((e->modifiers & MOD_SHIFT) && !(e->modifiers & MOD_CTRL) && e->key == KEY_INSERT) {
         paste(t);
         return;
     }
-    if (ctrl && shift && !alt && e->key == KEY_A) {
-        app_command(CMD_SELECT_ALL);
-        return;
-    }
-    if (ctrl && shift && !alt && e->key == KEY_F) {
-        find_open(t);
-        return;
-    }
-    /* Text size, preferences, the menu. */
-    if (ctrl && !alt && (e->key == KEY_EQUAL || e->key == KEY_KP_PLUS)) {
-        app_command(CMD_FONT_BIGGER);
-        return;
-    }
-    if (ctrl && !alt && (e->key == KEY_MINUS || e->key == KEY_KP_MINUS)) {
-        app_command(CMD_FONT_SMALLER);
-        return;
-    }
-    if (ctrl && !shift && !alt && e->key == KEY_0) {
-        app_command(CMD_FONT_RESET);
-        return;
-    }
-    if (ctrl && !alt && e->key == KEY_COMMA) {
-        app_command(CMD_PREFERENCES);
-        return;
-    }
-    if (e->key == KEY_MENU || (shift && !ctrl && e->key == KEY_F10)) {
-        menu_at_cursor(t);
-        return;
-    }
-    /* Scrolling. */
-    int64_t page = t->grid.rows > 1 ? t->grid.rows - 1 : 1;
-    if (shift && !ctrl && (e->key == KEY_PAGE_UP || e->key == KEY_PAGE_DOWN)) {
-        scroll_by(t, e->key == KEY_PAGE_UP ? page : -page);
-        return;
-    }
-    if (shift && !ctrl && (e->key == KEY_HOME || e->key == KEY_END)) {
-        if (e->key == KEY_HOME)
-            t->back = max_back(t);
-        else
-            t->back = 0;
-        app.dirty_text = true;
-        return;
-    }
-    if (ctrl && shift && (e->key == KEY_UP || e->key == KEY_DOWN)) {
-        scroll_by(t, e->key == KEY_UP ? 1 : -1);
-        return;
-    }
-    /* The find field, when it has the keyboard. */
-    if (t->find_open && app.find_focus && find_key(t, e))
-        return;
     if (is_modifier(e->key) || t->ended || t->shell < 0)
         return;                         /* nothing to type into */
-
     /* Typing: back to the bottom, the selection goes. */
-    if (t->back != 0 || t->selected) {
-        t->back = 0;
-        t->selected = false;
-        app.dirty_text = true;
-    }
-    app.view.cursor_on = true;
-    app.blink_at = uptime_ms() + BLINK_MS;
-    struct input_event key = *e;
-    terminal_write(t->shell, &key, sizeof key, TERMINAL_INPUT_KEYS);
+    t->back = 0;
+    t->selected = false;
+    blink_restart();
+    struct input_event copy = *e;
+    terminal_write(t->shell, &copy, sizeof copy, TERMINAL_INPUT_KEYS);
 }
 
-static void set_hot(enum hot hot, int index)
+/* A key kui didn't use (the find bar has the keyboard). */
+static void key_from_kui(uint32_t key, uint32_t mods)
 {
-    if (hot != app.hot || index != app.hot_index) {
-        /* Only the strip, the find bar and the scroll bar show it. */
-        if (hot != HOT_TEXT || app.hot != HOT_TEXT)
-            app.dirty_all = true;
-        app.hot = hot;
-        app.hot_index = index;
-    }
+    struct tab *t = tabs_active(&app.tabs);
+    if (t == NULL || shortcut(t, key, mods, false))
+        return;
+    if (!t->find_open)
+        return;
+    if (key == KUI_KEY_ESCAPE && mods == 0)
+        find_close(t);
+    else if (key == KUI_KEY_UP && mods == 0)
+        find_step(t, -1);
+    else if (key == KUI_KEY_DOWN && mods == 0)
+        find_step(t, 1);
 }
 
-/* Extend the selection to the pointer while the left button is held. */
+/* ---------------------------------------------------------- pointer -- */
+
 static void drag_select(struct tab *t, int32_t x, int32_t y)
 {
-    struct grid_pos at = cell_at(t, x, y, t->unit == SELECT_CHARS);
-    tab_select_to(t, at);
-    app.dirty_text = true;
+    tab_select_to(t, cell_at(t, x, y, t->unit == SELECT_CHARS));
 }
 
-static void on_left_down(struct tab *t, int32_t x, int32_t y, bool shift)
+static void text_down(struct tab *t, int32_t x, int32_t y, bool shift)
 {
-    app.pressed = app.hot;
-    app.pressed_index = app.hot_index;
-    switch (app.hot) {
-    case HOT_TAB:
-        activate(app.hot_index);
-        break;
-    case HOT_STRIP: {
-        uint64_t now = uptime_ms();
-        if (now - app.last_click_ms < DOUBLE_CLICK_MS && app.click_count == -1)
-            new_tab_here();
-        app.last_click_ms = now;
-        app.click_count = -1;           /* (a click on the strip) */
+    uint64_t now = uptime_ms();
+    struct grid_pos at = cell_at(t, x, y, false);
+    bool again = now - app.last_click_ms < DOUBLE_CLICK_MS && app.click_count > 0 &&
+                 at.line == app.last_click_at.line &&
+                 (at.col - app.last_click_at.col <= 1 && app.last_click_at.col - at.col <= 1);
+    app.click_count = again && app.click_count < 3 ? app.click_count + 1 : 1;
+    app.last_click_ms = now;
+    app.last_click_at = at;
+    app.text_held = true;
+    app.pointer_x = x;
+    app.pointer_y = y;
+    if (shift && t->selected && app.click_count == 1) {
+        /* Shift+click: the selection ends here now. */
+        t->selecting = true;
+        tab_select_to(t, cell_at(t, x, y, t->unit == SELECT_CHARS));
+    } else {
+        enum select_unit unit = app.click_count == 3 ? SELECT_LINES
+                              : app.click_count == 2 ? SELECT_WORDS : SELECT_CHARS;
+        tab_select_start(t, cell_at(t, x, y, unit == SELECT_CHARS), unit);
+    }
+}
+
+static void text_up(struct tab *t)
+{
+    app.text_held = false;
+    app.autoscroll = 0;
+    timer_stop(&app.autoscroll_timer);
+    if (t->selecting) {
+        t->selecting = false;
+        if (t->selected && app.prefs.copy_on_select)
+            copy_selection(t, true);
+    }
+}
+
+static void on_text(struct tab *t, const struct kui_msg *m)
+{
+    switch (m->what) {
+    case KUI_WHAT_SIZE:
+        app.area_w = (int32_t)m->value;
+        app.area_h = (int32_t)m->last;
+        fit_all();
+        if (app.want_focus >= 0)
+            focus(app.want_focus);
+        else if (kui_focused(kui_app_ui(app.kui)) == 0)
+            focus(t != NULL && t->find_open ? FOCUS_FIND : FOCUS_TEXT);
+        return;
+    case KUI_WHAT_RAW_KEY:
+        if (m->raw != NULL && m->raw_size == sizeof(struct input_event))
+            raw_key(m->raw);
+        return;
+    default:
         break;
     }
-    case HOT_FIND_FIELD: {
-        app.find_focus = true;
-        size_t at = look_field_offset(chrome_find_field(), t->find.query,
-                                      strlen(t->find.query), t->find_cursor, x);
-        t->find_cursor = at;
-        if (!shift)
-            t->find_anchor = at;
+    if (t == NULL)
+        return;
+    switch (m->what) {
+    case KUI_WHAT_DOWN:
+        text_down(t, m->x, m->y, (m->modifiers & KUI_MOD_SHIFT) != 0);
+        break;
+    case KUI_WHAT_DRAG:
+        if (!app.text_held || !t->selecting)
+            break;
+        /* Past the top or bottom: scroll (and keep scrolling on a timer
+         * while the pointer stays there). */
+        app.pointer_x = m->x;
+        app.pointer_y = m->y;
+        app.autoscroll = m->y < 0 ? 1 : m->y >= app.area_h ? -1 : 0;
+        if (app.autoscroll != 0 && app.autoscroll_timer == 0)
+            timer(&app.autoscroll_timer, MSG_AUTOSCROLL, AUTOSCROLL_MS, true);
+        else if (app.autoscroll == 0)
+            timer_stop(&app.autoscroll_timer);
+        drag_select(t, m->x, m->y);
+        break;
+    case KUI_WHAT_UP:
+        text_up(t);
+        break;
+    case KUI_WHAT_WHEEL:
+        scroll_by(t, -m->value * WHEEL_LINES);      /* kui's + is down: forward */
+        break;
+    case KUI_WHAT_MENU:
+        if (app.prefs.right_click == RIGHT_CLICK_COPY_PASTE && m->source == KUI_SOURCE_PERSON) {
+            if (t->selected)
+                copy_selection(t, false);
+            else
+                paste(t);
+        } else {
+            open_menu(m->x, m->y);
+        }
+        break;
+    default:
         break;
     }
-    case HOT_SCROLLBAR: {
-        enum look_scroll_part part = look_scrollbar_hit(&app.scrollbar, x, y);
-        app.scrollbar.hot = part;
+}
+
+/* Which tab an element is (-1: none). */
+static int tab_of(kui_id element)
+{
+    for (int i = 0; i < app.tabs.count; i++)
+        if (ui_tab_id(i) == element)
+            return i;
+    return -1;
+}
+
+static void wheel_tabs(int64_t value)
+{
+    if (app.tabs.count > 1 && value != 0)
+        activate((int)((app.tabs.active + (value > 0 ? 1 : -1) + app.tabs.count) %
+                       app.tabs.count));
+}
+
+static void on_tab(const struct kui_msg *m)
+{
+    int i = tab_of(m->element);
+    if (i < 0)
+        return;
+    struct gfx_rect r = { 0, 0, 0, 0 };
+    if (app.kui != NULL)
+        kui_rect_of(kui_app_ui(app.kui), m->element, &r);
+    bool on_close = ui_tab_close_at(m->x, m->y, r.w, r.h);
+    switch (m->what) {
+    case KUI_WHAT_PRESS:                /* (an agent's press: show it) */
+        activate(i);
+        break;
+    case KUI_WHAT_DOWN:
+        if (on_close && (i == app.tabs.active || app.tab_hot == i))
+            app.tab_pressed = i;
+        else
+            activate(i);
+        break;
+    case KUI_WHAT_UP:
+        if (app.tab_pressed == i && m->value != 0 && on_close) {
+            app.tab_pressed = -1;
+            close_tab(i);
+            return;
+        }
+        app.tab_pressed = -1;
+        break;
+    case KUI_WHAT_HOVER:
+    case KUI_WHAT_DRAG:
+        app.tab_hot = i;
+        app.tab_close_hot = on_close;
+        break;
+    case KUI_WHAT_LEAVE:
+        if (app.tab_hot == i)
+            app.tab_hot = -1;
+        break;
+    case KUI_WHAT_MIDDLE:
+        close_tab(i);
+        break;
+    case KUI_WHAT_WHEEL:
+        wheel_tabs(m->value);
+        break;
+    case KUI_WHAT_MENU:
+        activate(i);
+        open_menu(m->x, m->y);
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_scroll(struct tab *t, const struct kui_msg *m)
+{
+    struct look_scrollbar *sb = &app.scrollbar;
+    switch (m->what) {
+    case KUI_WHAT_DOWN: {
+        enum look_scroll_part part = look_scrollbar_hit(sb, m->x, m->y);
+        sb->hot = part;
         if (part == LOOK_SCROLL_THUMB) {
-            app.thumb_grab = y - look_scrollbar_thumb(&app.scrollbar).y;
+            app.thumb_held = true;
+            app.thumb_grab = m->y - look_scrollbar_thumb(sb).y;
         } else if (part != LOOK_SCROLL_NONE) {
             int64_t page = t->grid.rows > 1 ? t->grid.rows - 1 : 1;
             scroll_by(t, part == LOOK_SCROLL_PAGE_BACK ? page : -page);
         }
         break;
     }
-    case HOT_TEXT: {
-        app.find_focus = false;
-        uint64_t now = uptime_ms();
-        struct grid_pos at = cell_at(t, x, y, false);
-        bool again = now - app.last_click_ms < DOUBLE_CLICK_MS && app.click_count > 0 &&
-                     at.line == app.last_click_at.line &&
-                     (at.col - app.last_click_at.col <= 1 && app.last_click_at.col - at.col <= 1);
-        app.click_count = again && app.click_count < 3 ? app.click_count + 1 : 1;
-        app.last_click_ms = now;
-        app.last_click_at = at;
-        if (shift && t->selected && app.click_count == 1) {
-            /* Shift+click: the selection ends here now. */
-            t->selecting = true;
-            tab_select_to(t, cell_at(t, x, y, t->unit == SELECT_CHARS));
-        } else {
-            enum select_unit unit = app.click_count == 3 ? SELECT_LINES
-                                  : app.click_count == 2 ? SELECT_WORDS : SELECT_CHARS;
-            tab_select_start(t, cell_at(t, x, y, unit == SELECT_CHARS), unit);
-        }
-        app.dirty_all = true;
-        break;
-    }
-    default:
-        break;
-    }
-    app.dirty_all = true;
-}
-
-static void on_left_up(struct tab *t, int32_t x, int32_t y)
-{
-    enum hot was = app.pressed;
-    int index = app.pressed_index;
-    app.pressed = HOT_NONE;
-    app.autoscroll = 0;
-    int hit_index;
-    enum hot now = chrome_hit(x, y, &hit_index);
-    bool same = now == was && hit_index == index;
-    switch (was) {
-    case HOT_TAB_CLOSE:
-        if (same)
-            close_tab(index);
-        break;
-    case HOT_NEW_TAB:
-        if (same)
-            new_tab_here();
-        break;
-    case HOT_FIND_CASE:
-        if (same) {
-            t->find.match_case = !t->find.match_case;
-            find_search(t, true);
+    case KUI_WHAT_DRAG:
+        if (app.thumb_held) {
+            int64_t position = look_scrollbar_position_at(sb, m->y - app.thumb_grab);
+            uint64_t history = max_back(t);
+            uint64_t p = position < 0 ? 0 : (uint64_t)position;
+            t->back = p > history ? 0 : history - p;
         }
         break;
-    case HOT_FIND_UP:
-        if (same)
-            find_step(t, -1);
+    case KUI_WHAT_UP:
+        app.thumb_held = false;
+        sb->hot = look_scrollbar_hit(sb, m->x, m->y);
         break;
-    case HOT_FIND_DOWN:
-        if (same)
-            find_step(t, 1);
+    case KUI_WHAT_HOVER:
+        if (!app.thumb_held)
+            sb->hot = look_scrollbar_hit(sb, m->x, m->y);
         break;
-    case HOT_FIND_CLOSE:
-        if (same)
-            find_close(t);
+    case KUI_WHAT_LEAVE:
+        if (!app.thumb_held)
+            sb->hot = LOOK_SCROLL_NONE;
+        break;
+    case KUI_WHAT_WHEEL:
+        scroll_by(t, -m->value * WHEEL_LINES);
+        break;
+    case KUI_WHAT_MENU:
+        open_menu(m->x, m->y);
         break;
     default:
         break;
-    }
-    if (t != NULL && t->selecting) {
-        t->selecting = false;
-        if (t->selected && app.prefs.copy_on_select)
-            copy_selection(t, true);
-    }
-    app.dirty_all = true;
-}
-
-static void on_pointer(const struct input_event *e)
-{
-    int32_t x = e->x, y = e->y;
-    app.mouse_x = x;
-    app.mouse_y = y;
-    app.buttons = e->buttons;
-    if (dialog_is_open()) {
-        dialog_pointer(e, x, y);
-        return;
-    }
-    if (menu_is_open()) {
-        menu_pointer(e, x, y);
-        return;
-    }
-    struct tab *t = tabs_active(&app.tabs);
-    if (t == NULL)
-        return;
-    uint32_t down = e->changed & e->buttons;
-    uint32_t up = e->changed & ~e->buttons;
-
-    /* Where the pointer is - unless a button is held on something. */
-    int index;
-    enum hot hot = chrome_hit(x, y, &index);
-    if (app.pressed == HOT_NONE || down)
-        set_hot(hot, index);
-    /* The part under the pointer - but not while the thumb is held: the
-     * drag below needs to know it is the thumb that is being moved, even
-     * once the pointer has left it. */
-    if (app.hot == HOT_SCROLLBAR && app.pressed != HOT_SCROLLBAR) {
-        enum look_scroll_part part = look_scrollbar_hit(&app.scrollbar, x, y);
-        if (part != app.scrollbar.hot) {
-            app.scrollbar.hot = part;
-            app.dirty_all = true;
-        }
-    }
-
-    if (e->wheel != 0) {
-        if (y >= TAB_STRIP_H) {
-            scroll_by(t, (int64_t)e->wheel * WHEEL_LINES);
-        } else {
-            /* On the strip: the wheel goes through the tabs. */
-            activate((app.tabs.active - e->wheel % app.tabs.count + app.tabs.count) %
-                     app.tabs.count);
-        }
-        return;
-    }
-    if (down & BUTTON_LEFT) {
-        on_left_down(t, x, y, (e->modifiers & MOD_SHIFT) != 0);
-        return;
-    }
-    if (down & BUTTON_MIDDLE) {
-        if (hot == HOT_TAB || hot == HOT_TAB_CLOSE)
-            close_tab(index);
-        return;
-    }
-    if (down & BUTTON_RIGHT) {
-        if (hot == HOT_TAB || hot == HOT_TAB_CLOSE)
-            activate(index);
-        if (app.prefs.right_click == RIGHT_CLICK_COPY_PASTE && hot == HOT_TEXT) {
-            if (t->selected)
-                copy_selection(t, false);
-            else
-                paste(t);
-        } else {
-            menu_open(x, y);
-        }
-        return;
-    }
-    if (up & BUTTON_LEFT) {
-        on_left_up(t, x, y);
-        return;
-    }
-    /* Moving with the left button held. */
-    if (!(e->buttons & BUTTON_LEFT))
-        return;
-    if (app.pressed == HOT_SCROLLBAR && app.scrollbar.hot == LOOK_SCROLL_THUMB) {
-        int64_t position = look_scrollbar_position_at(&app.scrollbar, y - app.thumb_grab);
-        uint64_t history = max_back(t);
-        uint64_t p = position < 0 ? 0 : (uint64_t)position;
-        t->back = p > history ? 0 : history - p;
-        app.dirty_all = true;
-        return;
-    }
-    if (app.pressed == HOT_FIND_FIELD) {
-        t->find_cursor = look_field_offset(chrome_find_field(), t->find.query,
-                                           strlen(t->find.query), t->find_cursor, x);
-        app.dirty_all = true;
-        return;
-    }
-    if (app.pressed == HOT_TEXT && t->selecting) {
-        /* Past the top or bottom: scroll (and keep scrolling on a timer
-         * while the pointer stays there - see the main loop). */
-        struct gfx_rect area = app_text_area();
-        app.autoscroll = y < area.y ? 1 : y >= area.y + area.h ? -1 : 0;
-        drag_select(t, x, y);
     }
 }
 
@@ -1140,11 +1107,8 @@ static bool on_shell(struct tab *t, size_t budget)
             t->back += t->grid.lines - old_lines;
         taken += (size_t)n;
     }
-    if (t == tabs_active(&app.tabs)) {
-        app.dirty_text = true;
-        app.view.cursor_on = true;
-        app.blink_at = uptime_ms() + BLINK_MS;
-    }
+    if (t == tabs_active(&app.tabs))
+        blink_restart();
     return true;
 }
 
@@ -1156,7 +1120,6 @@ static void notice_changes(void)
         struct tab *t = app.tabs.tabs[i];
         if (t->grid.title_changes != t->title_seen) {
             t->title_seen = t->grid.title_changes;
-            app.dirty_all = true;
             if (t == active)
                 update_title();
         }
@@ -1168,70 +1131,204 @@ static void notice_changes(void)
     }
 }
 
-/* ------------------------------------------------------------ drawing -- */
-
-static int64_t drawn_position = -1, drawn_total = -1;
-static enum look_scroll_part drawn_part;
-
-static void render(void)
+static void shell_ready(int handle)
 {
-    struct gfx_surface *s = surface();
-    struct tab *t = tabs_active(&app.tabs);
-    uint64_t now = uptime_ms();
-    bool flashing = now < app.flash_until;
-    bool overlay = menu_is_open() || dialog_is_open() || flashing ||
-                   (app.notice[0] != '\0' && now < app.notice_until);
-    bool full = app.dirty_all || overlay;
-    if (full)
-        view_invalidate(&app.view);
-    app.view.focused = app.focused && !(t != NULL && t->find_open && app.find_focus);
-
-    /* Find: search again when the text changed (not too often while a
-     * program prints: a few times a second is plenty for the count). */
-    if (t != NULL && t->find_open && t->find.query[0] != '\0' &&
-        finder_stale(&t->find, &t->grid) && now - last_search_ms >= FIND_EVERY_MS) {
-        find_search(t, false);
-        full = true;
-        view_invalidate(&app.view);
-    }
-
-    struct gfx_rect area = app_text_area();
-    struct gfx_rect rects[16];
-    size_t count = 0;
-    if (t != NULL)
-        count = view_draw_text(&app.view, s, area, t, view_top(t), rects, 16);
-    else
-        gfx_fill_rect(s, area, LOOK_EDITOR);
-
-    chrome_update_scrollbar();
-    bool bar_changed = app.scrollbar.position != drawn_position ||
-                       app.scrollbar.total != drawn_total || app.scrollbar.hot != drawn_part;
-    if (full || bar_changed) {
-        chrome_draw_scrollbar(s);
-        drawn_position = app.scrollbar.position;
-        drawn_total = app.scrollbar.total;
-        drawn_part = app.scrollbar.hot;
-        if (!full && count < 16)
-            rects[count++] = app.scrollbar.rect;
-    }
-    if (full) {
-        chrome_draw_tabs(s);
-        chrome_draw_find(s);
-        if (flashing) {
-            gfx_set_clip(s, area);
-            gfx_fill_rect(s, area, gfx_rgba(0xFF, 0xFF, 0xFF, 0x30));
-            gfx_reset_clip(s);
+    for (int i = 0; i < app.tabs.count; i++) {
+        struct tab *t = app.tabs.tabs[i];
+        if (t->shell != handle || t->ended)
+            continue;
+        size_t budget = t == tabs_active(&app.tabs) ? READ_BUDGET : READ_BUDGET / 4;
+        bool alive = on_shell(t, budget);
+        notice_changes();
+        if (!alive) {
+            /* `exit`: that tab goes (the window with the last one). */
+            t->ended = true;
+            close_tab(i);
+            return;
         }
-        chrome_draw_notice(s);
-        menu_draw(s);
-        dialog_draw(s);
-        if (app.window != NULL)
-            wm_window_present(app.window, NULL, 0);
-    } else if (count > 0 && app.window != NULL) {
-        wm_window_present(app.window, rects, count);
+        watch(t);                       /* wait for more */
+        find_keep_up(tabs_active(&app.tabs));
+        return;
     }
-    app.dirty_all = false;
-    app.dirty_text = false;
+}
+
+/* ----------------------------------------------------------- update -- */
+
+static void terminal_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)a;
+    (void)state;
+    (void)user;
+    struct tab *t = tabs_active(&app.tabs);
+    if (m->msg >= MSG_SCHEME_0 && m->msg < MSG_CHOICES_END) {
+        pref_choice(m->msg);
+        return;
+    }
+    switch (m->msg) {
+    case MSG_TEXT:
+        on_text(t, m);
+        break;
+    case MSG_TAB:
+        on_tab(m);
+        break;
+    case MSG_NEW_TAB:
+        new_tab_here();
+        break;
+    case MSG_STRIP:
+        if (m->what == KUI_WHAT_DOWN && m->last == 2 && m->source == KUI_SOURCE_PERSON)
+            new_tab_here();
+        else if (m->what == KUI_WHAT_WHEEL)
+            wheel_tabs(m->value);
+        else if (m->what == KUI_WHAT_MENU)
+            open_menu(m->x, m->y);
+        break;
+    case MSG_SCROLL:
+        if (t != NULL)
+            on_scroll(t, m);
+        break;
+    case MSG_FIND_TEXT:
+        if (t == NULL || m->text == NULL)
+            break;
+        if (m->value == KUI_EDIT_SUBMIT) {
+            find_step(t, -1);           /* Enter: up, to older lines */
+        } else {
+            size_t n = m->text_len < FIND_QUERY_MAX - 1 ? m->text_len : FIND_QUERY_MAX - 1;
+            memcpy(t->find.query, m->text, n);
+            t->find.query[n] = '\0';
+            find_search(t, true);
+        }
+        break;
+    case MSG_FIND_CASE:
+        if (t != NULL) {
+            t->find.match_case = !t->find.match_case;
+            find_search(t, true);
+        }
+        break;
+    case MSG_FIND_UP:
+        if (t != NULL)
+            find_step(t, -1);
+        break;
+    case MSG_FIND_DOWN:
+        if (t != NULL)
+            find_step(t, 1);
+        break;
+    case MSG_FIND_CLOSE:
+        if (t != NULL)
+            find_close(t);
+        break;
+    case MSG_MENU:
+        app.menu_open = false;
+        break;
+    case MSG_COMMAND:
+        app.menu_open = false;
+        if (m->value >= CMD_COPY && m->value <= CMD_PREFERENCES)
+            app_command((enum command)m->value);
+        break;
+    case MSG_PREFS:
+        app.prefs_open = false;
+        break;
+    case MSG_PREF_BLINK:
+    case MSG_PREF_FLASH:
+    case MSG_PREF_SOUND:
+    case MSG_PREF_COPY_SELECT: {
+        struct prefs p = app.prefs;
+        bool on = m->value != 0;
+        if (m->msg == MSG_PREF_BLINK)
+            p.cursor_blink = on;
+        else if (m->msg == MSG_PREF_FLASH)
+            p.bell_flash = on;
+        else if (m->msg == MSG_PREF_SOUND)
+            p.bell_sound = on;
+        else
+            p.copy_on_select = on;
+        app_apply_prefs(&p);
+        break;
+    }
+    case MSG_SHELL:
+        if (m->what == KUI_WHAT_READY)
+            shell_ready((int)m->value);
+        break;
+    case MSG_KEYS:
+        if (m->what == KUI_WHAT_KEY)
+            key_from_kui((uint32_t)m->value, (uint32_t)m->last);
+        break;
+    case MSG_SHOWN:
+        app.focused = m->value != 0;
+        blink_restart();
+        break;
+    case MSG_BLINK:
+        app.view.cursor_on = !app.view.cursor_on;
+        break;
+    case MSG_FLASH_END:
+        app.flash_timer = 0;
+        app.flashing = false;
+        app.text_version++;
+        app.bands_all = true;
+        break;
+    case MSG_NOTICE_END:
+        app.notice_timer = 0;
+        app.notice[0] = '\0';
+        break;
+    case MSG_AUTOSCROLL:
+        if (t != NULL && t->selecting && app.text_held && app.autoscroll != 0) {
+            scroll_by(t, app.autoscroll);
+            drag_select(t, app.pointer_x, app.pointer_y);
+        } else {
+            timer_stop(&app.autoscroll_timer);
+        }
+        break;
+    case MSG_RESEARCH:
+        app.research_timer = 0;
+        find_keep_up(t);
+        break;
+    case MSG_REAP:
+        reap_children();
+        break;
+    case MSG_CLOSE:
+        kui_quit(app.kui, 0);
+        break;
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------ setup -- */
+
+static void app_reset(void)
+{
+    memset(&app, 0, sizeof app);
+    app.tabs.active = -1;
+    app.tab_hot = app.tab_pressed = -1;
+    app.want_focus = -1;
+    app.focused = true;
+    app.scale = 100;
+}
+
+static int terminal_setup(kui_app *a, void *user)
+{
+    (void)user;
+    app.kui = a;
+    for (int i = 0; i < app.tabs.count; i++)
+        watch(app.tabs.tabs[i]);
+    update_title();
+    blink_restart();
+    return 0;
+}
+
+static struct kui_app_def app_def(void)
+{
+    return (struct kui_app_def){
+        .size = sizeof(struct kui_app_def), .title = "Terminal", .icon = "terminal",
+        .resizable = true, .state = &app, .view = terminal_view, .update = terminal_update,
+        .setup = terminal_setup, .keys_msg = MSG_KEYS, .shown_msg = MSG_SHOWN,
+        .close_msg = MSG_CLOSE,
+    };
+}
+
+static void tabs_free_all(void)
+{
+    while (app.tabs.count > 0)
+        tab_destroy(tabs_remove(&app.tabs, app.tabs.count - 1));
 }
 
 /* ------------------------------------------------ headless scenes -- */
@@ -1250,9 +1347,9 @@ static struct tab *scene_tab(const char *bytes)
         return NULL;
     t->shell = -1;
     finder_init(&t->find);
-    struct gfx_rect area = view_text_area(surface(), false);
-    if (grid_init(&t->grid, (area.w - 2 * PAD) / app.view.cell_w,
-                  (area.h - 2 * PAD) / app.view.cell_h, GRID_HISTORY_MIN) < 0) {
+    /* the size the scene's text area has (fitted again when laid out) */
+    if (grid_init(&t->grid, (SCENE_W - SCROLLBAR_W - 2 * PAD) / app.view.cell_w,
+                  (SCENE_H - TAB_STRIP_H - 2 * PAD) / app.view.cell_h, GRID_HISTORY_MIN) < 0) {
         free(t);
         return NULL;
     }
@@ -1260,22 +1357,13 @@ static struct tab *scene_tab(const char *bytes)
     return t;
 }
 
-static void scene_end(void)
-{
-    menu_close();
-    dialog_close();
-    while (app.tabs.count > 0)
-        tab_destroy(tabs_remove(&app.tabs, app.tabs.count - 1));
-    view_free(&app.view);
-    app.scene = NULL;
-}
-
-int terminal_scene(int which, struct gfx_surface *s)
+/* Start headless with the scene's two tabs (no shells). 0, or -ENOMEM. */
+static int scene_start(kui_app **out)
 {
     static const char home[] =
         "\x1b]7;file://kovalen/home/ana\x07"
         "ana@kovalen:~$ ";
-    char docs[4096];
+    static char docs[4096];
     size_t at = (size_t)snprintf(docs, sizeof docs, "\x1b]7;file://kovalen/home/ana/docs\x07");
     for (int i = 1; i <= 30 && at < sizeof docs; i++)
         at += (size_t)snprintf(docs + at, sizeof docs - at, "build step %d of 30: done\r\n", i);
@@ -1290,34 +1378,20 @@ int terminal_scene(int which, struct gfx_surface *s)
              "\x1b[91merror: missing.txt: no such file\x1b[0m\r\n"
              "\x1b]0;build\x07"
              "ana@kovalen:~/docs$ ");
-    memset(s, 0, sizeof *s);
-    uint32_t *pixels = calloc((size_t)SCENE_W * SCENE_H, sizeof *pixels);
-    if (pixels == NULL || !gfx_surface_init(s, pixels, SCENE_W, SCENE_H, SCENE_W)) {
-        free(pixels);
-        return -ENOMEM;
-    }
-    memset(&app, 0, sizeof app);
-    app.scene = s;
+    app_reset();
+    app.scene = true;
     prefs_defaults(&app.prefs);
-    if (view_init(&app.view, app.prefs.font_size, scheme_find(app.prefs.scheme)) < 0) {
-        app.scene = NULL;
-        free(pixels);
-        s->pixels = NULL;
+    if (view_init(&app.view, app.prefs.font_size, scheme_find(app.prefs.scheme)) < 0)
         return -ENOMEM;
-    }
     app.view.cursor = app.prefs.cursor;
-    app.tabs.active = -1;
-    app.focused = app.visible = true;
-    app.hot = app.pressed = HOT_NONE;
     struct tab *a = scene_tab(home), *b = scene_tab(docs);
     if (a == NULL || b == NULL || !tabs_add(&app.tabs, a) || !tabs_add(&app.tabs, b)) {
         if (a != NULL && (app.tabs.count == 0 || app.tabs.tabs[0] != a))
             tab_destroy(a);
         if (b != NULL && (app.tabs.count < 2 || app.tabs.tabs[1] != b))
             tab_destroy(b);
-        scene_end();
-        free(pixels);
-        s->pixels = NULL;
+        tabs_free_all();
+        view_free(&app.view);
         return -ENOMEM;
     }
     /* "notes.md" chosen, as a drag would */
@@ -1332,89 +1406,304 @@ int terminal_scene(int which, struct gfx_surface *s)
     tab_select_start(b, (struct grid_pos){ notes, 12 }, SELECT_CHARS);
     tab_select_to(b, (struct grid_pos){ notes, 19 });
     b->selecting = false;
+    struct kui_app_def def = app_def();
+    int r = kui_app_create(&def, out);
+    if (r < 0) {
+        tabs_free_all();
+        view_free(&app.view);
+        return r;
+    }
+    return 0;
+}
+
+static void scene_end(kui_app *a)
+{
+    kui_app_destroy(a);
+    app.kui = NULL;
+    tabs_free_all();
+    view_free(&app.view);
+    app.scene = false;
+}
+
+/* Take the messages queued (kui_act's, posts) and describe the frame.
+ * The clock stands still (a fixed time): a text field's caret, which
+ * blinks by it, looks the same in every picture. */
+#define SCENE_CLOCK_MS 1000
+
+static int settle(kui_app *a, int32_t w, int32_t h)
+{
+    struct kui_event none = { .size = sizeof none, .time_ms = SCENE_CLOCK_MS };
+    kui_app_event(a, &none);
+    kui_app_tick(a, SCENE_CLOCK_MS);
+    return kui_app_frame(a, w, h);
+}
+
+int terminal_scene(int which, struct gfx_surface *s)
+{
+    memset(s, 0, sizeof *s);
+    uint32_t *pixels = calloc((size_t)SCENE_W * SCENE_H, sizeof *pixels);
+    if (pixels == NULL || !gfx_surface_init(s, pixels, SCENE_W, SCENE_H, SCENE_W)) {
+        free(pixels);
+        return -ENOMEM;
+    }
+    kui_app *a = NULL;
+    int r = scene_start(&a);
+    if (r < 0) {
+        free(pixels);
+        s->pixels = NULL;
+        return r;
+    }
+    r = kui_app_frame(a, SCENE_W, SCENE_H);
+    /* as a person would get there: messages to the update */
+    struct kui_msg m = { .size = sizeof m, .source = KUI_SOURCE_PROGRAM };
     switch (which) {
     case SCENE_FIND:
-        find_open(b);
-        field_insert(b, "error", 5);
-        find_search(b, true);
+        m.msg = MSG_COMMAND;
+        m.value = CMD_FIND;
+        kui_app_deliver(a, &m);
+        if (r == 0)
+            r = settle(a, SCENE_W, SCENE_H);
+        m = (struct kui_msg){ .size = sizeof m, .msg = MSG_FIND_TEXT, .text = "error",
+                              .text_len = 5, .source = KUI_SOURCE_PROGRAM };
+        kui_app_deliver(a, &m);
         break;
     case SCENE_MENU:
-        menu_open(260, 150);
+        m.msg = MSG_TEXT;
+        m.what = KUI_WHAT_MENU;
+        m.x = 260;
+        m.y = 150;
+        kui_app_deliver(a, &m);
         break;
     case SCENE_PREFS:
-        dialog_open();
+        m.msg = MSG_COMMAND;
+        m.value = CMD_PREFERENCES;
+        kui_app_deliver(a, &m);
         break;
     default:
         break;
     }
-    app.dirty_all = true;
-    render();
-    scene_end();
-    return 0;
+    if (r == 0)
+        r = settle(a, SCENE_W, SCENE_H);
+    if (r == 0)
+        r = settle(a, SCENE_W, SCENE_H);
+    if (r == 0)
+        kui_paint(kui_app_ui(a), s, true);
+    scene_end(a);
+    if (r < 0) {
+        free(pixels);
+        s->pixels = NULL;
+    }
+    return r < 0 ? r : 0;
+}
+
+/* --------------------------------------------- the window, headless -- */
+
+static int window_failures;
+
+static void expect(bool ok, const char *what)
+{
+    if (!ok) {
+        printf("terminal: window: FAILED %s\n", what);
+        window_failures++;
+    }
+}
+
+/* A key as the kernel delivers it. */
+static void press_key(kui_app *a, uint16_t key, uint32_t codepoint, uint16_t modifiers)
+{
+    struct input_event e = { .type = INPUT_EVENT_KEY, .key = key, .action = KEY_ACTION_PRESS,
+                             .codepoint = codepoint, .modifiers = modifiers };
+    if (!kui_app_raw_key(a, &e, sizeof e)) {
+        /* not the text's: kui translates it, as kui_run does */
+        uint32_t mods;
+        uint32_t k = kui_key_of_event(&e, sizeof e, &mods);
+        if (k != 0) {
+            struct kui_event ke = { .size = sizeof ke, .kind = KUI_EV_KEY_DOWN, .key = k,
+                                    .modifiers = mods };
+            kui_app_event(a, &ke);
+        }
+    }
+}
+
+/* Type text as key presses (letters, digits, space, '-'), then Enter. */
+static void type_line(kui_app *a, const char *text)
+{
+    for (const char *c = text; *c != '\0'; c++) {
+        uint16_t key = *c >= 'a' && *c <= 'z' ? (uint16_t)(KEY_A + (*c - 'a'))
+                     : *c >= '1' && *c <= '9' ? (uint16_t)(KEY_1 + (*c - '1'))
+                     : *c == '0' ? KEY_0 : *c == '-' ? KEY_MINUS : KEY_SPACE;
+        press_key(a, key, (uint32_t)(unsigned char)*c, 0);
+    }
+    press_key(a, KEY_ENTER, '\r', 0);
+}
+
+/* Does a line of tab t start with `text`? */
+static bool shows_line(struct tab *t, const char *text)
+{
+    size_t n = strlen(text);
+    for (uint64_t line = grid_oldest(&t->grid);
+         line < grid_top(&t->grid) + (uint64_t)t->grid.rows; line++) {
+        char row[GRID_MAX_COLS + 1];
+        grid_text(&t->grid, line, 0, line, t->grid.cols, row, sizeof row);
+        if (strncmp(row, text, n) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* The shell's output, as kui_run would hand it over when the watched
+ * handle is readable: up to 5 s for `done` to hold. */
+static bool wait_for_shell(kui_app *a, bool (*done)(void))
+{
+    for (int i = 0; i < 250 && !done(); i++) {
+        struct tab *t = tabs_active(&app.tabs);
+        if (t != NULL && kui_app_watching(a, t->shell) == MSG_SHELL) {
+            struct kui_msg ready = { .size = sizeof ready, .msg = MSG_SHELL,
+                                     .what = KUI_WHAT_READY, .value = t->shell,
+                                     .source = KUI_SOURCE_PROGRAM };
+            kui_app_deliver(a, &ready);
+        }
+        settle(a, SCENE_W, SCENE_H);
+        if (!done())
+            sleep_ms(20);
+    }
+    return done();
+}
+
+static bool echoed(void)
+{
+    struct tab *t = tabs_active(&app.tabs);
+    return t != NULL && shows_line(t, "kui-ok");
+}
+
+static bool gone(void)
+{
+    return app.tabs.count == 0;
+}
+
+/* A real shell in the window: typed to through raw key events, its output
+ * read when watched, `exit` closes the tab and with it the app. */
+static void test_live_shell(void)
+{
+    app_reset();
+    prefs_defaults(&app.prefs);
+    if (view_init(&app.view, app.prefs.font_size, scheme_find(app.prefs.scheme)) < 0) {
+        expect(false, "live: memory for the view");
+        return;
+    }
+    new_tab(NULL);
+    struct tab *t = tabs_active(&app.tabs);
+    expect(t != NULL && t->shell >= 0 && !t->ended, "live: a shell started");
+    struct kui_app_def def = app_def();
+    kui_app *a = NULL;
+    if (t == NULL || t->shell < 0 || kui_app_create(&def, &a) < 0) {
+        expect(false, "live: the app");
+        tabs_free_all();
+        view_free(&app.view);
+        return;
+    }
+    expect(kui_app_frame(a, SCENE_W, SCENE_H) == 0, "live: the first frame");
+    expect(kui_app_watching(a, t->shell) == MSG_SHELL, "live: the shell is watched");
+    type_line(a, "echo kui-ok");
+    expect(wait_for_shell(a, echoed), "live: typed keys reach the shell, its output the grid");
+    expect(kui_app_watching(a, t->shell) == MSG_SHELL, "live: watched again after reading");
+    type_line(a, "exit");
+    expect(wait_for_shell(a, gone), "live: exit closes the tab");
+    int code = -1;
+    expect(kui_app_done(a, &code) && code == 0, "live: ... and the window with it");
+    kui_app_destroy(a);
+    app.kui = NULL;
+    tabs_free_all();
+    view_free(&app.view);
+}
+
+int terminal_window_selftest(void)
+{
+    window_failures = 0;
+    test_live_shell();
+    kui_app *a = NULL;
+    if (scene_start(&a) < 0) {
+        printf("terminal: window: out of memory\n");
+        return 1;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    expect(kui_app_frame(a, SCENE_W, SCENE_H) == 0, "the first frame");
+    expect(app.area_w == SCENE_W - SCROLLBAR_W && app.area_h == SCENE_H - TAB_STRIP_H,
+           "the text area hears its size");
+    struct tab *b = tabs_active(&app.tabs);
+    expect(b->grid.cols == (app.area_w - 2 * PAD) / app.view.cell_w, "the grid fits it");
+    expect(kui_focused(ui) == ui_text_id(), "the text has the keyboard");
+    expect(strcmp(kui_app_title(a), "build \xE2\x80\x94 Terminal") == 0, "the title");
+
+    /* shortcuts through raw keys: Ctrl+1 shows the first tab, Ctrl+9 the last */
+    press_key(a, KEY_1, '1', MOD_LEFT_CTRL);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.tabs.active == 0, "Ctrl+1: the first tab");
+    press_key(a, KEY_9, '9', MOD_LEFT_CTRL);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.tabs.active == 1, "Ctrl+9: the last tab");
+    /* Ctrl+Shift+F: the find bar, and its field gets the keys */
+    press_key(a, KEY_F, 'F', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    settle(a, SCENE_W, SCENE_H);
+    settle(a, SCENE_W, SCENE_H);
+    expect(b->find_open, "Ctrl+Shift+F opens find");
+    expect(kui_focused(ui) == ui_find_field_id(), "the find field has the keys");
+    expect(app.area_h == SCENE_H - TAB_STRIP_H - FIND_BAR_H, "the text area made room");
+    expect(kui_act_text(ui, ui_find_field_id(), "error", 5, KUI_SOURCE_PERSON, 0) == 0,
+           "typing in the find field");
+    settle(a, SCENE_W, SCENE_H);
+    expect(strcmp(b->find.query, "error") == 0 && b->find.count == 1, "one match");
+    /* a shortcut kui hands over from the field: Ctrl+2 */
+    press_key(a, KEY_1, '1', MOD_LEFT_CTRL);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.tabs.active == 0, "Ctrl+1 from the find field");
+    press_key(a, KEY_2, '2', MOD_LEFT_CTRL);
+    settle(a, SCENE_W, SCENE_H);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.tabs.active == 1 && kui_focused(ui) == ui_find_field_id(),
+           "back, and the find field has the keys again");
+    press_key(a, KEY_ESCAPE, 0x1B, 0);
+    settle(a, SCENE_W, SCENE_H);
+    expect(!b->find_open && kui_focused(ui) == ui_text_id(), "Esc closes find");
+    expect(app.area_h == SCENE_H - TAB_STRIP_H, "the text area grew back");
+    /* the menu, by the Menu key; a command from it */
+    press_key(a, KEY_MENU, 0, 0);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.menu_open, "the Menu key opens the menu");
+    press_key(a, KEY_ESCAPE, 0x1B, 0);
+    settle(a, SCENE_W, SCENE_H);
+    expect(!app.menu_open, "Esc closes it");
+    /* Ctrl+, opens Preferences; a scheme chosen there is applied */
+    press_key(a, KEY_COMMA, ',', MOD_LEFT_CTRL);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.prefs_open, "Ctrl+, opens Preferences");
+    struct kui_msg pick = { .size = sizeof pick, .msg = MSG_SCHEME_0 + 1,
+                            .source = KUI_SOURCE_PERSON };
+    expect(kui_app_deliver(a, &pick), "a scheme chosen");
+    expect(strcmp(app.prefs.scheme, schemes[1].id) == 0, "... is applied");
+    pick.msg = MSG_PREFS;
+    kui_app_deliver(a, &pick);
+    settle(a, SCENE_W, SCENE_H);
+    expect(!app.prefs_open, "Preferences closed");
+    /* a tab's middle click closes it; the last one ends the app */
+    struct gfx_rect tab0;
+    expect(kui_rect_of(ui, ui_tab_id(0), &tab0), "the first tab is there");
+    struct kui_event mid = { .size = sizeof mid, .kind = KUI_EV_POINTER_DOWN, .button = 2,
+                             .x = tab0.x + 8, .y = tab0.y + 8 };
+    kui_app_event(a, &mid);
+    settle(a, SCENE_W, SCENE_H);
+    expect(app.tabs.count == 1, "a middle click closes a tab");
+    press_key(a, KEY_W, 'W', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    int code = -1;
+    expect(app.tabs.count == 0 && kui_app_done(a, &code) && code == 0,
+           "Ctrl+Shift+W on the last tab ends the app");
+    scene_end(a);
+    if (window_failures == 0)
+        printf("terminal: window: all checks passed\n");
+    return window_failures;
 }
 
 /* ------------------------------------------------------------- main -- */
-
-/* How long the loop may sleep: until the next timer is due. */
-static uint64_t next_timeout(void)
-{
-    uint64_t now = uptime_ms();
-    uint64_t wake = UINT64_MAX;
-    struct tab *t = tabs_active(&app.tabs);
-#define AT(when) do { if ((when) < wake) wake = (when); } while (0)
-    if (app.focused && app.prefs.cursor_blink && t != NULL && !t->ended)
-        AT(app.blink_at);
-    if (app.flash_until > 0)
-        AT(app.flash_until);
-    if (app.notice[0] != '\0')
-        AT(app.notice_until);
-    if (app.autoscroll != 0)
-        AT(now + AUTOSCROLL_MS);
-    if (t != NULL && t->find_open && t->find.query[0] != '\0' && finder_stale(&t->find, &t->grid))
-        AT(last_search_ms + FIND_EVERY_MS);
-    if (app.child_count > 0)
-        AT(now + 2000);                 /* collect Files windows that ended */
-#undef AT
-    if (wake == UINT64_MAX)
-        return TIMEOUT_FOREVER;
-    return wake > now ? wake - now : 0;
-}
-
-static void on_timers(void)
-{
-    uint64_t now = uptime_ms();
-    struct tab *t = tabs_active(&app.tabs);
-    if (app.focused && app.prefs.cursor_blink && now >= app.blink_at) {
-        app.view.cursor_on = !app.view.cursor_on;
-        app.blink_at = now + BLINK_MS;
-        app.dirty_text = true;
-    }
-    if (app.flash_until > 0 && now >= app.flash_until) {
-        app.flash_until = 0;
-        app.dirty_all = true;
-    }
-    if (app.notice[0] != '\0' && now >= app.notice_until) {
-        app.notice[0] = '\0';
-        app.dirty_all = true;
-    }
-    if (app.autoscroll != 0 && t != NULL && t->selecting && (app.buttons & BUTTON_LEFT)) {
-        scroll_by(t, app.autoscroll);
-        drag_select(t, app.mouse_x, app.mouse_y);
-    }
-    if (app.child_count > 0)
-        reap_children();
-}
-
-static void remember_size(void)
-{
-    struct gfx_surface *s = surface();
-    if (s->width != app.prefs.width || s->height != app.prefs.height) {
-        struct prefs was = app.prefs;
-        app.prefs.width = s->width;
-        app.prefs.height = s->height;
-        save_prefs(&was);
-    }
-}
 
 int main(int argc, char **argv)
 {
@@ -1440,7 +1729,13 @@ int main(int argc, char **argv)
     } else if (argc == 2) {
         strlcpy(start_folder, argv[1], sizeof start_folder);
     }
+    if (wm_standalone()) {
+        /* Without a desktop there is the console already. */
+        printf("terminal: it runs on the desktop; here, the console is the terminal\n");
+        return 1;
+    }
 
+    app_reset();
     app.settings = settings_open("terminal");
     prefs_load(&app.prefs, app.settings);
     struct audio_info audio;
@@ -1451,36 +1746,8 @@ int main(int argc, char **argv)
         return 1;
     }
     app.view.cursor = app.prefs.cursor;
-
-    int32_t width = app.prefs.width, height = app.prefs.height;
-    if (width <= 0 || height <= 0) {
-        width = 90 * app.view.cell_w + 2 * PAD + SCROLLBAR_W;
-        height = 28 * app.view.cell_h + 2 * PAD + TAB_STRIP_H;
-    }
-    int err = 0;
-    app.window = wm_window_open("Terminal", width, height, WM_FLAG_RESIZABLE, "terminal", &err);
-    if (app.window == NULL) {
-        printf("terminal: can't open a window: %s\n", error_name(err));
-        view_free(&app.view);
-        settings_close(app.settings);
-        return 1;
-    }
-    if (wm_standalone()) {
-        /* Without a desktop there is the console already. */
-        wm_window_close(app.window);
-        view_free(&app.view);
-        settings_close(app.settings);
-        printf("terminal: it runs on the desktop; here, the console is the terminal\n");
-        return 1;
-    }
-    app.tabs.active = -1;
-    app.focused = true;
-    app.visible = true;
-    app.hot = app.pressed = HOT_NONE;
-    app.blink_at = uptime_ms() + BLINK_MS;
     new_tab(start_folder);
     if (app.tabs.count == 0) {
-        wm_window_close(app.window);
         view_free(&app.view);
         settings_close(app.settings);
         printf("terminal: out of memory\n");
@@ -1488,87 +1755,38 @@ int main(int argc, char **argv)
     }
     if (start_command[0] != '\0' && app.tabs.tabs[0]->shell >= 0)
         send_text(app.tabs.tabs[0], start_command, strlen(start_command));
-    app.dirty_all = true;
-    render();
 
-    while (!app.quit) {
-        /* Watch every tab's shell. */
-        int handles[TABS_MAX];
-        struct tab *owners[TABS_MAX];
-        uint32_t ready[TABS_MAX];
-        size_t watched = 0;
-        for (int i = 0; i < app.tabs.count; i++) {
-            struct tab *t = app.tabs.tabs[i];
-            if (t->shell >= 0 && !t->ended) {
-                handles[watched] = t->shell;
-                owners[watched++] = t;
-            }
-        }
-        struct wm_event e;
-        int r = wm_wait_event_any(&e, next_timeout(), handles, watched, ready);
-        if (r < 0)
-            break;
-        if (r == 2) {
-            /* Output: the shown tab first, the rest share the budget. */
-            struct tab *ended[TABS_MAX];
-            int ended_count = 0;
-            for (size_t i = 0; i < watched; i++) {
-                if (ready[i] == 0)
-                    continue;
-                struct tab *t = owners[i];
-                size_t budget = t == tabs_active(&app.tabs) ? READ_BUDGET : READ_BUDGET / 4;
-                if (!on_shell(t, budget))
-                    ended[ended_count++] = t;
-            }
-            notice_changes();
-            /* `exit`: that tab goes (the window with the last one). */
-            for (int k = 0; k < ended_count; k++)
-                for (int i = 0; i < app.tabs.count; i++)
-                    if (app.tabs.tabs[i] == ended[k]) {
-                        ended[k]->ended = true;
-                        close_tab(i);
-                        break;
-                    }
-        } else if (r == 1) {
-            switch (e.type) {
-            case WM_EVENT_GONE:
-            case WM_EVENT_CLOSE:
-                app.quit = true;
-                break;
-            case WM_EVENT_KEY:
-                on_key(&e.input);
-                break;
-            case WM_EVENT_POINTER:
-                on_pointer(&e.input);
-                break;
-            case WM_EVENT_RESIZE:
-                fit_all();
-                break;
-            case WM_EVENT_FOCUS:
-                app.focused = e.on;
-                app.view.cursor_on = true;
-                app.blink_at = uptime_ms() + BLINK_MS;
-                app.dirty_all = true;
-                break;
-            case WM_EVENT_VISIBLE:
-                app.visible = e.on;
-                if (e.on)
-                    app.dirty_all = true;
-                break;
-            default:
-                break;
-            }
-        }
-        on_timers();
-        if ((app.dirty_all || app.dirty_text) && app.visible && !app.quit)
-            render();
+    /* The window's size: the last one (points), or 90 x 28 cells. */
+    struct kui_app_def def = app_def();
+    def.width = app.prefs.width;
+    def.height = app.prefs.height;
+    if (def.width <= 0 || def.height <= 0) {
+        def.width = DEFAULT_COLS * app.view.cell_w + 2 * PAD + SCROLLBAR_W;
+        def.height = DEFAULT_ROWS * app.view.cell_h + 2 * PAD + TAB_STRIP_H;
     }
+    int r = kui_run_app(&def);
+    app.kui = NULL;                     /* gone with kui_run_app */
 
-    remember_size();
-    while (app.tabs.count > 0)
-        tab_destroy(tabs_remove(&app.tabs, app.tabs.count - 1));
-    wm_window_close(app.window);
+    /* Remember the size (points: the text area and its chrome). */
+    if (r >= 0 && app.area_w > 0 && app.area_h > 0) {
+        uint32_t scale = app.scale > 0 ? app.scale : 100;
+        struct tab *t = tabs_active(&app.tabs);
+        int32_t w = (int32_t)((int64_t)app.area_w * 100 / scale) + SCROLLBAR_W;
+        int32_t h = (int32_t)((int64_t)app.area_h * 100 / scale) + TAB_STRIP_H +
+                    (t != NULL && t->find_open ? FIND_BAR_H : 0);
+        if (w != app.prefs.width || h != app.prefs.height) {
+            struct prefs was = app.prefs;
+            app.prefs.width = w;
+            app.prefs.height = h;
+            save_prefs(&was);
+        }
+    }
+    tabs_free_all();
     view_free(&app.view);
     settings_close(app.settings);
+    if (r < 0) {
+        printf("terminal: can't open a window: %s\n", error_name(r));
+        return 1;
+    }
     return 0;
 }

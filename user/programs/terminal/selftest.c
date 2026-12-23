@@ -498,17 +498,19 @@ static void test_schemes_and_prefs(void)
     settings_close(s);
 }
 
-/* The window drawn headless (main.c's scenes), its pixels hashed: the
- * pictures Terminal must keep when it moves to kui (TK7). A changed hash
- * is printed with the new number; the picture is looked at
- * (--golden-out) before the number here changes. */
+/* The window drawn headless through kui (main.c's scenes), its pixels
+ * hashed. Taken on the old window before the move to kui (TK7) and
+ * compared side by side after it: the text, the tabs and the scroll bar
+ * look as before; the find bar, the menu and Preferences are kui's own
+ * controls. A changed hash is printed with the new number; the picture is
+ * looked at (--golden-out) before the number here changes. */
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SCENE_COUNT] = {
-        [SCENE_TABS]  = { "tabs", 0x65deda1786230142ull },
-        [SCENE_FIND]  = { "find", 0x653c7fb33d515be7ull },
-        [SCENE_MENU]  = { "menu", 0x607bed47c78b7aa4ull },
-        [SCENE_PREFS] = { "prefs", 0x9530ce6339e665dcull },
+        [SCENE_TABS]  = { "tabs", 0xaf3568dd0eefecc2ull },
+        [SCENE_FIND]  = { "find", 0xad3e360ba7faa5efull },
+        [SCENE_MENU]  = { "menu", 0xa530ecacd3c1ff34ull },
+        [SCENE_PREFS] = { "prefs", 0xbb9d265c64ff3b45ull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
         struct gfx_surface s;
@@ -537,6 +539,11 @@ int terminal_selftest(const char *golden_out)
     test_tabs();
     test_schemes_and_prefs();
     test_pictures();
+    /* the window itself, driven headless through kui (main.c) */
+    int window = terminal_window_selftest();
+    checks++;
+    if (window != 0)
+        failures++;
 
     if (failures == 0)
         printf("terminal selftest: all %d checks passed\n", checks);
