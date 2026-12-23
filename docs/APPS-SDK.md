@@ -323,6 +323,11 @@ offers Quit; the reason goes to standard error, and the app exits 1.
 
 ### Apps in C on Kovalen UI (TK8b)
 
+kui's C interface is frozen at **1.0** (23 December 2026): from then on
+it only grows, so an app built against 1.0 keeps building
+(docs/TOOLKIT.md section 7b). An app that uses something added later in
+1.x can check `kui_version_minor()` at run time.
+
 An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
 compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.
 Two folders show it, built exactly like this, with nothing from Kovalen

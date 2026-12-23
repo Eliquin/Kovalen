@@ -851,8 +851,55 @@ so C#, Rust and Lua can call it without glue code in C:
    TK8a): it runs on a worker thread and its result comes back as a
    message, `KUI_WHAT_TASK`.
 8. **Versioned**: `kui_version()`, and symbols are only ever added.
-   Something removed or changed gets a new name. Version 1.0 is frozen
-   in TK8; before that, breaking changes are allowed and listed.
+   Something removed or changed gets a new name. **Version 1.0 was
+   frozen on 23 December 2026 (the owner).** Section 7b says how that
+   is checked.
+
+### 7b. The 1.0 freeze, checked
+
+`tests/host/kui_api_1_0.c` is the record of the 1.0 interface: 140
+functions, 9 typedefs, 468 constants and enumerators and the fields of
+32 structs, as compile-time checks. `tools/kui_api_freeze.py` wrote it
+from the headers when the API was frozen. It is never rewritten for a
+1.x change; a 2.0 (the owner's decision) would get a file of its own.
+`make kui-host-test` compiles it against today's headers
+(`tests/host/kui_api_check.sh`). It also proves that the check catches
+three changes the freeze forbids (a return type, an enumerator's value,
+a field's type) and allows two additions (a new function, a new field
+at the end of a struct that starts with `size`).
+
+What may change in 1.x, and how the record allows it:
+
+- **New functions, constants, enumerators and structs**: always.
+- **A struct that starts with `uint32_t size`** (rule 5) may grow at its
+  end. Its fields keep their types and offsets, so a program built
+  against 1.0 still works when it sets `size` to its own `sizeof`.
+- **The *_COUNT enumerators** grow with new tokens and kinds.
+  `struct kui_theme`'s arrays are sized by them, so its size and its
+  fields' offsets are not frozen, only the fields' element types. A
+  program reads a theme only by the token enumerators.
+- **`KUI_VERSION_MINOR`** (`kui_version_minor()`) is raised by each 1.x
+  release that adds something. A program can ask for it at run time.
+- **A file format's version** (`KUI_LAYOUT_VERSION`,
+  `KUI_THEME_VERSION`) may grow when a reader learns a newer format
+  while still reading the old one.
+
+What stays exactly as it is: every prototype, typedef and other
+constant, limits included. A limit that sizes an array is part of a
+struct's layout, so raising one needs a new name. The structs without a
+`size` field also stay exact: `kui_attr`, `kui_cat_element`,
+`kui_cat_hint`, `kui_cat_message`, `kui_cat_prop`, `kui_color`,
+`kui_edges`, `kui_element_out`, `kui_font_spec`, `kui_layout_error`,
+`kui_layout_msg`, `kui_length`, `kui_painter`, `kui_preview_sample`,
+`kui_range`, `kui_setter` and `kui_theme_error`. They are small,
+fixed-shape records. Anything they would need later goes in a new
+struct with a new call. `struct kui_part` holds a `kui_props`, which may
+grow, so only its fields up to it are fixed in place.
+
+The freeze is for the C interface (`kui/kui.h`, `kui/theme.h`,
+`kui/tokens.h`). The Lua scripts' interface (`kuilua.h`) and the layout
+and theme file formats have their own version numbers and are not part
+of this record.
 
 ### 7a. Lifetimes and ownership (TK8a)
 
@@ -1108,6 +1155,7 @@ security review; C is smaller but solves only kui.
    (23 December 2026, TK8d: static at 1.0; a user-space loader later,
    as its own step, when a second shared library is wanted - section
    11a.)
+   (23 December 2026: API 1.0 frozen; section 7b.)
 3. **Light theme**: yes, in TK2, next to the dark one.
 4. **Order**: the toolkit before the Rust step.
 

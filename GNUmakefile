@@ -1179,6 +1179,8 @@ kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layou
 	@python3 tools/golden_png.py build/golden >/dev/null
 	@printf '==> host check: '; build/host/kui_alloc_test res/fonts/fonts.kfp res/themes/dark.theme
 	@printf '==> host check: '; build/host/kui_bench res/fonts/fonts.kfp --selftest
+	@mkdir -p build/host
+	@printf '==> host check: '; sh tests/host/kui_api_check.sh build/host
 host-tests: kui-host-test
 
 # The QEMU runs put the same archives on their host-made disk

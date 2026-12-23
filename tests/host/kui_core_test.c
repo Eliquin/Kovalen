@@ -4291,6 +4291,7 @@ int main(int argc, char **argv)
     if (!kui_host_fonts(argv[1]) || !read_theme(argv[2], &dark) || !read_theme(argv[3], &light))
         return 2;
     CHECK(kui_version() == KUI_VERSION, "version");
+    CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
     test_line_clip();
     test_layout();
     test_ids();

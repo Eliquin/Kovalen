@@ -62,8 +62,15 @@
 #include "gfx/damage.h"
 #include "kui/theme.h"
 
-#define KUI_VERSION 1                   /* kui_version(): what this header is */
+/* The API's version (docs/TOOLKIT.md section 7, rule 8). 1.0 was frozen
+ * on 23 December 2026: from then on symbols are only ever added, and
+ * tests/host/kui_api_1_0.c fails the build on anything else. Each 1.x
+ * release that adds something raises KUI_VERSION_MINOR, so a program can
+ * ask at run time whether the kui it runs with has what it needs. */
+#define KUI_VERSION       1             /* kui_version(): the major version  */
+#define KUI_VERSION_MINOR 0             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
+uint32_t kui_version_minor(void);
 
 typedef struct kui_ui kui_ui;
 typedef uint64_t kui_id;

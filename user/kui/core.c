@@ -27,6 +27,11 @@ uint32_t kui_version(void)
     return KUI_VERSION;
 }
 
+uint32_t kui_version_minor(void)
+{
+    return KUI_VERSION_MINOR;
+}
+
 /* ----------------------------------------------------------- helpers -- */
 
 int32_t kui__px(const struct kui_ui *ui, int32_t points)
