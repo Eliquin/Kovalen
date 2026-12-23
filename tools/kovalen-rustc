@@ -17,4 +17,4 @@ kv_rust_tool=kovalen-rustc
 exec rustc --target "$KV_RUST_TARGET" \
     -C link-self-contained=no -C "linker=$KV_RUST_LINKER" \
     -C relocation-model=static -C target-feature=+crt-static -C panic=abort \
-    -L "native=$KV_RUST_UNWIND" --cfg=rustix_use_libc "$@"
+    -L "native=$KV_RUST_UNWIND" --cfg=rustix_use_libc --cfg=kovalen "$@"

@@ -124,6 +124,12 @@ if [ -n "${TEST_SMP:-}" ]; then
         EXTRA_QEMU_ARGS+=(-accel tcg,thread=multi)
     fi
 fi
+# Set TEST_MONITOR=PATH for QEMU's monitor on a Unix socket there, e.g. to
+# take a screenshot during a test (`screendump FILE.ppm`; docs/RUST.md
+# section 8 does so for the Rust window test).
+if [ -n "${TEST_MONITOR:-}" ]; then
+    EXTRA_QEMU_ARGS+=(-monitor "unix:${TEST_MONITOR},server,nowait")
+fi
 
 # --- the disks ----------------------------------------------------------------
 MKFS="$(command -v mkfs.fat || command -v /sbin/mkfs.fat || command -v /usr/sbin/mkfs.fat || true)"

@@ -1,0 +1,28 @@
+# glowmoth - a small game in Rust in a Kovalen window, through winit and
+# softbuffer with Kovalen's back ends (docs/RUST.md section 8). A test
+# program for now: on the test images only (RUST_PROGRAMS).
+#
+# winit, softbuffer and raw-window-handle come from crates.io, unpacked
+# and patched by tools/fetch_rust_crates.sh into build/rust/crates/ (the
+# [patch] below); the rest of their dependencies are plain crates.io
+# crates, pinned with their SHA-256 in Cargo.lock and fetched by cargo.
+[package]
+name = "glowmoth"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "=0.4.8", default-features = false }
+kovalen-window = { path = "../lib/kovalen-window" }
+
+[patch.crates-io]
+winit = { path = "../../../build/rust/crates/winit-0.30.13" }
+softbuffer = { path = "../../../build/rust/crates/softbuffer-0.4.8" }
+raw-window-handle = { path = "../../../build/rust/crates/raw-window-handle-0.6.2" }
+
+[profile.release]
+opt-level = 2
+debug = 1

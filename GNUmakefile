@@ -184,7 +184,7 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # whose list of hashes names every program in PROGRAMS - never need Rust
 # installed. The test image needs it (rustup, and `rustup target add
 # x86_64-unknown-linux-musl`); tools/kovalen-rust-env.sh says so if not.
-RUST_PROGRAMS := rusthello rusttests
+RUST_PROGRAMS := glowmoth rusthello rusttests
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
 # (tests/abi-v1/), at test time, never committed. Test ISO only.

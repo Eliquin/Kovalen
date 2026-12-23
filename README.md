@@ -2299,6 +2299,16 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   chain, in the Rust test programs of the test images only (docs/RUST.md
   section 6; `tools/rust_notices.sh` writes their notices). Never
   committed, nothing fetched by this repository.
+- [winit](https://github.com/rust-windowing/winit) 0.30.13 (Apache-2.0),
+  [softbuffer](https://github.com/rust-windowing/softbuffer) 0.4.8 (MIT OR
+  Apache-2.0) and raw-window-handle 0.6.2 (MIT OR Apache-2.0 OR Zlib) by
+  the rust-windowing contributors, with Kovalen back ends (docs/RUST.md
+  section 8): fetched from crates.io with their SHA-256s by
+  `tools/fetch_rust_crates.sh` and patched from `user/rust/patches/`,
+  never committed; their small dependencies (bitflags, cursor-icon, dpi,
+  smol_str, tracing, pin-project-lite, cfg_aliases: MIT and/or Apache-2.0)
+  are pinned in the program's `Cargo.lock`. In the Rust test program
+  `glowmoth`, on the test images only.
 - Mozilla's root certificates (MPL-2.0), as curl's project extracts them:
   `/res/certs/roots.pem`, unchanged; fetched with its checksum by
   `tools/fetch_cacerts.sh`, never committed.

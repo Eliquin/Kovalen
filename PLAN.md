@@ -1168,6 +1168,32 @@ avtest,frames,libc_bench`) 28/28 on 1 CPU; `make rust-check-test`;
 `make bench KBENCH=rust` (docs/RUST.md section 5). The full `make test`
 did NOT run.
 
+**Rust step 4, first half: windows (23 December 2026, wip/rust-winit;
+docs/RUST.md section 8): done, not yet on the Legion.** Rust programs
+open Kovalen windows through winit 0.30.13 and softbuffer 0.4.8, each
+with a Kovalen back end (`user/rust/patches/`: new files and a small
+patch, applied by `tools/fetch_rust_crates.sh` to the crates fetched from
+crates.io by SHA-256; raw-window-handle 0.6.2 gains a Kovalen handle),
+over a safe crate `kovalen-window` (`user/rust/lib/`) and a flat C
+interface to the window client (`user/wm/wm_flat.c`, in the musl bridge).
+winit picks it by `--cfg=kovalen`, which `kovalen-cargo` and
+`kovalen-rustc` now pass. `rust_check_program.sh` takes the bridge as an
+optional third argument (its functions make Kovalen's own system calls).
+The test program `glowmoth` (an original game, plain winit + softbuffer
+code; test images only) checks its rules and three golden pictures, then
+hostile sizes and calls in a real window, then is played by the KTEST
+`rust_window_game_plays_resizes_and_closes` (keys, pointer, click,
+maximize, Alt+F4). Licences: winit Apache-2.0, the rest MIT and/or
+Apache-2.0 (or Zlib); nothing GPL, LGPL, AGPL or MPL. glowmoth: 1,041,712
+bytes shipped. Tests: the new KTEST with every Rust and musl-window test
+(`KTEST=rust_,a_rust,musl_window REPEAT=2`, 17 tests twice in one boot) on
+1 CPU 34/34 and on 4 CPUs 34/34; `make rust-check-test`. A screenshot of
+the maximized game in its window was taken in the test (TEST_MONITOR,
+docs/RUST.md 8.2). Reviewed by our own careful read only, no fresh
+agent's review yet. The full `make test` did NOT run.
+Open: K610 (egui, next), K611 (clipboard, drag and drop, IME), K612 (the
+Legion), K613 (the test images fetch crates).
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3290,6 +3316,10 @@ confirming.
 | K586 | Kovalen promises a mapping's memory when it is made (no overcommit, mm/user_memory.h), and Rust's std gives every thread a 2 MiB stack: on the 256 MiB test machine a program gets about 80 such threads (rusttests threads reports the number), where Linux's overcommit allows thousands. Not a bug (it is the design: a program is told no at mmap, not killed later), but programs that start many threads (thread pools sized by core count are fine; one thread per connection is not) meet it sooner. Options for the owner: a `MAP_NORESERVE`/grow-on-demand stack kind (stack pages promised as they are touched, with a per-program bound), or nothing (programs pass `stack_size`) | Rust step 1 | open (owner decides) |
 | K587 | std features that read `/proc`, which Kovalen does not have: `std::env::current_exe` (`/proc/self/exe`: an error), thread names (`pthread_setname_np` writes `/proc/self/task/N/comm`: the name never reaches the kernel or Task Manager), backtrace symbols (`RUST_BACKTRACE`, the program's own file through `/proc/self/exe`). Fix in the musl layer, not a `/proc`: `readlink("/proc/self/exe")` answered with the program's path (the kernel knows it), and `pthread_setname_np` on a Kovalen thread-name call if one is added | Rust step 1 | open |
 | K588 | A Rust program starts slower than a C one on the same musl: `rusthello quiet` 52.8 ms against `muslhello quiet` 19.2 ms, started and waited for (`make bench KBENCH=rust`, QEMU without KVM, 4 CPUs; the median of 21). Not broken down yet: std's own set-up (poll on fds 0-2, two `sigaction`s, the signal stack's `mmap` + `mprotect` + `sigaltstack`) is a few system calls, so most is likely the bigger file (620 KB against 156 KB: more pages faulted in from the page cache) and Rust's start-up code. Measure on the Legion, then break it down with `profile` before changing anything | Rust step 1 | open |
+| K610 | egui on Kovalen (Rust step 4's second half): egui with a processor renderer (its shapes and text drawn into the softbuffer picture) over the winit back end, with a demo and a golden test; the way to WordCraft. Not started: the winit/softbuffer back end came first (docs/RUST.md section 8) | Rust step 4 | open (next) |
+| K611 | The flat window interface (`user/wm/wm_flat.h`) and so winit's back end have no clipboard, drag and drop or IME yet (winit has no clipboard of its own; egui and WordCraft need ours): add them over `wm.h`'s clipboard and drag calls, each with a test | Rust step 4 | open |
+| K612 | Rust windows not yet on the Legion: check glowmoth there (a test-image program for now), and measure the frame pacing (frame callbacks against the 250 ms fallback) and `kvw_present`'s copy per frame at the panel's size before changing anything | Rust step 4 | open (owner) |
+| K613 | Building the test images now fetches glowmoth's crates.io dependencies (`kovalen-cargo fetch --locked`; pinned by SHA-256 in its Cargo.lock) and the three patched crates (`tools/fetch_rust_crates.sh`, cached in `external/rust-crates/`) when cargo's cache lacks them: a machine with no network builds them only with a warm cache. Vendor them into `external/` (`cargo vendor`, checked) if offline builds are wanted | Rust step 4 | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

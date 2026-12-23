@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# rust_check_program.sh PROGRAM LIBC.A - check a Rust program built for
+# rust_check_program.sh PROGRAM LIBC.A [KOVALEN-LIB.A...] - check a Rust program built for
 # Kovalen (docs/RUST.md section 3.3) before it goes on an image. Run by
 # user/rust/rust.mk after every link; fails loudly, naming what is wrong:
 #
@@ -20,16 +20,26 @@
 #      Linux system call itself (inline assembly, the `sc` or `syscalls`
 #      crates, rustix's linux_raw back end) would reach the kernel with a
 #      Linux number and fail in a confusing way, so it is refused here.
+#      KOVALEN-LIB.A: Kovalen's own C libraries the program links - the
+#      musl bridge, libkovalen-musl.a (windows, drawing, sound; docs/
+#      MUSL.md section 3.1), whose functions make KOVALEN's system calls
+#      through kovalen.h, as every native program does. Their functions
+#      are allowed too (C names: a Rust function's name is mangled, so it
+#      can't pass for one of them).
 # =============================================================================
 set -eu
-prog=${1:?usage: rust_check_program.sh PROGRAM LIBC.A}
-libc=${2:?usage: rust_check_program.sh PROGRAM LIBC.A}
+prog=${1:?usage: rust_check_program.sh PROGRAM LIBC.A [KOVALEN-LIB.A...]}
+libc=${2:?usage: rust_check_program.sh PROGRAM LIBC.A [KOVALEN-LIB.A...]}
+shift 2
 fail() {
     echo "rust_check_program: $prog: $*" >&2
     exit 1
 }
 [ -f "$prog" ] || fail "no such file"
 [ -f "$libc" ] || fail "no C library $libc"
+for lib in "$@"; do
+    [ -f "$lib" ] || fail "no Kovalen library $lib"
+done
 
 readelf -nW "$prog" | grep -q '^ *Kovalen ' ||
     fail "no Kovalen note: it was not linked with Kovalen's crt1.o (tools/kovalen-musl-gcc)"
@@ -48,7 +58,7 @@ fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rust_check.XXXXXX")
 trap 'rm -f "$tmp/libc" "$tmp/callers" "$tmp/foreign"; rmdir "$tmp"' EXIT
-nm --defined-only "$libc" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TtWi]$/ { print $3 }' |
+nm --defined-only "$libc" "$@" 2> /dev/null | awk 'NF == 3 && $2 ~ /^[TtWi]$/ { print $3 }' |
     sort -u > "$tmp/libc"
 [ -s "$tmp/libc" ] || fail "no functions read from $libc"
 objdump -d --no-show-raw-insn "$prog" |

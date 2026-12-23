@@ -31,6 +31,11 @@
 #                    makes it call libc, i.e. Kovalen's musl. Other crates
 #                    with raw system calls are refused after the link
 #                    (tools/rust_check_program.sh).
+#   --cfg=kovalen    says "Kovalen" to crates that have a Kovalen back end
+#                    (Rust's target says Linux): winit and softbuffer with
+#                    Kovalen's patches choose Kovalen's windows by it
+#                    (docs/RUST.md section 8), and Cargo.toml can use
+#                    [target.'cfg(kovalen)'.dependencies].
 #   -L native=DIR    the folder with ONLY libunwind.a, which the prebuilt
 #                    standard library names (-lunwind) for backtraces.
 #                    Taking it from the self-contained folder would put

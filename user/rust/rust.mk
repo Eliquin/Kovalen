@@ -19,12 +19,25 @@
 # test images only, so `make` and `make release` never need Rust; the test
 # image (and so `make test`) does, and says so clearly when it is missing.
 #
+# A crate may use Kovalen's windows (docs/RUST.md section 8): the
+# kovalen-window crate (user/rust/lib/), and winit, softbuffer and
+# raw-window-handle with Kovalen's back ends (user/rust/patches/, applied
+# by tools/fetch_rust_crates.sh into build/rust/crates/). Such a crate
+# links Kovalen's C window library from the musl bridge
+# (libkovalen-musl.a), so every crate is built after it, and the check is
+# told that its functions are Kovalen's own.
+#
 #   make rust          build every Rust program
 # =============================================================================
 RUST_DIR      := build/rust
 RUST_TOOLS    := tools/kovalen-rustc tools/kovalen-cargo tools/kovalen-rust-env.sh \
                  tools/rust_check_program.sh
 RUST_DEPS     := $(RUST_TOOLS) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/rust/rust.mk
+# The patched crates: fetched (SHA-256 checked), unpacked and patched again
+# whenever the script or a patch changes.
+RUST_PATCHED     := $(RUST_DIR)/crates/.patched
+RUST_PATCH_FILES := $(shell find user/rust/patches -type f)
+RUST_LIB_FILES   := $(shell find user/rust/lib -path '*/target' -prune -o -type f -print)
 RUST_CRATE_PROGRAMS  := $(patsubst user/rust/%/Cargo.toml,%,$(wildcard user/rust/*/Cargo.toml))
 RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
                           $(patsubst user/rust/%/main.rs,%,$(wildcard user/rust/*/main.rs)))
@@ -47,18 +60,27 @@ $(addprefix $(RUST_DIR)/bin/,$(RUST_SINGLE_PROGRAMS)): $(RUST_DIR)/bin/%: user/r
 	@tools/rust_check_program.sh $@.new $(MUSL_LIBC)
 	@mv -f $@.new $@
 
+$(RUST_PATCHED): tools/fetch_rust_crates.sh $(RUST_PATCH_FILES)
+	@echo "  FETCH Rust crates (winit, softbuffer, raw-window-handle)"
+	@tools/fetch_rust_crates.sh
+	@touch $@
+
 # A crate: cargo, with its own Cargo.lock (--locked: a build never changes
-# it; --offline: nothing is fetched here, these crates have no
-# dependencies). Every file of the crate but its target/ is a dependency.
+# it, and every crate it names is pinned there by SHA-256). `cargo fetch`
+# gets the crates.io dependencies first (nothing when cargo's cache has
+# them); the build itself is --offline. Every file of the crate but its
+# target/ is a dependency.
 define rust_crate
 $(RUST_DIR)/bin/$(1): $(shell find user/rust/$(1) -path user/rust/$(1)/target -prune -o -type f -print) \
-                      $(RUST_DEPS)
+                      $(RUST_DEPS) $(RUST_LIB_FILES) $(RUST_PATCHED) $(KOVALEN_MUSL_LIB)
 	@echo "  CARGO $$@"
 	@mkdir -p $$(dir $$@)
-	+@tools/kovalen-cargo build --quiet --release --locked --offline \
+	+@tools/kovalen-cargo fetch --quiet --locked --manifest-path user/rust/$(1)/Cargo.toml
+	+@KOVALEN_MUSL_BRIDGE=$(abspath $(KOVALEN_MUSL_DIR)) tools/kovalen-cargo build --quiet \
+	    --release --locked --offline \
 	    --manifest-path user/rust/$(1)/Cargo.toml --target-dir $(abspath $(RUST_DIR))/cargo
 	@cp $(RUST_DIR)/cargo/x86_64-unknown-linux-musl/release/$(1) $$@.new
-	@tools/rust_check_program.sh $$@.new $(MUSL_LIBC)
+	@tools/rust_check_program.sh $$@.new $(MUSL_LIBC) $(KOVALEN_MUSL_LIB)
 	@mv -f $$@.new $$@
 endef
 $(foreach p,$(RUST_CRATE_PROGRAMS),$(eval $(call rust_crate,$(p))))
