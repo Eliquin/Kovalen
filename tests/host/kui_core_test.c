@@ -4620,6 +4620,51 @@ static void test_raw_keys(void)
     kui_app_destroy(app);
 }
 
+/* TK7: the middle button on a tab sends KUI_WHAT_MIDDLE with its value;
+ * not on a disabled one; a tracked element's press carries the
+ * modifiers held. */
+static void test_middle_and_modifiers(void)
+{
+    kui_ui *ui = new_ui();
+    static const struct kui_painter pa = { 0 };
+    kui_begin(ui, 400, 200);
+    kui_row(ui, KUI_KEY("r"), .gap = 4) {
+        kui_tab(ui, "One", KUI_KEY("t1"), .variant = KUI_TAB_PAGE, .msg = 5, .value = 3);
+        kui_tab(ui, "Off", KUI_KEY("t2"), .variant = KUI_TAB_PAGE, .msg = 5, .value = 4,
+                .flags = KUI_DISABLED);
+        kui_custom(ui, KUI_KEY("c"), .width = KUI_FIXED(60), .height = KUI_FIXED(30),
+                   .painter = &pa, .msg = 6, .flags = KUI_TRACK);
+    }
+    CHECK(kui_end(ui) == 0, "middle frame");
+    kui_id row = kui_child_id(root_id(), kui_key("r"));
+    struct gfx_rect t1 = rect_of(ui, kui_child_id(row, kui_key("t1")));
+    struct gfx_rect t2 = rect_of(ui, kui_child_id(row, kui_key("t2")));
+    struct gfx_rect c = rect_of(ui, kui_child_id(row, kui_key("c")));
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 2,
+                           .x = t1.x + 5, .y = t1.y + 5 };
+    kui_event(ui, &e);
+    struct kui_msg m;
+    CHECK(kui_message(ui, &m) && m.msg == 5 && m.what == KUI_WHAT_MIDDLE && m.value == 3,
+          "middle on a tab");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    while (kui_message(ui, &m))
+        ;
+    e.kind = KUI_EV_POINTER_DOWN;
+    e.x = t2.x + 5;
+    e.y = t2.y + 5;
+    kui_event(ui, &e);
+    CHECK(!kui_message(ui, &m), "not on a disabled tab");
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    e = (struct kui_event){ .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                            .x = c.x + 5, .y = c.y + 5, .modifiers = KUI_MOD_SHIFT };
+    kui_event(ui, &e);
+    CHECK(kui_message(ui, &m) && m.msg == 6 && m.what == KUI_WHAT_DOWN &&
+          m.modifiers == KUI_MOD_SHIFT, "Shift with a tracked press");
+    kui_destroy(ui);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -4675,6 +4720,7 @@ int main(int argc, char **argv)
     test_system_prefs();
     test_changed_parts();
     test_raw_keys();
+    test_middle_and_modifiers();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

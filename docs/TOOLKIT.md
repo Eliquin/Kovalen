@@ -826,7 +826,11 @@ while it has the keys and no menu or dialog does, kui_run hands every
 platform key event to update untouched (`KUI_WHAT_RAW_KEY`,
 `kui_msg.raw`; `kui_app_raw_key` for a self-test) - no Tab focus moves,
 access keys, shortcuts or undo; the program offers its own keys out.
-Only the person's keys: agents still act through kui_act. Still
+Only the person's keys: agents still act through kui_act. Pointer
+messages of a `KUI_TRACK` element carry the modifiers held
+(`kui_msg.modifiers`: Terminal's Shift+click), the middle button on an
+element with a message sends `KUI_WHAT_MIDDLE` (a tab closes so), and
+`KUI_MARK_PLUS` draws a new tab's "+". Still
 to come: 2 (several windows), 4 (drag and drop), 6 (the document
 element, the owner's design first) and 7's opening animation.
 

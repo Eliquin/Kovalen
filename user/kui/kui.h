@@ -1198,6 +1198,10 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 /* 1.1 (TK7): a KUI_RAW_KEYS element's key event: kui_msg.raw and
  * .raw_size, valid only during that update (kui_app_raw_key) */
 #define KUI_WHAT_RAW_KEY   26
+/* 1.1 (TK7): the middle button pressed on an element with a .msg that
+ * takes clicks (a control, a KUI_TRACK custom element): .value its
+ * .value. A browser's or a terminal's tab closes so. */
+#define KUI_WHAT_MIDDLE    27
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1248,6 +1252,9 @@ struct kui_msg {
     const void *raw;                    /* KUI_WHAT_RAW_KEY: the platform's
                                            event, during the update only     */
     uint32_t raw_size;
+    uint32_t modifiers;                 /* KUI_MOD_... when the button went
+                                           down: a KUI_TRACK element's
+                                           messages and KUI_WHAT_MIDDLE      */
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
 bool kui_message(kui_ui *ui, struct kui_msg *out);

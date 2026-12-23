@@ -1626,7 +1626,8 @@ static void track_msg(struct kui_ui *ui, int32_t i, uint32_t what, int32_t x, in
     const struct kui_node *n = &ui->nodes[i];
     struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
                          .source = KUI_SOURCE_PERSON, .what = what, .x = x - n->r.x,
-                         .y = y - n->r.y, .value = value, .last = last };
+                         .y = y - n->r.y, .value = value, .last = last,
+                         .modifiers = ui->press_mods };
     post(ui, &m);
 }
 
@@ -2640,6 +2641,21 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                               : ui->nodes[i].kind == KUI_SHARE ? ui->nodes[i].parent : i;
                 if (owner != KUI_NONE && kui__focusable(&ui->nodes[owner]))
                     ui->focus = ui->nodes[owner].id;
+                result |= KUI_HANDLED;
+            }
+            break;
+        }
+        if (e->button == 2) {           /* the middle button (1.1) */
+            int32_t i = target_at(ui, e->x, e->y);
+            if (i != KUI_NONE && ui->nodes[i].p.msg != 0 &&
+                !(kui__state(ui, i) & KUI_ST_DISABLED) &&
+                (kui__focusable(&ui->nodes[i]) || tracked(ui, i))) {
+                const struct kui_node *n = &ui->nodes[i];
+                struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                                     .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_MIDDLE,
+                                     .value = n->p.value, .x = e->x - n->r.x,
+                                     .y = e->y - n->r.y, .modifiers = e->modifiers };
+                post(ui, &m);
                 result |= KUI_HANDLED;
             }
             break;
