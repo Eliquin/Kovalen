@@ -303,8 +303,8 @@ static struct palette colors(void)
         p.ink = FLAT_TEXT;
         p.plain = FLAT_TEXT;
         p.dim = FLAT_TEXT_DIM;
-        p.faded = gfx_rgb(0x70, 0x70, 0x70);
-        p.line = gfx_rgba(0x80, 0x80, 0x80, 0x60);
+        p.faded = look.dark ? gfx_rgb(0x70, 0x70, 0x70) : shell_tint(0x60);
+        p.line = look.field_border;
         p.arrow = FLAT_TEXT_DIM;
     } else {
         p.ink = gfx_rgb(0x1E, 0x39, 0x5B);
@@ -405,29 +405,29 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         bool is_today = day == today_day;
         struct gfx_rect dot = gfx_rect_make(r.x + (r.w - 28) / 2, r.y + 1, 28, 28);
         if (is_today && flat()) {
-            gfx_fill_round_rect(s, dot, 14, ACCENT);
+            gfx_fill_round_rect(s, dot, 14, look.accent);
         } else if (is_today) {
             gfx_fill_round_rect(s, gfx_rect_inset(r, -1), 3, gfx_rgb(0xDC, 0xEB, 0xFC));
             gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 3, 1, gfx_rgb(0x3C, 0x7F, 0xB1));
         } else if (day == sel_day) {
             if (flat())
-                gfx_fill_round_rect(s, dot, 14, gfx_rgba(255, 255, 255, 0x30));
+                gfx_fill_round_rect(s, dot, 14, shell_tint(0x30));
             else
                 draw_selection(s, gfx_rect_inset(r, -1));
         } else if (hovered(P_CELL, i)) {
             if (flat())
-                gfx_fill_round_rect(s, dot, 14, gfx_rgba(255, 255, 255, 0x18));
+                gfx_fill_round_rect(s, dot, 14, shell_tint(0x18));
             else
                 draw_glass_hover(s, gfx_rect_inset(r, -1), false);
         }
         if (day == sel_day && cp.ring) {
             if (flat())
                 gfx_draw_circle(s, (float)dot.x + 14.0f, (float)dot.y + 14.0f, 14.5f, 1.5f,
-                                is_today ? FLAT_TEXT : FLAT_ACCENT);
+                                is_today ? look.on_accent : FLAT_ACCENT);
             else
                 gfx_draw_round_rect(s, gfx_rect_inset(r, -1), 3, 1, gfx_rgb(0x2C, 0x62, 0x8B));
         }
-        uint32_t ink = is_today && flat() ? FLAT_TEXT
+        uint32_t ink = is_today && flat() ? look.on_accent
                      : !this_month ? pal->faded
                      : cal_weekday_of_day(day) >= 6 ? pal->dim : pal->plain;
         char num[4];
@@ -435,8 +435,8 @@ static void draw_days(struct gfx_surface *s, const struct palette *pal)
         gfx_draw_text_in(s, is_today ? desktop.font_bold : desktop.font,
                          gfx_rect_make(r.x, r.y, r.w, r.h - 4), num, GFX_ALIGN_CENTER, ink);
         if (cp.busy[i]) {
-            uint32_t dc = is_today && flat() ? FLAT_TEXT : this_month ? ACCENT
-                                                                      : gfx_with_alpha(ACCENT, 0x80);
+            uint32_t dc = is_today && flat() ? look.on_accent : this_month ? look.accent
+                                                                      : gfx_with_alpha(look.accent, 0x80);
             gfx_fill_circle(s, (float)r.x + (float)r.w / 2.0f, (float)r.y + (float)r.h - 6.0f,
                             2.0f, dc);
         }
@@ -466,7 +466,7 @@ static void draw_zoomed(struct gfx_surface *s, const struct palette *pal)
                 continue;
         }
         if (current && flat())
-            gfx_fill_round_rect(s, r, 8, ACCENT);
+            gfx_fill_round_rect(s, r, 8, look.accent);
         else if (current)
             draw_selection(s, r);
         else if (hovered(P_CELL, i))
@@ -476,7 +476,7 @@ static void draw_zoomed(struct gfx_surface *s, const struct palette *pal)
         else if (focused && !current)
             gfx_draw_round_rect(s, r, 8, 1, pal->line);
         gfx_draw_text_in(s, current ? desktop.font_bold : desktop.font, r, text, GFX_ALIGN_CENTER,
-                         current && flat() ? FLAT_TEXT : outside ? pal->faded : pal->plain);
+                         current && flat() ? look.on_accent : outside ? pal->faded : pal->plain);
     }
 }
 
@@ -543,9 +543,8 @@ static void draw_agenda(struct gfx_surface *s, const struct palette *pal)
     /* The add box. */
     struct gfx_rect f = field_rect();
     if (flat()) {
-        gfx_fill_round_rect(s, f, 8, gfx_rgba(0, 0, 0, 0x40));
-        gfx_draw_round_rect(s, f, 8, 1, cp.field_focus ? FLAT_ACCENT
-                                                       : gfx_rgba(0x80, 0x80, 0x80, 0x60));
+        gfx_fill_round_rect(s, f, 8, look.field);
+        gfx_draw_round_rect(s, f, 8, 1, cp.field_focus ? FLAT_ACCENT : look.field_border);
         struct gfx_rect t = gfx_rect_make(f.x + 10, f.y, f.w - 20, f.h);
         if (cp.add.length == 0) {
             gfx_draw_text_in(s, desktop.font, t,

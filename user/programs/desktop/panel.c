@@ -49,9 +49,9 @@
 #define WL_MAX          (MAX_WINDOWS + 16)
 
 /* The panel's colours (ByteShell's Pantheon palette, dark). */
-#define PANEL_BACKGROUND    gfx_rgba(0x12, 0x12, 0x12, 0xB8)
-#define PANEL_EDGE          gfx_rgba(0, 0, 0, 0x50)
-#define PILL_BACKGROUND     gfx_rgba(255, 255, 255, 0x22)
+#define PANEL_BACKGROUND    (look.panel)
+#define PANEL_EDGE          (look.panel_edge)
+#define PILL_BACKGROUND     (look.panel_pill)
 
 enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_TRAY, PART_KEYBOARD,
             PART_POWER, PART_BATTERY, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP };
@@ -306,9 +306,9 @@ static void draw_part_background(struct gfx_surface *s, enum part p)
         /* Windows 7's corner: set off by a line, lit under the pointer. */
         struct gfx_rect r = desktop_strip_rect();
         if (hover == p)
-            gfx_fill_rect(s, r, gfx_rgba(255, 255, 255, pressed == p ? 0x3A : 0x26));
-        gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, gfx_rgba(255, 255, 255, 0x30));
-        gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, gfx_rgba(0, 0, 0, 0x60));
+            gfx_fill_rect(s, r, shell_tint(pressed == p ? 0x3A : 0x26));
+        gfx_draw_vline(s, r.x, r.y + 4, r.h - 8, shell_tint(0x30));
+        gfx_draw_vline(s, r.x - 1, r.y + 4, r.h - 8, look.dark ? gfx_rgba(0, 0, 0, 0x60) : look.panel);
         return;
     }
     struct gfx_rect r = pill(part_rect(p));
@@ -394,7 +394,7 @@ void panel_draw(struct gfx_surface *s)
     }
     struct gfx_rect kr = keyboard_rect();
     struct gfx_rect box = gfx_rect_make(kr.x + 9, mid - 8, kr.w - 18, 16);
-    gfx_draw_round_rect(s, box, 4, 1, gfx_rgba(255, 255, 255, 0xB0));
+    gfx_draw_round_rect(s, box, 4, 1, shell_tint(0xB0));
     gfx_draw_text_in(s, desktop.font_small, box, layout_code(), GFX_ALIGN_CENTER, FLAT_TEXT);
     struct gfx_rect pr = power_rect();
     draw_power_glyph(s, (float)pr.x + (float)pr.w / 2.0f, (float)mid + 1.0f, FLAT_TEXT);
@@ -548,7 +548,7 @@ static void wl_draw(struct gfx_surface *s)
         struct gfx_rect b = wl_mode_button(m);
         bool current = (m == 2) == wl.icons_only;
         if (current)
-            gfx_fill_round_rect(s, b, 5, gfx_rgba(0, 0, 0, 0x50));
+            gfx_fill_round_rect(s, b, 5, look.dark ? gfx_rgba(0, 0, 0, 0x50) : shell_tint(0x14));
         if (wl.hover_mode == m)
             draw_flat_hover(s, b, 5, false);
         uint32_t c = current ? FLAT_TEXT : FLAT_TEXT_DIM;
@@ -566,7 +566,7 @@ static void wl_draw(struct gfx_surface *s)
                     gfx_fill_rect(s, gfx_rect_make(cx - 5 + k * 6, cy - 5 + r * 6, 4, 4), c);
         }
     }
-    gfx_draw_hline(s, p.x + 10, p.y + WL_HEADER - 2, p.w - 20, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+    gfx_draw_hline(s, p.x + 10, p.y + WL_HEADER - 2, p.w - 20, look.separator);
 
     if (wl.windows == 0)
         gfx_draw_text_in(s, desktop.font, gfx_rect_make(p.x, p.y + WL_HEADER, p.w, WL_ROW),

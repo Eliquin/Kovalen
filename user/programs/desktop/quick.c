@@ -152,7 +152,7 @@ static enum target target_at(int32_t x, int32_t y)
 static void separator(struct gfx_surface *s, int32_t y)
 {
     gfx_draw_hline(s, popup.rect.x + PAD, y, popup.rect.w - 2 * PAD,
-                   gfx_rgba(0x80, 0x80, 0x80, 0x50));
+                   look.separator);
 }
 
 /* A magnifying glass: the Search button (it opens the Search app). */
@@ -251,7 +251,7 @@ static void quick_draw(struct gfx_surface *s)
 
     /* You: a round picture, your name, how long it has been up. */
     float ax = (float)(p.x + PAD + 22), ay = (float)(header_y() + 32);
-    gfx_fill_circle(s, ax, ay, 22.0f, gfx_rgb(0x3A, 0x3A, 0x3A));
+    gfx_fill_circle(s, ax, ay, 22.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
     const struct icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 15, (int32_t)ay - 15, 30, 30), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -270,7 +270,7 @@ static void quick_draw(struct gfx_surface *s)
     struct gfx_rect g = search_rect();
     float gx = (float)g.x + 16.0f, gy = (float)g.y + 16.0f;
     gfx_fill_circle(s, gx, gy, 16.0f,
-                    gfx_rgba(255, 255, 255, q.hover == T_SEARCH ? (q.pressed == T_SEARCH ? 0x3A : 0x26)
+                    shell_tint(q.hover == T_SEARCH ? (q.pressed == T_SEARCH ? 0x3A : 0x26)
                                                               : 0x12));
     draw_magnifier(s, gx, gy, FLAT_TEXT);
     separator(s, bright_y());
@@ -281,12 +281,12 @@ static void quick_draw(struct gfx_surface *s)
     struct gfx_rect t = track_rect();
     draw_sun(s, (float)(p.x + PAD + 10), (float)t.y + 3.0f, FLAT_TEXT);
     int32_t fill = (int32_t)((int64_t)(brightness - BRIGHT_MIN) * t.w / (BRIGHT_MAX - BRIGHT_MIN));
-    gfx_fill_round_rect(s, t, 3, gfx_rgba(255, 255, 255, 0x30));
-    gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, fill > 6 ? fill : 6, t.h), 3, ACCENT);
+    gfx_fill_round_rect(s, t, 3, shell_tint(0x30));
+    gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, fill > 6 ? fill : 6, t.h), 3, look.accent);
     float kx = (float)(t.x + fill), ky = (float)t.y + 3.0f;
     bool knob_hot = q.hover == T_SLIDER || q.dragging;
-    gfx_fill_circle(s, kx, ky + 1.0f, knob_hot ? 9.5f : 8.5f, gfx_rgba(0, 0, 0, 0x50));
-    gfx_fill_circle(s, kx, ky, knob_hot ? 9.0f : 8.0f, gfx_rgb(0xF4, 0xF4, 0xF4));
+    gfx_fill_circle(s, kx, ky + 1.0f, knob_hot ? 9.5f : 8.5f, look.knob_shadow);
+    gfx_fill_circle(s, kx, ky, knob_hot ? 9.0f : 8.0f, look.knob);
     char percent[8];
     snprintf(percent, sizeof percent, "%d %%", brightness);
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(t.x + t.w + 14, t.y - 9, 44, 24), percent,
@@ -299,7 +299,7 @@ static void quick_draw(struct gfx_surface *s)
         bool hot = (int)q.hover == T_TILE0 + i;
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + 22.0f;
         gfx_fill_circle(s, cx, cy, 20.0f,
-                        gfx_rgba(255, 255, 255, hot ? ((int)q.pressed == T_TILE0 + i ? 0x3A : 0x26)
+                        shell_tint(hot ? ((int)q.pressed == T_TILE0 + i ? 0x3A : 0x26)
                                                     : 0x12));
         const struct icon *icon = tile_programs[i] != NULL
                                       ? (app_by_program(tile_programs[i]) >= 0
@@ -321,7 +321,7 @@ static void quick_draw(struct gfx_surface *s)
         enum target me = (enum target)(T_LOCK + i);
         bool hot = q.hover == me, down = hot && q.pressed == me;
         float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + 22.0f;
-        uint32_t back = gfx_rgba(255, 255, 255, hot ? (down ? 0x3A : 0x26) : 0x12);
+        uint32_t back = shell_tint(hot ? (down ? 0x3A : 0x26) : 0x12);
         if (hot && i == 3)
             back = down ? gfx_rgb(0xA0, 0x28, 0x1C) : gfx_rgb(0xD8, 0x3B, 0x2B);
         gfx_fill_circle(s, cx, cy, 20.0f, back);

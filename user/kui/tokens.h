@@ -105,7 +105,16 @@
     X(SHARE_GROUND,        "share-ground",        0xFF202020u)      \
     X(SHARE_FREE,          "share-free",          0xFF222222u)      \
     X(SHARE_LINE,          "share-line",          0xFF3A3A3Au)      \
-    X(SHARE_LINE_HOT,      "share-line-hot",      0xFF555555u)
+    X(SHARE_LINE_HOT,      "share-line-hot",      0xFF555555u)      \
+    X(PANEL,               "panel",               0xB8121212u)      \
+    X(PANEL_EDGE,          "panel-edge",          0x50000000u)      \
+    X(PANEL_PILL,          "panel-pill",          0x22FFFFFFu)      \
+    X(TITLE_BAR,           "title-bar",           0xFF303030u)      \
+    X(TITLE_BAR_AWAY,      "title-bar-away",      0xFF272727u)      \
+    X(WINDOW_EDGE,         "window-edge",         0xC0000000u)      \
+    X(WINDOW_EDGE_AWAY,    "window-edge-away",    0x90000000u)      \
+    X(WINDOW_SHADOW,       "window-shadow",       0xA8000000u)      \
+    X(WINDOW_SHADOW_AWAY,  "window-shadow-away",  0x60000000u)
 
 #define KUI_SIZE_TOKENS(X)                                          \
     X(RADIUS,              "radius",              7)                \

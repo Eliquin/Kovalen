@@ -81,12 +81,12 @@ static struct window *scene_window(const char *title, const char *icon, int32_t 
 
 struct shot {
     const char *name;
-    uint64_t expected;
+    uint64_t expected, light;           /* the dark theme's, the light one's */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull }, { "shell-launcher", 0x66bb0be90c939b9eull }, { "shell-windows", 0xa3dfb8d6b06231c5ull },
-    { "shell-calendar", 0x44fa4ad8dc307bbaull }, { "shell-power", 0xe35b7661008919bdull }, { "shell-notify", 0x7a73a19bbccf3f3eull },
-    { "shell-network", 0x96f7adcaf7a3d94cull }, { "shell-volume", 0xe64caba9e80f51e5ull }, { "shell-tray", 0xb78b5c79f6565bb8ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull },
+    { "shell-calendar", 0x44fa4ad8dc307bbaull, 0x104eb083e35373c6ull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull },
+    { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull },
 };
 
 static void open_for(const char *name)
@@ -122,6 +122,7 @@ int shell_scene(void)
     desktop.font_huge = gfx_font_get(GFX_FONT_SANS, 28);
     system_choices_defaults(&desktop.choices);
     desktop.choices.dark = 1;
+    shell_look_refresh();
     desktop.layout = LAYOUT_PANTHEON;
     desktop.work = gfx_rect_make(0, PANEL_HEIGHT, desktop.width, desktop.height - PANEL_HEIGHT);
     desktop.pointer_x = desktop.pointer_y = -100;      /* no cursor in sight */
@@ -151,13 +152,20 @@ int shell_scene(void)
     }
 
     int failures = 0;
-    for (size_t i = 0; i < sizeof shots / sizeof shots[0]; i++) {
-        popup_close();
-        open_for(shots[i].name);
-        gfx_reset_clip(&screen);
-        compose_scene(&screen);
-        if (golden_check("desktop", shots[i].name, &screen, shots[i].expected) < 0)
-            failures++;
+    for (int light = 0; light <= 1; light++) {
+        desktop.choices.dark = !light;
+        shell_look_refresh();
+        for (size_t i = 0; i < sizeof shots / sizeof shots[0]; i++) {
+            popup_close();
+            open_for(shots[i].name);
+            gfx_reset_clip(&screen);
+            compose_scene(&screen);
+            char name[48];
+            snprintf(name, sizeof name, "%s%s", shots[i].name, light ? "-light" : "");
+            if (golden_check("desktop", name, &screen,
+                             light ? shots[i].light : shots[i].expected) < 0)
+                failures++;
+        }
     }
     popup_close();
     printf("desktop shell scene: %s\n", failures == 0 ? "all pictures as expected" : "FAILED");

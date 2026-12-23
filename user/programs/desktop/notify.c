@@ -249,7 +249,7 @@ static void center_draw(struct gfx_surface *s)
     if (nt.clear_hover)
         draw_flat_hover(s, c, 6, false);
     gfx_draw_text_in(s, desktop.font, c, "Clear all", GFX_ALIGN_CENTER, FLAT_ACCENT);
-    gfx_draw_hline(s, p.x + 12, p.y + HEADER_H - 4, p.w - 24, gfx_rgba(0x80, 0x80, 0x80, 0x50));
+    gfx_draw_hline(s, p.x + 12, p.y + HEADER_H - 4, p.w - 24, look.separator);
     int fit = rows_fit();
     for (int i = 0; i < nt.count && i < fit; i++) {
         struct gfx_rect r = row_rect(i);

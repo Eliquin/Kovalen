@@ -139,6 +139,18 @@ color.share-free            = #222222FF
 color.share-line            = #3A3A3AFF
 color.share-line-hot        = #555555FF
 
+# --- the desktop's shell [shell stage 1]: the panel, its pill under the
+#     pointer; a window's title bar, edge and shadow (active, away) ---
+color.panel                   = #121212B8
+color.panel-edge              = #00000050
+color.panel-pill              = #FFFFFF22
+color.title-bar               = #303030
+color.title-bar-away          = #272727
+color.window-edge             = #000000C0
+color.window-edge-away        = #00000090
+color.window-shadow           = #000000A8
+color.window-shadow-away      = #00000060
+
 # --- corners [1, 3, 9] ---
 size.radius           = 7
 size.radius-box       = 4

@@ -358,6 +358,7 @@ void system_choices_refresh(bool file_changed)
     desktop.choices = next;
     /* the desktop's own readers: the panel's date, the calendar */
     calendar_choices_changed();
+    shell_look_refresh();               /* the panel's and frames' colours */
     dialogs_choices_changed();          /* the open dialogs' theme */
     damage_all();
     struct wm_ev_settings m = { { WM_EV_SETTINGS, 0 }, next };

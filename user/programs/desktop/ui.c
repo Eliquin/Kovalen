@@ -71,14 +71,14 @@ void draw_chevron(struct gfx_surface *s, float cx, float cy, bool up, uint32_t c
  * hardly see-through, with a faint grey edge. */
 void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
 {
-    gfx_fill_round_rect(s, r, radius, gfx_rgba(0x24, 0x24, 0x24, 0xFA));
-    gfx_draw_round_rect(s, r, radius, 1, gfx_rgba(0x50, 0x50, 0x50, 0x90));
+    gfx_fill_round_rect(s, r, radius, look.flyout);
+    gfx_draw_round_rect(s, r, radius, 1, look.flyout_edge);
 }
 
 /* The faint white pill under the pointer on the panel and in flyouts. */
 void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed)
 {
-    gfx_fill_round_rect(s, r, radius, gfx_rgba(255, 255, 255, pressed ? 0x3A : 0x26));
+    gfx_fill_round_rect(s, r, radius, shell_tint(pressed ? 0x3A : 0x26));
 }
 
 void draw_selection(struct gfx_surface *s, struct gfx_rect r)
@@ -221,7 +221,9 @@ void draw_popup_shadow(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
 {
     struct gfx_rect shadow = r;
     shadow.y += 2;
-    gfx_draw_shadow(s, shadow, radius, 10, gfx_rgba(0, 0, 0, 0x70));
+    /* The theme's flyout shadow, a little lighter (dark: 0x80 -> 0x70). */
+    uint32_t a = (look.flyout_shadow >> 24) * 7 / 8;
+    gfx_draw_shadow(s, shadow, radius, 10, (look.flyout_shadow & 0x00FFFFFFu) | (a << 24));
 }
 
 /* --------------------------------------------------------- text boxes -- */

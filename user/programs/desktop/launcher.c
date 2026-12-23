@@ -296,8 +296,8 @@ static void scroll_by(int rows)
 static void draw_search(struct gfx_surface *s)
 {
     struct gfx_rect r = search_rect();
-    gfx_fill_round_rect(s, r, 8, gfx_rgba(0, 0, 0, 0x40));
-    gfx_draw_round_rect(s, r, 8, 1, gfx_rgba(0x80, 0x80, 0x80, 0x60));
+    gfx_fill_round_rect(s, r, 8, look.field);
+    gfx_draw_round_rect(s, r, 8, 1, look.field_border);
     /* A magnifier. */
     float cx = (float)r.x + 18.0f, cy = (float)r.y + (float)r.h / 2.0f - 1.0f;
     gfx_draw_circle(s, cx, cy, 5.0f, 1.6f, FLAT_TEXT_DIM);
@@ -323,7 +323,7 @@ static void draw_toggle(struct gfx_surface *s)
 {
     struct gfx_rect r = toggle_rect();
     bool hot = lc.over == T_TOGGLE;
-    gfx_fill_round_rect(s, r, 8, gfx_rgba(255, 255, 255, hot ? (lc.held == T_TOGGLE ? 0x30 : 0x22)
+    gfx_fill_round_rect(s, r, 8, shell_tint(hot ? (lc.held == T_TOGGLE ? 0x30 : 0x22)
                                                             : 0x12));
     float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
     if (!lc.list) {
@@ -368,7 +368,7 @@ static void draw_toolbar(struct gfx_surface *s)
     struct gfx_rect p = popup.rect;
     /* You: the round picture and your name. */
     float ax = (float)(p.x + MARGIN + 20), ay = (float)(p.y + HEADER_H / 2);
-    gfx_fill_circle(s, ax, ay, 20.0f, gfx_rgb(0x3A, 0x3A, 0x3A));
+    gfx_fill_circle(s, ax, ay, 20.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
     const struct icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 14, (int32_t)ay - 14, 28, 28), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -400,13 +400,13 @@ static void draw_toolbar(struct gfx_surface *s)
                          gfx_rect_make(first.x - w - 10, p.y, w, HEADER_H),
                          tool_names[lc.over_index], GFX_ALIGN_RIGHT, FLAT_TEXT_DIM);
     }
-    gfx_draw_hline(s, p.x + 1, p.y + HEADER_H - 1, p.w - 2, gfx_rgba(255, 255, 255, 0x18));
+    gfx_draw_hline(s, p.x + 1, p.y + HEADER_H - 1, p.w - 2, shell_tint(0x18));
 }
 
 static void draw_pinned(struct gfx_surface *s)
 {
     struct gfx_rect r = pinned_rect();
-    gfx_draw_vline(s, r.x, r.y + 12, r.h - 24, gfx_rgba(255, 255, 255, 0x18));
+    gfx_draw_vline(s, r.x, r.y + 12, r.h - 24, shell_tint(0x18));
     gfx_draw_text_in(s, desktop.font_bold, gfx_rect_make(r.x + 18, r.y + 14, r.w - 36, 24),
                      "Pinned", GFX_ALIGN_LEFT, FLAT_TEXT);
     if (lc.pin_count == 0) {
@@ -438,8 +438,8 @@ static void draw_pinned(struct gfx_surface *s)
 /* A stack: a rounded square with its first four icons. */
 static void draw_stack_icon(struct gfx_surface *s, int32_t x, int32_t y, const struct stack *k)
 {
-    gfx_fill_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, gfx_rgba(0xff, 0xff, 0xff, 0x26));
-    gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, gfx_rgba(0xff, 0xff, 0xff, 0x40));
+    gfx_fill_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, shell_tint(0x26));
+    gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_tint(0x40));
     for (int j = 0; j < k->count && j < 4; j++) {
         const struct icon *icon = icon_get(apps[k->apps[j]].icon);
         gfx_blend(s, x + 6 + (j % 2) * 20, y + 6 + (j / 2) * 20, &icon->small,
@@ -533,7 +533,7 @@ static void launcher_draw(struct gfx_surface *s)
         int32_t y = top + (int32_t)((int64_t)(h - bar) * lc.scroll /
                                     (lc.count - visible_rows()));
         gfx_fill_round_rect(s, gfx_rect_make(b.x + b.w - 8, y, 3, bar > 12 ? bar : 12), 1,
-                            gfx_rgba(255, 255, 255, 0x40));
+                            shell_tint(0x40));
     }
     if (lc.dragging) {
         const struct icon *icon = icon_get(apps[lc.drag_app].icon);

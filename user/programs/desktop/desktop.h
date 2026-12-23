@@ -927,6 +927,29 @@ void draw_magnifier(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void draw_padlock(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 
+/* -------------------------------------------------------- shelllook.c -- */
+
+/* The shell's colours, from the person's theme (light, dark, any later
+ * one) and accent: the panel, the drop-downs, the title bars. */
+struct shell_look {
+    bool     dark;                      /* the theme is a dark one          */
+    uint32_t text, text_2, text_3;      /* body, secondary, faint text      */
+    uint32_t ink;                       /* the text colour, opaque: tints    */
+    uint32_t accent, accent_hover, on_accent, link;
+    uint32_t flyout, flyout_edge, flyout_shadow, separator;
+    uint32_t knob, knob_shadow, slider_track, field, field_border;
+    uint32_t good, warning, danger, button_danger, button_danger_pressed;
+    uint32_t panel, panel_edge, panel_pill;
+    uint32_t title_bar, title_bar_away, window_edge, window_edge_away;
+    uint32_t window_shadow, window_shadow_away, toolbar_line;
+};
+extern struct shell_look look;
+/* Read the colours again (at start, and when desktop.choices change). */
+void shell_look_refresh(void);
+/* The text colour at this alpha (0-255): a hover, a faint line - white
+ * on a dark theme, dark on a light one. */
+uint32_t shell_tint(uint32_t alpha);
+
 /* ------------------------------------------------------------- ui.c -- */
 
 /* A rounded rectangle with a vertical gradient. */
@@ -948,9 +971,10 @@ void draw_text_glow(struct gfx_surface *s, const struct gfx_font *font, struct g
                     const char *text, enum gfx_align align, uint32_t color);
 /* The Pantheon look: a dark, rounded flyout (launcher, lists) and the
  * faint pill under the pointer. */
-#define FLAT_TEXT           gfx_rgb(0xFF, 0xFF, 0xFF)
-#define FLAT_TEXT_DIM       gfx_rgb(0xC5, 0xC5, 0xC5)
-#define FLAT_ACCENT         gfx_mix(ACCENT, gfx_rgb(0xFF, 0xFF, 0xFF), 90)
+#define FLAT_TEXT           (look.text)
+#define FLAT_TEXT_DIM       (look.text_2)
+#define FLAT_ACCENT         (look.dark ? gfx_mix(look.accent, gfx_rgb(0xFF, 0xFF, 0xFF), 90) \
+                                       : look.link)
 void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius);
 void draw_flat_hover(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool pressed);
 /* A drop shadow for pop-ups. */

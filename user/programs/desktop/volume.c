@@ -249,13 +249,13 @@ static void draw_row(struct gfx_surface *s, int row)
     struct gfx_rect t = track_rect(row);
     int shown = is_muted ? 0 : (int)v;
     int32_t fill = (int32_t)((int64_t)shown * t.w / 100);
-    gfx_fill_round_rect(s, t, 3, gfx_rgba(255, 255, 255, 0x30));
+    gfx_fill_round_rect(s, t, 3, shell_tint(0x30));
     gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, fill > 6 ? fill : 6, t.h), 3,
-                        is_muted ? gfx_rgba(255, 255, 255, 0x60) : ACCENT);
+                        is_muted ? shell_tint(0x60) : look.accent);
     float kx = (float)(t.x + fill), ky = (float)t.y + 3.0f;
     bool hot = vol.hover_knob == row || vol.dragging == row;
-    gfx_fill_circle(s, kx, ky + 1.0f, hot ? 9.5f : 8.5f, gfx_rgba(0, 0, 0, 0x50));
-    gfx_fill_circle(s, kx, ky, hot ? 9.0f : 8.0f, gfx_rgb(0xF4, 0xF4, 0xF4));
+    gfx_fill_circle(s, kx, ky + 1.0f, hot ? 9.5f : 8.5f, look.knob_shadow);
+    gfx_fill_circle(s, kx, ky, hot ? 9.0f : 8.0f, look.knob);
     char text[16];
     if (is_muted)
         strlcpy(text, "Muted", sizeof text);
@@ -279,7 +279,7 @@ static void volume_draw(struct gfx_surface *s)
     if (vol.program_count > 0) {
         int32_t line = p.y + ROWS_TOP;
         gfx_fill_rect(s, gfx_rect_make(p.x + PAD, line, p.w - 2 * PAD, 1),
-                      gfx_rgba(255, 255, 255, 0x28));
+                      shell_tint(0x28));
         for (int i = 0; i < vol.program_count; i++) {
             const struct audio_program *a = &vol.programs[i];
             int32_t y = line + 6 + i * ROW_H;
