@@ -346,7 +346,17 @@ static inline void view_invalidate(struct view *v)
 }
 /* Where the text is in a window of that size (with / without find bar). */
 struct gfx_rect view_text_area(const struct gfx_surface *s, bool find_bar);
-/* Draw the rows of the tab's text that changed since the last call into
+/* Work out what each text row shows now (from the tab, scrolled to `top`)
+ * and compare with the last time: the bands of rows that changed (pixels,
+ * from the text area's top-left, `area` its size) go to bands[] (at most
+ * max; then one around the rest). Returns how many; *all: every row
+ * changed (the first time, a new size, view_invalidate). */
+size_t view_update(struct view *v, struct gfx_rect area, const struct tab *t, uint64_t top,
+                   struct gfx_rect *bands, size_t max, bool *all);
+/* Draw the rows as view_update last worked them out, only inside s->clip
+ * (a painter draws each changed part so); `area` is the text area in s. */
+void view_paint(struct view *v, struct gfx_surface *s, struct gfx_rect area);
+/* Both: draw the rows of the tab's text that changed since the last call into
  * `s`; their rectangles go to rects[] (at most max; then one around all).
  * Returns how many. Everything: view_invalidate() first. */
 size_t view_draw_text(struct view *v, struct gfx_surface *s, struct gfx_rect area,
