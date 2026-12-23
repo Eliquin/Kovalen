@@ -47,7 +47,15 @@ struct kui_theme {
     uint16_t size[KUI_SIZE_COUNT];
     struct kui_font_spec font[KUI_FONT_COUNT];
     uint16_t motion[KUI_MOTION_COUNT];
+    uint32_t flags;                     /* 1.5: KUI_THEME_HIGH_CONTRAST       */
 };
+/* 1.5 (TK9): a theme for people who need strong contrast (its file says
+ * "contrast = high"). Under it kui draws with forced colours: a colour a
+ * program gives as 0xAARRGGBB gives way to the theme's colour for that
+ * role, text always contrasts with what it sits on, a disabled control is
+ * drawn as disabled, and the focus ring always shows (docs/TOOLKIT.md
+ * "Built in 1.5"). */
+#define KUI_THEME_HIGH_CONTRAST (1u << 0)
 
 /* Where and why a file was refused. */
 struct kui_theme_error {
@@ -65,6 +73,14 @@ int kui_theme_parse(const char *text, size_t length, const struct kui_theme *bas
  * theme file can be read, so a broken /res never leaves a program without
  * a look. */
 const struct kui_theme *kui_theme_builtin(void);
+/* 1.5: "High contrast black" compiled in (res/themes/high-contrast.theme
+ * has the same values): what kui_app_follow draws with while the person
+ * has High contrast on, whatever else is chosen. */
+const struct kui_theme *kui_theme_builtin_high_contrast(void);
+/* 1.5: is `t` a high-contrast theme (KUI_THEME_HIGH_CONTRAST)? For a
+ * custom painter, which is given the theme: draw with its tokens, and
+ * leave out decoration that would lower contrast. False for NULL. */
+bool kui_theme_is_high_contrast(const struct kui_theme *t);
 
 /* ---- The person's choices (K481: Settings > Appearance and
  * Accessibility), applied over a system theme by kui_run. ---- */

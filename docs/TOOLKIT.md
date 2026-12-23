@@ -992,6 +992,64 @@ and none after a drag, the focus lost mid-drag, and 1.1's behaviour
 without the flag); the tree fuzzer now sets 1.1-1.3's flags too.
 `kui_version_minor()` is 3.
 
+**Built in 1.5 (23 December 2026, TK9; the owner's choice of theme):**
+high contrast. One theme, "High contrast black" (res/themes/
+high-contrast.theme, built in as `kui_theme_builtin_high_contrast()`;
+its colours and their WCAG ratios are in docs/DEFAULT_LOOK.md): a black
+ground, white text, cyan #1AEBFF for what is chosen with black text on
+it, a yellow #FFFF00 focus ring and links, green #3FF23F for what is
+disabled, solid white edges, no shadows and no see-through fills. A
+theme file says it is one with the new key `contrast = high` (or
+`normal`, the default; given once); `struct kui_theme` grew a `flags`
+field at its end (`KUI_THEME_HIGH_CONTRAST`; the struct's size was never
+frozen, its arrays grow) and `kui_theme_is_high_contrast(t)` reads it.
+The person turns it on in Settings > Accessibility (`[accessibility]
+high_contrast` in the `system` domain, sent in `system_choices`' first
+reserved byte), and kui takes it as `kui_choices.high_contrast`, a new
+field at the struct's end: 1.0's 36-byte struct is still taken, as
+"off". While it is on:
+
+- **It wins.** `kui_app_follow` uses the high-contrast theme whatever
+  the dark or light choice, the accent and the app's own theme, and
+  `kui_set_theme` keeps it (a theme that is not a high-contrast one is
+  ignored until it goes off); text size and reduced motion still apply.
+- **Forced colours.** An app's literal colours (`KUI_ARGB`, in props,
+  classes, templates' part setters) give way to the role's token: text
+  to `TEXT`, an edge to `CARD_BORDER`, a face to `WINDOW` (or
+  `ROW_SELECTED` when checked); clear stays clear. Tokens resolve in the
+  theme, so what a program named by meaning stays what it means. A
+  control whose face gave way gets an edge, so it still reads as a
+  control. A disabled control has no face, a green edge and green text.
+  Text and marks are checked against the ground they are drawn on (the
+  element's and its containers' faces, layers on the dialog or flyout
+  colour): when they would fall under 7:1 (text) or 3:1 (marks) they
+  take `TEXT` or `ON_ACCENT`, whichever reads better; chosen text in a
+  text box is redrawn in black on cyan. Images are not recoloured.
+  `KUI_CONTENT_COLORS` (new flag, bit 14) marks an element whose colours
+  are its content - a colour swatch, a chart's own series - and keeps
+  them; colour swatches are exempt without it.
+- **The focus ring always shows**, after a click too (as
+  `focus_always`), and on elements whose template said `NO_RING` (a
+  list item, a tab): the ring is how a person who can't tell faces apart
+  finds the focus.
+- `kui_high_contrast(ui)` says it is on, for a custom painter that draws
+  its own colours (it should then draw with the theme's tokens and solid
+  edges, no shadows). The meaning tree's first line ends in
+  ` contrast=high`, so an agent sees it too; an agent cannot turn it on
+  or off (the Accessibility page is person-only, docs/AI.md 3.1).
+
+Every system surface follows, as they are kui windows: the file
+chooser, the root dialog, password fields, the desktop's dialogs, and
+the desktop's own colours (shelllook.c, through `kui_app_follow`).
+`KUI_FLAGS_KNOWN` grew to bit 14. Host checks in kui_core_test.c
+(`test_high_contrast`, `test_contrast_goldens`: the sample and the
+controls, widgets, text, lists, shell and chooser scenes at 100% and
+the sample at 150%) and kui_test.c (the file equals the built-in theme;
+every text pair at least 7:1, every edge, mark and focus ring at least
+3:1; the resource colours distinct; the key refused when wrong); the
+tree fuzzer turns high contrast on and off between frames.
+`kui_version_minor()` is 5.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 
@@ -1316,7 +1374,7 @@ toolkit" rule honest without refusing good programs.
 | **TK8b** | The SDK: headers, libraries, `.kapp` packaging, docs, samples, an app template for C and Lua | a person outside the project builds and installs an app from the docs alone |
 | **TK8c** | The inspector and headless preview a designer needs (section 6c) | a layout file previews without running its app |
 | **TK8d** | The toolkit as a shared system library: a loader for shared libraries and its security design, decided with the owner first (or static kept at 1.0) | the owner's choice, built and tested |
-| **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme; text scaling | a window can be used by keyboard and screen reader only |
+| **TK9** | Accessibility service: the tree exposed to a screen reader; high-contrast theme (done in 1.5: "High contrast black", the owner's choice); text scaling (checked at 150%). No speech yet (owner, 23 December 2026) | a window can be used by keyboard and screen reader only |
 | **TK10** | C#: a NativeAOT test program built for `linux-musl-x64`, linked with Kovalen's musl; then a C# binding (`Kovalen.Kui`) and the counter example in C# | a C# app runs on the Legion |
 
 TK1-TK4 are one stage of work; TK5-TK6 the next; then TK8 (owner, 22 December 2026: TK8 before TK7), TK7, TK9 and TK10.

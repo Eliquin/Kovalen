@@ -90,11 +90,22 @@ static uint32_t access_mark(const struct kui_ui *ui, const struct kui_node *n)
     return c->access_at + 1;
 }
 
+/* The node control n's ring goes round, or KUI_NONE: under high contrast
+ * (1.5) the ring always shows, also where the template shows focus itself
+ * (a text box's line), round a list or a terminal (ring_forced). */
+static int32_t ring_of(const struct kui_ui *ui, const struct kui_node *n)
+{
+    if (n->ring != KUI_NONE || !kui__forced(ui))
+        return n->ring;
+    return n->ring_forced;
+}
+
 static bool ring_on(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
-    return n->id == ui->focus && ui->focus_visible && ui->window_active && kui__focusable(n) &&
-           n->ring != KUI_NONE;         /* NONE: the template shows focus itself */
+    return n->id == ui->focus && (ui->focus_visible || kui__forced(ui)) && ui->window_active &&
+           kui__focusable(n) &&
+           ring_of(ui, n) != KUI_NONE;  /* NONE: the template shows focus itself */
 }
 
 /* ------------------------------------------------------------ the hash -- */
@@ -160,7 +171,7 @@ uint64_t kui__look(const struct kui_ui *ui, int32_t i)
         put(&k, &text, sizeof text);
     }
     if (ring_on(ui, i)) {                 /* where the ring goes */
-        const struct kui_node *r = &ui->nodes[n->ring];
+        const struct kui_node *r = &ui->nodes[ring_of(ui, n)];
         put(&k, &r->r, sizeof r->r);
     }
     put(&k, kui__text(ui, n), n->text_len);
@@ -236,11 +247,11 @@ struct gfx_rect kui__shown(const struct kui_ui *ui, int32_t i)
         return gfx_rect_intersect(gfx_rect_intersect(wide, n->clip),
                                   gfx_rect_make(0, 0, ui->width, ui->height));
     }
-    if (!kui__focusable(n) || n->ring == KUI_NONE)
+    if (!kui__focusable(n) || ring_of(ui, n) == KUI_NONE)
         return n->vis;
     /* a control's area includes the ring's margin round its ring part */
     int32_t m = ring_margin(ui);
-    const struct kui_node *r = &ui->nodes[n->ring];
+    const struct kui_node *r = &ui->nodes[ring_of(ui, n)];
     struct gfx_rect ring = gfx_rect_intersect(gfx_rect_inset(r->r, m), gfx_rect_inset(n->clip, m));
     struct gfx_rect area = gfx_rect_empty(n->vis) ? ring : gfx_rect_union(n->vis, ring);
     if (gfx_rect_empty(ring))
@@ -794,12 +805,13 @@ static void paint_node(struct kui_ui *ui, struct gfx_surface *s, int32_t i,
     }
     if (ring_on(ui, i)) {
         /* round the ring part, just outside it (kui__shown says where) */
+        int32_t ring = ring_of(ui, n);
         struct kui_visual rv;
-        kui__visual(ui, n->ring, &rv);
-        int32_t radius = n->ring == i ? size(ui, KUI_S_RADIUS) : rv.radius;
+        kui__visual(ui, ring, &rv);
+        int32_t radius = ring == i ? size(ui, KUI_S_RADIUS) : rv.radius;
         int32_t out = kui__px(ui, 3);
         gfx_set_clip(s, gfx_rect_intersect(area, kui__shown(ui, i)));
-        gfx_draw_round_rect(s, gfx_rect_inset(ui->nodes[n->ring].r, out), radius + out,
+        gfx_draw_round_rect(s, gfx_rect_inset(ui->nodes[ring].r, out), radius + out,
                             size(ui, KUI_S_FOCUS_RING), ui->theme.color[KUI_C_FOCUS_RING]);
     }
 }

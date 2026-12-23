@@ -52,6 +52,10 @@ struct kui_node {
     const struct kui_part *part;        /* ... and the part it was made from  */
     int32_t  ring;                      /* a control: the node its focus ring
                                            goes round (itself if none named)  */
+    int32_t  ring_forced;               /* 1.5: ... under high contrast, where
+                                           the ring always shows: also where
+                                           `ring` is KUI_NONE (a text box's
+                                           face, a list, a terminal)         */
     uint32_t setters, setter_count;     /* its own setters, in ui->setters    */
     uint16_t classes[KUI_ELEMENT_CLASSES];
     uint8_t  class_count;
@@ -112,6 +116,7 @@ struct kui_visual {
     uint8_t  font;                      /* KUI_F_... + 1; 0: the body font    */
     uint16_t font_size;                 /* points; 0: the token's (TK4)       */
     bool     visible;
+    bool     forced_face;               /* a literal face gave way (forced)   */
 };
 
 struct kui_class {
@@ -292,6 +297,12 @@ bool kui__checkable(uint8_t kind);       /* .checked means something       */
  * control's. */
 uint32_t kui__state(const struct kui_ui *ui, int32_t i);
 void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v);
+/* 1.5 forced colours (style.c): is the theme a high-contrast one; what
+ * node i is drawn on (opaque); `ink`, or the theme's text or on-accent
+ * colour if it contrasts less than tenths / 10 : 1 with `ground`. */
+bool kui__forced(const struct kui_ui *ui);
+uint32_t kui__ground(const struct kui_ui *ui, int32_t i);
+uint32_t kui__ink_on(const struct kui_ui *ui, uint32_t ink, uint32_t ground, uint32_t tenths);
 /* Resolve `.classes` and copy `.setters` for node i (from props p as
  * given); fails the frame with -ENOENT / -E2BIG as kui_end documents. */
 void kui__take_style(struct kui_ui *ui, int32_t i, const struct kui_props *p);

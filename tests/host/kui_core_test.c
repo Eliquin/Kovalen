@@ -627,6 +627,30 @@ static void test_golden(const struct kui_theme *dark, const struct kui_theme *li
     }
 }
 
+/* TK9: every sample scene in "High contrast black" (kuitest draws the
+ * same on Kovalen). */
+static void test_contrast_goldens(void)
+{
+    struct gfx_surface picture;
+    sample_picture(&picture);
+    for (size_t g = 0; g < SAMPLE_CONTRAST_GOLDENS; g++) {
+        const struct sample_contrast_golden *gold = &sample_contrast_goldens[g];
+        kui_ui *ui = new_ui();
+        int32_t w = 0, h = 0;
+        CHECK(sample_contrast_scene(ui, &state, gold, &picture, &w, &h) == 0,
+              "the high-contrast scene %s failed", gold->name);
+        struct canvas c;
+        canvas_init(&c, w, h);
+        kui_paint(ui, &c.s, true);
+        canvas_write(&c, gold->name);
+        uint64_t got = canvas_hash(&c);
+        CHECK(got == gold->hash, "golden %s: 0x%016llx, expected 0x%016llx", gold->name,
+              (unsigned long long)got, (unsigned long long)gold->hash);
+        free(c.pixels);
+        kui_destroy(ui);
+    }
+}
+
 /* ----------------------------------------------- controls and styles -- */
 
 const char *kui__template_check(const struct kui_template *t);
@@ -4064,6 +4088,201 @@ static void test_follow(const struct kui_theme *dark, const struct kui_theme *li
     kui_app_destroy(app);
 }
 
+/* ------------------------------------------- high contrast (1.5, TK9) -- */
+
+static int32_t node_of(kui_ui *ui, kui_id id)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (ui->nodes[i].id == id && ui->nodes[i].part == NULL)
+            return (int32_t)i;
+    return KUI_NONE;
+}
+
+/* The template part of control c that a property binds to, or -1. */
+static int32_t part_binding(kui_ui *ui, int32_t c, uint32_t prop_bit, uint8_t kind)
+{
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (ui->nodes[i].owner == c && ui->nodes[i].part != NULL &&
+            (ui->nodes[i].part->bind & prop_bit) && (kind == 0 || ui->nodes[i].kind == kind))
+            return (int32_t)i;
+    return KUI_NONE;
+}
+
+static void contrast_scene(kui_ui *ui)
+{
+    static const uint32_t wells[] = { 0xFFFF0000u, 0xFF00FF00u };
+    kui_begin(ui, 400, 360);
+    kui_column(ui, KUI_KEY("col"), .width = KUI_GROW, .gap = 4) {
+        kui_box(ui, KUI_KEY("red"), .width = KUI_FIXED(40), .height = KUI_FIXED(10),
+                .background = KUI_ARGB(0xFFFF0000u), .border = KUI_ARGB(0xFF00FF00u));
+        kui_box(ui, KUI_KEY("kept"), .width = KUI_FIXED(40), .height = KUI_FIXED(10),
+                .background = KUI_ARGB(0xFFFF0000u), .flags = KUI_CONTENT_COLORS);
+        kui_box(ui, KUI_KEY("clear"), .width = KUI_FIXED(40), .height = KUI_FIXED(10),
+                .background = KUI_ARGB(0x00FF0000u));
+        kui_text(ui, "ink", KUI_KEY("ink"), .color = KUI_ARGB(0xFF102030u));
+        kui_text(ui, "token", KUI_KEY("token"), .color = KUI_TOKEN(KUI_C_LINK));
+        kui_button(ui, "Warm", KUI_KEY("warm"), .background = KUI_ARGB(0xFFFFD000u));
+        kui_button(ui, "Off", KUI_KEY("off"), .variant = KUI_BUTTON_PRIMARY,
+                   .flags = KUI_DISABLED);
+        kui_colours(ui, kui_key("wells"), wells, 2, 0, 9, 0);
+        struct kui_range in;
+        kui_list(ui, in, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_FIXED(60),
+                 .count = 2, .value = 1, .msg = 1)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i), .checked = i == 1)
+                    kui_text(ui, "row", KUI_KEY("label"));
+        kui_field(ui, "typed", KUI_KEY("field"));
+    }
+    kui_end(ui);
+}
+
+static void test_high_contrast(const struct kui_theme *dark)
+{
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    CHECK(kui_version_minor() >= 5, "1.5");
+
+    /* the choices: 1.0's shorter struct still taken, as off */
+    kui_ui *ui = new_ui();
+    struct kui_choices c = *kui_get_choices(NULL);
+    CHECK(c.size == sizeof c && !c.high_contrast, "the defaults: off");
+    c.high_contrast = true;
+    c.size = (uint32_t)offsetof(struct kui_choices, high_contrast);
+    CHECK(kui_set_choices(ui, &c) == 0 && !kui_get_choices(ui)->high_contrast &&
+          kui_get_choices(ui)->size == sizeof c, "a 1.0 program's choices: high contrast off");
+    c.size = (uint32_t)offsetof(struct kui_choices, high_contrast) + 1;
+    CHECK(kui_set_choices(ui, &c) == -EINVAL, "a size between: refused");
+    c.size = sizeof c;
+    CHECK(kui_set_choices(ui, &c) == 0 && kui_get_choices(ui)->high_contrast, "1.5's: on");
+    /* the person's need wins: no other theme while it is on */
+    kui_set_theme(ui, dark);
+    CHECK(!kui_high_contrast(ui), "not yet drawn in high contrast (nothing set the theme)");
+    kui_set_theme(ui, hc);
+    CHECK(kui_high_contrast(ui), "high contrast taken");
+    kui_set_theme(ui, dark);
+    CHECK(kui_high_contrast(ui), "another theme refused while the person has it on");
+
+    /* forced colours */
+    contrast_scene(ui);
+    struct kui_visual v;
+    kui_id col = kui_child_id(root_id(), kui_key("col"));
+    int32_t red = node_of(ui, kui_child_id(col, kui_key("red")));
+    kui__visual(ui, red, &v);
+    CHECK(v.background == hc->color[KUI_C_WINDOW] && v.border == hc->color[KUI_C_CARD_BORDER],
+          "a literal face and edge give way: %08x %08x", v.background, v.border);
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("kept"))), &v);
+    CHECK(v.background == 0xFFFF0000u, "KUI_CONTENT_COLORS keeps its colour");
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("clear"))), &v);
+    CHECK(v.background == 0x00FF0000u, "a clear colour stays clear");
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("ink"))), &v);
+    CHECK(v.color == hc->color[KUI_C_TEXT], "literal ink: the text colour (%08x)", v.color);
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("token"))), &v);
+    CHECK(v.color == hc->color[KUI_C_LINK], "a token's colour is the theme's");
+    int32_t warm = node_of(ui, kui_child_id(col, kui_key("warm")));
+    int32_t face = part_binding(ui, warm, KUI_PROP_BIT(KUI_PR_BACKGROUND), 0);
+    CHECK(face != KUI_NONE, "the button's face");
+    if (face != KUI_NONE) {
+        kui__visual(ui, face, &v);
+        CHECK(v.background == hc->color[KUI_C_WINDOW] && v.border == hc->color[KUI_C_CARD_BORDER],
+              "a control whose face gave way gets an edge: %08x %08x", v.background, v.border);
+    }
+    int32_t off = node_of(ui, kui_child_id(col, kui_key("off")));
+    face = part_binding(ui, off, KUI_PROP_BIT(KUI_PR_BACKGROUND), 0);
+    int32_t label = part_binding(ui, off, KUI_PROP_BIT(KUI_PR_COLOR), KUI_TEXT);
+    CHECK(face != KUI_NONE && label != KUI_NONE, "the disabled button's parts");
+    if (face != KUI_NONE && label != KUI_NONE) {
+        kui__visual(ui, face, &v);
+        CHECK(v.background == 0 && v.border == hc->color[KUI_C_DISABLED],
+              "disabled: no face, a green edge (%08x %08x)", v.background, v.border);
+        kui__visual(ui, label, &v);
+        CHECK(v.color == hc->color[KUI_C_DISABLED], "disabled: green text (%08x)", v.color);
+    }
+    /* swatches are content */
+    bool well = false;
+    for (uint32_t i = 0; i < ui->node_count; i++)
+        if (ui->nodes[i].owner != KUI_NONE && ui->nodes[ui->nodes[i].owner].kind == KUI_SWATCH) {
+            kui__visual(ui, (int32_t)i, &v);
+            well |= v.background == 0xFFFF0000u || v.background == 0xFF00FF00u;
+        }
+    CHECK(well, "a swatch keeps its colour");
+    /* text on the chosen row: black on the cyan */
+    kui_id list = kui_child_id(col, kui_key("list"));
+    int32_t row_label = node_of(ui, kui_child_id(kui_child_id(list, kui_key_n("i", 1)),
+                                                 kui_key("label")));
+    CHECK(row_label != KUI_NONE, "the chosen row's label");
+    if (row_label != KUI_NONE) {
+        kui__visual(ui, row_label, &v);
+        CHECK(v.color == hc->color[KUI_C_ON_ACCENT] &&
+              kui__ground(ui, row_label) == (hc->color[KUI_C_ROW_SELECTED] | 0xFF000000u),
+              "the chosen row's text contrasts (%08x on %08x)", v.color,
+              kui__ground(ui, row_label));
+    }
+    int32_t other = node_of(ui, kui_child_id(kui_child_id(list, kui_key_n("i", 0)),
+                                             kui_key("label")));
+    if (other != KUI_NONE) {
+        kui__visual(ui, other, &v);
+        CHECK(v.color == hc->color[KUI_C_TEXT], "another row's text stays white");
+    }
+    /* the ring: always shown, round a text box too (its template shows
+     * focus by a line elsewhere) */
+    kui_id field = kui_child_id(col, kui_key("field"));
+    int32_t f = node_of(ui, field);
+    CHECK(f != KUI_NONE && ui->nodes[f].ring == KUI_NONE && ui->nodes[f].ring_forced != KUI_NONE,
+          "a text box: no ring of its own, one under high contrast");
+    CHECK(kui_act(ui, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus the box");
+    struct canvas cv;
+    canvas_init(&cv, 400, 360);
+    kui_paint(ui, &cv.s, true);
+    struct gfx_rect fr = rect_of(ui, field);
+    uint32_t ring = hc->color[KUI_C_FOCUS_RING] & 0xFFFFFFu;
+    bool ringed = false;
+    for (int32_t x = fr.x; x < fr.x + fr.w && !ringed; x++)
+        for (int32_t dy = 1; dy <= 5 && fr.y - dy >= 0; dy++)
+            ringed |= (cv.pixels[(fr.y - dy) * 400 + x] & 0xFFFFFFu) == ring;
+    CHECK(ringed, "the focus ring round the text box");
+    char meaning[4096];
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, " contrast=high\n") != NULL, "the meaning tree says contrast=high");
+    free(cv.pixels);
+    kui_destroy(ui);
+
+    /* the same scene in the dark theme: nothing forced */
+    ui = new_ui();
+    kui_set_theme(ui, dark);
+    contrast_scene(ui);
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("red"))), &v);
+    CHECK(v.background == 0xFFFF0000u && v.border == 0xFF00FF00u, "dark: the app's own colours");
+    kui__visual(ui, node_of(ui, kui_child_id(col, kui_key("ink"))), &v);
+    CHECK(v.color == 0xFF102030u, "dark: the app's ink");
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "contrast=") == NULL, "dark: no contrast= in the meaning tree");
+    kui_destroy(ui);
+
+    /* kui_app_follow: high contrast over an app's own theme and the accent */
+    struct kui_theme own = *dark;
+    own.color[KUI_C_ACCENT] = 0xFF123456u;
+    struct kui_app_def def = { .size = sizeof def, .view = follow_view, .update = follow_update,
+                               .theme = &own };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "an app with its own look");
+    struct kui_choices k = *kui_get_choices(NULL);
+    k.accent = 3;
+    k.text_size = 150;
+    k.high_contrast = true;
+    CHECK(kui_app_follow(app, &k, dark) == 100, "followed");
+    const struct kui_theme *t = kui_get_theme(kui_app_ui(app));
+    CHECK(kui_theme_is_high_contrast(t) && t->color[KUI_C_ACCENT] == hc->color[KUI_C_ACCENT] &&
+          t->color[KUI_C_WINDOW] == hc->color[KUI_C_WINDOW], "high contrast over the app's look");
+    CHECK(t->font[KUI_F_BODY].size > hc->font[KUI_F_BODY].size, "and the person's text size");
+    CHECK(kui_app_ui(app)->focus_always, "the ring shows after clicks too");
+    k.high_contrast = false;
+    CHECK(kui_app_follow(app, &k, dark) == 100, "turned off");
+    t = kui_get_theme(kui_app_ui(app));
+    CHECK(!kui_theme_is_high_contrast(t) && t->color[KUI_C_ACCENT] == 0xFF123456u,
+          "the app's own look is back");
+    CHECK(!kui_app_ui(app)->focus_always, "the ring after clicks: the person's own choice again");
+    kui_app_destroy(app);
+}
+
 /* K481: the system settings' sums (user/include/system_prefs.h), which
  * the desktop, Settings and kui_run share, and that they agree with the
  * toolkit's own names and numbers. */
@@ -6001,6 +6220,7 @@ int main(int argc, char **argv)
     test_password_wipe();
     test_meaning();
     test_golden(&dark, &light);
+    test_contrast_goldens();
     test_controls(&dark, &light);
     test_widgets(&dark, &light);
     test_text(&dark, &light);
@@ -6031,6 +6251,7 @@ int main(int argc, char **argv)
     test_style_refusals();
     test_focus_always(&dark);
     test_follow(&dark, &light);
+    test_high_contrast(&dark);
     test_system_prefs();
     test_changed_parts();
     test_raw_keys();

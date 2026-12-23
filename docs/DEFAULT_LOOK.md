@@ -244,3 +244,46 @@ Sheets: `look_sheets ... 9`.
 | Open-file dialog | **A** | system-owned (TOOLKIT.md section 9, TK5): a dialog with **places in a sidebar at the left** (the decided sidebar items), the path above the list as the decided breadcrumb, the list (decided header and rows, folders first), then a row with "Name" and the decided text box and a file-type drop-down, then Cancel and Open (primary) at the bottom right |
 | Choose-a-folder dialog | **A** (changed from B, 16 December 2026) | the same layout as the open-file dialog, so the two match: places in the sidebar at the left, the path as the breadcrumb, **only folders listed**, the chosen folder's name at the bottom left, Cancel and Choose (primary) |
 | Colour dialog | **A** | Paint's "Edit colours" (paint/ui.c, on kui since TK7): basic colours (a 5 x 4 grid) and custom colours, the saturation/value square with a vertical hue bar beside it, the new and old colour side by side under the square, Hex, and Hue/Sat/Val and Red/Grn/Blu fields; "Add to custom colours" at the bottom left, Cancel and OK at the right. (The inline colour picker of batch 5 keeps its round swatches, B, and opens this with "More colours...") |
+
+## High contrast (decided 23 December 2026, TK9)
+
+The owner chose **A, "High contrast black"**, from three drawn
+candidates (A black, B dusk, C light), and asked for the draft's faults
+to be fixed: resource colours strong, distinct and readable on black;
+disabled things that read as disabled and stay legible. One theme ships
+(res/themes/high-contrast.theme, compiled into kui too); the person
+turns it on in Settings > Accessibility, and it wins over dark/light,
+the accent and every app's own colours (docs/TOOLKIT.md "Built in 1.5").
+
+| Role | Colour | Ratio (WCAG) |
+|---|---|---|
+| Ground (window, cards, dialogs, flyouts, panel, title bars) | `#000000` | - |
+| Text, secondary and faint text | `#FFFFFF` | 21:1 |
+| Edges, separators, field and box edges, grid lines | `#FFFFFF`, solid | 21:1 |
+| Accent, chosen row, chosen tile, text selection, chosen tab | `#1AEBFF`, text on it `#000000` | 14.4:1 |
+| Focus ring (always shown) and links | `#FFFF00` | 19.6:1 |
+| Disabled: text and edge, on a black face | `#3FF23F` | 14:1 |
+| Hover face / pressed face | `#063B40` / `#0A5A60` (opaque) | white on them 12.3:1 / 7.9:1 |
+| Menu hover | `#1AEBFF`, black text | 14.4:1 |
+| Tracks (slider, progress, switch off) | `#5C5C5C`; the cyan fill 4.6:1 on it, the white knob 6.7:1 | 3.1:1 |
+| Danger | `#FF7070` (danger button: black text) | 7.8:1 |
+| Warning / good | `#FFFF00` / `#FFFFFF` | 19.6:1 / 21:1 |
+| Resources: CPU, memory, disk, network, GPU, temperature, sound, battery | `#00E5FF`, `#C08CFF`, `#FFB000`, `#4DFFA6`, `#FF66E0`, `#FF7A45`, `#FFFF00`, `#FFFFFF` | each over 8:1 |
+| Window edge / away | `#FFFFFF` / `#3FF23F` | - |
+| Shadows | none (clear) | - |
+| Dim behind a dialog | black at 0xC0 (the only see-through colour) | - |
+
+Sizes, fonts, corners and motion are the dark theme's. While it is on,
+kui forces colours (an app's literal colours give way to the role's,
+a control whose face went gets an edge, a disabled control is a green
+outline with green text, text and marks keep at least 7:1 and 3:1 on
+what is under them), and the focus ring always shows. Images and an
+element's content colours (`KUI_CONTENT_COLORS`, colour swatches) are
+kept.
+
+Open questions for the owner (the choices made for now are first):
+good is white (green would read as disabled); warning yellow is the
+focus ring's and links' yellow; faint text and placeholders are white
+like body text; the focus ring stays 2 points thick; the hover face is
+opaque dark cyan (the draft's was see-through cyan); the inactive window
+edge is the disabled green; the agent colour is yellow.

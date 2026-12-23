@@ -508,8 +508,14 @@ int kui_app_follow(kui_app *app, const struct kui_choices *c, const struct kui_t
     int e = kui_set_choices(app->ui, c);
     if (e < 0)
         return e;
+    c = kui_get_choices(app->ui);       /* checked, and whole (a 1.0 program's
+                                           shorter struct has no high_contrast) */
     struct kui_theme t;
-    if (app->def.theme != NULL) {
+    if (c->high_contrast) {
+        /* the person's need wins over every look: the app's own theme, the
+         * dark or light choice and the accent (TOOLKIT.md 6b) */
+        t = *kui_theme_builtin_high_contrast();
+    } else if (app->def.theme != NULL) {
         t = *app->def.theme;            /* the app's own look stays its own */
     } else {
         t = system_theme != NULL ? *system_theme : *kui_theme_builtin();

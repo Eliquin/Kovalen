@@ -308,6 +308,11 @@ void kui_set_theme(kui_ui *ui, const struct kui_theme *theme)
 {
     if (theme == NULL)
         theme = kui_theme_builtin();
+    /* 1.5: while the person has high contrast on (kui_set_choices), a
+     * program can't put another look over it; kui_app_follow gives the
+     * high-contrast theme, which passes */
+    if (ui->choices.high_contrast && !kui_theme_is_high_contrast(theme))
+        return;
     ui->theme = *theme;
     restyled(ui);                       /* fonts may have changed size */
     gfx_damage_all(&ui->damage);
@@ -348,16 +353,32 @@ static const struct kui_choices default_choices = {
     .temperature = KUI_TEMP_CELSIUS,
 };
 
+/* 1.0's struct kui_choices ended at .temperature (36 bytes): a program
+ * built then passes that size, and must keep working (TOOLKIT.md 7b). */
+#define CHOICES_1_0_SIZE offsetof(struct kui_choices, high_contrast)
+
 int kui_set_choices(kui_ui *ui, const struct kui_choices *c)
 {
-    if (ui == NULL || c == NULL || c->size != sizeof *c || c->accent >= KUI_ACCENT_COUNT ||
-        c->scale < 100 || c->scale > 400 || c->text_size < 100 || c->text_size > 200 ||
-        c->week_start < 1 || c->week_start > 7 || c->date_format > KUI_DATE_YMD ||
-        c->temperature > KUI_TEMP_FAHRENHEIT)
+    if (ui == NULL || c == NULL || (c->size != sizeof *c && c->size != CHOICES_1_0_SIZE))
         return -EINVAL;
-    ui->choices = *c;
-    kui_set_focus_always(ui, c->focus_always);
+    /* read only the bytes the program has; what it lacks is off */
+    struct kui_choices k;
+    memset(&k, 0, sizeof k);
+    memcpy(&k, c, c->size);
+    k.size = sizeof k;
+    if (k.accent >= KUI_ACCENT_COUNT || k.scale < 100 || k.scale > 400 || k.text_size < 100 ||
+        k.text_size > 200 || k.week_start < 1 || k.week_start > 7 ||
+        k.date_format > KUI_DATE_YMD || k.temperature > KUI_TEMP_FAHRENHEIT)
+        return -EINVAL;
+    ui->choices = k;
+    /* high contrast always shows where the keys are (TOOLKIT.md 6b) */
+    kui_set_focus_always(ui, k.focus_always || k.high_contrast);
     return 0;
+}
+
+bool kui_high_contrast(const kui_ui *ui)
+{
+    return ui != NULL && kui_theme_is_high_contrast(&ui->theme);
 }
 
 const struct kui_choices *kui_get_choices(const kui_ui *ui)
@@ -434,7 +455,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     root->p.width = KUI_FIXED(0);
     root->p.height = KUI_FIXED(0);
     root->owner = KUI_NONE;
-    root->ring = 0;
+    root->ring = root->ring_forced = 0;
     root->in_layer = KUI_NONE;
     ui->layer_count = 0;
     ui->node_count = 1;
@@ -560,7 +581,7 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     n->parent = parent;
     n->first = n->last = n->next = KUI_NONE;
     n->owner = KUI_NONE;
-    n->ring = index;
+    n->ring = n->ring_forced = index;
     n->in_layer = kind == KUI_LAYER ? index : up->in_layer;
     take_props(n, p);
     if (n->p.flags & KUI_RAW_KEYS)      /* (a custom: take_props) its own cursor */
@@ -863,8 +884,10 @@ static void expand(struct kui_ui *ui, int32_t c)
         }
         if (part->flags & KUI_PART_RING)
             ui->nodes[c].ring = i;
-        if (part->flags & KUI_PART_NO_RING)  /* the template shows focus itself */
+        if (part->flags & KUI_PART_NO_RING) {   /* the template shows focus itself */
             ui->nodes[c].ring = KUI_NONE;
+            ui->nodes[c].ring_forced = i;       /* ... but high contrast rings it */
+        }
         under[part->depth + 1] = i;
     }
 }

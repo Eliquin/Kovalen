@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 3             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 5             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -96,7 +96,9 @@ struct kui_config {
 int  kui_create(const struct kui_config *cfg, kui_ui **out);
 void kui_destroy(kui_ui *ui);
 
-/* The theme to draw with (copied; everything is redrawn). */
+/* The theme to draw with (copied; everything is redrawn). 1.5: while the
+ * person's choices (kui_set_choices) have high_contrast on, only a
+ * high-contrast theme is taken; any other is ignored. */
 void kui_set_theme(kui_ui *ui, const struct kui_theme *theme);
 const struct kui_theme *kui_get_theme(const kui_ui *ui);
 /* Pixels per 100 points: 100 to 400 (others are clamped). The last frame
@@ -124,16 +126,29 @@ struct kui_choices {
     uint32_t week_start;                /* ISO weekday: 1 Monday ... 7 Sunday */
     uint32_t date_format;               /* KUI_DATE_DMY, _MDY or _YMD         */
     uint32_t temperature;               /* KUI_TEMP_CELSIUS or _FAHRENHEIT    */
+    /* 1.5 (TK9): Settings > Accessibility > High contrast: every window in
+     * "High contrast black", whatever .dark, .accent or the app's own
+     * colours say (kui_app_follow). A program built before 1.5 passes the
+     * 36-byte struct without it: that is taken as off. */
+    bool     high_contrast;
 };
 enum { KUI_DATE_DMY, KUI_DATE_MDY, KUI_DATE_YMD };
 enum { KUI_TEMP_CELSIUS, KUI_TEMP_FAHRENHEIT };
 /* Store them (focus_always takes effect; the rest is for views to read
  * and for kui_app_follow). -EINVAL for a wrong size or a value out of
- * range: nothing changes then. */
+ * range: nothing changes then. .size is sizeof(struct kui_choices), or
+ * 1.0's 36 bytes (then high_contrast is off); kui_get_choices always
+ * gives the whole struct. */
 int kui_set_choices(kui_ui *ui, const struct kui_choices *c);
 /* The choices stored, or the defaults (dark, blue, 100%, Monday, dmy,
  * Celsius) if none were. Never NULL. */
 const struct kui_choices *kui_get_choices(const kui_ui *ui);
+
+/* 1.5 (TK9): is the window drawn in high contrast now (its theme is a
+ * high-contrast one: the person's choice, kui_app_follow)? A view may
+ * leave out decoration (a tinted card, a faint picture behind text); a
+ * custom painter is given the theme and asks kui_theme_is_high_contrast. */
+bool kui_high_contrast(const kui_ui *ui);
 
 /* Points to pixels at the current scale. */
 int32_t kui_px(const kui_ui *ui, int32_t points);
@@ -493,8 +508,17 @@ enum kui_button_style {
                                            nothing changes. Paint's canvas:
                                            right-drag draws in colour 2,
                                            middle-drag pans */
+#define KUI_CONTENT_COLORS (1u << 14)   /* 1.5 (TK9): the colours this element
+                                           is given (.background, .border,
+                                           .color, its setters') are content,
+                                           not decoration - a paint program's
+                                           colour wells, a legend's sample -
+                                           so high contrast keeps them, as it
+                                           keeps pictures. Everything else an
+                                           app colours gives way there to the
+                                           theme (TOOLKIT.md "Built in 1.5") */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x3FFFu      /* 1.3: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x7FFFu      /* 1.5: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1866,7 +1890,10 @@ void     kui_window_closed_by_person(kui_app *app, uint32_t window);
  * the theme becomes `system_theme` (the system's dark or light theme;
  * NULL: the built-in dark one) in their accent - unless the app gave its
  * own (kui_app_def.theme), which it keeps - and then, over either, their
- * text size and reduced motion; the scale becomes theirs unless the app
+ * text size and reduced motion; with .high_contrast (1.5) it is "High
+ * contrast black" (kui_theme_builtin_high_contrast) instead, whatever
+ * system_theme, the accent and the app's own theme are - the person's
+ * need wins over the app's look; the scale becomes theirs unless the app
  * fixed one (kui_app_def.scale); the focus ring and the choices are
  * stored (kui_get_choices). The view is described again, and update gets
  * choices_msg. Returns the scale now in use, or -EINVAL (bad choices:

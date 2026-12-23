@@ -13,6 +13,9 @@
  *   - kui_meaning's length differs between a NULL buffer and a real one,
  *     or its text isn't NUL-terminated where it says.
  * (Arithmetic that overflowed would be caught by UBSan.)
+ * Scale changes may also turn the person's high contrast on or off (1.5:
+ * forced colours, the always-shown ring), with literal colours in the
+ * elements' properties, so the damage promise is checked there too.
  * A frame is at most 512 elements, so a run stays fast.
  */
 #include <errno.h>
@@ -116,9 +119,9 @@ static struct kui_props props(struct reader *r)
     struct kui_props p = { .size = sizeof p };
     uint8_t has = byte(r);
     p.flags = byte(r);
-    if (p.flags & 0x80)                             /* 1.1-1.3's flags (bits 7-13), and
-                                                       bit 14, which no version knows */
-        p.flags = (p.flags & 0x7F) | (uint32_t)byte(r) << 7;
+    if (p.flags & 0x80)                             /* 1.1-1.5's flags (bits 7-14), and
+                                                       bit 15, which no version knows */
+        p.flags = (p.flags & 0x7F) | (uint32_t)byte(r) << 7 | (uint32_t)(byte(r) & 1) << 15;
     if (has & 1)
         p.key = kui_key_n("k", byte(r) & 7);        /* small: duplicates happen */
     if (has & 2) {
@@ -557,7 +560,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                     check_paint(ui, &inc);
                 break;
             }
-            kui_set_scale(ui, 100 + byte(&r) % 3 * 50);
+            uint8_t how = byte(&r);
+            kui_set_scale(ui, 100 + how % 3 * 50);
+            if (how & 4) {              /* 1.5: the person's high contrast, on or off:
+                                           forced colours, the ring always shown */
+                struct kui_choices c = *kui_get_choices(ui);
+                c.high_contrast = (how & 8) != 0;
+                if (how & 16)
+                    c.size = (uint32_t)offsetof(struct kui_choices, high_contrast);
+                if (kui_set_choices(ui, &c) != 0)
+                    abort();            /* valid choices, either size */
+                kui_set_theme(ui, c.high_contrast ? kui_theme_builtin_high_contrast() : NULL);
+                if (kui_high_contrast(ui) != kui_get_choices(ui)->high_contrast &&
+                    kui_get_choices(ui)->high_contrast)
+                    abort();            /* on: the window is drawn in it */
+            }
             break;
         }
     }

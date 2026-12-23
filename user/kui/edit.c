@@ -982,24 +982,40 @@ void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t par
         int32_t y = top + line * lh;
         if (y < box->r.y + box->r.h && y + lh > box->r.y) {
             int32_t x0 = box->r.x - e->scroll_x;
+            struct gfx_rect chosen = { 0, 0, 0, 0 };
             if (lo != hi && hi >= start && lo <= end) {
                 uint32_t a = lo > start ? lo : start, b = hi < end ? hi : end;
                 int32_t xa = x0 + x_of(ui, f, c, e, a), xb = x0 + x_of(ui, f, c, e, b);
                 if (b == end && hi > end)
                     xb += kui__px(ui, 4);   /* the line's end is selected */
-                if (xb > xa)
-                    gfx_fill_rect(s, gfx_rect_make(xa, y, xb - xa, lh), sel);
+                if (xb > xa) {
+                    chosen = gfx_rect_make(xa, y, xb - xa, lh);
+                    gfx_fill_rect(s, chosen, sel);
+                }
             }
-            if (dots) {
-                int32_t r = kui__px(ui, 3), k = 0;
-                for (uint32_t i = start; i < end; i++)
-                    if (((uint8_t)e->text[i] & 0xC0) != 0x80) {
-                        gfx_fill_circle(s, (float)(x0 + k * dot + dot / 2),
-                                        (float)(y + lh / 2), (float)r, v->color);
-                        k++;
-                    }
-            } else if (end > start) {
-                gfx_draw_text_n(s, f, x0, y, e->text + start, end - start, v->color);
+            /* 1.5: under high contrast the selected text is drawn again in
+             * an ink that contrasts with the selection (black on the cyan),
+             * clipped to it */
+            int passes = kui__forced(ui) && !gfx_rect_empty(chosen) ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++) {
+                uint32_t ink = v->color;
+                if (pass == 1) {
+                    ink = kui__ink_on(ui, v->color, sel, 70);
+                    gfx_set_clip(s, gfx_rect_intersect(gfx_rect_intersect(saved, box->r), chosen));
+                }
+                if (dots) {
+                    int32_t r = kui__px(ui, 3), k = 0;
+                    for (uint32_t i = start; i < end; i++)
+                        if (((uint8_t)e->text[i] & 0xC0) != 0x80) {
+                            gfx_fill_circle(s, (float)(x0 + k * dot + dot / 2),
+                                            (float)(y + lh / 2), (float)r, ink);
+                            k++;
+                        }
+                } else if (end > start) {
+                    gfx_draw_text_n(s, f, x0, y, e->text + start, end - start, ink);
+                }
+                if (pass == 1)
+                    gfx_set_clip(s, gfx_rect_intersect(saved, box->r));
             }
             if (focused && !ui->caret_off && e->caret >= start && e->caret <= end) {
                 int32_t cx = x0 + x_of(ui, f, c, e, e->caret);

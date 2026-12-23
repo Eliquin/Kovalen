@@ -1,0 +1,211 @@
+# high-contrast.theme - Kovalen's high-contrast look, "High contrast black"
+# (TK9; docs/DEFAULT_LOOK.md "High contrast"). The owner chose it from
+# drawn candidates on 23 December 2026: a pure black ground, white text,
+# a cyan selection and accent (#1AEBFF) with black text on it, a yellow
+# focus ring and links (#FFFF00), green (#3FF23F) for what is disabled,
+# solid white edges and separators, no shadows, no see-through faces.
+#
+# The person turns it on in Settings > Accessibility ("High contrast");
+# it then wins over the dark or light choice, the accent and any app's
+# own colours (TOOLKIT.md 6b "Limits that protect the user"). kui has the
+# same values compiled in (theme.c), so a person who needs it is never
+# left without it; tests/host/kui_test.c checks this file against them,
+# and every pair below against WCAG:
+#   - text on what it sits on at least 7:1 (WCAG AAA): white on black
+#     21:1, black on the cyan 14.4:1, yellow 19.6:1, the disabled green
+#     14:1, danger red 7.8:1 either way, white on the hover face 12.3:1
+#     and on the pressed face 7.9:1;
+#   - edges, tracks, the focus ring and graphics at least 3:1 against
+#     what they sit on (the grey tracks 3.1:1 on black, the cyan fill
+#     4.6:1 on them, the white knob 6.7:1);
+#   - the resource colours each above 8:1 on black, in eight hues far
+#     apart (cyan, violet, amber, mint, magenta, orange-red, yellow,
+#     white).
+# A disabled control's face is drawn black with a green edge and green
+# text in high contrast whatever these say (kui's forced colours,
+# style.c), so "disabled" always reads as disabled.
+#
+# Format: see dark.theme. "contrast = high" marks a high-contrast theme:
+# kui then draws with forced colours (an app's own colours give way).
+kui-theme 1
+name = High contrast black
+contrast = high
+
+# --- surfaces [3, 4] ---
+color.window          = #000000
+color.sidebar         = #000000
+color.toolbar         = #000000
+color.editor          = #000000
+color.card            = #000000
+color.card-border     = #FFFFFF
+color.dialog          = #000000
+color.flyout          = #000000
+color.separator       = #FFFFFF
+color.toolbar-line    = #FFFFFF
+
+# --- text ---
+color.text            = #FFFFFF
+color.text-2          = #FFFFFF
+color.text-3          = #FFFFFF
+color.disabled        = #3FF23F
+
+# --- states [1, 2]: hover and pressed pills, the accent, focus ---
+color.hover           = #063B40
+color.pressed         = #0A5A60
+color.menu-hover      = #1AEBFF
+color.accent          = #1AEBFF
+color.accent-hover    = #1AEBFF
+color.accent-pressed  = #1AEBFF
+color.on-accent       = #000000
+color.focus-ring      = #FFFF00
+
+# --- selection [2, 7] ---
+color.row-selected       = #1AEBFF
+color.row-selected-away  = #FFFFFF
+color.tile-selected      = #1AEBFF
+color.text-selection     = #1AEBFF
+color.text-selection-away = #FFFFFF
+
+# --- the text box [1] (Argus's shape, Kovalen's colours) ---
+color.box             = #000000
+color.box-hover       = #063B40
+color.box-focused     = #000000
+color.box-off         = #000000
+color.box-edge        = #FFFFFF
+color.box-bottom      = #FFFFFF
+color.field           = #000000
+color.field-border    = #FFFFFF
+
+# --- status [3, 8, 9] ---
+color.good            = #FFFFFF
+color.warning         = #FFFF00
+color.danger          = #FF7070
+
+# --- scroll bar [2] (thin overlay) ---
+color.scroll-thumb       = #FFFFFF
+color.scroll-thumb-near  = #FFFFFF
+color.scroll-thumb-drag  = #FFFF00
+color.scroll-track       = #000000
+
+# --- data [7, 8] ---
+color.grid-line       = #FFFFFF
+color.cell-line       = #FFFFFF
+color.weekend         = #1A1A1A
+
+# --- one colour per resource [4] ---
+color.resource-cpu         = #00E5FF
+color.resource-memory      = #C08CFF
+color.resource-disk        = #FFB000
+color.resource-network     = #4DFFA6
+color.resource-gpu         = #FF66E0
+color.resource-temperature = #FF7A45
+color.resource-sound       = #FFFF00
+color.resource-battery     = #FFFFFF
+
+# --- people and agents (docs/AI.md 4.6; the indicator itself is designed
+#     in AI Stage 5 and its look shown to the owner then) ---
+color.agent           = #FFFF00
+color.suggestion      = #4D4D00
+
+# --- button faces [1] (look_button: normal, and danger with white text;
+#     primary uses the accent) ---
+color.button                = #000000
+color.button-hover          = #063B40
+color.button-pressed        = #0A5A60
+color.button-danger         = #FF7070
+color.button-danger-hover   = #FF8C8C
+color.button-danger-pressed = #FF7070
+
+# --- the switch [1] (look_switch: the track when off; the knob) ---
+color.switch-off            = #5C5C5C
+color.switch-knob           = #FFFFFF
+color.switch-knob-off       = #3FF23F
+
+# --- tracks, knobs and links [2, 3, 5, 6] (segmented, slider, progress,
+#     link) ---
+color.track                 = #000000
+color.slider-track          = #5C5C5C
+color.progress-track        = #5C5C5C
+color.knob                  = #FFFFFF
+color.knob-off              = #3FF23F
+color.knob-shadow           = #00000000
+color.link                  = #FFFF00
+color.link-hover            = #FFFF00
+
+# --- the data grid [7]: the chosen row's faint face ---
+color.row-chosen            = #0A5A60
+
+# --- pop-ups and tabs [3, 9]: the page behind a dialog, shadows, a tab ---
+color.dim                   = #000000C0
+color.flyout-shadow         = #00000000
+color.dialog-shadow         = #00000000
+color.tab-chosen            = #1AEBFF
+
+# --- an empty page's big sign [8] ---
+color.empty-glyph           = #FFFFFF
+
+# --- a dialog's faint edge [3] (look_dialog) ---
+color.dialog-border         = #FFFFFF
+
+# --- a share bar [TK4c] (Disks' map): a share's ground, free space's hatching ---
+color.share-ground          = #000000
+color.share-free            = #000000
+color.share-line            = #FFFFFF
+color.share-line-hot        = #FFFF00
+
+# --- the desktop's shell [shell stage 1]: the panel, its pill under the
+#     pointer; a window's title bar, edge and shadow (active, away) ---
+color.panel                   = #000000
+color.panel-edge              = #FFFFFF
+color.panel-pill              = #063B40
+color.title-bar               = #000000
+color.title-bar-away          = #000000
+color.window-edge             = #FFFFFF
+color.window-edge-away        = #3FF23F
+color.window-shadow           = #00000000
+color.window-shadow-away      = #00000000
+
+# --- corners [1, 3, 9] ---
+size.radius           = 7
+size.radius-box       = 4
+size.radius-card      = 8
+size.radius-flyout    = 8
+size.radius-dialog    = 12
+size.radius-row       = 5
+
+# --- control sizes [1, 2, 3, 5] ---
+size.button-height    = 30
+size.box-height       = 32
+size.check            = 20
+size.radio            = 18
+size.switch-width     = 40
+size.switch-height    = 22
+size.tab-height       = 32
+size.focus-ring       = 2
+size.scroll-thin      = 4
+size.scroll-near      = 6
+
+# --- window sizes [4: compact] ---
+size.toolbar-height   = 48
+size.statusbar-height = 28
+size.menubar-height   = 30
+size.menu-row         = 28
+size.sidebar-width    = 200
+size.nav-item-height  = 36
+size.nav-item-gap     = 4
+size.margin           = 12
+size.row-height       = 28
+size.header-height    = 28
+
+# --- text [4: six sizes, Inter] ---
+font.caption          = sans 11
+font.body             = sans 13
+font.strong           = sans-bold 13
+font.subtitle         = sans-bold 16
+font.title            = sans-bold 20
+font.display          = sans-bold 28
+font.mono             = mono 14
+
+# --- motion [TOOLKIT.md 6] ---
+motion.short          = 120
+motion.long           = 250

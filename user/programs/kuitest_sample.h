@@ -1091,4 +1091,53 @@ static int sample_choose_scene(kui_ui *ui, const struct kui_theme *theme, uint32
     return 0;
 }
 
+/* ---------------------------------------------- high contrast (TK9) -- */
+
+/* The scenes above in "High contrast black" (kui_theme_builtin_high_contrast,
+ * kui 1.5): forced colours, the always-shown focus ring, text that keeps
+ * 7:1 on what it sits on, disabled controls drawn as disabled. The app's
+ * own colours in the controls scene (a class and per-element colours)
+ * give way; the swatch row and the picture keep theirs. */
+enum { SAMPLE_SCENE_SAMPLE, SAMPLE_SCENE_CONTROLS, SAMPLE_SCENE_WIDGETS, SAMPLE_SCENE_TEXT,
+       SAMPLE_SCENE_LISTS, SAMPLE_SCENE_SHELL, SAMPLE_SCENE_CHOOSE };
+struct sample_contrast_golden {
+    const char *name;
+    int         scene;                  /* SAMPLE_SCENE_...                   */
+    int         state;                  /* the scene's own (shell, choose)    */
+    uint32_t    scale;
+    uint64_t    hash;
+};
+static const struct sample_contrast_golden sample_contrast_goldens[] = {
+    { "kui-sample-contrast-100",      SAMPLE_SCENE_SAMPLE,   0, 100, 0x4b789c3d4d71af3aULL },
+    { "kui-sample-contrast-150",      SAMPLE_SCENE_SAMPLE,   0, 150, 0xf8b13602ffe7efb2ULL },
+    { "kui-controls-contrast-100",    SAMPLE_SCENE_CONTROLS, 0, 100, 0xbe1026e2d79ea762ULL },
+    { "kui-widgets-contrast-100",     SAMPLE_SCENE_WIDGETS,  0, 100, 0x75ee5cfe7971b421ULL },
+    { "kui-text-contrast-100",        SAMPLE_SCENE_TEXT,     0, 100, 0xd9717c794efecb24ULL },
+    { "kui-lists-contrast-100",       SAMPLE_SCENE_LISTS,    0, 100, 0x1ac68e6a3115504dULL },
+    { "kui-shell-menu-contrast-100",  SAMPLE_SCENE_SHELL,    0, 100, 0xc312328818c3e670ULL },
+    { "kui-shell-dialog-contrast-100", SAMPLE_SCENE_SHELL,   1, 100, 0xf049063802d14053ULL },
+    { "kui-shell-drop-contrast-100",  SAMPLE_SCENE_SHELL,    2, 100, 0xe7c6c44255912481ULL },
+    { "kui-choose-contrast-100",      SAMPLE_SCENE_CHOOSE,   0, 100, 0x34357dd280ed5420ULL },
+    { "kui-choose-flyout-contrast-100", SAMPLE_SCENE_CHOOSE, 1, 100, 0x0f11b131fa0d6077ULL },
+};
+#define SAMPLE_CONTRAST_GOLDENS (sizeof sample_contrast_goldens / sizeof sample_contrast_goldens[0])
+
+/* Describe high-contrast scene g; *w, *h its size. 0, or the scene's error. */
+static int sample_contrast_scene(kui_ui *ui, struct sample *state,
+                                 const struct sample_contrast_golden *g,
+                                 const struct gfx_surface *picture, int32_t *w, int32_t *h)
+{
+    const struct kui_theme *t = kui_theme_builtin_high_contrast();
+    switch (g->scene) {
+    case SAMPLE_SCENE_SAMPLE:   return sample_golden_scene(ui, state, t, g->scale, w, h);
+    case SAMPLE_SCENE_CONTROLS: return sample_controls_scene(ui, t, g->scale, w, h);
+    case SAMPLE_SCENE_WIDGETS:  return sample_widgets_scene(ui, t, g->scale, picture, w, h);
+    case SAMPLE_SCENE_TEXT:     return sample_text_scene(ui, t, g->scale, w, h);
+    case SAMPLE_SCENE_LISTS:    return sample_lists_scene(ui, t, g->scale, picture, w, h);
+    case SAMPLE_SCENE_SHELL:    return sample_shell_scene(ui, t, g->scale, g->state, w, h);
+    case SAMPLE_SCENE_CHOOSE:   return sample_choose_scene(ui, t, g->scale, g->state, w, h);
+    default:                    return -EINVAL;
+    }
+}
+
 #endif

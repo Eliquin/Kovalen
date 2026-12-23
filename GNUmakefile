@@ -1189,7 +1189,8 @@ kui-catalog-doc: build/host/kui_layout_test
 .PHONY: kui-host-test
 kui-host-test: build/host/kui_test build/host/kui_core_test build/host/kui_layout_test \
                build/host/kui_alloc_test build/host/kui_bench $(FONTS)
-	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme
+	@printf '==> host check: '; build/host/kui_test res/themes/dark.theme res/themes/light.theme \
+	    res/themes/high-contrast.theme
 	@printf '==> host check: '; build/host/kui_layout_test res/fonts/fonts.kfp \
 	    res/themes/dark.theme docs/KUI_CATALOG.md
 	@mkdir -p build/golden

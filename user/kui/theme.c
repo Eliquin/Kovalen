@@ -12,6 +12,9 @@
  *   - an unknown name, a name given twice, a malformed or out-of-range
  *     value (sizes 0-512, fonts 6-200, motion 0-2000 ms);
  *   - for a whole theme (no base): any token missing, or no name.
+ * "contrast = high" (1.5, optional; "normal" is the default) marks a
+ * high-contrast theme (KUI_THEME_HIGH_CONTRAST): kui draws with forced
+ * colours under it (style.c).
  * The first problem wins and is reported with its line. Nothing is
  * allocated; the result is built aside and copied out only when the whole
  * file was good, so a refused file changes nothing.
@@ -45,6 +48,78 @@ static const struct kui_theme builtin = {
 const struct kui_theme *kui_theme_builtin(void)
 {
     return &builtin;
+}
+
+/* "High contrast black" (TK9, the owner's choice of 23 December 2026):
+ * res/themes/high-contrast.theme's colours, compiled in like the dark
+ * theme's, so a person who needs it never loses it to a damaged file;
+ * tests/host/kui_test.c checks the file against these, and the WCAG
+ * contrast of every pair. Sizes, fonts and motion are the dark theme's.
+ */
+static const struct kui_theme builtin_high_contrast = {
+    .name = "High contrast black",
+    .flags = KUI_THEME_HIGH_CONTRAST,
+    .size = { KUI_SIZE_TOKENS(S_VALUE) },
+    .font = { KUI_FONT_TOKENS(F_VALUE) },
+    .motion = { KUI_MOTION_TOKENS(M_VALUE) },
+    .color = {
+        [KUI_C_WINDOW] = 0xFF000000u, [KUI_C_SIDEBAR] = 0xFF000000u,
+        [KUI_C_TOOLBAR] = 0xFF000000u, [KUI_C_EDITOR] = 0xFF000000u,
+        [KUI_C_CARD] = 0xFF000000u, [KUI_C_CARD_BORDER] = 0xFFFFFFFFu,
+        [KUI_C_DIALOG] = 0xFF000000u, [KUI_C_FLYOUT] = 0xFF000000u,
+        [KUI_C_SEPARATOR] = 0xFFFFFFFFu, [KUI_C_TOOLBAR_LINE] = 0xFFFFFFFFu,
+        [KUI_C_TEXT] = 0xFFFFFFFFu, [KUI_C_TEXT_2] = 0xFFFFFFFFu,
+        [KUI_C_TEXT_3] = 0xFFFFFFFFu, [KUI_C_DISABLED] = 0xFF3FF23Fu,
+        [KUI_C_HOVER] = 0xFF063B40u, [KUI_C_PRESSED] = 0xFF0A5A60u,
+        [KUI_C_MENU_HOVER] = 0xFF1AEBFFu, [KUI_C_ACCENT] = 0xFF1AEBFFu,
+        [KUI_C_ACCENT_HOVER] = 0xFF1AEBFFu, [KUI_C_ACCENT_PRESSED] = 0xFF1AEBFFu,
+        [KUI_C_ON_ACCENT] = 0xFF000000u, [KUI_C_FOCUS_RING] = 0xFFFFFF00u,
+        [KUI_C_ROW_SELECTED] = 0xFF1AEBFFu, [KUI_C_ROW_SELECTED_AWAY] = 0xFFFFFFFFu,
+        [KUI_C_TILE_SELECTED] = 0xFF1AEBFFu, [KUI_C_TEXT_SELECTION] = 0xFF1AEBFFu,
+        [KUI_C_TEXT_SELECTION_AWAY] = 0xFFFFFFFFu, [KUI_C_BOX] = 0xFF000000u,
+        [KUI_C_BOX_HOVER] = 0xFF063B40u, [KUI_C_BOX_FOCUSED] = 0xFF000000u,
+        [KUI_C_BOX_OFF] = 0xFF000000u, [KUI_C_BOX_EDGE] = 0xFFFFFFFFu,
+        [KUI_C_BOX_BOTTOM] = 0xFFFFFFFFu, [KUI_C_FIELD] = 0xFF000000u,
+        [KUI_C_FIELD_BORDER] = 0xFFFFFFFFu, [KUI_C_GOOD] = 0xFFFFFFFFu,
+        [KUI_C_WARNING] = 0xFFFFFF00u, [KUI_C_DANGER] = 0xFFFF7070u,
+        [KUI_C_SCROLL_THUMB] = 0xFFFFFFFFu, [KUI_C_SCROLL_THUMB_NEAR] = 0xFFFFFFFFu,
+        [KUI_C_SCROLL_THUMB_DRAG] = 0xFFFFFF00u, [KUI_C_SCROLL_TRACK] = 0xFF000000u,
+        [KUI_C_GRID_LINE] = 0xFFFFFFFFu, [KUI_C_CELL_LINE] = 0xFFFFFFFFu,
+        [KUI_C_WEEKEND] = 0xFF1A1A1Au, [KUI_C_RESOURCE_CPU] = 0xFF00E5FFu,
+        [KUI_C_RESOURCE_MEMORY] = 0xFFC08CFFu, [KUI_C_RESOURCE_DISK] = 0xFFFFB000u,
+        [KUI_C_RESOURCE_NETWORK] = 0xFF4DFFA6u, [KUI_C_RESOURCE_GPU] = 0xFFFF66E0u,
+        [KUI_C_RESOURCE_TEMPERATURE] = 0xFFFF7A45u, [KUI_C_RESOURCE_SOUND] = 0xFFFFFF00u,
+        [KUI_C_RESOURCE_BATTERY] = 0xFFFFFFFFu, [KUI_C_AGENT] = 0xFFFFFF00u,
+        [KUI_C_SUGGESTION] = 0xFF4D4D00u, [KUI_C_BUTTON] = 0xFF000000u,
+        [KUI_C_BUTTON_HOVER] = 0xFF063B40u, [KUI_C_BUTTON_PRESSED] = 0xFF0A5A60u,
+        [KUI_C_BUTTON_DANGER] = 0xFFFF7070u, [KUI_C_BUTTON_DANGER_HOVER] = 0xFFFF8C8Cu,
+        [KUI_C_BUTTON_DANGER_PRESSED] = 0xFFFF7070u, [KUI_C_SWITCH_OFF] = 0xFF5C5C5Cu,
+        [KUI_C_SWITCH_KNOB] = 0xFFFFFFFFu, [KUI_C_SWITCH_KNOB_OFF] = 0xFF3FF23Fu,
+        [KUI_C_TRACK] = 0xFF000000u, [KUI_C_SLIDER_TRACK] = 0xFF5C5C5Cu,
+        [KUI_C_PROGRESS_TRACK] = 0xFF5C5C5Cu, [KUI_C_KNOB] = 0xFFFFFFFFu,
+        [KUI_C_KNOB_OFF] = 0xFF3FF23Fu, [KUI_C_KNOB_SHADOW] = 0x00000000u,
+        [KUI_C_LINK] = 0xFFFFFF00u, [KUI_C_LINK_HOVER] = 0xFFFFFF00u,
+        [KUI_C_ROW_CHOSEN] = 0xFF0A5A60u, [KUI_C_DIM] = 0xC0000000u,
+        [KUI_C_FLYOUT_SHADOW] = 0x00000000u, [KUI_C_DIALOG_SHADOW] = 0x00000000u,
+        [KUI_C_TAB_CHOSEN] = 0xFF1AEBFFu, [KUI_C_EMPTY_GLYPH] = 0xFFFFFFFFu,
+        [KUI_C_DIALOG_BORDER] = 0xFFFFFFFFu, [KUI_C_SHARE_GROUND] = 0xFF000000u,
+        [KUI_C_SHARE_FREE] = 0xFF000000u, [KUI_C_SHARE_LINE] = 0xFFFFFFFFu,
+        [KUI_C_SHARE_LINE_HOT] = 0xFFFFFF00u, [KUI_C_PANEL] = 0xFF000000u,
+        [KUI_C_PANEL_EDGE] = 0xFFFFFFFFu, [KUI_C_PANEL_PILL] = 0xFF063B40u,
+        [KUI_C_TITLE_BAR] = 0xFF000000u, [KUI_C_TITLE_BAR_AWAY] = 0xFF000000u,
+        [KUI_C_WINDOW_EDGE] = 0xFFFFFFFFu, [KUI_C_WINDOW_EDGE_AWAY] = 0xFF3FF23Fu,
+        [KUI_C_WINDOW_SHADOW] = 0x00000000u, [KUI_C_WINDOW_SHADOW_AWAY] = 0x00000000u,
+    },
+};
+
+const struct kui_theme *kui_theme_builtin_high_contrast(void)
+{
+    return &builtin_high_contrast;
+}
+
+bool kui_theme_is_high_contrast(const struct kui_theme *t)
+{
+    return t != NULL && (t->flags & KUI_THEME_HIGH_CONTRAST) != 0;
 }
 
 /* ------------------------------------------------- the person's choices -- */
@@ -246,7 +321,7 @@ static bool parse_font(struct span v, struct kui_font_spec *out)
 /* ------------------------------------------------------------ parsing -- */
 
 struct seen {
-    bool name;
+    bool name, contrast;
     bool color[KUI_COLOR_COUNT];
     bool size[KUI_SIZE_COUNT];
     bool font[KUI_FONT_COUNT];
@@ -272,6 +347,18 @@ static int refuse(struct kui_theme_error *err, uint32_t line, const char *what, 
 static int setting(struct span key, struct span value, uint32_t line, struct kui_theme *t,
                    struct seen *seen, struct kui_theme_error *err)
 {
+    if (span_is(key, "contrast")) {     /* 1.5: a high-contrast theme */
+        if (seen->contrast)
+            return refuse(err, line, "the contrast is given twice", NONE);
+        if (span_is(value, "high"))
+            t->flags |= KUI_THEME_HIGH_CONTRAST;
+        else if (span_is(value, "normal"))
+            t->flags &= ~KUI_THEME_HIGH_CONTRAST;
+        else
+            return refuse(err, line, "the contrast is high or normal, not", value);
+        seen->contrast = true;
+        return 0;
+    }
     if (span_is(key, "name")) {
         if (seen->name)
             return refuse(err, line, "the name is given twice", NONE);

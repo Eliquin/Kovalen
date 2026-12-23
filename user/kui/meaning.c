@@ -25,7 +25,9 @@
  * and fields at the end of a line; a reader skips what it doesn't know.
  * TK3c added, last on a line: tip= (the tooltip, quoted) and shortcut=
  * (the keys that press it, "Ctrl+S"); the role command; the state
- * multiple (a list where several can be chosen).
+ * multiple (a list where several can be chosen). 1.5 added, last on the
+ * first line: contrast=high while the window is drawn in high contrast
+ * (the person's choice; left out otherwise).
  */
 #include "kui/internal.h"
 
@@ -178,9 +180,9 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
     for (uint32_t i = 0; i < total; i++)
         count += ui->nodes[i].part == NULL;
     static const char *const agents[] = { "on", "paused", "off" };
-    addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u agents=%s\n",
+    addf(&o, "kui-meaning 1 elements=%u width=%d height=%d scale=%u agents=%s%s\n",
          (unsigned)count, (int)ui->width, (int)ui->height, (unsigned)ui->scale,
-         agents[ui->agents]);
+         agents[ui->agents], kui__forced(ui) ? " contrast=high" : "");
     /* the tree's order (a pop-up is listed under the window, after what
      * came before it), not the array's */
     for (int32_t i = total > 0 ? 0 : KUI_NONE; i != KUI_NONE; i = next_in_tree(ui, i)) {
