@@ -869,8 +869,16 @@ the app's, and the answer comes as the message with `KUI_WHAT_CHOSEN`,
 `.x` `WM_CHOOSE_ROOT`, `.last` the request and `.value` the status alone;
 `kui_reveal` scrolls the scroll areas around an element of the last
 frame until it is in sight, the keyboard left where it was (a search
-result's row). Still to come: 4 (drag and drop), 6 (the document
-element, the owner's design first) and 7's opening animation.
+result's row). For Task Manager: a control
+with a message and `KUI_ASKS_MENU` asks for a menu about itself as a
+list's item does (`KUI_WHAT_MENU`, .value its .value, .x and .y in the
+window) - by a right-click, the Menu key or Shift+F10 while it has the
+keys, or `kui_act` MENU - so a right-click on a table's header opens the
+column chooser; and Insert is a key (`KUI_KEY_INSERT`, a shortcut too:
+"add a startup app"). Opt-in and new: no 1.0 app's element asks. Still
+to come: 4 (drag
+and drop), 6 (the document element, the owner's design first) and 7's
+opening animation.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

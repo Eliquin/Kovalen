@@ -204,8 +204,13 @@ laptop.
   Show Search, Index now, when it last indexed, Settings and Quit - and
   **Ctrl+Space** anywhere on the desktop shows it with the search
   selected, or starts it), **Task Manager** (laid out like
-  Windows 11's: a process table with 13 columns to choose from, search by
-  name, PID or path, grouped into your processes, Kovalen's (the kernel,
+  Windows 11's: a process table with 15 columns to choose from - Disk and
+  Network each program's own traffic, told only for your own programs
+  (K14) - search by name, PID or path, Run new task (Ctrl+N: a program
+  and its arguments, started as you; only programs in a trusted place
+  run; the person's own button, never an agent's), `taskmgr --json` for
+  programs and agents (processors, memory, every program with its CPU,
+  memory and traffic, disks, adapters), grouped into your processes, Kovalen's (the kernel,
   process 1, the services and everything run by root or a service account)
   and other people's, each group folding away and sorted on its own; the
   kernel's own threads one row each under the Kernel line - name, CPU and

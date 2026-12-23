@@ -3,8 +3,14 @@
  *
  * The Task Manager shows the running programs (Processes page), how the
  * machine's resources are used - processors, memory, disks, network,
- * sound - (Performance page), and can end a program. It is split so that
- * the arithmetic can be tested without a screen:
+ * sound - (Performance page), initk's services, the person's startup
+ * apps, and can end a program. It is a Kovalen UI (kui) app: a view
+ * function describes the window from the state in `app` (struct app),
+ * an update function changes the state when a message comes (a click, a
+ * key, a timer, an answer from a thread), and kui draws, lays out, keeps
+ * the keyboard and the meaning tree (what agents and screen readers
+ * see). It is split so that the arithmetic can be tested without a
+ * screen:
  *
  *   model.c        pure computation: ring buffers, counter deltas, rates
  *                  and percentages, the memory composition, sorting and
@@ -17,20 +23,25 @@
  *                  SYS_CPU_STATS, SYS_SYSTEM_INFO, SYS_STATS, SYS_DISK,
  *                  SYS_NET, SYS_AUDIO) and turns the answers into the
  *                  model's tables and histories.
- *   ui.c           drawing pieces: colours, fonts, icons, graphs with
- *                  their tooltips (the buttons, the dialog and the
- *                  palette are the shared look's, look/look.h).
- *   menu.c         the right-click menus (a process, the column headings,
- *                  a graph), drawn inside the window, with submenus.
- *   dialogs.c      the "End task?" confirmation and the Properties box.
+ *   ui.c           the painters kui's elements don't have: the history
+ *                  graphs, heat tints, the memory parts' colours; the
+ *                  icons, drawn once into small pictures.
+ *   view.c         the window's frame: the top bar (search), the rail,
+ *                  the page's header, the message line; the menus and
+ *                  the graphs' tooltip.
  *   processes.c    the Processes page: the table, its columns, selection,
- *                  scrolling, sorting, the search filter.
+ *                  sorting, the search filter, the groups.
  *   performance.c  the Performance page: one view per resource, each with
  *                  a live graph and the numbers behind it.
+ *   services.c     the Services page (initk's services; asked by a thread).
+ *   startup_page.c the Startup apps page.
  *   settings_page.c the Settings page: update speed, graphs, columns.
- *   main.c         the window, the layout, the navigation rail, the
- *                  actions (end, copy, open the file's folder), settings,
- *                  and the event loop.
+ *   dialogs.c      the "End task?" and "Stop service?" confirmations, the
+ *                  Properties box, Add a startup app.
+ *   main.c         the app: update (every message), the actions (end,
+ *                  copy, open the file's folder), settings, the timers.
+ *   scene.c        a made-up machine for the reference pictures and the
+ *                  window's self-test (selftest.c).
  *
  * HOW "CPU %" (AND EVERY OTHER RATE) IS MEASURED
  * The kernel only counts: for each processor, timer ticks since it started
@@ -46,8 +57,9 @@
  * Everything is in static arrays sized by the kernel's own limits
  * (PROCESS_LIST_MAX programs, CPU_STATS_MAX processors, DISK_MAX disks,
  * NET_ADAPTERS_MAX adapters), so after the window is open nothing can run
- * out of memory: no malloc at all, nothing allocated per sample or per
- * frame.
+ * out of memory: no malloc in the Task Manager itself, nothing allocated
+ * per sample or per frame (kui keeps its element tree in buffers sized
+ * once, kui_app_def.max_elements).
  */
 #ifndef TASKMGR_H
 #define TASKMGR_H
@@ -58,10 +70,11 @@
 #include "gfx/font.h"
 #include "wm/wm.h"
 #include "settings.h"
-#include "look/look.h"
 #include "init_client.h"
 #include "startup.h"
 #include "security.h"
+#include "kui/kui.h"
+#include "json_string.h"
 
 /* ------------------------------------------------------------- model.c -- */
 
@@ -164,6 +177,17 @@ struct proc_row {
     uint64_t cpu_time_ms;           /* total, all its life                  */
     uint64_t start_ms;
     uint32_t cpu_permille;          /* share of the machine, last interval  */
+    /* Its file and socket traffic (K14; STATS_PROCESS), asked only while
+     * the Disk or Network column shows (monitor.want_io): one more call
+     * per program per sample. io_known: the kernel told us (it tells
+     * only the program's own account, or root); the rates need two
+     * samples (io_rated). */
+    bool     io_known;
+    bool     io_rated;
+    uint64_t disk_bytes;            /* read + written, all its life         */
+    uint64_t net_bytes;             /* received + sent, all its life        */
+    uint64_t disk_rate;             /* bytes per second, last interval      */
+    uint64_t net_rate;              /* bytes per second, last interval      */
     const char *user;               /* the account's name ("" unknown)      */
     const struct proc_extra *extra; /* path, command line; NULL unknown     */
 };
@@ -185,6 +209,16 @@ struct proc_extra {
  */
 void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row *old,
                       size_t old_count, uint64_t elapsed_ms, uint32_t cpus);
+/*
+ * Fill in disk_rate and net_rate (and io_rated) the same way, from the
+ * counters of two samples. A rate is only given when both samples know
+ * the counters (io_known); a program that started during the interval
+ * did all of its traffic in it. A counter that went backwards (a reused
+ * pid can't: pids are never reused while the machine runs, but never
+ * trust it) gives 0.
+ */
+void rows_compute_io(struct proc_row *rows, size_t count, const struct proc_row *old,
+                     size_t old_count, uint64_t elapsed_ms);
 
 /*
  * THE COLUMNS. Any of them can be shown or hidden (right-click on the
@@ -195,7 +229,7 @@ void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row
  */
 enum column {
     COLUMN_NAME, COLUMN_PID, COLUMN_STATUS, COLUMN_USER, COLUMN_CPU, COLUMN_CPU_TIME,
-    COLUMN_MEMORY, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
+    COLUMN_MEMORY, COLUMN_DISK, COLUMN_NETWORK, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
     COLUMN_PATH, COLUMN_COMMAND, COLUMN_PRIORITY, COLUMN_COUNT
 };
 struct column_info {
@@ -605,6 +639,10 @@ struct monitor {
     uint64_t         audio_rate;    /* bytes played per second              */
     struct ring      audio_history;
 
+    /* Ask each program's file and socket traffic too (the Disk or Network
+     * column shows, or `taskmgr --json`): set by the caller. */
+    bool             want_io;
+
     uint64_t         sample_ms;     /* uptime of the last sample            */
     uint64_t         samples;       /* how many were taken                  */
     uint64_t         sample_cost_us;/* how long the last sample took        */
@@ -627,104 +665,63 @@ void monitor_sample(struct monitor *m);
 void monitor_identify_cpu(struct monitor *m);
 /* The account names (SYS_ACCOUNT_LIST), for the User column; once. */
 void monitor_load_accounts(void);
-/* The extra facts about `pid` (path, command line), NULL if unknown. */
-const struct proc_extra *monitor_extra(int64_t pid);
 /* A microsecond clock (the time-stamp counter, calibrated by sample.c),
  * for measuring how long drawing and sampling take; 0 until calibrated. */
 uint64_t monitor_micros(void);
-
 /* -------------------------------------------------------------- ui.c -- */
 
-/* The look: the desktop's dark, flat Pantheon look (look/look.h). */
-#define COLOR_BACKGROUND    LOOK_SIDEBAR                /* top bar and rail      */
-#define COLOR_PANEL         LOOK_WINDOW                 /* the page area         */
-#define COLOR_CARD          LOOK_CARD
-#define COLOR_GRAPH         gfx_rgb(0x1E, 0x1E, 0x1E)   /* behind the graphs     */
-#define COLOR_STROKE        LOOK_SEPARATOR              /* separators            */
-#define COLOR_STROKE_STRONG LOOK_CARD_BORDER            /* borders               */
-#define COLOR_TEXT          LOOK_TEXT
-#define COLOR_TEXT_2        LOOK_TEXT_2                 /* secondary text        */
-#define COLOR_TEXT_3        LOOK_TEXT_3                 /* hints                 */
-#define COLOR_TEXT_DISABLED LOOK_DISABLED
-#define COLOR_ACCENT        LOOK_ACCENT
-#define COLOR_SELECTED      gfx_rgba(0x2D, 0x7D, 0xD2, 0x70)    /* a selected row */
-#define COLOR_HOVER         LOOK_HOVER
-#define COLOR_PRESSED       LOOK_PRESSED
-#define COLOR_CPU           LOOK_ACCENT                 /* CPU graphs            */
-#define COLOR_MEMORY        gfx_rgb(0xA8, 0x6B, 0xE0)   /* memory graphs         */
-#define COLOR_DISK          gfx_rgb(0x4C, 0xC3, 0x6E)   /* disk graphs           */
-#define COLOR_NET           gfx_rgb(0xE8, 0x9A, 0x3C)   /* network graphs        */
-#define COLOR_SOUND         gfx_rgb(0xE0, 0x5C, 0x8A)   /* sound graph           */
-#define COLOR_DANGER        LOOK_DANGER
-
-struct fonts {
-    const struct gfx_font *small;   /* 11 */
-    const struct gfx_font *normal;  /* 13 */
-    const struct gfx_font *bold;    /* 13 semibold */
-    const struct gfx_font *medium;  /* 16 semibold */
-    const struct gfx_font *title;   /* 20 semibold */
-    const struct gfx_font *large;   /* 28 semibold */
-    const struct gfx_font *value;   /* 20 regular: big numbers */
+/*
+ * The painters (ui.c): what kui's elements can't show by themselves - the
+ * history graphs, the processors' grid, the memory composition bar, the
+ * cards' small graphs - drawn into the element's rectangle in pixels,
+ * with the theme's colours and fonts at the window's scale. Each graph
+ * has one colour per resource (DEFAULT_LOOK batch 4: the resource-*
+ * tokens), the line over a flat fill of that colour, a 1-pixel frame and
+ * a grid that scrolls with the samples (batch 8: line graph A).
+ *
+ * The icons are drawn once, at start, into small pictures (16 x 16 at
+ * 100%) that buttons, the rail's items and the rows show (.image).
+ */
+struct graph_series {
+    const struct ring *history;
+    enum kui_color_token color;     /* a resource-* token                    */
 };
-extern struct fonts fonts;
-void ui_init(void);
+/* One graph: up to two series on one scale, newest at the right. `grid`
+ * draws the big graphs' grid (it scrolls with `phase`, the sample count);
+ * `hover` >= 0 marks that sample. */
+void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct kui_theme *theme,
+                const struct graph_series *series, size_t series_count, uint64_t scale,
+                bool grid, uint64_t phase, int hover);
+/* The rectangle inside a graph's frame where its samples are. */
+struct gfx_rect graph_inner(struct gfx_rect r);
 
 /* A see-through amber tint for a cell, by how "hot" it is (0..1000), as
  * Windows tints its CPU and Memory columns; 0 for an idle one. */
 uint32_t heat_color(uint32_t permille);
-
 /* The colour of each part of the memory composition bar, and its name. */
-uint32_t    mem_part_color(enum mem_part part);
+uint32_t    mem_part_color(const struct kui_theme *theme, enum mem_part part);
 const char *mem_part_name(enum mem_part part);
 
-/* Icons, drawn as vector shapes (no image files): each fits a size x size
- * box at (x, y). */
-void icon_processes(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_performance(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_settings(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_services(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_startup(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_menu(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_search(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_end_task(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_close(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, uint32_t color);
-void icon_app(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool system);
-void icon_info(struct gfx_surface *s, int32_t x, int32_t y, int32_t size, bool error);
-void icon_chevron(struct gfx_surface *s, int32_t cx, int32_t cy, bool up, uint32_t color);
-
-/*
- * A graph of one or two histories: newest value at the right edge, one
- * sample every (width / (HISTORY_LENGTH - 1)) pixels. The first series is
- * drawn as a smooth (anti-aliased) line over a see-through fill of its
- * colour, the second (if any) as a lighter line without fill - Windows'
- * "Receive" and "Send". Values are scaled so `scale` is the top edge.
- * `grid` draws the faint 10 x 10 grid of the big graphs; it scrolls with
- * `phase` (the sample count) so the grid moves with the data, as in
- * Windows. `hover` >= 0 marks that sample with a vertical guide line and
- * dots (the tooltip is drawn separately, draw_tooltip).
- */
-struct graph_series {
-    const struct ring *history;
-    uint32_t color;
+/* The pictures (ui.c, icons_init): a program's icon (a system one and
+ * the others'), the rail's pages, the hamburger, End task's. */
+enum icon {
+    ICON_APP, ICON_APP_SYSTEM, ICON_PROCESSES, ICON_PERFORMANCE, ICON_SERVICES, ICON_STARTUP,
+    ICON_SETTINGS, ICON_MENU, ICON_END_TASK, ICON_RUN, ICON_COUNT
 };
-void draw_graph(struct gfx_surface *s, struct gfx_rect r, const struct graph_series *series,
-                size_t series_count, uint64_t scale, bool grid, uint64_t phase, int hover);
-/* The rectangle inside a graph's border where the samples are drawn
- * (graph_index_at measures against it). */
-struct gfx_rect graph_inner(struct gfx_rect r);
-/* A small flyout with up to 4 lines of text near (x, y), kept inside
- * `bounds`. */
-void draw_tooltip(struct gfx_surface *s, struct gfx_rect bounds, int32_t x, int32_t y,
-                  const char *const *lines, size_t count);
-
-/* Fill rectangle r, but with only the TOP-LEFT corner rounded. */
-void fill_top_left_rounded(struct gfx_surface *s, struct gfx_rect r, int32_t radius,
-                           uint32_t fill, uint32_t stroke);
+/* Draw them for the window's scale (percent); nothing to do when it is
+ * the scale they have. icons_version changes when they were redrawn (the
+ * painters that show them draw again). */
+void icons_init(uint32_t scale);
+const struct gfx_surface *icon(enum icon which);
+uint32_t icons_version(void);
+/* A text's width in points in one of the theme's fonts. */
+int32_t text_width_points(kui_ui *ui, enum kui_font_token font, const char *text);
 
 /* ------------------------------------------------------------ the app -- */
 
 enum page { PAGE_PROCESSES, PAGE_PERFORMANCE, PAGE_SERVICES, PAGE_STARTUP, PAGE_SETTINGS,
             PAGE_COUNT };
+extern const char *const page_names[PAGE_COUNT];
 
 /* The Performance page's views: what each card on its left stands for.
  * `index` picks the disk / adapter. */
@@ -737,21 +734,41 @@ struct perf_item {
 
 #define FILTER_MAX 40               /* bytes of search text                  */
 
-/* The graph the pointer is over (for its tooltip). */
+/* What a graph's tooltip is about: the big graph (GRAPH_MAIN), the
+ * processors' grid (GRAPH_CORES: `core` says which) or the memory
+ * composition bar (GRAPH_PARTS: `part`). x, y: the pointer, in the
+ * window's pixels (where the tooltip goes). */
+enum graph_id { GRAPH_NONE, GRAPH_MAIN, GRAPH_CORES, GRAPH_PARTS };
 struct graph_hover {
-    bool            active;
-    struct gfx_rect inner;          /* where its samples are                 */
-    int             index;          /* the sample under the pointer          */
-    int32_t         x, y;           /* the pointer                           */
-    int             id;             /* which graph (performance.c)           */
+    enum graph_id id;
+    int           index;            /* the sample under the pointer          */
+    int           core;
+    int           part;
+    int32_t       x, y;
 };
 
+/* The menus the window opens (one at a time; view.c draws it). */
+enum menu_kind { MENU_NONE, MENU_PROCESS, MENU_COLUMNS, MENU_GRAPH, MENU_SERVICE,
+                 MENU_STARTUP_ADD };
+enum submenu { SUBMENU_NONE, SUBMENU_PRIORITY, SUBMENU_COPY, SUBMENU_SPEED };
+
+/* The dialogs (dialogs.c; one at a time). */
+enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES, DIALOG_SERVICE, DIALOG_ADD,
+                   DIALOG_RUN };
+
 struct app {
-    struct wm_window *window;
-    bool     visible;               /* false while minimized                 */
+    kui_app *kui;                   /* NULL until setup                      */
     enum page page;
     struct monitor monitor;
     enum speed speed;               /* how often to sample                   */
+    bool     standalone;            /* the whole screen, no desktop: our own
+                                       title and close button               */
+    bool     scene;                 /* headless (pictures, the window's
+                                       self-test): nothing asked of the
+                                       desktop, the clock stands still      */
+    int64_t  self_pid;              /* our own pid (a fixed one in scenes)   */
+    uint32_t our_uid;               /* the account we run as                 */
+    bool     our_uid_known;
 
     /* Processes page. */
     uint32_t columns;               /* COLUMN_BIT()s chosen                  */
@@ -764,87 +781,73 @@ struct app {
     unsigned collapsed;             /* 1 << group: folded                    */
     int      focus_header;          /* the group header with the keyboard,
                                        -1: none (a program, or nothing)     */
-    uint32_t our_uid;               /* the account we run as                 */
-    bool     our_uid_known;
     struct kernel_line kernel;
     int64_t  selected_pid;          /* 0 = none; kept across refreshes       */
-    size_t   scroll;                /* first row shown (index into view)     */
-    int      hover_row;             /* index into view, or -1                */
-    int      hover_column;          /* header under the pointer, or -1       */
-    bool     dragging_thumb;        /* the scroll bar's thumb                */
-    int32_t  drag_grab;             /* pointer offset within the thumb       */
     char     filter[FILTER_MAX];
-    bool     search_focused;
 
     /* Performance page. */
     struct perf_item perf_items[PERF_ITEMS_MAX];
     size_t   perf_count;
     size_t   perf_selected;         /* index into perf_items                 */
-    size_t   perf_scroll;           /* first card shown                      */
-    int      hover_perf;            /* card under the pointer, or -1         */
     bool     cpu_per_core;          /* CPU: one graph per processor          */
-    int      hover_toggle;          /* CPU view's Overall / Per core, or -1  */
     struct graph_hover graph;
 
-    /* Services page. */
+    /* Services and Startup apps pages. */
     char     service_selected[INIT_SERVICE_NAME_SIZE];
-    size_t   service_scroll;
-    int      hover_service;         /* row under the pointer, or -1          */
-    int      hover_service_button;  /* SERVICE_* under the pointer, or -1    */
-
-    /* Startup apps page. */
     char     startup_selected[STARTUP_ID_MAX];
-    int      hover_startup;
-    int      hover_startup_button;
 
-    /* Settings page. */
-    int      settings_focus;        /* the row with the keyboard             */
-    int      hover_setting;
-
-    /* Chrome. */
+    /* The page's body, points (measured: what the pages lay out in). */
+    int32_t  body_w, body_h;
     bool     nav_expanded;          /* the user's choice (hamburger)         */
-    int      hover_nav;             /* -1, 0 = menu button, 1 + page         */
-    bool     hover_end;             /* the End task button                   */
-    bool     hover_close;           /* standalone: our own close button      */
-    bool     hover_search;
+
+    /* The open menu, where, and its open submenu. */
+    enum menu_kind menu;
+    enum submenu submenu;
+    int32_t  menu_x, menu_y;        /* pixels in the window                  */
+    uint32_t menu_generation;       /* a new menu is a new layer             */
 
     /* A line of feedback under the header ("spin was ended"). */
     char     message[200];
     bool     message_error;
-    uint64_t message_until;         /* uptime when it disappears            */
+    int      message_timer;         /* kui's timer that takes it away, 0     */
 
-    /* Profiling: how long the last redraw took (microseconds). */
-    uint64_t draw_cost_us;
+    /* kui's timers (0: not running). */
+    int      sample_timer;
+    int      soon_timer;            /* the one-off sample after an action    */
+    int      reap_timer;
+    int      startup_timer;
 
-    bool     quit;
+    /* Profiling: how long the last view took to describe (microseconds). */
+    uint64_t view_cost_us;
+
+    /* Scenes: what the actions would have asked of the system ("end 109;
+     * copy ..."), for the window's self-test (main.c, scene_note). */
+    char     scene_log[512];
 };
 extern struct app app;
 
-/* The window's parts, computed from its size (main.c). */
-struct layout {
-    struct gfx_rect all;
-    struct gfx_rect top;            /* the top bar: search (+ title, close)  */
-    struct gfx_rect search;
-    struct gfx_rect close;          /* empty unless standalone               */
-    struct gfx_rect nav;            /* the navigation rail                   */
-    struct gfx_rect nav_menu;       /* its hamburger button                  */
-    struct gfx_rect nav_items[PAGE_COUNT];
-    bool            nav_labels;     /* wide enough for the labels            */
-    struct gfx_rect content;        /* the page panel                        */
-    struct gfx_rect header;         /* page title + command                  */
-    struct gfx_rect end_button;     /* empty on pages without it             */
-    struct gfx_rect speed_label;    /* "Updates paused" etc., top right      */
-    struct gfx_rect message;        /* empty without a message               */
-    struct gfx_rect body;           /* what the page itself draws in         */
+/* The messages of the window's elements, timers and threads (main.c's
+ * update takes them). Ranges: the base plus an index. */
+enum {
+    MSG_CLOSE = 1, MSG_KEYS, MSG_SAMPLE, MSG_SOON, MSG_MESSAGE_END, MSG_MESSAGE_CLOSE,
+    MSG_REAP, MSG_SERVICES, MSG_SERVICES_DONE, MSG_STARTUP_POLL, MSG_FOCUS_LATER, MSG_FIND,
+    MSG_PROPERTIES, MSG_KERNEL_ROW, MSG_GROUP_ROW,
+    MSG_SEARCH, MSG_NAV_MENU, MSG_END_TASK, MSG_QUIT, MSG_RUN_TASK, MSG_BODY_SIZE,
+    MSG_ROWS, MSG_CARDS, MSG_GRAPH, MSG_CORES, MSG_PARTS, MSG_CPU_OVERALL,
+    MSG_CPU_CORES, MSG_DETAIL_MENU,
+    MSG_SVC_ROWS, MSG_ST_ROWS, MSG_ST_ADD, MSG_ST_REMOVE, MSG_ST_TOGGLE,
+    MSG_SET_PER_CORE, MSG_SET_GROUPED, MSG_SET_RESET,
+    MSG_MENU, MSG_SUBMENU, MSG_SUBMENU_CLOSE, MSG_PROC_ACTION, MSG_COLUMN, MSG_GROUPED,
+    MSG_RESET_COLUMNS, MSG_SPEED, MSG_REFRESH, MSG_SVC_ACTION, MSG_ST_KNOWN, MSG_ST_OTHER,
+    MSG_DLG, MSG_DLG_OK, MSG_DLG_CANCEL, MSG_DLG_COPY, MSG_DLG_FIELD,
+    MSG_PAGE_0 = 0x100,             /* + page: the rail                      */
+    MSG_SORT_0 = 0x200,             /* + column: a heading                   */
+    MSG_SET_SPEED_0 = 0x300,        /* + speed: Settings' radios             */
+    MSG_SET_COLUMN_0 = 0x400,       /* + column: Settings' check boxes       */
+    MSG_SVC_BUTTON_0 = 0x500,       /* + toolbar button                      */
+    MSG_ST_SWITCH_0 = 0x600,        /* + row: a startup app's switch         */
 };
-void layout_compute(const struct gfx_surface *s, struct layout *l);
 
-/* Ask for a redraw of parts of the window (main.c). */
-#define DIRTY_TOP      (1u << 0)
-#define DIRTY_NAV      (1u << 1)
-#define DIRTY_CONTENT  (1u << 2)
-#define DIRTY_ALL      (DIRTY_TOP | DIRTY_NAV | DIRTY_CONTENT)
-void app_invalidate(unsigned what);
 /* Show a line of feedback for a few seconds. */
 void app_message(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Switch page. */
@@ -854,8 +857,29 @@ void app_set_speed(enum speed speed);
 /* Show or hide a column (keeps Name). */
 void app_toggle_column(enum column c);
 void app_reset_columns(void);
-/* Take a sample now (F5, and after ending a program). */
+void app_set_grouped(bool grouped);
+/* Take a sample now (F5), or shortly (after ending a program). */
+void app_sample_now(void);
 void app_sample_soon(void);
+/* Close the Task Manager (saves the settings). */
+void app_quit(void);
+/* Open a menu at (x, y), window pixels. */
+void app_open_menu(enum menu_kind kind, int32_t x, int32_t y);
+void app_close_menu(void);
+/* Give the keyboard to element `id` once the frame being described is
+ * laid out (a dialog's button, the table). */
+void app_focus_later(kui_id id);
+/* The current uptime and the clock (seconds since 1970); in scenes fixed
+ * ones, so the pictures are the same in every run. */
+uint64_t app_now_ms(void);
+int64_t  app_unix_time(void);
+/* Put text on the clipboard (in scenes: written down instead). 0 or a
+ * negative error. */
+int app_clipboard_put(const char *text, size_t length);
+/* The window's description for kui (main.c; the scenes use it too). */
+struct kui_app_def taskmgr_app_def(int32_t width, int32_t height);
+/* The window's commands (their shortcuts, for agents too): view.c calls. */
+void commands_view(kui_ui *ui);
 
 /* The actions on the selected program (main.c): the context menu, the End
  * task button and the keys all end up here. */
@@ -865,20 +889,42 @@ void app_do_action(enum proc_action action);
  * it went in the message line; ending ourselves closes the window last.
  * `name` is the program the user chose, for the message. */
 void app_end_programs(const int64_t *pids, size_t count, const char *name);
+/* Start `command` ("notepad /home/a/b.txt"; double quotes keep spaces) as
+ * this account, as the Run new task box asks: the program by name (from
+ * /bin) or by full path, checked as a startup app's is (startup.h) and
+ * then by the kernel (security_check_exec: only trusted places run). The
+ * new pid (> 0; 0 in a scene), or a negative error with the reason, for
+ * the person, in `why`. */
+int64_t app_run_command(const char *command, char *why, size_t size);
+/* The window's root id, and an id under it (kui_child_id). */
+kui_id app_root_id(void);
+/* The id of the element at `path` (keys from the root down). */
+kui_id view_id(const char *const *path, size_t count);
+/* The rail's item template (setup). 0 or a negative error. */
+int view_templates(kui_ui *ui);
+
+/* --------------------------------------------------------------- view.c -- */
+
+/* The window: the top bar (search, and when standalone the title and the
+ * close button), the rail, the page's header, the message line and the
+ * page; the open menu and dialog over it. */
+void taskmgr_view(kui_ui *ui, const void *state, void *user);
+kui_id view_search_id(void);
+/* The menu's update: true if the message was one of the menus'. */
+bool menus_update(const struct kui_msg *m);
 
 /* --------------------------------------------------------- processes.c -- */
 
 /* Rebuild the visible order after a sample, a new sort or filter; keeps
- * the selection (by pid) and the scroll position. */
+ * the selection (by pid). */
 void processes_refresh_view(void);
-void processes_draw(struct gfx_surface *s, const struct layout *l);
-/* Pointer and keys; true if the event was used (and the page changed). */
-bool processes_pointer(const struct layout *l, const struct input_event *e);
-bool processes_key(const struct layout *l, const struct input_event *e);
+void processes_view(kui_ui *ui);
+bool processes_update(const struct kui_msg *m);
+/* A key the page didn't use otherwise (main.c's keys): true if used. */
+bool processes_key(int32_t key, uint32_t mods);
+kui_id processes_list_id(void);
 /* The selected program's row, or NULL. */
 const struct proc_row *processes_selected(void);
-/* Where the keyboard opens the context menu: under the selected row. */
-void processes_menu_anchor(const struct layout *l, int32_t *x, int32_t *y);
 /* Text for the header's totals. */
 void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t memory_size);
 /* One cell's text (also used to copy a row). */
@@ -888,22 +934,25 @@ int processes_kernel_threads_cli(void);
 
 /* ---------------------------------------------------------- services.c -- */
 
-/* initk is asked by a thread of its own (it may take up to 3 s to answer
- * when it is busy; the window must not freeze). These run on the window's
- * thread. */
-void services_start(void);
-/* The page is shown (asks every 2 s) or not (asks nothing). */
+/* initk is asked by a kui task (it may take up to 3 s to answer when it
+ * is busy; the window must not freeze); its answer comes to update as
+ * MSG_SERVICES_DONE. MSG_SERVICES is the timer that asks again.
+ * The page is shown (asks every 2 s) or not (asks nothing). */
 void services_set_active(bool active);
 /* Ask again now (F5). */
 void services_refresh_now(void);
-/* A new answer or an action's result came: take it (true: redraw). */
-bool services_poll(void);
-void services_draw(struct gfx_surface *s, const struct layout *l);
-bool services_pointer(const struct layout *l, const struct input_event *e);
-bool services_key(const struct input_event *e);
+void services_view(kui_ui *ui);
+kui_id services_list_id(void);
+bool services_update(const struct kui_msg *m);
+bool services_key(int32_t key, uint32_t mods);
+/* The scenes and the window's self-test: the page shows these rows as
+ * initk's answer. */
+void services_scene(const struct service_row *rows, size_t count);
 /* The selected service's row, NULL if none. */
 const struct service_row *services_selected(void);
 void services_context(struct service_context *c);
+/* Whether an action is on its way to initk (the buttons wait). */
+bool services_sending(void);
 /* Start / stop / restart the selected service; stop and restart of an
  * important one ask first (dialog_confirm_service). */
 void services_do(enum service_action a);
@@ -917,67 +966,55 @@ int services_cli(int argc, char **argv);
 /* ------------------------------------------------------ startup_page.c -- */
 
 void startup_page_load(void);
-void startup_draw(struct gfx_surface *s, const struct layout *l);
-bool startup_pointer(const struct layout *l, const struct input_event *e);
-bool startup_key(const struct input_event *e);
+/* Look at the file again (the desktop writes each login's results): true
+ * if the list changed. */
+bool startup_page_poll(void);
+/* The Add button (its menu opens under it). */
+kui_id startup_add_button_id(void);
+void startup_view(kui_ui *ui);
+bool startup_update(const struct kui_msg *m);
+bool startup_key(int32_t key, uint32_t mods);
 /* Add an entry from a typed command line (the Add dialog): 0 or an error
  * with the reason in `why`. */
 int  startup_add_command(const char *command, char *why, size_t size);
-/* The Add menu's choices (main.c's menus pass them on). */
-void startup_menu_chosen(int action);
+/* The Add menu: the apps that come with Kovalen, each offered unless it
+ * is in the list already. */
+size_t startup_known(const char *const **names, bool *there, size_t max);
+void startup_add_known(size_t index);
+/* The scenes and the window's self-test: these entries instead of the
+ * person's file (nothing is saved). */
+void startup_scene(const struct startup_entry *entries, size_t count);
 
 /* ------------------------------------------------------- performance.c -- */
 
 /* Rebuild the list of views after a sample (disks and adapters come and
  * go); keeps the selection on the same disk or adapter. */
 void performance_refresh_items(void);
-void performance_draw(struct gfx_surface *s, const struct layout *l);
-bool performance_pointer(const struct layout *l, const struct input_event *e);
-bool performance_key(const struct input_event *e);
-/* The selected view's kind, and its words for the settings file. */
+void performance_view(kui_ui *ui);
+bool performance_update(const struct kui_msg *m);
+bool performance_key(int32_t key, uint32_t mods);
+/* The tooltip of the graph under the pointer (a layer), if any. */
+void performance_tooltip(kui_ui *ui);
+/* The selected view's words for the settings file, and back. */
 const char *performance_item_key(void);
 void performance_select_key(const char *key);
+kui_id performance_cards_id(void);
 
 /* ----------------------------------------------------- settings_page.c -- */
 
-void settings_draw(struct gfx_surface *s, const struct layout *l);
-bool settings_pointer(const struct layout *l, const struct input_event *e);
-bool settings_key(const struct input_event *e);
+void settings_view(kui_ui *ui);
+bool settings_update(const struct kui_msg *m);
 
-/* -------------------------------------------------------------- menu.c -- */
+/* -------------------------------------------------------------- json.c -- */
 
-/*
- * An in-window menu (menu.c): items with a check mark, a shortcut, a
- * submenu (one level), greyed out with a reason, or red ("danger": can't
- * be undone). It opens at a point, stays inside the window, and while it
- * is open takes all input. Choosing an item calls `chosen(action)`.
- */
-#define MENU_ITEMS_MAX 16
-struct menu_item {
-    const char *label;              /* NULL: a separator line               */
-    const char *shortcut;           /* "Del", shown on the right; NULL      */
-    int         action;
-    bool        enabled;
-    bool        bold;               /* the default (Enter)                  */
-    bool        checked;            /* a check mark in front                */
-    bool        danger;             /* red: can't be undone                 */
-    const struct menu_item *submenu;
-    int         submenu_count;
-    char        why[96];            /* disabled: why (shown as a hint)      */
-};
-typedef void (*menu_chosen)(int action);
-void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
-               menu_chosen chosen);
-bool menu_is_open(void);
-void menu_close(void);
-void menu_key(const struct input_event *e);
-void menu_pointer(const struct input_event *e);
-void menu_draw(struct gfx_surface *s);
-
-/* The menus the app opens (main.c builds them). */
-void open_process_menu(int32_t x, int32_t y);
-void open_column_menu(int32_t x, int32_t y);
-void open_graph_menu(int32_t x, int32_t y);
+/* `taskmgr --json`: two samples a second apart, then the machine's state
+ * as one JSON object (json.c's comment has the format). 0, or 1 if the
+ * process list can't be read. */
+int taskmgr_json_cli(void);
+/* The JSON document for `m` into out (`size` bytes, '\0'-ended), the
+ * groups as seen by account `our_uid`. Its length, or 0 if it doesn't
+ * fit (then out is ""): never a cut document. */
+size_t taskmgr_json(const struct monitor *m, uint32_t our_uid, char *out, size_t size);
 
 /* ----------------------------------------------------------- dialogs.c -- */
 
@@ -987,17 +1024,40 @@ void dialog_confirm_end(int64_t pid, bool tree);
 void dialog_confirm_service(enum service_action a, const struct service_row *row);
 /* "Add a startup app": a command line to type. */
 void dialog_add_startup(void);
+/* "Run new task" (Ctrl+N): a command line to start now, as the person. */
+void dialog_run_task(void);
 /* The Properties box of a program; it follows the program while open. */
 void dialog_properties(int64_t pid);
-bool dialog_is_open(void);
+enum dialog_kind dialog_open_kind(void);
 void dialog_close(void);
-void dialog_draw(struct gfx_surface *s, const struct layout *l);
-void dialog_key(const struct input_event *e);
-void dialog_pointer(const struct layout *l, const struct input_event *e);
+void dialog_view(kui_ui *ui);
+bool dialog_update(const struct kui_msg *m);
+/* The control a new dialog's keyboard starts on when it isn't the first
+ * one (Properties: Close); 0 for the first. */
+kui_id dialog_default_id(void);
+/* The open Add or Run box's command field (0 if neither is open). */
+kui_id dialog_field_id(void);
 /* After a sample: the Properties box shows the new numbers. */
 void dialog_refresh(void);
 /* Everything the Properties box says about `pid`, as "Label: value"
  * lines (for Copy); returns the length, 0 if there is no such program. */
 size_t process_summary_text(int64_t pid, char *out, size_t size);
+
+/* ----------------------------------------------------------- scene.c -- */
+
+/* The reference pictures: the window drawn headless from a made-up
+ * machine (fixed programs, histories and clock), hashed by the self-test
+ * (golden.h). Into a new surface whose pixels the caller frees; 0, or a
+ * negative error. */
+enum { TASKMGR_SCENE_PROCESSES, TASKMGR_SCENE_MENU, TASKMGR_SCENE_CPU, TASKMGR_SCENE_MEMORY,
+       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_TRAFFIC, TASKMGR_SCENE_RUN, TASKMGR_SCENE_COUNT };
+int taskmgr_scene(int which, struct gfx_surface *out);
+/* The made-up machine in a headless window (980 x 660), its first frame
+ * described: 0 and *out, or a negative error. scene_step takes the
+ * timers due at `now_ms` and the waiting messages and describes the next
+ * frame; scene_close ends it and forgets the machine. */
+int  scene_open(kui_app **out);
+void scene_step(kui_app *a, uint64_t now_ms);
+void scene_close(kui_app *a);
 
 #endif

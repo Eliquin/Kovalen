@@ -1,5 +1,5 @@
 /*
- * dialogs.c - the two boxes the Task Manager shows over its window:
+ * dialogs.c - the boxes the Task Manager shows over its window:
  *
  *   "End spin?"        the confirmation before a program (or a program
  *                      and everything it started) is ended - ending is
@@ -14,12 +14,21 @@
  *   "Stop sessionk?"   before stopping or restarting a service the boot or
  *                      the session rests on (critical, the session's, the
  *                      accounts'): initk does it at once;
- *   Add a startup app  a command line to type (startup_page.c checks it).
+ *   Add a startup app  a command line to type (startup_page.c checks it);
+ *   Run new task       a command line to start now, as the person (main.c's
+ *                      app_run_command checks it, then the kernel). Its Run
+ *                      button is the person's only: starting programs is
+ *                      not something an agent does through this window
+ *                      (docs/AGENTS.md: its own grants say what it may run).
  *
- * All are modal: while one is open it takes every key and click, and the
- * window behind is dimmed (look_dim). Enter does the obvious thing (End /
- * Close), Esc cancels. The ending itself is main.c's (app_end_programs),
- * so the rules live in one place.
+ * They are kui dialogs: modal, the window behind dimmed, the keyboard in
+ * the box (Tab between its controls), Esc cancels. Enter does the obvious
+ * thing: End / Stop (the first button has the keys), Add (Enter in the
+ * field), Close (the Properties box starts on Close). The ending itself
+ * is main.c's (app_end_programs), so the rules live in one place, and the
+ * buttons that end or stop something are the person's only
+ * (KUI_PERSON_ONLY): an agent can open the box and read it, never press
+ * End for them.
  *
  * Where the facts come from: the process table (SYS_PROCESS_LIST, via the
  * monitor) for what changes every second, and SYS_STATS' STATS_PROCESS
@@ -28,49 +37,70 @@
  */
 #include "taskmgr.h"
 
-enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES, DIALOG_SERVICE, DIALOG_ADD };
-
 #define END_LIST_MAX     PROCESS_LIST_MAX
 #define DIALOG_END_W     460
 #define PROPS_W          560
 #define LINE_H           21
 #define LABEL_W          150
+#define FACTS_MAX        20             /* every fact that can show at once */
+
+/* What the facts are about: one program, as last seen. */
+struct subject {
+    int64_t  pid;
+    struct proc_row row;            /* the last row seen for it            */
+    struct process_details details;
+    bool     have_details;
+    bool     gone;                  /* no longer in the process table      */
+};
+
+struct fact {
+    const char *label;
+    char        value[PROCESS_DETAIL_TEXT_MAX];
+};
 
 static struct {
     enum dialog_kind kind;
-    int      hover;                 /* 1 = main button, 2 = second, 0 none */
+    uint32_t generation;            /* a new box is a new layer             */
     /* End: what to end, children first (process_tree's order). */
     int64_t  pids[END_LIST_MAX];
     size_t   count;
     bool     tree;
     char     name[PROGRAM_NAME_MAX];
     /* Properties. */
-    int64_t  pid;
-    struct process_details details;
-    bool     have_details;
-    struct proc_row row;            /* the last row seen for it            */
-    bool     gone;                  /* no longer in the process table      */
+    struct subject subject;
     /* Service. */
     enum service_action action;
     char     service[INIT_SERVICE_NAME_SIZE];
     uint8_t  service_flags;
     /* Add a startup app. */
     char     command[STARTUP_COMMAND_MAX];
-    size_t   command_length;
     char     problem[160];          /* why the last try was refused         */
 } dlg;
 
-bool dialog_is_open(void)
+enum dialog_kind dialog_open_kind(void)
 {
-    return dlg.kind != DIALOG_NONE;
+    return dlg.kind;
 }
 
 void dialog_close(void)
 {
-    if (dlg.kind == DIALOG_NONE)
-        return;
     dlg.kind = DIALOG_NONE;
-    app_invalidate(DIRTY_ALL);
+}
+
+static kui_id dialog_id(void)
+{
+    return kui_child_id(app_root_id(), kui_key_n("dialog", dlg.generation));
+}
+
+kui_id dialog_default_id(void);
+
+static void opened(enum dialog_kind kind)
+{
+    dlg.kind = kind;
+    dlg.generation++;
+    app_close_menu();
+    if (kind == DIALOG_PROPERTIES)
+        app_focus_later(dialog_default_id());   /* Enter closes it */
 }
 
 static const struct proc_row *row_of(int64_t pid)
@@ -104,9 +134,7 @@ void dialog_confirm_end(int64_t pid, bool tree)
         return;
     dlg.tree = tree && dlg.count > 1;
     strlcpy(dlg.name, row->name, sizeof dlg.name);
-    dlg.kind = DIALOG_END;
-    dlg.hover = 0;
-    app_invalidate(DIRTY_ALL);
+    opened(DIALOG_END);
 }
 
 /* ------------------------------------------------------------ services -- */
@@ -116,85 +144,97 @@ void dialog_confirm_service(enum service_action a, const struct service_row *row
     dlg.action = a;
     strlcpy(dlg.service, row->name, sizeof dlg.service);
     dlg.service_flags = row->flags;
-    dlg.kind = DIALOG_SERVICE;
-    dlg.hover = 0;
-    app_invalidate(DIRTY_ALL);
+    opened(DIALOG_SERVICE);
 }
 
 void dialog_add_startup(void)
 {
     dlg.command[0] = '\0';
-    dlg.command_length = 0;
     dlg.problem[0] = '\0';
-    dlg.kind = DIALOG_ADD;
-    dlg.hover = 0;
-    app_invalidate(DIRTY_ALL);
+    opened(DIALOG_ADD);
+}
+
+void dialog_run_task(void)
+{
+    /* The last command stays typed, as Windows' box remembers it: running
+     * the same program again is one Enter. */
+    if (dlg.kind == DIALOG_RUN)
+        return;
+    dlg.problem[0] = '\0';
+    opened(DIALOG_RUN);
 }
 
 /* ---------------------------------------------------------- Properties -- */
 
-static void fetch_details(void)
+static void fetch_details(struct subject *s)
 {
-    dlg.have_details = process_details(dlg.pid, &dlg.details) == 0;
-    if (dlg.have_details) {
-        dlg.details.path[sizeof dlg.details.path - 1] = '\0';
-        dlg.details.command_line[sizeof dlg.details.command_line - 1] = '\0';
-        dlg.details.cwd[sizeof dlg.details.cwd - 1] = '\0';
+    if (app.scene) {                    /* a made-up pid: never the kernel's */
+        s->have_details = false;
+        return;
     }
+    s->have_details = process_details(s->pid, &s->details) == 0;
+    if (s->have_details) {
+        /* The kernel's strings, ended here whatever it sent. */
+        s->details.path[sizeof s->details.path - 1] = '\0';
+        s->details.command_line[sizeof s->details.command_line - 1] = '\0';
+        s->details.cwd[sizeof s->details.cwd - 1] = '\0';
+    }
+}
+
+/* A subject for pid as it is now; false if it is not in the table. */
+static bool subject_of(int64_t pid, struct subject *s)
+{
+    const struct proc_row *row = row_of(pid);
+    if (row == NULL)
+        return false;
+    memset(s, 0, sizeof *s);
+    s->pid = pid;
+    s->row = *row;
+    fetch_details(s);
+    return true;
 }
 
 void dialog_properties(int64_t pid)
 {
-    const struct proc_row *row = row_of(pid);
-    if (row == NULL)
+    if (!subject_of(pid, &dlg.subject))
         return;
-    dlg.pid = pid;
-    dlg.row = *row;
-    dlg.gone = false;
-    fetch_details();
-    dlg.kind = DIALOG_PROPERTIES;
-    dlg.hover = 0;
-    app_invalidate(DIRTY_ALL);
+    opened(DIALOG_PROPERTIES);
 }
 
 void dialog_refresh(void)
 {
     if (dlg.kind != DIALOG_PROPERTIES)
         return;
-    const struct proc_row *row = row_of(dlg.pid);
+    struct subject *s = &dlg.subject;
+    const struct proc_row *row = row_of(s->pid);
     if (row == NULL) {
-        dlg.gone = true;                /* keep the last facts on screen */
-    } else {
-        dlg.row = *row;
-        struct process_details keep = dlg.details;
-        bool had = dlg.have_details;
-        fetch_details();
-        if (!dlg.have_details && had) { /* ended between the two calls */
-            dlg.details = keep;
-            dlg.have_details = true;
-        }
+        s->gone = true;                 /* keep the last facts on screen */
+        return;
     }
-    app_invalidate(DIRTY_ALL);
+    s->row = *row;
+    struct process_details keep = s->details;
+    bool had = s->have_details;
+    fetch_details(s);
+    if (!s->have_details && had) {      /* ended between the two calls */
+        s->details = keep;
+        s->have_details = true;
+    }
 }
 
 /* The facts as label / value pairs (for the box and for Copy). Returns
- * how many; each value is written into its own buffer in `values`. */
-#define FACTS_MAX 20    /* every FACT below that can show at once */
-struct fact {
-    const char *label;
-    char        value[PROCESS_DETAIL_TEXT_MAX];
-};
-
-static size_t collect_facts(struct fact *f)
+ * how many (at most FACTS_MAX). */
+static size_t collect_facts(const struct subject *s, struct fact *f)
 {
-    const struct proc_row *r = &dlg.row;
-    const struct process_details *d = dlg.have_details ? &dlg.details : NULL;
+    const struct proc_row *r = &s->row;
+    const struct process_details *d = s->have_details ? &s->details : NULL;
     size_t n = 0;
     char a[48], b[48];
 #define FACT(lbl, ...) do {                                                   \
-        f[n].label = (lbl);                                                  \
-        snprintf(f[n].value, sizeof f[n].value, __VA_ARGS__);                \
-        n++;                                                                 \
+        if (n < FACTS_MAX) {                                                 \
+            f[n].label = (lbl);                                              \
+            snprintf(f[n].value, sizeof f[n].value, __VA_ARGS__);            \
+            n++;                                                             \
+        }                                                                    \
     } while (0)
 
     FACT("Name", "%s", r->name);
@@ -205,7 +245,7 @@ static size_t collect_facts(struct fact *f)
     else
         FACT("Started by", "%s (PID %ld)", parent != NULL ? parent->name : "a program",
              (long)r->parent_pid);
-    if (dlg.gone) {
+    if (s->gone) {
         FACT("Status", "Ended - no longer in the process list");
     } else {
         char status[80];
@@ -222,10 +262,9 @@ static size_t collect_facts(struct fact *f)
     else
         FACT("Working folder", "%s", d != NULL && d->cwd[0] ? d->cwd : "unknown");
     /* When: the clock time is now minus the program's age. */
-    uint64_t now_ms = uptime_ms();
+    uint64_t now_ms = app_now_ms();
     uint64_t age_s = now_ms > r->start_ms ? (now_ms - r->start_ms) / 1000 : 0;
-    int64_t now_unix = 0;
-    unix_time(&now_unix);
+    int64_t now_unix = app_unix_time();
     format_clock(now_unix - (int64_t)age_s, a, sizeof a);
     format_duration(age_s, b, sizeof b);
     FACT("Started", "%s (%s ago)", a, b);
@@ -261,93 +300,74 @@ static size_t collect_facts(struct fact *f)
     return n;
 }
 
-size_t process_summary_text(int64_t pid, char *out, size_t size)
-{
-    /* The same facts as the Properties box, as plain text lines. Uses the
-     * box's state, so it saves and restores it. */
-    enum dialog_kind kind = dlg.kind;
-    int64_t saved_pid = dlg.pid;
-    struct proc_row saved_row = dlg.row;
-    struct process_details saved_details = dlg.details;
-    bool saved_have = dlg.have_details, saved_gone = dlg.gone;
-    size_t used = 0;
-    const struct proc_row *row = row_of(pid);
-    if (row != NULL && size > 0) {
-        dlg.pid = pid;
-        dlg.row = *row;
-        dlg.gone = false;
-        fetch_details();
-        static struct fact facts[FACTS_MAX];
-        size_t n = collect_facts(facts);
-        out[0] = '\0';
-        for (size_t i = 0; i < n && used + 1 < size; i++)
-            used += (size_t)snprintf(out + used, size - used, "%s: %s\n", facts[i].label,
-                                     facts[i].value);
-        if (used >= size)
-            used = size - 1;
-    }
-    dlg.kind = kind;
-    dlg.pid = saved_pid;
-    dlg.row = saved_row;
-    dlg.details = saved_details;
-    dlg.have_details = saved_have;
-    dlg.gone = saved_gone;
-    return used;
-}
-
-/* ------------------------------------------------------------- layout -- */
-
-struct dialog_rects {
-    struct gfx_rect box, primary, secondary;
-};
-
-static int32_t end_height(void)
-{
-    return dlg.tree ? 250 : 190;
-}
-
-static size_t props_lines(void)
+static size_t facts_text(const struct subject *s, char *out, size_t size)
 {
     static struct fact facts[FACTS_MAX];
-    return collect_facts(facts);
+    if (size == 0)
+        return 0;
+    size_t n = collect_facts(s, facts), used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < n && used + 1 < size; i++)
+        used += (size_t)snprintf(out + used, size - used, "%s: %s\n", facts[i].label,
+                                 facts[i].value);
+    return used < size ? used : size - 1;
 }
 
-static void dialog_layout(const struct layout *l, struct dialog_rects *d)
+size_t process_summary_text(int64_t pid, char *out, size_t size)
 {
-    int32_t w, h;
-    if (dlg.kind == DIALOG_END) {
-        w = DIALOG_END_W;
-        h = end_height();
-    } else if (dlg.kind == DIALOG_SERVICE) {
-        w = DIALOG_END_W;
-        h = 210;
-    } else if (dlg.kind == DIALOG_ADD) {
-        w = PROPS_W;
-        h = 250;
-    } else {
-        w = PROPS_W;
-        h = 70 + (int32_t)props_lines() * LINE_H + 64;
-    }
-    if (w > l->all.w - 32)
-        w = l->all.w - 32;
-    if (h > l->all.h - 16)
-        h = l->all.h - 16;
-    d->box = gfx_rect_make((l->all.w - w) / 2, (l->all.h - h) / 2, w, h);
-    int32_t bw = (w - 24 * 2 - 8) / 2 < 150 ? (w - 24 * 2 - 8) / 2 : 150;
-    d->secondary = gfx_rect_make(d->box.x + w - 24 - bw, d->box.y + h - 24 - 32, bw, 32);
-    d->primary = gfx_rect_make(d->secondary.x - 8 - bw, d->secondary.y, bw, 32);
+    /* The same facts as the Properties box, as plain text lines; a
+     * subject of its own, so the box (if open) is not touched. */
+    static struct subject s;
+    if (size > 0)
+        out[0] = '\0';
+    if (!subject_of(pid, &s))
+        return 0;
+    return facts_text(&s, out, size);
 }
 
-/* ------------------------------------------------------------ drawing -- */
+/* ------------------------------------------------------------- the view -- */
 
-static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
+static void buttons(kui_ui *ui, const char *first, enum kui_button_style first_variant,
+                    uint32_t first_msg, uint32_t first_flags, const char *second,
+                    enum kui_button_style second_variant, uint32_t second_msg)
+{
+    kui_box(ui, .height = KUI_GROW);
+    kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(32), .gap = 8,
+            .align_x = KUI_END) {
+        kui_button(ui, first, KUI_KEY("first"), .variant = first_variant, .msg = first_msg,
+                   .width = KUI_FIXED(150), .height = KUI_FIXED(32), .flags = first_flags);
+        kui_button(ui, second, KUI_KEY("second"), .variant = second_variant, .msg = second_msg,
+                   .width = KUI_FIXED(150), .height = KUI_FIXED(32));
+    }
+}
+
+static int32_t wrapped_h(kui_ui *ui, enum kui_font_token font, const char *text, int32_t w)
+{
+    const struct gfx_font *f = kui_theme_font(kui_get_theme(ui), font, 100);
+    return f != NULL ? gfx_text_wrapped_height(f, text, w) : 40;
+}
+
+static void open_box(kui_ui *ui, const char *title, int32_t w, int32_t h, const char *name)
+{
+    int32_t fw = 0, fh = 0;
+    kui_frame_points(ui, &fw, &fh);
+    if (w > fw - 32)
+        w = fw - 32;
+    if (h > fh - 16)
+        h = fh - 16;
+    kui_dialog_open(ui, KUI_P(.key = kui_key_n("dialog", dlg.generation), .msg = MSG_DLG,
+                              .width = KUI_FIXED(w), .height = KUI_FIXED(h), .name = name,
+                              .pad = { .left = 24, .top = 18, .right = 24, .bottom = 24 }),
+                    title);
+}
+
+static void end_box(kui_ui *ui)
 {
     char title[PROGRAM_NAME_MAX + 48];
     if (dlg.tree)
         snprintf(title, sizeof title, "End %s and what it started?", dlg.name);
     else
         snprintf(title, sizeof title, "End %s?", dlg.name);
-    int32_t y = look_dialog(s, d->box, title);
     int64_t pid = dlg.pids[dlg.count - 1];  /* the root is last */
     char text[320];
     bool desktop = false, self = false;
@@ -355,7 +375,7 @@ static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
         const struct proc_row *r = row_of(dlg.pids[i]);
         if (r != NULL && strcmp(r->name, "desktop") == 0)
             desktop = true;
-        if (dlg.pids[i] == getpid())
+        if (dlg.pids[i] == app.self_pid)
             self = true;
     }
     if (dlg.tree)
@@ -363,19 +383,20 @@ static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
                  "anything they have not saved is lost.%s%s", dlg.count,
                  desktop ? " The desktop starts again afterwards." : "",
                  self ? " The Task Manager is one of them: it closes last." : "");
-    else if (pid == getpid())
+    else if (pid == app.self_pid)
         snprintf(text, sizeof text, "This is the Task Manager itself (PID %ld). It will close.",
                  (long)pid);
     else if (desktop)
         snprintf(text, sizeof text, "The desktop (PID %ld) and all its windows close%s, then "
                  "the desktop starts again. Open programs lose unsaved work.",
-                 (long)pid, wm_standalone() ? "" : " - this one too");
+                 (long)pid, app.standalone ? "" : " - this one too");
     else
         snprintf(text, sizeof text, "PID %ld ends at once. Anything it has not saved is lost.",
                  (long)pid);
-    int32_t used = gfx_draw_text_wrapped(s, fonts.normal,
-                                         gfx_rect_make(d->box.x + 24, y + 8, d->box.w - 48, 60),
-                                         text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
+    open_box(ui, title, DIALOG_END_W, dlg.tree ? 250 : 190, "End a program");
+    kui_text(ui, text, KUI_KEY("text"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, text, DIALOG_END_W - 48)),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
     if (dlg.tree) {
         /* The programs, by name: what exactly is about to end. */
         char list[240];
@@ -388,49 +409,49 @@ static void draw_end(struct gfx_surface *s, const struct dialog_rects *d)
         }
         if (n >= sizeof list)
             strlcpy(list + sizeof list - 5, "...", 5);
-        gfx_draw_text_wrapped(s, fonts.small,
-                              gfx_rect_make(d->box.x + 24, y + 16 + used, d->box.w - 48,
-                                            d->primary.y - (y + 16 + used) - 8),
-                              list, GFX_ALIGN_LEFT, COLOR_TEXT_3);
+        kui_text(ui, list, KUI_KEY("programs"), .width = KUI_GROW, .flags = KUI_WRAP | KUI_CLIP,
+                 .height = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3), .name = "The programs that end");
     }
-    look_button(s, d->primary, dlg.tree ? "End all" : "End process", LOOK_BUTTON_DANGER,
-                dlg.hover == 1 ? LOOK_HOT : 0);
-    look_button(s, d->secondary, "Cancel", LOOK_BUTTON_NORMAL, dlg.hover == 2 ? LOOK_HOT : 0);
+    /* Ending is the person's decision: an agent can't press it. */
+    buttons(ui, dlg.tree ? "End all" : "End process", KUI_BUTTON_DANGER, MSG_DLG_OK,
+            KUI_PERSON_ONLY, "Cancel", KUI_BUTTON_NORMAL, MSG_DLG_CANCEL);
+    kui_close(ui);
 }
 
-static void draw_properties(struct gfx_surface *s, const struct dialog_rects *d)
+static void properties_box(kui_ui *ui)
 {
-    char title[PROGRAM_NAME_MAX + 24];
-    snprintf(title, sizeof title, "%s - Properties", dlg.row.name);
-    int32_t y = look_dialog(s, d->box, title) + 6;
     static struct fact facts[FACTS_MAX];
-    size_t n = collect_facts(facts);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, gfx_rect_make(d->box.x, y, d->box.w,
-                                                      d->primary.y - 8 - y));
-    int32_t label_w = d->box.w > 420 ? LABEL_W : d->box.w / 3;
-    for (size_t i = 0; i < n; i++) {
-        int32_t ly = y + (int32_t)i * LINE_H;
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d->box.x + 24, ly, label_w, LINE_H),
-                         facts[i].label, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        gfx_draw_text_in(s, fonts.normal,
-                         gfx_rect_make(d->box.x + 24 + label_w, ly, d->box.w - 48 - label_w,
-                                       LINE_H),
-                         facts[i].value, GFX_ALIGN_LEFT,
-                         dlg.gone && i == 3 ? COLOR_DANGER : COLOR_TEXT);
+    const struct subject *s = &dlg.subject;
+    size_t n = collect_facts(s, facts);
+    char title[PROGRAM_NAME_MAX + 24];
+    snprintf(title, sizeof title, "%s - Properties", s->row.name);
+    open_box(ui, title, PROPS_W, 70 + (int32_t)n * LINE_H + 64, "Properties");
+    /* Ctrl+C copies everything, as before (the box's own command). */
+    kui_command(ui, KUI_KEY("copy"), .name = "Copy the properties", .msg = MSG_DLG_COPY,
+                .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'c'));
+    kui_column(ui, KUI_KEY("facts"), .width = KUI_GROW, .height = KUI_GROW, .flags = KUI_CLIP,
+               .pad = { .top = 6 }) {
+        for (size_t i = 0; i < n; i++)
+            kui_row(ui, KUI_KEY_N("fact", i), .width = KUI_GROW, .height = KUI_FIXED(LINE_H),
+                    .align_y = KUI_CENTER, .name = facts[i].label) {
+                kui_text(ui, facts[i].label, KUI_KEY("label"), .width = KUI_FIXED(LABEL_W),
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_text(ui, facts[i].value, KUI_KEY("value"), .width = KUI_GROW,
+                         .color = KUI_TOKEN(s->gone && i == 3 ? KUI_C_DANGER : KUI_C_TEXT));
+            }
     }
-    s->clip = saved;
-    look_button(s, d->primary, "Copy", LOOK_BUTTON_NORMAL, dlg.hover == 1 ? LOOK_HOT : 0);
-    look_button(s, d->secondary, "Close", LOOK_BUTTON_PRIMARY, dlg.hover == 2 ? LOOK_HOT : 0);
+    buttons(ui, "Copy", KUI_BUTTON_NORMAL, MSG_DLG_COPY, 0, "Close", KUI_BUTTON_PRIMARY,
+            MSG_DLG_CANCEL);
+    kui_close(ui);
 }
 
-static void draw_service(struct gfx_surface *s, const struct dialog_rects *d)
+static void service_box(kui_ui *ui)
 {
     const char *verb = service_action_verb(dlg.action);
-    char title[INIT_SERVICE_NAME_SIZE + 24];
+    char title[INIT_SERVICE_NAME_SIZE + 24], label[24], text[360];
     snprintf(title, sizeof title, "%c%s %s?", verb[0] - 'a' + 'A', verb + 1, dlg.service);
-    int32_t y = look_dialog(s, d->box, title);
-    char text[360];
+    snprintf(label, sizeof label, "%c%s", verb[0] - 'a' + 'A', verb + 1);
     if (dlg.service_flags & INIT_SERVICE_SESSION)
         snprintf(text, sizeof text, "%s runs the login screen and the desktop. Stopping it "
                  "ends the session: every open program closes and unsaved work is lost.",
@@ -441,52 +462,84 @@ static void draw_service(struct gfx_surface *s, const struct dialog_rects *d)
     else
         snprintf(text, sizeof text, "%s is critical: if it can't come back, the system opens "
                  "the rescue console.", dlg.service);
-    gfx_draw_text_wrapped(s, fonts.normal,
-                          gfx_rect_make(d->box.x + 24, y + 8, d->box.w - 48,
-                                        d->primary.y - y - 16),
-                          text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    char label[24];
-    snprintf(label, sizeof label, "%c%s", verb[0] - 'a' + 'A', verb + 1);
-    look_button(s, d->primary, label, LOOK_BUTTON_DANGER, dlg.hover == 1 ? LOOK_HOT : 0);
-    look_button(s, d->secondary, "Cancel", LOOK_BUTTON_NORMAL, dlg.hover == 2 ? LOOK_HOT : 0);
+    open_box(ui, title, DIALOG_END_W, 210, "Confirm a service action");
+    kui_text(ui, text, KUI_KEY("text"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, text, DIALOG_END_W - 48)),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
+    buttons(ui, label, KUI_BUTTON_DANGER, MSG_DLG_OK, KUI_PERSON_ONLY, "Cancel",
+            KUI_BUTTON_NORMAL, MSG_DLG_CANCEL);
+    kui_close(ui);
 }
 
-static void draw_add(struct gfx_surface *s, const struct dialog_rects *d)
+static void add_box(kui_ui *ui)
 {
-    int32_t y = look_dialog(s, d->box, "Add a startup app");
-    gfx_draw_text_wrapped(s, fonts.normal,
-                          gfx_rect_make(d->box.x + 24, y + 4, d->box.w - 48, 40),
-                          "The program and its arguments, as in a terminal: \"notepad "
-                          "/home/you/todo.txt\". Only programs Kovalen trusts can start.",
-                          GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    struct gfx_rect field = gfx_rect_make(d->box.x + 24, y + 52, d->box.w - 48, LOOK_FIELD_H);
-    look_field(s, field, dlg.command, dlg.command_length, dlg.command_length,
-               dlg.command_length, "notepad", LOOK_FOCUS);
+    static const char hint[] = "The program and its arguments, as in a terminal: \"notepad "
+                               "/home/you/todo.txt\". Only programs Kovalen trusts can start.";
+    open_box(ui, "Add a startup app", PROPS_W, 250, "Add a startup app");
+    kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_field(ui, dlg.command, KUI_KEY("command"), .msg = MSG_DLG_FIELD,
+              .max_length = sizeof dlg.command - 1, .width = KUI_GROW,
+              .placeholder = "notepad", .name = "Command line");
     if (dlg.problem[0] != '\0')
-        gfx_draw_text_wrapped(s, fonts.normal,
-                              gfx_rect_make(d->box.x + 24, field.y + field.h + 8,
-                                            d->box.w - 48, d->primary.y - field.y - field.h - 12),
-                              dlg.problem, GFX_ALIGN_LEFT, COLOR_DANGER);
-    look_button(s, d->primary, "Add", LOOK_BUTTON_PRIMARY, dlg.hover == 1 ? LOOK_HOT : 0);
-    look_button(s, d->secondary, "Cancel", LOOK_BUTTON_NORMAL, dlg.hover == 2 ? LOOK_HOT : 0);
+        kui_text(ui, dlg.problem, KUI_KEY("problem"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, dlg.problem, PROPS_W - 48)),
+                 .color = KUI_TOKEN(KUI_C_DANGER));
+    buttons(ui, "Add", KUI_BUTTON_PRIMARY, MSG_DLG_OK, 0, "Cancel", KUI_BUTTON_NORMAL,
+            MSG_DLG_CANCEL);
+    kui_close(ui);
 }
 
-void dialog_draw(struct gfx_surface *s, const struct layout *l)
+static void run_box(kui_ui *ui)
 {
-    if (dlg.kind == DIALOG_NONE)
-        return;
-    gfx_reset_clip(s);
-    look_dim(s, l->all);
-    struct dialog_rects d;
-    dialog_layout(l, &d);
-    if (dlg.kind == DIALOG_END)
-        draw_end(s, &d);
-    else if (dlg.kind == DIALOG_SERVICE)
-        draw_service(s, &d);
-    else if (dlg.kind == DIALOG_ADD)
-        draw_add(s, &d);
-    else
-        draw_properties(s, &d);
+    static const char hint[] = "Type the name of a program and its arguments, as in a "
+                               "terminal: \"notepad /home/you/todo.txt\". It runs as you; "
+                               "only programs in a trusted place can start.";
+    open_box(ui, "Run new task", PROPS_W, 250, "Run new task");
+    kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_field(ui, dlg.command, KUI_KEY("command"), .msg = MSG_DLG_FIELD,
+              .max_length = sizeof dlg.command - 1, .width = KUI_GROW,
+              .placeholder = "notepad", .name = "Program to run");
+    if (dlg.problem[0] != '\0')
+        kui_text(ui, dlg.problem, KUI_KEY("problem"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, dlg.problem, PROPS_W - 48)),
+                 .color = KUI_TOKEN(KUI_C_DANGER), .name = "Why it didn't start");
+    /* Starting a program is the person's decision: an agent can fill in
+     * the box and read it, never press Run (nor Enter in the field). */
+    buttons(ui, "Run", KUI_BUTTON_PRIMARY, MSG_DLG_OK, KUI_PERSON_ONLY, "Cancel",
+            KUI_BUTTON_NORMAL, MSG_DLG_CANCEL);
+    kui_close(ui);
+}
+
+void dialog_view(kui_ui *ui)
+{
+    switch (dlg.kind) {
+    case DIALOG_END:        end_box(ui); break;
+    case DIALOG_PROPERTIES: properties_box(ui); break;
+    case DIALOG_SERVICE:    service_box(ui); break;
+    case DIALOG_ADD:        add_box(ui); break;
+    case DIALOG_RUN:        run_box(ui); break;
+    case DIALOG_NONE:       break;
+    }
+}
+
+/* The Properties box starts with the keys on Close, so Enter closes it
+ * (as before): kui gives a new dialog's first control the keys. */
+kui_id dialog_default_id(void)
+{
+    if (dlg.kind != DIALOG_PROPERTIES)
+        return 0;
+    return kui_child_id(kui_child_id(dialog_id(), kui_key("buttons")), kui_key("second"));
+}
+
+kui_id dialog_field_id(void)
+{
+    if (dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN)
+        return 0;
+    return kui_child_id(dialog_id(), kui_key("command"));
 }
 
 /* -------------------------------------------------------------- input -- */
@@ -494,106 +547,83 @@ void dialog_draw(struct gfx_surface *s, const struct layout *l)
 static void copy_properties(void)
 {
     static char text[2048];
-    size_t length = process_summary_text(dlg.pid, text, sizeof text);
-    if (length == 0) {
-        /* Gone from the list: copy what the box still shows. */
-        static struct fact facts[FACTS_MAX];
-        size_t n = collect_facts(facts);
-        for (size_t i = 0; i < n && length + 1 < sizeof text; i++)
-            length += (size_t)snprintf(text + length, sizeof text - length, "%s: %s\n",
-                                       facts[i].label, facts[i].value);
-        if (length >= sizeof text)
-            length = sizeof text - 1;
-    }
-    int err = clipboard_put_text(text, length);
+    /* What the box shows (its last facts, also once the program ended). */
+    size_t length = facts_text(&dlg.subject, text, sizeof text);
+    int err = app_clipboard_put(text, length);
     if (err < 0)
         app_message(true, "Could not copy: %s.", error_name(-err));
     else
-        app_message(false, "The properties of %s were copied.", dlg.row.name);
+        app_message(false, "The properties of %s were copied.", dlg.subject.row.name);
 }
 
 static void primary(void)
 {
     if (dlg.kind == DIALOG_END) {
         dlg.kind = DIALOG_NONE;
-        app_invalidate(DIRTY_ALL);
         app_end_programs(dlg.pids, dlg.count, dlg.name);
     } else if (dlg.kind == DIALOG_SERVICE) {
         dlg.kind = DIALOG_NONE;
-        app_invalidate(DIRTY_ALL);
         services_send(dlg.action, dlg.service);
     } else if (dlg.kind == DIALOG_ADD) {
         char why[sizeof dlg.problem];
-        if (startup_add_command(dlg.command, why, sizeof why) == 0) {
+        if (startup_add_command(dlg.command, why, sizeof why) == 0)
             dlg.kind = DIALOG_NONE;
-        } else {
+        else
             snprintf(dlg.problem, sizeof dlg.problem, "Can't add it: %s.", why);
+    } else if (dlg.kind == DIALOG_RUN) {
+        char why[sizeof dlg.problem - 24];
+        why[0] = '\0';
+        int64_t pid = app_run_command(dlg.command, why, sizeof why);
+        if (pid >= 0) {
+            dlg.kind = DIALOG_NONE;
+            app_message(false, "Started %s.", dlg.command);
+        } else {
+            snprintf(dlg.problem, sizeof dlg.problem, "Can't run it: %s.",
+                     why[0] != '\0' ? why : error_name((int)pid));
         }
-        app_invalidate(DIRTY_ALL);
-    } else {
+    } else if (dlg.kind == DIALOG_PROPERTIES) {
         copy_properties();
     }
 }
 
-void dialog_key(const struct input_event *e)
+bool dialog_update(const struct kui_msg *m)
 {
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
-    if (dlg.kind == DIALOG_ADD && e->key != KEY_ESCAPE && e->key != KEY_ENTER &&
-        e->key != KEY_KP_ENTER) {
-        /* The text field: plain ASCII (program names and paths), one byte
-         * per character so Backspace is trivially right. */
-        if (e->key == KEY_BACKSPACE) {
-            if (dlg.command_length > 0)
-                dlg.command[--dlg.command_length] = '\0';
-        } else if (e->codepoint >= 0x20 && e->codepoint < 0x7F &&
-                   !(e->modifiers & (MOD_CTRL | MOD_ALT)) &&
-                   dlg.command_length + 1 < sizeof dlg.command) {
-            dlg.command[dlg.command_length++] = (char)e->codepoint;
-            dlg.command[dlg.command_length] = '\0';
-        } else {
-            return;
-        }
-        dlg.problem[0] = '\0';
-        app_invalidate(DIRTY_ALL);
-        return;
-    }
-    switch (e->key) {
-    case KEY_ESCAPE:
-        dialog_close();
-        return;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        if (dlg.kind == DIALOG_END || dlg.kind == DIALOG_SERVICE || dlg.kind == DIALOG_ADD)
-            primary();
-        else
+    switch (m->msg) {
+    case MSG_DLG:
+        if (m->what == KUI_WHAT_CLOSE)  /* Esc, or the window's close */
             dialog_close();
-        return;
-    case KEY_C:
-        if (ctrl && dlg.kind == DIALOG_PROPERTIES)
-            copy_properties();
-        return;
-    default:
-        return;                         /* the dialog takes every key */
-    }
-}
-
-void dialog_pointer(const struct layout *l, const struct input_event *e)
-{
-    struct dialog_rects d;
-    dialog_layout(l, &d);
-    int hover = gfx_rect_contains(d.primary, e->x, e->y) ? 1
-              : gfx_rect_contains(d.secondary, e->x, e->y) ? 2 : 0;
-    if (hover != dlg.hover) {
-        dlg.hover = hover;
-        app_invalidate(DIRTY_ALL);
-    }
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    if (!pressed)
-        return;
-    if (hover == 1)
+        return true;
+    case MSG_DLG_OK:
         primary();
-    else if (hover == 2)
+        return true;
+    case MSG_DLG_CANCEL:
         dialog_close();
+        return true;
+    case MSG_DLG_COPY:
+        if (dlg.kind == DIALOG_PROPERTIES)
+            copy_properties();
+        return true;
+    case MSG_DLG_FIELD:
+        if (dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN)
+            return true;
+        if (m->text != NULL) {
+            size_t n = m->text_len < sizeof dlg.command - 1 ? m->text_len
+                                                            : sizeof dlg.command - 1;
+            memcpy(dlg.command, m->text, n);
+            dlg.command[n] = '\0';
+        }
+        if (m->value == KUI_EDIT_SUBMIT) {
+            /* Enter in the Run box is pressing Run: the person's only, as
+             * the button is (an agent's submit is not a way around it). */
+            if (dlg.kind == DIALOG_RUN && m->source == KUI_SOURCE_AGENT)
+                snprintf(dlg.problem, sizeof dlg.problem,
+                         "Only the person can start a program from here.");
+            else
+                primary();
+        } else
+            dlg.problem[0] = '\0';
+        return true;
+    default:
+        return false;
+    }
 }

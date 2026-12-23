@@ -144,6 +144,31 @@ void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row
     }
 }
 
+void rows_compute_io(struct proc_row *rows, size_t count, const struct proc_row *old,
+                     size_t old_count, uint64_t elapsed_ms)
+{
+    size_t j = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct proc_row *r = &rows[i];
+        r->io_rated = false;
+        r->disk_rate = r->net_rate = 0;
+        if (!r->io_known || old == NULL || elapsed_ms == 0)
+            continue;
+        while (j < old_count && old[j].pid < r->pid)
+            j++;
+        uint64_t disk_before = 0, net_before = 0;   /* started since: all of it */
+        if (j < old_count && old[j].pid == r->pid) {
+            if (!old[j].io_known)
+                continue;                   /* no baseline yet: no rate */
+            disk_before = old[j].disk_bytes;
+            net_before = old[j].net_bytes;
+        }
+        r->disk_rate = counter_rate(disk_before, r->disk_bytes, elapsed_ms);
+        r->net_rate = counter_rate(net_before, r->net_bytes, elapsed_ms);
+        r->io_rated = true;
+    }
+}
+
 /* ----------------------------------------------------- rates and graphs -- */
 
 uint64_t counter_rate(uint64_t before, uint64_t now, uint64_t elapsed_ms)
@@ -244,6 +269,11 @@ int row_compare(const struct proc_row *a, const struct proc_row *b, enum column 
     case COLUMN_CPU:      return COMPARE(a->cpu_permille, b->cpu_permille);
     case COLUMN_CPU_TIME: return COMPARE(a->cpu_time_ms, b->cpu_time_ms);
     case COLUMN_MEMORY:   return COMPARE(a->memory_bytes, b->memory_bytes);
+    /* Unknown traffic (another account's) sorts as the least. */
+    case COLUMN_DISK:     return COMPARE(a->io_rated ? a->disk_rate + 1 : 0,
+                                         b->io_rated ? b->disk_rate + 1 : 0);
+    case COLUMN_NETWORK:  return COMPARE(a->io_rated ? a->net_rate + 1 : 0,
+                                         b->io_rated ? b->net_rate + 1 : 0);
     case COLUMN_THREADS:  return COMPARE(a->threads, b->threads);
     case COLUMN_HANDLES:  return COMPARE(a->handles, b->handles);
     case COLUMN_PARENT:   return COMPARE(a->parent_pid, b->parent_pid);
@@ -336,6 +366,9 @@ const struct column_info column_info[COLUMN_COUNT] = {
     [COLUMN_CPU]      = { "CPU",          "cpu",      76,  true,  200, true  },
     [COLUMN_CPU_TIME] = { "CPU time",     "cputime",  86,  true,  35,  false },
     [COLUMN_MEMORY]   = { "Memory",       "memory",   92,  true,  190, true  },
+    /* Off by default: they cost a system call per program per sample. */
+    [COLUMN_DISK]     = { "Disk",         "disk",     92,  true,  40,  false },
+    [COLUMN_NETWORK]  = { "Network",      "network",  96,  true,  38,  false },
     [COLUMN_THREADS]  = { "Threads",      "threads",  78,  true,  30,  true  },
     [COLUMN_HANDLES]  = { "Handles",      "handles",  78,  true,  25,  true  },
     [COLUMN_PARENT]   = { "Parent",       "parent",   64,  true,  20,  false },

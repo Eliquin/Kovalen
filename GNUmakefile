@@ -901,6 +901,9 @@ include tools/fuzz/boot/fuzz.mk
 include tools/fuzz/kui/fuzz.mk
 # ... and of kosh's command-line parser (G8d); adds fuzz-kosh-quick to `make test`.
 include tools/fuzz/kosh/fuzz.mk
+# ... and of the Task Manager's JSON string writer (TK7); adds
+# fuzz-taskmgr-quick to `make test`.
+include tools/fuzz/taskmgr/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)

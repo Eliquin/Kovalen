@@ -12,7 +12,10 @@
  *                     (K145), a new program's path and
  *                     command line (asked ONCE per program: they never
  *                     change, and a hundred programs must not mean a
- *                     hundred extra calls every second)
+ *                     hundred extra calls every second) - and, only
+ *                     while the Disk or Network column shows, each
+ *                     program's file and socket traffic (K14; one call
+ *                     per program per sample, measured in the self-test)
  *   SYS_DISK          the disks' traffic counters (DISK_IO, every time);
  *                     their models and volumes (DISK_LIST / DISK_LAYOUT,
  *                     only when DISK_STATUS says the description changed)
@@ -178,33 +181,43 @@ static const char *user_name(uint32_t uid)
  */
 static struct proc_extra extras[PROCESS_LIST_MAX];
 
-const struct proc_extra *monitor_extra(int64_t pid)
+/* The kernel's answer about one program: static, 864 bytes, used by one
+ * sample at a time. */
+static struct process_details details;
+
+/* Keep the path and command line of a STATS_PROCESS answer in e. */
+static void keep_details(struct proc_extra *e, const struct process_details *d)
 {
-    for (size_t i = 0; i < PROCESS_LIST_MAX; i++)
-        if (extras[i].pid == pid && pid != 0)
-            return &extras[i];
-    return NULL;
+    e->known = true;
+    /* The kernel terminates its texts; strlcpy stops at the buffer's end
+     * all the same, and the sizes are the same. */
+    strlcpy(e->path, d->path, sizeof e->path);
+    strlcpy(e->command_line, d->command_line, sizeof e->command_line);
 }
 
-/* The slot for `pid`, asking the kernel if it is new. NULL if the table
- * is full (it can't be: it has a slot for every program there can be). */
 static void ask_details(struct proc_extra *e)
 {
-    static struct process_details d;
-    e->known = process_details(e->pid, &d) == 0;
-    if (e->known) {
-        strlcpy(e->path, d.path, sizeof e->path);
-        strlcpy(e->command_line, d.command_line, sizeof e->command_line);
-    }
+    if (process_details(e->pid, &details) == 0)
+        keep_details(e, &details);
+    else
+        e->known = false;
 }
 
-static const struct proc_extra *extra_for(int64_t pid)
+/* The slot for `pid`, asking the kernel if it is new (unless `answer`, a
+ * STATS_PROCESS answer for this pid taken this sample, already has it).
+ * NULL if the table is full (it can't be: it has a slot for every
+ * program there can be). */
+static const struct proc_extra *extra_for(int64_t pid, const struct process_details *answer)
 {
     struct proc_extra *free_slot = NULL;
     for (size_t i = 0; i < PROCESS_LIST_MAX; i++) {
         if (extras[i].pid == pid) {
-            if (!extras[i].known)
-                ask_details(&extras[i]);    /* the kernel couldn't say: again */
+            if (!extras[i].known) {         /* the kernel couldn't say: again */
+                if (answer != NULL)
+                    keep_details(&extras[i], answer);
+                else
+                    ask_details(&extras[i]);
+            }
             return &extras[i];
         }
         if (extras[i].pid == 0 && free_slot == NULL)
@@ -213,8 +226,33 @@ static const struct proc_extra *extra_for(int64_t pid)
     if (free_slot == NULL)
         return NULL;
     free_slot->pid = pid;
-    ask_details(free_slot);
+    if (answer != NULL)
+        keep_details(free_slot, answer);
+    else
+        ask_details(free_slot);
     return free_slot;
+}
+
+/* A program's traffic counters (K14), when the caller wants them. One
+ * STATS_PROCESS call; its answer also serves extra_for. Returns the
+ * answer, or NULL if the kernel said no (the program ended between the
+ * two calls, or the call failed): the row then shows no traffic. */
+static const struct process_details *sample_io(struct proc_row *r)
+{
+    r->io_known = false;
+    r->disk_bytes = r->net_bytes = 0;
+    if (r->finished || process_details(r->pid, &details) != 0 || details.pid != r->pid)
+        return NULL;
+    if ((details.flags & PROCESS_DETAIL_IO_HIDDEN) == 0) {
+        r->io_known = true;
+        /* Counters of bytes moved: they can't come near 2^63 each, but
+         * add with a ceiling all the same rather than wrap. */
+        uint64_t disk = details.file_read_bytes + details.file_written_bytes;
+        r->disk_bytes = disk < details.file_read_bytes ? UINT64_MAX : disk;
+        uint64_t net = details.net_received_bytes + details.net_sent_bytes;
+        r->net_bytes = net < details.net_received_bytes ? UINT64_MAX : net;
+    }
+    return &details;
 }
 
 /* Free the slots of programs that are gone (rows are in pid order). */
@@ -281,7 +319,12 @@ static void sample_programs(struct monitor *m, uint64_t now)
         r->cpu_time_ms = e->cpu_time_ms;
         r->start_ms = e->start_ms;
         r->user = user_name(e->uid);
-        r->extra = extra_for(e->pid);
+        const struct process_details *answer = NULL;
+        if (m->want_io)
+            answer = sample_io(r);
+        else
+            r->io_known = false;
+        r->extra = extra_for(e->pid, answer);
         if (!r->finished)
             m->running++;
         m->threads += e->threads;
@@ -294,6 +337,8 @@ static void sample_programs(struct monitor *m, uint64_t now)
     uint32_t cpus = m->cpu_count > 0 ? (uint32_t)m->cpu_count : 1;
     rows_compute_cpu(m->rows, m->row_count, have_old ? m->old_rows : NULL, m->old_count,
                      have_old ? now - list_ms : 0, cpus);
+    rows_compute_io(m->rows, m->row_count, have_old ? m->old_rows : NULL, m->old_count,
+                    have_old ? now - list_ms : 0);
     list_ms = now;
 }
 
