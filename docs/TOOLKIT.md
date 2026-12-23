@@ -951,9 +951,11 @@ its menu, as for a click) and that menu hangs at the panel's x and
 top. Only the window's first menu bar goes to the panel (owner, 23
 December 2026): a large app's second or third bar (a pane's, a
 document's) stays in the window as it is, keeps its room and opens its
-menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Still to come: 4 (drag
-and drop), 6 (the document element, the owner's design first) and 7's
-opening animation.
+menus under its own titles. An app with no menu bar merges too (owner, 23 December 2026): its title bar goes, its name and window buttons are in the panel, and the clock stays in the centre, as there are no titles to make room for. Keys, shortcuts, submenus and kui_act are unchanged. Drag and drop (4)
+and more windows (2) came in 1.1 as well. Still to come: 6, the document
+element (the owner's "later": K575). 7's opening animation was never
+there: Photos before its move had none (it paced its zoom by the
+screen, which it does again with 1.2's `kui_frames`).
 
 **Built in 1.2 (23 December 2026, for the Video Player):** frames paced
 by the screen and full screen. `kui_frames(app, msg)` asks for a
@@ -991,6 +993,33 @@ release, a second button ignored, the right-click's menu after a click
 and none after a drag, the focus lost mid-drag, and 1.1's behaviour
 without the flag); the tree fuzzer now sets 1.1-1.3's flags too.
 `kui_version_minor()` is 3.
+
+**Built in 1.4 (23 December 2026, TK7: Paint and Terminal):** a scroll
+bar for a custom element that scrolls itself. Paint's canvas and
+Terminal's scroll back move their own pixels, so kui's scroll containers
+can't hold them; they drew look's bar by hand. `struct kui_scrollbar`
+(a leading `size`, so it may grow) says where the bar is in the
+element (`rect`, pixels; `KUI_SCROLLBAR_ROOM`, 12 points, is the room
+for one), which way (`across`) and the numbers in the program's own
+units (`total`, `visible`, `position`, `page`: pixels for Paint, lines
+for Terminal); `hot`, `dragging` and `grab` are kui's. Five calls work
+on it: `kui_scrollbar_paint` draws it, `kui_scrollbar_pointer` takes the
+element's `KUI_TRACK` messages (near or not, a press on the track pages,
+the thumb dragged, the left button only) and says what it did
+(`KUI_SCROLLBAR_USED`, `_MOVED`, `_REDRAW`), and `kui_scrollbar_thumb`,
+`_hit` and `_position_at` give the arithmetic. At rest it is exactly the
+bar kui's own scroll containers draw (the same function places the
+thumb; a host check compares the pixels at 100% and 150%); with the
+pointer near it is DEFAULT_LOOK's batch 2 B, which the containers don't
+show yet: the 6-point pill on a faint track, brighter on the thumb and
+brighter again dragged. Numbers up to 2^63 are safe (wild ones are
+clamped, a wrong `size` does nothing), and nothing is drawn outside
+`rect`. A helper, not an element: the bar is part of the custom
+element's pixels and its meaning tree entry (agents scroll by the
+element's own actions). Host checks in kui_core_test.c
+(`test_scrollbar`); the tree fuzzer paints bars with wild numbers in
+custom elements and gives every message to one. `kui_version_minor()`
+is 4.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

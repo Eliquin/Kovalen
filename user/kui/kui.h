@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 3             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 4             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1380,6 +1380,87 @@ struct kui_msg {
 bool kui_message(kui_ui *ui, struct kui_msg *out);
 /* Messages refused because the queue was full (should stay 0). */
 uint64_t kui_messages_lost(const kui_ui *ui);
+
+/* ------------------------- 1.4: a scroll bar for a custom element -- */
+/*
+ * A custom element that scrolls itself - what is in sight is the
+ * program's to decide: Terminal's text and its history, Paint's canvas -
+ * can't be a KUI_SCROLL container, so kui can't draw its bar. These give
+ * it kui's own bar instead of one of its own (TOOLKIT.md "Built in 1.4"):
+ * at rest exactly the bar kui's scroll containers draw, and the owner's
+ * decided look for the pointer near it, on the thumb and dragging
+ * (DEFAULT_LOOK.md batch 2, B). The program keeps a struct kui_scrollbar
+ * in its state - where the bar is and its numbers - and:
+ *
+ *     // its painter (pixels as the painter's surface has them)
+ *     kui_scrollbar_paint(s, &st->bar, r.x, r.y, theme, scale);
+ *     // its update, for each KUI_TRACK message of the element
+ *     uint32_t did = kui_scrollbar_pointer(&st->bar, m, m->x, m->y, scale);
+ *     if (did & KUI_SCROLLBAR_MOVED)  scroll to st->bar.position;
+ *     if (did & KUI_SCROLLBAR_USED)   the message was the bar's: done;
+ *     if (did & KUI_SCROLLBAR_REDRAW) change the painter's version;
+ *
+ * The bar's room (`rect`) is the program's: KUI_SCROLLBAR_ROOM points
+ * across is what kui's bars and look's took. A click on the track moves
+ * a `page`; the thumb is dragged; the wheel and the keys stay the
+ * program's (they scroll its content, not the bar). Any numbers are taken
+ * - a total below zero, more in sight than there is, a position past the
+ * end, values near 2^63 - and kept to what makes sense; nothing is drawn
+ * outside `rect` moved by dx, dy, nor outside the surface's clip.
+ *
+ * Not an element: no agent action reaches it, and the meaning tree shows
+ * the custom element as it always did; the program offers its own way to
+ * scroll to people and agents (its keys, its commands).
+ */
+#define KUI_SCROLLBAR_ROOM 12           /* points: a bar's room across        */
+enum kui_scrollbar_part {
+    KUI_SCROLLBAR_NONE = 0,
+    KUI_SCROLLBAR_BACK,                 /* the track before the thumb         */
+    KUI_SCROLLBAR_FORWARD,              /* ... after it                       */
+    KUI_SCROLLBAR_THUMB,
+};
+struct kui_scrollbar {
+    uint32_t        size;               /* sizeof(struct kui_scrollbar)       */
+    struct gfx_rect rect;               /* pixels, in the element's messages'
+                                           coordinates; empty: no bar         */
+    bool            across;             /* false: up and down, along the right
+                                           edge; true: across, along the
+                                           bottom                             */
+    int64_t         total;              /* the content's length, any unit     */
+    int64_t         visible;            /* how much of it is in sight         */
+    int64_t         position;           /* the first unit in sight            */
+    int64_t         page;               /* a click on the track moves this
+                                           far (0: `visible`)                 */
+    /* kept by kui_scrollbar_pointer, read by kui_scrollbar_paint; zero to
+     * start */
+    uint8_t         hot;                /* enum kui_scrollbar_part under the
+                                           pointer                            */
+    bool            dragging;           /* the thumb is held                  */
+    int32_t         grab;               /* ... this far from its start, pixels */
+};
+/* What kui_scrollbar_pointer did. */
+#define KUI_SCROLLBAR_USED   (1u << 0)  /* the message was the bar's          */
+#define KUI_SCROLLBAR_MOVED  (1u << 1)  /* .position changed                  */
+#define KUI_SCROLLBAR_REDRAW (1u << 2)  /* how it looks changed               */
+/* The thumb's box, the bar's whole thickness (empty when everything is in
+ * sight, or for a bar that isn't one: a wrong size, an empty rect). */
+struct gfx_rect kui_scrollbar_thumb(const struct kui_scrollbar *sb, uint32_t scale);
+/* The part of the bar at x, y (NONE outside it, or with nothing to scroll). */
+enum kui_scrollbar_part kui_scrollbar_hit(const struct kui_scrollbar *sb, int32_t x, int32_t y,
+                                          uint32_t scale);
+/* The position that puts the thumb's start at pixel `at` along the bar,
+ * 0 to total - visible. */
+int64_t kui_scrollbar_position_at(const struct kui_scrollbar *sb, int32_t at, uint32_t scale);
+/* Draw the bar at its rect moved by dx, dy, in `theme` (NULL: the
+ * built-in dark one) at `scale`; over what the program drew under it. */
+void kui_scrollbar_paint(struct gfx_surface *s, const struct kui_scrollbar *sb, int32_t dx,
+                         int32_t dy, const struct kui_theme *theme, uint32_t scale);
+/* A KUI_TRACK message of the element (HOVER, LEAVE, DOWN, DRAG, UP; the
+ * left button only), the pointer at x, y in the rect's coordinates (for
+ * most programs m->x, m->y): the KUI_SCROLLBAR_... bits. Other messages
+ * do nothing (0). */
+uint32_t kui_scrollbar_pointer(struct kui_scrollbar *sb, const struct kui_msg *m, int32_t x,
+                               int32_t y, uint32_t scale);
 
 /* --------------------------------------------- meaning (people and AI) -- */
 

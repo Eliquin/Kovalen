@@ -5437,6 +5437,191 @@ static void test_all_buttons(void)
     kui_destroy(ui);
 }
 
+/* 1.4: the scroll bar for a custom element that scrolls itself. At rest it
+ * is pixel for pixel the bar of a kui scroll container with the same
+ * numbers; its geometry, its parts, the pointer (hover, a page, a drag,
+ * the right button ignored), the four looks, and hostile numbers - none
+ * of which draws outside the bar or breaks the arithmetic. */
+static struct kui_scrollbar sb_make(int32_t x, int32_t y, int32_t w, int32_t h, int64_t total,
+                                    int64_t visible, int64_t position)
+{
+    struct kui_scrollbar sb = { .size = sizeof sb, .rect = gfx_rect_make(x, y, w, h),
+                                .total = total, .visible = visible, .position = position };
+    return sb;
+}
+
+static uint32_t sb_did(struct kui_scrollbar *sb, uint32_t what, int32_t x, int32_t y,
+                       uint32_t button)
+{
+    struct kui_msg m = { .size = sizeof m, .what = what, .x = x, .y = y, .button = button,
+                         .value = 1 };
+    return kui_scrollbar_pointer(sb, &m, x, y, 100);
+}
+
+static void test_scrollbar(const struct kui_theme *dark)
+{
+    /* at rest: the scroll container's bar, at three positions and two scales */
+    for (uint32_t scale = 100; scale <= 150; scale += 50)
+        for (int wheel = 0; wheel < 3; wheel++) {
+            kui_ui *ui = new_ui();
+            kui_set_theme(ui, dark);
+            kui_set_scale(ui, scale);
+            struct canvas a, b;
+            canvas_init(&a, 200, 160);
+            canvas_init(&b, 200, 160);
+            for (int pass = 0; pass < 2; pass++) {
+                kui_begin(ui, 200, 160);
+                kui_scroll(ui, KUI_KEY("s"), .width = KUI_FIXED(120), .height = KUI_FIXED(90))
+                    for (int i = 0; i < 12; i++)
+                        kui_box(ui, .key = kui_key_n("b", (uint64_t)i), .width = KUI_FIXED(40),
+                                .height = KUI_FIXED(25));
+                kui_end(ui);
+                if (pass == 0 && wheel > 0) {
+                    struct gfx_rect sr = rect_of(ui, kui_child_id(root_id(), kui_key("s")));
+                    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_WHEEL,
+                                           .x = sr.x + 10, .y = sr.y + 10,
+                                           .delta = wheel == 1 ? 2 : 100 };
+                    kui_event(ui, &e);
+                }
+            }
+            kui_paint(ui, &a.s, true);
+            kui_id sid = kui_child_id(root_id(), kui_key("s"));
+            struct gfx_rect sr = rect_of(ui, sid);
+            struct gfx_rect first = rect_of(ui, kui_child_id(sid, kui_key_n("b", 0)));
+            int32_t content = kui_px(ui, 25) * 12;
+            gfx_fill_rect(&b.s, gfx_surface_rect(&b.s), dark->color[KUI_C_WINDOW]);
+            struct kui_scrollbar sb = sb_make(sr.x + sr.w - kui_px(ui, KUI_SCROLLBAR_ROOM), sr.y,
+                                              kui_px(ui, KUI_SCROLLBAR_ROOM), sr.h, content,
+                                              sr.h, sr.y - first.y);
+            CHECK(wheel == 0 ? sb.position == 0 : sb.position > 0, "the box scrolled (%d)",
+                  (int)sb.position);
+            kui_scrollbar_paint(&b.s, &sb, 0, 0, dark, scale);
+            CHECK(memcmp(a.pixels, b.pixels, 200u * 160u * 4u) == 0,
+                  "at rest it is the scroll box's bar (scale %u, wheel %d)", scale, wheel);
+            free(a.pixels);
+            free(b.pixels);
+            kui_destroy(ui);
+        }
+
+    /* geometry: 300 units, 100 in sight, a 12 x 200 bar */
+    struct kui_scrollbar sb = sb_make(10, 20, 12, 200, 300, 100, 0);
+    struct gfx_rect t = kui_scrollbar_thumb(&sb, 100);
+    CHECK(rect_is(t, 10, 22, 12, 65), "the thumb at the top: " RECT_FMT, RECT_ARGS(t));
+    sb.position = 200;
+    t = kui_scrollbar_thumb(&sb, 100);
+    CHECK(rect_is(t, 10, 153, 12, 65), "at the end: " RECT_FMT, RECT_ARGS(t));
+    sb.position = 5000;
+    CHECK(rect_is(kui_scrollbar_thumb(&sb, 100), 10, 153, 12, 65), "past the end: at the end");
+    CHECK(kui_scrollbar_hit(&sb, 15, 30, 100) == KUI_SCROLLBAR_BACK &&
+          kui_scrollbar_hit(&sb, 15, 160, 100) == KUI_SCROLLBAR_THUMB &&
+          kui_scrollbar_hit(&sb, 9, 160, 100) == KUI_SCROLLBAR_NONE, "its parts");
+    CHECK(kui_scrollbar_position_at(&sb, 22, 100) == 0 &&
+          kui_scrollbar_position_at(&sb, 153, 100) == 200 &&
+          kui_scrollbar_position_at(&sb, -9999, 100) == 0 &&
+          kui_scrollbar_position_at(&sb, 9999, 100) == 200 &&
+          kui_scrollbar_position_at(&sb, 22 + 131 / 2, 100) == 99, "positions along it");
+    struct kui_scrollbar across = sb_make(0, 50, 200, 12, 1000, 500, 250);
+    across.across = true;
+    t = kui_scrollbar_thumb(&across, 100);
+    CHECK(rect_is(t, 2 + 49, 50, 98, 12), "across: " RECT_FMT, RECT_ARGS(t));
+    struct kui_scrollbar all = sb_make(0, 0, 12, 100, 50, 80, 3);
+    CHECK(gfx_rect_empty(kui_scrollbar_thumb(&all, 100)) &&
+          kui_scrollbar_hit(&all, 5, 5, 100) == KUI_SCROLLBAR_NONE &&
+          sb_did(&all, KUI_WHAT_DOWN, 5, 5, 1) == 0, "all in sight: no thumb, nothing taken");
+
+    /* the pointer: near, a page forward, a drag, the right button */
+    sb = sb_make(0, 0, 12, 200, 300, 100, 0);
+    CHECK(sb_did(&sb, KUI_WHAT_HOVER, 5, 150, 0) == KUI_SCROLLBAR_REDRAW &&
+          sb.hot == KUI_SCROLLBAR_FORWARD, "the pointer comes near");
+    CHECK(sb_did(&sb, KUI_WHAT_HOVER, 5, 151, 0) == 0, "moving on the track: nothing new");
+    CHECK(sb_did(&sb, KUI_WHAT_DOWN, 5, 150, 3) == 0 && sb.position == 0, "the right button: no");
+    uint32_t did = sb_did(&sb, KUI_WHAT_DOWN, 5, 150, 1);
+    CHECK(did == (KUI_SCROLLBAR_USED | KUI_SCROLLBAR_MOVED | KUI_SCROLLBAR_REDRAW) &&
+          sb.position == 100, "a click on the track: a page (%u, %d)", did, (int)sb.position);
+    sb_did(&sb, KUI_WHAT_UP, 5, 150, 1);
+    sb.page = 7;
+    sb_did(&sb, KUI_WHAT_DOWN, 5, 3, 1);
+    CHECK(sb.position == 93, "a page of the program's own: %d", (int)sb.position);
+    sb_did(&sb, KUI_WHAT_UP, 5, 3, 1);
+    sb.position = 0;
+    did = sb_did(&sb, KUI_WHAT_DOWN, 5, 30, 1);
+    CHECK(sb.dragging && sb.grab == 28 && (did & KUI_SCROLLBAR_USED) &&
+          !(did & KUI_SCROLLBAR_MOVED), "the thumb taken");
+    did = sb_did(&sb, KUI_WHAT_DRAG, 900, 30 + 131 / 2, 1);
+    CHECK((did & KUI_SCROLLBAR_MOVED) && sb.position == 99, "dragged half way: %d",
+          (int)sb.position);
+    sb_did(&sb, KUI_WHAT_DRAG, 5, 100000, 1);
+    CHECK(sb.position == 200, "dragged far past the end: at the end");
+    CHECK(sb_did(&sb, KUI_WHAT_LEAVE, 0, 0, 0) == 0 && sb.dragging, "a drag outlives leaving");
+    did = sb_did(&sb, KUI_WHAT_UP, 50, 50, 1);
+    CHECK((did & KUI_SCROLLBAR_USED) && !sb.dragging && sb.hot == KUI_SCROLLBAR_NONE,
+          "let go away from it");
+    CHECK(sb_did(&sb, KUI_WHAT_DRAG, 5, 5, 1) == 0, "a drag not begun on it isn't its");
+    CHECK(sb_did(&sb, KUI_WHAT_WHEEL, 5, 5, 0) == 0, "the wheel stays the program's");
+
+    /* the four looks differ, and none draws outside the bar */
+    uint64_t looks[4];
+    for (int k = 0; k < 4; k++) {
+        struct canvas c;
+        canvas_init(&c, 60, 240);
+        gfx_fill_rect(&c.s, gfx_surface_rect(&c.s), 0xFF123456u);
+        sb = sb_make(20, 10, 12, 200, 300, 100, 100);
+        sb.hot = k == 0 ? KUI_SCROLLBAR_NONE : k == 1 ? KUI_SCROLLBAR_BACK : KUI_SCROLLBAR_THUMB;
+        sb.dragging = k == 3;
+        kui_scrollbar_paint(&c.s, &sb, 5, 7, dark, 100);
+        looks[k] = canvas_hash(&c);
+        bool outside_kept = true;
+        for (int32_t y = 0; y < 240; y++)
+            for (int32_t x = 0; x < 60; x++)
+                if (!gfx_rect_contains(gfx_rect_make(25, 17, 12, 200), x, y) &&
+                    c.pixels[y * 60 + x] != 0xFF123456u)
+                    outside_kept = false;
+        CHECK(outside_kept, "look %d: nothing outside the bar", k);
+        /* the thumb's middle has the look's colour over the ground */
+        uint32_t want = k == 3 ? KUI_C_SCROLL_THUMB_DRAG : k == 2 ? KUI_C_SCROLL_THUMB_NEAR
+                                                                   : KUI_C_SCROLL_THUMB;
+        CHECK(c.pixels[(17 + 2 + 65 + 30) * 60 + 25 + 12 - 2 - 2] != 0xFF123456u &&
+              dark->color[want] != 0, "look %d: the pill is drawn", k);
+        free(c.pixels);
+    }
+    CHECK(looks[0] != looks[1] && looks[1] != looks[2] && looks[2] != looks[3],
+          "rest, near, on the thumb and dragging look different");
+
+    /* hostile numbers: clamped, never outside, never a trap (UBSan) */
+    static const int64_t wild[] = { INT64_MIN, -1, 0, 1, 7, INT32_MAX, (int64_t)INT32_MAX + 1,
+                                    INT64_MAX / 3, INT64_MAX };
+    struct canvas c;
+    canvas_init(&c, 40, 40);
+    for (size_t i = 0; i < sizeof wild / sizeof wild[0]; i++)
+        for (size_t j = 0; j < sizeof wild / sizeof wild[0]; j++)
+            for (size_t k = 0; k < sizeof wild / sizeof wild[0]; k += 2) {
+                sb = sb_make(4, 4, 12, 30, wild[i], wild[j], wild[k]);
+                sb.page = wild[(i + k) % 9];
+                t = kui_scrollbar_thumb(&sb, 100);
+                CHECK(gfx_rect_empty(t) || (t.y >= 6 && t.y + t.h <= 32 && t.h >= 24),
+                      "wild %zu %zu %zu: the thumb stays on the track", i, j, k);
+                int64_t range = wild[i] > 0 ? wild[i] - (wild[j] < 0 ? 0 : wild[j] > wild[i]
+                                                         ? wild[i] : wild[j]) : 0;
+                int64_t p = kui_scrollbar_position_at(&sb, 20, 100);
+                CHECK(p >= 0 && p <= range, "wild: a position in range");
+                uint32_t moved = sb_did(&sb, KUI_WHAT_DOWN, 8, 31, 1) |
+                                 sb_did(&sb, KUI_WHAT_DRAG, 8, INT32_MAX, 1);
+                CHECK(!(moved & KUI_SCROLLBAR_MOVED) || (sb.position >= 0 && sb.position <= range),
+                      "wild: moved within range");
+                sb_did(&sb, KUI_WHAT_UP, 8, 31, 1);
+                gfx_fill_rect(&c.s, gfx_surface_rect(&c.s), 0);
+                kui_scrollbar_paint(&c.s, &sb, INT32_MAX, 0, dark, 400);
+                kui_scrollbar_paint(&c.s, &sb, 0, 0, NULL, 400);
+            }
+    free(c.pixels);
+    struct kui_scrollbar bad = sb_make(0, 0, 12, 100, 300, 100, 0);
+    bad.size = 4;
+    CHECK(gfx_rect_empty(kui_scrollbar_thumb(&bad, 100)) &&
+          sb_did(&bad, KUI_WHAT_DOWN, 5, 5, 1) == 0, "a wrong size: no bar");
+    CHECK(kui_scrollbar_pointer(NULL, NULL, 0, 0, 100) == 0, "NULL: nothing");
+    CHECK(kui_version_minor() >= 4, "1.4");
+}
+
 /* TK7: KUI_TELL_SIZE. The size reaches update before the frame is drawn
  * (kui_app_frame describes it again), again only when it changes, and
  * never to a custom without the flag (Disks' close button has a .msg). */
@@ -6038,6 +6223,7 @@ int main(int argc, char **argv)
     test_tell_size();
     test_asks_menu();
     test_all_buttons();
+    test_scrollbar(&dark);
     test_arrows_out();
     test_drag_items();
     test_text_select();
