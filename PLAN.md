@@ -1168,6 +1168,42 @@ avtest,frames,libc_bench`) 28/28 on 1 CPU; `make rust-check-test`;
 `make bench KBENCH=rust` (docs/RUST.md section 5). The full `make test`
 did NOT run.
 
+**Rust step 3, `wordcraft-cli` (23 December 2026, wip/rust-wordcraft;
+docs/RUST.md section 8): done, not yet on the Legion.** WordCraft's
+command line (github.com/storytold/wordcraft, commit c2505f8a, 0.22.0,
+MIT OR Apache-2.0) built from its own sources **unchanged** - no patch,
+no feature changed - with `tools/kovalen-cargo` on step 1's tools: 343
+crates linked, 74 MB as shipped, passing `tools/rust_check_program.sh`
+(no raw system call in 45 MB of code, `ring`'s C and assembly included).
+Nothing in Kovalen's musl needed changing (so nothing in `user/musl` for
+the merge with wip/rust-step1). Kernel: `PROGRAM_FILE_MAX` 16 to 128 MiB
+(src/proc/process.h; pages are mapped from the page cache on first touch,
+so the size costs nothing by itself). Build: `tools/fetch_wordcraft.sh`
+(the source archive by SHA-256; `--crates`: `cargo fetch --locked`, the
+lock file's checksums, into `build/wordcraft/cargo-home`),
+`user/rust/wordcraft.mk` (`cargo rustc --locked --offline`, an 8 MiB main
+stack at the final link only), `tools/rust_licence_check.py` (every
+linked crate's licence at each build; anything not permissive stops it;
+the list in `build/wordcraft/licences.txt`). First build about 17
+minutes and 3 GB of disk. Tests: its own image `build/kovalen-wordcraft.iso`
+(`make test-wordcraft`, part of `make test`; WORDCRAFT_PROGRAMS), because
+boot files stay in RAM and 74 MB on every test image broke `rusttests
+threads` on the 256 MiB test machine. 7 KTESTs (src/proc/wordcraft_test.c):
+Markdown to .docx made by WordCraft itself, `text`, `info`/`inspect`, PDF
+(header, xref, `%%EOF`, 6 pages as `info` counts), PNG of page 1 (A4,
+596 x 842, the same BLAKE2b every run; saved to `build/golden/`),
+broken files (empty, garbage, cut, a lying ZIP directory, damaged:
+exit 1 with a message in about 0.3 s, never a hang or a crash), usage
+errors. `make test-wordcraft REPEAT=2`: 1 CPU 14/14, 4 CPUs 14/14; on the
+usual test image the seven say the program is not there and the Rust
+tests pass (`rust_,a_rust,answers_version`, 15/15). Measured (QEMU, no
+KVM, 1 CPU): start-up 150 ms, `text` 1.6 s, .docx to PDF 3.0 s (15 MiB
+promised, 5 MiB in RAM), page to PNG 3.0 s (26 MiB, 14 MiB). Open: K620
+(an MPL-2.0 crate: the owner decides before anything that ships links
+it), K621 (the size), K622 (the permissive licences outside section 7's
+list: the owner confirms), K623 (what is not tested), K624 (opening a
+document takes 1.4 s). The full `make test` did NOT run.
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3290,6 +3326,11 @@ confirming.
 | K586 | Kovalen promises a mapping's memory when it is made (no overcommit, mm/user_memory.h), and Rust's std gives every thread a 2 MiB stack: on the 256 MiB test machine a program gets about 80 such threads (rusttests threads reports the number), where Linux's overcommit allows thousands. Not a bug (it is the design: a program is told no at mmap, not killed later), but programs that start many threads (thread pools sized by core count are fine; one thread per connection is not) meet it sooner. Options for the owner: a `MAP_NORESERVE`/grow-on-demand stack kind (stack pages promised as they are touched, with a per-program bound), or nothing (programs pass `stack_size`) | Rust step 1 | open (owner decides) |
 | K587 | std features that read `/proc`, which Kovalen does not have: `std::env::current_exe` (`/proc/self/exe`: an error), thread names (`pthread_setname_np` writes `/proc/self/task/N/comm`: the name never reaches the kernel or Task Manager), backtrace symbols (`RUST_BACKTRACE`, the program's own file through `/proc/self/exe`). Fix in the musl layer, not a `/proc`: `readlink("/proc/self/exe")` answered with the program's path (the kernel knows it), and `pthread_setname_np` on a Kovalen thread-name call if one is added | Rust step 1 | open |
 | K588 | A Rust program starts slower than a C one on the same musl: `rusthello quiet` 52.8 ms against `muslhello quiet` 19.2 ms, started and waited for (`make bench KBENCH=rust`, QEMU without KVM, 4 CPUs; the median of 21). Not broken down yet: std's own set-up (poll on fds 0-2, two `sigaction`s, the signal stack's `mmap` + `mprotect` + `sigaltstack`) is a few system calls, so most is likely the bigger file (620 KB against 156 KB: more pages faulted in from the page cache) and Rust's start-up code. Measure on the Legion, then break it down with `profile` before changing anything | Rust step 1 | open |
+| K620 | `wordcraft-cli` links `option-ext` 0.2.0, licensed MPL-2.0 (through `dirs` 7, which craft-ai-agents uses for the user's folders; Rust step 3). MPL-2.0 is file-level copyleft: linking the unchanged file into an MIT program is allowed if that file's source stays available (as the MPL-2.0 Mozilla roots are already carried, `/res/certs`). Only on the WordCraft test image today; `tools/rust_licence_check.py` reports it at each build. Options for the owner: accept MPL-2.0 for unchanged crates (with the source named in the notices), or replace the crate with a [patch] of our own (91 lines with its documentation) before anything that ships links it | Rust step 3 | open (owner decides) |
+| K621 | `wordcraft-cli` is 74 MB as shipped (60.5 MB without symbols: 45.5 MB code): the command line links all of WordCraft's engine - the MCP server, Zotero, the network client for downloadable fonts (`ureq`, `rustls`, `ring`), every picture codec, ICU, 19 fonts. Boot files stay in RAM, so it has a test image of its own. Before it ships: as a `.kapp` on disk (pages from the page cache, not boot RAM), and ask upstream about features to leave the network and MCP parts out of a converter-only build | Rust step 3 | open |
+| K622 | Licences in `wordcraft-cli` outside PLAN.md section 7's list (MIT/BSD/ISC/zlib/Apache), all permissive and allowed by `tools/rust_licence_check.py` with the reason for each: Unicode-3.0 (ICU's crates and data; Rust's std has it too), BSL-1.0 (`xxhash-rust`), CC0-1.0 (`notify`), IJG (`jpeg-encoder`, with MIT OR Apache-2.0), CDLA-Permissive-2.0 (`webpki-roots`' CA list, data), Unlicense OR MIT, 0BSD and MIT-0 choices; the fonts are SIL OFL 1.1. The owner confirms the list (or names what to drop) | Rust step 3 | open (owner decides) |
+| K623 | What of `wordcraft-cli` is not tested on Kovalen: the MCP server, Zotero, `run` scripts, password-protected files, formats other than Markdown/.docx/text/JSON/PDF/PNG, the network (font downloads), system fonts (`fontconfig` is loaded with `dlopen`, which a static program cannot do: WordCraft falls back to its own fonts); hostile input beyond the seven broken files of `wordcraft_cli_refuses_broken_word_files_cleanly` (no ZIP bomb, no fuzzing of the .docx reader on Kovalen) | Rust step 3 | open |
+| K624 | Opening a document in `wordcraft-cli` costs about 1.4 s more than starting it under QEMU without KVM (`--version` 150 ms, `text` of a 6-page .docx 1.6 s; 1 CPU). Not broken down: likely the 19 bundled fonts parsed into the font database and ICU's data at the first use. Measure on the Legion first, then `profile` | Rust step 3 | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

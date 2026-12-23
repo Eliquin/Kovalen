@@ -399,8 +399,13 @@ struct process {
     uint64_t           start_argv;
 };
 
-/* Largest program file process_spawn will load. */
-#define PROGRAM_FILE_MAX   (16u << 20)
+/* Largest program file process_spawn will load. A program's pages come
+ * from the file's page cache when first touched (proc/elf_file.c), so the
+ * size costs no memory by itself; the cap only keeps out nonsense. 128
+ * MiB: WordCraft's command line (Rust step 3, docs/RUST.md section 8) is
+ * 74 MB as shipped, all of a document engine with its fonts; 16 MiB, the
+ * old cap, refused it. */
+#define PROGRAM_FILE_MAX   (128u << 20)
 
 /*
  * Start `program` - a name in /bin ("hello") or a full path
