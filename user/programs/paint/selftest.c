@@ -1591,8 +1591,8 @@ static bool test_pictures(void)
         [PAINT_SCENE_RESIZE]     = { "resize", 0xcb6ad379a919b55f },
         [PAINT_SCENE_PROPERTIES] = { "properties", 0x46240a90605d9c7b },
         [PAINT_SCENE_COLORS]     = { "colours", 0xa18fe726d9efe7b1 },
-        [PAINT_SCENE_SAVE]       = { "save", 0xdad29cf6f7e2ee52 },
-        [PAINT_SCENE_SAVE_LIGHT] = { "save-light", 0x33e7b24fc8945a30 },
+        [PAINT_SCENE_SAVE]       = { "save", 0xee1711c045ed3299 },
+        [PAINT_SCENE_SAVE_LIGHT] = { "save-light", 0x48665b79e26b2452 },
         [PAINT_SCENE_NARROW]     = { "narrow", 0x1c2964ee9c7848c1 },
     };
     bool ok = true;

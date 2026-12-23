@@ -2420,7 +2420,7 @@ static bool test_pictures(void)
         [NOTEPAD_SCENE_TEXT] = { "text", 0x9c467a1cf5c54e34ull },
         [NOTEPAD_SCENE_MENU] = { "menu", 0x6158191022f16e82ull },
         [NOTEPAD_SCENE_FIND] = { "find", 0x212503f63a47d46dull },
-        [NOTEPAD_SCENE_SAVE] = { "save", 0xaa41b3ea7e3d5195ull },
+        [NOTEPAD_SCENE_SAVE] = { "save", 0x960adb7bd6cbbcf6ull },
         [NOTEPAD_SCENE_WRAP] = { "wrap", 0x666dbc30a24021dfull },
         [NOTEPAD_SCENE_CONTEXT] = { "context", 0x9e31aaea7f1aaf13ull },
         [NOTEPAD_SCENE_GO_TO] = { "go-to", 0x13e2ad63ea225f71ull },

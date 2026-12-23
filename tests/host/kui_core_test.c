@@ -5458,6 +5458,59 @@ static uint32_t sb_did(struct kui_scrollbar *sb, uint32_t what, int32_t x, int32
     return kui_scrollbar_pointer(sb, &m, x, y, 100);
 }
 
+/* A status badge is round at any size and its sign grows with it (owner,
+ * 23 December 2026; K577). Before, the radius was 10 points whatever the
+ * size and the sign the subtitle's 16: a 40-point badge was a rounded
+ * square with a small sign. */
+static uint32_t badge_ink(const struct kui_theme *dark, int32_t side, int32_t wide,
+                          bool *corner_empty, bool *middle_filled)
+{
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    struct canvas c;
+    canvas_init(&c, 100, 60);
+    kui_begin(ui, 100, 60);
+    kui_badge(ui, "", KUI_KEY("b"), .variant = KUI_BADGE_INFO, .width = KUI_FIXED(wide),
+              .height = KUI_FIXED(side));
+    kui_end(ui);
+    kui_paint(ui, &c.s, true);
+    struct gfx_rect r = rect_of(ui, kui_child_id(root_id(), kui_key("b")));
+    uint32_t window = dark->color[KUI_C_WINDOW] & 0xFFFFFFu;
+    uint32_t accent = dark->color[KUI_C_ACCENT] & 0xFFFFFFu;
+    int32_t in = r.h / 8;               /* outside a circle, inside a 10-point corner */
+    *corner_empty = (c.pixels[(r.y + in) * 100 + r.x + in] & 0xFFFFFFu) == window &&
+                    (c.pixels[(r.y + r.h - 1 - in) * 100 + r.x + r.w - 1 - in] & 0xFFFFFFu) == window;
+    *middle_filled = (c.pixels[(r.y + r.h / 2) * 100 + r.x + 2] & 0xFFFFFFu) == accent;
+    int32_t top = -1, bottom = -1;      /* the sign's height: rows with white in */
+    for (int32_t y = r.y; y < r.y + r.h; y++)
+        for (int32_t x = r.x; x < r.x + r.w; x++) {
+            uint32_t p = c.pixels[y * 100 + x];
+            if (((p >> 16) & 0xFF) > 0xC0 && ((p >> 8) & 0xFF) > 0xC0 && (p & 0xFF) > 0xC0) {
+                if (top < 0)
+                    top = y;
+                bottom = y;
+            }
+        }
+    uint32_t ink = top < 0 ? 0 : (uint32_t)(bottom - top + 1);
+    free(c.pixels);
+    kui_destroy(ui);
+    return ink;
+}
+
+static void test_badge_round(const struct kui_theme *dark)
+{
+    bool corner, middle;
+    uint32_t small = badge_ink(dark, 20, 20, &corner, &middle);
+    CHECK(corner && middle && small > 0, "a 20-point badge is round with a sign");
+    uint32_t big = badge_ink(dark, 40, 40, &corner, &middle);
+    CHECK(corner, "a 40-point badge is round, not a rounded square");
+    CHECK(middle, "a 40-point badge is filled to its sides");
+    CHECK(big * 10 >= small * 12, "the sign grows with the badge: %u pixels tall at 40, %u at 20",
+          (unsigned)big, (unsigned)small);
+    badge_ink(dark, 30, 60, &corner, &middle);
+    CHECK(corner && middle, "a wide badge is a pill");
+}
+
 static void test_scrollbar(const struct kui_theme *dark)
 {
     /* at rest: the scroll container's bar, at three positions and two scales */
@@ -6224,6 +6277,7 @@ int main(int argc, char **argv)
     test_asks_menu();
     test_all_buttons();
     test_scrollbar(&dark);
+    test_badge_round(&dark);
     test_arrows_out();
     test_drag_items();
     test_text_select();

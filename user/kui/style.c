@@ -301,6 +301,27 @@ static const struct kui_setter tile_look[] = {
 #define GRID_ROW_LOOK (sizeof grid_row_look / sizeof grid_row_look[0])
 #define TILE_LOOK     (sizeof tile_look / sizeof tile_look[0])
 
+/* A status badge's sign grows with the badge (owner, 23 December 2026;
+ * K577): half the badge's height in points, never smaller than the font
+ * the template gives it (the subtitle's 16 at the default 20 points, so
+ * a small badge looks as before; look_badge drew 20 at 40). A size the
+ * program set itself is kept. Before layout the rectangle is empty and
+ * the template's font stands; the size never changes the layout (the
+ * sign fills a fixed badge), so no second pass is needed. */
+static void badge_sign(const struct kui_ui *ui, const struct kui_node *n, struct kui_visual *v)
+{
+    const struct kui_node *owner = &ui->nodes[n->owner];
+    if (n->kind != KUI_TEXT || owner->kind != KUI_BADGE || owner->p.variant == KUI_BADGE_COUNT ||
+        v->font_size != 0 || n->r.h <= 0 || ui->scale == 0)
+        return;
+    enum kui_font_token t = v->font != 0 && v->font <= KUI_FONT_COUNT
+                          ? (enum kui_font_token)(v->font - 1) : KUI_F_BODY;
+    uint32_t given = ui->theme.font[t].size;
+    uint32_t half = (uint32_t)(((uint64_t)n->r.h * 100 / ui->scale) / 2);
+    if (half > given)
+        v->font_size = (uint16_t)(half > 0xFFFF ? 0xFFFF : half);
+}
+
 void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
 {
     const struct kui_node *n = &ui->nodes[i];
@@ -321,6 +342,7 @@ void kui__visual(const struct kui_ui *ui, int32_t i, struct kui_visual *v)
         apply_all(ui, v, n->part->setters, n->part->setter_count, state, ~0u);
         if (ui->nodes[n->owner].kind != KUI_PASSWORD)   /* the system's: unstyled */
             program_style(ui, &ui->nodes[n->owner], v, state, n->part->bind);
+        badge_sign(ui, n, v);
         /* a shape (a coloured image part: a tool button's icon) is dimmed
          * when disabled whatever colour the program gave it */
         if (n->kind == KUI_IMAGE && v->color != 0 && (state & KUI_ST_DISABLED))
