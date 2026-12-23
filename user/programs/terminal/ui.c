@@ -60,6 +60,11 @@ kui_id ui_text_id(void)
     return kui_child_id(body_id(), kui_key("text"));
 }
 
+kui_id ui_scroll_id(void)
+{
+    return kui_child_id(body_id(), kui_key("scroll"));
+}
+
 kui_id ui_find_field_id(void)
 {
     return kui_child_id(kui_child_id(page_id(), kui_key("findbar")), kui_key("find"));
@@ -148,35 +153,44 @@ static void text_changes(struct tab *t)
 void ui_update_scrollbar(int32_t h)
 {
     struct tab *t = tabs_active(&app.tabs);
-    struct look_scrollbar *sb = &app.scrollbar;
+    struct kui_scrollbar *sb = &app.scrollbar;
+    sb->size = sizeof *sb;
     if (t == NULL || h <= 0) {
         sb->rect = gfx_rect_make(0, 0, 0, 0);
+        sb->dragging = false;
+        sb->hot = KUI_SCROLLBAR_NONE;
         return;
     }
     const struct grid *g = &t->grid;
     sb->rect = gfx_rect_make(0, 0, kui_scaled(SCROLLBAR_W, app.scale > 0 ? app.scale : 100), h);
-    sb->vertical = true;
+    sb->across = false;
     uint64_t history = grid_top(g) - grid_oldest(g);
     sb->total = (int64_t)(history + (uint64_t)g->rows);
     sb->visible = g->rows;
+    sb->page = g->rows > 1 ? g->rows - 1 : 1;   /* a page keeps a line, as PgUp does */
     uint64_t back = t->back > history ? history : t->back;
     sb->position = (int64_t)(history - back);
-    sb->pressed = app.thumb_held;
 }
 
+/* kui's bar (1.4), on the terminal's own ground. Its colours come from
+ * the system theme that matches the ground - the dark one on a dark
+ * scheme, the light one on a light scheme - so the thumb shows whichever
+ * theme the person chose for the windows. */
 static void paint_scrollbar(void *user, struct gfx_surface *s, struct gfx_rect r,
                             const struct kui_theme *theme, uint32_t scale)
 {
     (void)user;
-    (void)theme;
-    (void)scale;
-    gfx_fill_rect(s, r, 0xFF000000u | app.view.scheme->background);
-    struct look_scrollbar sb = app.scrollbar;
-    if (gfx_rect_empty(sb.rect))
+    uint32_t ground = app.view.scheme->background;
+    gfx_fill_rect(s, r, 0xFF000000u | ground);
+    if (gfx_rect_empty(app.scrollbar.rect))
         return;
-    sb.rect.x += r.x;
-    sb.rect.y += r.y;
-    look_scrollbar_draw(s, &sb);
+    uint32_t luma = ((ground >> 16 & 0xFF) * 299 + (ground >> 8 & 0xFF) * 587 +
+                     (ground & 0xFF) * 114) / 1000;
+    bool dark_ground = luma < 128;
+    bool dark_theme = (kui_theme_color(theme, KUI_C_WINDOW) & 0xFFFFFF) < 0x808080;
+    const struct kui_theme *bar = dark_ground == dark_theme ? theme
+                                                            : kui_system_theme(dark_ground);
+    kui_scrollbar_paint(s, &app.scrollbar, r.x, r.y, bar, scale);
 }
 
 static struct kui_painter scroll_painter = { .paint = paint_scrollbar };
@@ -612,7 +626,7 @@ void terminal_view(kui_ui *ui, const void *state, void *user)
     text_painter.version = app.text_version;
     scroll_painter.version = (uint64_t)app.scrollbar.position * 1000003u ^
                              (uint64_t)app.scrollbar.total * 7919u ^
-                             (uint64_t)app.scrollbar.hot << 1 ^ (uint64_t)app.thumb_held ^
+                             (uint64_t)app.scrollbar.hot << 1 ^ (uint64_t)app.scrollbar.dragging ^
                              (uint64_t)app.view.scheme->background << 20;
 
     kui_column(ui, KUI_KEY("terminal"), .width = KUI_GROW, .height = KUI_GROW) {

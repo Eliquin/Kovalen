@@ -502,15 +502,18 @@ static void test_schemes_and_prefs(void)
  * hashed. Taken on the old window before the move to kui (TK7) and
  * compared side by side after it: the text, the tabs and the scroll bar
  * look as before; the find bar, the menu and Preferences are kui's own
- * controls (the owner kept kui's look, 23 December 2026). A changed hash is printed with the new number; the picture is
- * looked at (--golden-out) before the number here changes. */
+ * controls (the owner kept kui's look, 23 December 2026). Since kui 1.4
+ * the scroll bar is kui's (4 pixels at rest, kui's thumb colour) instead
+ * of look's (6 pixels). A changed hash is printed with the new number;
+ * the picture is looked at (--golden-out) before the number here
+ * changes. */
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SCENE_COUNT] = {
-        [SCENE_TABS]  = { "tabs", 0xaf3568dd0eefecc2ull },
-        [SCENE_FIND]  = { "find", 0xad3e360ba7faa5efull },
-        [SCENE_MENU]  = { "menu", 0xa530ecacd3c1ff34ull },
-        [SCENE_PREFS] = { "prefs", 0xbb9d265c64ff3b45ull },
+        [SCENE_TABS]  = { "tabs", 0xc868333c3168e932ull },
+        [SCENE_FIND]  = { "find", 0xf320e86386e97d1full },
+        [SCENE_MENU]  = { "menu", 0x78cb0738b3672db4ull },
+        [SCENE_PREFS] = { "prefs", 0x9eb0ab614470ab85ull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
         struct gfx_surface s;

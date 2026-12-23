@@ -1345,6 +1345,49 @@ static bool test_window(void)
     win_chord(a, 'z', MOD_LEFT_CTRL);
     CHECK(app.img.width == 800);
 
+    /* kui's scroll bars (1.4): zoomed in, both show. A press on the track
+     * pages (nine tenths of the view), the thumb drags and the picture
+     * follows, the up ends the drag; the room and the bars are kui's. */
+    int32_t zoom_was = app.view.zoom;
+    view_zoom_at(32, 0, 0);
+    paint_scene_poke(a);
+    win_step(a);
+    view_scroll_to(0, 0);
+    win_step(a);
+    struct gfx_rect cr;
+    CHECK(kui_rect_of(ui, ui_canvas_id(), &cr));
+    struct kui_scrollbar *vb = &app.view.vbar;
+    CHECK(!gfx_rect_empty(vb->rect) && !gfx_rect_empty(app.view.hbar.rect));
+    CHECK(vb->rect.w == kui_scaled(KUI_SCROLLBAR_ROOM, app.scale));
+    CHECK(app.view.hbar.across && !vb->across && vb->position == 0);
+    struct gfx_rect th = kui_scrollbar_thumb(vb, app.scale);
+    CHECK(!gfx_rect_empty(th));
+    int32_t bx = cr.x + vb->rect.x + vb->rect.w / 2;
+    int64_t range = vb->total - vb->visible;
+    win_click_at(a, bx, cr.y + th.y + th.h + 10, 1);
+    CHECK(app.view.scroll_y == (vb->page < range ? vb->page : range) && app.view.scroll_y > 0);
+    CHECK(vb->position == app.view.scroll_y && app.drag == DRAG_NONE);
+    win_pointer(a, KUI_EV_POINTER_MOVE, bx, cr.y + vb->rect.y + 1, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, bx, cr.y + vb->rect.y + 1, 1, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_UP, bx, cr.y + vb->rect.y + 1, 1, 0, 0, 1);
+    CHECK(app.view.scroll_y == 0);                         /* a page back */
+    th = kui_scrollbar_thumb(vb, app.scale);
+    int32_t ty = cr.y + th.y + th.h / 2;
+    win_pointer(a, KUI_EV_POINTER_MOVE, bx, ty, 0, 0, 0, 600);
+    CHECK(vb->hot == KUI_SCROLLBAR_THUMB);
+    win_pointer(a, KUI_EV_POINTER_DOWN, bx, ty, 1, 0, 0, 1);
+    CHECK(vb->dragging && app.drag == DRAG_THUMB);
+    win_pointer(a, KUI_EV_POINTER_MOVE, bx, ty + 40, 0, 0, 0, 5);
+    CHECK(app.view.scroll_y > 0 && vb->position == app.view.scroll_y);
+    win_pointer(a, KUI_EV_POINTER_MOVE, bx, ty + 100000, 0, 0, 0, 5);
+    CHECK(app.view.scroll_y == range);                     /* to the end, no further */
+    win_pointer(a, KUI_EV_POINTER_UP, bx, ty + 100000, 1, 0, 0, 5);
+    CHECK(!vb->dragging && app.drag == DRAG_NONE);
+    view_zoom_at(zoom_was, 0, 0);
+    view_scroll_to(0, 0);
+    paint_scene_poke(a);
+    win_step(a);
+
     /* EDIT COLOURS: a hex typed, OK: colour 1; a bad hex changes nothing. */
     CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
     CHECK(win_act(a, ui_menu_item_id(CMD_EDIT_COLORS), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
