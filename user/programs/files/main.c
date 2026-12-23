@@ -1576,6 +1576,37 @@ void show_properties(const char *path)
     }
 }
 
+/* Would opening item `index` run it (a program in /bin, or any file
+ * that holds a program: open_program_for runs those)? The view asks
+ * every frame (to mark Open as the person's), so the answer for one item
+ * is kept until its path, size or time changes; open_file never relies
+ * on it and looks again. */
+bool item_runs_itself(long index)
+{
+    if (index < 0 || index >= (long)app.list.count)
+        return false;
+    const struct item *it = &app.list.items[index];
+    if (it->kind == KIND_FOLDER)
+        return false;
+    if (it->kind == KIND_PROGRAM)
+        return true;
+    static char known_path[FILE_PATH_MAX];
+    static uint64_t known_size;
+    static int64_t known_time;
+    static bool known_answer;
+    char path[FILE_PATH_MAX];
+    if (item_path(&app.list, it, path) < 0)
+        return false;
+    if (strcmp(path, known_path) != 0 || it->size != known_size ||
+        it->modified != known_time) {
+        strlcpy(known_path, path, sizeof known_path);
+        known_size = it->size;
+        known_time = it->modified;
+        known_answer = is_program_file(path);
+    }
+    return known_answer;
+}
+
 /* Open a file (not a folder) with what suits it; remember it in Recent. */
 static void open_file(const char *path, enum item_kind kind)
 {
@@ -1583,6 +1614,14 @@ static void open_file(const char *path, enum item_kind kind)
     char program[FILE_PATH_MAX];
     open_program_for(path, kind, program);      /* drop.c: the desktop's choice too */
     if (strcmp(program, path) == 0) {
+        /* It runs itself (by its kind, or because it holds a program
+         * whatever its name says): running programs is the person's. This
+         * is the gate - the menu's and kui's marks come from the last
+         * frame, and a fresh selection or Enter's ACTIVATE gets past them. */
+        char what[FILE_NAME_MAX + 32];
+        snprintf(what, sizeof what, "running the program %.200s", name);
+        if (agent_refused(what))
+            return;
         launch(path, NULL, name);
         return;
     }
@@ -1992,6 +2031,8 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && strcmp(argv[1], "--selftest-crash") == 0)
         return files_selftest_crash(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--selftest-case") == 0)
+        return files_selftest_case(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--selftest-links") == 0)
         return files_selftest_links(argv[2]);
     /* For programs and agents: a folder as JSON, no window (json.c). */

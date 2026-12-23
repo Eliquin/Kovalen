@@ -3264,6 +3264,35 @@ bool kui__person_only(const struct kui_ui *ui, int32_t i)
     return false;
 }
 
+/* Could the person reach node i now, with the pointer or the keys? Not
+ * behind a dialog (modal: it takes every point and every key), and not
+ * in the window behind an open pop-up (a menu, a drop-down, a flyout: a
+ * press outside it only closes it). An agent gets no more than that: it
+ * must not press, type into or choose in what the person can't see to
+ * use - e.g. queue a paste behind a question, then answer it elsewhere. */
+static bool person_could_reach(const struct kui_ui *ui, int32_t i)
+{
+    int32_t floor_k = -1;               /* the highest dialog's place, if any */
+    bool popup = false;
+    for (uint32_t k = 0; k < ui->layer_count; k++) {
+        const struct kui_node *layer = &ui->nodes[ui->layers[k]];
+        if (!layer_takes_keys(layer))
+            continue;
+        popup = true;
+        if (layer->p.variant == KUI_LAYER_DIALOG)
+            floor_k = (int32_t)k;
+    }
+    if (!popup)
+        return true;
+    int32_t l = ui->nodes[i].in_layer;
+    if (l == KUI_NONE)
+        return false;                   /* the window, behind the pop-up */
+    for (uint32_t k = 0; k < ui->layer_count; k++)
+        if (ui->layers[k] == l)
+            return kui__layer_takes_input(&ui->nodes[l]) && (int32_t)k >= floor_k;
+    return false;
+}
+
 /* The agent rules, before the rules every source has: 0, or the refusal
  * (and its words in ui->refusal). An element that isn't there is left to
  * the call itself (-ENOENT). */
@@ -3282,6 +3311,11 @@ static int agent_gate(struct kui_ui *ui, kui_id id, enum kui_source source)
     int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
     if (i != KUI_NONE && kui__person_only(ui, i)) {
         ui->refusal = "the element is for the person only";
+        return -EACCES;
+    }
+    if (i != KUI_NONE && !person_could_reach(ui, i)) {
+        ui->refusal = "the element is behind an open dialog or menu: only what is on top can "
+                      "be used";
         return -EACCES;
     }
     return 0;

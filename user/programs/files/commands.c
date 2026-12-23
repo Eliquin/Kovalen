@@ -80,7 +80,7 @@ static void report_text(const struct op_report *r, const char *headline, char *o
 
 /* An agent asked for what only the person may do: refuse, saying which
  * rule decided (docs/AI.md 3.1: clear refusals). true if refused. */
-static bool agent_refused(const char *what)
+bool agent_refused(const char *what)
 {
     if (!app.agent)
         return false;
@@ -268,6 +268,51 @@ static char pending_path[FILE_PATH_MAX];       /* rename: the item         */
 
 enum undo_kind { UNDO_RENAME, UNDO_MOVE, UNDO_COPY, UNDO_TRASH, UNDO_NEW };
 
+/*
+ * What a thing was when its change was recorded, so that an undo acts on
+ * THAT thing and not on whatever has its name by then (a copy deleted and
+ * another file saved under the same name must not go to the Trash). The
+ * kernel's struct file_info has no file number, so the identity is what
+ * it does have: the kind, the creation time (a new file gets its own),
+ * and for a file its size and modification time. A folder's own times
+ * change as its contents do, so for a folder only kind and creation time
+ * count. Anything that differs refuses the undo, saying which item. What
+ * a file system can't tell (created 0) is not held against it.
+ */
+struct undo_id {
+    bool     known;                     /* lstat worked when recorded       */
+    uint32_t type;
+    uint64_t size;
+    int64_t  modified, created;
+};
+
+static void undo_id_take(struct undo_id *id, const char *folder, const char *name)
+{
+    char path[FILE_PATH_MAX];
+    struct file_info info;
+    memset(id, 0, sizeof *id);
+    if (path_join(folder, name, path) < 0 || file_lstat(path, &info) < 0)
+        return;
+    id->known = true;
+    id->type = info.type;
+    id->size = info.size;
+    id->modified = info.modified;
+    id->created = info.created;
+}
+
+/* Is `path` still the thing `id` describes? */
+static bool undo_id_same(const struct undo_id *id, const char *path)
+{
+    struct file_info info;
+    if (!id->known || file_lstat(path, &info) < 0 || info.type != id->type)
+        return false;
+    if (id->created != 0 && info.created != id->created)
+        return false;
+    if (info.type == FILE_TYPE_DIR)
+        return true;
+    return info.size == id->size && info.modified == id->modified;
+}
+
 struct undo {
     enum undo_kind kind;
     char   now_folder[FILE_PATH_MAX];   /* where they are now (TRASH: the */
@@ -276,6 +321,7 @@ struct undo {
                                         /* Trash itself, for its notes)    */
     char (*now)[FILE_NAME_MAX];         /* their names in now_folder       */
     char (*back)[FILE_NAME_MAX];        /* RENAME, MOVE: their old names   */
+    struct undo_id *ids;                /* what each one was when recorded */
     size_t count;
 };
 
@@ -286,6 +332,7 @@ static void undo_free(struct undo *u)
 {
     free(u->now);
     free(u->back);
+    free(u->ids);
     memset(u, 0, sizeof *u);
 }
 
@@ -303,9 +350,11 @@ static struct undo *undo_new(enum undo_kind kind, size_t count, bool with_back)
     }
     char (*now)[FILE_NAME_MAX] = calloc(count, FILE_NAME_MAX);
     char (*back)[FILE_NAME_MAX] = with_back ? calloc(count, FILE_NAME_MAX) : NULL;
-    if (now == NULL || (with_back && back == NULL)) {
+    struct undo_id *ids = calloc(count, sizeof *ids);
+    if (now == NULL || (with_back && back == NULL) || ids == NULL) {
         free(now);
         free(back);
+        free(ids);
         files_log("no memory to remember an undo");
         return NULL;
     }
@@ -319,6 +368,7 @@ static struct undo *undo_new(enum undo_kind kind, size_t count, bool with_back)
     u->kind = kind;
     u->now = now;
     u->back = back;
+    u->ids = ids;
     u->count = 0;
     return u;
 }
@@ -340,6 +390,7 @@ static void undo_note_rename(const char *from, const char *to)
     strlcpy(u->back_folder, u->now_folder, sizeof u->back_folder);
     strlcpy(u->now[0], path_name(to), FILE_NAME_MAX);
     strlcpy(u->back[0], path_name(from), FILE_NAME_MAX);
+    undo_id_take(&u->ids[0], u->now_folder, u->now[0]);
     u->count = 1;
 }
 
@@ -351,6 +402,7 @@ static void undo_note_new(const char *path)
         return;
     path_parent(path, u->now_folder);
     strlcpy(u->now[0], path_name(path), FILE_NAME_MAX);
+    undo_id_take(&u->ids[0], u->now_folder, u->now[0]);
     u->count = 1;
 }
 
@@ -395,6 +447,7 @@ static void undo_note_job(const struct file_job *j)
         strlcpy(u->now[u->count], j->landed[i], FILE_NAME_MAX);
         if (u->back != NULL)
             strlcpy(u->back[u->count], path_name(j->paths[i]), FILE_NAME_MAX);
+        undo_id_take(&u->ids[u->count], u->now_folder, j->landed[i]);
         u->count++;
     }
     if (u->count == 0)
@@ -528,6 +581,26 @@ static void new_item(bool folder)
                  select_to, new_item_done);
 }
 
+/* Does folder `dir` hold an entry named exactly `name` - byte for byte,
+ * not "the same but for case"? A case-only rename ("a.txt" -> "A.txt")
+ * can't use lstat to see whether the new name is taken: on a volume that
+ * ignores case (FAT, exFAT, NTFS) lstat finds the item itself, while on
+ * ext4, which tells case apart, "A.txt" may be ANOTHER file - and a
+ * rename onto it would replace it. The folder's own list says which.
+ * When the folder can't be read, the answer is "taken" (refuse, safe). */
+static bool name_taken_exactly(const char *dir, const char *name)
+{
+    struct listing l;
+    memset(&l, 0, sizeof l);
+    if (listing_load(&l, dir) < 0)
+        return true;
+    bool found = false;
+    for (size_t i = 0; i < l.count && !found; i++)
+        found = strcmp(item_name(&l, &l.items[i]), name) == 0;
+    listing_free(&l);
+    return found;
+}
+
 static bool rename_done(int button, const char *typed)
 {
     if (button != 0)
@@ -554,7 +627,7 @@ static bool rename_done(int button, const char *typed)
     const char *old_name = path_name(pending_path);
     bool case_only = strlen(name) == strlen(old_name) &&
                      name_starts_with(name, old_name, strlen(old_name));
-    if (!case_only && file_lstat(target, &info) == 0) {
+    if (case_only ? name_taken_exactly(parent, name) : file_lstat(target, &info) == 0) {
         dialog_set_error("There is already a file or folder with that name.");
         return false;
     }
@@ -653,8 +726,11 @@ static bool none_is_volume(const char *verb)
     return true;
 }
 
-/* Delete's count, before it asks: a task over delete_paths (it reads
- * them only; they stay until its message comes). */
+/* Delete's count, before it asks: a task over paths of its OWN
+ * (counting.paths, handed over from delete_paths when it starts and back
+ * when its message comes). Other work may free delete_paths meanwhile
+ * (forget_delete), so the worker and counted() never read those; and
+ * other work on the Trash waits for the count anyway (count_busy). */
 static struct count_work {
     char   (*paths)[FILE_PATH_MAX];
     size_t   count;
@@ -714,6 +790,30 @@ static void count_tick_now(void)
         count_show();
 }
 
+/* Delete's count is running: other Trash work waits (says so). */
+static bool count_busy(void)
+{
+    if (!count_running)
+        return false;
+    set_status("Files is counting what Delete would remove: wait for its question, or press "
+               "Esc to stop it.", true);
+    return true;
+}
+
+/* For the self-test: is Delete's count running? */
+bool count_pending(void)
+{
+    return count_running;
+}
+
+/* Free the count's own paths (once its task has returned). */
+static void count_forget(void)
+{
+    free(counting.paths);
+    counting.paths = NULL;
+    counting.count = 0;
+}
+
 bool count_cancel(void)
 {
     if (!count_running)
@@ -737,16 +837,19 @@ static void delete_selected(void)
         forget_delete();
         return;
     }
+    count_forget();
     memset(&counting, 0, sizeof counting);
-    counting.paths = delete_paths;
+    counting.paths = delete_paths;      /* the count's own from now on */
     counting.count = delete_count;
+    delete_paths = NULL;
+    delete_count = 0;
     int id = app.kapp != NULL ? kui_task_start(app.kapp, MSG_COUNTED, count_work, &counting)
                               : -ENOSYS;
     if (id < 0) {
         files_log("can't count what Delete would remove as a task: %s", error_name(id));
         dialog_message("Files", "Files could not count what would be deleted. Nothing was "
                        "changed.");
-        forget_delete();
+        count_forget();
         return;
     }
     count_task = id;
@@ -765,7 +868,14 @@ void counted(const struct kui_msg *m)
     files_timer_stop(&count_timer);
     clear_status_if(job_line);
     int count_error = counting.error;
-    if (count_error == -EINTR || count_error == -ECANCELED || counting.cancel) {
+    /* The paths come back from the count (its task has returned). */
+    forget_delete();
+    delete_paths = counting.paths;
+    delete_count = counting.count;
+    counting.paths = NULL;
+    counting.count = 0;
+    if (count_error == -EINTR || count_error == -ECANCELED || counting.cancel ||
+        delete_paths == NULL || delete_count == 0) {
         forget_delete();
         set_status("Delete cancelled.", false);
         return;
@@ -876,7 +986,7 @@ static void trash_selected(void)
         delete_selected();              /* already there: for good */
         return;
     }
-    if (agent_refused("moving to the Trash"))
+    if (agent_refused("moving to the Trash") || count_busy())
         return;
     const char *problem = trash_problem();
     if (problem != NULL) {
@@ -976,7 +1086,7 @@ static void empty_trash(void)
 {
     if (app.trash[0] == '\0' || job_busy("Emptying the Trash"))
         return;
-    if (agent_refused("emptying the Trash"))
+    if (agent_refused("emptying the Trash") || count_busy())
         return;
     size_t n = trash_count(app.trash);
     if (n == 0) {
@@ -1172,6 +1282,11 @@ static void clipboard_after_move(char (*kept)[FILE_PATH_MAX], size_t count, uint
 }
 
 static bool pending_paste;
+/* Who asked for the pending paste, and into which folder: it runs after
+ * the message (run_pending), when app.agent says nothing about the asker
+ * and the folder shown may have changed - into another account's, say. */
+static bool pending_paste_agent;
+static char pending_paste_folder[FILE_PATH_MAX];
 static bool pending_drop;
 /* A drop on the Trash place: delete_paths go to the Trash (run_pending). */
 static bool pending_trash_drop;
@@ -1870,17 +1985,25 @@ static void drop_on_the_trash(const struct wm_drag_info *d)
         dialog_message("Move to Trash", why);
         return;
     }
-    if (job_busy("Moving to the Trash"))
+    if (job_busy("Moving to the Trash") || count_busy())
         return;
+    /* A path too long to keep refuses the whole drop (never one left out). */
+    for (size_t i = 0; i < d->count; i++) {
+        if (strnlen(d->paths[i], FILE_PATH_MAX) >= FILE_PATH_MAX) {
+            dialog_message("Move to Trash", "A path among them is too long for Files to work "
+                           "with. Nothing was moved.");
+            return;
+        }
+    }
     forget_delete();
-    delete_paths = calloc(d->count, FILE_PATH_MAX);
+    delete_paths = calloc(d->count > 0 ? d->count : 1, FILE_PATH_MAX);
     if (delete_paths == NULL) {
         set_status("Not enough memory for the drop.", true);
         return;
     }
     for (size_t i = 0; i < d->count; i++)
-        if (strlcpy(delete_paths[delete_count], d->paths[i], FILE_PATH_MAX) < FILE_PATH_MAX)
-            delete_count++;
+        strlcpy(delete_paths[i], d->paths[i], FILE_PATH_MAX);
+    delete_count = d->count;
     pending_trash_drop = true;
 }
 
@@ -1967,7 +2090,17 @@ void run_pending(void)
         run_eject();
     if (pending_paste) {
         pending_paste = false;
-        run_paste();
+        /* Checked again as the asker, in the folder it was asked for: an
+         * agent's paste never lands in a folder it wasn't asked for (nor
+         * in another account's, foreign_refused in run_paste). */
+        bool agent = app.agent;
+        app.agent = pending_paste_agent;
+        if (app.mode != MODE_FOLDER || strcmp(app.list.path, pending_paste_folder) != 0)
+            set_status("Nothing was pasted: another folder is shown now. Paste again there if "
+                       "that is meant.", true);
+        else
+            run_paste();
+        app.agent = agent;
     }
     if (pending_drop) {
         pending_drop = false;
@@ -1992,6 +2125,7 @@ void commands_quit(void)
     job_task = job_timer = count_task = count_timer = eject_task = 0;
     job_ended = count_running = eject_running = false;
     forget_delete();
+    count_forget();                     /* its task has returned (kui_app_destroy) */
     transfer_forget();
     pending_paste = pending_drop = pending_trash_drop = false;
     eject_choice = -1;
@@ -2066,6 +2200,17 @@ static char (*undo_paths(const struct undo *u))[FILE_PATH_MAX]
             dialog_message("Undo", "It can't be undone: a path got too long.");
             return NULL;
         }
+        if (!undo_id_same(&u->ids[i], paths[i])) {
+            char message[DIALOG_TEXT_MAX];
+            snprintf(message, sizeof message, "It can't be undone: \"%.200s\" in %.300s is "
+                     "not what Files %s there - it was changed, replaced or taken away "
+                     "since. Nothing was done.", u->now[i], u->now_folder,
+                     u->kind == UNDO_TRASH ? "put" : u->kind == UNDO_NEW ? "made" : "left");
+            files_log("undo refused: %s/%s changed since", u->now_folder, u->now[i]);
+            free(paths);
+            dialog_message("Undo", message);
+            return NULL;
+        }
     }
     return paths;
 }
@@ -2079,11 +2224,16 @@ static void undo_rename(const struct undo *u)
     struct file_info info;
     bool case_only = strlen(u->now[0]) == strlen(u->back[0]) &&
                      name_starts_with(u->now[0], u->back[0], strlen(u->back[0]));
+    bool taken = case_only ? name_taken_exactly(u->back_folder, u->back[0])
+                           : file_lstat(back, &info) == 0;
     int err = file_lstat(now, &info) < 0 ? -ENOENT
-              : !case_only && file_lstat(back, &info) == 0 ? -EEXIST
-              : file_rename(now, back);
+              : !undo_id_same(&u->ids[0], now) ? -ESTALE
+              : taken ? -EEXIST : file_rename(now, back);
     if (err < 0) {
-        if (err == -ENOENT)
+        if (err == -ESTALE)
+            snprintf(message, sizeof message, "The rename can't be undone: \"%.200s\" is not "
+                     "the file Files renamed - it was changed or replaced since.", u->now[0]);
+        else if (err == -ENOENT)
             snprintf(message, sizeof message, "The rename can't be undone: \"%.200s\" isn't "
                      "in %.300s any more.", u->now[0], u->now_folder);
         else if (err == -EEXIST)
@@ -2119,6 +2269,8 @@ static void undo_last(void)
     }
     if (undo_trashes() && agent_refused("undoing by moving things to the Trash"))
         return;
+    if (count_busy())
+        return;
     struct undo *u = &undos[undo_count - 1];
     if (u->kind == UNDO_RENAME) {
         undo_rename(u);
@@ -2128,8 +2280,10 @@ static void undo_last(void)
     if (job_busy("Undoing"))
         return;
     char (*paths)[FILE_PATH_MAX] = undo_paths(u);
-    if (paths == NULL)
+    if (paths == NULL) {
+        undo_pop();                     /* stale (said): the next one is offered */
         return;
+    }
     struct file_job *j = NULL;
     switch (u->kind) {
     case UNDO_MOVE: {
@@ -2238,10 +2392,11 @@ bool command_enabled(enum command c)
 /* Is a program among the selection (Open would run it)? */
 static bool selection_has_program(void)
 {
-    for (size_t i = 0; i < app.list.count && app.selected > 0; i++)
-        if (app.list.items[i].selected && app.list.items[i].kind == KIND_PROGRAM)
-            return true;
-    return false;
+    /* Open opens the focused (or first) item only: is IT a program - by
+     * its place in /bin, or by what it holds (an ELF file named
+     * notes.txt runs too, open_program_for)? This only greys the menu and
+     * marks the command for kui; open_file checks again when it runs. */
+    return app.selected > 0 && item_runs_itself(primary_item());
 }
 
 /*
@@ -2315,8 +2470,11 @@ bool command_run(enum command c)
         if (!clipboard_has(CLIPBOARD_FILES))
             set_status("The clipboard holds no files: select some and press Ctrl+C first.",
                        false);
-        else
+        else {
             pending_paste = true;
+            pending_paste_agent = app.agent;
+            strlcpy(pending_paste_folder, app.list.path, sizeof pending_paste_folder);
+        }
         break;
     case CMD_RENAME:        rename_item(); break;
     case CMD_TRASH:         trash_selected(); break;

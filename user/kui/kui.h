@@ -1393,6 +1393,10 @@ int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
  *   - the window's agent switch: on (the default), paused (refused with
  *     -EAGAIN: try again later) or off (-EACCES);
  *   - KUI_PERSON_ONLY on the element or a container around it (-EACCES);
+ *   - (1.1) only what the person could reach now (-EACCES): nothing
+ *     behind an open dialog, nothing in the window behind an open menu,
+ *     drop-down or flyout - the pop-ups on top (above the highest dialog)
+ *     only, as the pointer and the keys reach them;
  *   - then the rules every source has (disabled, no such action, ...).
  * A program, the desktop or a self-test sets the switch; agents can't.
  * kui_refusal says which rule refused the last kui_act* call, in words an

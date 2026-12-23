@@ -376,6 +376,7 @@ int  files_selftest(void);
 /* `files --selftest-links FOLDER`: copying a tree with symbolic links onto
  * a FAT volume's folder skips them (kernel test src/fs/link_test.c). */
 int  files_selftest_links(const char *fat);
+int  files_selftest_case(const char *folder);   /* on ext4: case-only renames */
 /* `files --selftest-crash LOG`: crashes on purpose (the self-test checks
  * the crash guard's line). */
 int  files_selftest_crash(const char *log);
@@ -847,6 +848,13 @@ void files_scene_close(kui_app *a);
 int  files_json(int argc, char **argv);
 /* Copy or move `paths` into `dest`, as a drop does (commands.c). */
 void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move);
+/* The message being handled came from an agent: say that `what` is the
+ * person's to do (status line and log) and return true; else false. */
+bool agent_refused(const char *what);
+/* Would opening item `index` run it (a program, or a file holding one)? */
+bool item_runs_itself(long index);
+/* Is Delete's count running (commands.c; the self-test asks)? */
+bool count_pending(void);
 /* The self-test's: use this Trash instead of the home's (NULL: the home's). */
 void files_use_trash(const char *trash);
 int  files_headless_open(const char *folder, kui_app **out);

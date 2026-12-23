@@ -1878,6 +1878,13 @@ static void test_json(void)
     if (odd)
         CHECK(strstr(out, "\"name\":\"q\\\"\\\\\\t.txt\"") != NULL,
               "a hostile name comes escaped: %s", out);
+    /* Bytes that aren't UTF-8 in a name (a disk can hold any): each one
+     * \ufffd, so the JSON stays valid. */
+    if (write_file(at("json/bad\xff\xc0\x80.txt"), "x", 1) == 0) {
+        code = command_run_capture(argv, 3, out, sizeof out);
+        CHECK(code == 0 && strstr(out, "\"name\":\"bad\\ufffd\\ufffd\\ufffd.txt\"") != NULL,
+              "a name with invalid UTF-8 comes as \\ufffd: %s", out);
+    }
     const char *missing[] = { "files", "--json", at("json/not-there") };
     code = command_run_capture(missing, 3, out, sizeof out);
     CHECK(code == 1 && strstr(out, "\"ok\":false") != NULL && strstr(out, "\"errno\":2"),
@@ -1950,6 +1957,12 @@ static void test_window_files(void)
     step(a);
     CHECK(r == -EACCES && dialog_open() && exists(at("win/a.txt")),
           "an agent can't answer Delete: %s (%s)", error_name(r), kui_refusal(ui));
+    /* Nor reach the window behind the question: a Paste queued there would
+     * run once the box closes, wherever the window is by then. */
+    r = kui_act(ui, view_command_id(CMD_PASTE), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    CHECK(r == -EACCES && strstr(kui_refusal(ui), "behind an open dialog") != NULL,
+          "an agent's Paste behind the question is refused: %s (%s)", error_name(r),
+          kui_refusal(ui));
     r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
     STEP_UNTIL(a, !job_running() && !load_pending() && index_of("a.txt") < 0);
     CHECK(r == 0 && !exists(at("win/a.txt")) && app.list.count == 2,
@@ -1962,6 +1975,53 @@ static void test_window_files(void)
     step(a);
     CHECK(r == -EACCES && !dialog_open() && exists(at("win/c.txt")),
           "an agent's Delete for good is refused: %s", error_name(r));
+
+    /* While Delete's count runs (its answer not yet handled), other Trash
+     * work waits: Move to Trash, Empty Trash, Undo and a drop on the
+     * Trash are refused, said, and the count's question still names what
+     * it counted (they used to free the paths the count was reading). */
+    click(a, view_item_id(index_of("c.txt")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    {
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN,
+                               .key = KUI_KEY_DELETE, .modifiers = KUI_MOD_SHIFT };
+        kui_app_event(a, &e);           /* no step: the count's message waits */
+    }
+    CHECK(count_pending(), "Shift+Delete started the count");
+    command_run(CMD_TRASH);
+    CHECK(exists(at("win/c.txt")) && !job_running() && strstr(app.status, "counting") != NULL,
+          "Move to Trash waits for the count: %s", app.status);
+    command_run(CMD_EMPTY_TRASH);
+    CHECK(!dialog_open(), "Empty Trash waits for the count");
+    command_run(CMD_UNDO);
+    CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo rename") == 0 &&
+          exists(at("win/c.txt")), "Undo waits for the count");
+    long trash_place = -1;
+    for (int k = 0; k < app.place_count; k++)
+        if (app.places[k].kind == PLACE_TRASH)
+            trash_place = k;
+    struct gfx_rect tr;
+    if (trash_place >= 0 && kui_rect_of(ui, view_place_id((int)trash_place), &tr)) {
+        char c_path[FILE_PATH_MAX];
+        strlcpy(c_path, at("win/c.txt"), sizeof c_path);
+        const char *dropped[1] = { c_path };
+        struct wm_drag_info d = { .id = 77, .x = tr.x + tr.w / 2, .y = tr.y + tr.h / 2,
+                                  .actions = DROP_COPY | DROP_MOVE, .action = DROP_MOVE,
+                                  .count = 1, .paths = dropped };
+        struct kui_msg m = { .what = KUI_WHAT_DROP, .last = KUI_DROP_DROP, .value = 77,
+                             .raw = &d, .raw_size = sizeof d };
+        drop_message(&m);
+        CHECK(exists(c_path) && !dialog_open() && !job_running(),
+              "a drop on the Trash waits for the count");
+    } else {
+        CHECK(false, "the Trash place is shown (%ld)", trash_place);
+    }
+    STEP_UNTIL(a, dialog_open());
+    CHECK(dialog_open() && strstr(dialog_text(), "c.txt") != NULL,
+          "the count's question still names c.txt: %s", dialog_open() ? dialog_text() : "");
+    kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !dialog_open());
+    CHECK(!dialog_open() && exists(at("win/c.txt")), "Cancel keeps c.txt");
 
     /* Undo (Ctrl+Z), newest first. The rename: an agent may undo it. */
     CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo rename") == 0,
@@ -2023,12 +2083,59 @@ static void test_window_files(void)
           kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) ==
               -EACCES && exists(at("win/sub/b.txt")),
           "an agent can't undo a copy (it moves the copy to the Trash)");
+    /* The copy is replaced by another file of the same name: the
+     * person's Ctrl+Z must not move THAT to the Trash. */
+    struct op_report gone;
+    report_init(&gone);
+    CHECK(delete_tree(at("win/sub/b.txt"), &gone, NULL) == 0 &&
+          write_file(at("win/sub/b.txt"), "someone else's", 14) == 0,
+          "replace the copy with another file");
     kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
     key_event(a, 'z', KUI_MOD_CTRL);
-    STEP_UNTIL(a, !job_running() && !exists(at("win/sub/b.txt")));
-    CHECK(!exists(at("win/sub/b.txt")) && exists(b_path),
-          "the person's Ctrl+Z moved the copy to the Trash; the original stays");
-    STEP_UNTIL(a, !load_pending());
+    STEP_UNTIL(a, dialog_open());
+    CHECK(dialog_open() && strstr(dialog_text(), "can't be undone") != NULL &&
+          exists(at("win/sub/b.txt")) && !job_running(),
+          "Undo refuses a file that isn't the copy: %s", dialog_open() ? dialog_text() : "");
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !dialog_open() && !load_pending());
+    CHECK(undo_label() == NULL || strcmp(undo_label(), "Undo copy") != 0,
+          "the stale record is dropped");
+
+    /* An agent can't run a program by opening it: not one in /bin, and
+     * not an ELF file dressed up as notes.txt (it would run as itself).
+     * The person can. (Enter and double-click are the list's ACTIVATE.) */
+    static const char elf[16] = "\x7f" "ELF" "\x02\x01\x01";
+    CHECK(write_file(at("win/notes.txt"), elf, sizeof elf) == 0, "write a disguised program");
+    key_event(a, KUI_KEY_F5, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("notes.txt") >= 0);
+    long disguised = index_of("notes.txt");
+    app.scene_log[0] = '\0';
+    r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, disguised, 0, KUI_SOURCE_AGENT,
+                       7);
+    step(a);
+    CHECK(r == 0 && app.scene_log[0] == '\0' &&
+          strstr(app.status, "Refused: running the program notes.txt") != NULL,
+          "an agent's Enter on a disguised program is refused: %s, [%s] %s", error_name(r),
+          app.scene_log, app.status);
+    CHECK(command_person_only(CMD_OPEN), "Open is the person's with notes.txt focused");
+    r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, disguised, 0, KUI_SOURCE_PERSON,
+                       0);
+    step(a);
+    CHECK(r == 0 && strstr(app.scene_log, "notes.txt") != NULL,
+          "the person's Enter runs it: %s", app.scene_log);
+    navigate("/bin", true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, "/bin") == 0 &&
+                  index_of("hello") >= 0);
+    app.scene_log[0] = '\0';
+    r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, index_of("hello"), 0,
+                       KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && app.scene_log[0] == '\0' &&
+          strstr(app.status, "Refused: running the program hello") != NULL,
+          "an agent's Enter on /bin/hello is refused: %s, [%s] %s", error_name(r),
+          app.scene_log, app.status);
+    navigate(at("win"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
 
     /* A folder changed outside (another program): seen, read again. */
     CHECK(write_file(at("win/outside.txt"), "o", 1) == 0, "write a file from outside");
@@ -2125,6 +2232,82 @@ static void test_pictures(void)
               "the picture %s", scenes[i].name);
         gfx_surface_free(&s);
     }
+}
+
+/* -------------------------------------------- case-only renames (ext4) -- */
+
+/* Does `path` hold exactly `text`? */
+static bool holds(const char *path, const char *text)
+{
+    char buffer[64];
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    long n = file_read(h, buffer, sizeof buffer - 1);
+    handle_close(h);
+    if (n < 0)
+        return false;
+    buffer[n] = '\0';
+    return strcmp(buffer, text) == 0;
+}
+
+/* `files --selftest-case FOLDER`, FOLDER on a volume that tells case apart
+ * (the kernel test's ext4): renaming a.txt to "A.txt" while another A.txt
+ * exists must be refused (a case-only rename used to skip the check, and
+ * ext4's rename replaces the target), and so must undoing X.txt back to
+ * x.txt when a new x.txt has appeared. Both files are kept, unchanged. */
+int files_selftest_case(const char *folder)
+{
+    char lower[FILE_PATH_MAX], upper[FILE_PATH_MAX], x[FILE_PATH_MAX], big_x[FILE_PATH_MAX];
+    snprintf(lower, sizeof lower, "%s/a.txt", folder);
+    snprintf(upper, sizeof upper, "%s/A.txt", folder);
+    snprintf(x, sizeof x, "%s/x.txt", folder);
+    snprintf(big_x, sizeof big_x, "%s/X.txt", folder);
+    CHECK(write_file(lower, "lower", 5) == 0 && write_file(upper, "UPPER", 5) == 0 &&
+          write_file(x, "first x", 7) == 0, "make a.txt, A.txt and x.txt in %s", folder);
+    CHECK(holds(lower, "lower") && holds(upper, "UPPER"),
+          "the volume tells a.txt and A.txt apart");
+    kui_app *a = NULL;
+    int r = files_headless_open(folder, &a);
+    CHECK(r == 0, "open the window on %s: %s", folder, error_name(r));
+    if (r == 0) {
+        kui_ui *ui = kui_app_ui(a);
+        STEP_UNTIL(a, !load_pending() && index_of("x.txt") >= 0);
+        /* F2 on a.txt, "A.txt": refused, said in the box. */
+        click(a, view_item_id(index_of("a.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, KUI_KEY_F2, 0);
+        kui_act_text(ui, dialog_field_id(), "A.txt", 5, KUI_SOURCE_PERSON, 0);
+        step(a);
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && holds(lower, "lower") && holds(upper, "UPPER"),
+              "renaming a.txt to A.txt over another A.txt is refused; both kept");
+        if (dialog_open())
+            kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        /* x.txt -> X.txt (free): done. Then a new x.txt; Undo refused. */
+        click(a, view_item_id(index_of("x.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, KUI_KEY_F2, 0);
+        kui_act_text(ui, dialog_field_id(), "X.txt", 5, KUI_SOURCE_PERSON, 0);
+        step(a);
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !load_pending() && index_of("X.txt") >= 0);
+        CHECK(!dialog_open() && holds(big_x, "first x"), "x.txt renamed to X.txt");
+        CHECK(write_file(x, "second x", 8) == 0, "a new x.txt appears");
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, 'z', KUI_MOD_CTRL);
+        CHECK(dialog_open() && holds(big_x, "first x") && holds(x, "second x"),
+              "undoing X.txt over the new x.txt is refused; both kept");
+        files_scene_close(a);
+    }
+    file_delete(lower);
+    file_delete(upper);
+    file_delete(x);
+    file_delete(big_x);
+    printf("files selftest (case): %d of %d checks failed\n", failures, checks);
+    return failures > 100 ? 100 : failures;
 }
 
 int files_selftest(void)

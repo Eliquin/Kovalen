@@ -18,6 +18,7 @@
 #include "shell/files.h"
 #include "block/block.h"
 #include "proc/cred.h"
+#include "proc/process.h"
 #include "abi/file.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -810,4 +811,31 @@ KTEST(ext4_survives_power_cuts)
     }
     kfree(base);
     kfree(buf);
+}
+
+/* Files' case-only renames on a volume that tells case apart: with a.txt
+ * and A.txt both there, renaming a.txt to "A.txt" (and undoing X.txt back
+ * to x.txt when a new x.txt has appeared) must be refused - ext4's rename
+ * would replace the other file (user/programs/files/selftest.c,
+ * files_selftest_case). */
+KTEST(files_app_case_only_rename_on_ext4_replaces_nothing)
+{
+    int err = make_disk(16 * MIB, NULL);
+    if (err == 0)
+        err = mount_it();
+    KCHECK_EQ(err, 0);
+    if (err == 0) {
+        struct process *p;
+        const char *argv[] = { "files", "--selftest-case", MOUNT };
+        int code = -1;
+        err = process_spawn("files", argv, 3, NULL, &p);
+        KCHECK_EQ(err, 0);
+        if (err == 0) {
+            process_wait(p, &code, false, WAIT_FOREVER);
+            process_release(p);
+        }
+        KCHECK_EQ(code, 0);
+        unmount_it();
+    }
+    drop_disk();
 }

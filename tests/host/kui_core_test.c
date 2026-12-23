@@ -2601,6 +2601,73 @@ static void test_agents(void)
     kui_app_destroy(app);
 }
 
+/* An agent reaches no more than the person: nothing behind an open dialog
+ * (modal), nothing in the window behind an open menu, but what is in the
+ * pop-up on top (and a submenu's parent menu, which the pointer reaches
+ * too). The person's own actions are not held back here. */
+static void behind_frame(kui_ui *ui, int open)
+{
+    kui_begin(ui, 400, 300);
+    kui_column(ui, KUI_KEY("root")) {
+        kui_button(ui, "Paste", KUI_KEY("paste"), .msg = 61);
+        kui_field(ui, "", KUI_KEY("where"), .name = "Where", .msg = 62);
+    }
+    if (open == 1) {
+        kui_dialog_open(ui, KUI_P(KUI_KEY("dlg"), .msg = 63), "Sure?");
+        kui_button(ui, "OK", KUI_KEY("ok"), .msg = 64);
+        kui_close(ui);
+    } else if (open == 2) {
+        kui_menu(ui, KUI_KEY("m"), .msg = 65) {
+            kui_menu_item(ui, "Item", KUI_KEY("i"), .msg = 66);
+            kui_menu_item(ui, "More", KUI_KEY("more"), .msg = 67,
+                          .variant = KUI_MENU_ITEM_SUBMENU, .checked = true);
+        }
+        kui_id more = kui_child_id(kui_child_id(root_id(), kui_key("m")), kui_key("more"));
+        kui_menu(ui, KUI_KEY("sub"), .anchor = more, .placement = KUI_PLACE_RIGHT, .msg = 68)
+            kui_menu_item(ui, "Sub", KUI_KEY("s"), .msg = 69);
+    }
+    CHECK(kui_end(ui) == 0, "behind frame %d", open);
+}
+
+static void test_agents_behind_layers(void)
+{
+    kui_ui *ui = new_ui();
+    struct kui_msg m;
+    kui_id paste = kui_child_id(kui_child_id(root_id(), kui_key("root")), kui_key("paste"));
+    kui_id where = kui_child_id(kui_child_id(root_id(), kui_key("root")), kui_key("where"));
+    behind_frame(ui, 0);
+    CHECK(kui_act(ui, paste, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0, "nothing open: reached");
+    while (kui_message(ui, &m)) {
+    }
+    behind_frame(ui, 1);
+    CHECK(kui_act(ui, paste, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == -EACCES &&
+          strstr(kui_refusal(ui), "behind an open dialog") != NULL,
+          "behind a dialog: %s", kui_refusal(ui));
+    CHECK(kui_act_text(ui, where, "/x", 2, KUI_SOURCE_AGENT, 3) == -EACCES &&
+          kui_act(ui, where, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 3) == -EACCES,
+          "no typing or focus behind it either");
+    CHECK(!kui_message(ui, &m), "no message from what was refused");
+    kui_id ok = kui_child_id(kui_child_id(root_id(), kui_key("dlg")), kui_key("ok"));
+    CHECK(kui_act(ui, ok, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0, "the dialog's own button");
+    CHECK(kui_act(ui, paste, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0,
+          "kui_act for the person isn't held back");
+    while (kui_message(ui, &m)) {
+    }
+    behind_frame(ui, 2);
+    kui_id item = kui_child_id(kui_child_id(root_id(), kui_key("m")), kui_key("i"));
+    kui_id sub = kui_child_id(kui_child_id(root_id(), kui_key("sub")), kui_key("s"));
+    CHECK(kui_act(ui, paste, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == -EACCES,
+          "behind a menu: %s", kui_refusal(ui));
+    CHECK(kui_act(ui, sub, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0 &&
+          kui_act(ui, item, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0,
+          "the submenu and its parent menu: %s", kui_refusal(ui));
+    while (kui_message(ui, &m)) {
+    }
+    behind_frame(ui, 0);
+    CHECK(kui_act(ui, paste, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 3) == 0, "closed: reached again");
+    kui_destroy(ui);
+}
+
 static void test_time(void)
 {
     kui_ui *ui = new_ui();
@@ -5503,6 +5570,7 @@ int main(int argc, char **argv)
     test_app_fairness();
     test_tasks();
     test_agents();
+    test_agents_behind_layers();
     test_time();
     test_multi();
     test_tooltips();

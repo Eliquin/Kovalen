@@ -495,6 +495,13 @@ runs:
   element or a container keeps agents off it and everything in it
   (`-EACCES`): a delete, a payment, a setting that widens what agents
   may do. A password box is the person's always.
+- (1.1, from the Files review, 23 December 2026) An agent reaches only
+  what the person could reach now (`-EACCES`, "the element is behind an
+  open dialog or menu"): nothing behind an open dialog, nothing in the
+  window behind an open menu, drop-down or flyout - only the pop-ups on
+  top, as the pointer and keys reach them. Before, an agent could queue
+  work behind a question (a paste) and have it run once the question
+  closed, wherever the window was by then.
 - `kui_refusal(ui)` gives the rule that refused the last `kui_act*` in
   words ("agents are paused in this window", "the element is for the
   person only", "the element is disabled", ...), so an agent can tell

@@ -507,6 +507,12 @@ void files_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
     (void)state;
     (void)user;
+    /* app.agent: this message came from an agent. Note that kui gives a
+     * task's result the source of the message that started it
+     * (kui_task_start: an agent's paste's MSG_JOB_DONE is AGENT too),
+     * so a check on app.agent in job_done, counted or ejected judges the
+     * work's asker, not the moment; work kept for later (run_pending)
+     * keeps its own asker (pending_paste_agent), never this. */
     app.agent = m->source == KUI_SOURCE_AGENT;
     if (!dialog_update(a, m) && !menu_update(m))
         handle(a, m);
