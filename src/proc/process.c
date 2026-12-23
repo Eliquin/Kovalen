@@ -1382,8 +1382,10 @@ void process_return_to_user_check(struct interrupt_frame *frame)
      * no lock and is in the middle of nothing in the kernel. */
     if (!t->stop_requested && rgroup_throttled(p->rgroup))
         rgroup_wait_for_period(p->rgroup);
-    if (t->stop_requested)
-        process_exit(EXIT_KILLED);
+    if (t->stop_requested) {
+        int code = __atomic_load_n(&p->kill_exit_code, __ATOMIC_ACQUIRE);
+        process_exit(code != 0 ? code : EXIT_KILLED);
+    }
     /* Signals (proc/signal.h): run a handler, or end the program. */
     if (t->signal_pending && frame != NULL)
         signal_deliver(frame);

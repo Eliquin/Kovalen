@@ -33,6 +33,20 @@
  * (mm/user_memory.h): a request the machine could not honour is refused
  * then, with -ENOMEM, instead of failing at the first touch.
  *
+ * PROMISED ON TOUCH (MEMORY_ON_TOUCH, K586)
+ * The one exception, asked for by the program: a private anonymous
+ * mapping whose pages are promised one by one in populate(), as they get
+ * RAM, and whose promises go back with the RAM in release_pages() (and in
+ * one sum, touch_committed_pages, when the process ends). It is for
+ * thread stacks: musl gives every thread 128 KiB and Rust's std 2 MiB,
+ * of which a thread touches a few pages, and promising all of it held
+ * Rust programs to about 80 threads on a 256 MiB machine. The limits
+ * hold page by page (the program's and its resource group's, in
+ * user_memory_commit); a page that cannot be promised fails its fault
+ * with -EDQUOT, and mm/fault.c ends only the program that touched it.
+ * Everything happens under memory_lock, so two threads touching one page
+ * at once promise it once: the second finds it present (resolve).
+ *
  * SPLITTING
  * SYS_MEMORY works on any page range, so a region may have to be cut in
  * two (or three) first: unmapping the middle of a mapping leaves two
@@ -242,6 +256,12 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
         vmm_unmap_range(r->space, va, pages, free_frame, &count);
         process_memory_account(p, -(int64_t)count, -(int64_t)count);
         user_memory_backed(-(int64_t)count);
+        if (r->on_touch && count > 0) {
+            /* Exactly the pages that had RAM were promised. */
+            KASSERT(p->touch_committed_pages >= count);
+            p->touch_committed_pages -= count;
+            user_memory_uncommit(p->rgroup, &p->committed_pages, count);
+        }
         return;
     }
 }
@@ -264,14 +284,22 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
         }
         return err;
     }
+    /* Promised on touch: this page's promise first, as a mapping's would
+     * be (the program's limit, its group's, the machine's). */
+    if (r->on_touch &&
+        user_memory_commit(p->rgroup, &p->committed_pages, process_memory_limit_pages(), 1) < 0)
+        return -EDQUOT;
     phys_addr_t frame = user_page_alloc();
-    if (frame == PHYS_NULL)
-        return -ENOMEM;
-    int err = vmm_map_page(r->space, va, frame, flags);
+    int err = frame != PHYS_NULL ? vmm_map_page(r->space, va, frame, flags) : -ENOMEM;
     if (err < 0) {
-        pmm_free_page(frame);
+        if (frame != PHYS_NULL)
+            pmm_free_page(frame);
+        if (r->on_touch)
+            user_memory_uncommit(p->rgroup, &p->committed_pages, 1);
         return err;
     }
+    if (r->on_touch)
+        p->touch_committed_pages++;
     process_memory_account(p, 1, 1);
     user_memory_backed(1);
     user_memory_count_fault();
@@ -323,6 +351,7 @@ struct region_spec {
     enum region_kind   kind;
     bool               shared;
     bool               charged;
+    bool               on_touch;   /* MEMORY_ON_TOUCH (not charged)  */
     uint64_t           offset;
     struct shm        *shm;        /* a reference is taken */
     struct page_cache *cache;      /* the caller's reference moves here */
@@ -356,6 +385,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
 {
     KASSERT(mutex_is_held_by_me(&p->memory_lock));
     KASSERT(p->space != NULL);
+    KASSERT(!spec->on_touch || (spec->kind == REGION_ANONYMOUS && !spec->charged));
     uintptr_t start = spec->start;
     size_t pages = spec->pages;
     if (pages == 0 || !IS_ALIGNED(start, PAGE_SIZE) ||
@@ -384,6 +414,7 @@ static int add_region(struct process *p, const struct region_spec *spec, uint64_
     region->kind = spec->kind;
     region->shared = spec->shared;
     region->charged = spec->charged;
+    region->on_touch = spec->on_touch;
     region->mapping_id = mapping_id != 0 ? mapping_id : ++p->next_mapping_id;
     region->mapping_start = start;
     region->mapping_end = start + pages * PAGE_SIZE;
@@ -454,7 +485,8 @@ static bool mergeable(const struct vm_region *a, const struct vm_region *b)
 {
     return region_end(a) == b->start && a->kind == b->kind && a->prot == b->prot &&
            a->max_prot == b->max_prot && a->shared == b->shared &&
-           a->charged == b->charged && a->mapping_id == b->mapping_id &&
+           a->charged == b->charged && a->on_touch == b->on_touch &&
+           a->mapping_id == b->mapping_id &&
            a->shm == b->shm && a->cache == b->cache && a->offset + a->pages == b->offset &&
            a->image == b->image && changeable(a);
 }
@@ -800,7 +832,10 @@ int process_map(struct process *p, const struct memory_map_request *request,
     } else if (file == NULL) {
         spec.kind = REGION_ANONYMOUS;
         spec.max_prot = MEMORY_READ | MEMORY_WRITE;
-        spec.charged = true;
+        /* Promised now, or page by page as touched (K586; the system
+         * call allows MEMORY_ON_TOUCH only here). */
+        spec.on_touch = (request->flags & MEMORY_ON_TOUCH) != 0;
+        spec.charged = !spec.on_touch;
     } else {
         if (file->type != FILE_TYPE_FILE)
             return -EINVAL;
@@ -1145,6 +1180,13 @@ void process_free_all_memory(struct process *p)
         p->reserved_pages -= r->pages;
         p->region_count--;
         kfree(r);
+    }
+    /* The pages of MEMORY_ON_TOUCH mappings that had RAM were promised
+     * one by one: their promises go back with it (vmm_space_destroy
+     * frees the frames). */
+    if (p->touch_committed_pages > 0) {
+        user_memory_uncommit(p->rgroup, &p->committed_pages, p->touch_committed_pages);
+        p->touch_committed_pages = 0;
     }
     user_memory_backed(-(int64_t)__atomic_load_n(&p->private_pages, __ATOMIC_RELAXED));
     __atomic_store_n(&p->private_pages, 0, __ATOMIC_RELAXED);

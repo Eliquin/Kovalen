@@ -17,9 +17,17 @@
 #define L_MAP_32BIT   0x40
 #define L_MAP_HUGETLB 0x40000
 #define L_MAP_FIXED_NOREPLACE 0x100000
+#define L_MAP_NORESERVE 0x4000
+#define L_MAP_STACK   0x20000
 /* Accepted and needing nothing on Kovalen (memory is given on demand,
  * never locked, stacks are ordinary mappings): GROWSDOWN, DENYWRITE,
- * EXECUTABLE, LOCKED, NORESERVE, POPULATE, NONBLOCK, STACK, SYNC. */
+ * EXECUTABLE, LOCKED, NORESERVE, POPULATE, NONBLOCK, STACK, SYNC.
+ * NORESERVE and STACK on private anonymous memory do mean something:
+ * MEMORY_ON_TOUCH (K586) - its pages are promised as they are touched,
+ * not all at the mmap, which is what Linux's overcommit gives every
+ * mapping. A touch whose page cannot be promised then ends the program
+ * (abi/memory.h). musl's thread stacks ask for it (pthread_create, the
+ * patch in user/musl/patches/). */
 #define L_MAP_IGNORED (0x100 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | \
                        0x20000 | 0x80000)
 #define PAGE 4096L
@@ -72,6 +80,10 @@ hidden long __kv_mmap(long address, long length, long prot, long flags, long fd,
 		r.flags |= MEMORY_FIXED;
 	if (flags & L_MAP_ANON) {
 		r.flags |= MEMORY_ANONYMOUS;
+		/* Promised on touch: always a mapping of its own (the arena's
+		 * pages are promised when it takes them). */
+		if ((r.flags & MEMORY_PRIVATE) && (flags & (L_MAP_NORESERVE | L_MAP_STACK)))
+			r.flags |= MEMORY_ON_TOUCH;
 		/* Small private read/write memory comes from the arena
 		 * (arena.c); when it is full, a mapping of its own. */
 		if (r.flags == (MEMORY_PRIVATE | MEMORY_ANONYMOUS) && address == 0 &&

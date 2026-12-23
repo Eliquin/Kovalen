@@ -197,6 +197,10 @@ struct vm_region {
                                        REGION_IMAGE                        */
     bool               charged;     /* its pages are committed
                                        (mm/user_memory.h)                  */
+    bool               on_touch;    /* REGION_ANONYMOUS, MEMORY_ON_TOUCH:
+                                       not charged; each page is committed
+                                       when it gets RAM and uncommitted
+                                       when it gives it back (K586)        */
     uint64_t           mapping_id;  /* the same for every piece of one
                                        mapping (SYS_MEMORY_UNMAP removes
                                        all of them)                        */
@@ -261,6 +265,10 @@ struct process {
     uint64_t           energy_round_ns;     /* the round's share, between passes */
     /* The exit group (above): set by the first thread in process_exit. */
     bool               exiting;
+    /* The exit code a kill by the kernel itself ends it with, set before
+     * the kill (0: EXIT_KILLED): EXIT_OUT_OF_MEMORY when a page touched
+     * for a system call could not be had (mm/fault.c). Atomic. */
+    int                kill_exit_code;
     /* A thread left: THREAD_JOIN and the exiter wait here. */
     struct wait_queue  threads_changed;
     /* SYS_SCHED: the priority all its threads run at (SCHED_PRIORITY_*),
@@ -286,6 +294,9 @@ struct process {
     size_t             private_pages;
     size_t             mapped_pages;
     size_t             committed_pages; /* promised (mm/user_memory.h)    */
+    size_t             touch_committed_pages; /* of those, the pages of
+                                           MEMORY_ON_TOUCH mappings that
+                                           have RAM (memory_lock)         */
     size_t             reserved_pages;  /* in all regions: the address
                                            space it set aside             */
     size_t             region_count;

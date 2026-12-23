@@ -188,56 +188,49 @@ fn threads(c: &mut Checks) {
     c.check(joined, "640 threads in 40 rounds all join");
     c.check(counter.load(Ordering::SeqCst) == 40 * 16 * 2000, "the counter saw every increment");
 
-    // 128 threads alive at the same time, each held until all are there.
-    // Their stacks are 256 KiB: Kovalen promises a mapping's memory when it
-    // is made (no overcommit), and 128 of std's default 2 MiB stacks are
-    // more than the test machine's 256 MiB (K586).
-    let alive = 128;
-    let arrived = Arc::new(AtomicUsize::new(0));
-    let go = Arc::new(AtomicBool::new(false));
-    let mut hs = Vec::new();
-    for i in 0..alive {
-        let (arrived, go) = (Arc::clone(&arrived), Arc::clone(&go));
-        match thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-            arrived.fetch_add(1, Ordering::SeqCst);
-            // Held until main says go (or 30 s, so a failure never hangs).
-            wait_until(Duration::from_secs(30), || go.load(Ordering::SeqCst));
-            i
-        }) {
-            Ok(h) => hs.push(h),
-            Err(e) => {
-                c.check(false, &format!("thread {} of {} alive at once: {}", i, alive, e));
-                break;
+    // 250 threads of std's default 2 MiB stack alive at the same time,
+    // each held until all are there (Kovalen's cap is 256 threads per
+    // program, PROCESS_MAX_THREADS), each using 64 KiB of its stack; then
+    // the same again, eight rounds: 2,000 threads. musl's stacks are
+    // promised page by page as they are touched (MEMORY_ON_TOUCH, K586):
+    // promised whole, 81 of them filled the 256 MiB test machine.
+    let alive = 250;
+    let mut all_rounds = true;
+    for round in 0..8 {
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let mut hs = Vec::new();
+        for i in 0..alive {
+            let (arrived, go) = (Arc::clone(&arrived), Arc::clone(&go));
+            match thread::Builder::new().spawn(move || {
+                let used = recurse(60);
+                arrived.fetch_add(1, Ordering::SeqCst);
+                // Held until main says go (or 60 s, so a failure never hangs).
+                wait_until(Duration::from_secs(60), || go.load(Ordering::SeqCst));
+                black_box(used);
+                i
+            }) {
+                Ok(h) => hs.push(h),
+                Err(e) => {
+                    c.check(false, &format!("round {}: thread {} of {} alive at once: {}", round, i, alive, e));
+                    break;
+                }
             }
         }
-    }
-    let all_there = wait_until(Duration::from_secs(30), || arrived.load(Ordering::SeqCst) == hs.len());
-    c.check(all_there && hs.len() == alive, "128 threads alive at once");
-    go.store(true, Ordering::SeqCst);
-    let mut ids_ok = true;
-    for (i, h) in hs.into_iter().enumerate() {
-        ids_ok &= matches!(h.join(), Ok(v) if v == i);
-    }
-    c.check(ids_ok, "128 threads at once each return their own value");
-
-    // How many threads of std's default stack (2 MiB) fit: reported, not
-    // checked - it depends on the machine's memory (K586).
-    let mut held = Vec::new();
-    let release = Arc::new(AtomicBool::new(false));
-    for _ in 0..200 {
-        let release = Arc::clone(&release);
-        match thread::Builder::new().spawn(move || {
-            wait_until(Duration::from_secs(30), || release.load(Ordering::SeqCst));
-        }) {
-            Ok(h) => held.push(h),
-            Err(_) => break,
+        let all_there = wait_until(Duration::from_secs(60), || arrived.load(Ordering::SeqCst) == hs.len());
+        let started = hs.len();
+        go.store(true, Ordering::SeqCst);
+        let mut ids_ok = true;
+        for (i, h) in hs.into_iter().enumerate() {
+            ids_ok &= matches!(h.join(), Ok(v) if v == i);
+        }
+        if !(all_there && started == alive && ids_ok) {
+            println!("rusttests threads: round {}: {} of {} started, all there {}, values {}", round, started, alive, all_there, ids_ok);
+            all_rounds = false;
+            break;
         }
     }
-    println!("rusttests threads: {} threads of the default 2 MiB stack at once (at most 200 tried)", held.len());
-    release.store(true, Ordering::SeqCst);
-    for h in held {
-        c.check(h.join().is_ok(), "a default-stack thread joins");
-    }
+    c.check(all_rounds, "250 default-stack threads alive at once, 8 rounds (2,000 threads), each returns its own value");
 
     // Thread ids are unique, names are kept.
     let ids: Vec<_> = (0..16)
@@ -264,8 +257,9 @@ fn threads(c: &mut Checks) {
     if let Some(h) = c.ok(big, "spawn with a 16 MiB stack") {
         c.check(h.join().is_ok(), "8 MiB of recursion on a 16 MiB stack");
     }
-    // The default (2 MiB, Rust's own) holds 1 MiB of recursion.
-    c.check(thread::spawn(|| recurse(1000)).join().is_ok(), "1 MiB of recursion on the default stack");
+    // The default (2 MiB, Rust's own) holds 1.5 MiB of recursion: deep
+    // into a stack promised page by page as it is touched (K586).
+    c.check(thread::spawn(|| recurse(1500)).join().is_ok(), "1.5 MiB of recursion on the default stack");
 
     // Threads spawning threads.
     let nested = thread::spawn(|| {

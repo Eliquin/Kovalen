@@ -23,6 +23,8 @@
 #include "fs/vfs.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
+#include "mm/user_memory.h"
+#include "sched/thread.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -170,10 +172,20 @@ KTEST(a_rust_program_runs_on_kovalens_musl)
     kfree(r.text);
 }
 
+/* With 2,000 default-stack threads (250 at once) in it: every page its
+ * stacks were promised on touch (K586) comes back when it ends. */
 KTEST(rust_threads_spawn_and_join_under_stress)
 {
+    struct user_memory_stats s0, s1;
+    user_memory_get_stats(&s0);
     const char *argv[] = { "rusttests", "threads" };
-    run_part(ktest_ctx, argv, 2, 120);
+    run_part(ktest_ctx, argv, 2, 240);
+    uint64_t deadline = timer_deadline_ms(5000);
+    do {
+        thread_sleep_ms(10);
+        user_memory_get_stats(&s1);
+    } while (s1.committed != s0.committed && timer_ticks() < deadline);
+    KCHECK_EQ(s1.committed, s0.committed);
 }
 
 KTEST(rust_mutexes_condvars_rwlocks_and_channels_work)

@@ -189,7 +189,7 @@ check and ends with `rusttests PART: PASS (N checks)`):
 | Part of std | What is checked | KTEST |
 |---|---|---|
 | start, console, exit | `rusthello`: std's start-up (poll on fds 0-2, SIGPIPE ignored, the stack-overflow handler's signal stack), output to the console and to a file, arguments | `a_rust_program_runs_on_kovalens_musl` |
-| `std::thread` | 64 threads at once; 40 rounds of 16 under stress; 128 alive at the same time (256 KiB stacks; how many of the default 2 MiB stack fit is printed, K586); unique ids; names; stack sizes 128 KiB and 16 MiB (8 MiB of recursion); threads spawning threads; `thread::scope`; `park`/`unpark`, `park_timeout`; `available_parallelism` (`sched_getaffinity`) | `rust_threads_spawn_and_join_under_stress` |
+| `std::thread` | 64 threads at once; 40 rounds of 16 under stress; 250 of the default 2 MiB stack alive at once, 8 rounds (2,000 threads; stacks promised on touch, K586; every promise back when the program ends); unique ids; names; stack sizes 128 KiB and 16 MiB (8 MiB of recursion), 1.5 MiB of recursion on the default stack; threads spawning threads; `thread::scope`; `park`/`unpark`, `park_timeout`; `available_parallelism` (`sched_getaffinity`) | `rust_threads_spawn_and_join_under_stress` |
 | `std::sync` (futexes) | `Mutex` from 16 threads, `try_lock`; `Condvar` bounded queue (4 producers, 4 consumers), `wait_timeout_while`; `RwLock` really shared by 4 readers, invariant kept against 2 writers; `Barrier`; `mpsc` channels (8 senders), rendezvous `sync_channel(0)`, `recv_timeout`, disconnection; `OnceLock`, `LazyLock` initialised once | `rust_mutexes_condvars_rwlocks_and_channels_work` |
 | `thread_local!` | own values per thread, a 64 KiB one, 64- and 4096-byte alignment, destructors at thread exit (std's own list on musl's pthread keys: musl has no `__cxa_thread_atexit_impl`) | `rust_thread_locals_are_per_thread_and_dropped_at_exit` |
 | `std::fs` | `create_dir_all`, write, read, append, `sync_all`, seek (start, end, current), `set_len` both ways, 3 MiB in uneven pieces, metadata (file, folder, `symlink_metadata`, `modified`), `fs::copy` (std tries `copy_file_range`, gets `ENOSYS`, falls back), rename (plain, into a folder, over a file), `read_dir` with file types, `canonicalize`, error kinds (`NotFound`, `AlreadyExists`, a folder not empty, reading a folder), `remove_file`, `remove_dir`, `remove_dir_all` | `rust_files_and_folders_work` |
@@ -250,13 +250,36 @@ code). Measure on the Legion before changing anything.
 
 A first run measured 1,376 us, 31 ns and 236 ns: one run is noisy under
 emulation, so compare with `tools/bench_compare.py` over several boots
-(`BENCH_BOOTS`). The thread cost is probably mostly the 2 MiB stack being
-committed and its guard page made (no overcommit, K586); not
-broken down.
+(`BENCH_BOOTS`). Those numbers are from before K586 (stacks promised
+whole); section 5.1 has the run after it.
 
-**Threads at once:** 81 threads of the default 2 MiB stack fit on the
-256 MiB test machine (`rusttests threads` prints the number); with a 256
-KiB `stack_size`, 128 and more run at once.
+**Threads at once:** with each stack promised whole, 81 threads of the
+default 2 MiB stack fit on the 256 MiB test machine. Since K586 (musl's
+thread stacks promised page by page as they are touched,
+`MEMORY_ON_TOUCH`), 250 run at once - the per-program cap of 256 threads
+(`PROCESS_MAX_THREADS`) is the limit now, not memory - and
+`rusttests threads` runs 2,000 in rounds of 250.
+
+### 5.1 After K586
+
+Measured in QEMU (23 December 2026, wip/rust-step1), not on the Legion:
+
+- `rusttests threads` (2,000 default-stack threads, 250 alive at once,
+  each recursing a little; plus the rest of the threads part) passes on
+  1 CPU (about 48 s) and on 4 CPUs (about 9 s), twice each; afterwards
+  the machine's promised pages are back to what they were before.
+- Thread spawn and join (`proc.rust_threads/thread_spawn_join`, 100
+  threads): about 1.03 ms before K586 and 1.05-1.07 ms after, 3 boots
+  each alternated (`tools/bench_ab.sh`'s loop): the same within the
+  noise. A touched stack page now costs a promise check in the fault;
+  a thread's stack touches few pages.
+- The mm and proc benchmarks (`KBENCH=mm,proc`), 3 boots each: 6 better,
+  2 worse, 43 the same within the noise. Neither change is in code K586
+  touched: `proc.syscall/stat` +7.9% (file system), and
+  `proc.rust_start/spawn_wait_muslhello`, whose before-side runs failed
+  (the before image's suite refused: "runs did not exit 0"), so that
+  row compares nothing. Three boots is fewer than the five a verdict
+  needs; read these as "no visible cost", not as a measurement of gain.
 
 ## 6. Licences
 
@@ -299,13 +322,27 @@ there.
   `process_group` with other options...) fail with the error `fork` gives
   on Kovalen (`ENOSYS`, docs/MUSL.md K240: no fork, by the owner's
   decision).
-- **Threads of the default stack (K586, the owner decides).** std gives
-  a thread 2 MiB of stack, and Kovalen commits memory when it is mapped
-  (no overcommit, docs/MUSL.md): on the test machine's 256 MiB about 80
-  such threads fit at once, then `spawn` fails with `WouldBlock`
-  (`EAGAIN`) - cleanly, but far below Linux, where untouched stack costs
-  nothing. `Builder::stack_size` (or `RUST_MIN_STACK`) is the answer
-  today; the choices are in PLAN.md K586.
+- **Thread stacks are promised as they are touched (K586, done; the
+  owner's choice).** std gives a thread 2 MiB of stack; musl maps it with
+  `MAP_STACK`, which Kovalen's musl turns into `MEMORY_ON_TOUCH`
+  (abi/memory.h): each page is promised at its first touch, so a thread
+  costs the stack it uses. The price is the one Linux's overcommit has:
+  a thread that runs deep into its stack when the machine (or the
+  program's resource group) has nothing left to promise ends the program
+  (`EXIT_OUT_OF_MEMORY`, a line in the log naming it) instead of getting
+  an error at `spawn`. No other program is ended for it, and the guard
+  page still catches an overflow (the stack-overflow message). The
+  thread's TLS and descriptor at the top of the stack are promised at
+  `spawn`, so a thread that can't have them still fails there with
+  `WouldBlock`. At most 256 threads per program (`PROCESS_MAX_THREADS`).
+- **`getrandom(GRND_INSECURE)` waits (K584).** std's `HashMap` asks with
+  it and panics on `EAGAIN`, so on Kovalen it waits for the generator
+  like a plain call and never returns unseeded bytes. Where the generator
+  seeds slowly (no trusted CPU source and little timing jitter, so it
+  waits for input events), a Rust service started at boot waits at its
+  first `HashMap` until the generator is ready - possibly until a person
+  types. `GRND_RANDOM | GRND_INSECURE` is refused (`EINVAL`), as on
+  Linux.
 - **`std::env::current_exe`** reads `/proc/self/exe`: it fails (`NotFound`)
   on Kovalen (K587, with thread names and backtraces below). Programs that
   need their own path use `args[0]`.

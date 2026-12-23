@@ -34,6 +34,16 @@
  * ring 3 that happens at once, here. In a system call the copy fails
  * (-EFAULT) and the program is marked to end on its way back to user
  * mode, with no lock held.
+ *
+ * A PROMISE REFUSED AT TOUCH (MEMORY_ON_TOUCH, K586)
+ * A page of a mapping promised on touch is promised at its first touch
+ * (proc/process_memory.c). If the promise is refused (-EDQUOT: the
+ * program's limit, its resource group's, or the machine has promised
+ * all it has), the program asked for exactly that risk when it mapped:
+ * it alone is ended, at once from ring 3 or on its way back from a
+ * system call, with EXIT_OUT_OF_MEMORY and a line naming the cause. No
+ * other program is ended for it - that would let one program's lazy
+ * stacks break the promises every other program was given.
  */
 #include "mm/fault.h"
 #include "mm/user_memory.h"
@@ -103,13 +113,21 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
         if (victim != NULL)
             process_put(victim);
     }
-    if (err == -ENOMEM) {
+    if (err == -ENOMEM || err == -EDQUOT) {
         user_memory_count_out_of_memory();
-        kprintf("\n[process %ld '%s' is out of memory: no RAM left for its page at %p; "
-                "ending it]\n", p->pid, p->name, (void *)address);
+        if (err == -EDQUOT)
+            kprintf("\n[process %ld '%s' is out of memory: its page at %p (mapped to be "
+                    "promised on touch) could not be promised - its limit, its group's, or "
+                    "the machine's; ending it]\n", p->pid, p->name, (void *)address);
+        else
+            kprintf("\n[process %ld '%s' is out of memory: no RAM left for its page at %p; "
+                    "ending it]\n", p->pid, p->name, (void *)address);
+        err = -ENOMEM;
         if (from_user)
             process_exit(EXIT_OUT_OF_MEMORY);
-        process_kill(p);                /* ends on the way back to ring 3 */
+        /* Ends on the way back to ring 3, with the same exit code. */
+        __atomic_store_n(&p->kill_exit_code, EXIT_OUT_OF_MEMORY, __ATOMIC_RELEASE);
+        process_kill(p);
     } else if (err == -EACCES) {
         /* Mapped, but not for this kind of access. The page may never
          * have been present: say "protection" for the crash report. */

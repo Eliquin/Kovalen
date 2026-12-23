@@ -853,7 +853,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `lseek` | **1 (done)** | `FILE_SEEK`; ESPIPE for console, pipes, sockets |
 | `madvise` | **1 (done)** | `MEMORY_ADVISE` (MADV_FREE as MADV_DONTNEED) |
 | `membarrier` | **1 (done)** | ENOSYS: musl falls back to its signal-based barrier |
-| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV. Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
+| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV; MAP_NORESERVE / MAP_STACK on private anonymous memory → `MEMORY_ON_TOUCH` (K586, section 5.6). Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
 | `mprotect` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |

@@ -23,6 +23,14 @@
  * Shared memory and the page cache are not promised to anyone: they take
  * their RAM at once (shared memory) or can give it back (clean cache).
  *
+ * PROMISED ON TOUCH (MEMORY_ON_TOUCH, abi/memory.h, K586)
+ * A program may ask for the other bargain on private anonymous memory -
+ * musl does for thread stacks, of which a thread touches a few pages of
+ * Rust's 2 MiB: the mapping promises nothing, and each page is promised
+ * (by the same user_memory_commit, with the same limits) when the fault
+ * handler gives it RAM, and taken back when the RAM goes. A page whose
+ * promise is refused ends that program alone (mm/fault.c), never another.
+ *
  * The kernel can still use RAM meanwhile (its heap, the block cache), so
  * a first touch may find none left even so. Then only that program is
  * ended (exit code EXIT_OUT_OF_MEMORY, a line in the log): the machine

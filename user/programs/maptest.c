@@ -17,6 +17,14 @@
  *                             EXIT_OUT_OF_MEMORY)
  *   maptest hold MIB          maps MIB MiB, touches every page, then sleeps
  *                             (the big program out-of-memory should end)
+ *   maptest on-touch MIB      maps MIB MiB promised on touch
+ *                             (MEMORY_ON_TOUCH, K586) and writes every page;
+ *                             exit 0 if all were promised (the kernel test
+ *                             runs it in a resource group too small: it
+ *                             must be ended with EXIT_OUT_OF_MEMORY)
+ *   maptest on-touch-read MIB the same, but the pages are first touched by
+ *                             the kernel: file reads into them (the copy
+ *                             fails, the program ends on its way back)
  *   maptest futex-wait FILE   maps FILE shared, sleeps on a futex in it
  *   maptest futex-wake FILE   wakes that futex from another program
  *   maptest futex-timeout FILE  sleeps on it with a 100 ms timeout
@@ -459,6 +467,49 @@ static int hold(const char *mib_text)
         sleep_ms(1000);                         /* until it is ended */
 }
 
+/* MIB MiB promised on touch, written by the program itself or (`by_read`)
+ * by the kernel, reading a 64 KiB file into it piece by piece. */
+static int on_touch(const char *mib_text, bool by_read)
+{
+    size_t length = (size_t)number(mib_text) << 20;
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, length, MEMORY_READ | MEMORY_WRITE,
+                                        MEMORY_PRIVATE | MEMORY_ANONYMOUS | MEMORY_ON_TOUCH,
+                                        -1, 0, &err);
+    if (p == NULL) {
+        printf("maptest: on-touch map of %lu bytes: %s\n", (unsigned long)length,
+               error_name(err));
+        return 2;
+    }
+    if (!by_read) {
+        for (size_t at = 0; at < length; at += PAGE)
+            p[at] = 1;                          /* ends us if a promise is refused */
+        return 0;
+    }
+    static uint8_t piece[64 * 1024];
+    const char *path = "/tmp/maptest-on-touch";
+    int h = file_open(path, FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h < 0)
+        return 3;
+    memset(piece, 0x5a, sizeof piece);
+    if (file_write(h, piece, sizeof piece) != (long)sizeof piece)
+        return 4;
+    for (size_t at = 0; at + sizeof piece <= length; at += sizeof piece) {
+        if (file_seek(h, 0, SEEK_SET) != 0)
+            return 5;
+        long got = file_read(h, (void *)(p + at), sizeof piece);
+        if (got != (long)sizeof piece) {
+            /* Refused at a page: we are ended on the way back, before
+             * this line could run. */
+            printf("maptest: on-touch-read: read returned %ld and the program went on\n", got);
+            return 6;
+        }
+    }
+    handle_close(h);
+    file_delete(path);
+    return 0;
+}
+
 /* Map FILE (one page, made if needed) shared read/write. */
 static volatile uint32_t *map_futex_file(const char *path)
 {
@@ -708,6 +759,10 @@ int main(int argc, char **argv)
         return out_of_memory(argv[2], argv[3]);
     if (strcmp(mode, "hold") == 0 && argc > 2)
         return hold(argv[2]);
+    if (strcmp(mode, "on-touch") == 0 && argc > 2)
+        return on_touch(argv[2], false);
+    if (strcmp(mode, "on-touch-read") == 0 && argc > 2)
+        return on_touch(argv[2], true);
     if (strcmp(mode, "futex-shm") == 0)
         return futex_shm_parent();
     if (strcmp(mode, "futex-shm-child") == 0 && argc > 2)
