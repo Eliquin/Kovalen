@@ -117,6 +117,21 @@ password (`LOGIN_PASSWORD`). `su`, `sudo`, `passwd` and `users` say so
 before they ask for anything. Locking and ending the session (`lock`,
 `logout`) are the person's too.
 
+**The panel is the person's (shell stage 4, 23 December 2026)**: an
+agent may read how the Pantheon panel is set up - `panel --json`
+(`user/commands/panel.c`, version 1: position, size, lock, auto-hide,
+the gap to its menus, and each item's place, shown or hidden, with a
+`"changed_by":"person"` key saying who may change it), or Settings >
+Personalisation > Panel's meaning tree - where its grants let it read
+the person's settings folder; a refusal is said with the kernel's
+reason, never passed off as the defaults. It may not change it: every
+control on that Settings page is `KUI_PERSON_ONLY` (refused with
+-EACCES, checked by the Settings self-test), the panel's own right-click
+menu and its resizing edge take only the person's pointer, and `panel`
+takes no arguments. The settings live in the person's `desktop.conf`: a
+`write` grant on their settings folder would reach them, so don't give
+one to an agent that has no business there.
+
 ### 2.1 Folders
 
 A folder grant names a folder **where it really is**: when it is given,
