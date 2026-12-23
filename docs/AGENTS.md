@@ -146,8 +146,10 @@ tree, never typed by an agent, wiped by kui), and the program wipes its
 copy as soon as the kernel has it; the recovery key is drawn by a
 painter, so it is on the screen and in no meaning tree. Behind the window the
 kernel's `DISK_KEEP_CHOOSE`, `_START` and `_STATUS` are root's, and the
-agent gate refuses them first. The window's self-test checks each of
-these.
+agent gate refuses them first; behind the gate, keepfiles_choose, _start,
+_status and _setup_partition refuse an agent's cred themselves (-EACCES,
+the KTESTs check it), so a later change to the gate opens nothing here.
+The window's self-test checks each of these.
 
 ### 2.1 Folders
 

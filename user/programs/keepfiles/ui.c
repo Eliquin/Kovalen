@@ -114,10 +114,62 @@ static bool slider_fits(void)
 
 /* ------------------------------------------------------------ screens -- */
 
+/* The kernel's strings end in a NUL whatever it handed over: a printed
+ * field never runs into the next one (the kernel is trusted, but a
+ * window that prints its words needs no trust to be safe). */
+#define KF_END(field) ((field)[sizeof(field) - 1] = '\0')
+
+void kf_end_info(struct disk_keep_info *info)
+{
+    KF_END(info->disk);
+    KF_END(info->device);
+    KF_END(info->existing_what);
+    KF_END(info->why);
+}
+
+void kf_end_status(struct disk_keep_status *st)
+{
+    KF_END(st->device);
+    KF_END(st->phase);
+    KF_END(st->message);
+    KF_END(st->recovery_key);
+}
+
+/* Following the setup: the program's own timer, running exactly while
+ * the working screen shows. Whatever leads there (Start, a setup found
+ * running at the window's start, Try again or "Ask at login again" when
+ * another program started one) starts it, and leaving stops it. If the
+ * timer can't start, the window says so and lets itself be closed: it
+ * never stays on a screen nothing moves on. */
+static void start_polling(void)
+{
+    if (kf.kui == NULL || kf.poll_timer > 0)
+        return;
+    int id = kui_timer_start(kf.kui, KF_MSG_POLL, KF_POLL_MS, true);
+    kf.poll_timer = id > 0 ? id : 0;
+    kf.poll_failed = id <= 0;
+    if (kf.poll_failed)
+        snprintf(kf.error, sizeof kf.error, "The setup runs, but this window can't follow it "
+                 "(%s). Settings > Storage shows it; this window can be closed.",
+                 error_name(id < 0 ? id : -EIO));
+}
+
+static void stop_polling(void)
+{
+    if (kf.poll_timer > 0 && kf.kui != NULL)
+        (void)kui_timer_stop(kf.kui, kf.poll_timer);
+    kf.poll_timer = 0;
+    kf.poll_failed = false;
+}
+
 void kf_go(enum kf_screen screen)
 {
     kf.screen = screen;
     kf.notice[0] = '\0';
+    if (screen == KF_WORKING)
+        start_polling();
+    else
+        stop_polling();
     if (kf.kui == NULL)
         return;
     const char *focus = NULL;
@@ -338,6 +390,10 @@ static void view_key(kui_ui *ui)
 static void view_done(kui_ui *ui)
 {
     paragraph(ui, kf.status.message, KUI_C_TEXT);
+    if (kf.key_elsewhere)
+        paragraph(ui, "The recovery key was shown by another program (it is handed out only "
+                  "once). If nobody wrote it down, 'homes recovery-key' as root makes a new "
+                  "one.", KUI_C_WARNING);
     paragraph(ui, "From now on, each start asks for a password at the login, which opens the "
               "encrypted space: root's, or that of anyone who has logged in since. Without "
               "it, nobody can read the stick.", KUI_C_TEXT_2);
@@ -417,6 +473,8 @@ void kf_view(kui_ui *ui, const void *state, void *user)
                        kf.password[0] != '\0');
                 break;
             case KF_WORKING:
+                if (kf.poll_timer == 0)     /* it can't follow the setup */
+                    button(ui, "close", "Close", KF_MSG_FINISHED, KUI_BUTTON_NORMAL, true);
                 break;
             case KF_KEY:
                 button(ui, "wrote", "I wrote it down", KF_MSG_WROTE, KUI_BUTTON_PRIMARY, true);
@@ -453,13 +511,6 @@ static void wipe_key(void)
     kf.key_version++;
 }
 
-static void stop_polling(void)
-{
-    if (kf.poll_timer > 0 && kf.kui != NULL)
-        (void)kui_timer_stop(kf.kui, kf.poll_timer);
-    kf.poll_timer = 0;
-}
-
 static void quit(void)
 {
     stop_polling();
@@ -473,6 +524,7 @@ static void load_info(void)
 {
     if (kf.be->info(&kf.info, false) < 0)
         memset(&kf.info, 0, sizeof kf.info);
+    kf_end_info(&kf.info);
     if (kf.size == 0 || kf.size > kf.info.free_sectors || kf.size < kf.info.min_sectors)
         kf.size = kf.info.free_sectors;
 }
@@ -500,6 +552,19 @@ static void start_failed(int err)
     case -EPERM:
         snprintf(kf.error, sizeof kf.error, "Only root can set this up.");
         break;
+    case -EIO:
+        snprintf(kf.error, sizeof kf.error, "Kovalen's account service didn't answer, so the "
+                 "password couldn't be checked. Try again in a moment.");
+        break;
+    case -ENODEV:
+    case -EEXIST:
+    case -ENOSPC:
+        /* the stick changed since the window looked: say so, look again */
+        snprintf(kf.error, sizeof kf.error, "The stick changed since this window looked at it "
+                 "(%s), so nothing was done. Here is what it can do now.",
+                 err == -EEXIST ? "the space is set up or taken already"
+                 : err == -ENOSPC ? "the free space is smaller" : "it is no longer there");
+        break;
     default:
         snprintf(kf.error, sizeof kf.error, "Can't start: %s.", error_name(err));
         break;
@@ -525,6 +590,11 @@ static void start(void)
     wipe_password();
     if (err < 0) {
         start_failed(err);
+        if (err == -ENODEV || err == -EEXIST || err == -ENOSPC) {
+            load_info();            /* the facts again, the error kept */
+            kf_first_screen();
+            return;
+        }
         (void)kui_focus_soon(kui_app_ui(kf.kui), kf_password_id());
         return;
     }
@@ -532,11 +602,6 @@ static void start(void)
     memset(&kf.status, 0, sizeof kf.status);
     kf.status.step = 1;
     kf_go(KF_WORKING);
-    int id = kui_timer_start(kf.kui, KF_MSG_POLL, KF_POLL_MS, true);
-    kf.poll_timer = id > 0 ? id : 0;
-    if (id < 0)
-        snprintf(kf.error, sizeof kf.error, "The setup runs, but this window can't follow it "
-                 "(%s). Settings > Storage shows it.", error_name(id));
     say("Keep files: the window started the setup%s", "");
 }
 
@@ -545,16 +610,22 @@ static void poll_status(void)
     struct disk_keep_status st;
     if (kf.be->status(&st) < 0)
         return;                     /* the next tick asks again */
+    kf_end_status(&st);
     kf.status = st;
     kf_wipe(kf.status.recovery_key, sizeof kf.status.recovery_key);
-    if (st.state == DISK_KEEP_FINISHED) {
-        stop_polling();
+    if (st.state == DISK_KEEP_FINISHED && st.recovery_key[0] != '\0') {
         strlcpy(kf.key, st.recovery_key, sizeof kf.key);
         kf.key_version++;
+        kf.key_elsewhere = false;
         kf_go(KF_KEY);
         say("Keep files: the window shows the recovery key%s", "");
+    } else if (st.state == DISK_KEEP_FINISHED) {
+        /* The kernel hands the key out once, and another program (`homes
+         * setup`, a second window) took it: no blank key card. */
+        kf.key_elsewhere = true;
+        kf_go(KF_DONE);
+        say("Keep files: done, the recovery key was handed out elsewhere%s", "");
     } else if (st.state == DISK_KEEP_FAILED) {
-        stop_polling();
         kf_go(KF_FAILED);
         say("Keep files: the window says it failed: %s", st.message);
     }
@@ -587,6 +658,10 @@ static void close_asked(void)
 {
     switch (kf.screen) {
     case KF_WORKING:
+        if (kf.poll_timer == 0) {   /* nothing follows it here: let it go */
+            quit();
+            return;
+        }
         snprintf(kf.notice, sizeof kf.notice, "The setup goes on whatever this window does; "
                  "it stays open to show the recovery key at the end.");
         return;
@@ -614,6 +689,10 @@ static void escape(void)
         break;
     case KF_DONE: case KF_FAILED: case KF_CANT:
         quit();
+        break;
+    case KF_WORKING:
+        if (kf.poll_timer == 0)
+            quit();
         break;
     default:
         break;
@@ -696,6 +775,7 @@ void kf_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         if (kf.screen != KF_FAILED)
             break;
         kf.error[0] = '\0';
+        memset(&kf.status, 0, sizeof kf.status);   /* not the failed try's steps */
         load_info();
         kf_first_screen();
         break;
@@ -714,7 +794,8 @@ void kf_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         break;
     }
     case KF_MSG_FINISHED:
-        if (kf.screen == KF_DONE || kf.screen == KF_FAILED || kf.screen == KF_CANT)
+        if (kf.screen == KF_DONE || kf.screen == KF_FAILED || kf.screen == KF_CANT ||
+            (kf.screen == KF_WORKING && kf.poll_timer == 0))
             quit();
         break;
     default:
@@ -726,13 +807,27 @@ int kf_setup(kui_app *app, void *user)
 {
     (void)user;
     kf.kui = app;
-    kf_go(kf.screen);               /* the keyboard on the first screen's control */
-    if (kf.screen == KF_WORKING) {
-        int id = kui_timer_start(app, KF_MSG_POLL, KF_POLL_MS, true);
-        kf.poll_timer = id > 0 ? id : 0;
-        if (id < 0)
-            return id;
+    /* A setup that finished after its window was closed: its recovery key
+     * waits in the kernel, handed over once. It is read only now that the
+     * window is there to show it - read before, a window that can't open
+     * would have lost the only copy. */
+    if (kf.key[0] == '\0' && kf.screen != KF_WORKING) {
+        struct disk_keep_status done;
+        if (kf.be->status(&done) == 0) {
+            kf_end_status(&done);
+            if (done.state == DISK_KEEP_FINISHED && done.recovery_key[0] != '\0') {
+                kf.status = done;
+                kf_wipe(kf.status.recovery_key, sizeof kf.status.recovery_key);
+                strlcpy(kf.key, done.recovery_key, sizeof kf.key);
+                kf.key_version++;
+                kf.screen = KF_KEY;
+                say("Keep files: the window shows the recovery key%s", "");
+            }
+        }
+        kf_wipe(&done, sizeof done);
     }
+    kf_go(kf.screen);               /* the keyboard on the first screen's control;
+                                     * the working screen's timer */
     return 0;
 }
 

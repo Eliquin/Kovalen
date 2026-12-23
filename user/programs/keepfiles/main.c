@@ -73,27 +73,17 @@ int main(int argc, char **argv)
         printf("keepfiles: the kernel can't say what the stick can do: %s\n", error_name(err));
         return 1;
     }
+    kf_end_info(&kf.info);
     if (kf.login && !(kf.info.flags & DISK_KEEP_ASK))
         return 0;                       /* nothing to offer now: no window */
     kf.size = kf.info.free_sectors;
 
-    /* A setup that finished after its window was closed: its recovery key
-     * still waits in the kernel, handed over once - show it now. */
-    struct disk_keep_status done;
-    if (!(kf.info.flags & DISK_KEEP_RUNNING) && kf.be->status(&done) == 0 &&
-        done.state == DISK_KEEP_FINISHED && done.recovery_key[0] != '\0') {
-        kf.status = done;
-        kf_wipe(kf.status.recovery_key, sizeof kf.status.recovery_key);
-        strlcpy(kf.key, done.recovery_key, sizeof kf.key);
-        kf.key_version = 1;
-    }
-    kf_wipe(&done, sizeof done);
+    /* A recovery key still waiting in the kernel is read by kf_setup, once
+     * the window is open to show it (ui.c). */
     kf_first_screen();
     if (kf.screen == KF_ASK)
         program_log(LOG_INFO, "Keep files: the window asks (%s)",
                     kf.login ? "at root's login" : "from Settings");
-    else if (kf.screen == KF_KEY)
-        program_log(LOG_INFO, "Keep files: the window shows the recovery key%s", "");
 
     struct kui_app_def def = kf_app_def();
     int r = kui_run_app(&def);

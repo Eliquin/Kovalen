@@ -84,7 +84,10 @@ struct kf_app {
     char key[48];                   /* the recovery key, while shown        */
     uint64_t key_version;           /* its painter's                        */
     int poll_timer;                 /* 0: none                              */
-    bool poll_failed;               /* the timer couldn't start: said once  */
+    bool poll_failed;               /* the timer couldn't start: said, and
+                                     * the working screen can be closed     */
+    bool key_elsewhere;             /* finished, the key handed out to
+                                     * another program                      */
 };
 
 extern struct kf_app kf;
@@ -97,6 +100,9 @@ int  kf_setup(kui_app *app, void *user);
 void kf_first_screen(void);
 void kf_go(enum kf_screen screen);
 void kf_wipe(void *p, size_t n);
+/* The kernel's strings, ended with a NUL whatever it handed over. */
+void kf_end_info(struct disk_keep_info *info);
+void kf_end_status(struct disk_keep_status *st);
 /* The window's definition (main.c runs it, selftest.c makes it headless). */
 struct kui_app_def kf_app_def(void);
 /* Elements the self-test presses: a button by its key, the slider, the

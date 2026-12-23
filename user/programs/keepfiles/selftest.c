@@ -235,16 +235,16 @@ static int scene(int n, kui_app **a)
 
 /* The reference pictures, at 100% in the dark theme (TK7: drawn by kui
  * since the move; the pictures before are the commit before it). */
-#define GOLDEN_KF_ASK       0x2f3faab7b689dc29ull
-#define GOLDEN_KF_SLIDER    0x3f29190317556065ull
-#define GOLDEN_KF_EXISTING  0x5980c43f7f5704e6ull
-#define GOLDEN_KF_FINISH    0x059c349077d8d75eull
-#define GOLDEN_KF_PASSWORD  0xd826d59073121457ull
-#define GOLDEN_KF_WORKING   0xec90e881391316d1ull
-#define GOLDEN_KF_KEY       0xcaf6086def531a0aull
-#define GOLDEN_KF_DONE      0xcc7cd1c4ccd4a8c9ull
-#define GOLDEN_KF_FAILED    0x30a121082450967dull
-#define GOLDEN_KF_CANT      0x673d2a2651d3c440ull
+#define GOLDEN_KF_ASK       0x964c567d47d78b6dull
+#define GOLDEN_KF_SLIDER    0x4732e04481a12e89ull
+#define GOLDEN_KF_EXISTING  0x9d3f72fe8770815aull
+#define GOLDEN_KF_FINISH    0x2cb5068696393e7aull
+#define GOLDEN_KF_PASSWORD  0xc484b87a87bf417bull
+#define GOLDEN_KF_WORKING   0x9ca1a9d25bfd05e5ull
+#define GOLDEN_KF_KEY       0x03d24e33b0a4c26aull
+#define GOLDEN_KF_DONE      0xc7d58dfa9020da0dull
+#define GOLDEN_KF_FAILED    0x64415aad8fe46d8dull
+#define GOLDEN_KF_CANT      0x9f7d4e4689280ae4ull
 
 static void test_pictures(void)
 {
@@ -366,6 +366,8 @@ static void test_whole_way(void)
         return;
     }
     kui_ui *ui = kui_app_ui(a);
+    CHECK(fake.status_calls == 1, "the window looked once for a key left waiting");
+    fake.status_calls = 0;
     CHECK(kui_focused(ui) == kf_button_id("set-up"), "the keyboard starts on Set up");
     CHECK(meaning_has(a, "for=person"), "the meaning tree says the window is the person's");
 
@@ -607,6 +609,132 @@ static void test_other_ways(void)
     close_window(a);
 }
 
+/* What the security review of 23 December 2026 found; each check fails on
+ * the window before its fix. */
+static void test_review(void)
+{
+    kui_app *a = NULL;
+
+    /* 1. A setup that another program started, found by Try again: the
+     * working screen follows it (before: no timer, no button, Esc and the
+     * X refused - stuck for good). The failed try's steps don't show
+     * meanwhile (6), and the kernel's strings end in a NUL (8). */
+    stick();
+    kf.screen = KF_FAILED;
+    kf.status.state = DISK_KEEP_FAILED;
+    kf.status.step = 2;
+    strlcpy(kf.status.message, "The stick refused a write.", sizeof kf.status.message);
+    fake.info = kf.info;
+    open_window(&a);
+    fake.info.flags = DISK_KEEP_RUNNING;
+    memset(fake.info.why, 'y', sizeof fake.info.why);        /* no NUL */
+    fake.status.state = DISK_KEEP_WORKING;
+    fake.status.step = 1;
+    memset(fake.status.phase, 'x', sizeof fake.status.phase); /* no NUL */
+    press(a, kf_button_id("retry"), KUI_SOURCE_PERSON);
+    CHECK(kf.screen == KF_WORKING && kf.poll_timer > 0,
+          "Try again finds a setup running: it is followed");
+    CHECK(kf.status.step == 0 && kf.status.message[0] == '\0',
+          "Try again: the failed try's steps are gone");
+    CHECK(kf.info.why[sizeof kf.info.why - 1] == '\0', "INFO's words end in a NUL");
+    fake.status_calls = 0;
+    wait_ms(a, 300);
+    CHECK(fake.status_calls > 0 && kf.status.step == 1 &&
+          kf.status.phase[sizeof kf.status.phase - 1] == '\0',
+          "followed, and STATUS's words end in a NUL");
+    close_window(a);
+
+    /* ... and when the window can't follow it (no timer left): said, and
+     * the window can be closed. */
+    stick();
+    kf.screen = KF_FAILED;
+    fake.info = kf.info;
+    open_window(&a);
+    while (kui_timer_start(a, 999, 60000, false) > 0)
+        ;                               /* every timer taken */
+    fake.info.flags = DISK_KEEP_RUNNING;
+    fake.status.state = DISK_KEEP_WORKING;
+    press(a, kf_button_id("retry"), KUI_SOURCE_PERSON);
+    CHECK(kf.screen == KF_WORKING && kf.poll_timer == 0 && kf.poll_failed &&
+          strstr(kf.error, "can't follow it") != NULL, "no timer: said");
+    CHECK(meaning_has(a, "Close"), "no timer: a Close button");
+    kui_app_close(a);
+    CHECK(kui_app_done(a, NULL), "no timer: the X closes");
+    close_window(a);
+
+    /* ... the same by "Ask at login again". */
+    stick();
+    kf.info.flags = DISK_KEEP_DECLINED | DISK_KEEP_READ_ONLY;
+    kf.screen = KF_CANT;
+    fake.info = kf.info;
+    fake.info.flags = DISK_KEEP_RUNNING;
+    fake.status.state = DISK_KEEP_WORKING;
+    open_window(&a);
+    press(a, kf_button_id("ask-again"), KUI_SOURCE_PERSON);
+    CHECK(kf.screen == KF_WORKING && kf.poll_timer > 0, "asked again, a setup running: followed");
+    close_window(a);
+
+    /* 2. Finished, but the key was handed to another program: no blank
+     * key card; done, and how to get a new key. */
+    stick();
+    kf.info.flags = DISK_KEEP_RUNNING;
+    fake.info = kf.info;
+    fake.status.state = DISK_KEEP_WORKING;
+    kf_first_screen();
+    open_window(&a);
+    fake.status.state = DISK_KEEP_FINISHED;
+    strlcpy(fake.status.message, "Your files are now kept on usb0p3.",
+            sizeof fake.status.message);
+    wait_ms(a, 300);
+    CHECK(kf.screen == KF_DONE && kf.key[0] == '\0' && kf.poll_timer == 0,
+          "finished, the key taken elsewhere: done, not a blank key");
+    CHECK(meaning_has(a, "homes recovery-key"), "how to make a new key");
+    close_window(a);
+
+    /* 3. A key left waiting is read only once the window is there. */
+    stick();
+    fake.status.state = DISK_KEEP_FINISHED;
+    strlcpy(fake.status.recovery_key, "WAIT-INGK-EY00-0000-0000-0000",
+            sizeof fake.status.recovery_key);
+    kf_first_screen();
+    CHECK(fake.status_calls == 0 && kf.screen == KF_ASK, "no key read before the window");
+    open_window(&a);
+    CHECK(kf.screen == KF_KEY && strcmp(kf.key, "WAIT-INGK-EY00-0000-0000-0000") == 0 &&
+          all_zero(kf.status.recovery_key, sizeof kf.status.recovery_key),
+          "the waiting key shown once the window is open");
+    close_window(a);
+
+    /* 4. The account service didn't answer: said so, not "wrong". */
+    stick();
+    kf_first_screen();
+    open_window(&a);
+    press(a, kf_button_id("set-up"), KUI_SOURCE_PERSON);
+    type(a, "pw");
+    fake.start_result = -EIO;
+    press(a, kf_button_id("start"), KUI_SOURCE_PERSON);
+    kf_wipe(&fake.last, sizeof fake.last);
+    CHECK(kf.screen == KF_PASSWORD && strstr(kf.error, "didn't answer") != NULL,
+          "no answer from the account service: said");
+    close_window(a);
+
+    /* 7. Start on stale facts: said in words, then the facts again. */
+    stick();
+    kf_first_screen();
+    open_window(&a);
+    press(a, kf_button_id("set-up"), KUI_SOURCE_PERSON);
+    type(a, "pw");
+    fake.start_result = -ENODEV;
+    fake.info.state = DISK_KEEP_NONE;
+    fake.info.flags = 0;
+    strlcpy(fake.info.why, "No USB stick started this computer.", sizeof fake.info.why);
+    press(a, kf_button_id("start"), KUI_SOURCE_PERSON);
+    kf_wipe(&fake.last, sizeof fake.last);
+    CHECK(kf.screen == KF_CANT && strstr(kf.error, "changed since") != NULL &&
+          strstr(kf.error, "ENODEV") == NULL && meaning_has(a, "No USB stick"),
+          "a stick that changed: in words, and what it can do now");
+    close_window(a);
+}
+
 int kf_selftest(void)
 {
     checks = failures = 0;
@@ -614,6 +742,7 @@ int kf_selftest(void)
     test_whole_way();
     test_answers();
     test_other_ways();
+    test_review();
     kf_wipe(&kf, sizeof kf);
     kf_wipe(&fake, sizeof fake);
     if (failures == 0) {
