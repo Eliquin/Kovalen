@@ -37,6 +37,11 @@ RUST_DEPS     := $(RUST_TOOLS) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC) user/rust/r
 # whenever the script or a patch changes.
 RUST_PATCHED     := $(RUST_DIR)/crates/.patched
 RUST_PATCH_FILES := $(shell find user/rust/patches -type f)
+# A crate folder deleted by hand while the stamp stayed: fetch again.
+RUST_PATCHED_CRATES := $(patsubst user/rust/patches/%.patch,%,$(wildcard user/rust/patches/*.patch))
+ifneq ($(words $(wildcard $(patsubst %,$(RUST_DIR)/crates/%/Cargo.toml,$(RUST_PATCHED_CRATES)))),$(words $(RUST_PATCHED_CRATES)))
+RUST_PATCHED_FORCE := FORCE
+endif
 RUST_LIB_FILES   := $(shell find user/rust/lib -path '*/target' -prune -o -type f -print)
 RUST_CRATE_PROGRAMS  := $(patsubst user/rust/%/Cargo.toml,%,$(wildcard user/rust/*/Cargo.toml))
 RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
@@ -60,7 +65,7 @@ $(addprefix $(RUST_DIR)/bin/,$(RUST_SINGLE_PROGRAMS)): $(RUST_DIR)/bin/%: user/r
 	@tools/rust_check_program.sh $@.new $(MUSL_LIBC)
 	@mv -f $@.new $@
 
-$(RUST_PATCHED): tools/fetch_rust_crates.sh $(RUST_PATCH_FILES)
+$(RUST_PATCHED): tools/fetch_rust_crates.sh $(RUST_PATCH_FILES) $(RUST_PATCHED_FORCE)
 	@echo "  FETCH Rust crates (winit, softbuffer, raw-window-handle)"
 	@tools/fetch_rust_crates.sh
 	@touch $@
@@ -91,11 +96,12 @@ $(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)): bui
 	@cp $< $@
 
 # The check refuses what it must (docs/RUST.md section 3.3): a program
-# whose own code makes a raw system call (named in the refusal), and the
+# whose own code makes a raw system call (named in the refusal), the same
+# under the name of a window library helper with that library given, and the
 # same program built for Linux by plain rustc (no Kovalen mark). Part of
 # `make test`, which needs Rust anyway (the test images do).
 .PHONY: rust-check-test
-rust-check-test: tests/rust/raw_syscall.rs $(RUST_DEPS)
+rust-check-test: tests/rust/raw_syscall.rs tests/rust/raw_syscall_named.rs $(RUST_DEPS) $(KOVALEN_MUSL_LIB)
 	@mkdir -p $(RUST_DIR)/check
 	+@tools/kovalen-rustc --edition 2021 -O -o $(RUST_DIR)/check/raw_syscall $<
 	@if tools/rust_check_program.sh $(RUST_DIR)/check/raw_syscall $(MUSL_LIBC) \
@@ -103,6 +109,12 @@ rust-check-test: tests/rust/raw_syscall.rs $(RUST_DEPS)
 	    echo "rust-check-test: a raw system call was NOT refused"; exit 1; fi
 	@grep -q '_syscall4main' $(RUST_DIR)/check/raw_syscall.err || \
 	    { cat $(RUST_DIR)/check/raw_syscall.err; echo "rust-check-test: the refusal did not name main"; exit 1; }
+	+@tools/kovalen-rustc --edition 2021 -O -o $(RUST_DIR)/check/raw_syscall_named tests/rust/raw_syscall_named.rs
+	@if tools/rust_check_program.sh $(RUST_DIR)/check/raw_syscall_named $(MUSL_LIBC) $(KOVALEN_MUSL_LIB) \
+	        2> $(RUST_DIR)/check/raw_syscall_named.err; then \
+	    echo "rust-check-test: a raw system call under a library helper's name was NOT refused"; exit 1; fi
+	@grep -q '^    await_answer$$' $(RUST_DIR)/check/raw_syscall_named.err || \
+	    { cat $(RUST_DIR)/check/raw_syscall_named.err; echo "rust-check-test: the refusal did not name await_answer"; exit 1; }
 	+@rustc --edition 2021 -O --target x86_64-unknown-linux-musl -o $(RUST_DIR)/check/linux_hello \
 	    user/rust/rusthello/src/main.rs
 	@if tools/rust_check_program.sh $(RUST_DIR)/check/linux_hello $(MUSL_LIBC) \
@@ -110,4 +122,4 @@ rust-check-test: tests/rust/raw_syscall.rs $(RUST_DEPS)
 	    echo "rust-check-test: a program built for Linux was NOT refused"; exit 1; fi
 	@grep -q 'no Kovalen note' $(RUST_DIR)/check/linux_hello.err || \
 	    { cat $(RUST_DIR)/check/linux_hello.err; echo "rust-check-test: wrong refusal"; exit 1; }
-	@echo "==> rust check: a raw system call and a Linux program are refused"
+	@echo "==> rust check: raw system calls (also under a library's name) and a Linux program are refused"

@@ -22,6 +22,12 @@
 //! handshake for a thread that only wants the waiter to look at its own
 //! queues again (winit's user events and redraw requests).
 //!
+//! Starvation is bounded both ways: a waiter told to let go first looks
+//! for an event without waiting, so events still arrive while another
+//! thread calls the library nonstop; and such a thread yields to a waiter
+//! that is about to take the lock (`WAITER_PENDING`; std's Mutex is not
+//! fair) a bounded number of times before taking it anyway.
+//!
 //! Without a desktop (the program has the whole screen) the C library
 //! does not watch the pipe, so the wait is cut into slices of
 //! [`STANDALONE_SLICE`] and other threads get the lock between them.
@@ -225,6 +231,14 @@ static WAITING: AtomicBool = AtomicBool::new(false);
 static KICK: AtomicBool = AtomicBool::new(false);
 /// The pipe's write end (-1 until `init`).
 static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
+/// The waiter wants the lock back (it is in `wait`, before the lock).
+/// std's Mutex is not fair: a thread calling the library nonstop could take
+/// the lock again every time, before the waiter runs. Such a thread lets
+/// the waiter go first, for a bounded number of yields (`with`).
+static WAITER_PENDING: AtomicBool = AtomicBool::new(false);
+/// How many times `with` yields to a pending waiter before it takes the
+/// lock anyway (the waiter may be slow to run: never wait on it forever).
+const YIELDS_TO_WAITER: u32 = 64;
 
 /// If the waiter is inside the C library's wait, end it: one byte down
 /// the pipe. Needs no lock (a pipe write touches nothing of the library).
@@ -243,6 +257,13 @@ fn nudge() {
 fn with<R>(f: impl FnOnce(&mut Lib) -> R) -> R {
     WANT.fetch_add(1, SeqCst);
     nudge();
+    // The waiter first, if it is about to take the lock (fairness, above).
+    for _ in 0..YIELDS_TO_WAITER {
+        if !WAITER_PENDING.load(SeqCst) {
+            break;
+        }
+        std::thread::yield_now();
+    }
     // A panic aborts (panic=abort), so the lock is never poisoned by one of
     // ours; take it back anyway rather than panic again.
     let mut lib: MutexGuard<'_, Lib> = LIB.lock().unwrap_or_else(|e| e.into_inner());
@@ -676,18 +697,43 @@ fn decode(e: &ffi::KvwEvent) -> Option<Event> {
 /// simply wait its turn for the lock). `Err` with [`Error::is_gone`] when
 /// there is no desktop connection any more.
 pub fn wait(timeout: Option<Duration>) -> Result<Wait> {
+    WAITER_PENDING.store(true, SeqCst);
     let mut lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    WAITER_PENDING.store(false, SeqCst);
     ready(&mut lib)?;
+    // SAFETY: no arguments.
+    let standalone = unsafe { ffi::kvw_standalone() } != 0;
+    if standalone {
+        // Without a desktop the C side doesn't watch the pipe (KICK carries
+        // the wake instead): empty it here, or `wake` would fill it.
+        // SAFETY: our own pipe's read end (non-blocking).
+        unsafe { ffi::kvw_wake_drain(lib.wake_read) };
+    }
     // Announce that we wait, then look for anyone who wants us not to.
     WAITING.store(true, SeqCst);
-    if WANT.load(SeqCst) > 0 || KICK.swap(false, SeqCst) {
+    let wanted = WANT.load(SeqCst) > 0;
+    let kicked = KICK.swap(false, SeqCst);
+    if wanted || kicked {
         WAITING.store(false, SeqCst);
+        // Look once without waiting before letting go, so a thread that
+        // calls the library nonstop can't keep the events from us.
+        let mut raw = ffi::KvwEvent::default();
+        // SAFETY: as below; no pipe, no waiting.
+        let r = unsafe { ffi::kvw_wait(&mut raw, 0, -1) };
         drop(lib);
+        if r == 1 {
+            if let Some(event) = decode(&raw) {
+                if kicked {
+                    KICK.store(true, SeqCst); // still to be seen by the caller
+                }
+                return Ok(Wait::Event(event));
+            }
+        } else if r < 0 {
+            return Err(Error::new("waiting for the window's events failed", r));
+        }
         std::thread::yield_now();
         return Ok(Wait::Woken);
     }
-    // SAFETY: no arguments.
-    let standalone = unsafe { ffi::kvw_standalone() } != 0;
     let mut ms = match timeout {
         None => ffi::TIMEOUT_FOREVER,
         // Rounded up, so a wait never ends before its time.

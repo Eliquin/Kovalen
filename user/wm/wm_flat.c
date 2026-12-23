@@ -334,10 +334,42 @@ static bool translate(const struct wm_event *e, struct kvw_event *out)
     return out->window != 0;
 }
 
+static bool any_window_open(void)
+{
+    for (size_t i = 0; i < WM_WINDOWS_PER_PROGRAM; i++)
+        if (windows[i].window != NULL)
+            return true;
+    return false;
+}
+
+/* No window open: nothing can come from the desktop. wm.h disconnects
+ * when a program's last window closes, and its wait would then answer
+ * -EPIPE - "the desktop is gone" - for what is only "no windows now" (a
+ * program may close its last window and open another). So wait for the
+ * wake pipe alone, or the time. */
+static int wait_without_windows(uint64_t timeout_ms, int wake)
+{
+    if (timeout_ms == 0)
+        return 0;
+    if (wake < 0) {
+        if (timeout_ms == TIMEOUT_FOREVER)
+            return -EINVAL;             /* forever, for nothing at all */
+        int err = sleep_ms(timeout_ms);
+        return err < 0 ? err : 0;
+    }
+    struct handle_wait item = { .handle = wake, .wanted = HANDLE_READABLE };
+    long ready = handle_wait(&item, 1, timeout_ms);
+    if (ready < 0)
+        return (int)ready;
+    return ready > 0 ? 2 : 0;
+}
+
 int kvw_wait(struct kvw_event *out, uint64_t timeout_ms, int wake)
 {
     if (out == NULL)
         return -EINVAL;
+    if (!any_window_open())
+        return wait_without_windows(timeout_ms, wake);
     uint64_t start = uptime_ms();
     for (;;) {
         uint64_t left = timeout_ms;

@@ -1184,15 +1184,38 @@ code; test images only) checks its rules and three golden pictures, then
 hostile sizes and calls in a real window, then is played by the KTEST
 `rust_window_game_plays_resizes_and_closes` (keys, pointer, click,
 maximize, Alt+F4). Licences: winit Apache-2.0, the rest MIT and/or
-Apache-2.0 (or Zlib); nothing GPL, LGPL, AGPL or MPL. glowmoth: 1,041,712
+Apache-2.0 (or Zlib); nothing GPL, LGPL, AGPL or MPL. glowmoth: 1,088,968
 bytes shipped. Tests: the new KTEST with every Rust and musl-window test
 (`KTEST=rust_,a_rust,musl_window REPEAT=2`, 17 tests twice in one boot) on
 1 CPU 34/34 and on 4 CPUs 34/34; `make rust-check-test`. A screenshot of
 the maximized game in its window was taken in the test (TEST_MONITOR,
-docs/RUST.md 8.2). Reviewed by our own careful read only, no fresh
-agent's review yet. The full `make test` did NOT run.
+docs/RUST.md 8.2). A fresh agent then reviewed 791484a; its seven
+findings were checked and fixed, each with a test that fails without the
+fix: closing the last window ended the event loop with "desktop gone"
+(wm.h disconnects then; the flat wait now watches only the wake pipe with
+no window open; the self-test closes its window inside the loop, opens a
+new one and must end with 0), pixels were never checked on the screen
+(F2 shows a position-coded picture the KTEST reads back from the
+framebuffer), the cross-thread wake had no test (another thread sends 20
+user events and a redraw request while the loop waits with no time
+limit), the waiter could be starved by a thread calling the library
+nonstop (it now polls once before letting go, and such a thread yields to
+a pending waiter a bounded number of times; the self-test runs one during
+play), the standalone wake pipe was never emptied (it is now),
+`rust_check_program.sh` accepted any local name of the bridge (now only
+globals by name, locals by name and size; `make rust-check-test` refuses
+a raw call under a bridge helper's name), and the fetch script took
+fuzzy patches and missed a deleted crate under a kept stamp (`-F0`; the
+stamp is redone). Each fix was undone in a QEMU run to see the test fail: the no-window
+wait (the loop ended with -EPIPE, no new window), the copy's offset (the
+read-back named the first wrong pixel), the wake's pipe write (the loop
+never woke: no ready file) and the rust-check case (the old script let
+the call through) all failed as they should; undoing the starvation fix
+did NOT fail the test, on 1 or 4 CPUs (K614). Tests after the fixes:
+`KTEST=rust_,a_rust,musl_window REPEAT=2` on 1 CPU 34/34 and on 4 CPUs
+34/34; `make rust-check-test`. The full `make test` did NOT run.
 Open: K610 (egui, next), K611 (clipboard, drag and drop, IME), K612 (the
-Legion), K613 (the test images fetch crates).
+Legion), K613 (the test images fetch crates), K614 (the starvation test does not fail without its fix).
 
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
@@ -3320,6 +3343,7 @@ confirming.
 | K611 | The flat window interface (`user/wm/wm_flat.h`) and so winit's back end have no clipboard, drag and drop or IME yet (winit has no clipboard of its own; egui and WordCraft need ours): add them over `wm.h`'s clipboard and drag calls, each with a test | Rust step 4 | open |
 | K612 | Rust windows not yet on the Legion: check glowmoth there (a test-image program for now), and measure the frame pacing (frame callbacks against the 250 ms fallback) and `kvw_present`'s copy per frame at the panel's size before changing anything | Rust step 4 | open (owner) |
 | K613 | Building the test images now fetches glowmoth's crates.io dependencies (`kovalen-cargo fetch --locked`; pinned by SHA-256 in its Cargo.lock) and the three patched crates (`tools/fetch_rust_crates.sh`, cached in `external/rust-crates/`) when cargo's cache lacks them: a machine with no network builds them only with a warm cache. Vendor them into `external/` (`cargo vendor`, checked) if offline builds are wanted | Rust step 4 | open |
+| K614 | The waiter's starvation fix (kovalen-window: a waiter told to let go polls once first; a thread calling the library nonstop yields to a pending waiter) has a test that runs the case - a thread calling the library nonstop through the whole played part of glowmoth's self-test - but undoing the fix did not make it fail in QEMU on 1 or 4 CPUs (Kovalen's futex hand-off kept the waiter fed). A test that forces the interleaving (a host build of kovalen-window over a fake C library, or a hook that holds `WANT` up) would show it | Rust step 4 | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

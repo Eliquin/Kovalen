@@ -355,7 +355,7 @@ raw-window-handle = { path = "../../../build/rust/crates/raw-window-handle-0.6.2
 | Layer | Where | What it does |
 |---|---|---|
 | The flat C interface | `user/wm/wm_flat.h`, `wm_flat.c` (in the musl bridge `libkovalen-musl.a`, and in `libkovalen.a`) | Kovalen's window client (`wm.h`) with nothing but numbers, sizes and plain structs across it, for other languages: windows are named by a number never used twice (a closed window's number is refused with `ENOENT`, never mistaken for a new one); `kvw_present` copies a picture in, clipped to the window, opaque, with up to 32 damage boxes (cut to the window; more become their union); `kvw_wait` gives one flat `struct kvw_event` (keys with their text, the pointer, focus, close, resize, visibility, the frame callback, settings, the desktop gone) or wakes up through a pipe another thread writes (`kvw_wake`). An ABI number and the event's size are checked at start. |
-| `kovalen-window` | `user/rust/lib/kovalen-window` (MIT) | The safe Rust crate over it: `open`, `present`, `wait`, `set_size` ... return `Result`; every size and length is checked before it crosses; the C library is not thread-safe, so one lock guards it, and a thread blocked in `wait` is woken through the pipe when another thread needs the library (it waits at most 10 ms a slice when there is no desktop). Its `Key` enum mirrors the kernel's key codes, checked against the C side's count at start. |
+| `kovalen-window` | `user/rust/lib/kovalen-window` (MIT) | The safe Rust crate over it: `open`, `present`, `wait`, `set_size` ... return `Result`; every size and length is checked before it crosses; the C library is not thread-safe, so one lock guards it, and a thread blocked in `wait` is woken through the pipe when another thread needs the library (it waits at most 10 ms a slice when there is no desktop, and empties the pipe itself then). Neither side can starve the other: a waiter told to let go first looks for an event without waiting, and a thread calling the library nonstop yields (a bounded number of times) to a waiter about to take the lock, as std's Mutex is not fair. With no window open, a wait watches only the pipe and the time: wm.h disconnects when the last window closes, and that is "no windows now", not "the desktop is gone" (a program may close its last window and open another). Its `Key` enum mirrors the kernel's key codes, checked against the C side's count at start. |
 | winit's back end | `user/rust/patches/winit-0.30.13/` (`src/platform_impl/kovalen/`, and `winit-0.30.13.patch`: `build.rs`, `Cargo.toml` and the platform lists) | winit 0.30's whole platform interface: `EventLoop` with `run_app`; `EventLoopProxy` (wakes the loop through the pipe), `ControlFlow::Wait`/`WaitUntil`/`Poll`, windows with title, size (asked sizes are kept between 64 and 4096 and on the screen; the answer comes as `Resized`), full screen, cursor icons, focus, scale factor (Settings' scale) and theme (Settings' look; both followed while running); keys as winit's `PhysicalKey`, `Key` (text with Shift, AltGr and dead keys applied by Kovalen), `location`, `repeat` and modifiers; the pointer (`CursorMoved`, `CursorEntered`/`Left`, buttons, the wheel in lines both ways, `MouseMotion`). `request_redraw` asks the desktop for a frame callback and delivers `RedrawRequested` when it comes (or after 250 ms if none does), so a program that redraws in every `RedrawRequested` runs at the screen's rate and no faster. What Kovalen has not (window position, maximize and minimize asked by the program - the person does them -, icons, IME, transparency, custom cursors, drag-resize from the program) is a no-op or `NotSupported`, as winit allows. |
 | softbuffer's back end | `user/rust/patches/softbuffer-0.4.8/` | A buffer of the window's size in the program (`try_reserve`: a size the program cannot have is an error, not an abort); `present` and `present_with_damage` copy it into the window (damage outside is `DamageOutOfRange`); sizes above 4096 are `SizeOutOfRange`; `buffer.age()` is honest (1 after a present). |
 | raw-window-handle | `user/rust/patches/raw-window-handle-0.6.2/` | A `Kovalen` window handle (the window's number) and display handle, so softbuffer and winit meet. |
@@ -379,15 +379,22 @@ fetches each `.crate` from crates.io into `external/rust-crates/`, checks
 its SHA-256 (the one crates.io's index publishes), unpacks it into
 `build/rust/crates/`, applies `NAME-VERSION.patch` and copies
 `NAME-VERSION/` over it; `rust.mk` runs it again when a patch changes.
-The other dependencies are plain crates.io crates in the program's
-`Cargo.lock` (with their SHA-256s): for glowmoth `bitflags`, `cursor-icon`,
+A patch must fit exactly (`patch -F0`, no fuzz), and a crate folder that
+is missing is fetched again even if the stamp is there. The other
+dependencies are plain crates.io crates in the program's `Cargo.lock`
+(with their SHA-256s), fetched by `kovalen-cargo fetch --locked`: that
+needs the network when cargo's cache is cold (K613), and cargo refuses
+any crate whose bytes don't match the lock's checksum. They are, for glowmoth: `bitflags`, `cursor-icon`,
 `dpi`, `smol_str`, `tracing`, `tracing-core`, `pin-project-lite` and, at
 build time, `cfg_aliases`.
 
 **The check after the link** (section 3.3) is given the bridge
 (`libkovalen-musl.a`) as well: its functions make Kovalen's own system
-calls through `kovalen.h`, as every native program does, and are allowed;
-anything else that makes one is still refused.
+calls through `kovalen.h`, as every native program does. Its global
+functions are allowed by name, its local (static) ones only as local
+functions of the same name AND size (a static name need not be unique);
+anything else that makes one is still refused (`make rust-check-test`
+checks a raw call under a bridge helper's name).
 
 ### 8.2 glowmoth, the test program
 
@@ -415,21 +422,31 @@ click starts, Space pauses, Esc quits). It is on the test images only
    short picture, a picture of no size and one too wide (refused); damage
    boxes at `i32::MAX`, negative, empty and of `u32::MAX` size (cut to the
    window); a title with a NUL and one too long (cut); a window and a
-   size too big (refused).
-3. Played by the test as a person would: Enter, the right arrow held,
-   Space twice, the pointer across the window, a click, Super+Up
-   (maximize: the program checks it got bigger) and Alt+F4. The exit
-   code's bits say what was missed; the summary line counts frames shown.
+   size too big (refused). Then another thread wakes the event loop,
+   which waits with no time limit and draws nothing of its own: 20 user
+   events through `EventLoopProxy` (each must arrive, in order) and a
+   `request_redraw` (its `RedrawRequested` must come).
+3. Played by the test as a person would, while a second thread of the
+   program calls the window library nonstop: Enter, the right arrow
+   held, Space twice, the pointer across the window, a click, Super+Up
+   (maximize: the program checks it got bigger), F2 and Alt+F4. On F2
+   the program shows a picture whose every pixel says where it is in the
+   window; the test reads it back from the framebuffer around the
+   screen's middle, so a copy with a wrong offset or stride fails. On
+   Alt+F4 the program closes its last window inside the event loop, runs
+   300 ms with none, opens a new one, shows a frame in it and ends with
+   exit code 0. The exit code's bits say what was missed; the summary
+   line counts frames, wake-test events and the other thread's calls.
 
 A screenshot of a test: `TEST_MONITOR=PATH make test-one KTEST=...` puts
 QEMU's monitor on a Unix socket; the test logs `rust_window_test:
 glowmoth is playing` while the maximized game runs, and a `screendump
 FILE.ppm` sent to the socket then takes the picture.
 
-**Sizes** (Rust 1.97.0, `opt-level=2`): glowmoth is 7,396,656 bytes as
-linked with `-g`, 1,041,712 shipped (`strip --strip-debug`) and 854,344
-with `strip --strip-all` - about 230 KB more than `rusthello` stripped
-the same way, for winit, softbuffer, the game and the window client.
+**Sizes** (Rust 1.97.0, `opt-level=2`): glowmoth is 7,665,120 bytes as
+linked with `-g`, 1,088,968 shipped (`strip --strip-debug`) and 887,152
+with `strip --strip-all` - about 380 KB more than `rusthello` stripped
+the same way, for winit, softbuffer, the game, its self-test and the window client.
 
 **Licences** (`cargo metadata` on the program; nothing GPL, LGPL, AGPL or
 MPL): winit Apache-2.0; softbuffer, bitflags, smol_str MIT OR Apache-2.0;
@@ -452,6 +469,8 @@ with a window that ships adds their notices (`tools/rust_notices.sh`) and
   need ours; K611).
 - **One window per program in the test**: the back end handles several
   (up to Kovalen's 8 per program), but only one is tested.
+- **The starvation test is weak** (K614): it runs a thread calling the
+  library nonstop during play, but the old code passed it too.
 - **Building the test images fetches crates** from crates.io when
   cargo's cache lacks them (K613).
 - **Not on the Legion yet**; frame pacing and the picture's copy cost are

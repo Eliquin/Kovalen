@@ -84,7 +84,9 @@ unpack() {
     tar -xzf "${DIR}/${crate}.crate" -C "${tmp}" --no-same-owner --no-same-permissions
     [ -d "${tmp}/${crate}" ] || { echo "fetch_rust_crates: ${crate}.crate holds no ${crate}/" >&2; return 1; }
     if [ -f "${PATCHES}/${crate}.patch" ]; then
-        if ! patch -s -p1 -N -d "${tmp}/${crate}" < "${PATCHES}/${crate}.patch"; then
+        # -F0: every line of context must match (no fuzz): a patch that no
+        # longer fits the crate exactly is an error, never half-applied.
+        if ! patch -s -p1 -N -F0 -d "${tmp}/${crate}" < "${PATCHES}/${crate}.patch"; then
             echo "fetch_rust_crates: ${PATCHES}/${crate}.patch does not apply" >&2
             find "${tmp}" -delete
             return 1

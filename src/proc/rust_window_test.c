@@ -10,10 +10,16 @@
  * then in a real window what a careless program may do: a 1x1 and a
  * 100000x100000 window, a buffer too big for softbuffer, a picture for a
  * window closed a moment before, a short picture, damage outside the
- * window. Then it writes /tmp/glowmoth.ready and this test plays it the
- * way a person would: Enter (start), the right arrow held, Space twice
- * (pause, go on), the pointer across the window and a click, Super+Up
- * (maximize: the program answers in /tmp/glowmoth.resized) and Alt+F4.
+ * window; and another thread waking its idle event loop. Then it writes
+ * /tmp/glowmoth.ready and this test plays it the way a person would,
+ * while a second thread of the program calls the window library
+ * nonstop: Enter (start), the right arrow held, Space twice (pause, go
+ * on), the pointer across the window and a click, Super+Up (maximize:
+ * the program answers in /tmp/glowmoth.resized), F2 - the program shows
+ * a picture whose every pixel says where it is in the window, and this
+ * test reads it back from the framebuffer, so a picture copied with a
+ * wrong offset or stride fails - and Alt+F4, on which the program closes
+ * its last window inside the loop, opens a new one and ends cleanly.
  * The program's exit code says what it missed (bits, main.rs); 0 is all.
  *
  * The program is on the test images only (GNUmakefile RUST_PROGRAMS).
@@ -36,12 +42,17 @@
 #define OUT_MAX         (1u << 14)
 #define READY           "/tmp/glowmoth.ready"
 #define RESIZED         "/tmp/glowmoth.resized"
+#define PATTERN         "/tmp/glowmoth.pattern"
+/* The part of the screen the read-back checks, around its middle. */
+#define CHECK_HALF_W    160
+#define CHECK_HALF_H    90
 #define GOLDEN_FOLDER   "/disk/Kovalen Golden"
 
 static void forget_files(void)
 {
     vfs_unlink(READY);
     vfs_unlink(RESIZED);
+    vfs_unlink(PATTERN);
 }
 
 static bool file_exists(const char *path)
@@ -144,6 +155,55 @@ static void chord(uint16_t modifier, uint16_t code)
     thread_sleep_ms(20);
 }
 
+/* -------------------------------------------------------- the read-back -- */
+
+/* glowmoth's F2 picture (main.rs `pattern`): x and y in the window. */
+static uint32_t pattern(uint32_t x, uint32_t y)
+{
+    return ((x & 0xFF) << 16) | ((y & 0xFF) << 8) | (((x >> 8) & 0xF) << 4) | ((y >> 8) & 0xF);
+}
+
+static uint32_t pixel_at(uint64_t x, uint64_t y)
+{
+    uint32_t *row = screen_framebuffer_row(y);
+    return row != NULL ? row[x] & 0xFFFFFF : 0xFFFFFFFF;
+}
+
+/* Is the F2 picture on the screen, pixel for pixel, around its middle?
+ * The middle pixel says which window pixel it shows (the desktop places
+ * the window); every other pixel must then be the one next to it. With
+ * `report`, the first difference goes to the log. */
+static bool pattern_on_screen(bool report)
+{
+    uint64_t w = screen_width(), h = screen_height();
+    if (w < 2 * CHECK_HALF_W + 2 || h < 2 * CHECK_HALF_H + 2)
+        return false;
+    uint64_t cx = w / 2, cy = h / 2;
+    uint32_t c = pixel_at(cx, cy);
+    uint32_t x0 = ((c >> 16) & 0xFF) | (((c >> 4) & 0xF) << 8);
+    uint32_t y0 = ((c >> 8) & 0xFF) | ((c & 0xF) << 8);
+    if (x0 < CHECK_HALF_W || y0 < CHECK_HALF_H) {
+        if (report)
+            kprintf("rust_window_test: the middle pixel 0x%06x is no window pixel %u,%u "
+                    "far enough inside\n", c, x0, y0);
+        return false;
+    }
+    for (int32_t dy = -CHECK_HALF_H; dy <= CHECK_HALF_H; dy++) {
+        for (int32_t dx = -CHECK_HALF_W; dx <= CHECK_HALF_W; dx++) {
+            uint32_t want = pattern(x0 + (uint32_t)dx, y0 + (uint32_t)dy);
+            uint32_t got = pixel_at(cx + (uint64_t)(int64_t)dx, cy + (uint64_t)(int64_t)dy);
+            if (got != want) {
+                if (report)
+                    kprintf("rust_window_test: screen %u,%u is 0x%06x, the window's %u,%u "
+                            "should be 0x%06x\n", (uint32_t)(cx + dx), (uint32_t)(cy + dy),
+                            got, x0 + dx, y0 + dy, want);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------- desktop -- */
 
 static struct process *start_desktop(void)
@@ -193,10 +253,8 @@ KTEST(rust_window_game_plays_resizes_and_closes)
     bool disk = vfs_mounted_at("/disk") != NULL;
     const char *argv[] = { "glowmoth", "--selftest", "--golden-out", GOLDEN_FOLDER };
     struct process *p = start(argv, disk ? 4 : 2);
-    KCHECK(p != NULL);
     bool ready = p != NULL && wait_file(READY, 60000);
-    KCHECK(ready);
-    bool resized = false;
+    bool resized = false, shown = false, on_screen = false;
     if (ready) {
         thread_sleep_ms(300);
         key(KEY_ENTER);                 /* start */
@@ -220,13 +278,32 @@ KTEST(rust_window_game_plays_resizes_and_closes)
         for (int i = 0; i < 40; i++)
             pointer_at(cx + 200 - i * 10, cy + 100 - i * 5);
         thread_sleep_ms(1500);
+        /* F2: the known picture, read back from the screen (the pointer
+         * out of the way, at the top left). The desktop shows it at its
+         * next frame after the program's present: give it a few. */
+        pointer_at(2, 2);
+        key(KEY_F2);
+        shown = wait_file(PATTERN, 10000);
+        for (int tries = 0; shown && tries < 100 && !on_screen; tries++) {
+            thread_sleep_ms(20);
+            on_screen = pattern_on_screen(false);
+        }
+        if (shown && !on_screen)
+            pattern_on_screen(true);    /* say where it differs */
         chord(KEY_LEFT_ALT, KEY_F4);    /* close it */
     }
-    KCHECK(resized);
+    /* The program ended and the desktop stopped before any check: a
+     * failed check ends the test at once, and must not leave them
+     * running into the next test. */
     int code = finish(p, 60000);
     stop_desktop(desktop);
     show_output();                      /* the summary, always */
     vfs_unlink(OUT);
-    KCHECK_EQ(code, 0);
     forget_files();
+    KCHECK(p != NULL);
+    KCHECK(ready);
+    KCHECK(resized);
+    KCHECK(shown);
+    KCHECK(on_screen);
+    KCHECK_EQ(code, 0);
 }

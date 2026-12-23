@@ -144,10 +144,14 @@ uint64_t kvw_frame_period_ns(void);
 /*
  * Wait up to timeout_ms (0: just look; UINT64_MAX: no limit) for an
  * event: 1 (in *out), 0 (the time passed), 2 (the wake pipe `wake` was
- * written to: see below), or a negative error (-EPIPE: not connected).
- * Events of windows not opened through this layer are passed over.
- * Without a desktop the wake pipe is not watched (wm.h's rule): the
- * caller waits in short slices then.
+ * written to: see below), or a negative error (-EPIPE: the desktop went
+ * away while windows were open). Events of windows not opened through
+ * this layer are passed over. With no window of this layer open, nothing
+ * can come from the desktop: it waits for the wake pipe or the time only
+ * (never -EPIPE: closing the last window and opening another is fine;
+ * -EINVAL for no pipe and no limit). Without a desktop (the whole screen
+ * taken) the wake pipe is not watched (wm.h's rule): the caller waits in
+ * short slices then and empties the pipe itself (kvw_wake_drain).
  */
 int kvw_wait(struct kvw_event *out, uint64_t timeout_ms, int wake);
 
