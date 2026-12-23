@@ -4422,6 +4422,96 @@ static void test_window_asks(void)
     kui_destroy(ui);
 }
 
+/* TK7: a custom element that says which parts changed is redrawn only
+ * there; with anything else changed, too many parts, or none given, all
+ * of it. The painter sees each part as the surface's clip. */
+struct parts_painter {
+    struct gfx_rect clips[8];
+    int calls;
+};
+
+static void parts_paint(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale)
+{
+    (void)r; (void)theme; (void)scale;
+    struct parts_painter *pp = user;
+    if (pp->calls < 8)
+        pp->clips[pp->calls] = s->clip;
+    pp->calls++;
+}
+
+static void parts_frame(kui_ui *ui, struct kui_painter *pa, int32_t h,
+                        const struct gfx_rect *changed, uint32_t count)
+{
+    kui_begin(ui, 200, 200);
+    kui_column(ui, KUI_KEY("col"), .pad = KUI_EDGES(10)) {
+        kui_custom(ui, KUI_KEY("grid"), .width = KUI_FIXED(100), .height = KUI_FIXED(h),
+                   .painter = pa, .changed = changed, .changed_count = count);
+    }
+    CHECK(kui_end(ui) == 0, "parts frame");
+}
+
+static void test_changed_parts(void)
+{
+    static uint32_t pixels[200 * 200];
+    struct gfx_surface s;
+    gfx_surface_init(&s, pixels, 200, 200, 200);
+    struct parts_painter pp = { .calls = 0 };
+    struct kui_painter pa = { .paint = parts_paint, .user = &pp, .version = 1 };
+    kui_ui *ui = new_ui();
+    parts_frame(ui, &pa, 100, NULL, 0);
+    kui_paint(ui, &s, true);
+    CHECK(pp.calls >= 1, "drawn at first");
+    /* one row changed: only it is damaged, and the painter sees it */
+    static const struct gfx_rect row = { 0, 20, 100, 10 };
+    pa.version = 2;
+    parts_frame(ui, &pa, 100, &row, 1);
+    const struct gfx_damage *d = kui_damage(ui);
+    CHECK(d->count == 1 && d->rects[0].x == 10 && d->rects[0].y == 30 && d->rects[0].w == 100 &&
+          d->rects[0].h == 10, "only the row: %u rects, first %d,%d %dx%d", d->count,
+          d->count > 0 ? d->rects[0].x : -1, d->count > 0 ? d->rects[0].y : -1,
+          d->count > 0 ? d->rects[0].w : -1, d->count > 0 ? d->rects[0].h : -1);
+    pp.calls = 0;
+    kui_paint(ui, &s, false);
+    CHECK(pp.calls == 1 && pp.clips[0].y == 30 && pp.clips[0].h == 10, "painted the row only");
+    /* a part reaching outside is cut to the element */
+    static const struct gfx_rect wide = { -50, 95, 400, 40 };
+    pa.version = 3;
+    parts_frame(ui, &pa, 100, &wide, 1);
+    d = kui_damage(ui);
+    CHECK(d->count == 1 && d->rects[0].x == 10 && d->rects[0].y == 105 && d->rects[0].w == 100 &&
+          d->rects[0].h == 5, "cut to the element");
+    kui_paint(ui, &s, false);
+    /* the same version: nothing at all, whatever parts are named */
+    parts_frame(ui, &pa, 100, &row, 1);
+    CHECK(kui_damage(ui)->count == 0, "nothing changed");
+    /* the size changed too: all of it (and where it was) */
+    pa.version = 4;
+    parts_frame(ui, &pa, 120, &row, 1);
+    d = kui_damage(ui);
+    struct gfx_rect all = d->count > 0 ? d->rects[0] : (struct gfx_rect){ 0 };
+    for (uint32_t i = 1; i < d->count; i++)
+        all = gfx_rect_union(all, d->rects[i]);
+    CHECK(all.y <= 10 && all.h >= 120, "a new size: all of it (%d,%d %dx%d)", all.x, all.y,
+          all.w, all.h);
+    kui_paint(ui, &s, false);
+    /* no parts named: all of it */
+    pa.version = 5;
+    parts_frame(ui, &pa, 120, NULL, 0);
+    d = kui_damage(ui);
+    CHECK(d->count >= 1 && d->rects[0].h >= 120, "no parts: all of it");
+    kui_paint(ui, &s, false);
+    /* more than a frame keeps: all of it */
+    static struct gfx_rect many[KUI_CHANGED_MAX + 1];
+    for (uint32_t i = 0; i <= KUI_CHANGED_MAX; i++)
+        many[i] = (struct gfx_rect){ 0, 0, 1, 1 };
+    pa.version = 6;
+    parts_frame(ui, &pa, 120, many, KUI_CHANGED_MAX + 1);
+    d = kui_damage(ui);
+    CHECK(d->count >= 1 && d->rects[0].h >= 120, "too many parts: all of it");
+    kui_destroy(ui);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -4475,6 +4565,7 @@ int main(int argc, char **argv)
     test_focus_always(&dark);
     test_follow(&dark, &light);
     test_system_prefs();
+    test_changed_parts();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;

@@ -380,6 +380,7 @@ void kui_begin(kui_ui *ui, int32_t width, int32_t height)
     wipe_secrets(ui);                   /* the last frame's passwords (K522) */
     ui->building = true;
     ui->node_count = 0;
+    ui->changed_used = 0;
     ui->text[0] = '\0';
     ui->text_used = 1;                  /* offset 0 is always "" */
     ui->open_depth = 0;
@@ -468,6 +469,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     n->p.painter = NULL;
     n->p.detail = NULL;
     n->p.tooltip = NULL;
+    n->p.changed = NULL;
+    n->p.changed_count = 0;
     if (n->p.shortcut != 0 && !kui__shortcut_valid(n->p.shortcut))
         n->p.shortcut = 0;
     if (n->kind != KUI_LIST)
@@ -536,8 +539,18 @@ static int32_t add_node_at(struct kui_ui *ui, enum kui_kind kind, const struct k
     if (p != NULL && p->size >= sizeof(struct kui_props)) {
         if (p->name != NULL)
             keep_text(ui, p->name, strlen(p->name), &n->name, &n->name_len);
-        if (p->painter != NULL && kind == KUI_CUSTOM)
+        if (p->painter != NULL && kind == KUI_CUSTOM) {
             n->painter = *p->painter;
+            /* its changed parts, copied; too many: the whole element */
+            if (p->changed != NULL && p->changed_count > 0 &&
+                p->changed_count <= KUI_CHANGED_MAX - ui->changed_used) {
+                memcpy(&ui->changed[ui->changed_used], p->changed,
+                       p->changed_count * sizeof *p->changed);
+                n->changed = (uint16_t)ui->changed_used;
+                n->changed_count = (uint16_t)p->changed_count;
+                ui->changed_used += p->changed_count;
+            }
+        }
         if (p->placeholder != NULL && (kui__is_text((uint8_t)kind) || kind == KUI_SHAREBAR))
             keep_text(ui, p->placeholder, strlen(p->placeholder), &n->placeholder,
                       &n->placeholder_len);
@@ -1206,6 +1219,35 @@ void kui_textf(kui_ui *ui, const struct kui_props *p, const char *format, ...)
 
 /* ------------------------------------------------------------ the diff -- */
 
+/* A custom element that says which parts changed (kui_props.changed):
+ * if nothing but its painter's version differs from what was drawn, only
+ * those parts are damaged (true); else false, and the caller damages it
+ * all. The look is worked out again with the old version: the same hash
+ * means nothing else changed. */
+static bool only_parts(struct kui_ui *ui, int32_t i, const struct kui_record *r,
+                       struct gfx_rect shown)
+{
+    struct kui_node *n = &ui->nodes[i];
+    if (n->kind != KUI_CUSTOM || n->changed_count == 0 ||
+        memcmp(&shown, &r->shown, sizeof shown) != 0)
+        return false;
+    uint64_t version = n->painter.version;
+    n->painter.version = r->version;
+    bool same = kui__look(ui, i) == r->look;
+    n->painter.version = version;
+    if (!same)
+        return false;
+    for (uint32_t k = 0; k < n->changed_count; k++) {
+        struct gfx_rect part = ui->changed[n->changed + k];
+        part.x += n->r.x;
+        part.y += n->r.y;
+        part = gfx_rect_intersect(part, shown);
+        if (part.w > 0 && part.h > 0)
+            gfx_damage_add(&ui->damage, part);
+    }
+    return true;
+}
+
 /* Compare every node with what was drawn and damage what differs; then
  * remember what is drawn now. `old` is the last frame's table (its
  * unmatched records went away), or NULL when only state changed. */
@@ -1221,11 +1263,14 @@ static void diff(struct kui_ui *ui, struct kui_table *old)
         if (r->fresh) {
             gfx_damage_add(d, shown);
         } else if (look != r->look || memcmp(&shown, &r->shown, sizeof shown) != 0) {
-            gfx_damage_add(d, r->shown);
-            gfx_damage_add(d, shown);
+            if (!only_parts(ui, (int32_t)i, r, shown)) {
+                gfx_damage_add(d, r->shown);
+                gfx_damage_add(d, shown);
+            }
         }
         r->fresh = false;
         r->look = look;
+        r->version = n->painter.version;
         r->shown = shown;
     }
     if (old != NULL)
@@ -1334,6 +1379,7 @@ int kui_end(kui_ui *ui)
             r->anchor = was->anchor;
             r->shown = was->shown;
             r->look = was->look;
+            r->version = was->version;
             r->edit = was->edit;        /* moved, not shared */
             was->edit = NULL;
             r->fresh = false;

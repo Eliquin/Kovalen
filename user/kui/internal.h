@@ -42,6 +42,7 @@ struct kui_node {
                                            not used from here (copied below)  */
     struct kui_painter painter;
     uint32_t text, text_len;            /* offsets into the frame's text      */
+    uint16_t changed, changed_count;    /* a custom's parts in ui->changed    */
     uint32_t name, name_len;
     uint32_t record;                    /* index in the current record table  */
     /* styles and templates (TK2) */
@@ -92,6 +93,7 @@ struct kui_record {
     int32_t  view_w, view_h;            /* a list's inside, last laid out     */
     struct gfx_rect shown;              /* vis when last drawn                */
     uint64_t look;                      /* paint hash when last drawn         */
+    uint64_t version;                   /* a custom's painter version then    */
     uint32_t anchor;                    /* a KUI_MULTI list: where Shift ranges
                                            start, + 1 (0: none)              */
     bool     fresh;                     /* new this frame: nothing to compare */
@@ -160,6 +162,9 @@ struct kui_ui {
      * templates are added one after the other */
     struct { uint64_t serial; uint32_t first_template; } layouts[KUI_MAX_LAYOUTS];
     uint32_t layout_count;
+    /* this frame's changed parts of custom elements (kui_props.changed) */
+    struct gfx_rect changed[KUI_CHANGED_MAX];
+    uint32_t changed_used;
 
     /* drawing */
     struct gfx_damage damage;

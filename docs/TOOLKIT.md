@@ -814,7 +814,13 @@ and kui_run carries it out on its next turn, so a self-test checks them
 headless (`kui_app_title`, `kui_app_watching`, `kui_app_tray`). None of
 them is an element, so no agent action reaches them: only the
 program's own code. `cursor` is in layout files, the catalogue and
-the Lua binding too (K532: the 64th property). Still
+the Lua binding too (K532: the 64th property). For Terminal, a custom
+element can name the parts of it that changed (`kui_props.changed`,
+pixels from its top-left; at most `KUI_CHANGED_MAX` a frame): when
+nothing but its painter's version changed, kui damages only those parts
+and calls the painter with each as the clip, so a line of output
+redraws one row, not the whole text area. A program-only pointer, like
+`painter`: not in layout files. Still
 to come: 2 (several windows), 4 (drag and drop), 6 (the document
 element, the owner's design first) and 7's opening animation.
 

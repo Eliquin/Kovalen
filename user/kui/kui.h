@@ -605,7 +605,17 @@ struct kui_props {
                                            a msg; enum kui_cursor); 0, the
                                            arrow: the toolkit's own (a text
                                            box's I-beam, a splitter's arrows) */
+    /* 1.1 (TK7): a custom element whose painter's version changed and
+     * nothing else (not its place, size or state): only these parts of it
+     * are drawn again (pixels, from its top-left), not all of it - a
+     * terminal's changed rows. The painter is then called with the
+     * surface clipped to each part, and draws what it shows there now.
+     * kui copies them (at most KUI_CHANGED_MAX in a frame; past that, or
+     * NULL or 0, the whole element is drawn). */
+    const struct gfx_rect *changed;
+    uint32_t          changed_count;
 };
+#define KUI_CHANGED_MAX 256             /* changed parts kept in one frame    */
 /* A shortcut: modifiers (KUI_MOD_...) and a key (KUI_KEY_... or 'a'-'z'). */
 #define KUI_SHORTCUT(mods, key) ((uint32_t)(mods) << 16 | (uint32_t)(key))
 /* A shortcut as people read it ("Ctrl+Shift+S", "F5", "Delete"; a menu
