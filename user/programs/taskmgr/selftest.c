@@ -1397,6 +1397,275 @@ static void test_startup(void)
     settings_close(s);
 }
 
+/* ------------------------------------------------------------ the window -- */
+
+/*
+ * The window as a person (and an agent) uses it, without a screen
+ * (kui_app_*, scene.c's made-up machine): the rail and the page keys, the
+ * table's keys and clicks, sorting, the column menu from a right-click on
+ * a heading, typing to search, the process menu by keyboard and by
+ * right-click, End task with its confirmation (Esc, then Enter), the
+ * Properties box (Enter closes it), the Performance cards, the Services
+ * and Startup apps pages, the Settings page's radios, and Ctrl+Q. In a
+ * scene nothing reaches the system: main.c writes what it would have
+ * done into app.scene_log, and the checks read it.
+ */
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    win_time += 20;
+    scene_step(a, win_time);
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(a, &e);
+    win_step(a);
+    win_step(a);                        /* app_focus_later's timer */
+}
+
+static void win_text(kui_app *a, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    kui_app_event(a, &e);
+    win_step(a);
+    win_step(a);
+}
+
+static void win_click_at(kui_app *a, int32_t x, int32_t y, uint32_t button)
+{
+    static const uint32_t kinds[] = { KUI_EV_POINTER_MOVE, KUI_EV_POINTER_DOWN,
+                                      KUI_EV_POINTER_UP };
+    for (size_t i = 0; i < 3; i++) {
+        win_time += 400;                /* never a double-click */
+        struct kui_event e = { .size = sizeof e, .kind = kinds[i], .x = x, .y = y,
+                               .button = button, .time_ms = win_time };
+        kui_app_event(a, &e);
+        win_step(a);
+    }
+}
+
+static bool win_click(kui_app *a, kui_id id, uint32_t button)
+{
+    struct gfx_rect r = { 0 };
+    if (!kui_rect_of(kui_app_ui(a), id, &r) || r.w <= 0 || r.h <= 0)
+        return false;
+    win_click_at(a, r.x + r.w / 2, r.y + r.h / 2, button);
+    return true;
+}
+
+static int win_act(kui_app *a, kui_id id, int what, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, what, source, source == KUI_SOURCE_AGENT ? 7 : 0);
+    win_step(a);
+    win_step(a);
+    return r;
+}
+
+static kui_id win_id(const char *const *path, size_t count, const char *key, long n)
+{
+    kui_id id = view_id(path, count);
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static kui_id layer_item(const char *layer, long generation, const char *key, long n)
+{
+    kui_id id = kui_child_id(app_root_id(), generation < 0 ? kui_key(layer)
+                                                           : kui_key_n(layer, (uint64_t)generation));
+    return kui_child_id(id, n < 0 ? kui_key(key) : kui_key_n(key, (uint64_t)n));
+}
+
+static const char *const rail_path[] = { "tm", "body", "rail", "items" };
+static const char *const header_path[] = { "tm", "body", "content", "header" };
+static const char *const heads_path[] = { "tm", "body", "content", "page", "processes",
+                                          "heads" };
+static const char *const settings_speed_path[] = { "tm", "body", "content", "page",
+                                                   "settings", "sections", "left", "speed" };
+
+/* Whether the scene's log has the entry `what` (whole: "end 109" is not
+ * "suspend 109"). */
+static bool log_has(const char *what)
+{
+    size_t n = strlen(what);
+    for (const char *p = app.scene_log; (p = strstr(p, what)) != NULL; p++)
+        if ((p == app.scene_log || p[-1] == ';') && (p[n] == '\0' || p[n] == ';'))
+            return true;
+    return false;
+}
+
+static void test_window(void)
+{
+    kui_app *a = NULL;
+    int r = scene_open(&a);
+    CHECK_EQ(r, 0);
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    win_step(a);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+    CHECK(app.view_count > 9);          /* nine programs, the groups, the kernel */
+    CHECK(app.body_w > 600 && app.body_h > 400);
+
+    /* the rail: a click on Performance, Ctrl+Tab on to Services, Ctrl+1 back */
+    CHECK(win_click(a, win_id(rail_path, 4, "page", PAGE_PERFORMANCE), 1));
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    win_key(a, KUI_KEY_TAB, KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SERVICES);
+    win_key(a, KUI_KEY_TAB, KUI_MOD_CTRL | KUI_MOD_SHIFT);
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    win_key(a, '1', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+
+    /* the table: a click selects spin; Down moves on; End task follows */
+    kui_id list = processes_list_id();
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+    CHECK_EQ(app.selected_pid, 109);
+    CHECK_EQ(kui_focused(ui), list);
+    win_key(a, KUI_KEY_HOME, 0);
+    CHECK(app.selected_pid != 109 || app.focus_header >= 0);
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+
+    /* sorting: a heading's click, again reverses; Ctrl+Up ascending */
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_CPU), 1));
+    CHECK_EQ(app.sort_key, COLUMN_CPU);
+    CHECK(app.sort_descending);
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_CPU), 1));
+    CHECK(!app.sort_descending);
+    CHECK_EQ(app.selected_pid, 109);    /* the selection is a pid: it follows */
+
+    /* a right-click on a heading: the column menu; PID hidden, then shown */
+    CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NAME), 3));
+    CHECK_EQ(app.menu, MENU_COLUMNS);
+    bool had_pid = (app.columns & COLUMN_BIT(COLUMN_PID)) != 0;
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "col", COLUMN_PID),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+    CHECK_EQ((app.columns & COLUMN_BIT(COLUMN_PID)) != 0, !had_pid);
+    app_toggle_column(COLUMN_PID);
+    /* an agent asks for the same menu (KUI_ASKS_MENU): the same answer */
+    CHECK_EQ(win_act(a, win_id(heads_path, 6, "head", COLUMN_CPU), KUI_ACT_MENU,
+                     KUI_SOURCE_AGENT), 0);
+    CHECK_EQ(app.menu, MENU_COLUMNS);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+
+    /* the menu by keyboard (Shift+F10 on the table), Suspend from it */
+    CHECK_EQ(win_act(a, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_F10, KUI_MOD_SHIFT);
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_SUSPEND),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK(log_has("suspend 109"));
+    CHECK_STR(app.message, "spin (PID 109) is suspended: it uses no processor time until "
+                           "you resume it.");
+    /* a right-click on notepad: selected, its menu; Esc closes it */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 3));
+    CHECK_EQ(app.selected_pid, 107);
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(app.menu, MENU_NONE);
+
+    /* End task: Del asks; Esc keeps it; an agent can't press End; Enter ends */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(!log_has("end 109"));
+    CHECK(win_click(a, win_id(header_path, 4, "end", -1), 1));     /* the End task button */
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    uint32_t generation = 0;
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    kui_id end_button = kui_child_id(layer_item("dialog", generation, "buttons", -1),
+                                     kui_key("first"));
+    CHECK_EQ(win_act(a, end_button, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    CHECK(!log_has("end 109"));
+    win_key(a, KUI_KEY_ENTER, 0);       /* the keys start on End */
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("end 109"));
+    CHECK_STR(app.message, "spin (PID 109) was ended.");
+
+    /* Properties: Alt+Enter; the keys on Close, so Enter closes it */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 1));
+    win_key(a, KUI_KEY_ENTER, KUI_MOD_ALT);
+    CHECK_EQ(dialog_open_kind(), DIALOG_PROPERTIES);
+    CHECK_EQ(kui_focused(ui), dialog_default_id());
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+
+    /* type to search: the box takes the text, the table shows spin only */
+    CHECK_EQ(win_act(a, list, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_text(a, "sp");
+    CHECK_STR(app.filter, "sp");
+    CHECK_EQ(kui_focused(ui), view_search_id());
+    size_t programs = 0;
+    for (size_t i = 0; i < app.view_count; i++)
+        if (VIEW_IS_ROW(app.view[i]))
+            programs++;
+    CHECK_EQ(programs, 1);
+    CHECK_EQ(kui_act_text(ui, view_search_id(), "", 0, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_STR(app.filter, "");
+
+    /* ending ourselves closes the window (written down: "quit") */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 108)), 1));
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_END);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(log_has("quit"));
+    CHECK(!log_has("end 108"));
+
+    /* Performance: Down on the cards picks Memory */
+    win_key(a, '2', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PERFORMANCE);
+    CHECK_EQ(win_act(a, performance_cards_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_DOWN, 0);
+    CHECK_EQ(app.perf_selected, 1);
+
+    /* Services: a click selects diskk; Start is refused for a user, saying why */
+    win_key(a, '3', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SERVICES);
+    CHECK(win_click(a, kui_child_id(services_list_id(), kui_key_n("service", 4)), 1));
+    CHECK_STR(app.service_selected, "diskk");
+    app.message[0] = '\0';
+    services_do(SERVICE_START);
+    win_step(a);
+    CHECK(app.message[0] != '\0');
+    CHECK(!services_sending());
+
+    /* Startup apps: the switch says it can't save in a scene (no file) */
+    win_key(a, '4', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_STARTUP);
+    app.message[0] = '\0';
+    win_key(a, KUI_KEY_INSERT, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+
+    /* Settings: the Slow radio */
+    win_key(a, '5', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_SETTINGS);
+    CHECK(win_click(a, kui_child_id(win_id(settings_speed_path, 8, "speed-row", SPEED_SLOW),
+                                    kui_key_n("speed", SPEED_SLOW)), 1));
+    CHECK_EQ(app.speed, SPEED_SLOW);
+    CHECK_STR(app.message, "Updating every 4 seconds.");
+
+    /* the commands: agents find F5 and Ctrl+Q; Ctrl+Q closes */
+    app.scene_log[0] = '\0';
+    win_key(a, 'q', KUI_MOD_CTRL);
+    CHECK(log_has("quit"));
+    scene_close(a);
+}
+
 /* The window drawn headless (scene.c), its pixels hashed: the pictures
  * the Task Manager keeps when it moves to kui (TK7). A changed hash is
  * printed with the new number; the picture is looked at (--golden-out)
@@ -1443,6 +1712,7 @@ int selftest_run(void)
     test_services();
     test_startup();
     test_startup_impact();
+    test_window();
     test_pictures();
     printf("taskmgr selftest: %s (%d checks, %d failed)\n", failures ? "FAILED" : "passed",
            checks, failures);

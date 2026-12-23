@@ -1,15 +1,19 @@
 /*
- * scene.c - the Task Manager drawn headless from a made-up machine, for
- * its reference pictures (user/include/golden.h; PLAN.md TK7). The
- * self-test hashes them, so a change to the look is seen and looked at
+ * scene.c - the Task Manager headless on a made-up machine: its reference
+ * pictures (user/include/golden.h; PLAN.md TK7) and the machine the
+ * window's self-test drives (selftest.c, test_window). The self-test
+ * hashes the pictures, so a change to the look is seen and looked at
  * (`taskmgr --selftest --golden-out DIR` saves them).
  *
  * Nothing here asks the kernel or the desktop: four processors with a
  * minute of history, 8 GiB of memory, one disk and one network adapter,
  * nine programs and two of the kernel's threads, seen by the user alice
- * (uid 1000), and initk's services. The Task Manager's own pid is fixed
- * too (app.self_pid), so which row is "itself" never depends on the run.
- * The same state gives the same picture on every run.
+ * (uid 1000), initk's services and two startup apps. The Task Manager's
+ * own pid is fixed too (app.self_pid), so which row is "itself" never
+ * depends on the run, and app.scene keeps every action away from the
+ * system (main.c writes down what it would have done). The same state
+ * gives the same picture on every run: the clock stands still
+ * (app_now_ms, app_unix_time).
  */
 #include "taskmgr.h"
 #include "gfx/system.h"
@@ -63,10 +67,8 @@ static void scene_kthread(size_t k, uint64_t id, const char *name, uint64_t ns, 
 static void scene_machine(void)
 {
     memset(&app, 0, sizeof app);
-    ui_init();
     app.scene = true;
     app.self_pid = SCENE_PID;
-    app.visible = true;
     app.speed = SPEED_NORMAL;
     app.nav_expanded = true;
     app.columns = columns_default();
@@ -74,12 +76,7 @@ static void scene_machine(void)
     app.grouped = true;
     app.our_uid = 1000;
     app.our_uid_known = true;
-    app.hover_row = app.hover_column = app.hover_perf = app.hover_nav = -1;
-    app.hover_toggle = app.hover_setting = -1;
-    app.hover_service = app.hover_service_button = -1;
-    app.hover_startup = app.hover_startup_button = -1;
     app.focus_header = -1;
-    app.settings_focus = -1;
 
     struct monitor *m = &app.monitor;
     size_t n = 0;
@@ -244,10 +241,73 @@ static void scene_services(void)
     services_scene(rows, n);
 }
 
-static void key(uint16_t code)
+/* Two startup apps: one that started at the last login, one switched
+ * off that never did. */
+static void scene_startup(void)
 {
-    struct input_event e = { .key = code, .action = KEY_ACTION_PRESS };
-    menu_key(&e);
+    static struct startup_entry list[2];
+    memset(list, 0, sizeof list);
+    strlcpy(list[0].id, "notepad", sizeof list[0].id);
+    strlcpy(list[0].name, "Notepad", sizeof list[0].name);
+    strlcpy(list[0].program, "notepad", sizeof list[0].program);
+    list[0].enabled = true;
+    list[0].last_start = 1798761600 - 3600;
+    strlcpy(list[0].last_result, "started", sizeof list[0].last_result);
+    list[0].last_ok = true;
+    list[0].last_pid = 107;
+    list[0].impact = STARTUP_IMPACT_LOW;
+    strlcpy(list[1].id, "music", sizeof list[1].id);
+    strlcpy(list[1].name, "Music", sizeof list[1].name);
+    strlcpy(list[1].program, "music", sizeof list[1].program);
+    startup_scene(list, 2);
+}
+
+void scene_step(kui_app *a, uint64_t now_ms)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_tick(a, now_ms);            /* timers (app_focus_later's) */
+    kui_app_event(a, &none);            /* the messages, to update     */
+    kui_app_frame(a, SCENE_W, SCENE_H);
+}
+
+/* The made-up machine, before the window: what a scene shows is set
+ * between this and scene_start (a view is described again only for a
+ * message, so state set later shows at the next one). */
+static void scene_prepare(void)
+{
+    scene_machine();
+    scene_services();
+    scene_startup();
+}
+
+static int scene_start(kui_app **out)
+{
+    *out = NULL;
+    struct kui_app_def def = taskmgr_app_def(SCENE_W, SCENE_H);
+    int r = kui_app_create(&def, out);
+    if (r < 0) {
+        memset(&app, 0, sizeof app);
+        return r;
+    }
+    r = kui_app_frame(*out, SCENE_W, SCENE_H);
+    if (r < 0) {
+        scene_close(*out);
+        *out = NULL;
+    }
+    return r;
+}
+
+int scene_open(kui_app **out)
+{
+    scene_prepare();
+    return scene_start(out);
+}
+
+void scene_close(kui_app *a)
+{
+    if (a != NULL)
+        kui_app_destroy(a);
+    memset(&app, 0, sizeof app);
 }
 
 int taskmgr_scene(int which, struct gfx_surface *out)
@@ -257,20 +317,14 @@ int taskmgr_scene(int which, struct gfx_surface *out)
         memset(out, 0, sizeof *out);
         return -ENOMEM;
     }
-    scene_machine();
+    scene_prepare();
     switch (which) {
     case TASKMGR_SCENE_PROCESSES:
-        app.page = PAGE_PROCESSES;
         app.selected_pid = 107;         /* notepad */
         break;
     case TASKMGR_SCENE_MENU:
-        /* spin's menu, the keys on Set priority and its submenu open */
-        app.page = PAGE_PROCESSES;
-        app.selected_pid = 109;
-        open_process_menu(360, 260);
-        for (int i = 0; i < 8; i++)
-            key(KEY_DOWN);
-        key(KEY_RIGHT);
+        app.selected_pid = 109;         /* spin, its menu open */
+        app_open_menu(MENU_PROCESS, 360, 260);
         break;
     case TASKMGR_SCENE_CPU:
         app.page = PAGE_PERFORMANCE;
@@ -282,14 +336,28 @@ int taskmgr_scene(int which, struct gfx_surface *out)
         break;
     case TASKMGR_SCENE_SERVICES:
         app.page = PAGE_SERVICES;
-        scene_services();
         strlcpy(app.service_selected, "diskk", sizeof app.service_selected);
         break;
     default:
         break;
     }
-    taskmgr_picture(out);
-    menu_close();
-    memset(&app, 0, sizeof app);
+    kui_app *a = NULL;
+    int r = scene_start(&a);
+    if (r < 0) {
+        gfx_surface_free(out);
+        return r;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    if (which == TASKMGR_SCENE_MENU) {
+        /* the keys on Properties, as the old picture has them */
+        scene_step(a, 1000);
+        kui_id menu = kui_child_id(app_root_id(), kui_key_n("menu", app.menu_generation));
+        kui_act(ui, kui_child_id(menu, kui_key_n("act", ACT_PROPERTIES)), KUI_ACT_FOCUS,
+                KUI_SOURCE_PERSON, 0);
+    }
+    scene_step(a, 1000);
+    scene_step(a, 1000);                /* a size a page measured, laid out */
+    kui_paint(ui, out, true);
+    scene_close(a);
     return 0;
 }

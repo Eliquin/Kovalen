@@ -10,12 +10,12 @@
  * THE COLUMNS
  * Fourteen are available (model.c's column_info: PID, status, user, CPU,
  * CPU time, memory, threads, handles, parent, start time, file, command
- * line, priority); a right-click on the headings (or the Menu key with nothing
- * selected) opens a menu of check marks to choose, as in Windows, and the
- * Settings page has the same list. model.c's columns_layout() decides
- * the widths: when the window is narrow, the least important chosen
- * columns are left out of the layout - never squeezed into "..." - and
- * come back when it widens.
+ * line, priority); a right-click on the headings (or the Menu key with
+ * nothing selected) opens a menu of check marks to choose, as in Windows,
+ * and the Settings page has the same list. model.c's columns_layout()
+ * decides the widths from the table's measured width: when the window is
+ * narrow, the least important chosen columns are left out of the layout -
+ * never squeezed into "..." - and come back when it widens.
  *
  * GROUPS
  * As Windows' "Apps / Background processes / Windows processes": your
@@ -23,9 +23,9 @@
  * root's, the service accounts', the login screen's, and the kernel's own
  * line (its threads, the processor time no program accounts for) - then
  * other people's, if any run (model.c, process_group). Each group has a
- * header that folds it (click it, or Left/Right/Enter on it); sorting
- * works within each group. The grouping can be switched off (the column
- * menu, the Settings page): then it is one plain list as before.
+ * header that folds it (click it, or Left/Right/Enter/Space on it);
+ * sorting works within each group. The grouping can be switched off (the
+ * column menu, the Settings page): then it is one plain list.
  *
  * THE SELECTION IS A PID, NOT A ROW NUMBER
  * The table is rebuilt at every sample: programs start and end, and sorted
@@ -35,64 +35,36 @@
  * each refresh finds that pid's new row. If the program is gone, nothing
  * is selected (and End task is disabled) rather than something else.
  *
- * The scroll position is the first row shown, kept across refreshes and
- * only clamped when the list got shorter. Only the rows on screen are
- * drawn (plus one partly shown), so a hundred programs cost no more to
- * draw than twenty.
+ * THE TABLE IS A kui LIST
+ * kui keeps the scroll position, the keyboard (Up/Down, PgUp/PgDn,
+ * Home/End move and say so with the new index; Enter and a double-click
+ * activate: Properties; Left/Right fold a group) and draws only the rows
+ * in sight - the view describes just those (kui_list's range), so a
+ * hundred programs cost no more than twenty. Each row's key is its pid
+ * (a header's its group, a kernel thread's its id), so a re-sort moves
+ * rows instead of rewriting them. The kernel's line and its threads are
+ * rows with a message of their own: a click on them selects nothing, and
+ * the keys pass over them.
  *
- * KEYS (with the table focused, i.e. the search box not)
+ * KEYS (with the table focused; main.c sends what the list doesn't use)
  *   Up/Down, PgUp/PgDn, Home/End   select
  *   Del / Shift+Del                End task / End process tree
  *   Enter, Alt+Enter               Properties
  *   Ctrl+C                         copy the program's details
  *   Ctrl+Left/Right                sort by the previous/next column
  *   Ctrl+Up/Down                   sort ascending/descending
- *   Menu, Shift+F10                the context menu (main.c)
+ *   Menu, Shift+F10                the context menu
  */
 #include "taskmgr.h"
 
-#define HEADER_HEIGHT  52
-#define ROW_HEIGHT     28
-#define FOOTER_HEIGHT  30
-#define SCROLLBAR_W    10
+#define TOTALS_H       24           /* the totals over CPU and Memory   */
+#define HEADER_H       28           /* kui's header-height token         */
+#define ROW_H          28
+#define FOOTER_H       30
 #define CELL_PAD       10
-#define DOUBLE_CLICK_MS 450
-
-/* Where everything is, for a given body rectangle. */
-struct table {
-    struct gfx_rect header, rows, footer, track;
-    int32_t col_x[COLUMN_COUNT], col_w[COLUMN_COUNT];   /* col_w 0 = not shown */
-    int32_t right;                                      /* end of the last one */
-    size_t  visible_rows;
-    bool    scrollable;
-};
-
-static void table_compute(const struct layout *l, struct table *t)
-{
-    struct gfx_rect b = l->body;
-    t->header = gfx_rect_make(b.x, b.y, b.w, HEADER_HEIGHT);
-    t->footer = gfx_rect_make(b.x, b.y + b.h - FOOTER_HEIGHT, b.w, FOOTER_HEIGHT);
-    int32_t rows_h = b.h - HEADER_HEIGHT - FOOTER_HEIGHT;
-    t->rows = gfx_rect_make(b.x, b.y + HEADER_HEIGHT, b.w, rows_h > 0 ? rows_h : 0);
-    t->visible_rows = t->rows.h > 0 ? (size_t)(t->rows.h / ROW_HEIGHT) : 0;
-    t->scrollable = app.view_count > t->visible_rows;
-    t->track = t->scrollable
-             ? gfx_rect_make(t->rows.x + t->rows.w - SCROLLBAR_W - 2, t->rows.y + 2,
-                             SCROLLBAR_W, t->rows.h - 4)
-             : gfx_rect_make(0, 0, 0, 0);
-    int32_t available = b.w - (t->scrollable ? SCROLLBAR_W + 4 : 0);
-    columns_layout(app.columns, available, t->col_w);
-    int32_t x = b.x;
-    for (int c = 0; c < COLUMN_COUNT; c++) {
-        t->col_x[c] = x;
-        x += t->col_w[c];
-    }
-    t->right = x;
-}
-
-/* The size of the table the last time it was laid out: keyboard paging
- * and refreshes need it between draws. */
-static size_t last_visible_rows = 10;
+#define SCROLL_ROOM    14           /* the scroll bar's lane, when it has one */
+#define NAME_INDENT    16           /* rows under their group's title     */
+#define KTHREAD_INDENT 66           /* kernel threads under "Kernel"      */
 
 /* ---------------------------------------------------------------- view -- */
 
@@ -129,23 +101,6 @@ const struct proc_row *processes_selected(void)
     return i < 0 ? NULL : row_at((size_t)i);
 }
 
-static void clamp_scroll(void)
-{
-    size_t max = app.view_count > last_visible_rows ? app.view_count - last_visible_rows : 0;
-    if (app.scroll > max)
-        app.scroll = max;
-}
-
-/* Scroll just enough to show row i. */
-static void ensure_visible(size_t i)
-{
-    if (i < app.scroll)
-        app.scroll = i;
-    else if (last_visible_rows > 0 && i >= app.scroll + last_visible_rows)
-        app.scroll = i - last_visible_rows + 1;
-    clamp_scroll();
-}
-
 void processes_refresh_view(void)
 {
     const struct monitor *m = &app.monitor;
@@ -168,9 +123,6 @@ void processes_refresh_view(void)
         app.selected_pid = 0;
         app.focus_header = -1;
     }
-    if (app.hover_row >= (int)app.view_count)
-        app.hover_row = -1;
-    clamp_scroll();
 }
 
 void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t memory_size)
@@ -180,11 +132,17 @@ void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t me
     snprintf(memory, memory_size, "%u%%", (m->memory_permille + 5) / 10);
 }
 
+kui_id processes_list_id(void)
+{
+    static const char *const path[] = { "tm", "body", "content", "page", "processes", "rows" };
+    return view_id(path, 6);
+}
+
 /* ---------------------------------------------------------- cell text -- */
 
 /*
  * "Started" is a clock time: now minus the program's age. The clock
- * (unix_time) is a system call, so a redraw asks it once and every row
+ * (unix_time) is a system call, so a frame asks it once and every row
  * uses that answer (clock_now).
  */
 struct clock_now {
@@ -194,9 +152,12 @@ struct clock_now {
 
 static void clock_read(struct clock_now *c)
 {
-    c->uptime = uptime_ms();
+    c->uptime = app_now_ms();
     c->unix_seconds = 0;
-    unix_time(&c->unix_seconds);
+    if (app.scene)
+        c->unix_seconds = 1798761600;   /* 2027-01-01 00:00:00 UTC: fixed */
+    else
+        unix_time(&c->unix_seconds);
 }
 
 static void cell_text(const struct proc_row *row, enum column c, const struct clock_now *now,
@@ -254,73 +215,108 @@ void processes_cell_text(const struct proc_row *row, enum column c, char *out, s
     cell_text(row, c, &now, out, size);
 }
 
-/* ------------------------------------------------------------- drawing -- */
+/* ------------------------------------------------------------- the view -- */
 
-static void draw_header(struct gfx_surface *s, const struct table *t)
+/* The widths of this frame's columns (points; 0: not shown). */
+static int32_t widths[COLUMN_COUNT];
+
+static uint8_t column_align(int c)
 {
-    gfx_fill_rect(s, t->header, COLOR_PANEL);
+    return column_info[c].numeric ? KUI_END : KUI_START;
+}
+
+/* A cell of plain text in column c, `width` points. */
+static void text_cell(kui_ui *ui, int c, int32_t width, const char *text,
+                      enum kui_color_token color)
+{
+    kui_text(ui, text, KUI_KEY_N("c", (uint64_t)c), .width = KUI_FIXED(width),
+             .height = KUI_GROW, .pad = { .left = CELL_PAD, .right = CELL_PAD },
+             .text_align = column_align(c), .color = KUI_TOKEN(color));
+}
+
+/* A cell with a see-through "heat" chip behind it (2 points in from the
+ * row's edges), as Windows tints its busy CPU and Memory cells. */
+static void heat_cell(kui_ui *ui, int c, const char *text, uint32_t permille,
+                      enum kui_color_token color)
+{
+    uint32_t heat = heat_color(permille);
+    if (heat == 0) {
+        text_cell(ui, c, widths[c], text, color);
+        return;
+    }
+    kui_column(ui, KUI_KEY_N("c", (uint64_t)c), .width = KUI_FIXED(widths[c]),
+               .height = KUI_GROW, .pad = KUI_EDGES(2)) {
+        kui_text(ui, text, KUI_KEY("t"), .width = KUI_GROW, .height = KUI_GROW,
+                 .pad = { .left = CELL_PAD - 2, .right = CELL_PAD - 2 },
+                 .text_align = column_align(c), .background = KUI_ARGB(heat), .radius = 5,
+                 .color = KUI_TOKEN(color));
+    }
+}
+
+/* The Name cell: an indent, an icon (none for a kernel thread), the
+ * name. */
+static void name_cell(kui_ui *ui, int32_t indent, const struct gfx_surface *picture,
+                      const char *text, enum kui_color_token color)
+{
+    kui_row(ui, KUI_KEY_N("c", COLUMN_NAME), .width = KUI_FIXED(widths[COLUMN_NAME]),
+            .height = KUI_GROW, .align_y = KUI_CENTER,
+            .pad = { .left = CELL_PAD + 4 + indent, .right = CELL_PAD }, .gap = 10) {
+        if (picture != NULL)
+            kui_image(ui, KUI_KEY("icon"), .image = picture, .width = KUI_FIXED(16),
+                      .height = KUI_FIXED(16));
+        kui_text(ui, text, KUI_KEY("name"), .width = KUI_GROW, .color = KUI_TOKEN(color));
+    }
+}
+
+/* The totals over the headings and the headings themselves. */
+static void headings(kui_ui *ui)
+{
     char totals[2][16];
     processes_header_totals(totals[0], sizeof totals[0], totals[1], sizeof totals[1]);
-    for (int c = 0; c < COLUMN_COUNT; c++) {
-        if (t->col_w[c] == 0)
-            continue;
-        struct gfx_rect cell = gfx_rect_make(t->col_x[c], t->header.y, t->col_w[c],
-                                             t->header.h);
-        if (app.hover_column == c)
-            gfx_fill_round_rect(s, gfx_rect_make(cell.x + 2, cell.y + 3, cell.w - 4, cell.h - 7),
-                                6, COLOR_HOVER);
-        struct gfx_rect text = gfx_rect_inset(cell, -CELL_PAD);
-        enum gfx_align align = column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT;
-        /* CPU and Memory show the machine's total above the label, as in
-         * Windows: "23%" over "CPU". Top to bottom the cell holds the sort
-         * chevron (y+4), the total (y+11..33) and the label (y+32..48),
-         * so the chevron never touches the total's digits. */
-        if (c == COLUMN_CPU || c == COLUMN_MEMORY)
-            gfx_draw_text_in(s, fonts.medium, gfx_rect_make(text.x, cell.y + 11, text.w, 22),
-                             totals[c == COLUMN_CPU ? 0 : 1], align, COLOR_TEXT);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(text.x, cell.y + 32, text.w, 16),
-                         column_info[c].label, align, COLOR_TEXT_2);
-        if (app.sort_key == (enum column)c)
-            icon_chevron(s, cell.x + cell.w / 2, cell.y + 4, !app.sort_descending,
-                         COLOR_TEXT_2);
-        if (c > 0)
-            gfx_draw_vline(s, cell.x, cell.y + 6, cell.h - 12, COLOR_STROKE);
+    kui_row(ui, KUI_KEY("totals"), .width = KUI_GROW, .height = KUI_FIXED(TOTALS_H),
+            .align_y = KUI_END) {
+        for (int c = 0; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            /* CPU and Memory show the machine's total above the label, as
+             * in Windows: "23%" over "CPU". */
+            const char *text = c == COLUMN_CPU ? totals[0] : c == COLUMN_MEMORY ? totals[1] : "";
+            kui_text(ui, text, KUI_KEY_N("total", (uint64_t)c), .width = KUI_FIXED(widths[c]),
+                     .pad = { .left = CELL_PAD, .right = CELL_PAD },
+                     .text_align = column_align(c), .font = KUI_FONT(KUI_F_SUBTITLE),
+                     .name = c == COLUMN_CPU ? "CPU in all" : c == COLUMN_MEMORY ? "Memory in use"
+                                                                                : NULL);
+        }
     }
-    gfx_draw_hline(s, t->header.x, t->header.y + t->header.h - 1, t->header.w, COLOR_STROKE);
+    /* 28 points with the line under them, as before */
+    kui_row(ui, KUI_KEY("heads"), .width = KUI_GROW, .height = KUI_FIXED(HEADER_H - 1)) {
+        for (int c = 0; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            bool sorted = app.sort_key == (enum column)c;
+            kui_header(ui, column_info[c].label, KUI_KEY_N("head", (uint64_t)c),
+                       .width = KUI_FIXED(widths[c]), .height = KUI_GROW, .checked = sorted,
+                       .variant = sorted && app.sort_descending ? 1 : 0,
+                       .msg = MSG_SORT_0 + (uint32_t)c, .text_align = column_align(c),
+                       .flags = KUI_ASKS_MENU, .value = c,
+                       .tooltip = "Sort by this column; right-click to choose the columns");
+        }
+    }
+    kui_separator(ui);
 }
 
-/* A see-through "heat" chip behind a busy cell. */
-static void heat_chip(struct gfx_surface *s, const struct table *t, enum column c, int32_t y,
-                      uint32_t permille)
-{
-    uint32_t color = heat_color(permille);
-    if (t->col_w[c] == 0 || color == 0)
-        return;
-    gfx_fill_round_rect(s, gfx_rect_make(t->col_x[c] + 2, y + 2, t->col_w[c] - 4,
-                                         ROW_HEIGHT - 4), 5, color);
-}
-
-/* A group's header: a chevron, its title and count, and its share of
- * the CPU and the memory in those columns. */
-static void draw_group_header(struct gfx_surface *s, const struct table *t, size_t view_index,
-                              int32_t y)
+/* A group's header: a chevron, its title and count, and its share of the
+ * CPU and the memory in those columns. */
+static void group_header(kui_ui *ui, size_t i)
 {
     const struct monitor *m = &app.monitor;
-    enum proc_group g = VIEW_GROUP(app.view[view_index]);
+    enum proc_group g = VIEW_GROUP(app.view[i]);
     bool folded = (app.collapsed & (1u << g)) != 0;
-    struct gfx_rect pill = gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
-                                         ROW_HEIGHT - 2);
-    if (app.selected_pid == 0 && app.focus_header == (int)g)
-        gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
-    else if ((int)view_index == app.hover_row)
-        gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
-    look_chevron(s, (float)(t->rows.x + 16), (float)y + ROW_HEIGHT / 2.0f, folded ? 3 : 1,
-                 COLOR_TEXT_2);
     size_t members = 0;
     uint32_t cpu = 0;
     uint64_t memory = 0;
-    for (size_t i = 0; i < m->row_count; i++) {
-        const struct proc_row *r = &m->rows[i];
+    for (size_t k = 0; k < m->row_count; k++) {
+        const struct proc_row *r = &m->rows[k];
         if (process_group(r, app.our_uid) != g || !row_matches(r, app.filter))
             continue;
         members++;
@@ -332,182 +328,137 @@ static void draw_group_header(struct gfx_surface *s, const struct table *t, size
         cpu += app.kernel.cpu_permille;
         memory += app.kernel.memory_bytes;
     }
-    char text[96];
-    snprintf(text, sizeof text, "%s (%zu)", group_title(g), members);
-    gfx_draw_text_in(s, fonts.bold, gfx_rect_make(t->rows.x + 32, y, t->col_w[COLUMN_NAME] +
-                                                  t->col_w[COLUMN_PID], ROW_HEIGHT),
-                     text, GFX_ALIGN_LEFT, COLOR_TEXT);
-    if (t->col_w[COLUMN_CPU] > 0) {
-        format_permille(cpu > PERMILLE_MAX ? PERMILLE_MAX : cpu, text, sizeof text);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(t->col_x[COLUMN_CPU] + CELL_PAD, y,
-                                                        t->col_w[COLUMN_CPU] - 2 * CELL_PAD,
-                                                        ROW_HEIGHT),
-                         text, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
-    }
-    if (t->col_w[COLUMN_MEMORY] > 0) {
-        format_bytes(memory, text, sizeof text);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(t->col_x[COLUMN_MEMORY] + CELL_PAD, y,
-                                                        t->col_w[COLUMN_MEMORY] - 2 * CELL_PAD,
-                                                        ROW_HEIGHT),
-                         text, GFX_ALIGN_RIGHT, COLOR_TEXT_2);
+    char title[96], text[32];
+    snprintf(title, sizeof title, "%s (%zu)", group_title(g), members);
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("group", (uint64_t)g), .msg = MSG_GROUP_ROW,
+             .checked = app.selected_pid == 0 && app.focus_header == (int)g,
+             .align_y = KUI_CENTER, .name = title) {
+        /* The title may run over the PID column (it is short). */
+        int32_t first = widths[COLUMN_NAME] + widths[COLUMN_PID];
+        kui_row(ui, KUI_KEY("title"), .width = KUI_FIXED(first), .height = KUI_GROW,
+                .align_y = KUI_CENTER, .pad = { .left = 8, .right = CELL_PAD }, .gap = 8) {
+            kui_mark(ui, KUI_KEY("fold"), .mark = folded ? KUI_MARK_CHEVRON_RIGHT
+                                                         : KUI_MARK_CHEVRON_DOWN,
+                     .width = KUI_FIXED(16), .height = KUI_FIXED(16),
+                     .color = KUI_TOKEN(KUI_C_TEXT_2));
+            kui_text(ui, title, KUI_KEY("text"), .width = KUI_GROW,
+                     .font = KUI_FONT(KUI_F_STRONG));
+        }
+        for (int c = COLUMN_PID + 1; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            text[0] = '\0';
+            if (c == COLUMN_CPU)
+                format_permille(cpu > PERMILLE_MAX ? PERMILLE_MAX : cpu, text, sizeof text);
+            else if (c == COLUMN_MEMORY)
+                format_bytes(memory, text, sizeof text);
+            text_cell(ui, c, widths[c], text, KUI_C_TEXT_2);
+        }
     }
 }
 
 /* The kernel's own line: not a program (no pid, nothing to end). */
-static void draw_kernel_line(struct gfx_surface *s, const struct table *t, int32_t y)
+static void kernel_line(kui_ui *ui, size_t i)
 {
     char text[64];
-    for (int c = 0; c < COLUMN_COUNT; c++) {
-        if (t->col_w[c] == 0)
-            continue;
-        struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
-                                             t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
-        text[0] = '\0';
-        switch ((enum column)c) {
-        case COLUMN_NAME:
-            icon_app(s, cell.x + 4 + 16, y + (ROW_HEIGHT - 16) / 2, 16, true);
-            cell.x += 46;
-            cell.w -= 46;
-            strlcpy(text, "Kernel", sizeof text);
-            break;
-        case COLUMN_STATUS:  strlcpy(text, "Running", sizeof text); break;
-        case COLUMN_USER:    strlcpy(text, "root", sizeof text); break;
-        case COLUMN_CPU:     format_permille(app.kernel.cpu_permille, text, sizeof text); break;
-        case COLUMN_MEMORY:  format_bytes(app.kernel.memory_bytes, text, sizeof text); break;
-        case COLUMN_THREADS: snprintf(text, sizeof text, "%u", app.kernel.threads); break;
-        case COLUMN_PID:     strlcpy(text, "-", sizeof text); break;
-        default: break;
+    kui_item(ui, .value = (int32_t)i, KUI_KEY("kernel"), .msg = MSG_KERNEL_ROW,
+             .align_y = KUI_CENTER, .name = "Kernel") {
+        for (int c = 0; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            if (c == COLUMN_NAME) {
+                name_cell(ui, NAME_INDENT, icon(ICON_APP_SYSTEM), "Kernel", KUI_C_TEXT);
+                continue;
+            }
+            text[0] = '\0';
+            switch ((enum column)c) {
+            case COLUMN_STATUS:  strlcpy(text, "Running", sizeof text); break;
+            case COLUMN_USER:    strlcpy(text, "root", sizeof text); break;
+            case COLUMN_CPU:     format_permille(app.kernel.cpu_permille, text, sizeof text); break;
+            case COLUMN_MEMORY:  format_bytes(app.kernel.memory_bytes, text, sizeof text); break;
+            case COLUMN_THREADS: snprintf(text, sizeof text, "%u", app.kernel.threads); break;
+            case COLUMN_PID:     strlcpy(text, "-", sizeof text); break;
+            default:             break;
+            }
+            bool quiet = c == COLUMN_STATUS || c == COLUMN_USER;
+            text_cell(ui, c, widths[c], text, quiet ? KUI_C_TEXT_2 : KUI_C_TEXT);
         }
-        bool quiet = c == COLUMN_STATUS || c == COLUMN_USER;
-        gfx_draw_text_in(s, fonts.normal, cell, text,
-                         column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
-                         quiet ? COLOR_TEXT_2 : COLOR_TEXT);
     }
 }
 
 /* One of the kernel's threads (K145), indented under the kernel's line:
  * its name, state and CPU; nothing to end or select. */
-static void draw_kthread_row(struct gfx_surface *s, const struct table *t,
-                             const struct kthread_row *k, int32_t y)
+static void kthread_row(kui_ui *ui, size_t i, const struct kthread_row *k)
 {
-    if (k->state == KERNEL_THREAD_RUNNING || k->cpu_permille > 0)
-        heat_chip(s, t, COLUMN_CPU, y, k->cpu_permille * 3 / 2);
     char text[64];
-    for (int c = 0; c < COLUMN_COUNT; c++) {
-        if (t->col_w[c] == 0)
-            continue;
-        struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
-                                             t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
-        text[0] = '\0';
-        switch ((enum column)c) {
-        case COLUMN_NAME:
-            cell.x += 66;               /* under the kernel's name */
-            cell.w -= 66;
-            strlcpy(text, k->name, sizeof text);
-            break;
-        case COLUMN_STATUS:   strlcpy(text, kthread_state_text(k), sizeof text); break;
-        case COLUMN_USER:     strlcpy(text, "root", sizeof text); break;
-        case COLUMN_CPU:      format_permille(k->cpu_permille, text, sizeof text); break;
-        case COLUMN_CPU_TIME: format_cpu_time(k->cpu_ns / 1000000, text, sizeof text); break;
-        case COLUMN_THREADS:  strlcpy(text, "1", sizeof text); break;
-        case COLUMN_PID:      strlcpy(text, "-", sizeof text); break;
-        default: break;
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("kthread", k->id), .msg = MSG_KERNEL_ROW,
+             .align_y = KUI_CENTER, .name = k->name) {
+        for (int c = 0; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            if (c == COLUMN_NAME) {
+                name_cell(ui, KTHREAD_INDENT - 4, NULL, k->name, KUI_C_TEXT_2);
+                continue;
+            }
+            text[0] = '\0';
+            switch ((enum column)c) {
+            case COLUMN_STATUS:   strlcpy(text, kthread_state_text(k), sizeof text); break;
+            case COLUMN_USER:     strlcpy(text, "root", sizeof text); break;
+            case COLUMN_CPU:      format_permille(k->cpu_permille, text, sizeof text); break;
+            case COLUMN_CPU_TIME: format_cpu_time(k->cpu_ns / 1000000, text, sizeof text); break;
+            case COLUMN_THREADS:  strlcpy(text, "1", sizeof text); break;
+            case COLUMN_PID:      strlcpy(text, "-", sizeof text); break;
+            default:              break;
+            }
+            enum kui_color_token color = c == COLUMN_CPU ? KUI_C_TEXT_2 : KUI_C_TEXT_3;
+            if (c == COLUMN_CPU && (k->state == KERNEL_THREAD_RUNNING || k->cpu_permille > 0))
+                heat_cell(ui, c, text, k->cpu_permille * 3 / 2, color);
+            else
+                text_cell(ui, c, widths[c], text, color);
         }
-        bool quiet = c != COLUMN_NAME && c != COLUMN_CPU;
-        gfx_draw_text_in(s, fonts.normal, cell, text,
-                         column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
-                         quiet ? COLOR_TEXT_3 : COLOR_TEXT_2);
     }
 }
 
-static void draw_row(struct gfx_surface *s, const struct table *t, size_t view_index,
-                     int32_t y, const struct clock_now *now)
+static void program_row(kui_ui *ui, size_t i, const struct proc_row *row,
+                        const struct clock_now *now)
 {
     const struct monitor *m = &app.monitor;
-    if (VIEW_IS_HEADER(app.view[view_index])) {
-        draw_group_header(s, t, view_index, y);
-        return;
-    }
-    if (VIEW_IS_KTHREAD(app.view[view_index])) {
-        size_t k = VIEW_KTHREAD_INDEX(app.view[view_index]);
-        if ((int)view_index == app.hover_row)
-            gfx_fill_round_rect(s, gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
-                                                 ROW_HEIGHT - 2), 6, COLOR_HOVER);
-        if (k < m->kthread_count)
-            draw_kthread_row(s, t, &m->kthreads[k], y);
-        return;
-    }
-    if (app.view[view_index] == VIEW_KERNEL) {
-        if ((int)view_index == app.hover_row)
-            gfx_fill_round_rect(s, gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
-                                                 ROW_HEIGHT - 2), 6, COLOR_HOVER);
-        draw_kernel_line(s, t, y);
-        return;
-    }
-    const struct proc_row *row = &m->rows[app.view[view_index]];
-    bool selected = row->pid == app.selected_pid;
-
-    /* The heat tint of the busy cells first; the selection and hover
-     * pills go over it, so a selected hot row still shows its warmth. */
-    if (!row->finished)
-        heat_chip(s, t, COLUMN_CPU, y, row->cpu_permille * 3 / 2);
-    /* A program holding a quarter of the RAM is "hot". */
-    uint64_t total = m->system.ram_managed;
-    uint32_t share = total > 0 ? (uint32_t)(row->memory_bytes * PERMILLE_MAX / total) : 0;
-    heat_chip(s, t, COLUMN_MEMORY, y, share * 4);
-
-    struct gfx_rect pill = gfx_rect_make(t->rows.x + 2, y + 1, t->right - t->rows.x - 4,
-                                         ROW_HEIGHT - 2);
-    if (selected)
-        gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
-    else if ((int)view_index == app.hover_row)
-        gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
-
-    uint32_t color = row->finished ? COLOR_TEXT_DISABLED : COLOR_TEXT;
+    enum kui_color_token color = row->finished ? KUI_C_DISABLED : KUI_C_TEXT;
     char text[PROCESS_DETAIL_TEXT_MAX];
-    for (int c = 0; c < COLUMN_COUNT; c++) {
-        if (t->col_w[c] == 0)
-            continue;
-        struct gfx_rect cell = gfx_rect_make(t->col_x[c] + CELL_PAD, y,
-                                             t->col_w[c] - 2 * CELL_PAD, ROW_HEIGHT);
-        if (c == COLUMN_NAME) {
-            /* In groups, the rows sit under their header's title. */
-            int32_t indent = app.grouped ? 16 : 0;
-            icon_app(s, cell.x + 4 + indent, y + (ROW_HEIGHT - 16) / 2, 16,
-                     (row->flags & PROCESS_ENTRY_SYSTEM) != 0);
-            cell.x += 30 + indent;
-            cell.w -= 30 + indent;
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("pid", (uint64_t)row->pid),
+             .checked = row->pid == app.selected_pid, .align_y = KUI_CENTER,
+             .name = row->name) {
+        for (int c = 0; c < COLUMN_COUNT; c++) {
+            if (widths[c] == 0)
+                continue;
+            cell_text(row, (enum column)c, now, text, sizeof text);
+            if (c == COLUMN_NAME) {
+                name_cell(ui, app.grouped ? NAME_INDENT : 0,
+                          icon((row->flags & PROCESS_ENTRY_SYSTEM) ? ICON_APP_SYSTEM : ICON_APP),
+                          text, color);
+                continue;
+            }
+            bool quiet = !row->finished && (c == COLUMN_STATUS || c == COLUMN_PATH ||
+                                            c == COLUMN_COMMAND || c == COLUMN_USER);
+            enum kui_color_token tone = quiet ? KUI_C_TEXT_2 : color;
+            if (c == COLUMN_CPU && !row->finished) {
+                heat_cell(ui, c, text, row->cpu_permille * 3 / 2, tone);
+            } else if (c == COLUMN_MEMORY) {
+                /* A program holding a quarter of the RAM is "hot". */
+                uint64_t total = m->system.ram_managed;
+                uint32_t share = total > 0 ? (uint32_t)(row->memory_bytes * PERMILLE_MAX / total)
+                                           : 0;
+                heat_cell(ui, c, text, share > PERMILLE_MAX / 4 ? PERMILLE_MAX : share * 4, tone);
+            } else {
+                text_cell(ui, c, widths[c], text, tone);
+            }
         }
-        cell_text(row, (enum column)c, now, text, sizeof text);
-        bool quiet = !row->finished && (c == COLUMN_STATUS || c == COLUMN_PATH ||
-                                        c == COLUMN_COMMAND || c == COLUMN_USER);
-        gfx_draw_text_in(s, fonts.normal, cell, text,
-                         column_info[c].numeric ? GFX_ALIGN_RIGHT : GFX_ALIGN_LEFT,
-                         quiet ? COLOR_TEXT_2 : color);
     }
 }
 
-/* The scroll bar's thumb for the current scroll position. */
-static struct gfx_rect thumb_rect(const struct table *t)
-{
-    if (!t->scrollable || app.view_count == 0)
-        return gfx_rect_make(0, 0, 0, 0);
-    int32_t h = (int32_t)((int64_t)t->track.h * (int64_t)t->visible_rows /
-                          (int64_t)app.view_count);
-    if (h < 24)
-        h = 24;
-    if (h > t->track.h)
-        h = t->track.h;
-    size_t max = app.view_count - t->visible_rows;
-    int32_t y = t->track.y + (max > 0 ? (int32_t)((int64_t)(t->track.h - h) *
-                                                  (int64_t)app.scroll / (int64_t)max) : 0);
-    return gfx_rect_make(t->track.x, y, t->track.w, h);
-}
-
-static void draw_footer(struct gfx_surface *s, const struct table *t)
+static void footer(kui_ui *ui)
 {
     const struct monitor *m = &app.monitor;
-    gfx_draw_hline(s, t->footer.x, t->footer.y, t->footer.w, COLOR_STROKE);
     char text[240];
     size_t n = (size_t)snprintf(text, sizeof text, "%u running, %zu listed  \xC2\xB7  "
                                 "%u thread%s, %u handle%s", m->running, m->row_count,
@@ -519,72 +470,72 @@ static void draw_footer(struct gfx_surface *s, const struct table *t)
     if (m->list_full && n < sizeof text)
         snprintf(text + n, sizeof text - n, "  \xC2\xB7  the list holds at most %d programs",
                  PROCESS_LIST_MAX);
-    struct gfx_rect r = gfx_rect_make(t->footer.x + CELL_PAD, t->footer.y + 1,
-                                      t->footer.w - 2 * CELL_PAD, t->footer.h - 1);
-    if (m->list_error != 0) {
-        char error[160];
-        snprintf(error, sizeof error, "The process list could not be read (%s); "
-                 "showing the last one.", error_name(-m->list_error));
-        gfx_draw_text_in(s, fonts.normal, r, error, GFX_ALIGN_LEFT, COLOR_DANGER);
-    } else {
-        gfx_draw_text_in(s, fonts.normal, r, text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        if (gfx_text_width(fonts.normal, text) + 260 < r.w)
-            gfx_draw_text_in(s, fonts.small, r, "Right-click a heading to choose columns",
-                             GFX_ALIGN_RIGHT, COLOR_TEXT_3);
+    kui_separator(ui);
+    kui_row(ui, KUI_KEY("footer"), .width = KUI_GROW, .height = KUI_FIXED(FOOTER_H - 1),
+            .pad = { .left = CELL_PAD, .right = CELL_PAD }, .align_y = KUI_CENTER, .gap = 16) {
+        if (m->list_error != 0) {
+            char error[160];
+            snprintf(error, sizeof error, "The process list could not be read (%s); "
+                     "showing the last one.", error_name(-m->list_error));
+            kui_text(ui, error, KUI_KEY("left"), .width = KUI_GROW,
+                     .color = KUI_TOKEN(KUI_C_DANGER));
+        } else {
+            kui_text(ui, text, KUI_KEY("left"), .color = KUI_TOKEN(KUI_C_TEXT_2));
+            /* The hint only where it fits beside the counts. */
+            const struct gfx_font *f = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+            if (f != NULL && gfx_text_width(f, text) + 260 < app.body_w - 2 * CELL_PAD)
+                kui_text(ui, "Right-click a heading to choose columns", KUI_KEY("hint"),
+                         .width = KUI_GROW, .text_align = KUI_END,
+                         .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
     }
 }
 
-void processes_draw(struct gfx_surface *s, const struct layout *l)
+void processes_view(kui_ui *ui)
 {
-    struct table t;
-    table_compute(l, &t);
-    last_visible_rows = t.visible_rows > 0 ? t.visible_rows : 1;
-    clamp_scroll();
-
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, l->body);
-    gfx_fill_rect(s, l->body, COLOR_PANEL);
-    draw_header(s, &t);
-
-    s->clip = gfx_rect_intersect(saved, t.rows);
-    if (app.view_count == 0) {
-        char text[96];
-        if (app.filter[0] != '\0')
-            snprintf(text, sizeof text, "No results for \xE2\x80\x9C%s\xE2\x80\x9D", app.filter);
-        else
-            snprintf(text, sizeof text, "No programs to show");
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(t.rows.x, t.rows.y + 24, t.rows.w, 24),
-                         text, GFX_ALIGN_CENTER, COLOR_TEXT_2);
-    }
+    /* The columns share the width; a scroll bar takes its lane only when
+     * the rows don't all fit (as before the move). */
+    int32_t rows_h = app.body_h - TOTALS_H - HEADER_H - FOOTER_H;
+    bool scrollable = rows_h < (int32_t)app.view_count * ROW_H;
+    int32_t room = app.body_w - (scrollable ? SCROLL_ROOM : 0);
+    columns_layout(app.columns, room > 0 ? room : 0, widths);
     struct clock_now now;
     clock_read(&now);
-    /* One row more than fits whole: the last one shows partly. */
-    for (size_t i = 0; app.scroll + i < app.view_count && i <= t.visible_rows; i++)
-        draw_row(s, &t, app.scroll + i, t.rows.y + (int32_t)i * ROW_HEIGHT, &now);
-    if (t.scrollable) {
-        /* The shared look's slim pill (look_scrollbar_draw's colours). */
-        struct gfx_rect thumb = gfx_rect_inset(thumb_rect(&t), -2);
-        gfx_fill_round_rect(s, t.track, SCROLLBAR_W / 2, gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C));
-        gfx_fill_round_rect(s, thumb, thumb.w / 2,
-                            app.dragging_thumb ? gfx_rgba(0xFF, 0xFF, 0xFF, 0xB0)
-                                               : gfx_rgba(0xFF, 0xFF, 0xFF, 0x60));
-    }
-    s->clip = gfx_rect_intersect(saved, l->body);
-    draw_footer(s, &t);
-    s->clip = saved;
-}
-
-void processes_menu_anchor(const struct layout *l, int32_t *x, int32_t *y)
-{
-    struct table t;
-    table_compute(l, &t);
-    long i = selected_index();
-    if (i >= 0 && (size_t)i >= app.scroll && (size_t)i < app.scroll + t.visible_rows) {
-        *x = t.rows.x + 60;
-        *y = t.rows.y + (int32_t)((size_t)i - app.scroll + 1) * ROW_HEIGHT;
-    } else {
-        *x = t.header.x + 40;
-        *y = t.header.y + t.header.h;
+    kui_column(ui, KUI_KEY("processes"), .width = KUI_GROW, .height = KUI_GROW) {
+        headings(ui);
+        if (app.view_count == 0) {
+            char text[96];
+            if (app.filter[0] != '\0')
+                snprintf(text, sizeof text, "No results for \xE2\x80\x9C%s\xE2\x80\x9D",
+                         app.filter);
+            else
+                snprintf(text, sizeof text, "No programs to show");
+            kui_column(ui, KUI_KEY("empty"), .width = KUI_GROW, .height = KUI_GROW,
+                       .pad = { .top = 24 }) {
+                kui_text(ui, text, KUI_KEY("line"), .width = KUI_GROW, .height = KUI_FIXED(24),
+                         .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+        } else {
+            long chosen = selected_index();
+            struct kui_range in;
+            kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                     .count = (uint32_t)app.view_count, .item_height = ROW_H,
+                     .value = (int32_t)chosen, .msg = MSG_ROWS, .name = "Processes") {
+                for (uint32_t i = in.first; i < in.first + in.count && i < app.view_count; i++) {
+                    uint16_t v = app.view[i];
+                    if (VIEW_IS_HEADER(v))
+                        group_header(ui, i);
+                    else if (v == VIEW_KERNEL)
+                        kernel_line(ui, i);
+                    else if (VIEW_IS_KTHREAD(v) &&
+                             VIEW_KTHREAD_INDEX(v) < app.monitor.kthread_count)
+                        kthread_row(ui, i, &app.monitor.kthreads[VIEW_KTHREAD_INDEX(v)]);
+                    else if (VIEW_IS_ROW(v))
+                        program_row(ui, i, &app.monitor.rows[v], &now);
+                }
+            }
+        }
+        footer(ui);
     }
 }
 
@@ -627,12 +578,6 @@ static void select_index_toward(size_t i, int direction)
         app.selected_pid = 0;
         app.focus_header = (int)VIEW_GROUP(app.view[i]);
     }
-    ensure_visible(i);
-}
-
-static void select_index(size_t i)
-{
-    select_index_toward(i, 1);
 }
 
 /* Fold or unfold group g (or set it: fold < 0 toggles). */
@@ -654,9 +599,6 @@ static void sort_by(enum column c, bool descending)
     app.sort_key = c;
     app.sort_descending = descending;
     processes_refresh_view();
-    long i = selected_index();
-    if (i >= 0)
-        ensure_visible((size_t)i);
 }
 
 static void set_sort(enum column c)
@@ -682,185 +624,113 @@ static void sort_step(int direction)
     }
 }
 
-/* Scroll so the thumb's top is at pointer y - grab. */
-static void drag_thumb_to(const struct table *t, int32_t pointer_y)
+/* The menu of the selected program, or of the headings when there is
+ * none: at the pointer (x, y in the window's pixels). */
+static void open_menu_for(size_t i, int32_t x, int32_t y)
 {
-    struct gfx_rect thumb = thumb_rect(t);
-    int32_t room = t->track.h - thumb.h;
-    size_t max = app.view_count > t->visible_rows ? app.view_count - t->visible_rows : 0;
-    if (room <= 0 || max == 0)
-        return;
-    int64_t top = pointer_y - app.drag_grab - t->track.y;
-    if (top < 0)
-        top = 0;
-    if (top > room)
-        top = room;
-    app.scroll = (size_t)((top * (int64_t)max + room / 2) / room);
+    if (i < app.view_count && row_at(i) != NULL)
+        app_open_menu(MENU_PROCESS, x, y);
+    else if (i >= app.view_count || VIEW_IS_HEADER(app.view[i]))
+        app_open_menu(MENU_COLUMNS, x, y);
 }
 
-/* For double-clicks: which program was clicked, and when. */
-static int64_t last_click_pid;
-static uint64_t last_click_ms;
-
-bool processes_pointer(const struct layout *l, const struct input_event *e)
+bool processes_update(const struct kui_msg *m)
 {
-    struct table t;
-    table_compute(l, &t);
-    bool changed = false;
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool right = (e->changed & BUTTON_RIGHT) && (e->buttons & BUTTON_RIGHT);
-
-    if (app.dragging_thumb) {
-        if (!(e->buttons & BUTTON_LEFT))
-            app.dragging_thumb = false;
+    if (m->msg >= MSG_SORT_0 && m->msg < MSG_SORT_0 + COLUMN_COUNT) {
+        enum column c = (enum column)(m->msg - MSG_SORT_0);
+        if (m->what == KUI_WHAT_MENU)
+            app_open_menu(MENU_COLUMNS, m->x, m->y);
         else
-            drag_thumb_to(&t, e->y);
+            set_sort(c);
         return true;
     }
-
-    /* Hover: which header, which row. */
-    int column = -1, row = -1;
-    if (gfx_rect_contains(t.header, e->x, e->y)) {
-        for (int c = 0; c < COLUMN_COUNT; c++)
-            if (t.col_w[c] > 0 && e->x >= t.col_x[c] && e->x < t.col_x[c] + t.col_w[c])
-                column = c;
-    } else if (gfx_rect_contains(t.rows, e->x, e->y) &&
-               !(t.scrollable && e->x >= t.track.x - 2)) {
-        size_t i = app.scroll + (size_t)((e->y - t.rows.y) / ROW_HEIGHT);
-        if (i < app.view_count)
-            row = (int)i;
-    }
-    if (column != app.hover_column || row != app.hover_row) {
-        app.hover_column = column;
-        app.hover_row = row;
-        changed = true;
-    }
-
-    if (e->wheel != 0 && gfx_rect_contains(l->body, e->x, e->y)) {
-        size_t step = 3 * (size_t)(e->wheel > 0 ? e->wheel : -e->wheel);
-        if (e->wheel > 0)
-            app.scroll = app.scroll > step ? app.scroll - step : 0;
-        else
-            app.scroll += step;
-        clamp_scroll();
-        changed = true;
-    }
-
-    if (right) {
-        if (gfx_rect_contains(t.header, e->x, e->y)) {
-            open_column_menu(e->x, e->y);
-        } else if (row >= 0 && row_at((size_t)row) != NULL) {
-            /* As everywhere: a right-click selects what it points at. */
-            app.selected_pid = row_at((size_t)row)->pid;
-            app.focus_header = -1;
-            app_invalidate(DIRTY_CONTENT);
-            open_process_menu(e->x, e->y);
+    if (m->msg == MSG_KERNEL_ROW)
+        return true;                    /* the kernel's rows: nothing to do */
+    if (m->msg == MSG_GROUP_ROW) {
+        /* A click on a group's header (its own message: the keys only
+         * move onto it) folds or unfolds it; a right-click asks for the
+         * column menu. */
+        size_t g = m->value >= 0 && (uint64_t)m->value < app.view_count ? (size_t)m->value
+                                                                        : app.view_count;
+        if (g < app.view_count && VIEW_IS_HEADER(app.view[g])) {
+            select_index_toward(g, 1);
+            if (m->what == KUI_WHAT_MENU)
+                app_open_menu(MENU_COLUMNS, m->x, m->y);
+            else
+                fold_group(VIEW_GROUP(app.view[g]), -1);
         }
         return true;
     }
-
-    if (pressed) {
-        if (column >= 0) {
-            set_sort((enum column)column);
-            changed = true;
-        } else if (row >= 0 && VIEW_IS_HEADER(app.view[row])) {
-            /* A group's header: fold or unfold it. */
-            enum proc_group g = VIEW_GROUP(app.view[row]);
-            app.selected_pid = 0;
-            app.focus_header = (int)g;
-            fold_group(g, -1);
-            changed = true;
-        } else if (row >= 0 && row_at((size_t)row) != NULL) {
-            int64_t pid = row_at((size_t)row)->pid;
-            uint64_t now = uptime_ms();
-            bool twice = pid == last_click_pid && now - last_click_ms < DOUBLE_CLICK_MS;
-            app.selected_pid = pid;
-            app.focus_header = -1;
-            last_click_pid = pid;
-            last_click_ms = now;
-            if (twice) {
-                last_click_pid = 0;
-                app_do_action(ACT_PROPERTIES);
-            }
-            changed = true;
-        } else if (t.scrollable && gfx_rect_contains(gfx_rect_inset(t.track, 2), e->x, e->y)) {
-            struct gfx_rect thumb = thumb_rect(&t);
-            if (gfx_rect_contains(gfx_rect_inset(thumb, 2), e->x, e->y)) {
-                app.dragging_thumb = true;
-                app.drag_grab = e->y - thumb.y;
-            } else {
-                /* The track above or below the thumb: a page at a time. */
-                size_t page = t.visible_rows > 1 ? t.visible_rows - 1 : 1;
-                if (e->y < thumb.y)
-                    app.scroll = app.scroll > page ? app.scroll - page : 0;
-                else
-                    app.scroll += page;
-                clamp_scroll();
-            }
-            changed = true;
-        }
+    if (m->msg != MSG_ROWS)
+        return false;
+    long before = selected_index();
+    size_t i = m->value >= 0 && (uint64_t)m->value < app.view_count ? (size_t)m->value
+                                                                    : app.view_count;
+    if (i >= app.view_count) {
+        if (m->what == KUI_WHAT_MENU)
+            app_open_menu(MENU_COLUMNS, m->x, m->y);
+        return true;
     }
-    return changed;
+    switch (m->what) {
+    case KUI_WHAT_PRESS:
+        if (!selectable(i)) {           /* the keys reached the kernel's rows */
+            select_index_toward(i, before >= 0 && (long)i < before ? -1 : 1);
+            break;
+        }
+        select_index_toward(i, 1);
+        break;
+    case KUI_WHAT_ACTIVATE:
+        if (VIEW_IS_HEADER(app.view[i]))
+            fold_group(VIEW_GROUP(app.view[i]), -1);
+        else if (row_at(i) != NULL) {
+            select_index_toward(i, 1);
+            app_do_action(ACT_PROPERTIES);
+        }
+        break;
+    case KUI_WHAT_EXPAND:
+    case KUI_WHAT_COLLAPSE:
+        if (VIEW_IS_HEADER(app.view[i]))
+            fold_group(VIEW_GROUP(app.view[i]), m->what == KUI_WHAT_COLLAPSE ? 1 : 0);
+        break;
+    case KUI_WHAT_MENU:
+        /* As everywhere: a right-click selects what it points at. */
+        if (row_at(i) != NULL)
+            select_index_toward(i, 1);
+        open_menu_for(i, m->x, m->y);
+        break;
+    default:
+        break;
+    }
+    return true;
 }
 
-bool processes_key(const struct layout *l, const struct input_event *e)
+bool processes_key(int32_t key, uint32_t mods)
 {
-    (void)l;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0;
-    bool shift = (e->modifiers & MOD_SHIFT) != 0;
+    bool ctrl = (mods & KUI_MOD_CTRL) != 0;
+    bool shift = (mods & KUI_MOD_SHIFT) != 0;
+    if (ctrl && !shift) {
+        switch (key) {
+        case KUI_KEY_LEFT:  sort_step(-1); return true;
+        case KUI_KEY_RIGHT: sort_step(1); return true;
+        case KUI_KEY_UP:    sort_by(app.sort_key, false); return true;
+        case KUI_KEY_DOWN:  sort_by(app.sort_key, true); return true;
+        case 'c':           app_do_action(ACT_COPY_DETAILS); return true;
+        default:            return false;
+        }
+    }
+    if (ctrl)
+        return false;
     long i = selected_index();
-    size_t page = last_visible_rows > 1 ? last_visible_rows - 1 : 1;
-    if (ctrl) {
-        switch (e->key) {
-        case KEY_LEFT:  sort_step(-1); return true;
-        case KEY_RIGHT: sort_step(1); return true;
-        case KEY_UP:    sort_by(app.sort_key, false); return true;
-        case KEY_DOWN:  sort_by(app.sort_key, true); return true;
-        case KEY_C:     app_do_action(ACT_COPY_DETAILS); return true;
-        default:        return false;
+    switch (key) {
+    case KUI_KEY_SPACE:                 /* on a group's header: fold it */
+        if (i >= 0 && VIEW_IS_HEADER(app.view[i])) {
+            fold_group(VIEW_GROUP(app.view[i]), -1);
+            return true;
         }
-    }
-    /* On a group's header: Left folds, Right unfolds, Enter and Space
-     * toggle (as in a tree). */
-    if (i >= 0 && VIEW_IS_HEADER(app.view[i])) {
-        enum proc_group g = VIEW_GROUP(app.view[i]);
-        switch (e->key) {
-        case KEY_LEFT:     fold_group(g, 1); return true;
-        case KEY_RIGHT:    fold_group(g, 0); return true;
-        case KEY_ENTER:
-        case KEY_KP_ENTER:
-        case KEY_SPACE:    fold_group(g, -1); return true;
-        default:           break;
-        }
-    }
-    switch (e->key) {
-    case KEY_UP:
-        select_index_toward(i <= 0 ? 0 : (size_t)i - 1, -1);
-        return true;
-    case KEY_DOWN:
-        select_index(i < 0 ? 0 : (size_t)i + 1);
-        return true;
-    case KEY_PAGE_UP:
-        select_index_toward(i < 0 ? 0 : (size_t)i > page ? (size_t)i - page : 0, -1);
-        return true;
-    case KEY_PAGE_DOWN:
-        select_index(i < 0 ? page : (size_t)i + page);
-        return true;
-    case KEY_HOME:
-        select_index(0);
-        return true;
-    case KEY_END:
-        if (app.view_count > 0)
-            select_index(app.view_count - 1);
-        return true;
-    case KEY_DELETE:
+        return false;
+    case KUI_KEY_DELETE:
         app_do_action(shift ? ACT_END_TREE : ACT_END_TASK);
         return true;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        if (processes_selected() != NULL)
-            app_do_action(ACT_PROPERTIES);
-        return processes_selected() != NULL;
     default:
         return false;
     }

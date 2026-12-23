@@ -8,15 +8,18 @@
  * The list is the person's own (startup.h: /config/startup.conf, i.e.
  * their home's Settings), so this page edits only theirs: Enable /
  * Disable (the switch, or Space), Add (an app that comes with Kovalen, or
- * any program by its command line), Remove (Del). Each change is saved
- * at once (atomically, by the settings library); the desktop reads the
- * list at the next login. It shows what happened at the last login - when
- * each was started, and why one was not (not found, not in a trusted
+ * any program by its command line; Insert), Remove (Del). Each change is
+ * saved at once (atomically, by the settings library); the desktop reads
+ * the list at the next login. It shows what happened at the last login -
+ * when each was started, and why one was not (not found, not in a trusted
  * place) - and whether it still runs.
  *
  * Who starts them is the desktop, as the person (never root: a session of
  * root starts none), and only what the execution control lets run: this
  * page adds nothing to the trusted places and starts nothing itself.
+ *
+ * The page looks at the file again every 2 s while it is shown (a kui
+ * timer, main.c): the desktop writes each login's results into it.
  */
 #include "taskmgr.h"
 
@@ -26,16 +29,10 @@
 #define NOTE_H      28
 #define CELL_PAD    10
 
-/* The menu actions of the Add button (main.c's menu_chosen_action passes
- * them on). */
-#define STARTUP_MENU_KNOWN 300          /* + index into startup_known_apps */
-#define STARTUP_MENU_OTHER 399
-
 static struct settings *prefs;          /* domain "startup", ours           */
 static struct startup_entry entries[STARTUP_MAX];
 static size_t entry_count;
 static bool loaded;
-static uint64_t refreshed_at;
 
 void startup_page_load(void)
 {
@@ -43,23 +40,35 @@ void startup_page_load(void)
         prefs = settings_open(STARTUP_DOMAIN);
     else
         settings_refresh(prefs);
-    entry_count = startup_load(prefs, entries, STARTUP_MAX);
+    entry_count = prefs != NULL ? startup_load(prefs, entries, STARTUP_MAX) : 0;
     loaded = true;
-    refreshed_at = uptime_ms();
 }
 
-/* Look again now and then: the desktop writes each login's results. */
-static void maybe_refresh(void)
+void startup_scene(const struct startup_entry *list, size_t count)
+{
+    if (prefs != NULL)
+        settings_close(prefs);
+    prefs = NULL;                       /* nothing is saved: changes say so */
+    if (count > STARTUP_MAX)
+        count = STARTUP_MAX;
+    memcpy(entries, list, count * sizeof list[0]);
+    entry_count = count;
+    loaded = true;
+}
+
+/* The timer's look: the desktop writes each login's results. True if
+ * the list changed. */
+bool startup_page_poll(void)
 {
     if (!loaded) {
         startup_page_load();
-        return;
+        return true;
     }
-    if (uptime_ms() - refreshed_at >= 2000) {
-        refreshed_at = uptime_ms();
-        if (prefs != NULL && settings_refresh(prefs))
-            entry_count = startup_load(prefs, entries, STARTUP_MAX);
+    if (prefs != NULL && settings_refresh(prefs)) {
+        entry_count = startup_load(prefs, entries, STARTUP_MAX);
+        return true;
     }
+    return false;
 }
 
 static int selected_index(void)
@@ -91,6 +100,11 @@ static void set_enabled(int i, bool on)
 {
     if (i < 0 || (size_t)i >= entry_count)
         return;
+    if (prefs == NULL) {
+        app_message(true, "%s could not be changed: your settings can't be opened.",
+                    entries[i].name);
+        return;
+    }
     struct startup_entry e = entries[i];
     e.enabled = on;
     if (startup_store(prefs, &e) < 0) {
@@ -112,7 +126,7 @@ static void remove_selected(void)
     }
     char text[120];
     snprintf(text, sizeof text, "%s was removed from your startup apps.", entries[i].name);
-    if (startup_remove(prefs, entries[i].id) < 0) {
+    if (prefs == NULL || startup_remove(prefs, entries[i].id) < 0) {
         app_message(true, "%s could not be removed.", entries[i].name);
         return;
     }
@@ -125,6 +139,10 @@ static int add_entry(struct startup_entry *e, char *why, size_t size)
 {
     if (!loaded)
         startup_page_load();
+    if (prefs == NULL) {
+        snprintf(why, size, "your settings can't be opened");
+        return -ENOMEM;
+    }
     if (entry_count >= STARTUP_MAX) {
         snprintf(why, size, "there are %d startup apps already", STARTUP_MAX);
         return -ENOSPC;
@@ -174,7 +192,22 @@ int startup_add_command(const char *command, char *why, size_t size)
     return add_entry(&e, why, size);
 }
 
-static void add_known(size_t index)
+size_t startup_known(const char *const **names, bool *there, size_t max)
+{
+    const char *const *programs;
+    size_t n = startup_known_apps(&programs, names);
+    if (n > max)
+        n = max;
+    for (size_t i = 0; i < n; i++) {
+        there[i] = false;
+        for (size_t k = 0; k < entry_count; k++)
+            if (strcmp(entries[k].program, programs[i]) == 0)
+                there[i] = true;
+    }
+    return n;
+}
+
+void startup_add_known(size_t index)
 {
     const char *const *programs, *const *names;
     size_t n = startup_known_apps(&programs, &names);
@@ -189,83 +222,33 @@ static void add_known(size_t index)
         app_message(true, "%s can't be a startup app: %s.", names[index], why);
 }
 
-void startup_menu_chosen(int action)
-{
-    if (action == STARTUP_MENU_OTHER)
-        dialog_add_startup();
-    else if (action >= STARTUP_MENU_KNOWN && action < STARTUP_MENU_OTHER)
-        add_known((size_t)(action - STARTUP_MENU_KNOWN));
-}
-
-static void open_add_menu(int32_t x, int32_t y)
-{
-    const char *const *programs, *const *names;
-    size_t n = startup_known_apps(&programs, &names);
-    struct menu_item items[MENU_ITEMS_MAX];
-    int count = 0;
-    for (size_t i = 0; i < n && count < MENU_ITEMS_MAX - 2; i++) {
-        bool there = false;
-        for (size_t k = 0; k < entry_count; k++)
-            if (strcmp(entries[k].program, programs[i]) == 0)
-                there = true;
-        items[count] = (struct menu_item){ .label = names[i],
-                                           .action = STARTUP_MENU_KNOWN + (int)i,
-                                           .enabled = !there };
-        if (there)
-            strlcpy(items[count].why, "It is in the list already", sizeof items[count].why);
-        count++;
-    }
-    items[count++] = (struct menu_item){ .label = NULL };
-    items[count++] = (struct menu_item){ .label = "Other program...",
-                                         .action = STARTUP_MENU_OTHER, .enabled = true };
-    menu_show(x, y, items, count, startup_menu_chosen);
-}
-
-/* -------------------------------------------------------------- layout -- */
+/* ------------------------------------------------------------- the view -- */
 
 enum { BUTTON_ADD, BUTTON_REMOVE, BUTTON_TOGGLE, BUTTON_COUNT };
 
-struct startup_layout {
-    struct gfx_rect buttons[BUTTON_COUNT], note, head, rows;
-    size_t visible;
-    int32_t x_switch, x_name, x_command, x_status, x_impact, x_last, x_result, right;
+struct columns {
+    int32_t name, command, status, impact, last, result, right;
+    bool    has_command;
 };
+
+static void columns_of(int32_t w, struct columns *c)
+{
+    c->right = w - 8;
+    c->name = 60;
+    c->result = c->right - 210;
+    c->last = c->result - 90;
+    c->impact = c->last - 110;
+    c->status = c->impact - 90;
+    c->command = c->name + 150;
+    c->has_command = c->status - c->command >= 100;
+    if (!c->has_command)
+        c->command = c->status;         /* narrow: no command column */
+}
 
 static bool is_root(void)
 {
     return app.our_uid_known && app.our_uid == 0;
 }
-
-static void compute(const struct layout *l, struct startup_layout *d)
-{
-    struct gfx_rect b = l->body;
-    static const char *const labels[BUTTON_COUNT] = { "Add...", "Remove", "Disable" };
-    int32_t x = b.x + 8;
-    for (int i = 0; i < BUTTON_COUNT; i++) {
-        int32_t w = look_button_width(labels[i]) + 8;
-        d->buttons[i] = gfx_rect_make(x, b.y + 6, w, 32);
-        x += w + 8;
-    }
-    int32_t y = b.y + TOOLBAR_H;
-    d->note = gfx_rect_make(b.x + 8, y, b.w - 16, NOTE_H);
-    y += NOTE_H;
-    d->head = gfx_rect_make(b.x, y, b.w, HEAD_H);
-    y += HEAD_H;
-    d->rows = gfx_rect_make(b.x, y, b.w, b.y + b.h - y > 0 ? b.y + b.h - y : 0);
-    d->visible = d->rows.h / ROW_H > 0 ? (size_t)(d->rows.h / ROW_H) : 0;
-    d->right = b.x + b.w - 8;
-    d->x_switch = b.x + 8;
-    d->x_name = b.x + 60;
-    d->x_result = d->right - 210;
-    d->x_last = d->x_result - 90;
-    d->x_impact = d->x_last - 110;
-    d->x_status = d->x_impact - 90;
-    d->x_command = d->x_name + 150;
-    if (d->x_status - d->x_command < 100)
-        d->x_command = d->x_status;     /* narrow: no command column */
-}
-
-/* --------------------------------------------------------------- drawing -- */
 
 /* Still running from the last login? (Its pid, its name, ours.) */
 static bool still_running(const struct startup_entry *e)
@@ -283,175 +266,213 @@ static bool still_running(const struct startup_entry *e)
     return false;
 }
 
-void startup_draw(struct gfx_surface *s, const struct layout *l)
+static void cell(kui_ui *ui, uint64_t key, const char *text, int32_t w,
+                 enum kui_color_token color)
 {
-    maybe_refresh();
-    struct startup_layout d;
-    compute(l, &d);
-    struct gfx_rect saved = s->clip;
-    s->clip = gfx_rect_intersect(saved, l->body);
-    gfx_fill_rect(s, l->body, COLOR_PANEL);
+    kui_text(ui, text, .key = key, .width = KUI_FIXED(w > 0 ? w : 0), .height = KUI_GROW,
+             .color = KUI_TOKEN(color));
+}
 
-    int sel = selected_index();
-    const char *labels[BUTTON_COUNT] = {
-        "Add...", "Remove", sel >= 0 && !entries[sel].enabled ? "Enable" : "Disable",
-    };
-    bool enabled[BUTTON_COUNT] = { entry_count < STARTUP_MAX && prefs != NULL, sel >= 0,
-                                   sel >= 0 };
-    for (int i = 0; i < BUTTON_COUNT; i++)
-        look_button(s, d.buttons[i], labels[i], LOOK_BUTTON_NORMAL,
-                    (app.hover_startup_button == i ? LOOK_HOT : 0) | (enabled[i] ? 0 : LOOK_OFF));
-
-    char note[240];
-    if (is_root())
-        snprintf(note, sizeof note, "You are root: startup apps never start in root's "
-                 "session. This list is kept, but nothing in it runs.");
+static void row(kui_ui *ui, size_t i, const struct columns *c, int sel)
+{
+    const struct startup_entry *e = &entries[i];
+    char command[STARTUP_COMMAND_MAX], last[32], label[200];
+    enum kui_color_token color = e->enabled ? KUI_C_TEXT : KUI_C_TEXT_3;
+    bool running = still_running(e);
+    const char *status = running ? "Running" : e->enabled ? "Enabled" : "Disabled";
+    if (e->last_start > 0)
+        format_clock(e->last_start, last, sizeof last);
     else
-        snprintf(note, sizeof note, "Started in your account after you log in, with your "
-                 "rights only, from the places Kovalen trusts. Kept in %s.",
-                 prefs != NULL ? settings_path(prefs) : "/config/startup.conf");
-    gfx_draw_text_in(s, fonts.normal, d.note, note, GFX_ALIGN_LEFT,
-                     is_root() ? LOOK_WARNING : COLOR_TEXT_3);
-
-    int32_t hy = d.head.y;
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_name, hy, 120, HEAD_H), "Name",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    if (d.x_command < d.x_status)
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_command, hy, 120, HEAD_H),
-                         "Program", GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_status, hy, 90, HEAD_H), "Status",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_impact, hy, 108, HEAD_H),
-                     "Startup impact", GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_last, hy, 90, HEAD_H), "Last start",
-                     GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_result, hy, 200, HEAD_H),
-                     "At the last login", GFX_ALIGN_LEFT, COLOR_TEXT_2);
-    gfx_draw_hline(s, d.head.x, d.head.y + d.head.h - 1, d.head.w, COLOR_STROKE);
-
-    s->clip = gfx_rect_intersect(saved, d.rows);
-    if (entry_count == 0)
-        gfx_draw_text_wrapped(s, fonts.normal, gfx_rect_inset(d.rows, 30),
-                              "No startup apps. Add one to have it open when you log in.",
-                              GFX_ALIGN_CENTER, COLOR_TEXT_3);
-    char text[STARTUP_COMMAND_MAX];
-    for (size_t i = 0; i < entry_count && i <= d.visible; i++) {
-        const struct startup_entry *e = &entries[i];
-        int32_t y = d.rows.y + (int32_t)i * ROW_H;
-        struct gfx_rect pill = gfx_rect_make(d.rows.x + 2, y + 1, d.rows.w - 4, ROW_H - 2);
-        if ((int)i == sel)
-            gfx_fill_round_rect(s, pill, 6, COLOR_SELECTED);
-        else if ((int)i == app.hover_startup)
-            gfx_fill_round_rect(s, pill, 6, COLOR_HOVER);
-        look_switch(s, d.x_switch + 42, y + ROW_H / 2, e->enabled, 0);
-        uint32_t color = e->enabled ? COLOR_TEXT : COLOR_TEXT_3;
-        gfx_draw_text_in(s, fonts.normal,
-                         gfx_rect_make(d.x_name, y, d.x_command - d.x_name - CELL_PAD, ROW_H),
-                         e->name, GFX_ALIGN_LEFT, color);
-        if (d.x_command < d.x_status) {
-            startup_command_text(e, text, sizeof text);
-            gfx_draw_text_in(s, fonts.normal,
-                             gfx_rect_make(d.x_command, y, d.x_status - d.x_command - CELL_PAD,
-                                           ROW_H), text, GFX_ALIGN_LEFT, COLOR_TEXT_2);
+        strlcpy(last, "-", sizeof last);
+    snprintf(label, sizeof label, "%s, %s", e->name, status);
+    kui_item(ui, .value = (int32_t)i, KUI_KEY_N("app", i), .checked = (int)i == sel,
+             .name = label) {
+        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
+                .pad = { .left = 8 }) {
+            kui_row(ui, KUI_KEY("switch-cell"), .width = KUI_FIXED(c->name - 8),
+                    .align_y = KUI_CENTER) {
+                kui_switch(ui, "", KUI_KEY("switch"), .checked = e->enabled,
+                           .msg = MSG_ST_SWITCH_0 + (uint32_t)i,
+                           .name = e->enabled ? "Starts at login" : "Doesn't start at login");
+            }
+            cell(ui, kui_key("name"), e->name, c->command - c->name - CELL_PAD, color);
+            kui_box(ui, .width = KUI_FIXED(CELL_PAD));
+            if (c->has_command) {
+                startup_command_text(e, command, sizeof command);
+                cell(ui, kui_key("program"), command, c->status - c->command - CELL_PAD,
+                     KUI_C_TEXT_2);
+                kui_box(ui, .width = KUI_FIXED(CELL_PAD));
+            }
+            cell(ui, kui_key("status"), status, 88, running ? KUI_C_GOOD : color);
+            kui_box(ui, .width = KUI_FIXED(c->impact - c->status - 88));
+            /* Startup impact (K146): the rating, thresholds in startup.h. */
+            cell(ui, kui_key("impact"), startup_impact_text(e->impact), 106,
+                 e->impact == STARTUP_IMPACT_HIGH   ? KUI_C_WARNING
+                 : e->impact == STARTUP_IMPACT_NONE ? KUI_C_TEXT_3 : KUI_C_TEXT_2);
+            kui_box(ui, .width = KUI_FIXED(c->last - c->impact - 106));
+            cell(ui, kui_key("last"), last, 88, KUI_C_TEXT_2);
+            kui_box(ui, .width = KUI_FIXED(c->result - c->last - 88));
+            cell(ui, kui_key("result"), e->last_result[0] ? e->last_result : "-",
+                 c->right - c->result,
+                 e->last_result[0] && !e->last_ok ? KUI_C_DANGER : KUI_C_TEXT_3);
         }
-        bool running = still_running(e);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_status, y, 88, ROW_H),
-                         running ? "Running" : e->enabled ? "Enabled" : "Disabled",
-                         GFX_ALIGN_LEFT, running ? LOOK_GOOD : color);
-        /* Startup impact (K146): the rating, thresholds in startup.h. */
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_impact, y, 106, ROW_H),
-                         startup_impact_text(e->impact), GFX_ALIGN_LEFT,
-                         e->impact == STARTUP_IMPACT_HIGH   ? LOOK_WARNING
-                         : e->impact == STARTUP_IMPACT_NONE ? COLOR_TEXT_3 : COLOR_TEXT_2);
-        if (e->last_start > 0)
-            format_clock(e->last_start, text, sizeof text);
-        else
-            strlcpy(text, "-", sizeof text);
-        gfx_draw_text_in(s, fonts.normal, gfx_rect_make(d.x_last, y, 88, ROW_H), text,
-                         GFX_ALIGN_LEFT, COLOR_TEXT_2);
-        gfx_draw_text_in(s, fonts.normal,
-                         gfx_rect_make(d.x_result, y, d.right - d.x_result, ROW_H),
-                         e->last_result[0] ? e->last_result : "-", GFX_ALIGN_LEFT,
-                         e->last_result[0] && !e->last_ok ? LOOK_DANGER : COLOR_TEXT_3);
     }
-    s->clip = saved;
+}
+
+kui_id startup_add_button_id(void)
+{
+    static const char *const path[] = { "tm", "body", "content", "page", "startup", "toolbar",
+                                        "add" };
+    return view_id(path, 7);
+}
+
+void startup_view(kui_ui *ui)
+{
+    if (!loaded)
+        startup_page_load();
+    int32_t w = app.body_w, h = app.body_h;
+    if (w <= 0 || h <= 0)
+        return;
+    struct columns c;
+    columns_of(w, &c);
+    int sel = selected_index();
+    kui_column(ui, KUI_KEY("startup"), .width = KUI_GROW, .height = KUI_GROW) {
+        kui_row(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
+                .pad = { .left = 8, .top = 6, .bottom = 6 }, .gap = 8) {
+            bool can_add = entry_count < STARTUP_MAX && prefs != NULL;
+            kui_button(ui, "Add...", KUI_KEY("add"), .msg = MSG_ST_ADD,
+                       .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Add...") + 40),
+                       .height = KUI_FIXED(32), .flags = can_add ? 0 : KUI_DISABLED,
+                       .tooltip = can_add ? "Add a startup app"
+                                : prefs == NULL ? "Your settings can't be opened"
+                                                : "The list is full");
+            kui_button(ui, "Remove", KUI_KEY("remove"), .msg = MSG_ST_REMOVE,
+                       .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Remove") + 40),
+                       .height = KUI_FIXED(32), .flags = sel >= 0 ? 0 : KUI_DISABLED,
+                       .tooltip = sel >= 0 ? "Remove it from your startup apps (Del)"
+                                           : "Select a startup app first");
+            const char *toggle = sel >= 0 && !entries[sel].enabled ? "Enable" : "Disable";
+            kui_button(ui, toggle, KUI_KEY("toggle"), .msg = MSG_ST_TOGGLE,
+                       .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Disable") + 40),
+                       .height = KUI_FIXED(32), .flags = sel >= 0 ? 0 : KUI_DISABLED,
+                       .tooltip = sel >= 0 ? "Switch it on or off for your next login (Space)"
+                                           : "Select a startup app first");
+        }
+        char note[240];
+        if (is_root())
+            snprintf(note, sizeof note, "You are root: startup apps never start in root's "
+                     "session. This list is kept, but nothing in it runs.");
+        else
+            snprintf(note, sizeof note, "Started in your account after you log in, with your "
+                     "rights only, from the places Kovalen trusts. Kept in %s.",
+                     prefs != NULL ? settings_path(prefs) : "/config/startup.conf");
+        kui_row(ui, KUI_KEY("note"), .width = KUI_GROW, .height = KUI_FIXED(NOTE_H),
+                .pad = { .left = 8, .right = 8 }) {
+            kui_text(ui, note, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,
+                     .color = KUI_TOKEN(is_root() ? KUI_C_WARNING : KUI_C_TEXT_3));
+        }
+        kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(HEAD_H - 1)) {
+            kui_box(ui, .width = KUI_FIXED(c.name));
+            cell(ui, kui_key("name"), "Name", c.command - c.name, KUI_C_TEXT_2);
+            if (c.has_command)
+                cell(ui, kui_key("program"), "Program", c.status - c.command, KUI_C_TEXT_2);
+            cell(ui, kui_key("status"), "Status", c.impact - c.status, KUI_C_TEXT_2);
+            cell(ui, kui_key("impact"), "Startup impact", c.last - c.impact, KUI_C_TEXT_2);
+            cell(ui, kui_key("last"), "Last start", c.result - c.last, KUI_C_TEXT_2);
+            cell(ui, kui_key("result"), "At the last login", c.right - c.result, KUI_C_TEXT_2);
+        }
+        kui_separator(ui);
+        if (entry_count == 0) {
+            kui_column(ui, KUI_KEY("empty"), .width = KUI_GROW, .height = KUI_GROW,
+                       .pad = KUI_EDGES(30)) {
+                kui_text(ui, "No startup apps. Add one to have it open when you log in.",
+                         KUI_KEY("text"), .width = KUI_GROW, .flags = KUI_WRAP,
+                         .text_align = KUI_CENTER, .color = KUI_TOKEN(KUI_C_TEXT_3));
+            }
+        } else {
+            /* A list: it scrolls (before the move, rows past the window's
+             * bottom could not be reached). */
+            struct kui_range in;
+            kui_list(ui, in, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW,
+                     .count = (uint32_t)entry_count, .item_height = ROW_H, .value = sel,
+                     .msg = MSG_ST_ROWS, .name = "Startup apps") {
+                for (uint32_t i = in.first; i < in.first + in.count && i < entry_count; i++)
+                    row(ui, i, &c, sel);
+            }
+        }
+    }
 }
 
 /* ---------------------------------------------------------------- input -- */
 
-bool startup_pointer(const struct layout *l, const struct input_event *e)
+static void open_add_menu(void)
 {
-    struct startup_layout d;
-    compute(l, &d);
-    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool changed = false;
-    int button = -1;
-    for (int i = 0; i < BUTTON_COUNT; i++)
-        if (gfx_rect_contains(d.buttons[i], e->x, e->y))
-            button = i;
-    int row = -1;
-    if (gfx_rect_contains(d.rows, e->x, e->y)) {
-        size_t i = (size_t)((e->y - d.rows.y) / ROW_H);
-        if (i < entry_count)
-            row = (int)i;
-    }
-    if (button != app.hover_startup_button || row != app.hover_startup) {
-        app.hover_startup_button = button;
-        app.hover_startup = row;
-        changed = true;
-    }
-    if (!pressed)
-        return changed;
+    if (entry_count >= STARTUP_MAX || prefs == NULL)
+        return;
+    struct gfx_rect r;
+    kui_ui *ui = kui_app_ui(app.kui);
+    if (!kui_rect_of(ui, startup_add_button_id(), &r))
+        r = gfx_rect_make(8, 8, 0, 0);
+    app_open_menu(MENU_STARTUP_ADD, r.x, r.y + r.h + 2);
+}
+
+bool startup_update(const struct kui_msg *m)
+{
     int sel = selected_index();
-    switch (button) {
-    case BUTTON_ADD:
-        if (entry_count < STARTUP_MAX && prefs != NULL)
-            open_add_menu(d.buttons[BUTTON_ADD].x, d.buttons[BUTTON_ADD].y +
-                                                     d.buttons[BUTTON_ADD].h + 2);
+    if (m->msg >= MSG_ST_SWITCH_0 && m->msg < MSG_ST_SWITCH_0 + STARTUP_MAX) {
+        int i = (int)(m->msg - MSG_ST_SWITCH_0);
+        if ((size_t)i < entry_count) {
+            strlcpy(app.startup_selected, entries[i].id, sizeof app.startup_selected);
+            set_enabled(i, m->value != 0);
+        }
         return true;
-    case BUTTON_REMOVE:
+    }
+    switch (m->msg) {
+    case MSG_ST_ROWS:
+        if (m->value >= 0 && (size_t)m->value < entry_count)
+            strlcpy(app.startup_selected, entries[m->value].id, sizeof app.startup_selected);
+        return true;
+    case MSG_ST_ADD:
+        open_add_menu();
+        return true;
+    case MSG_ST_REMOVE:
         remove_selected();
         return true;
-    case BUTTON_TOGGLE:
+    case MSG_ST_TOGGLE:
         if (sel >= 0)
             set_enabled(sel, !entries[sel].enabled);
         return true;
     default:
-        break;
+        return false;
     }
-    if (row >= 0) {
-        strlcpy(app.startup_selected, entries[row].id, sizeof app.startup_selected);
-        /* A click on the switch flips it. */
-        if (e->x >= d.x_switch && e->x < d.x_switch + 48)
-            set_enabled(row, !entries[row].enabled);
-        return true;
-    }
-    return changed;
 }
 
-bool startup_key(const struct input_event *e)
+bool startup_key(int32_t key, uint32_t mods)
 {
+    if (mods != 0)
+        return false;
     int sel = selected_index();
-    switch (e->key) {
-    case KEY_UP:
+    switch (key) {
+    case KUI_KEY_UP:
         if (entry_count > 0)
             strlcpy(app.startup_selected, entries[sel <= 0 ? 0 : sel - 1].id,
                     sizeof app.startup_selected);
         return true;
-    case KEY_DOWN:
+    case KUI_KEY_DOWN:
         if (entry_count > 0)
             strlcpy(app.startup_selected,
                     entries[sel < 0 ? 0 : (size_t)sel + 1 < entry_count ? sel + 1 : sel].id,
                     sizeof app.startup_selected);
         return true;
-    case KEY_SPACE:
+    case KUI_KEY_SPACE:
+    case ' ':
         if (sel >= 0)
             set_enabled(sel, !entries[sel].enabled);
         return sel >= 0;
-    case KEY_DELETE:
+    case KUI_KEY_DELETE:
         remove_selected();
         return true;
-    case KEY_INSERT:
+    case KUI_KEY_INSERT:
         dialog_add_startup();
         return true;
     default:
