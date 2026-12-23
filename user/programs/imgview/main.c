@@ -67,7 +67,7 @@ static struct settings *settings;
 
 #define REFINE_MS       160
 #define ZOOM_ANIM_MS    140
-#define ZOOM_FRAME_MS   16          /* the zoom moves about once a frame    */
+#define ZOOM_FRAME_MS   16          /* without kui_frames: about a frame    */
 #define LOADING_MS      120         /* the loading bar's step               */
 #define TOAST_MS        3500
 #define TOAST_ERROR_MS  6000
@@ -1205,7 +1205,7 @@ static uint64_t next_due(void)
 {
     uint64_t now = app_now(), t = app.scene ? TIMEOUT_FOREVER : loader_tick();
     t = earliest(t, anim_wait(&app.anim, uptime_ms()));
-    if (app.zoom_anim)
+    if (app.zoom_anim && !app.zoom_paced)
         t = earliest(t, ZOOM_FRAME_MS);
     if (app.rough)
         t = earliest(t, app.refine_at > now ? app.refine_at - now : 1);
@@ -1220,6 +1220,21 @@ static uint64_t next_due(void)
         (e == NULL || (e->state != ENTRY_READY && e->state != ENTRY_FAILED)))
         t = earliest(t, LOADING_MS);
     return t;
+}
+
+/* While the zoom moves, it moves with the screen: kui_frames (1.2) sends
+ * PM_FRAME once for every frame the desktop shows, so each step lands on
+ * a refresh, none is drawn that nobody sees, and a still window asks for
+ * none. If the frames can't be had, the timer (ZOOM_FRAME_MS) does it. */
+static void sync_frames(void)
+{
+    if (app.kui == NULL)
+        return;
+    bool want = app.zoom_anim;
+    if (want == app.zoom_paced)
+        return;
+    int err = kui_frames(app.kui, want ? PM_FRAME : 0);
+    app.zoom_paced = want && err == 0;
 }
 
 /* One kui timer for the earliest thing due; kept when it already comes
@@ -1292,6 +1307,7 @@ static void after_update(void)
     if (app.shown_stale && app.mode == MODE_GRID)
         app_shown_update();
     sync_watches();
+    sync_frames();
     sync_timer();
     sync_title();
     if (!app.scene)
@@ -1386,6 +1402,10 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         if ((int)m->value == app.timer)
             app.timer = 0;
         on_tick();
+        break;
+    case PM_FRAME:
+        if (m->what == KUI_WHAT_FRAME && m->source == KUI_SOURCE_PROGRAM)
+            zoom_step();
         break;
     default:
         break;
