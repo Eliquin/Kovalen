@@ -1955,8 +1955,11 @@ int  kui_layout_preview(kui_layout *layout, const struct kui_preview *p, struct 
  *
  * The element's text (a label's or a button's) is the "text" property.
  * A message is the program's number (`msg`), not a property: "msg" is
- * refused, as are "template" (a template by name comes with TK8) and
- * "slot" (a binding calls its own code where a file needs a slot).
+ * refused, as is "slot" (a binding calls its own code where a file needs
+ * a slot). 1.1 (K489): "template" names one of this ui's templates - a
+ * layout file's installed here (kui_layout_install), or the program's own
+ * (kui_template_add) - the last added first; a name the ui has none of
+ * is refused. "classes" are the ui's classes, as in a file.
  * "anchor" names the key of an element already described in this frame
  * (the last one with that key). Elements a file can't hold are refused,
  * except a list, its items and cells: "list" fills out->range with the

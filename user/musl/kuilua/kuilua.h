@@ -76,6 +76,14 @@
  * "item-N" (N its place). Before it the runner checks every app the same
  * way: init, view in both themes at two sizes, no error.
  *
+ * STYLES (K489). app.styles = "look.xml" names a layout file in the
+ * app's folder (docs/TOOLKIT.md section 7): its style classes and
+ * templates are the app's, so the view can say { classes = "danger" } or
+ * { template = "pill" } as a file's elements do. kui checks the file when
+ * the app loads (a bad one stops it, with the line and the reason); a
+ * template name the file doesn't define stops the view. Only its classes
+ * and templates are used: a view in it is not shown.
+ *
  * MODULES. require("a.b") loads a.b.lua from the app's folder - text
  * only, names of letters, digits, _ and - - and nothing else: no C
  * modules, no package.path.

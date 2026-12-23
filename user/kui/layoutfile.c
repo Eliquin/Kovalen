@@ -2280,10 +2280,9 @@ int kui_element(kui_ui *ui, const char *element, const struct kui_attr *attrs, u
             return -EINVAL;
         }
         int32_t prop = prop_by_name(name);
-        if (prop == KUI__P_MSG || prop == KUI__P_TEMPLATE) {
-            snprintf(why, why_size, prop == KUI__P_MSG
-                     ? "<%s>: msg is the program's message number, not a property"
-                     : "<%s>: a template by name isn't offered to bindings yet", e->name);
+        if (prop == KUI__P_MSG) {
+            snprintf(why, why_size, "<%s>: msg is the program's message number, not a property",
+                     e->name);
             return -EINVAL;
         }
         if (prop < 0 || !(e->props & KUI__BIT(prop))) {
@@ -2318,6 +2317,20 @@ int kui_element(kui_ui *ui, const char *element, const struct kui_attr *attrs, u
                 return -EINVAL;
             }
             n.p.anchor = found;
+        }
+        if (prop == KUI__P_TEMPLATE) {
+            /* K489: one of this ui's templates by name, the last added
+             * first (a layout file's installed here, or the program's own) */
+            uint32_t id = 0;
+            for (uint32_t t = ui->template_count; t-- > 0 && id == 0;)
+                if (strcmp(ui->templates[t]->name, value) == 0)
+                    id = t + 1;
+            if (id == 0) {
+                snprintf(why, why_size, "<%s> template=\"%.40s\": no template of that name "
+                         "(a layout file installed in this window defines it)", e->name, value);
+                return -EINVAL;
+            }
+            n.p.template_id = id;
         }
     }
     struct kui_props *p = &n.p;

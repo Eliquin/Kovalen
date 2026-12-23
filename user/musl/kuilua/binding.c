@@ -75,6 +75,8 @@ struct kuilua {
     uint64_t cur_gen, next_gen;
     uint32_t snap_count;                  /* copies in snaps                    */
 
+    kui_layout *styles;                   /* app.styles: its classes and
+                                             templates (K489), or NULL        */
     kui_app *app;                         /* set in setup                       */
     kui_ui  *ui;                          /* while view runs                    */
     uint32_t open_depth;                  /* kui_element opens of this view     */
@@ -872,6 +874,15 @@ static int setup(kui_app *app, void *user)
 {
     kuilua *k = user;
     k->app = app;
+    if (k->styles != NULL) {
+        /* a fresh ui: only memory can run short (the file's limits are
+         * kui's own, checked when it was read) */
+        int r = kui_layout_install(kui_app_ui(app), k->styles);
+        if (r < 0) {
+            fprintf(stderr, "kui-lua: app.styles could not be installed (%d)\n", r);
+            return r;
+        }
+    }
     (void)guarded(k, setup_body, NULL, k->call_ms, "init");
     k->in_init = false;
     return 0;                               /* a failure shows its page */
@@ -1050,6 +1061,53 @@ static int init_state(lua_State *L)
     return 0;
 }
 
+/* app.styles: NAME.xml in the app's folder, a layout file whose classes
+ * and templates the view may name (K489). Read and checked here, so a bad
+ * file stops the app at loading with the file's line and reason. */
+static void load_styles(lua_State *L, kuilua *k, const char *folder)
+{
+    const char *name = lua_tostring(L, -1);
+    if (name == NULL)
+        luaL_error(L, "app.styles: a file's name (a text)");
+    size_t n = strlen(name);
+    bool ok = n > 4 && n <= 64 && strcmp(name + n - 4, ".xml") == 0 && name[0] != '.';
+    for (size_t i = 0; ok && i < n; i++) {
+        char c = name[i];
+        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '_' || c == '-' || c == '.';
+    }
+    if (!ok)
+        luaL_error(L, "app.styles: NAME.xml in the app's folder (letters, digits, _ - and ., "
+                   "at most 64)");
+    if (folder == NULL)
+        luaL_error(L, "app.styles: a script given alone has no folder to read it from");
+    char path[512];
+    if ((size_t)snprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path)
+        luaL_error(L, "app.styles: the app's folder's path is too long");
+    /* no Lua error between here and the end: the file and buffer are freed */
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        luaL_error(L, "app.styles \"%s\": %s", name, strerror(errno));
+    char *text = malloc(KUI_LAYOUT_FILE_MAX + 1);
+    size_t length = text != NULL ? fread(text, 1, KUI_LAYOUT_FILE_MAX + 1, f) : 0;
+    bool failed = text == NULL || ferror(f);
+    fclose(f);
+    if (failed) {
+        free(text);
+        luaL_error(L, "app.styles \"%s\": %s", name, text == NULL ? "no memory" : "not readable");
+    }
+    if (length > KUI_LAYOUT_FILE_MAX) {
+        free(text);
+        luaL_error(L, "app.styles \"%s\": over %d bytes", name, (int)KUI_LAYOUT_FILE_MAX);
+    }
+    struct kui_layout_error e;
+    memset(&e, 0, sizeof e);
+    int r = kui_layout_load(text, length, &k->styles, &e);
+    free(text);
+    if (r < 0)
+        luaL_error(L, "app.styles \"%s\", line %d: %s", name, (int)e.line, e.message);
+}
+
 static int load_app(lua_State *L)
 {
     /* 1: kuilua, 2: the options (light): pushed here, protected */
@@ -1091,6 +1149,9 @@ static int load_app(lua_State *L)
     lua_getfield(L, -2, "undo");
     k->undo = lua_toboolean(L, -1);
     lua_pop(L, 2);
+    if (lua_getfield(L, -1, "styles") != LUA_TNIL)
+        load_styles(L, k, o->folder);
+    lua_pop(L, 1);
     /* the binding's own tables, in the registry */
     k->app_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     int *refs[] = { &k->names_ref, &k->snaps_ref, &k->state_ref, &k->places_ref };
@@ -1173,6 +1234,7 @@ void kuilua_free(kuilua *k)
         return;
     if (k->L != NULL)
         lua_close(k->L);
+    kui_layout_free(k->styles);
     free(k);
 }
 

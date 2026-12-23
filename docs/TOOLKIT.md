@@ -993,10 +993,16 @@ shows one file in several previews needs it in any number (K528).
     (press, type, choose, ticks, undo, as an agent, the meaning tree, a
     golden hash; `--golden-out DIR` saves the pictures), after the
     runner's own checks (both themes, two sizes).
-  - Not offered to scripts yet (K489): a template by name, style classes
-    and templates a script defines, pictures (`image`), custom painters
-    (`custom`) and the code editor (`editor`) - what a layout file can't
-    hold either; a script that uses one is stopped with the reason.
+  - Style classes and templates (K489, 1.1): `app.styles = "look.xml"`
+    names a layout file in the app's folder; its classes and templates
+    are installed in the window, and the view names them
+    (`classes = "loud"`, `template = "pill"`) as a file's elements do.
+    The file is checked when the app loads; a template the window has
+    none of stops the view with the reason.
+  - Not offered to scripts yet (K489): pictures (`image`), custom
+    painters (`custom`) and the code editor (`editor`) - what a layout
+    file can't hold either; a script that uses one is stopped with the
+    reason.
 - **Rust** - when the Rust step of the platform lands (ROADMAP "Next:
   the platform", step 3): a thin safe wrapper over the C interface.
 - **C#** - the owner's goal, at a later stage. The way that fits

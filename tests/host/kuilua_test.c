@@ -271,7 +271,6 @@ static void test_hostile(void)
                    500);
     runs_and_fails("fraction", VIEW("ui:column({ gap = 1.5 })"), "whole number", 0, 500);
     runs_and_fails("msg number", VIEW("ui:button('x', { msg = 3 })"), "message's name", 0, 500);
-    runs_and_fails("template", VIEW("ui:button('x', { template = 'mine' })"), "template", 0, 500);
     runs_and_fails("children of a leaf", VIEW("ui:button('x', {}, function() end)"),
                    "holds no children", 0, 500);
     runs_and_fails("zero byte", VIEW("ui:text('a\\0b')"), "zero byte", 0, 500);
@@ -326,6 +325,137 @@ static void test_hostile(void)
     runs_and_fails("bad timer",
                    "return { view = function() end, init = function(ctl) ctl:timer(0, 't') end }",
                    "1 ms to a day", 0, 500);
+}
+
+/* ---------------------------------------------------- app.styles -- */
+
+/* K489: app.styles brings a layout file's classes and templates; the
+ * view names them, and they change what is drawn. Bad files, names and
+ * a template the file lacks are refused with the reason. */
+static const char styles_file[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<kui-layout version=\"1\">\n"
+    "  <class name=\"loud\">\n"
+    "    <set background=\"danger\" color=\"on-accent\"/>\n"
+    "  </class>\n"
+    "  <template name=\"pill\">\n"
+    "    <stack width=\"80\" height=\"30\" align-x=\"center\" align-y=\"center\" radius=\"15\" "
+    "background=\"accent\"><text source=\"label\"/></stack>\n"
+    "  </template>\n"
+    "</kui-layout>\n";
+
+static const char styled_app[] =
+    "local app = { styles = 'look.xml' }\n"
+    "function app.init() return { styled = false } end\n"
+    "function app.view(ui, s)\n"
+    "  ui:column({ key = 'c', width = '*', height = '*', pad = 12, gap = 8 }, function()\n"
+    "    ui:button('Go', { key = 'go', msg = 'go', template = s.styled and 'pill' or nil })\n"
+    "    ui:button('Loud', { key = 'l', msg = 'go', classes = s.styled and 'loud' or nil })\n"
+    "    ui:button('Style', { key = 'b', msg = 'style' })\n"
+    "  end)\n"
+    "end\n"
+    "function app.update(s, m) if m.name == 'style' then s.styled = not s.styled end end\n"
+    "function app.selftest(t)\n"
+    "  t:frame(300, 160)\n"
+    "  local plain = t:pixels(300, 160)\n"
+    "  t:press('c/b')\n"
+    "  t:frame(300, 160)\n"
+    "  t:check(t:pixels(300, 160) ~= plain, 'the template and the class are drawn')\n"
+    "  t:press('c/b')\n"
+    "  t:frame(300, 160)\n"
+    "  t:check(t:pixels(300, 160) == plain, 'and gone again')\n"
+    "end\n"
+    "return app\n";
+
+static bool put_file(const char *dir, const char *name, const char *text)
+{
+    char path[600];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL)
+        return false;
+    bool ok = fwrite(text, 1, strlen(text), f) == strlen(text);
+    return fclose(f) == 0 && ok;
+}
+
+static kuilua *load_in(const char *dir, const char *source, char *why, size_t why_size, int *r)
+{
+    struct kuilua_options o = { .size = sizeof o, .source = source, .length = strlen(source),
+                                .chunk = "main.lua", .folder = dir };
+    kuilua *k = NULL;
+    *r = kuilua_load(&o, &k, why, why_size);
+    return k;
+}
+
+static void styles_refused(const char *dir, const char *what, const char *source,
+                           const char *expect)
+{
+    char why[512];
+    int r;
+    kuilua *k = load_in(dir, source, why, sizeof why, &r);
+    CHECK(r == -EINVAL && k == NULL && strstr(why, expect) != NULL,
+          "%s: %d, \"%s\", wanted \"%s\"", what, r, why, expect);
+    kuilua_free(k);
+}
+
+static void test_styles(void)
+{
+    char dir[] = "/tmp/kuilua-styles-XXXXXX";
+    if (mkdtemp(dir) == NULL) {
+        CHECK(false, "a folder for the styles test: %s", strerror(errno));
+        return;
+    }
+    CHECK(put_file(dir, "look.xml", styles_file), "look.xml written");
+    CHECK(put_file(dir, "bad.xml", "<kui-layout version=\"1\">\n  <class/>\n</kui-layout>\n"),
+          "bad.xml written");
+    char why[512];
+    int r;
+    kuilua *k = load_in(dir, styled_app, why, sizeof why, &r);
+    CHECK(r == 0, "the styled app loads: %s", why);
+    if (k != NULL) {
+        int failed = kuilua_selftest(k, NULL, NULL);
+        CHECK(failed == 0 && kuilua_failure(k) == NULL, "the styled app's self-test: %d (%s)",
+              failed, kuilua_failure(k) != NULL ? kuilua_failure(k) : "");
+        kuilua_free(k);
+    }
+    styles_refused(dir, "a file that isn't there",
+                   "return { styles = 'none.xml', view = function() end }", "none.xml");
+    styles_refused(dir, "a bad file", "return { styles = 'bad.xml', view = function() end }",
+                   "line 2");
+    styles_refused(dir, "a path", "return { styles = '../look.xml', view = function() end }",
+                   "NAME.xml");
+    styles_refused(dir, "not .xml", "return { styles = 'look', view = function() end }",
+                   "NAME.xml");
+    styles_refused(dir, "not a text", "return { styles = 3, view = function() end }", "NAME.xml");
+    styles_refused(NULL, "no folder", "return { styles = 'look.xml', view = function() end }",
+                   "no folder");
+    /* a template the file doesn't define, and one with no styles at all */
+    k = load_in(dir, "return { styles = 'look.xml', view = function(ui) "
+                     "ui:button('x', { key = 'b', template = 'nosuch' }) end }",
+                why, sizeof why, &r);
+    CHECK(r == 0, "loads: %s", why);
+    if (k != NULL) {
+        struct kui_app_def def;
+        kuilua_app_def(k, &def);
+        kui_app *app = NULL;
+        CHECK(kui_app_create(&def, &app) == 0, "starts");
+        if (app != NULL) {
+            kui_app_frame(app, 300, 200);
+            const char *f = kuilua_failure(k);
+            CHECK(f != NULL && strstr(f, "no template of that name") != NULL, "nosuch: %s",
+                  f != NULL ? f : "(none)");
+            kui_app_destroy(app);
+        }
+        kuilua_free(k);
+    }
+    runs_and_fails("template without styles", VIEW("ui:button('x', { template = 'pill' })"),
+                   "no template of that name", 0, 500);
+    char path[600];
+    snprintf(path, sizeof path, "%s/look.xml", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/bad.xml", dir);
+    unlink(path);
+    CHECK(rmdir(dir) == 0, "the styles folder removed");
 }
 
 /* A good script's undo, by generations, through many steps. */
@@ -636,6 +766,7 @@ int main(int argc, char **argv)
             test_counter_pixels(argv[i], &dark);
     test_hostile();
     test_undo();
+    test_styles();
     test_review();
     if (failures != 0) {
         fprintf(stderr, "kui Lua binding: %d checks FAILED\n", failures);

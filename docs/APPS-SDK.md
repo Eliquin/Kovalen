@@ -294,7 +294,8 @@ allows (`settings_get_*` with a default value). Its user settings go to
 An app can be one Lua script with Kovalen UI (docs/TOOLKIT.md section 8;
 what a script can use is in `user/musl/kuilua/kuilua.h`). Its folder
 holds only `app.conf` and `main.lua` (and other `.lua` files it
-`require`s, from its own folder only). `apps/lua-template` is the
+`require`s, from its own folder only, and the layout file `app.styles`
+names for its style classes and templates). `apps/lua-template` is the
 template to copy, `apps/lua-counter` (48 lines) and `apps/lua-todo` the
 samples. Pack it with the runner as its program:
 
