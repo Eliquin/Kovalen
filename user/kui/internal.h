@@ -220,6 +220,14 @@ struct kui_ui {
     kui_id   menubar_from;              /* where the keys were before F10     */
     uint32_t tick_did;                  /* kui_tick_did                       */
     uint32_t press_mods;                /* modifiers when the pointer went down */
+    int32_t  press_x, press_y;          /* 1.1: where it went down (a drag's start) */
+    kui_id   focus_soon;                /* 1.1: kui_focus_soon's element      */
+    kui_id   reveal_list;               /* 1.1: kui_list_reveal's list...      */
+    uint32_t reveal_index;              /* ... and item                       */
+    bool     revealed;                  /* it scrolled at kui_end: describe the
+                                           frame again (other items in sight) */
+    kui_id   select_id;                 /* 1.1: kui_text_select for a control */
+    uint32_t select_from, select_to;    /* not yet drawn: done at kui_end     */
 
     /* messages: a ring */
     struct kui_msg messages[KUI_MAX_MESSAGES];
@@ -346,6 +354,7 @@ void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool 
 void kui__spin_step(struct kui_ui *ui, int32_t c, int direction);
 uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part);
 void kui__edit_word(struct kui_ui *ui, int32_t c);
+void kui__edit_choose(struct kui_edit *e, uint32_t anchor, uint32_t caret);
 void kui__edit_paint(const struct kui_ui *ui, struct gfx_surface *s, int32_t part,
                      const struct kui_visual *v);
 

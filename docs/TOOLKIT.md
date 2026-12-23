@@ -495,6 +495,13 @@ runs:
   element or a container keeps agents off it and everything in it
   (`-EACCES`): a delete, a payment, a setting that widens what agents
   may do. A password box is the person's always.
+- (1.1, from the Files review, 23 December 2026) An agent reaches only
+  what the person could reach now (`-EACCES`, "the element is behind an
+  open dialog or menu"): nothing behind an open dialog, nothing in the
+  window behind an open menu, drop-down or flyout - only the pop-ups on
+  top, as the pointer and keys reach them. Before, an agent could queue
+  work behind a question (a paste) and have it run once the question
+  closed, wherever the window was by then.
 - `kui_refusal(ui)` gives the rule that refused the last `kui_act*` in
   words ("agents are paused in this window", "the element is for the
   person only", "the element is disabled", ...), so an agent can tell
@@ -849,7 +856,34 @@ is dropped on any other element. Program-only: not in layout files. A
 tiles list keeps its `.gap` across as well as down (Music's album
 tiles stand 18 points apart; no 1.0 app set a gap on tiles), and a nav
 item keeps its `.detail` for a template's DETAIL part (the queue's
-length beside Music's Queue). **Several
+length beside Music's Queue). For Files: a list with
+`KUI_DRAG_ITEMS` (bit 11) drags its items - one pressed and moved 6
+points with the button held sends `KUI_WHAT_DRAG` (.value the item, .x
+.y where the press was, .modifiers at the press) and the press ends
+there, so its release chooses nothing - and its empty room takes the
+pointer: a click sends `KUI_WHAT_PRESS` with .value -1 (the list takes
+the keys: Files clears its selection), a right-click `KUI_WHAT_MENU`
+with .value -1 (the folder's own menu). The person's pointer only:
+`kui_act` never drags. Program-only: not in layout files. Kovalen's
+`kui_accept_drops`, `kui_drag_start` and `kui_drag_answer` (inside
+`kui_run`, like `kui_choose`) carry the desktop's drag and drop: files
+dragged over the main window come as `KUI_WHAT_DROP` (.last the phase
+ENTER, OVER, LEAVE, DROP or DONE; .raw the desktop's `wm_drag_info`,
+during the update only), the app answers ENTER and OVER with what a drop
+would do, and a list's `KUI_WHAT_DRAG` starts a drag out with
+`kui_drag_start`. An app that never asked has every drag refused at
+once (before, the runner left them unanswered). `kui_text_select`
+chooses part of a field's text, also for a field described in this
+frame and not yet drawn (Files' rename box chooses the name without its
+extension, as Windows does). `kui_focus_soon` gives an element the
+keyboard now, or at the end of the first frame that has it (Ctrl+L asks
+for Files' path box, which the next view describes), never past a menu
+or a box that has the keyboard; `kui_list_reveal` brings a list's item
+into sight at the end of the next frame (a folder read again keeps its
+chosen item in view), and `kui_app_frame` describes that frame once more
+so the items that came into sight are drawn at once. The mouse's side buttons come as keys,
+`KUI_KEY_BACK` and `KUI_KEY_FORWARD` (Files goes back and forward with
+them, as Explorer does). **Several
 windows (addition 2; the owner chose it over making Search's settings a
 dialog, 23 December 2026):** `kui_window_open` gives an app up to
 `KUI_WINDOWS_MAX` (4) windows besides its main one, each with its own

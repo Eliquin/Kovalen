@@ -1,34 +1,37 @@
 /*
- * dialog.c - modal boxes drawn inside the explorer's own window:
- * messages ("3 files couldn't be copied: ..."), questions ("Delete these
- * 12 files?") and name entry (New folder, Rename).
+ * dialog.c - the explorer's modal boxes, as kui dialogs: messages ("3
+ * files couldn't be copied: ..."), questions ("Delete these 12 files?")
+ * and name entry (New folder, Rename).
  *
- * WHY INSIDE THE WINDOW
- * A program on the desktop could open a second window for these, but
- * standalone (from the console) a program gets exactly one window - the
- * whole screen. Drawing the box over our own (dimmed) contents works the
- * same in both places, can't get lost behind another window, and needs
- * no memory to be allocated at the moment an "out of memory" message
- * has to be shown: all the state is the static `box` below.
+ * One box at a time, kept in the static `box` below (no memory is taken
+ * when an "out of memory" message has to be shown). It is a layer of the
+ * window (kui_dialog_open), so it works the same on the desktop and
+ * standalone, and can't get lost behind another window. While it is
+ * open it takes all keyboard and pointer input (kui keeps the rest of
+ * the window out of reach): Enter picks the focused button - the first
+ * one when the box opens, or OK from the text field - Esc closes the box
+ * as its last button would, Tab moves between the field and the buttons.
  *
- * While a box is open it takes all keyboard and mouse input (that is
- * what "modal" means): Enter picks the first button, Esc the last, Tab
- * moves between the buttons.
+ * Each box opened gets a new key (`serial`), so kui starts it afresh:
+ * the keyboard on its first control, nothing left from the box before.
  *
- * The look is the Settings app's "sheet": a dark rounded box over the
- * dimmed window, the title in semibold, the default button in the
- * accent colour - or red, for what can't be undone ("Delete").
+ * AGENTS. A box asking about what can't be undone (dialog_ask_danger:
+ * delete for good, empty the Trash) has a red first button that only the
+ * person may press (KUI_PERSON_ONLY): an agent's press is refused with
+ * kui's reason. Esc and the other button stay open to anyone - saying no
+ * is never dangerous.
+ *
+ * The look is kui's dialog (DEFAULT_LOOK batch 7): the title at the top,
+ * the text in the secondary colour, the buttons in a row at the bottom
+ * right, the default one in the accent - or red.
  */
 #include "files.h"
 
 #define BOX_W        440
-#define TITLE_H      44
-#define PAD          22
-#define BUTTON_W     96
-#define BUTTON_H     30
-#define BUTTON_GAP   8
-#define FOOTER_H     (BUTTON_H + 2 * 16)
-#define FIELD_H      30
+#define BUTTON_W     110
+#define BUTTON_H     32
+#define FIELD_H      32
+#define ERROR_H      36
 #define MAX_BUTTONS  2
 
 enum box_type { BOX_NONE, BOX_MESSAGE, BOX_ASK, BOX_INPUT };
@@ -40,35 +43,32 @@ static struct {
     char              text[DIALOG_TEXT_MAX];
     char              buttons[MAX_BUTTONS][24];
     int               button_count;
-    int               focus;            /* the button Enter picks        */
-    int               hover, pressed;   /* -1: none                      */
-    struct look_edit  field;            /* BOX_INPUT, on field_text      */
-    char              field_text[FIELD_MAX];
-    int32_t           field_scroll;
-    char              error[200];       /* under the field               */
-    bool              danger;           /* the first button is red       */
+    bool              danger;           /* the first button is red, the  */
+                                        /* person's alone                */
     dialog_done       done;
-    struct gfx_rect   rect;             /* where it was drawn last       */
+    char              field[DIALOG_FIELD_MAX];
+    char              error[160];
+    size_t            select_to;        /* chosen when the box opens     */
+    bool              select_pending;
 } box;
 
 static void open_box(enum box_type type, const char *title, const char *text,
-                     const char *first, const char *second, dialog_done done)
+                     const char *yes, const char *no, dialog_done done)
 {
-    unsigned serial = box.serial + 1;
-    memset(&box, 0, sizeof box);
-    box.serial = serial;
     box.type = type;
+    box.serial++;
     strlcpy(box.title, title, sizeof box.title);
-    strlcpy(box.text, text, sizeof box.text);
-    strlcpy(box.buttons[0], first, sizeof box.buttons[0]);
-    box.button_count = 1;
-    if (second != NULL) {
-        strlcpy(box.buttons[1], second, sizeof box.buttons[1]);
-        box.button_count = 2;
-    }
-    box.hover = box.pressed = -1;
+    strlcpy(box.text, text != NULL ? text : "", sizeof box.text);
+    box.button_count = 0;
+    if (yes != NULL)
+        strlcpy(box.buttons[box.button_count++], yes, sizeof box.buttons[0]);
+    if (no != NULL)
+        strlcpy(box.buttons[box.button_count++], no, sizeof box.buttons[0]);
+    box.danger = false;
     box.done = done;
-    invalidate(DIRTY_ALL);
+    box.field[0] = '\0';
+    box.error[0] = '\0';
+    box.select_pending = false;
 }
 
 void dialog_message(const char *title, const char *text)
@@ -93,8 +93,10 @@ void dialog_input(const char *title, const char *prompt, const char *initial,
                   size_t select_to, dialog_done done)
 {
     open_box(BOX_INPUT, title, prompt, "OK", "Cancel", done);
-    look_edit_init(&box.field, box.field_text, sizeof box.field_text, 0, initial);
-    look_edit_select(&box.field, 0, select_to);
+    strlcpy(box.field, initial != NULL ? initial : "", sizeof box.field);
+    size_t length = strlen(box.field);
+    box.select_to = select_to < length ? select_to : length;
+    box.select_pending = true;
 }
 
 bool dialog_open(void)
@@ -104,191 +106,147 @@ bool dialog_open(void)
 
 void dialog_set_error(const char *text)
 {
-    strlcpy(box.error, text != NULL ? text : "", sizeof box.error);
-    invalidate(DIRTY_ALL);
+    strlcpy(box.error, text, sizeof box.error);
 }
 
-static void close_box(void)
+void dialog_close(void)
 {
     box.type = BOX_NONE;
-    invalidate(DIRTY_ALL);
+    box.done = NULL;
 }
 
-/* The user picked button `b`. */
+const char *dialog_title(void)
+{
+    return box.type != BOX_NONE ? box.title : "";
+}
+
+const char *dialog_text(void)
+{
+    return box.type != BOX_NONE ? box.text : "";
+}
+
+/* Button b was picked (or Esc: the last). `done` decides whether the box
+ * closes; it may open the next box itself (then that one stays). */
 static void choose(int b)
 {
-    unsigned serial = box.serial;
     dialog_done done = box.done;
+    unsigned serial = box.serial;
+    char field[DIALOG_FIELD_MAX];
+    strlcpy(field, box.field, sizeof field);
     bool close = true;
-    if (done != NULL) {
-        /* A copy of the text: `done` may open another box over this one. */
-        char text[FIELD_MAX];
-        strlcpy(text, box.field.text, sizeof text);
-        close = done(b, text);
-    }
-    /* If `done` opened a new box, that one stays. */
+    if (done != NULL)
+        close = done(b, box.type == BOX_INPUT ? field : NULL);
     if (close && box.serial == serial)
-        close_box();
+        box.type = BOX_NONE;
 }
 
-/* ------------------------------------------------------------ layout -- */
-
-struct box_layout {
-    struct gfx_rect rect, title, text, field, error, buttons[MAX_BUTTONS];
-};
-
-static void compute(const struct gfx_surface *s, struct box_layout *l)
+/* The ids, as dialog_view names them. */
+static kui_id box_id(void)
 {
-    int32_t w = BOX_W;
-    if (w > s->width - 16)
-        w = s->width - 16;
-    if (w < 120)
-        w = 120;
-    int32_t text_w = w - 2 * PAD;
-    int32_t text_h = gfx_text_wrapped_height(fonts.normal, box.text, text_w);
-    /* Very long texts (a long list of failures) are cut to the window. */
-    int32_t max_text = s->height - TITLE_H - FOOTER_H - PAD - 60;
-    if (max_text < fonts.normal->line_height)
-        max_text = fonts.normal->line_height;
-    if (text_h > max_text)
-        text_h = max_text;
-    int32_t h = TITLE_H + 6 + text_h + PAD + FOOTER_H;
-    if (box.type == BOX_INPUT)
-        h += FIELD_H + 6 + fonts.small->line_height + 4;
-    l->rect = gfx_rect_make((s->width - w) / 2, (s->height - h) / 2, w, h);
-    if (l->rect.y < 0)
-        l->rect.y = 0;
-    struct gfx_rect r = l->rect;
-    l->title = gfx_rect_make(r.x, r.y, r.w, TITLE_H);
-    l->text = gfx_rect_make(r.x + PAD, r.y + TITLE_H + 6, text_w, text_h);
-    int32_t y = l->text.y + text_h + PAD / 2;
-    l->field = gfx_rect_make(r.x + PAD, y, text_w, FIELD_H);
-    l->error = gfx_rect_make(r.x + PAD, y + FIELD_H + 4, text_w, fonts.small->line_height);
-    /* The first button (OK, Yes) on the right, as in elementary OS. */
-    for (int i = 0; i < box.button_count; i++)
-        l->buttons[i] = gfx_rect_make(r.x + r.w - PAD - BUTTON_W - i * (BUTTON_W + BUTTON_GAP),
-                                      r.y + r.h - FOOTER_H + 12, BUTTON_W, BUTTON_H);
+    return kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key_n("dialog", box.serial));
 }
 
-/* ----------------------------------------------------------- drawing -- */
+kui_id dialog_field_id(void)
+{
+    return kui_child_id(box_id(), kui_key("field"));
+}
 
-void dialog_draw(struct gfx_surface *s)
+kui_id dialog_button_id(int button)
+{
+    return kui_child_id(kui_child_id(box_id(), kui_key("buttons")),
+                        kui_key_n("button", (uint64_t)button));
+}
+
+/* How tall a text is, wrapped to `w` points (the box fits its text). */
+static int32_t wrapped_h(kui_ui *ui, const char *text, int32_t w)
+{
+    const struct gfx_font *f = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+    int32_t h = f != NULL ? gfx_text_wrapped_height(f, text, w) : 40;
+    return h < 18 ? 18 : h;
+}
+
+void dialog_view(kui_ui *ui)
 {
     if (box.type == BOX_NONE)
         return;
-    struct box_layout l;
-    compute(s, &l);
-    box.rect = l.rect;
-    gfx_reset_clip(s);
-    /* Dim everything behind: the box is the only thing that answers. */
-    gfx_fill_rect(s, gfx_surface_rect(s), gfx_rgba(0, 0, 0, 0x80));
-    gfx_draw_shadow(s, l.rect, 12, 18, gfx_rgba(0, 0, 0, 0x90));
-    gfx_fill_round_rect(s, l.rect, 12, gfx_rgb(0x30, 0x30, 0x32));
-    gfx_draw_round_rect(s, l.rect, 12, 1, gfx_rgba(0x60, 0x60, 0x60, 0xA0));
-
-    gfx_draw_text_in(s, fonts.medium, gfx_rect_make(l.title.x + PAD, l.title.y + 10,
-                                                    l.title.w - 2 * PAD, l.title.h - 10),
-                     box.title, GFX_ALIGN_LEFT, COLOR_TEXT);
-    struct gfx_rect saved = s->clip;
-    gfx_set_clip(s, gfx_rect_intersect(saved, l.text));
-    gfx_draw_text_wrapped(s, fonts.normal, l.text, box.text, GFX_ALIGN_LEFT, COLOR_GREY_TEXT);
-    s->clip = saved;
-
+    int32_t fw = 0, fh = 0;
+    kui_frame_points(ui, &fw, &fh);
+    int32_t w = BOX_W < fw - 32 ? BOX_W : fw - 32;
+    if (w < 200)
+        w = 200;
+    /* title 64, the gap 24, the buttons and the bottom: the rest is text */
+    int32_t extra = box.type == BOX_INPUT ? FIELD_H + 12 + (box.error[0] ? ERROR_H : 0) : 0;
+    int32_t fixed = 64 + 24 + BUTTON_H + 18 + extra;
+    int32_t text_h = box.text[0] != '\0' ? wrapped_h(ui, box.text, w - 48) : 0;
+    if (text_h > fh - 16 - fixed)
+        text_h = fh - 16 - fixed > 18 ? fh - 16 - fixed : 18;   /* cut, not overflowing */
+    int32_t h = fixed + text_h;
+    kui_dialog_open(ui, KUI_P(.key = kui_key_n("dialog", box.serial), .msg = MSG_DIALOG,
+                              .width = KUI_FIXED(w), .height = KUI_FIXED(h), .name = box.title,
+                              .pad = { .left = 24, .top = 18, .right = 24, .bottom = 18 }),
+                    box.title);
+    if (box.text[0] != '\0')
+        kui_text(ui, box.text, KUI_KEY("text"), .width = KUI_GROW,
+                 .height = KUI_FIXED(text_h), .flags = KUI_WRAP | KUI_CLIP,
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
     if (box.type == BOX_INPUT) {
-        field_draw(s, l.field, &box.field, &box.field_scroll, true);
+        kui_box(ui, .height = KUI_FIXED(12));
+        kui_field(ui, box.field, KUI_KEY("field"), .msg = MSG_DIALOG_FIELD,
+                  .max_length = sizeof box.field - 1, .width = KUI_GROW,
+                  .height = KUI_FIXED(FIELD_H), .name = box.text[0] ? box.text : box.title);
         if (box.error[0] != '\0')
-            gfx_draw_text_fit(s, fonts.small, l.error.x, l.error.y, box.error, l.error.w,
-                              COLOR_ERROR);
+            kui_text(ui, box.error, KUI_KEY("error"), .width = KUI_GROW,
+                     .height = KUI_FIXED(ERROR_H), .flags = KUI_WRAP | KUI_CLIP,
+                     .color = KUI_TOKEN(KUI_C_DANGER), .name = "Problem");
     }
-    for (int i = 0; i < box.button_count; i++) {
-        bool hover = box.hover == i, pressed = box.pressed == i && box.hover == i;
-        if (i == 0 && box.danger)
-            draw_danger_button(s, l.buttons[i], box.buttons[i], hover, pressed);
-        else
-            draw_button(s, l.buttons[i], box.buttons[i], hover, pressed,
-                        i == 0 && !box.danger, true);
-        if (i == box.focus && box.focus != 0)
-            gfx_draw_round_rect(s, gfx_rect_inset(l.buttons[i], 3), 9, 2,
-                                gfx_rgba(0x2D, 0x7D, 0xD2, 0xD0));
+    kui_box(ui, .height = KUI_GROW);
+    kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(BUTTON_H), .gap = 8,
+            .align_x = KUI_END) {
+        for (int b = 0; b < box.button_count; b++) {
+            bool first = b == 0;
+            uint8_t variant = first && box.danger ? KUI_BUTTON_DANGER
+                            : first ? KUI_BUTTON_PRIMARY : KUI_BUTTON_NORMAL;
+            kui_button(ui, box.buttons[b], KUI_KEY_N("button", (uint64_t)b),
+                       .variant = variant, .msg = MSG_DIALOG_BUTTON, .value = b,
+                       .width = KUI_FIXED(BUTTON_W), .height = KUI_FIXED(BUTTON_H),
+                       .flags = first && box.danger ? KUI_PERSON_ONLY : 0);
+        }
+    }
+    kui_close(ui);
+    if (box.select_pending) {
+        /* the name chosen (a rename: without its extension) */
+        box.select_pending = false;
+        kui_text_select(ui, dialog_field_id(), 0, (uint32_t)box.select_to);
     }
 }
 
-/* ------------------------------------------------------------- input -- */
-
-void dialog_key(const struct input_event *e)
+bool dialog_update(kui_app *kapp, const struct kui_msg *m)
 {
-    if (e->type != INPUT_EVENT_KEY || e->action == KEY_ACTION_RELEASE)
-        return;
-    switch (e->key) {
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        /* In a text box Enter means OK; otherwise the focused button. */
-        choose(box.type == BOX_INPUT ? 0 : box.focus);
-        return;
-    case KEY_ESCAPE:
-        choose(box.button_count - 1);
-        return;
-    case KEY_TAB:
-        if (box.type != BOX_INPUT) {
-            box.focus = (box.focus + 1) % box.button_count;
-            invalidate(DIRTY_ALL);
+    (void)kapp;
+    switch (m->msg) {
+    case MSG_DIALOG:
+        /* Esc (or the window's close while it is up): as the last button */
+        if (m->what == KUI_WHAT_CLOSE && box.type != BOX_NONE)
+            choose(box.button_count > 0 ? box.button_count - 1 : 0);
+        return true;
+    case MSG_DIALOG_BUTTON:
+        if (box.type != BOX_NONE && m->value >= 0 && m->value < box.button_count)
+            choose((int)m->value);
+        return true;
+    case MSG_DIALOG_FIELD:
+        if (box.type != BOX_INPUT)
+            return true;
+        if (m->text != NULL) {
+            size_t n = m->text_len < sizeof box.field - 1 ? m->text_len : sizeof box.field - 1;
+            memcpy(box.field, m->text, n);
+            box.field[n] = '\0';
         }
-        return;
-    case KEY_LEFT:
-    case KEY_RIGHT:
-        if (box.type != BOX_INPUT) {
-            box.focus = e->key == KEY_RIGHT ? 0 : box.button_count - 1;
-            invalidate(DIRTY_ALL);
-            return;
-        }
-        break;
+        if (m->value == KUI_EDIT_CHANGED)
+            box.error[0] = '\0';        /* typing again: the problem is gone */
+        if (m->value == KUI_EDIT_SUBMIT)
+            choose(0);                  /* Enter in the field: OK */
+        return true;
     default:
-        break;
-    }
-    if (box.type == BOX_INPUT && look_edit_key(&box.field, e)) {
-        box.error[0] = '\0';
-        invalidate(DIRTY_ALL);
-    } else if (box.type == BOX_ASK && e->codepoint != 0 && !(e->modifiers & MOD_CTRL)) {
-        /* Y / N, like Windows' underlined access keys. */
-        char c = (char)(e->codepoint | 0x20);
-        for (int i = 0; i < box.button_count; i++)
-            if ((box.buttons[i][0] | 0x20) == c) {
-                choose(i);
-                return;
-            }
-    }
-}
-
-void dialog_pointer(const struct input_event *e)
-{
-    struct gfx_surface *s = wm_window_surface(ui.window);
-    struct box_layout l;
-    compute(s, &l);
-    int hit = -1;
-    for (int i = 0; i < box.button_count; i++)
-        if (gfx_rect_contains(l.buttons[i], e->x, e->y))
-            hit = i;
-    if (hit != box.hover) {
-        box.hover = hit;
-        invalidate(DIRTY_ALL);
-    }
-    bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    if (down) {
-        box.pressed = hit;
-        if (box.type == BOX_INPUT && gfx_rect_contains(l.field, e->x, e->y)) {
-            field_click(&box.field, box.field_scroll, field_inner(l.field), e->x, (e->modifiers & MOD_SHIFT) != 0);
-            box.pressed = -2;           /* selecting text */
-        }
-        invalidate(DIRTY_ALL);
-    } else if (up) {
-        int pressed = box.pressed;
-        box.pressed = -1;
-        invalidate(DIRTY_ALL);
-        if (pressed >= 0 && pressed == hit)
-            choose(hit);
-    } else if (box.pressed == -2 && (e->buttons & BUTTON_LEFT)) {
-        field_click(&box.field, box.field_scroll, field_inner(l.field), e->x, true);       /* drag-select */
-        invalidate(DIRTY_ALL);
+        return false;
     }
 }

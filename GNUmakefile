@@ -943,16 +943,18 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 # there without a name and an explanation fails here.
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
-                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c
+                    src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
+                    user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@
 build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_codes.h \
+                     user/include/json_text.h \
                      $(wildcard src/lib/*.h) src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -Wall -Wextra -Werror $(HOST_SANITIZE) \
-	    tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
+	@gcc -std=gnu11 -O1 -g -Isrc -Ibuild/host -iquote user/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/lib_test.c $(LIB_HOST_SOURCES) -o $@
 .PHONY: lib-host-test
 lib-host-test: build/host/lib_test
 	@printf '==> host check: '; build/host/lib_test

@@ -450,7 +450,23 @@ enum kui_button_style {
                                            PgDn, Home, End and Enter, and the
                                            pointer, still work the list.
                                            Music's song table */
-/* (bit 11 is Files' 1.1 flag, on its own branch) */
+#define KUI_DRAG_ITEMS (1u << 11)       /* 1.1 (TK7): a list whose items are
+                                           dragged (Files): an item pressed and
+                                           moved 6 points with the button held
+                                           sends the list's .msg with
+                                           KUI_WHAT_DRAG (.value the item, .x
+                                           .y where the press was, in the
+                                           window, .modifiers at the press),
+                                           and the press ends there (its
+                                           release chooses nothing). And the
+                                           list's empty room takes the pointer:
+                                           a click there sends KUI_WHAT_PRESS
+                                           with .value -1 (the list takes the
+                                           keys), a right-click KUI_WHAT_MENU
+                                           with .value -1 (a menu about the
+                                           folder, not an item). Only the
+                                           person's pointer: an agent's
+                                           kui_act never drags */
 #define KUI_SIDEWAYS_WHEEL (1u << 12)   /* 1.1 (TK7): a KUI_TRACK element that
                                            also hears a sideways wheel
                                            (KUI_WHAT_WHEEL, .last
@@ -459,8 +475,7 @@ enum kui_button_style {
                                            element (1.0 programs don't read
                                            .last). Notepad's text */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x17FFu      /* 1.1: every flag kui knows (bit 11:
-                                        Files' branch, merged later)       */
+#define KUI_FLAGS_KNOWN 0x1FFFu      /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1109,6 +1124,10 @@ enum kui_key {
     KUI_KEY_MENU,                       /* TK4c: the Menu (application) key   */
     KUI_KEY_INSERT,                     /* 1.1 (TK7): Insert (Task Manager's
                                            "add a startup app")               */
+    KUI_KEY_BACK,                       /* 1.1 (TK7): the mouse's back side
+                                           button (button 4), as a key: Files
+                                           goes back, as Explorer does        */
+    KUI_KEY_FORWARD,                    /* ... and its forward one (button 5) */
     /* a letter key (for Ctrl+A, C, X, V): its lowercase ASCII code, 'a'-'z';
      * 1.1: with Ctrl or Alt also a digit '0'-'9' and '=', '+', '-', ','
      * (Terminal's Ctrl+1..9 and Ctrl+=) */
@@ -1254,6 +1273,20 @@ enum kui_cursor kui_cursor(const kui_ui *ui);
 /* 1.1 (TK7): the person minimized the main window (kui_app_def's
  * minimize_msg; source PERSON): Search goes into the tray then. */
 #define KUI_WHAT_MINIMIZE  29
+/* 1.1 (TK7; Kovalen only): files dragged from another window (or the
+ * desktop) over the main window, for an app that asked (kui_accept_drops),
+ * source PERSON: .value the drag's id, .last the phase (KUI_DROP_...),
+ * .x .y the pointer in the window (pixels), .modifiers the keys held, and
+ * .raw the desktop's struct wm_drag_info (wm/wm.h: the paths, the actions
+ * the source allows, a drop's action), valid during the update only. To
+ * ENTER and OVER the app answers with kui_drag_answer (what a drop there
+ * would do, or 0: no) and shows where it would go; LEAVE: stop showing it;
+ * DROP: do it. DONE ends a drag the app started (kui_drag_start): .x is
+ * the result, WM_DRAG_DROPPED or WM_DRAG_CANCELLED. */
+#define KUI_WHAT_DROP      30
+enum kui_drop_phase {
+    KUI_DROP_ENTER = 1, KUI_DROP_OVER, KUI_DROP_LEAVE, KUI_DROP_DROP, KUI_DROP_DONE,
+};
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1372,6 +1405,10 @@ int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
  *   - the window's agent switch: on (the default), paused (refused with
  *     -EAGAIN: try again later) or off (-EACCES);
  *   - KUI_PERSON_ONLY on the element or a container around it (-EACCES);
+ *   - (1.1) only what the person could reach now (-EACCES): nothing
+ *     behind an open dialog, nothing in the window behind an open menu,
+ *     drop-down or flyout - the pop-ups on top (above the highest dialog)
+ *     only, as the pointer and the keys reach them;
  *   - then the rules every source has (disabled, no such action, ...).
  * A program, the desktop or a self-test sets the switch; agents can't.
  * kui_refusal says which rule refused the last kui_act* call, in words an
@@ -1458,15 +1495,20 @@ bool kui_rect_of(const kui_ui *ui, kui_id id, struct gfx_rect *out);
  * frame so it is in sight (a search result's setting; nothing moves if it
  * already is). The keyboard stays where it was. 0, or -ENOENT. */
 int kui_reveal(kui_ui *ui, kui_id id);
+/* 1.1 (TK7): put the selection of text control `id` (a field, a text
+ * area, a password or spin box) from byte `anchor` to `caret` (either
+ * way round), kept to its text (SIZE_MAX: its end) and to whole letters
+ * (a range grows to the letters it touches; a bare caret inside a letter
+ * goes back to its start). Typing then replaces it; the keyboard stays
+ * where it was. Done now when the last frame has the control and its
+ * text is in; else at the next kui_end that describes it (a rename box
+ * just opened: Files chooses the name and not its extension, as
+ * Windows does) - only one is kept, and an id the next frame lacks
+ * chooses nothing. 0, -EINVAL (no ui or id 0), -ENOSYS (the last
+ * frame's element of that id is no text control), -ENOMEM. */
+int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
 /* The element with the keyboard, or 0. */
 kui_id kui_focused(const kui_ui *ui);
-/* 1.1 (TK7): put the selection of text control `id` of the last frame
- * (a field, a text area, a password or spin box): from byte `anchor` to
- * `caret`, clamped to its text and to the starts of letters (SIZE_MAX:
- * its end), so the program can select what a find bar or a prompt shows
- * and typing replaces it. The keyboard stays where it was. 0, -ENOENT
- * (not in the last frame), -ENOSYS (not a text control), -ENOMEM. */
-int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
 /* 1.1 (TK7): a sideways wheel (kui_event .button with KUI_EV_WHEEL, and
  * KUI_WHAT_WHEEL's .last): .delta lines, + right. kui's own boxes scroll
  * up and down only and leave it; a KUI_TRACK element gets it only with
@@ -1474,6 +1516,22 @@ int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret);
  * button's number: in 1.0 a wheel's .button meant nothing, and programs
  * that put 1 there (a left button) keep an up-and-down wheel. */
 #define KUI_WHEEL_SIDEWAYS 0x100u
+/* 1.1 (TK7): give element `id` the keyboard - now if the last frame has
+ * it, else at the end of the next frame that does (a path box that a key
+ * just asked for, described from the next view on). Only one is kept: a
+ * later call replaces it. Not into or out of a pop-up above it (a menu or
+ * a box has the keyboard until it closes); an element that can't take
+ * the keyboard is passed over. 0, or -EINVAL (no ui or id 0). */
+int kui_focus_soon(kui_ui *ui, kui_id id);
+/* 1.1 (TK7): scroll list `list` so its item `index` is in sight, at the
+ * end of the next frame described (the items a program just gave it - a
+ * folder read again, its selection kept - are in that frame, not in the
+ * last one; the keys and kui_act_value already bring an item into sight
+ * themselves). Only one is kept: a later call replaces it. kui_app_frame
+ * describes the frame once more when it scrolled, so the items that came
+ * into sight are drawn at once. An index past the list's count then is
+ * dropped. 0, or -EINVAL (no ui or list 0). */
+int kui_list_reveal(kui_ui *ui, kui_id list, uint32_t index);
 /* Elements in the last frame. */
 uint32_t kui_element_count(const kui_ui *ui);
 /* The frame's size in points (TK4): for a view whose layout depends on
@@ -1612,6 +1670,23 @@ int kui_save_finish(kui_app *app, uint32_t request, bool commit);
  * Returns the request (> 0), or -EINVAL, -ENOENT (the main window is
  * hidden), -EBUSY (two requests open), -ENOSYS (no desktop). */
 int kui_ask_root(kui_app *app, uint32_t msg, unsigned action, const char *argument, bool option);
+/* Drag and drop between windows (1.1, TK7; Kovalen only, inside kui_run;
+ * wm/wm.h "DRAG AND DROP"). kui_accept_drops: files dragged over the main
+ * window come to update as `msg` with KUI_WHAT_DROP (0 stops it; without
+ * it every drag is refused). It may be called before kui_run (in setup).
+ * kui_drag_start: start dragging `paths` (absolute, `count` of them) out
+ * of the main window, allowing `actions` (WM_DRAG_COPY, WM_DRAG_MOVE) -
+ * from a list's KUI_WHAT_DRAG; the desktop has the pointer until the
+ * drag's DONE comes, and the drag's id goes to *id. kui_drag_answer: the
+ * answer to an ENTER or OVER (`action` WM_DRAG_COPY, WM_DRAG_MOVE or 0).
+ * Each returns 0, or -EINVAL, -ENOENT (no main window), -ENOSYS (no
+ * desktop, or not inside kui_run: a self-test), or the desktop's error
+ * (wm_drag_start's -EBUSY, -E2BIG...). None is an element: no agent
+ * action reaches them. */
+int kui_accept_drops(kui_app *app, uint32_t msg);
+int kui_drag_start(kui_app *app, const char *const *paths, size_t count, uint32_t actions,
+                   uint32_t *id);
+int kui_drag_answer(kui_app *app, uint32_t id, uint32_t action);
 
 /*
  * ASKING THE WINDOW (1.1, TK7; TOOLKIT.md 6d). Calls on the UI thread

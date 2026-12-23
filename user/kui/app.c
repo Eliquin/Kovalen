@@ -250,7 +250,9 @@ int kui_app_frame(kui_app *app, int32_t width, int32_t height)
     /* 1.1: a custom element was told its new size (KUI_WHAT_SIZE): let
      * the app take it now and describe the frame again, once, so what is
      * drawn already fits (Terminal's grid). */
-    if (r == 0 && app->ui->sized && !app->in_update) {
+    if (r == 0 && app->ui->revealed)
+        app->dirty = true;              /* 1.1: kui_list_reveal scrolled */
+    if (r == 0 && (app->ui->sized || app->ui->revealed) && !app->in_update) {
         take_messages(app);
         if (app->dirty && !app->done) {
             app->dirty = false;

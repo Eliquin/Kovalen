@@ -158,6 +158,60 @@ static void format_value(const struct kui_node *n, char *out, size_t size, int32
     snprintf(out, size, "%d", (int)value);
 }
 
+/* Choose from `anchor` to `caret` of e's text (either way round), kept
+ * to it and to whole characters: a range grows to the letters it
+ * touches; a bare caret inside a letter goes back to its start. */
+void kui__edit_choose(struct kui_edit *e, uint32_t anchor, uint32_t caret)
+{
+    if (anchor > e->len)
+        anchor = e->len;
+    if (caret > e->len)
+        caret = e->len;
+    bool bare = anchor == caret;
+    uint32_t *low = anchor <= caret ? &anchor : &caret;
+    uint32_t *high = anchor <= caret ? &caret : &anchor;
+    while (*low > 0 && *low < e->len && ((uint8_t)e->text[*low] & 0xC0) == 0x80)
+        (*low)--;
+    if (bare) {
+        *high = *low;
+    } else {
+        while (*high < e->len && ((uint8_t)e->text[*high] & 0xC0) == 0x80)
+            (*high)++;
+    }
+    e->anchor = anchor;
+    e->caret = caret;
+    e->goal_x = -1;
+}
+
+/* 1.1 (TK7): the program puts a text control's selection (kui.h): now
+ * if it is drawn and its text is in, else at the next kui_end. */
+int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret)
+{
+    if (ui == NULL || id == 0)
+        return -EINVAL;
+    uint32_t a = anchor > UINT32_MAX ? UINT32_MAX : (uint32_t)anchor;
+    uint32_t k = caret > UINT32_MAX ? UINT32_MAX : (uint32_t)caret;
+    int32_t i = ui->building ? KUI_NONE : kui__node_of(ui, id);
+    if (i != KUI_NONE && !kui__is_text(ui->nodes[i].kind))
+        return -ENOSYS;
+    if (i != KUI_NONE && ui->ended) {
+        struct kui_edit *e = kui__edit_of(ui, i);
+        if (e == NULL)
+            return -ENOMEM;
+        if (e->text != NULL && e->pending == 0 && !e->dirty) {
+            kui__edit_choose(e, a, k);
+            kui__edit_scroll(ui);
+            kui__changed(ui);               /* the box shows it now */
+            return 0;
+        }
+    }
+    /* not drawn yet (or its text not in): at the next kui_end */
+    ui->select_id = id;
+    ui->select_from = a;
+    ui->select_to = k;
+    return 0;
+}
+
 /* After a frame is described: take the program's text where it has the
  * last word (no edit message of ours still unread, nothing half-typed). */
 void kui__edit_sync(struct kui_ui *ui)
@@ -180,14 +234,22 @@ void kui__edit_sync(struct kui_ui *ui)
             text = spin;
             length = strlen(spin);
         }
-        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0)
+        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0) {
+            if (n->id == ui->select_id)
+                kui__edit_choose(e, ui->select_from, ui->select_to);
+            if (n->id == ui->select_id)
+                ui->select_id = 0;
             continue;
+        }
         uint32_t caret = e->caret, anchor = e->anchor;
         if (!set_text(e, text, length, max_of(n))) {
             kui__fail(ui, -ENOMEM);
             continue;
         }
-        if (n->id == ui->focus) {           /* keep the caret where it was */
+        if (n->id == ui->select_id) {       /* 1.1: kui_text_select's choice */
+            kui__edit_choose(e, ui->select_from, ui->select_to);
+            ui->select_id = 0;
+        } else if (n->id == ui->focus) {    /* keep the caret where it was */
             e->caret = caret < e->len ? caret : e->len;
             e->anchor = anchor < e->len ? anchor : e->len;
             while (e->caret > 0 && ((uint8_t)e->text[e->caret] & 0xC0) == 0x80)
@@ -196,6 +258,7 @@ void kui__edit_sync(struct kui_ui *ui)
                 e->anchor--;
         }
     }
+    ui->select_id = 0;                  /* (not in this frame: nothing chosen) */
 }
 
 /* A message taken by the program: one fewer edit on its way. */
@@ -859,35 +922,6 @@ int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum k
     if (!kui__post(ui, &m))
         return -ENOSPC;
     e->pending++;
-    return 0;
-}
-
-/* 1.1 (TK7): the program puts a text control's selection (kui.h). */
-int kui_text_select(kui_ui *ui, kui_id id, size_t anchor, size_t caret)
-{
-    if (ui == NULL)
-        return -EINVAL;
-    int32_t c = kui__node_of(ui, id);
-    if (c == KUI_NONE || ui->building)
-        return -ENOENT;
-    const struct kui_node *n = &ui->nodes[c];
-    if (n->kind != KUI_FIELD && n->kind != KUI_TEXTAREA && n->kind != KUI_PASSWORD &&
-        n->kind != KUI_SPINBOX)
-        return -ENOSYS;
-    struct kui_edit *e = kui__edit_of(ui, c);
-    if (e == NULL)
-        return -ENOMEM;
-    /* clamped to the text, and back to the start of a letter */
-    uint32_t a = anchor < e->len ? (uint32_t)anchor : e->len;
-    uint32_t k = caret < e->len ? (uint32_t)caret : e->len;
-    while (a > 0 && a < e->len && ((uint8_t)e->text[a] & 0xC0) == 0x80)
-        a--;
-    while (k > 0 && k < e->len && ((uint8_t)e->text[k] & 0xC0) == 0x80)
-        k--;
-    e->anchor = a;
-    e->caret = k;
-    e->goal_x = -1;
-    kui__changed(ui);                       /* the box shows it now */
     return 0;
 }
 

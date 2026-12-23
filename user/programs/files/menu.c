@@ -1,8 +1,8 @@
 /*
- * menu.c - the right-click (context) menu, drawn inside our own window.
+ * menu.c - the right-click (context) menu, as a kui menu at a point.
  *
  *     .--------------------------------.
- *     |  Open                    Enter |    the default action in bold
+ *     |  Open                    Enter |    the default action first
  *     |  Open with               >     |    a submenu
  *     |  ----------------------------  |
  *     |  Cut                    Ctrl+X |
@@ -12,45 +12,65 @@
  *     |  Properties          Alt+Enter |
  *     '--------------------------------'
  *
- * The look is the desktop's Pantheon flyout (desktop/ui.c): dark,
- * rounded, a hair border, a faint white pill under the pointer.
+ * main.c builds the items (struct menu_item, files.h) and hands them to
+ * menu_show; they are copied here and described as a kui menu (kui's look,
+ * DEFAULT_LOOK batch 5) until one is chosen or the menu is dismissed.
+ * kui does the rest: it opens where it was asked, moved to stay inside the
+ * window, takes the keys (Up / Down, Home / End, Enter, Esc, Left /
+ * Right, an item's first letter), and a click outside closes it without
+ * doing anything else - so clicking away is always safe.
  *
- * Like the dialogs (dialog.c), it lives inside the window rather than
- * in a window of its own: that works the same full screen (standalone),
- * and the menu can never outlive or get lost behind its window. It opens
- * where the pointer is, moved left / up as needed to stay inside.
+ * SUBMENUS (one level): an item with a submenu opens it beside it (on
+ * hover, Right or Enter); Left or Esc closes it again.
  *
- * SUBMENUS (one level): hovering an item with a submenu, or Right / Enter
- * on it, opens the submenu beside it; Left or Esc closes it again.
- *
- * While it is open it takes all input: the pointer highlights, a click
- * (left or right button, released over an item) chooses, a click
- * anywhere else just closes it - that click does nothing else, so
- * clicking away is always safe. Keys: Up / Down, Home / End, Enter,
- * Esc, Left / Right, and the first letter of an item.
+ * Each menu opened gets a new key (`generation`), so kui starts it afresh
+ * with the keyboard on its first item. Items are named in the meaning
+ * tree by their labels; a person_only item (deleting, emptying the
+ * Trash, running a program, a terminal) is KUI_PERSON_ONLY: an agent's
+ * press is refused with kui's reason.
  */
 #include "files.h"
 
-#define ITEM_H       28
-#define SEPARATOR_H  9
-#define PAD          6          /* inside the flyout's border            */
-#define TEXT_X       30         /* labels start here (room for a check)  */
-#define MIN_W        200
+#define MIN_W        220
 #define MAX_ITEMS    24
 
-struct level {
+static struct {
+    bool             open;
+    unsigned         generation;
+    int32_t          x, y;
     struct menu_item items[MAX_ITEMS];
     int              count;
-    int              hot;               /* highlighted item, -1: none    */
-};
+    menu_chosen      chosen;
+    int              submenu;           /* the item whose submenu is open, -1 */
+    char             name[48];
+} menu = { .submenu = -1 };
 
-static struct {
-    bool          open;
-    struct level  main, sub;
-    int           sub_of;               /* main item whose submenu is open, -1 */
-    menu_chosen   chosen;
-    int32_t       x, y;                 /* where it was asked to open    */
-} menu;
+void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
+               menu_chosen chosen, const char *name)
+{
+    if (count > MAX_ITEMS)
+        count = MAX_ITEMS;
+    /* No separator first, last or twice in a row (an item left out
+     * between two of them leaves them side by side). */
+    menu.count = 0;
+    for (int i = 0; i < count; i++) {
+        bool separator = items[i].label == NULL;
+        if (separator && (menu.count == 0 || menu.items[menu.count - 1].label == NULL))
+            continue;
+        menu.items[menu.count++] = items[i];
+    }
+    while (menu.count > 0 && menu.items[menu.count - 1].label == NULL)
+        menu.count--;
+    if (menu.count == 0)
+        return;
+    menu.open = true;
+    menu.generation++;
+    menu.x = x;
+    menu.y = y;
+    menu.chosen = chosen;
+    menu.submenu = -1;
+    strlcpy(menu.name, name != NULL ? name : "Menu", sizeof menu.name);
+}
 
 bool menu_is_open(void)
 {
@@ -59,330 +79,131 @@ bool menu_is_open(void)
 
 void menu_close(void)
 {
-    if (!menu.open)
-        return;
     menu.open = false;
-    invalidate(DIRTY_ALL);
+    menu.submenu = -1;
 }
 
-static void fill_level(struct level *l, const struct menu_item *items, int count)
+static kui_id menu_id(void)
 {
-    if (count > MAX_ITEMS)
-        count = MAX_ITEMS;
-    memcpy(l->items, items, (size_t)count * sizeof *items);
-    l->count = count;
-    l->hot = -1;
+    return kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                        kui_key_n("menu", menu.generation));
 }
 
-void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
-               menu_chosen chosen)
+kui_id menu_item_id(int n)
 {
-    fill_level(&menu.main, items, count);
-    menu.sub.count = 0;
-    menu.sub_of = -1;
-    menu.chosen = chosen;
-    menu.x = x;
-    menu.y = y;
-    menu.open = true;
-    invalidate(DIRTY_ALL);
+    return kui_child_id(menu_id(), kui_key_n("item", (uint64_t)n));
 }
 
-/* ------------------------------------------------------------ layout -- */
-
-static int32_t item_height(const struct level *l, int i)
+kui_id submenu_item_id(int n)
 {
-    return l->items[i].label == NULL ? SEPARATOR_H : ITEM_H;
+    return kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                     kui_key_n("submenu", menu.generation)),
+                        kui_key_n("item", (uint64_t)n));
 }
 
-static int32_t level_width(const struct level *l)
+int menu_find(int action)
 {
-    int32_t w = MIN_W;
-    for (int i = 0; i < l->count; i++) {
-        const struct menu_item *it = &l->items[i];
-        if (it->label == NULL)
-            continue;
-        const struct gfx_font *f = it->bold ? fonts.bold : fonts.normal;
-        int32_t need = TEXT_X + gfx_text_width(f, it->label) + 40 + 2 * PAD;
-        if (it->shortcut != NULL)
-            need += gfx_text_width(fonts.normal, it->shortcut);
-        if (it->submenu != NULL)
-            need += 16;
-        if (need > w)
-            w = need;
-    }
-    return w;
-}
-
-static int32_t level_height(const struct level *l)
-{
-    int32_t h = 2 * PAD;
-    for (int i = 0; i < l->count; i++)
-        h += item_height(l, i);
-    return h;
-}
-
-/* Keep r inside the window: open left of / above (x, y) when there is no
- * room to the right / below (as every desktop does). */
-static struct gfx_rect place(const struct gfx_surface *s, int32_t x, int32_t y, int32_t w,
-                             int32_t h, int32_t flip_x)
-{
-    if (x + w > s->width)
-        x = flip_x - w >= 0 ? flip_x - w : s->width - w;
-    if (y + h > s->height)
-        y = s->height - h;
-    if (x < 0)
-        x = 0;
-    if (y < 0)
-        y = 0;
-    return gfx_rect_make(x, y, w, h);
-}
-
-static struct gfx_rect main_rect(const struct gfx_surface *s)
-{
-    int32_t w = level_width(&menu.main), h = level_height(&menu.main);
-    struct gfx_rect r = place(s, menu.x, menu.y, w, h, menu.x);
-    /* Above the pointer, rather than squeezed against the bottom. */
-    if (menu.y + h > s->height && menu.y - h >= 0)
-        r.y = menu.y - h;
-    return r;
-}
-
-static struct gfx_rect menu_item_rect(const struct level *l, struct gfx_rect r, int index)
-{
-    int32_t y = r.y + PAD;
-    for (int i = 0; i < index; i++)
-        y += item_height(l, i);
-    return gfx_rect_make(r.x + PAD, y, r.w - 2 * PAD, item_height(l, index));
-}
-
-static struct gfx_rect sub_rect(const struct gfx_surface *s)
-{
-    struct gfx_rect m = main_rect(s);
-    struct gfx_rect anchor = menu_item_rect(&menu.main, m, menu.sub_of);
-    return place(s, m.x + m.w - 4, anchor.y - PAD, level_width(&menu.sub),
-                 level_height(&menu.sub), m.x + 4);
-}
-
-static int item_at(const struct level *l, struct gfx_rect r, int32_t x, int32_t y)
-{
-    if (!gfx_rect_contains(r, x, y))
-        return -1;
-    for (int i = 0; i < l->count; i++)
-        if (l->items[i].label != NULL && gfx_rect_contains(menu_item_rect(l, r, i), x, y))
+    for (int i = 0; menu.open && i < menu.count; i++)
+        if (menu.items[i].label != NULL && menu.items[i].submenu == NULL &&
+            menu.items[i].action == action)
             return i;
     return -1;
 }
 
-/* ----------------------------------------------------------- drawing -- */
-
-static void draw_level(struct gfx_surface *s, const struct level *l, struct gfx_rect r,
-                       int open_item)
+int submenu_find(int parent, int action)
 {
-    draw_flyout(s, r, 8);
-    for (int i = 0; i < l->count; i++) {
-        struct gfx_rect ir = menu_item_rect(l, r, i);
-        const struct menu_item *it = &l->items[i];
-        if (it->label == NULL) {
-            gfx_draw_hline(s, ir.x + 8, ir.y + SEPARATOR_H / 2, ir.w - 16, COLOR_SEPARATOR);
-            continue;
-        }
-        if ((i == l->hot || i == open_item) && it->enabled)
-            gfx_fill_round_rect(s, ir, 5, i == l->hot ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x26)
-                                                     : gfx_rgba(0xFF, 0xFF, 0xFF, 0x18));
-        uint32_t ink = !it->enabled ? COLOR_DISABLED : it->danger ? COLOR_ERROR : COLOR_TEXT;
-        if (it->checked)
-            draw_glyph(s, GLYPH_CHECK, (float)ir.x + 14.0f, (float)ir.y + (float)ir.h / 2.0f,
-                       13.0f, it->enabled ? COLOR_ACCENT_HOVER : COLOR_DISABLED);
-        const struct gfx_font *f = it->bold ? fonts.bold : fonts.normal;
-        gfx_draw_text_in(s, f, gfx_rect_make(ir.x + TEXT_X - PAD, ir.y, ir.w - TEXT_X, ir.h),
-                         it->label, GFX_ALIGN_LEFT, ink);
-        if (it->submenu != NULL)
-            draw_glyph(s, GLYPH_CHEVRON, (float)(ir.x + ir.w - 12),
-                       (float)ir.y + (float)ir.h / 2.0f, 12.0f,
-                       it->enabled ? COLOR_GREY_TEXT : COLOR_DISABLED);
-        else if (it->shortcut != NULL)
-            gfx_draw_text_in(s, fonts.small, gfx_rect_make(ir.x, ir.y, ir.w - 10, ir.h),
-                             it->shortcut, GFX_ALIGN_RIGHT,
-                             it->enabled ? COLOR_FAINT_TEXT : COLOR_DISABLED);
-    }
+    if (!menu.open || parent < 0 || parent >= menu.count || menu.items[parent].submenu == NULL)
+        return -1;
+    const struct menu_item *sub = menu.items[parent].submenu;
+    for (int i = 0; i < menu.items[parent].submenu_count; i++)
+        if (sub[i].label != NULL && sub[i].action == action)
+            return i;
+    return -1;
 }
 
-void menu_draw(struct gfx_surface *s)
+static void item(kui_ui *ui, const struct menu_item *it, int n, uint32_t msg, bool submenu_open)
+{
+    if (it->label == NULL) {
+        kui_menu_separator(ui);
+        return;
+    }
+    uint32_t flags = (it->enabled ? 0 : KUI_DISABLED) | (it->person_only ? KUI_PERSON_ONLY : 0);
+    if (it->submenu != NULL) {
+        kui_menu_item(ui, it->label, KUI_KEY_N("item", (uint64_t)n),
+                      .variant = KUI_MENU_ITEM_SUBMENU, .msg = MSG_SUBMENU, .value = n,
+                      .checked = submenu_open, .flags = flags);
+        return;
+    }
+    kui_menu_item(ui, it->label, KUI_KEY_N("item", (uint64_t)n), .msg = msg, .value = n,
+                  .detail = it->shortcut, .checked = it->checked, .flags = flags,
+                  .font = it->bold ? KUI_FONT(KUI_F_STRONG) : 0,
+                  .color = it->danger && it->enabled ? KUI_TOKEN(KUI_C_DANGER) : (struct kui_color){ 0 });
+}
+
+void menu_view(kui_ui *ui)
 {
     if (!menu.open)
         return;
-    gfx_reset_clip(s);
-    draw_level(s, &menu.main, main_rect(s), menu.sub_of);
-    if (menu.sub_of >= 0)
-        draw_level(s, &menu.sub, sub_rect(s), -1);
-}
-
-/* ------------------------------------------------------------- input -- */
-
-static void set_hot(struct level *l, int i)
-{
-    if (i != l->hot) {
-        l->hot = i;
-        invalidate(DIRTY_ALL);
+    uint64_t key = kui_key_n("menu", menu.generation);
+    kui_menu(ui, .key = key, .placement = KUI_PLACE_AT, .at_x = menu.x, .at_y = menu.y,
+             .msg = MSG_MENU, .min_width = MIN_W, .name = menu.name) {
+        for (int i = 0; i < menu.count; i++)
+            item(ui, &menu.items[i], i, MSG_MENU_ITEM, menu.submenu == i);
+    }
+    if (menu.submenu < 0 || menu.submenu >= menu.count ||
+        menu.items[menu.submenu].submenu == NULL)
+        return;
+    const struct menu_item *parent = &menu.items[menu.submenu];
+    kui_id anchor = kui_child_id(kui_child_id(kui_child_id(0, kui_key("kui-root")), key),
+                                 kui_key_n("item", (uint64_t)menu.submenu));
+    kui_menu(ui, .key = kui_key_n("submenu", menu.generation), .placement = KUI_PLACE_RIGHT,
+             .anchor = anchor, .msg = MSG_SUBMENU_CLOSE, .min_width = 180,
+             .name = parent->label) {
+        for (int i = 0; i < parent->submenu_count; i++)
+            item(ui, &parent->submenu[i], i, MSG_SUBMENU_ITEM, false);
     }
 }
 
-static void open_sub(int i, bool select_first);
-
-static void choose(struct level *l, int i)
+/* An item was chosen: the menu closes first (its action may open the
+ * next one, or a box), then the action runs. */
+static void choose(const struct menu_item *it)
 {
-    if (i < 0 || i >= l->count || l->items[i].label == NULL || !l->items[i].enabled)
-        return;
-    if (l == &menu.main && l->items[i].submenu != NULL) {
-        open_sub(i, true);
-        return;
-    }
-    int action = l->items[i].action;
     menu_chosen chosen = menu.chosen;
-    menu_close();                       /* first: the action may open a dialog */
-    if (chosen != NULL)
+    int action = it->action;
+    bool ok = it->enabled && it->label != NULL;
+    menu_close();
+    if (ok && chosen != NULL)
         chosen(action);
 }
 
-/* The next item that can be chosen from `from`, going `direction`. */
-static int step(const struct level *l, int from, int direction)
+bool menu_update(const struct kui_msg *m)
 {
-    int i = from;
-    for (int tries = 0; tries < l->count; tries++) {
-        i = (i + direction + l->count) % l->count;
-        if (l->items[i].label != NULL && l->items[i].enabled)
-            return i;
-    }
-    return from;
-}
-
-static void close_sub(void)
-{
-    if (menu.sub_of >= 0) {
-        menu.sub_of = -1;
-        menu.sub.count = 0;
-        invalidate(DIRTY_ALL);
-    }
-}
-
-static void open_sub(int i, bool select_first)
-{
-    const struct menu_item *it = &menu.main.items[i];
-    if (it->submenu == NULL || !it->enabled)
-        return;
-    if (menu.sub_of != i) {
-        fill_level(&menu.sub, it->submenu, it->submenu_count);
-        menu.sub_of = i;
-    }
-    if (select_first && menu.sub.hot < 0)
-        menu.sub.hot = step(&menu.sub, menu.sub.count - 1, 1);
-    invalidate(DIRTY_ALL);
-}
-
-void menu_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    bool in_sub = menu.sub_of >= 0 && menu.sub.hot >= 0;
-    struct level *l = in_sub ? &menu.sub : &menu.main;
-    switch (e->key) {
-    case KEY_ESCAPE:
-        if (in_sub || menu.sub_of >= 0)
-            close_sub();
-        else
+    switch (m->msg) {
+    case MSG_MENU:
+        if (m->what == KUI_WHAT_CLOSE)
             menu_close();
-        return;
-    case KEY_MENU:
-        menu_close();
-        return;
-    case KEY_LEFT:
-        close_sub();
-        return;
-    case KEY_RIGHT:
-        if (!in_sub && menu.main.hot >= 0)
-            open_sub(menu.main.hot, true);
-        return;
-    case KEY_UP:
-        set_hot(l, step(l, l->hot < 0 ? 0 : l->hot, -1));
-        if (!in_sub)
-            close_sub();
-        return;
-    case KEY_DOWN:
-        set_hot(l, step(l, l->hot < 0 ? l->count - 1 : l->hot, 1));
-        if (!in_sub)
-            close_sub();
-        return;
-    case KEY_HOME:
-        set_hot(l, step(l, l->count - 1, 1));
-        return;
-    case KEY_END:
-        set_hot(l, step(l, 0, -1));
-        return;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-    case KEY_SPACE:
-        if (l->hot < 0)                 /* nothing highlighted: the bold one */
-            for (int i = 0; i < l->count && l->hot < 0; i++)
-                if (l->items[i].label != NULL && l->items[i].bold && l->items[i].enabled)
-                    l->hot = i;
-        choose(l, l->hot);
-        return;
-    default:
-        break;
-    }
-    if (e->codepoint == 0 || (e->modifiers & (MOD_CTRL | MOD_LEFT_ALT)))
-        return;
-    /* A letter: the item starting with it - chosen at once when it is
-     * the only one, else the next one is highlighted (Enter chooses). */
-    char c = (char)(e->codepoint | 0x20);
-    int first = -1, next = -1, matches = 0;
-    for (int i = 0; i < l->count; i++)
-        if (l->items[i].label != NULL && l->items[i].enabled &&
-            (l->items[i].label[0] | 0x20) == c) {
-            matches++;
-            if (first < 0)
-                first = i;
-            if (next < 0 && i > l->hot)
-                next = i;
+        return true;
+    case MSG_SUBMENU:
+        if (menu.open && m->value >= 0 && m->value < menu.count &&
+            menu.items[m->value].submenu != NULL && menu.items[m->value].enabled)
+            menu.submenu = (int)m->value;
+        return true;
+    case MSG_SUBMENU_CLOSE:
+        if (m->what == KUI_WHAT_CLOSE)
+            menu.submenu = -1;
+        return true;
+    case MSG_MENU_ITEM:
+        if (menu.open && m->value >= 0 && m->value < menu.count)
+            choose(&menu.items[m->value]);
+        return true;
+    case MSG_SUBMENU_ITEM:
+        if (menu.open && menu.submenu >= 0 && menu.submenu < menu.count) {
+            const struct menu_item *parent = &menu.items[menu.submenu];
+            if (m->value >= 0 && m->value < parent->submenu_count)
+                choose(&parent->submenu[m->value]);
         }
-    if (matches == 1) {
-        set_hot(l, first);
-        choose(l, first);
-    } else if (matches > 1) {
-        set_hot(l, next >= 0 ? next : first);
+        return true;
+    default:
+        return false;
     }
-}
-
-void menu_pointer(const struct input_event *e)
-{
-    struct gfx_surface *s = wm_window_surface(ui.window);
-    struct gfx_rect m = main_rect(s);
-    struct gfx_rect sr = menu.sub_of >= 0 ? sub_rect(s) : gfx_rect_make(0, 0, 0, 0);
-    bool in_sub = menu.sub_of >= 0 && gfx_rect_contains(sr, e->x, e->y);
-    bool in_main = !in_sub && gfx_rect_contains(m, e->x, e->y);
-    bool pressed = (e->changed & e->buttons & (BUTTON_LEFT | BUTTON_RIGHT)) != 0;
-    bool released = (e->changed & ~e->buttons & (BUTTON_LEFT | BUTTON_RIGHT)) != 0;
-
-    if (in_sub) {
-        int i = item_at(&menu.sub, sr, e->x, e->y);
-        set_hot(&menu.sub, i >= 0 && menu.sub.items[i].enabled ? i : -1);
-        if (released && i >= 0)
-            choose(&menu.sub, i);
-        return;
-    }
-    if (menu.sub_of >= 0)
-        set_hot(&menu.sub, -1);
-    int i = in_main ? item_at(&menu.main, m, e->x, e->y) : -1;
-    if (in_main) {
-        set_hot(&menu.main, i >= 0 && menu.main.items[i].enabled ? i : -1);
-        /* Hovering an item with a submenu opens it; another closes it. */
-        if (i >= 0 && menu.main.items[i].submenu != NULL)
-            open_sub(i, false);
-        else if (i >= 0)
-            close_sub();
-    }
-    if (pressed && !in_main)
-        menu_close();                   /* clicking away: only closes */
-    else if (released && i >= 0)
-        choose(&menu.main, i);
 }

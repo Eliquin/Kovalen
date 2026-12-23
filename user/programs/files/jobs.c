@@ -1,17 +1,17 @@
 /*
- * jobs.c - copying, moving and deleting on a thread of their own (K164).
+ * jobs.c - copying, moving and deleting off the window's thread (K164).
  *
  * A paste, a drop, Delete (to the Trash or for good), Restore and Empty
- * Trash used to run inside the event loop, which only looked at the
- * keyboard between two 64 KiB pieces: the window showed the progress,
- * but nothing else could be done until the work was over. Now the work
- * is a JOB on a worker thread, and the window goes on as usual - other
- * folders can be opened, searched and sorted while a big copy runs.
+ * Trash are a JOB: file_job_run is the work of a kui task (TK7: kui
+ * runs it on a worker thread and brings its end back to update as a
+ * message), so the window goes on as usual - other folders can be
+ * opened, searched and sorted while a big copy runs.
  *
  * This file is the engine alone - it never draws and never touches the
- * window's state - so the self-test can run it. main.c starts a job,
- * shows its progress in the status bar now and then, cancels it on Esc,
- * and when it has finished, reads the folder again and says how it went.
+ * window's state - so the self-test runs it directly. main.c starts the
+ * task, shows the job's progress in the status bar now and then (a kui
+ * timer), cancels it on Esc, and when its message comes, reads the
+ * folder again and says how it went.
  *
  * ONE JOB AT A TIME. A second paste or delete while one runs is refused
  * with a sentence (main.c); browsing, opening, renaming and starring go
@@ -19,12 +19,11 @@
  * jobs.c; Files has one status bar to show one job in.)
  *
  * WHAT THE TWO THREADS SHARE
- *   Before file_job_start the window fills in the job's inputs; from
+ *   Before the task starts the window fills in the job's inputs; from
  *   then on the worker only reads them.
  *   The results (the report, `done`, the names made...) are the worker's
- *   alone until it sets `finished` (last, with a release store); the
- *   window reads them only after that (with an acquire load) - and
- *   after joining the thread.
+ *   alone until the task's message arrives (kui hands it over once the
+ *   work has returned); the window reads them only after that.
  *   While it runs, the only things both touch are `progress` (under
  *   `lock`: the name being worked on is text) and `cancel` (an atomic
  *   flag the window sets; the worker looks at it in fileops' progress
@@ -36,12 +35,6 @@
  * that when the job has finished.
  */
 #include "files.h"
-
-/* Room for a deep tree: fileops copies and deletes folder by folder,
- * recursively, with a few paths on the stack per level. */
-#define JOB_STACK (256u * 1024)
-
-static volatile uint32_t jobs_held;     /* the self-test: workers wait     */
 
 /* ------------------------------------------------------------ the worker -- */
 
@@ -128,17 +121,21 @@ static void run_transfer(struct file_job *job, struct op_context *ctx)
         path_parent(from, parent);
         struct file_info info;
         bool is_folder = file_stat(from, &info) == 0 && info.type == FILE_TYPE_DIR;
-        int err = free_destination(job->dest, path_name(from), is_folder,
+        /* An undo puts things back under their old names (job->names). */
+        const char *want = job->names != NULL ? job->names[i] : path_name(from);
+        int err = free_destination(job->dest, want, is_folder,
                                    strcmp(parent, job->dest) == 0, target);
         if (err < 0) {
             report_failure(&job->report, "find a free name for", from, err);
             continue;
         }
-        if (strcmp(path_name(target), path_name(from)) != 0)
+        if (strcmp(path_name(target), want) != 0)
             job->report.renamed++;
         err = job->move ? move_tree(from, target, &job->report, ctx)
                         : copy_tree(from, target, &job->report, ctx);
         job->done[i] = err == 0;
+        if (job->done[i])
+            strlcpy(job->landed[i], path_name(target), FILE_NAME_MAX);
         /* Even a partly copied folder exists now: the window selects it. */
         if (file_stat(target, &info) == 0)
             strlcpy(job->made[job->made_count++], path_name(target), FILE_NAME_MAX);
@@ -163,7 +160,8 @@ static void run_delete(struct file_job *job, struct op_context *ctx)
 static void run_trash(struct file_job *job, struct op_context *ctx)
 {
     for (size_t i = 0; i < job->count && !cancelled(job); i++)
-        job->done[i] = trash_put(job->trash, job->paths[i], NULL, 0, &job->report, ctx) == 0;
+        job->done[i] = trash_put(job->trash, job->paths[i], job->landed[i], FILE_NAME_MAX,
+                                 &job->report, ctx) == 0;
 }
 
 static void run_restore(struct file_job *job, struct op_context *ctx)
@@ -173,13 +171,8 @@ static void run_restore(struct file_job *job, struct op_context *ctx)
                                      &job->report, ctx) == 0;
 }
 
-static int job_thread(void *argument)
+int64_t file_job_run(struct file_job *job)
 {
-    struct file_job *job = argument;
-    /* The self-test holds the worker, to cancel it before it begins. */
-    while (__atomic_load_n(&jobs_held, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&job->cancel, __ATOMIC_ACQUIRE))
-        sleep_ms(5);
     struct op_context ctx = { job_progress, job, 0 };
     if (!cancelled(job)) {
         switch (job->kind) {
@@ -190,8 +183,7 @@ static int job_thread(void *argument)
         case FILE_JOB_EMPTY_TRASH: trash_empty(job->trash, &job->report, &ctx); break;
         }
     }
-    __atomic_store_n(&job->finished, 1, __ATOMIC_RELEASE);
-    return 0;
+    return job->report.cancelled ? -ECANCELED : 0;
 }
 
 /* ------------------------------------------------------------ the window -- */
@@ -205,10 +197,17 @@ struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_M
         job->done = calloc(slots, sizeof *job->done);
         if (kind == FILE_JOB_TRANSFER)
             job->made = malloc(slots * FILE_NAME_MAX);
+        /* Where each one went, for Undo (commands.c). */
+        if (kind == FILE_JOB_TRANSFER || kind == FILE_JOB_TRASH)
+            job->landed = calloc(slots, FILE_NAME_MAX);
     }
-    if (job == NULL || job->done == NULL || (kind == FILE_JOB_TRANSFER && job->made == NULL)) {
+    bool no_landed = kind != FILE_JOB_TRANSFER && kind != FILE_JOB_TRASH;
+    if (job == NULL || job->done == NULL || (kind == FILE_JOB_TRANSFER && job->made == NULL) ||
+        (!no_landed && job->landed == NULL)) {
         if (job != NULL) {
             free(job->done);
+            free(job->made);
+            free(job->landed);
             free(job);
         }
         free(paths);
@@ -219,19 +218,6 @@ struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_M
     job->count = count;
     report_init(&job->report);
     return job;
-}
-
-int file_job_start(struct file_job *job)
-{
-    int err = thread_create_sized(&job->thread, job_thread, job, JOB_STACK);
-    if (err == 0)
-        job->started = true;
-    return err;
-}
-
-bool file_job_finished(const struct file_job *job)
-{
-    return __atomic_load_n(&job->finished, __ATOMIC_ACQUIRE) != 0;
 }
 
 void file_job_cancel(struct file_job *job)
@@ -251,26 +237,14 @@ void file_job_progress(struct file_job *job, struct file_job_progress *out)
     mutex_unlock(&job->lock);
 }
 
-void file_job_wait(struct file_job *job)
-{
-    if (job->started) {
-        thread_join(job->thread, NULL);
-        job->started = false;
-    }
-}
-
 void file_job_free(struct file_job *job)
 {
     if (job == NULL)
         return;
-    file_job_wait(job);
     free(job->paths);
     free(job->done);
     free(job->made);
+    free(job->landed);
+    free(job->names);
     free(job);
-}
-
-void file_jobs_hold(bool hold)
-{
-    __atomic_store_n(&jobs_held, hold ? 1u : 0u, __ATOMIC_RELEASE);
 }

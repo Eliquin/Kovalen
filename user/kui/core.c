@@ -20,6 +20,7 @@
 
 static int32_t top_layer(const struct kui_ui *ui);
 static bool within(const struct kui_ui *ui, int32_t i, int32_t l);
+static bool list_reveal(struct kui_ui *ui, int32_t l, uint32_t index);
 static bool post(struct kui_ui *ui, const struct kui_msg *m);
 
 uint32_t kui_version(void)
@@ -509,6 +510,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
                                            ask already, or are no control) */
     if (n->kind != KUI_LIST || (n->p.flags & KUI_MULTI))
         n->p.flags &= ~KUI_ARROWS_OUT;  /* 1.1: a list choosing one */
+    if (n->kind != KUI_LIST || n->p.msg == 0)
+        n->p.flags &= ~KUI_DRAG_ITEMS;  /* 1.1: a list with a message */
     if (n->p.placement > KUI_PLACE_CENTER)
         n->p.placement = KUI_PLACE_BELOW;
     n->p.setters = NULL;
@@ -1498,6 +1501,34 @@ int kui_end(kui_ui *ui)
         }
     }
 
+    /* 1.1: the list item a program asked to bring into sight */
+    ui->revealed = false;
+    if (ui->reveal_list != 0) {
+        int32_t l = node_of(ui, ui->reveal_list);
+        if (l != KUI_NONE && ui->nodes[l].kind == KUI_LIST &&
+            ui->reveal_index < ui->nodes[l].p.count) {
+            bool before = ui->rebuild;
+            ui->revealed = list_reveal(ui, l, ui->reveal_index);
+            ui->rebuild = before;       /* not an event's scroll */
+        }
+        ui->reveal_list = 0;
+    }
+
+    /* 1.1: the element a program asked to give the keyboard to, once it
+     * is there - and not past a pop-up that has the keyboard */
+    if (ui->focus_soon != 0) {
+        int32_t soon = node_of(ui, ui->focus_soon);
+        if (soon != KUI_NONE && (top == KUI_NONE || within(ui, soon, top))) {
+            if (kui__focusable(&ui->nodes[soon]) && ui->focus != ui->focus_soon) {
+                if (ui->focus != 0)
+                    kui__edit_leave(ui, ui->focus);
+                ui->focus = ui->focus_soon;
+                ui->focus_visible = true;
+            }
+            ui->focus_soon = 0;
+        }
+    }
+
     struct gfx_damage unpainted = ui->damage;
     diff(ui, &ui->old_records);
     /* the editing state of elements that went away: wiped and freed */
@@ -1629,10 +1660,22 @@ static bool within(const struct kui_ui *ui, int32_t i, int32_t l)
  * its nearest ancestor that takes input. */
 static int32_t target_at(const struct kui_ui *ui, int32_t x, int32_t y)
 {
-    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent)
-        if (kui__interactive(&ui->nodes[i]))
+    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (kui__interactive(n))
             return i;
+        /* 1.1: a KUI_DRAG_ITEMS list takes the pointer in its empty room */
+        if (n->kind == KUI_LIST && (n->p.flags & KUI_DRAG_ITEMS) && !(n->p.flags & KUI_DISABLED))
+            return i;
+    }
     return KUI_NONE;
+}
+
+/* 1.1: is i a KUI_DRAG_ITEMS list (its own empty room was hit)? */
+static bool drag_list(const struct kui_ui *ui, int32_t i)
+{
+    return i != KUI_NONE && ui->nodes[i].kind == KUI_LIST &&
+           (ui->nodes[i].p.flags & KUI_DRAG_ITEMS) != 0;
 }
 
 static int32_t scroll_above(const struct kui_ui *ui, int32_t i)
@@ -1769,6 +1812,9 @@ static bool menu_request(struct kui_ui *ui, int32_t i, int32_t x, int32_t y,
     } else if (n->p.flags & KUI_ASKS_MENU) {
         m.msg = n->p.msg;               /* 1.1: a control that asks */
         m.value = n->p.value;
+    } else if (n->kind == KUI_LIST && (n->p.flags & KUI_DRAG_ITEMS)) {
+        m.msg = n->p.msg;               /* 1.1: the list's empty room: no item */
+        m.value = -1;
     }
     if (m.msg == 0 || (n->p.flags & KUI_DISABLED))
         return false;
@@ -2693,6 +2739,27 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             result |= KUI_HANDLED;
             break;
         }
+        if (held != KUI_NONE && ui->nodes[held].kind == KUI_ITEM) {
+            /* 1.1: an item of a KUI_DRAG_ITEMS list moved far enough with
+             * the button held is dragged: the program starts the drag,
+             * and the press ends here (its release chooses nothing) */
+            int32_t l = list_above(ui, held);
+            int32_t far = kui__px(ui, 6);
+            int32_t dx = e->x - ui->press_x, dy = e->y - ui->press_y;
+            if (drag_list(ui, l) && ui->nodes[held].p.value >= 0 &&
+                (dx > far || -dx > far || dy > far || -dy > far)) {
+                const struct kui_node *ln = &ui->nodes[l];
+                struct kui_msg m = { .size = sizeof m, .msg = ln->p.msg, .element = ln->id,
+                                     .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_DRAG,
+                                     .value = ui->nodes[held].p.value, .x = ui->press_x,
+                                     .y = ui->press_y, .modifiers = ui->press_mods };
+                post(ui, &m);
+                ui->pressed = 0;
+                ui->click_id = 0;           /* no double-click after a drag */
+                result |= KUI_HANDLED;
+                break;
+            }
+        }
         int32_t i = target_at(ui, e->x, e->y);
         int32_t was = node_of(ui, ui->hot);
         if (tracked(ui, was) && was != i)
@@ -2719,6 +2786,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     case KUI_EV_POINTER_DOWN: {
         ui->focus_visible = ui->focus_always;
         ui->press_mods = e->modifiers;
+        ui->press_x = e->x;
+        ui->press_y = e->y;
         tip_hide(ui);
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
             result |= KUI_HANDLED;
@@ -2819,6 +2888,18 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         int32_t held = node_of(ui, ui->pressed);
         if (tracked(ui, held)) {        /* let go, wherever the pointer is */
             track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
+            ui->pressed = 0;
+            result |= KUI_HANDLED;
+            break;
+        }
+        if (ui->pressed != 0 && i != KUI_NONE && ui->nodes[i].id == ui->pressed &&
+            drag_list(ui, i)) {
+            /* 1.1: a click on a KUI_DRAG_ITEMS list's empty room */
+            const struct kui_node *n = &ui->nodes[i];
+            struct kui_msg m = { .size = sizeof m, .msg = n->p.msg, .element = n->id,
+                                 .source = KUI_SOURCE_PERSON, .what = KUI_WHAT_PRESS,
+                                 .value = -1, .modifiers = ui->press_mods };
+            post(ui, &m);
             ui->pressed = 0;
             result |= KUI_HANDLED;
             break;
@@ -3223,6 +3304,35 @@ bool kui__person_only(const struct kui_ui *ui, int32_t i)
     return false;
 }
 
+/* Could the person reach node i now, with the pointer or the keys? Not
+ * behind a dialog (modal: it takes every point and every key), and not
+ * in the window behind an open pop-up (a menu, a drop-down, a flyout: a
+ * press outside it only closes it). An agent gets no more than that: it
+ * must not press, type into or choose in what the person can't see to
+ * use - e.g. queue a paste behind a question, then answer it elsewhere. */
+static bool person_could_reach(const struct kui_ui *ui, int32_t i)
+{
+    int32_t floor_k = -1;               /* the highest dialog's place, if any */
+    bool popup = false;
+    for (uint32_t k = 0; k < ui->layer_count; k++) {
+        const struct kui_node *layer = &ui->nodes[ui->layers[k]];
+        if (!layer_takes_keys(layer))
+            continue;
+        popup = true;
+        if (layer->p.variant == KUI_LAYER_DIALOG)
+            floor_k = (int32_t)k;
+    }
+    if (!popup)
+        return true;
+    int32_t l = ui->nodes[i].in_layer;
+    if (l == KUI_NONE)
+        return false;                   /* the window, behind the pop-up */
+    for (uint32_t k = 0; k < ui->layer_count; k++)
+        if (ui->layers[k] == l)
+            return kui__layer_takes_input(&ui->nodes[l]) && (int32_t)k >= floor_k;
+    return false;
+}
+
 /* The agent rules, before the rules every source has: 0, or the refusal
  * (and its words in ui->refusal). An element that isn't there is left to
  * the call itself (-ENOENT). */
@@ -3241,6 +3351,11 @@ static int agent_gate(struct kui_ui *ui, kui_id id, enum kui_source source)
     int32_t i = ui->building ? KUI_NONE : node_of(ui, id);
     if (i != KUI_NONE && kui__person_only(ui, i)) {
         ui->refusal = "the element is for the person only";
+        return -EACCES;
+    }
+    if (i != KUI_NONE && !person_could_reach(ui, i)) {
+        ui->refusal = "the element is behind an open dialog or menu: only what is on top can "
+                      "be used";
         return -EACCES;
     }
     return 0;
@@ -3354,6 +3469,37 @@ int kui_reveal(kui_ui *ui, kui_id id)
 kui_id kui_focused(const kui_ui *ui)
 {
     return ui->focus;
+}
+
+int kui_list_reveal(kui_ui *ui, kui_id list, uint32_t index)
+{
+    if (ui == NULL || list == 0)
+        return -EINVAL;
+    ui->reveal_list = list;
+    ui->reveal_index = index;
+    return 0;
+}
+
+int kui_focus_soon(kui_ui *ui, kui_id id)
+{
+    if (ui == NULL || id == 0)
+        return -EINVAL;
+    int32_t i = node_of(ui, id);
+    int32_t top = top_layer(ui);
+    if (i != KUI_NONE && ui->ended && (top == KUI_NONE || within(ui, i, top))) {
+        if (kui__focusable(&ui->nodes[i]) && ui->focus != id) {
+            if (ui->focus != 0)
+                kui__edit_leave(ui, ui->focus);
+            ui->focus = id;
+            ui->focus_visible = true;
+            reveal(ui, i);
+            diff_more(ui);
+        }
+        ui->focus_soon = 0;
+        return 0;
+    }
+    ui->focus_soon = id;
+    return 0;
 }
 
 void kui_frame_points(const kui_ui *ui, int32_t *width, int32_t *height)
