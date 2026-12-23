@@ -8,14 +8,17 @@
  * (/home/alice) with a dozen entries, two drives besides the system's,
  * a starred folder, fixed dates. The listing goes through the same code
  * a real folder does (main.c's install_listing: sorting, the selection,
- * the path bar; its context menu), only ui.scene keeps it from watching
+ * the path bar; its context menu), only app.scene keeps it from watching
  * the folder or asking whether it is writable. The same state gives the
  * same picture on every run.
+ *
+ * The window is the real one: files_app_def's kui app, made headless
+ * (kui_app_create), described by view.c from the state set here, and
+ * painted by kui into the picture. The window's self-test drives the
+ * same app (files_scene_open) by keys, clicks and agents' actions.
  */
 #include "files.h"
 
-#define SCENE_W   900               /* the window's default size (main.c) */
-#define SCENE_H   580
 #define GIB       (1024ull * 1024ull * 1024ull)
 #define DAY       86400
 #define BASE_TIME 1796379120        /* 2026-12-04 10:12 */
@@ -85,7 +88,7 @@ static void scene_volume(const char *path, const char *name, enum volume_kind ki
                          const char *type, const char *device, uint64_t total, uint64_t free,
                          bool read_only)
 {
-    struct volume *v = &ui.volumes[ui.volume_count++];
+    struct volume *v = &app.volumes[app.volume_count++];
     memset(v, 0, sizeof *v);
     strlcpy(v->path, path, sizeof v->path);
     strlcpy(v->name, name, sizeof v->name);
@@ -100,7 +103,7 @@ static void scene_volume(const char *path, const char *name, enum volume_kind ki
 
 static void scene_place(enum place_kind kind, const char *path, const char *label, int volume)
 {
-    struct place *p = &ui.places[ui.place_count++];
+    struct place *p = &app.places[app.place_count++];
     memset(p, 0, sizeof *p);
     p->kind = (uint8_t)kind;
     p->volume = (int8_t)volume;
@@ -108,27 +111,19 @@ static void scene_place(enum place_kind kind, const char *path, const char *labe
     strlcpy(p->label, label, sizeof p->label);
 }
 
-/* A fresh `ui`, as main.c's starts (its fields on their own buffers). */
-static void scene_reset(void)
-{
-    memset(&ui, 0, sizeof ui);
-    ui.address = (struct look_edit)LOOK_EDIT_ON(ui.address_text);
-    ui.search = (struct look_edit)LOOK_EDIT_ON(ui.search_text);
-}
-
 /* What load_places would find in alice's session. */
 static void scene_home(void)
 {
-    scene_reset();
-    ui.scene = true;
-    ui.visible = ui.focused = true;
-    ui.sort = SORT_NAME;
-    ui.focus = ui.anchor = -1;
-    ui.volume = -1;
-    strlcpy(ui.home, "/home/alice", sizeof ui.home);
-    strlcpy(ui.trash, "/home/alice/.Trash", sizeof ui.trash);
-    strlcpy(ui.trash_files, "/home/alice/.Trash/files", sizeof ui.trash_files);
-    ui.trash_full = true;
+    files_scene_clear();
+    memset(&app, 0, sizeof app);
+    app.scene = app.headless = true;
+    app.sort = SORT_NAME;
+    app.focus = app.anchor = -1;
+    app.volume = -1;
+    strlcpy(app.home, "/home/alice", sizeof app.home);
+    strlcpy(app.trash, "/home/alice/.Trash", sizeof app.trash);
+    strlcpy(app.trash_files, "/home/alice/.Trash/files", sizeof app.trash_files);
+    app.trash_full = true;
 
     scene_volume("/", "System (memory)", VOLUME_MEMORY, "ramfs", "", 2 * GIB, 1536ull << 20,
                  false);
@@ -138,16 +133,16 @@ static void scene_home(void)
                  3 * GIB, false);
     scene_volume("/bin", "Programs", VOLUME_SYSTEM, "ramfs", "", 96ull << 20, 0, true);
 
-    scene_place(PLACE_HOME, ui.home, "Home", -1);
+    scene_place(PLACE_HOME, app.home, "Home", -1);
     scene_place(PLACE_DESKTOP, "/home/alice/Desktop", "Desktop", -1);
     scene_place(PLACE_RECENT, TAG_RECENT, "Recent", -1);
     scene_place(PLACE_STARRED, TAG_STARRED, "Starred", -1);
-    scene_place(PLACE_TRASH, ui.trash_files, "Trash", -1);
+    scene_place(PLACE_TRASH, app.trash_files, "Trash", -1);
     scene_place(PLACE_BOOKMARK, "/home/alice/Projects", "Projects", -1);
     scene_place(PLACE_DRIVES, TAG_COMPUTER, "Drives", -1);
-    for (int i = 0; i < ui.volume_count; i++)
-        if (ui.volumes[i].kind != VOLUME_SYSTEM)
-            scene_place(PLACE_DRIVE, ui.volumes[i].path, ui.volumes[i].name, i);
+    for (int i = 0; i < app.volume_count; i++)
+        if (app.volumes[i].kind != VOLUME_SYSTEM)
+            scene_place(PLACE_DRIVE, app.volumes[i].path, app.volumes[i].name, i);
     files_scene_star("/home/alice/Projects");
     files_scene_star("/home/alice/notes.txt");
 }
@@ -155,17 +150,75 @@ static void scene_home(void)
 /* Select the entry called `name` (the view's index of it, -1). */
 static long scene_select(const char *name)
 {
-    for (size_t i = 0; i < ui.list.count; i++) {
-        struct item *it = &ui.list.items[i];
-        if (strcmp(item_name(&ui.list, it), name) != 0)
+    for (size_t i = 0; i < app.list.count; i++) {
+        if (strcmp(item_name(&app.list, &app.list.items[i]), name) != 0)
             continue;
-        it->selected = true;
-        ui.selected++;
-        ui.selected_bytes += it->size;
-        ui.focus = ui.anchor = (long)i;
+        set_selected((long)i, true);
+        set_focus((long)i);
+        app.anchor = (long)i;
         return (long)i;
     }
     return -1;
+}
+
+/* Timers and tasks, the messages they and the events sent, a frame. */
+void files_scene_step(kui_app *a, uint64_t now_ms)
+{
+    struct kui_event none = { .size = sizeof none };
+    kui_app_tick(a, now_ms);
+    kui_app_event(a, &none);
+    kui_app_frame(a, SCENE_W, SCENE_H);
+}
+
+/* The app, headless, its first frame described. */
+static int scene_start(kui_app **out)
+{
+    *out = NULL;
+    struct kui_app_def def = files_app_def(SCENE_W, SCENE_H);
+    int r = kui_app_create(&def, out);
+    if (r < 0)
+        return r;
+    return 0;
+}
+
+/* alice's home (or the Computer page), installed in the app. */
+static int scene_fill(bool computer)
+{
+    struct listing l;
+    int err = computer ? scene_listing(&l, TAG_COMPUTER, NULL, 0)
+                       : scene_listing(&l, app.home, home, sizeof home / sizeof home[0]);
+    if (err < 0)
+        return err;
+    if (computer)
+        l.virtual_view = true;
+    files_scene_install(&l);
+    listing_free(&l);                   /* (emptied: taken over) */
+    app.volume = app.mode == MODE_FOLDER ? 0 : -1;  /* the home is on "/" (memory) */
+    return 0;
+}
+
+void files_scene_close(kui_app *a)
+{
+    if (a != NULL)
+        kui_app_destroy(a);             /* cancels and waits for the tasks */
+    app.kapp = NULL;
+    files_scene_clear();
+    memset(&app, 0, sizeof app);
+}
+
+int files_scene_open(kui_app **out)
+{
+    scene_home();
+    int r = scene_start(out);
+    if (r == 0)
+        r = scene_fill(false);
+    if (r == 0)
+        r = kui_app_frame(*out, SCENE_W, SCENE_H);
+    if (r < 0) {
+        files_scene_close(*out);
+        *out = NULL;
+    }
+    return r;
 }
 
 int files_scene(int which, struct gfx_surface *out)
@@ -177,22 +230,18 @@ int files_scene(int which, struct gfx_surface *out)
         memset(out, 0, sizeof *out);
         return -ENOMEM;
     }
-    ui_init();
     scene_home();
-    ui.scene_surface = out;
-    ui.icons = which == FILES_SCENE_ICONS;
-    struct listing l;
-    int err = which == FILES_SCENE_COMPUTER ? scene_listing(&l, TAG_COMPUTER, NULL, 0)
-                                            : scene_listing(&l, ui.home, home,
-                                                            sizeof home / sizeof home[0]);
+    app.icons = which == FILES_SCENE_ICONS;
+    kui_app *a = NULL;
+    int err = scene_start(&a);
+    if (err == 0)
+        err = scene_fill(which == FILES_SCENE_COMPUTER);
     if (err < 0) {
+        files_scene_close(a);
         gfx_surface_free(out);
-        files_scene_clear();
-        scene_reset();
+        memset(out, 0, sizeof *out);
         return err;
     }
-    files_scene_install(&l);
-    ui.volume = ui.mode == MODE_FOLDER ? 0 : -1;  /* the home is on "/" (memory) */
     switch (which) {
     case FILES_SCENE_LIST:
         scene_select("notes.txt");
@@ -207,13 +256,15 @@ int files_scene(int which, struct gfx_surface *out)
         files_scene_menu(330, 300);
         break;
     case FILES_SCENE_COMPUTER:
-        ui.card_focus = 1;
+        app.card_focus = 1;
         break;
     default:
         break;
     }
-    files_picture(out);
-    files_scene_clear();
-    scene_reset();
+    kui_app_frame(a, SCENE_W, SCENE_H);
+    files_scene_step(a, 1000);
+    files_scene_step(a, 1000);          /* what a frame measured, laid out */
+    kui_paint(kui_app_ui(a), out, true);
+    files_scene_close(a);
     return 0;
 }

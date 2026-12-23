@@ -1,36 +1,35 @@
 /*
- * widgets.c - the look of the explorer: fonts, icons, line-art glyphs,
- * buttons, usage bars, flyouts and how the one-line text field is drawn
- * (its editing is the shared look/edit.h).
- *
- * Everything follows the desktop's Pantheon style (desktop/ui.c's
- * draw_flyout and draw_flat_hover, and the Settings app's widgets.c):
- * flat dark surfaces, hair-thin borders, rounded corners, a faint white
- * "pill" under the pointer and one accent colour, the Kovalen blue, for
- * what is selected. No gradients, no glass. The code is a copy adapted
- * to Files rather than shared: the desktop draws with its own global
- * state (fonts, damage list), and a program has its own.
+ * widgets.c - the pictures of the explorer: file icons and line-art
+ * symbols, made for kui to show (TK7: everything else - buttons, fields,
+ * bars, menus, boxes - is kui's own look now).
  *
  * ICONS of files come from /res (folder.bmp, file.bmp, image.bmp,
- * app.bmp, disk.bmp, 48 x 48), loaded once at start-up: as they are for
- * the icon view, and shrunk to 16 x 16 by averaging (icon_shrink) for
- * the list. If one is missing or broken the explorer still works: a
- * simple drawn shape stands in.
+ * app.bmp, disk.bmp, 48 x 48), read once, and are made at the window's
+ * scale: 16 points for the list (shrunk by averaging, icon_shrink), 48
+ * for the icon view. If one is missing or broken the explorer still
+ * works: a simple drawn shape stands in.
  *
  * GLYPHS - the sidebar's places and drives, the toolbar's buttons - are
- * thin monochrome line drawings made from smooth lines and circles,
- * designed on a 20-unit grid and scaled to the size asked for, so they
- * are sharp at any size and take the colour of the text around them.
+ * thin line drawings made from smooth lines and circles, designed on a
+ * 20-unit grid and drawn white at 16 points times the scale, on see-
+ * through pixels: kui shows a white picture as a shape in its control's
+ * colour (the text's, the accent's), so they follow the theme, dark or
+ * light, and stay sharp at any scale. Nothing is drawn again until the
+ * scale changes.
  */
 #include "files.h"
 
-struct ui_fonts fonts;
+/* The largest scale made for (250%); beyond it kui scales the pictures. */
+#define SMALL_MAX 40
+#define BIG_MAX   120
 
-/* ------------------------------------------------------------- icons -- */
-
-static struct gfx_surface icons[ICON_COUNT], big_icons[ICON_COUNT];
-static uint32_t icon_pixels[ICON_COUNT][ICON_SIZE * ICON_SIZE];
-static uint32_t big_icon_pixels[ICON_COUNT][ICON_BIG * ICON_BIG];
+static struct gfx_surface icons[ICON_COUNT], big_icons[ICON_COUNT], glyphs[GLYPH_COUNT];
+static uint32_t icon_pixels[ICON_COUNT][SMALL_MAX * SMALL_MAX];
+static uint32_t big_icon_pixels[ICON_COUNT][BIG_MAX * BIG_MAX];
+static uint32_t glyph_pixels[GLYPH_COUNT][SMALL_MAX * SMALL_MAX];
+static struct gfx_surface sources[ICON_COUNT];     /* the files, as read */
+static bool sources_read, source_ok[ICON_COUNT];
+static uint32_t made_for;                           /* the scale, 0: none yet */
 static const char *const icon_files[ICON_COUNT] = {
     "/res/folder.bmp", "/res/file.bmp", "/res/image.bmp", "/res/app.bmp", "/res/disk.bmp",
 };
@@ -97,43 +96,71 @@ static void draw_fallback_icon(struct gfx_surface *s, enum icon_id id, int32_t k
 #undef R
 }
 
-static void load_icon(enum icon_id id)
+/* Read the pictures once (bounded: a broken or huge file is not used). */
+static void read_sources(void)
 {
-    struct gfx_surface *small = &icons[id], *big = &big_icons[id];
-    gfx_surface_init(small, icon_pixels[id], ICON_SIZE, ICON_SIZE, ICON_SIZE);
-    gfx_surface_init(big, big_icon_pixels[id], ICON_BIG, ICON_BIG, ICON_BIG);
-    gfx_clear(small, 0);
-    gfx_clear(big, 0);
-    struct gfx_surface image;
-    if (gfx_image_load(icon_files[id], &image, NULL) == 0) {
-        bool usable = image.width >= ICON_SIZE && image.height >= ICON_SIZE &&
-                      image.width <= 512 && image.height <= 512;
-        if (usable) {
-            icon_shrink(small, &image);
-            if (image.width == ICON_BIG && image.height == ICON_BIG)
-                gfx_blit(big, 0, 0, &image, gfx_surface_rect(&image));
-            else if (image.width > ICON_BIG && image.height > ICON_BIG)
-                icon_shrink(big, &image);
-            else
-                gfx_blit_scaled(big, gfx_surface_rect(big), &image, gfx_surface_rect(&image),
-                                GFX_SCALE_SMOOTH);
+    sources_read = true;
+    for (int i = 0; i < ICON_COUNT; i++) {
+        struct gfx_surface image;
+        if (gfx_image_load(icon_files[i], &image, NULL) < 0)
+            continue;
+        if (image.width >= 16 && image.height >= 16 && image.width <= 512 &&
+            image.height <= 512) {
+            sources[i] = image;
+            source_ok[i] = true;
+        } else {
+            gfx_surface_free(&image);
         }
-        gfx_surface_free(&image);
-        if (usable)
-            return;
     }
-    draw_fallback_icon(small, id, 1);
-    draw_fallback_icon(big, id, 3);
 }
 
-void ui_init(void)
+/* One icon at `px` pixels square from its picture (or the stand-in). */
+static void make_icon(struct gfx_surface *dst, uint32_t *pixels, int32_t px, enum icon_id id)
 {
-    fonts.normal = gfx_font_get(GFX_FONT_SANS, 13);
-    fonts.bold = gfx_font_get(GFX_FONT_SANS_BOLD, 13);
-    fonts.small = gfx_font_get(GFX_FONT_SANS, 11);
-    fonts.medium = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
-    for (int i = 0; i < ICON_COUNT; i++)
-        load_icon((enum icon_id)i);
+    gfx_surface_init(dst, pixels, px, px, px);
+    gfx_clear(dst, 0);
+    if (source_ok[id]) {
+        const struct gfx_surface *src = &sources[id];
+        if (src->width > px && src->height > px)
+            icon_shrink(dst, src);
+        else if (src->width == px && src->height == px)
+            gfx_blit(dst, 0, 0, src, gfx_surface_rect(src));
+        else
+            gfx_blit_scaled(dst, gfx_surface_rect(dst), src, gfx_surface_rect(src),
+                            GFX_SCALE_SMOOTH);
+        return;
+    }
+    int32_t k = px / 16 > 0 ? px / 16 : 1;
+    draw_fallback_icon(dst, id, k);
+}
+
+static int32_t scaled(int32_t points, uint32_t scale, int32_t most)
+{
+    int64_t px = (int64_t)points * scale / 100;
+    return px < 8 ? 8 : px > most ? most : (int32_t)px;
+}
+
+void icons_init(uint32_t scale)
+{
+    if (scale == 0)
+        scale = 100;
+    if (scale == made_for)
+        return;
+    if (!sources_read)
+        read_sources();
+    made_for = scale;
+    int32_t small = scaled(16, scale, SMALL_MAX), big = scaled(48, scale, BIG_MAX);
+    for (int i = 0; i < ICON_COUNT; i++) {
+        make_icon(&icons[i], icon_pixels[i], small, (enum icon_id)i);
+        make_icon(&big_icons[i], big_icon_pixels[i], big, (enum icon_id)i);
+    }
+    const uint32_t white = gfx_rgb(0xFF, 0xFF, 0xFF);
+    for (int g = 0; g < GLYPH_COUNT; g++) {
+        gfx_surface_init(&glyphs[g], glyph_pixels[g], small, small, small);
+        gfx_clear(&glyphs[g], 0);
+        draw_glyph(&glyphs[g], (enum glyph)g, (float)small / 2, (float)small / 2, (float)small,
+                   white);
+    }
 }
 
 const char *icon_file(enum icon_id id)
@@ -143,12 +170,23 @@ const char *icon_file(enum icon_id id)
 
 const struct gfx_surface *icon(enum icon_id id)
 {
+    if (made_for == 0)
+        icons_init(100);
     return &icons[id < ICON_COUNT ? id : ICON_FILE];
 }
 
 const struct gfx_surface *icon_big(enum icon_id id)
 {
+    if (made_for == 0)
+        icons_init(100);
     return &big_icons[id < ICON_COUNT ? id : ICON_FILE];
+}
+
+const struct gfx_surface *glyph_image(enum glyph g)
+{
+    if (made_for == 0)
+        icons_init(100);
+    return &glyphs[g < GLYPH_COUNT ? g : GLYPH_FOLDER];
 }
 
 enum icon_id icon_for_kind(enum item_kind kind)
@@ -408,6 +446,8 @@ void draw_glyph(struct gfx_surface *s, enum glyph g, float cx, float cy, float s
                             1, color);
         break;
     }
+    case GLYPH_COUNT:
+        break;                          /* not a glyph */
     }
 }
 
@@ -426,160 +466,4 @@ enum glyph volume_glyph(enum volume_kind kind)
     case VOLUME_NVME:   break;
     }
     return GLYPH_DISK;
-}
-
-/* ------------------------------------------------------------ shapes -- */
-
-void draw_flat_button(struct gfx_surface *s, struct gfx_rect r, int32_t radius, bool hover,
-                      bool pressed)
-{
-    if (pressed)
-        gfx_fill_round_rect(s, r, radius, COLOR_PRESSED);
-    else if (hover)
-        gfx_fill_round_rect(s, r, radius, COLOR_HOVER);
-}
-
-void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *label, bool hover,
-                 bool pressed, bool is_default, bool enabled)
-{
-    uint32_t fill, text = enabled ? COLOR_TEXT : COLOR_DISABLED;
-    if (is_default && enabled)
-        fill = pressed ? gfx_rgb(0x25, 0x6C, 0xB8) : hover ? COLOR_ACCENT_HOVER : COLOR_ACCENT;
-    else if (!enabled)
-        fill = gfx_rgba(0xFF, 0xFF, 0xFF, 0x0C);
-    else
-        fill = pressed ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x30)
-             : hover   ? gfx_rgba(0xFF, 0xFF, 0xFF, 0x26) : gfx_rgba(0xFF, 0xFF, 0xFF, 0x14);
-    gfx_fill_round_rect(s, r, 7, fill);
-    if (!(is_default && enabled))
-        gfx_draw_round_rect(s, r, 7, 1, gfx_rgba(0x80, 0x80, 0x80, 0x50));
-    gfx_draw_text_in(s, fonts.normal, r, label, GFX_ALIGN_CENTER, text);
-}
-
-void draw_danger_button(struct gfx_surface *s, struct gfx_rect r, const char *label,
-                        bool hover, bool pressed)
-{
-    uint32_t fill = pressed ? gfx_rgb(0xA8, 0x30, 0x30)
-                  : hover   ? gfx_rgb(0xD8, 0x48, 0x48) : gfx_rgb(0xC8, 0x3C, 0x3C);
-    gfx_fill_round_rect(s, r, 7, fill);
-    gfx_draw_text_in(s, fonts.normal, r, label, GFX_ALIGN_CENTER, COLOR_TEXT);
-}
-
-void draw_usage_bar(struct gfx_surface *s, struct gfx_rect r, uint32_t permille)
-{
-    if (permille > 1000)
-        permille = 1000;
-    int32_t radius = r.h / 2;
-    gfx_fill_round_rect(s, r, radius, gfx_rgba(0xFF, 0xFF, 0xFF, 0x1C));
-    uint32_t color = permille >= 950 ? COLOR_ERROR : permille >= 850 ? COLOR_WARNING
-                                                                      : COLOR_ACCENT;
-    int32_t w = (int32_t)((int64_t)r.w * permille / 1000);
-    if (w > 0 && w < r.h)
-        w = r.h;                        /* a sliver still shows as a dot */
-    if (w > 0)
-        gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y, w, r.h), radius, color);
-}
-
-void draw_volume_bar(struct gfx_surface *s, struct gfx_rect r, const struct fs_info *fs)
-{
-    uint32_t permille = usage_permille(fs->total_bytes, fs->free_bytes);
-    if (!fs->read_only) {
-        draw_usage_bar(s, r, permille);
-        return;
-    }
-    /* Read-only: nothing can be written there, so "full" is no warning -
-     * the same bar in a quiet grey. */
-    int32_t radius = r.h / 2;
-    gfx_fill_round_rect(s, r, radius, gfx_rgba(0xFF, 0xFF, 0xFF, 0x1C));
-    int32_t w = (int32_t)((int64_t)r.w * permille / 1000);
-    if (w > 0 && w < r.h)
-        w = r.h;
-    if (w > 0)
-        gfx_fill_round_rect(s, gfx_rect_make(r.x, r.y, w, r.h), radius, gfx_rgb(0x8A, 0x8A, 0x8E));
-}
-
-void draw_flyout(struct gfx_surface *s, struct gfx_rect r, int32_t radius)
-{
-    struct gfx_rect shadow = r;
-    shadow.y += 2;
-    gfx_draw_shadow(s, shadow, radius, 10, gfx_rgba(0, 0, 0, 0x70));
-    gfx_fill_round_rect(s, r, radius, gfx_rgb(0x26, 0x26, 0x28));
-    gfx_draw_round_rect(s, r, radius, 1, gfx_rgba(0x60, 0x60, 0x60, 0xA0));
-}
-
-void draw_check_box(struct gfx_surface *s, struct gfx_rect box, bool checked, bool enabled,
-                    bool hot)
-{
-    if (checked) {
-        gfx_fill_round_rect(s, box, 3, enabled ? (hot ? COLOR_ACCENT_HOVER : COLOR_ACCENT)
-                                               : gfx_rgba(0x2D, 0x7D, 0xD2, 0x60));
-        draw_glyph(s, GLYPH_CHECK, (float)box.x + (float)box.w / 2.0f,
-                   (float)box.y + (float)box.h / 2.0f, (float)box.w * 0.9f,
-                   enabled ? COLOR_TEXT : COLOR_GREY_TEXT);
-    } else {
-        gfx_fill_round_rect(s, box, 3, COLOR_FIELD);
-        gfx_draw_round_rect(s, box, 3, 1, hot ? gfx_rgba(0xC0, 0xC0, 0xC0, 0xC0)
-                                       : enabled ? gfx_rgba(0x90, 0x90, 0x90, 0xA0)
-                                                 : gfx_rgba(0x80, 0x80, 0x80, 0x50));
-    }
-}
-
-/* -------------------------------------------------------- text field -- */
-
-/* The editing is look/edit.h's; here is only how Files draws a field
- * and where a click in it lands (the same scroll, the same font). */
-
-struct gfx_rect field_inner(struct gfx_rect r)
-{
-    return gfx_rect_make(r.x + 9, r.y + 1, r.w - 18, r.h - 2);
-}
-
-void field_click(struct look_edit *f, int32_t scroll, struct gfx_rect inner, int32_t x,
-                 bool extend)
-{
-    size_t at = look_text_offset(fonts.normal, f->text, f->length, x - inner.x + scroll);
-    look_edit_select(f, extend ? f->anchor : at, at);
-}
-
-void field_draw_text(struct gfx_surface *s, struct gfx_rect inner, const struct look_edit *f,
-                     int32_t *scroll, bool focused)
-{
-    const struct gfx_font *font = fonts.normal;
-    if (inner.w <= 2)
-        return;
-    int32_t y = inner.y + (inner.h - font->line_height) / 2;
-
-    /* Scroll so the cursor stays visible (only as much as needed). */
-    int32_t cursor_x = gfx_text_width_n(font, f->text, f->cursor);
-    if (cursor_x - *scroll > inner.w - 2)
-        *scroll = cursor_x - (inner.w - 2);
-    if (cursor_x - *scroll < 0)
-        *scroll = cursor_x;
-    int32_t total = gfx_text_width_n(font, f->text, f->length);
-    if (*scroll > 0 && total - *scroll < inner.w - 2)
-        *scroll = total - (inner.w - 2) > 0 ? total - (inner.w - 2) : 0;
-
-    struct gfx_rect saved = s->clip;
-    gfx_set_clip(s, gfx_rect_intersect(saved, inner));
-    int32_t x0 = inner.x - *scroll;
-    if (focused && f->anchor != f->cursor) {
-        size_t from = f->anchor < f->cursor ? f->anchor : f->cursor;
-        size_t to = f->anchor < f->cursor ? f->cursor : f->anchor;
-        int32_t a = gfx_text_width_n(font, f->text, from);
-        int32_t b = gfx_text_width_n(font, f->text, to);
-        gfx_fill_rect(s, gfx_rect_make(x0 + a, y, b - a, font->line_height), COLOR_SELECTION);
-    }
-    if (f->length > 0)
-        gfx_draw_text_n(s, font, x0, y, f->text, f->length, COLOR_TEXT);
-    if (focused)
-        gfx_draw_vline(s, x0 + cursor_x, y + 1, font->line_height - 2, COLOR_TEXT);
-    s->clip = saved;
-}
-
-void field_draw(struct gfx_surface *s, struct gfx_rect r, const struct look_edit *f,
-                int32_t *scroll, bool focused)
-{
-    gfx_fill_round_rect(s, r, 6, COLOR_FIELD);
-    gfx_draw_round_rect(s, r, 6, focused ? 2 : 1, focused ? COLOR_ACCENT : COLOR_FIELD_BORDER);
-    field_draw_text(s, field_inner(r), f, scroll, focused);
 }

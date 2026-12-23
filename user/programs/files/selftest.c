@@ -634,39 +634,41 @@ static void test_big_folder(const char *folder, int many)
           item_name(&full, &full.items[0]));
     listing_free(&full);
 
-    /* On a thread, as the window reads a folder. */
+    /* As the window reads a folder (the work of its kui task, run here). */
     t0 = uptime_ms();
-    struct folder_job *job;
-    err = folder_job_start(&job, folder);
-    CHECK(err == 0, "start a folder job: %s", error_name(err));
-    if (err == 0) {
-        CHECK(folder_job_wait(job, 10000), "the folder job finishes");
-        CHECK(folder_job_progress(job) + 1 >= (uint32_t)many, "progress: %u",
-              folder_job_progress(job));
-        struct listing threaded;
-        err = folder_job_finish(job, &threaded);
-        CHECK(err == 0 && threaded.count == (size_t)many, "the thread's listing: %d %u", err,
-              (unsigned)threaded.count);
-        listing_free(&threaded);
-    }
+    static struct folder_read read;
+    memset(&read, 0, sizeof read);
+    strlcpy(read.path, folder, sizeof read.path);
+    err = (int)folder_read_work(&read, NULL);
+    CHECK(err == 0 && read.listing.count == (size_t)many, "the task's listing: %s %u",
+          error_name(err), (unsigned)read.listing.count);
+    CHECK(read.progress + 1 >= (uint32_t)many, "progress: %u", read.progress);
+    CHECK(strcmp(read.shown, folder) == 0, "shown: %s", read.shown);
+    listing_free(&read.listing);
     uint64_t t_thread = uptime_ms() - t0;
-    /* Abandoned at once: the reader stops and frees everything itself. */
-    err = folder_job_start(&job, folder);
-    if (err == 0)
-        folder_job_abandon(job);
-    for (int i = 0; i < 200 && folder_jobs_alive() > 0; i++)
-        sleep_ms(10);
-    CHECK(folder_jobs_alive() == 0, "an abandoned folder job cleans up (%u left)",
-          folder_jobs_alive());
-    /* A folder that isn't there: the error comes back through the job. */
-    char missing[FILE_PATH_MAX];
-    snprintf(missing, sizeof missing, "%s/no-such-folder", folder);
-    if (folder_job_start(&job, missing) == 0) {
-        struct listing none;
-        err = folder_job_finish(job, &none);
-        CHECK(err == -ENOENT && none.count == 0, "a missing folder through a job: %s",
-              error_name(err));
-    }
+    /* Cancelled (Esc, or overtaken by a newer read): it stops, nothing kept. */
+    memset(&read, 0, sizeof read);
+    strlcpy(read.path, folder, sizeof read.path);
+    folder_read_cancel(&read);
+    err = (int)folder_read_work(&read, NULL);
+    CHECK(err == -ECANCELED && read.listing.count == 0 && read.listing.items == NULL,
+          "a cancelled read: %s, %u kept", error_name(err), (unsigned)read.listing.count);
+    listing_free(&read.listing);
+    /* A folder that isn't there: the error comes back; a reload climbs. */
+    memset(&read, 0, sizeof read);
+    snprintf(read.path, sizeof read.path, "%s/no-such-folder", folder);
+    err = (int)folder_read_work(&read, NULL);
+    CHECK(err == -ENOENT && read.listing.count == 0, "a missing folder: %s",
+          error_name(err));
+    listing_free(&read.listing);
+    memset(&read, 0, sizeof read);
+    snprintf(read.path, sizeof read.path, "%s/no-such-folder/deeper", folder);
+    read.climb = true;
+    err = (int)folder_read_work(&read, NULL);
+    CHECK(err == 0 && read.first_error == -ENOENT && strcmp(read.shown, folder) == 0,
+          "a reload of a folder that is gone climbs: %s, %s, %s", error_name(err),
+          error_name(read.first_error), read.shown);
+    listing_free(&read.listing);
     printf("files selftest: %d entries: read %lu ms, sorted %lu ms, filtered %lu ms, "
            "sorted again %lu ms, read on a thread %lu ms\n", many, (unsigned long)t_read,
            (unsigned long)t_sort, (unsigned long)t_filter, (unsigned long)t_resort,
@@ -1494,18 +1496,13 @@ static char (*one_path(const char *path))[FILE_PATH_MAX]
     return paths;
 }
 
-/* Start `j` and wait (up to 20 s) for its worker to finish and end. */
+/* Run `j`'s work here, as its kui task's worker would. */
 static bool run_job(struct file_job *j)
 {
-    if (j == NULL || file_job_start(j) < 0)
+    if (j == NULL)
         return false;
-    uint64_t until = uptime_ms() + 20000;
-    while (!file_job_finished(j) && uptime_ms() < until)
-        sleep_ms(5);
-    if (!file_job_finished(j))
-        return false;
-    file_job_wait(j);
-    return true;
+    int64_t r = file_job_run(j);
+    return r == 0 || r == -ECANCELED;
 }
 
 static struct file_job *transfer_job(const char *from, const char *dest, bool move)
@@ -1567,26 +1564,15 @@ static void test_jobs(void)
           strcmp(j->made[0], "in (2)") == 0, "a second copy gets a new name");
     file_job_free(j);
 
-    /* Cancelled before it began: nothing at all is done. */
-    file_jobs_hold(true);
+    /* Cancelled before it began (Esc right away): nothing at all is done. */
     j = transfer_job(at("jobs/in"), at("jobs/out"), false);
-    bool started = j != NULL && file_job_start(j) == 0;
-    CHECK(started, "start a held job");
-    if (started) {
-        sleep_ms(20);
-        CHECK(!file_job_finished(j), "a held job waits");
+    if (j != NULL) {
         file_job_cancel(j);
         CHECK(file_job_cancelling(j), "the cancel is seen");
-    }
-    file_jobs_hold(false);
-    if (started) {
-        uint64_t until = uptime_ms() + 5000;
-        while (!file_job_finished(j) && uptime_ms() < until)
-            sleep_ms(5);
-        file_job_wait(j);
-        CHECK(file_job_finished(j) && j->report.cancelled && j->made_count == 0 &&
+        CHECK(file_job_run(j) == -ECANCELED && j->report.cancelled && j->made_count == 0 &&
               !exists(at("jobs/out/in (3)")), "a cancelled job did nothing");
     }
+    CHECK(j != NULL, "made the job to cancel");
     file_job_free(j);
 
     /* A folder into itself: refused, as a paste is. */
@@ -1644,6 +1630,357 @@ static void test_jobs(void)
     CHECK(!exists(at("jobs")), "removed the jobs' tree");
 }
 
+/* --------------------------------------------------- the window (TK7) -- */
+
+static uint64_t window_time = 1000;
+
+static void step(kui_app *a)
+{
+    window_time += 20;
+    files_scene_step(a, window_time);
+}
+
+/* Step the app until `done` holds (the tasks run on workers), at most 5 s. */
+#define STEP_UNTIL(a, done)                                                  \
+    do {                                                                     \
+        uint64_t until_ = uptime_ms() + 5000;                                \
+        step(a);                                                             \
+        while (!(done) && uptime_ms() < until_) {                            \
+            sleep_ms(2);                                                     \
+            step(a);                                                         \
+        }                                                                    \
+    } while (0)
+
+static void key_event(kui_app *a, uint32_t key, uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods };
+    kui_app_event(a, &e);
+    step(a);
+}
+
+static void text_event(kui_app *a, const char *text)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text) };
+    kui_app_event(a, &e);
+    step(a);
+}
+
+/* A left click in the middle of element `id` (pixels). */
+static bool click(kui_app *a, kui_id id, uint32_t mods)
+{
+    struct gfx_rect r;
+    if (!kui_rect_of(kui_app_ui(a), id, &r))
+        return false;
+    int32_t x = r.x + r.w / 2, y = r.y + r.h / 2;
+    window_time += 400;                 /* never a double-click with the one before */
+    struct kui_event down = { .size = sizeof down, .kind = KUI_EV_POINTER_DOWN, .x = x, .y = y,
+                              .button = 1, .modifiers = mods, .time_ms = window_time };
+    struct kui_event up = down;
+    up.kind = KUI_EV_POINTER_UP;
+    kui_app_event(a, &down);
+    kui_app_event(a, &up);
+    step(a);
+    return true;
+}
+
+static const char *focused_name(void)
+{
+    return app.focus >= 0 && app.focus < (long)app.list.count
+               ? item_name(&app.list, &app.list.items[app.focus]) : "";
+}
+
+static long index_of(const char *name)
+{
+    for (size_t i = 0; i < app.list.count; i++)
+        if (strcmp(item_name(&app.list, &app.list.items[i]), name) == 0)
+            return (long)i;
+    return -1;
+}
+
+/* The made-up home: the keys, clicks and agents' actions of the window
+ * (nothing on a disk is touched: a scene). */
+static void test_window_scene(void)
+{
+    kui_app *a = NULL;
+    int r = files_scene_open(&a);
+    CHECK(r == 0 && a != NULL, "open the window headless: %s", error_name(r));
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    step(a);
+    CHECK(app.list.count == 12, "alice's home shows 12 entries (.Trash left out): %u",
+          (unsigned)app.list.count);
+
+    /* A click selects; Ctrl+click adds; Shift+click a range. */
+    long notes = index_of("notes.txt"), plan = index_of("plan.md");
+    CHECK(click(a, view_item_id(notes), 0) && app.selected == 1 &&
+          strcmp(focused_name(), "notes.txt") == 0, "a click selects notes.txt: %u, %s",
+          (unsigned)app.selected, focused_name());
+    CHECK(click(a, view_item_id(plan), KUI_MOD_CTRL) && app.selected == 2,
+          "Ctrl+click adds plan.md: %u", (unsigned)app.selected);
+    CHECK(click(a, view_item_id(0), KUI_MOD_SHIFT) && app.selected == (size_t)plan + 1,
+          "Shift+click: from plan.md up to the first: %u", (unsigned)app.selected);
+
+    /* The keys: Down moves the selection, Ctrl+A selects all, Esc none. */
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    step(a);
+    click(a, view_item_id(notes), 0);
+    key_event(a, KUI_KEY_DOWN, 0);
+    CHECK(app.selected == 1 && app.focus == notes + 1, "Down: the next one (%ld, %u)",
+          app.focus, (unsigned)app.selected);
+    key_event(a, 'a', KUI_MOD_CTRL);
+    CHECK(app.selected == app.list.count, "Ctrl+A: all %u", (unsigned)app.selected);
+    key_event(a, KUI_KEY_ESCAPE, 0);
+    CHECK(app.selected == 0, "Esc: none selected (%u)", (unsigned)app.selected);
+
+    /* Type to find: "su" goes to sunset.bmp. */
+    text_event(a, "s");
+    text_event(a, "u");
+    CHECK(strcmp(focused_name(), "sunset.bmp") == 0, "typed \"su\": %s", focused_name());
+
+    /* Enter opens it, with Photos (headless: written down, not started). */
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    CHECK(strcmp(app.scene_log, "imgview sunset.bmp;") == 0, "Enter opened: %s",
+          app.scene_log);
+
+    /* A heading sorts; clicked again it turns the order round. */
+    CHECK(click(a, view_head_id(COL_SIZE), 0) && app.sort == SORT_SIZE && !app.descending,
+          "the Size heading sorts by size");
+    click(a, view_head_id(COL_SIZE), 0);
+    CHECK(app.sort == SORT_SIZE && app.descending, "clicked again: largest first");
+    /* ... and an agent may sort too (it changes nothing on the disk). */
+    r = kui_act(ui, view_head_id(COL_NAME), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && app.sort == SORT_NAME, "an agent sorts by name: %s", error_name(r));
+
+    /* What only the person may do is refused to an agent, saying why. */
+    click(a, view_item_id(index_of("notes.txt")), 0);
+    r = kui_act(ui, view_command_id(CMD_DELETE), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == -EACCES && !dialog_open() && app.list.count == 12,
+          "an agent's Delete is refused (%s: %s)", error_name(r), kui_refusal(ui));
+    r = kui_act(ui, view_command_id(CMD_TRASH), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    CHECK(r == -EACCES, "an agent's Move to Trash is refused: %s", error_name(r));
+    r = kui_act(ui, view_command_id(CMD_TERMINAL), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    CHECK(r == -EACCES || r == -EPERM, "an agent's Open terminal is refused: %s",
+          error_name(r));
+    r = kui_act(ui, view_command_id(CMD_EMPTY_TRASH), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    CHECK(r == -EACCES, "an agent's Empty Trash is refused: %s", error_name(r));
+    /* A program in the selection: opening it runs it, the person's to do. */
+    CHECK(command_person_only(CMD_INSTALL_APP) && !command_person_only(CMD_COPY),
+          "Install is the person's, Copy anyone's");
+    /* The same press by the person is not refused (it asks first). */
+    r = kui_act(ui, view_command_id(CMD_STAR), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && is_starred("/home/alice/notes.txt") == false,
+          "an agent may star (here: unstar) notes.txt: %s", error_name(r));
+    kui_act(ui, view_command_id(CMD_STAR), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    step(a);
+    CHECK(is_starred("/home/alice/notes.txt"), "the person stars it again");
+
+    /* The right-click menu: its Move to Trash is the person's too. */
+    r = kui_act(ui, view_item_id(index_of("notes.txt")), KUI_ACT_MENU, KUI_SOURCE_PERSON, 0);
+    step(a);
+    CHECK(r == 0 && menu_is_open(), "the item's menu opens: %s", error_name(r));
+    int trash_item = menu_find(CMD_TRASH);
+    CHECK(trash_item >= 0, "the menu has Move to Trash");
+    if (trash_item >= 0) {
+        r = kui_act(ui, menu_item_id(trash_item), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        CHECK(r == -EACCES, "an agent can't press it: %s", error_name(r));
+    }
+    key_event(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!menu_is_open(), "Esc closes the menu");
+
+    /* Ctrl+L: the path as text, in a box with the keys. */
+    key_event(a, 'l', KUI_MOD_CTRL);
+    step(a);
+    CHECK(app.address_editing && kui_focused(ui) == view_address_id(),
+          "Ctrl+L: the path box has the keys");
+    key_event(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!app.address_editing, "Esc: the crumbs again");
+
+    /* The search: typed (here by an agent: it only filters), in memory. */
+    r = kui_act_text(ui, view_search_id(), "plan", 4, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && app.list.count == 1 && strcmp(item_name(&app.list, &app.list.items[0]),
+                                                    "plan.md") == 0,
+          "searching \"plan\" leaves plan.md: %s, %u", error_name(r),
+          (unsigned)app.list.count);
+    kui_act_text(ui, view_search_id(), "", 0, KUI_SOURCE_PERSON, 0);
+    step(a);
+    CHECK(app.list.count == 12, "an empty search shows everything again");
+
+    /* The icon view (Ctrl+2) and back (Ctrl+1). */
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, '2', KUI_MOD_CTRL);
+    CHECK(app.icons, "Ctrl+2: icons");
+    key_event(a, '1', KUI_MOD_CTRL);
+    CHECK(!app.icons, "Ctrl+1: the list");
+
+    /* A place in the sidebar: the Computer page, its cards. */
+    int drives = -1;
+    for (int i = 0; i < app.place_count; i++)
+        if (app.places[i].kind == PLACE_DRIVES)
+            drives = i;
+    CHECK(drives >= 0 && click(a, view_place_id(drives), 0) && app.mode == MODE_COMPUTER,
+          "the Drives heading opens the Computer page");
+    /* Recent, then Back (the mouse's side button, as a key): the
+     * Computer page again. (Pages only: alice's home isn't on the disk.) */
+    int recent = -1;
+    for (int i = 0; i < app.place_count; i++)
+        if (app.places[i].kind == PLACE_RECENT)
+            recent = i;
+    CHECK(recent >= 0 && click(a, view_place_id(recent), 0) && app.mode == MODE_RECENT,
+          "Recent opens");
+    key_event(a, KUI_KEY_BACK, 0);
+    STEP_UNTIL(a, !load_pending());
+    CHECK(app.mode == MODE_COMPUTER, "Back: the Computer page again (%d)", (int)app.mode);
+    key_event(a, KUI_KEY_FORWARD, 0);
+    STEP_UNTIL(a, !load_pending());
+    CHECK(app.mode == MODE_RECENT, "Forward: Recent again (%d)", (int)app.mode);
+    files_scene_close(a);
+}
+
+/* On a real folder: an agent makes a folder; the person renames and
+ * deletes for good, past the question an agent can't answer. */
+static void test_window_files(void)
+{
+    bool made = dir_create(at("win")) == 0 && write_file(at("win/a.txt"), "a", 1) == 0 &&
+                write_file(at("win/b.txt"), "bb", 2) == 0;
+    CHECK(made, "make the window's folder");
+    if (!made)
+        return;
+    kui_app *a = NULL;
+    int r = files_headless_open(at("win"), &a);
+    CHECK(r == 0, "open the window on %s: %s", at("win"), error_name(r));
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    STEP_UNTIL(a, !load_pending() && app.list.count == 2);
+    CHECK(strcmp(app.list.path, at("win")) == 0 && app.list.count == 2,
+          "the folder was read by a task: %s, %u", app.list.path, (unsigned)app.list.count);
+
+    /* An agent: New folder, its name typed, OK. */
+    r = kui_act(ui, view_command_id(CMD_NEW_FOLDER), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && dialog_open(), "an agent's New folder asks the name: %s", error_name(r));
+    r = kui_act_text(ui, dialog_field_id(), "made-by-agent", 13, KUI_SOURCE_AGENT, 7);
+    step(a);
+    r = r < 0 ? r : kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !load_pending() && app.list.count == 3);
+    CHECK(r == 0 && exists(at("win/made-by-agent")) && app.selected == 1 &&
+          strcmp(focused_name(), "made-by-agent") == 0,
+          "the agent's folder is there, selected: %s, %s", error_name(r), focused_name());
+
+    /* F2: the person renames b.txt to c.txt. */
+    click(a, view_item_id(index_of("b.txt")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_F2, 0);
+    CHECK(dialog_open(), "F2 asks the new name");
+    kui_act_text(ui, dialog_field_id(), "c.txt", 5, KUI_SOURCE_PERSON, 0);
+    step(a);
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("c.txt") >= 0);
+    CHECK(exists(at("win/c.txt")) && !exists(at("win/b.txt")) &&
+          strcmp(focused_name(), "c.txt") == 0, "renamed to c.txt: %s", focused_name());
+
+    /* Shift+Delete: counted (a task), then asked. The agent can't say yes. */
+    click(a, view_item_id(index_of("a.txt")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_DELETE, KUI_MOD_SHIFT);
+    STEP_UNTIL(a, dialog_open());
+    CHECK(dialog_open() && strstr(dialog_text(), "a.txt") != NULL,
+          "Shift+Delete asks: %s", dialog_open() ? dialog_text() : "(no box)");
+    r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == -EACCES && dialog_open() && exists(at("win/a.txt")),
+          "an agent can't answer Delete: %s (%s)", error_name(r), kui_refusal(ui));
+    r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !job_running() && !load_pending() && index_of("a.txt") < 0);
+    CHECK(r == 0 && !exists(at("win/a.txt")) && app.list.count == 2,
+          "the person's Delete removed a.txt: %s, %u left", error_name(r),
+          (unsigned)app.list.count);
+
+    /* An agent's Delete key does nothing: it is the person's command. */
+    click(a, view_item_id(index_of("c.txt")), 0);
+    r = kui_act(ui, view_command_id(CMD_DELETE), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == -EACCES && !dialog_open() && exists(at("win/c.txt")),
+          "an agent's Delete for good is refused: %s", error_name(r));
+
+    /* A folder changed outside (another program): seen, read again. */
+    CHECK(write_file(at("win/outside.txt"), "o", 1) == 0, "write a file from outside");
+    STEP_UNTIL(a, index_of("outside.txt") >= 0);
+    CHECK(index_of("outside.txt") >= 0, "a file made outside shows up (the folder's watch)");
+    files_scene_close(a);
+
+    struct op_report rep;
+    report_init(&rep);
+    delete_tree(at("win"), &rep, NULL);
+    CHECK(!exists(at("win")), "removed the window's folder");
+}
+
+/* The Properties window, headless on a real file: the person changes
+ * a permission and applies; an agent can read but not change them. */
+static void test_properties_window(void)
+{
+    CHECK(write_file(at("perm.txt"), "x", 1) == 0 && file_chmod(at("perm.txt"), 0644) == 0,
+          "make perm.txt (644)");
+    kui_app *a = NULL;
+    int r = properties_open_headless(at("perm.txt"), &a);
+    CHECK(r == 0, "open its Properties headless: %s", error_name(r));
+    if (r < 0)
+        return;
+    kui_ui *ui = kui_app_ui(a);
+    struct kui_event none = { .size = sizeof none };
+    kui_app_event(a, &none);
+    kui_app_frame(a, 460, 600);
+    /* Group: Write - bit 4 (0020). */
+    r = kui_act(ui, properties_perm_id(4), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    kui_app_event(a, &none);
+    kui_app_frame(a, 460, 600);
+    CHECK(r == -EACCES && properties_mode() == 0644, "an agent can't tick a box: %s, %o",
+          error_name(r), properties_mode());
+    r = kui_act(ui, properties_perm_id(4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    kui_app_event(a, &none);
+    kui_app_frame(a, 460, 600);
+    CHECK(r == 0 && properties_mode() == 0664, "the person ticks Group write: %o",
+          properties_mode());
+    r = kui_act(ui, properties_button_id("apply"), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    CHECK(r == -EACCES, "an agent can't press Apply: %s", error_name(r));
+    r = kui_act(ui, properties_button_id("apply"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    kui_app_event(a, &none);
+    kui_app_frame(a, 460, 600);
+    struct file_info info;
+    CHECK(r == 0 && file_stat(at("perm.txt"), &info) == 0 && (info.mode & 0777) == 0664 &&
+          strcmp(properties_message(), "Saved.") == 0,
+          "Apply wrote 664: %s, %o, %s", error_name(r), info.mode & 0777, properties_message());
+    kui_app_destroy(a);
+    file_delete(at("perm.txt"));
+
+    /* A folder is counted by a task. */
+    r = properties_open_headless(root, &a);
+    CHECK(r == 0, "open the test folder's Properties: %s", error_name(r));
+    if (r < 0)
+        return;
+    uint64_t until = uptime_ms() + 5000;
+    uint64_t now = 1000;
+    while (properties_counting() && uptime_ms() < until) {
+        sleep_ms(2);
+        kui_app_tick(a, now += 20);
+        kui_app_event(a, &none);
+        kui_app_frame(a, 460, 600);
+    }
+    uint32_t files = 0, folders = 0;
+    properties_counts(&files, &folders);
+    CHECK(!properties_counting() && files > 0 && folders > 0,
+          "the folder was counted: %u files, %u folders", files, folders);
+    kui_app_destroy(a);
+}
+
 /* The window drawn headless (scene.c), its pixels hashed: the pictures
  * Files keeps when it moves to kui (TK7). A changed hash is printed with
  * the new number; the picture is looked at (--golden-out) before the
@@ -1691,7 +2028,10 @@ int files_selftest(void)
         test_links(NULL);
         test_drops();
         test_jobs();
+        test_window_files();
+        test_properties_window();
     }
+    test_window_scene();
     test_fit();
     test_volumes();
     test_drives();

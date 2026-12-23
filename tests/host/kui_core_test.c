@@ -5036,6 +5036,277 @@ static void test_arrows_out(void)
     kui_destroy(ui);
 }
 
+/* TK7 (Files): KUI_DRAG_ITEMS. An item pressed and moved 6 points is
+ * dragged (one KUI_WHAT_DRAG with the press's place, and its release
+ * chooses nothing); a shorter move is still a click; the list's empty
+ * room takes clicks (.value -1) and right-clicks (a menu, .value -1).
+ * Without the flag, the 1.0 list. */
+static void drag_items_view(kui_ui *ui, uint32_t flags)
+{
+    kui_begin(ui, 300, 200);
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("l"), .width = KUI_GROW, .height = KUI_GROW, .count = 3,
+             .item_height = 28, .value = 0, .msg = 3, .flags = flags)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, .value = (int32_t)i, KUI_KEY_N("i", i))
+                kui_text(ui, "row", KUI_KEY("t"));
+    kui_end(ui);
+}
+
+static void button_event(kui_ui *ui, uint32_t kind, int32_t x, int32_t y, uint32_t button,
+                         uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = button,
+                           .modifiers = mods };
+    kui_event(ui, &e);
+}
+
+static void test_drag_items(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id list = kui_child_id(root_id(), kui_key("l"));
+    drag_items_view(ui, KUI_DRAG_ITEMS | KUI_MULTI);
+    struct gfx_rect r1 = rect_of(ui, kui_child_id(list, kui_key_n("i", 1)));
+    int32_t x = r1.x + 20, y = r1.y + r1.h / 2;
+    struct kui_msg m;
+    while (kui_message(ui, &m)) {
+    }
+    /* a drag: one message, from where the press was, Ctrl kept */
+    button_event(ui, KUI_EV_POINTER_DOWN, x, y, 1, KUI_MOD_CTRL);
+    button_event(ui, KUI_EV_POINTER_MOVE, x + 3, y, 1, 0);
+    CHECK(!kui_message(ui, &m), "drag: 3 points is no drag yet");
+    button_event(ui, KUI_EV_POINTER_MOVE, x + 10, y + 2, 1, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.what == KUI_WHAT_DRAG && m.value == 1 &&
+          m.x == x && m.y == y && m.modifiers == KUI_MOD_CTRL && m.element == list,
+          "drag: item 1 dragged (what %u value %lld)", m.what, (long long)m.value);
+    button_event(ui, KUI_EV_POINTER_MOVE, x + 30, y + 5, 1, 0);
+    button_event(ui, KUI_EV_POINTER_UP, x + 30, y + 5, 1, 0);
+    CHECK(!kui_message(ui, &m), "drag: one message, and the release chooses nothing");
+    /* a short move is a click (chosen on the release, as before) */
+    button_event(ui, KUI_EV_POINTER_DOWN, x, y, 1, 0);
+    button_event(ui, KUI_EV_POINTER_MOVE, x + 2, y + 1, 1, 0);
+    button_event(ui, KUI_EV_POINTER_UP, x + 2, y + 1, 1, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_PRESS && m.value == 1,
+          "drag: a short move is a click");
+    while (kui_message(ui, &m)) {
+    }
+    /* the empty room: a click, then a right-click */
+    button_event(ui, KUI_EV_POINTER_DOWN, 150, 190, 1, 0);
+    button_event(ui, KUI_EV_POINTER_UP, 150, 190, 1, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.what == KUI_WHAT_PRESS && m.value == -1,
+          "drag: a click on the empty room (value %lld)", (long long)m.value);
+    CHECK(kui_focused(ui) == list, "drag: the list took the keys");
+    button_event(ui, KUI_EV_POINTER_DOWN, 150, 190, 3, 0);
+    CHECK(kui_message(ui, &m) && m.msg == 3 && m.what == KUI_WHAT_MENU && m.value == -1 &&
+          m.x == 150 && m.y == 190, "drag: a right-click on the empty room asks for a menu");
+    while (kui_message(ui, &m)) {
+    }
+    /* an item's right-click is still about the item */
+    button_event(ui, KUI_EV_POINTER_DOWN, x, y, 3, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_MENU && m.value == 1,
+          "drag: an item's right-click");
+    kui_destroy(ui);
+
+    /* without the flag: no drag, and the empty room takes nothing */
+    ui = new_ui();
+    drag_items_view(ui, KUI_MULTI);
+    while (kui_message(ui, &m)) {
+    }
+    button_event(ui, KUI_EV_POINTER_DOWN, x, y, 1, 0);
+    button_event(ui, KUI_EV_POINTER_MOVE, x + 40, y, 1, 0);
+    CHECK(!kui_message(ui, &m), "drag: not without the flag");
+    button_event(ui, KUI_EV_POINTER_UP, x + 40, y, 1, 0);
+    while (kui_message(ui, &m)) {
+    }
+    button_event(ui, KUI_EV_POINTER_DOWN, 150, 190, 1, 0);
+    button_event(ui, KUI_EV_POINTER_UP, 150, 190, 1, 0);
+    CHECK(!kui_message(ui, &m), "drag: the empty room is no target without the flag");
+    kui_destroy(ui);
+}
+
+/* TK7 (Files): kui_text_select chooses part of a field's text - before
+ * the field is drawn (a rename box just opened: done at kui_end) and
+ * after - kept to the text and to whole characters; typing replaces it. */
+static void select_view(kui_ui *ui, const char *text)
+{
+    kui_begin(ui, 300, 100);
+    kui_field(ui, text, KUI_KEY("f"), .msg = 4, .width = KUI_GROW);
+    kui_end(ui);
+}
+
+static void test_text_select(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id f = kui_child_id(root_id(), kui_key("f"));
+    CHECK(kui_text_select(ui, f, 0, 5) == 0, "select: before it is drawn");
+    select_view(ui, "notes.txt");
+    CHECK(kui_act(ui, f, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "select: focus");
+    select_view(ui, "notes.txt");
+    struct kui_msg m;
+    while (kui_message(ui, &m)) {
+    }
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = "plan",
+                           .text_len = 4 };
+    kui_event(ui, &e);
+    bool got = false;
+    while (kui_message(ui, &m))
+        if (m.msg == 4 && m.text_len == 8 && memcmp(m.text, "plan.txt", 8) == 0)
+            got = true;
+    CHECK(got, "select: the name was chosen, not .txt");
+    /* after: past the end is kept to the text; a character is not split */
+    select_view(ui, "plan.txt");
+    CHECK(kui_text_select(ui, f, 2, 400) == 0, "select: after");
+    e.text = "X";
+    e.text_len = 1;
+    kui_event(ui, &e);
+    got = false;
+    while (kui_message(ui, &m))
+        if (m.msg == 4 && m.text_len == 3 && memcmp(m.text, "plX", 3) == 0)
+            got = true;
+    CHECK(got, "select: [2, end) replaced");
+    select_view(ui, "\xC3\xA9t\xC3\xA9");          /* "ete" with accents */
+    kui_text_select(ui, f, 1, 4);           /* inside the first and last characters */
+    e.text = "a";
+    kui_event(ui, &e);
+    got = false;
+    while (kui_message(ui, &m))
+        if (m.msg == 4 && m.text_len == 1 && m.text[0] == 'a')
+            got = true;
+    CHECK(got, "select: whole characters only");
+    kui_destroy(ui);
+}
+
+/* 1.1 (TK7, Files): kui_focus_soon gives a box that is not drawn yet the
+ * keyboard once it is (Ctrl+L's path box), at once one that is, and never
+ * past a pop-up that has the keyboard. */
+static void soon_view(kui_ui *ui, bool field, bool dialog)
+{
+    kui_begin(ui, 300, 200);
+    kui_button(ui, "b", KUI_KEY("b"), .msg = 1);
+    if (field)
+        kui_field(ui, "", KUI_KEY("f"), .msg = 4, .width = KUI_GROW);
+    if (dialog) {
+        kui_dialog_open(ui, KUI_P(.key = kui_key("d"), .msg = 9, .width = KUI_FIXED(200),
+                                  .height = KUI_FIXED(100)),
+                        "Box");
+        kui_button(ui, "ok", KUI_KEY("ok"), .msg = 2);
+        kui_close(ui);
+    }
+    kui_end(ui);
+}
+
+static void test_focus_soon(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id b = kui_child_id(root_id(), kui_key("b"));
+    kui_id f = kui_child_id(root_id(), kui_key("f"));
+    CHECK(kui_focus_soon(NULL, f) == -EINVAL && kui_focus_soon(ui, 0) == -EINVAL,
+          "focus soon: refuses nothing");
+    soon_view(ui, false, false);
+    CHECK(kui_act(ui, b, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0, "focus soon: button");
+    CHECK(kui_focus_soon(ui, f) == 0, "focus soon: asked before the box is there");
+    CHECK(kui_focused(ui) == b, "focus soon: nothing moves yet");
+    soon_view(ui, true, false);
+    CHECK(kui_focused(ui) == f, "focus soon: the box has the keys once drawn");
+    soon_view(ui, true, false);
+    CHECK(kui_act(ui, b, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0) == 0 && kui_focused(ui) == b,
+          "focus soon: asked once only");
+    CHECK(kui_focus_soon(ui, f) == 0 && kui_focused(ui) == f,
+          "focus soon: at once when it is there");
+    /* a box (dialog) over the window keeps the keyboard */
+    soon_view(ui, true, true);
+    kui_id inbox = kui_focused(ui);
+    CHECK(inbox != f && inbox != 0, "focus soon: the dialog took the keys");
+    CHECK(kui_focus_soon(ui, f) == 0, "focus soon: asked under a dialog");
+    soon_view(ui, true, true);
+    CHECK(kui_focused(ui) == inbox, "focus soon: not past the dialog");
+    soon_view(ui, true, false);
+    CHECK(kui_focused(ui) == f, "focus soon: given once the dialog closed");
+    kui_destroy(ui);
+}
+
+/* 1.1 (TK7, Files): kui_list_reveal scrolls a list to an item of the
+ * next frame (a folder read again keeps its selection in sight), and an
+ * app's frame is described once more so that item is drawn at once. */
+static uint32_t reveal_count = 100;
+static uint32_t reveal_described;
+
+static void reveal_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    reveal_described++;
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("l"), .width = KUI_FIXED(200), .height = KUI_FIXED(200),
+             .count = reveal_count, .item_height = 20, .msg = 3)
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i);
+}
+
+static void reveal_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)a;
+    (void)state;
+    (void)m;
+    (void)user;
+}
+
+static void test_list_reveal(void)
+{
+    kui_ui *ui = new_ui();
+    kui_id list = kui_child_id(root_id(), kui_key("l"));
+    kui_id far = kui_child_id(list, kui_key_n("i", 80));
+    CHECK(kui_list_reveal(NULL, list, 1) == -EINVAL && kui_list_reveal(ui, 0, 1) == -EINVAL,
+          "list reveal: refuses nothing");
+    reveal_view(ui, NULL, NULL);        /* (no frame begun: just counts) */
+    kui_begin(ui, 300, 300);
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    struct gfx_rect r;
+    CHECK(!kui_rect_of(ui, far, &r), "list reveal: item 80 is out of sight");
+    CHECK(kui_list_reveal(ui, list, 80) == 0, "list reveal: asked");
+    kui_begin(ui, 300, 300);
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    kui_begin(ui, 300, 300);
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    CHECK(kui_rect_of(ui, far, &r) && r.y >= 0 && r.y + r.h <= 200,
+          "list reveal: item 80 in sight after the next frame");
+    /* past the count: dropped, nothing moves */
+    reveal_count = 10;
+    kui_begin(ui, 300, 300);            /* the shorter list settles first */
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    kui_begin(ui, 300, 300);
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    CHECK(kui_list_reveal(ui, list, 50) == 0, "list reveal: past the end asked");
+    kui_begin(ui, 300, 300);
+    reveal_view(ui, NULL, NULL);
+    kui_end(ui);
+    struct gfx_rect lr;
+    CHECK(kui_rect_of(ui, list, &lr) && kui_rect_of(ui, kui_child_id(list, kui_key_n("i", 0)), &r) &&
+          r.y == lr.y, "list reveal: past the end dropped (%d, list at %d)", r.y, lr.y);
+    kui_destroy(ui);
+
+    /* an app: the frame that scrolled is described again at once */
+    reveal_count = 100;
+    struct kui_app_def def = { .size = sizeof def, .view = reveal_view, .update = reveal_update };
+    kui_app *a = NULL;
+    CHECK(kui_app_create(&def, &a) == 0, "list reveal: the app");
+    if (a == NULL)
+        return;
+    kui_app_frame(a, 300, 300);
+    CHECK(kui_list_reveal(kui_app_ui(a), list, 90) == 0, "list reveal: asked in the app");
+    reveal_described = 0;
+    kui_app_frame(a, 300, 301);         /* (a new size: the frame is described) */
+    CHECK(reveal_described == 2, "list reveal: described again once (%u)", reveal_described);
+    CHECK(kui_rect_of(kui_app_ui(a), kui_child_id(list, kui_key_n("i", 90)), &r),
+          "list reveal: item 90 drawn in that frame");
+    kui_app_destroy(a);
+}
+
 /* TK7 (Music): a tiles list keeps its .gap across as well as down, and
  * Down moves by the tiles that fit with their gaps; a nav item keeps its
  * .detail for a template's DETAIL part (the queue's length). */
@@ -5255,6 +5526,10 @@ int main(int argc, char **argv)
     test_tell_size();
     test_asks_menu();
     test_arrows_out();
+    test_drag_items();
+    test_text_select();
+    test_focus_soon();
+    test_list_reveal();
     test_tile_gap_and_nav_detail();
     if (failures == 0)
         printf("kui core: all checks passed\n");

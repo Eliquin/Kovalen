@@ -80,6 +80,11 @@ struct runner {
 /* The one kui_run of this program (kui_choose needs its window). */
 static struct runner *running;
 
+/* 1.1: who hears drags over the main window (kui_accept_drops; may be
+ * set in setup, before the runner exists). */
+static kui_app *drops_app;
+static uint32_t drops_msg;
+
 /* ------------------------------------------------------------- the platform -- */
 
 static long clip_get(void *user, char *buffer, size_t size)
@@ -328,6 +333,18 @@ static void pointer_event(struct runner *r, uint32_t win, const struct input_eve
         e.button = buttons[b].button;
         send(r->app, win, &e);
     }
+    /* 1.1: the side buttons are keys (Back, Forward): they act on the
+     * window, not on what is under the pointer, as in a browser */
+    static const struct { uint32_t bit, key; } sides[] = {
+        { BUTTON_BACK, KUI_KEY_BACK }, { BUTTON_FORWARD, KUI_KEY_FORWARD },
+    };
+    for (size_t b = 0; b < sizeof sides / sizeof sides[0]; b++)
+        if ((in->changed & sides[b].bit) && (in->buttons & sides[b].bit)) {
+            struct kui_event k = { .size = sizeof k, .kind = KUI_EV_KEY_DOWN,
+                                   .key = sides[b].key, .modifiers = e.modifiers,
+                                   .time_ms = time };
+            send(r->app, win, &k);
+        }
     if (in->wheel != 0) {
         e.kind = KUI_EV_WHEEL;
         e.delta = -in->wheel;           /* the toolkit's + is down */
@@ -463,6 +480,67 @@ int kui_choose(kui_app *app, uint32_t msg, unsigned mode, const char *start, con
     r->choosing[slot].msg = msg;
     r->choosing[slot].saving = false;
     return (int)request;
+}
+
+/* ----------------------------------------------------- drag and drop -- */
+
+int kui_accept_drops(kui_app *app, uint32_t msg)
+{
+    if (app == NULL)
+        return -EINVAL;
+    drops_app = msg != 0 ? app : NULL;
+    drops_msg = msg;
+    return 0;
+}
+
+int kui_drag_start(kui_app *app, const char *const *paths, size_t count, uint32_t actions,
+                   uint32_t *id)
+{
+    struct runner *r = running;
+    if (id != NULL)
+        *id = 0;
+    if (app == NULL || paths == NULL || count == 0 || id == NULL ||
+        (actions & ~(uint32_t)(WM_DRAG_COPY | WM_DRAG_MOVE)) != 0 || actions == 0)
+        return -EINVAL;
+    if (r == NULL || app != r->app)
+        return -ENOSYS;
+    if (r->window == NULL)
+        return -ENOENT;
+    return wm_drag_start(r->window, paths, count, actions, id);
+}
+
+int kui_drag_answer(kui_app *app, uint32_t id, uint32_t action)
+{
+    struct runner *r = running;
+    if (app == NULL || (action & ~(uint32_t)(WM_DRAG_COPY | WM_DRAG_MOVE)) != 0)
+        return -EINVAL;
+    if (r == NULL || app != r->app)
+        return -ENOSYS;
+    if (r->window == NULL)
+        return -ENOENT;
+    return wm_drag_answer(r->window, id, action);
+}
+
+/* A drag event of the main window, to the app that asked for them; a
+ * drag over an app that didn't is refused (answered 0) at once. */
+static void drag_event(struct runner *r, const struct wm_event *ev)
+{
+    static const uint32_t phases[] = {
+        [WM_EVENT_DRAG_ENTER] = KUI_DROP_ENTER, [WM_EVENT_DRAG_OVER] = KUI_DROP_OVER,
+        [WM_EVENT_DRAG_LEAVE] = KUI_DROP_LEAVE, [WM_EVENT_DROP] = KUI_DROP_DROP,
+        [WM_EVENT_DRAG_DONE] = KUI_DROP_DONE,
+    };
+    bool asks = ev->type == WM_EVENT_DRAG_ENTER || ev->type == WM_EVENT_DRAG_OVER;
+    const struct wm_drag_info *d = &ev->drag;
+    struct kui_msg m = { .size = sizeof m, .msg = drops_msg, .source = KUI_SOURCE_PERSON,
+                         .what = KUI_WHAT_DROP, .value = d->id, .last = phases[ev->type],
+                         .x = ev->type == WM_EVENT_DRAG_DONE ? (int32_t)d->result : d->x,
+                         .y = ev->type == WM_EVENT_DRAG_DONE ? 0 : d->y,
+                         .modifiers = kui_modifiers(d->modifiers), .raw = d,
+                         .raw_size = sizeof *d };
+    bool taken = drops_app == r->app && drops_msg != 0 && kui_app_deliver(r->app, &m);
+    if (!taken && asks && r->window != NULL)
+        (void)wm_drag_answer(r->window, d->id, 0);
 }
 
 int kui_ask_root(kui_app *app, uint32_t msg, unsigned action, const char *argument, bool option)
@@ -824,6 +902,14 @@ static void window_event(struct runner *r, uint32_t win, const struct wm_event *
             x->h = s->height;
             x->all = true;
         }
+        break;
+    case WM_EVENT_DRAG_ENTER:
+    case WM_EVENT_DRAG_OVER:
+    case WM_EVENT_DRAG_LEAVE:
+    case WM_EVENT_DROP:
+    case WM_EVENT_DRAG_DONE:
+        if (win == 0)
+            drag_event(r, ev);
         break;
     case WM_EVENT_CLOSE:
         if (win == 0)

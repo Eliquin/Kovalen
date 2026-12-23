@@ -158,6 +158,44 @@ static void format_value(const struct kui_node *n, char *out, size_t size, int32
     snprintf(out, size, "%d", (int)value);
 }
 
+/* Choose [from, to) of e's text, kept to it and to whole characters. */
+void kui__edit_choose(struct kui_edit *e, uint32_t from, uint32_t to)
+{
+    if (from > e->len)
+        from = e->len;
+    if (to > e->len)
+        to = e->len;
+    if (to < from)
+        to = from;
+    while (from > 0 && ((uint8_t)e->text[from] & 0xC0) == 0x80)
+        from--;
+    while (to < e->len && ((uint8_t)e->text[to] & 0xC0) == 0x80)
+        to++;
+    e->anchor = from;
+    e->caret = to;
+    e->goal_x = -1;
+}
+
+int kui_text_select(kui_ui *ui, kui_id id, uint32_t from, uint32_t to)
+{
+    if (ui == NULL)
+        return -EINVAL;
+    int32_t i = kui__node_of(ui, id);
+    if (i != KUI_NONE && kui__is_text(ui->nodes[i].kind) && ui->ended) {
+        struct kui_edit *e = kui__edit_of(ui, i);
+        if (e != NULL && e->text != NULL && e->pending == 0 && !e->dirty) {
+            kui__edit_choose(e, from, to);
+            kui__edit_scroll(ui);
+            return 0;
+        }
+    }
+    /* not drawn yet (or its text not in): at the next kui_end */
+    ui->select_id = id;
+    ui->select_from = from;
+    ui->select_to = to;
+    return 0;
+}
+
 /* After a frame is described: take the program's text where it has the
  * last word (no edit message of ours still unread, nothing half-typed). */
 void kui__edit_sync(struct kui_ui *ui)
@@ -180,14 +218,22 @@ void kui__edit_sync(struct kui_ui *ui)
             text = spin;
             length = strlen(spin);
         }
-        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0)
+        if (e->text != NULL && length == e->len && memcmp(e->text, text, length) == 0) {
+            if (n->id == ui->select_id)
+                kui__edit_choose(e, ui->select_from, ui->select_to);
+            if (n->id == ui->select_id)
+                ui->select_id = 0;
             continue;
+        }
         uint32_t caret = e->caret, anchor = e->anchor;
         if (!set_text(e, text, length, max_of(n))) {
             kui__fail(ui, -ENOMEM);
             continue;
         }
-        if (n->id == ui->focus) {           /* keep the caret where it was */
+        if (n->id == ui->select_id) {       /* 1.1: kui_text_select's choice */
+            kui__edit_choose(e, ui->select_from, ui->select_to);
+            ui->select_id = 0;
+        } else if (n->id == ui->focus) {    /* keep the caret where it was */
             e->caret = caret < e->len ? caret : e->len;
             e->anchor = anchor < e->len ? anchor : e->len;
             while (e->caret > 0 && ((uint8_t)e->text[e->caret] & 0xC0) == 0x80)

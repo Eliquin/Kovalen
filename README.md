@@ -113,7 +113,7 @@ laptop.
   the `desktop` itself, and test programs (on the test ISO only: `make test`
   boots `build/kovalen-test.iso`; `kovalen.iso` carries only the programs above)
 - **Desktop apps**, each with a built-in self-test (`<app> --selftest`):
-  **Files** (a dark, flat explorer in the Pantheon style: a sidebar of
+  **Files** (an explorer on kui, the toolkit: a sidebar of
   places - Home, Desktop, Recent, Starred, Trash, your starred folders - and the
   drives by friendly name ("Local disk", "DATA (USB drive)", "System
   (memory)") with a slim bar of how full each is, and an **eject**
@@ -131,9 +131,12 @@ laptop.
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
   deletes for good); right-click menus everywhere, and a **Properties**
   window: size, dates, volume space, and the owner / group / everyone
-  permissions, editable by the file's owner. Built not to freeze: a slow
-  folder is read on a thread of its own while the window says how far it
-  got (Esc stops it), and filtering and sorting work in memory - with
+  permissions, editable by the file's owner. An agent can drive every
+  control through kui's meaning tree, but deleting, emptying the Trash,
+  running a program, opening a terminal, changing permissions and pasting
+  into another account's home stay the person's (refused with the rule
+  that decided). Built not to freeze: a slow folder is read as a kui task
+  while the window says how far it got (Esc stops it), and filtering and sorting work in memory - with
   5000 entries a search keystroke costs about 1 ms instead of reading the
   folder again; the folder shown follows changes made elsewhere. Problems
   go into the kernel log (`log problems`) and into its own,
@@ -911,7 +914,7 @@ Read the files in the order the computer runs them:
 | 65 | `src/mm/mem_stats.h`, `mem_stats.c`, `src/lib/klog.c` | What "how much RAM" means (five different answers); peaks; a log that survives a crash |
 | 66 | `tests/hw-matrix.sh` | Testing the whole boot on many machines, and the missing-device paths |
 | 67 | `user/programs/notepad/notepad.h`, `buffer.c`, `columns.c`, `fileio.c`, `recovery.c` | **Notepad:** a gap buffer with a line index that edits never walk, scanning eight bytes at a time, a column cache for 10 MB lines, undo that groups typing, saving without ever losing the old file, a recovery file for crashes |
-| 68 | `user/programs/files/files.h`, `view.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer; copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
+| 68 | `user/programs/files/files.h`, `view.c`, `update.c`, `commands.c`, `volumes.c`; `user/fileops/fileops.h`, `fileops.c`, `trash.c` (shared with the desktop) | **Files:** an explorer on kui (the view describes the window, the update answers messages; folder reads, copies, counts and ejects are kui tasks); copying folders safely, with progress and cancel; naming drives from what `fs_info` says (file system, label, the disk they are on); a Trash that remembers where things came from |
 | 69 | `src/proc/process.c` (`process_list`, `process_end`), `user/programs/taskmgr/model.c` | **Task Manager:** what the kernel tells about its processes and CPUs; turning counters into percentages |
 | 70 | `user/programs/calc/engine.c`, `number.c` | **Calculator:** why 0.1 + 0.2 shows 0.3; printing and reading floating-point numbers exactly |
 | 71 | `user/include/settings.h`, `res/defaults/desktop.conf` | **Settings:** what a program sees - layers, types, the file format |
@@ -936,7 +939,7 @@ Read the files in the order the computer runs them:
 | 82e | `src/fs/ext4_htree.c` | **Folder indexes (htree):** Linux's name hashes, a B-tree of hash ranges two or three levels deep, splitting a full leaf, and what "continued" means when two names share a hash |
 | 82f | `src/fs/ext4_grow.c` | **Growing a volume:** new block groups, the resize inode's odd lists, and growing in steps that each commit whole through the journal |
 | 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
-| 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** one function that measures, draws and hit-tests; counting a huge folder without freezing the window; showing only what the kernel would allow |
+| 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** kui menus built from one list of commands; Properties as a kui window counting a huge folder as a task (a queue, not recursion); showing only what the kernel would allow, and the permission boxes the person's alone |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
 | 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |

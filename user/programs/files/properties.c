@@ -2,7 +2,7 @@
  * properties.c - the Properties window: `files --properties PATH`.
  *
  * WHAT IT SHOWS
- * Like Windows 7's Properties box, one page:
+ * Like the Properties box of Windows, one page (a kui window):
  *
  *   [icon] notes.txt
  *   ------------------------------------------------
@@ -23,19 +23,22 @@
  *   ------------------------------------------------
  *                               [ OK ] [Cancel] [Apply]
  *
- * A folder's size is counted in the background of the event loop (it
- * may hold thousands of files, on a slow USB disk): the numbers grow as
- * it goes, and the window answers and can be closed all along. A volume
- * (a folder right under /) shows its file system, used and free space
- * instead. FAT32 keeps no owners and no rwx: only a "read-only" mark per
- * file, so there the grid becomes a single Read-only box.
+ * A folder's size is counted by a kui task (a worker thread: it may hold
+ * thousands of files, on a slow USB disk): the numbers grow as it goes
+ * (a timer describes the window again), and the window answers and can
+ * be closed all along (closing cancels the count). A volume (a folder
+ * right under /) shows its file system, used and free space instead.
+ * FAT32 keeps no owners and no rwx: only a "read-only" mark per file, so
+ * there the grid becomes a single Read-only box.
  *
  * WHO MAY CHANGE WHAT
  * The kernel decides (vfs_chmod): only the file's owner or root, never on
  * a read-only volume. This window just doesn't offer what would be
  * refused, says why, and still reports the kernel's answer if it says no.
  * After a change the file is read back, so the boxes always show what
- * the disk really kept.
+ * the disk really kept. Changing permissions is the person's to do: the
+ * boxes, Apply and an OK that would apply are KUI_PERSON_ONLY, so an
+ * agent can read the page (the meaning tree) but not change it.
  *
  * It is its own process and window, so several can be open, and the
  * explorer (or the desktop) that opened it isn't blocked meanwhile.
@@ -47,24 +50,32 @@
 #define LABEL_W      100
 #define LINE_H       24
 #define BIG_ICON     32
-#define CHECK        16
 #define COL_W        70
 #define BUTTON_W     88
 #define BUTTON_H     30
 #define FOOTER_H     (BUTTON_H + 24)
 #define MESSAGE_H    34         /* room kept for "Saved." / an error   */
+#define TICK_MS      150        /* the count's numbers, this often       */
+#define COUNT_QUEUE_MAX 200000  /* folders waiting to be counted: beyond */
+                                /* this, they count as unreadable        */
 
-/* Everything that can be clicked or focused. The first nine are the
- * rwx boxes: index i is mode bit 0400 >> i (owner r w x, group r w x,
- * others r w x). */
-enum control {
-    C_PERM_FIRST = 0, C_PERM_LAST = 8,
-    C_STICKY, C_READ_ONLY, C_OK, C_CANCEL, C_APPLY, C_COUNT
+enum prop_msg {
+    PM_NONE, PM_KEYS, PM_CLOSE, PM_OK, PM_CANCEL, PM_APPLY, PM_STICKY, PM_READ_ONLY,
+    PM_COUNTED, PM_TICK,
+    PM_PERM_0,                  /* ... PM_PERM_0 + 8: the rwx boxes, bit 0400 >> n */
+};
+
+/* The folder count, shared with its worker: the numbers are written by
+ * it and read by the window (atomically: a torn read only shows a
+ * number a moment old). */
+struct count {
+    char              path[FILE_PATH_MAX];
+    volatile uint64_t bytes;
+    volatile uint32_t files, folders, unreadable;
 };
 
 static struct {
-    struct wm_window *window;
-    bool              quit, gone, focused;
+    kui_app          *kapp;
     char              path[FILE_PATH_MAX];
     char              name[FILE_NAME_MAX + 64];
     char              type[64];
@@ -75,14 +86,11 @@ static struct {
     uint32_t          serial;           /* the volume's, as disks.conf names it */
     bool              is_root, is_volume, is_folder;
     enum icon_id      icon_id;
-    struct gfx_surface big_icon;
-    uint32_t          big_icon_pixels[BIG_ICON * BIG_ICON];
 
     /* The folder count (not for volumes). */
     bool              counting, counted;
-    unsigned          files, folders, unreadable;
-    uint64_t          bytes;
-    uint64_t          last_breath;
+    int               count_task, count_timer;
+    struct count      count;
 
     /* Permissions. */
     char              owner[ACCOUNT_NAME_MAX + 16], group[ACCOUNT_NAME_MAX + 16];
@@ -92,11 +100,7 @@ static struct {
     uint32_t          mode, saved_mode; /* FILE_MODE_BITS               */
     char              message[200];
     bool              message_error;
-
-    /* Input. */
-    struct gfx_rect   rect[C_COUNT];    /* empty: not shown             */
-    int               focus, hover, pressed;
-    bool              dirty;
+    bool              agent;            /* the message is an agent's    */
 } p;
 
 /* ------------------------------------------------------------ helpers -- */
@@ -145,27 +149,6 @@ static void mode_text(uint32_t mode, char out[10])
     if (mode & FILE_MODE_STICKY)
         out[8] = (mode & FILE_MODE_OTHER_X) ? 't' : 'T';
     out[9] = '\0';
-}
-
-static bool is_perm(int c)
-{
-    return c >= C_PERM_FIRST && c <= C_PERM_LAST;
-}
-
-static bool shown(int c)
-{
-    return !gfx_rect_empty(p.rect[c]);
-}
-
-static bool enabled(int c)
-{
-    if (!shown(c))
-        return false;
-    if (c == C_OK || c == C_CANCEL)
-        return true;
-    if (c == C_APPLY)
-        return p.can_edit && p.mode != p.saved_mode;
-    return p.can_edit;
 }
 
 /* Why the kernel said no, in words. */
@@ -239,26 +222,6 @@ static void decide_editing(void)
     }
 }
 
-static void load_big_icon(void)
-{
-    gfx_surface_init(&p.big_icon, p.big_icon_pixels, BIG_ICON, BIG_ICON, BIG_ICON);
-    gfx_clear(&p.big_icon, 0);
-    struct gfx_surface image;
-    if (gfx_image_load(icon_file(p.icon_id), &image, NULL) == 0) {
-        bool usable = image.width >= BIG_ICON && image.height >= BIG_ICON &&
-                      image.width <= 512 && image.height <= 512;
-        if (usable)
-            icon_shrink(&p.big_icon, &image);
-        gfx_surface_free(&image);
-        if (usable)
-            return;
-    }
-    /* No picture: the small icon (maybe a drawn stand-in), doubled. */
-    const struct gfx_surface *small = icon(p.icon_id);
-    gfx_blit_scaled(&p.big_icon, gfx_surface_rect(&p.big_icon), small, gfx_surface_rect(small),
-                    GFX_SCALE_SMOOTH);
-}
-
 /* 0, or an error (the file isn't there...). */
 static int load(const char *path)
 {
@@ -309,261 +272,371 @@ static int load(const char *path)
     p.mode = p.saved_mode = p.info.mode & FILE_MODE_BITS;
     find_account_names();
     decide_editing();
-    load_big_icon();
     return 0;
 }
 
-/* ---------------------------------------------------- drawing + layout -- */
+
+/* ------------------------------------------------------------ counting -- */
 
 /*
- * One function both measures and draws (s == NULL: only measure), so the
- * window's height, what is drawn and where clicks land can never
- * disagree. It records each control's rectangle in p.rect. Returns the
- * height everything needs.
+ * Add up everything below the folder. Unlike tree_count (made for
+ * copying, where an unreadable folder must stop everything), a folder
+ * that can't be read is counted and skipped: the rest still adds up.
+ * Breadth first, with the folders still to read in a list on the heap -
+ * a worker has 512 KiB of stack, and a deep tree (made elsewhere, with
+ * hostile names) must not overflow it. The list is bounded
+ * (COUNT_QUEUE_MAX): what doesn't fit is counted as unreadable.
  */
-static int32_t render(struct gfx_surface *s, int32_t width)
+static char *copy_path(const char *path)
 {
-    for (int c = 0; c < C_COUNT; c++)
-        p.rect[c] = gfx_rect_make(0, 0, 0, 0);
-    const struct gfx_font *font = fonts.normal;
-    int32_t text_dy = (LINE_H - font->line_height) / 2;
-    int32_t x_value = PAD + LABEL_W, value_w = width - x_value - PAD;
-    int32_t y = PAD;
+    size_t n = strlen(path) + 1;
+    char *copy = malloc(n);
+    if (copy != NULL)
+        memcpy(copy, path, n);
+    return copy;
+}
 
-    if (s != NULL) {
-        gfx_reset_clip(s);
-        gfx_clear(s, COLOR_CONTENT);
-        gfx_blend(s, PAD, y, &p.big_icon, gfx_surface_rect(&p.big_icon), 255);
-        gfx_draw_text_in(s, fonts.medium, gfx_rect_make(PAD + BIG_ICON + 12, y,
-                                                      width - PAD * 2 - BIG_ICON - 12, BIG_ICON),
-                         p.name, GFX_ALIGN_LEFT, COLOR_TEXT);
+static int64_t count_work(void *data, const kui_task *task)
+{
+    struct count *c = data;
+    char **queue = NULL;
+    size_t head = 0, tail = 0, capacity = 0;
+    char *first = copy_path(c->path);
+    if (first == NULL)
+        return -ENOMEM;
+    queue = malloc(16 * sizeof *queue);
+    if (queue == NULL) {
+        free(first);
+        return -ENOMEM;
     }
-    y += BIG_ICON + 10;
-
-#define SEPARATOR()                                                                      \
-    do {                                                                                 \
-        if (s != NULL)                                                                   \
-            gfx_draw_hline(s, PAD, y + 5, width - 2 * PAD, COLOR_SEPARATOR);             \
-        y += 12;                                                                         \
-    } while (0)
-#define ROW(label, value)                                                                \
-    do {                                                                                 \
-        if (s != NULL) {                                                                 \
-            gfx_draw_text(s, font, PAD, y + text_dy, (label), COLOR_GREY_TEXT);          \
-            gfx_draw_text_fit(s, font, x_value, y + text_dy, (value), value_w, COLOR_TEXT); \
-        }                                                                                \
-        y += LINE_H;                                                                     \
-    } while (0)
-
-    char text[FILE_PATH_MAX + 64], more[64];
-    SEPARATOR();
-    ROW("Type:", p.type);
-    if (p.is_volume)
-        ROW("Opens at:", p.path);
-    else if (!p.is_root)
-        ROW("Location:", p.location);
-    if (p.is_volume || p.is_root) {
-        if (p.have_fs && !p.is_root) {
-            if (p.fs.device[0] != '\0')
-                ROW("Disk:", p.fs.device);
-            if (p.serial != 0) {            /* what a rule in disks.conf names */
-                snprintf(text, sizeof text, "%04X-%04X", (unsigned)(p.serial >> 16),
-                         (unsigned)(p.serial & 0xffff));
-                ROW("Serial number:", text);
+    capacity = 16;
+    queue[tail++] = first;
+    int64_t result = 0;
+    while (head < tail) {
+        char *path = queue[head++];
+        if (kui_task_cancelled(task)) {
+            free(path);
+            result = -ECANCELED;
+            continue;                   /* (frees the rest) */
+        }
+        struct listing l;
+        if (listing_load(&l, path) < 0) {
+            __atomic_add_fetch(&c->unreadable, 1, __ATOMIC_RELAXED);
+            free(path);
+            continue;
+        }
+        for (size_t i = 0; i < l.count && !kui_task_cancelled(task); i++) {
+            const struct item *it = &l.items[i];
+            if (it->kind != KIND_FOLDER) {
+                __atomic_add_fetch(&c->files, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&c->bytes, it->size, __ATOMIC_RELAXED);
+                continue;
             }
-            snprintf(text, sizeof text, "%s%s", p.fs.type, p.fs.read_only ? ", read-only" : "");
-            ROW("File system:", text);
-            uint64_t used = p.fs.total_bytes > p.fs.free_bytes
-                                ? p.fs.total_bytes - p.fs.free_bytes : 0;
-            size_text(used, text, sizeof text);
-            ROW("Used space:", text);
-            size_text(p.fs.free_bytes, text, sizeof text);
-            ROW("Free space:", text);
-            size_text(p.fs.total_bytes, text, sizeof text);
-            ROW("Capacity:", text);
-            /* The same slim bar as the sidebar's: accent, orange
-             * then red as it fills; grey when read-only. */
-            if (s != NULL && p.fs.total_bytes > 0) {
-                draw_volume_bar(s, gfx_rect_make(x_value, y + 4, value_w, 6), &p.fs);
+            __atomic_add_fetch(&c->folders, 1, __ATOMIC_RELAXED);
+            char child[FILE_PATH_MAX];
+            if (path_join(path, item_name(&l, it), child) < 0 ||
+                tail - head >= COUNT_QUEUE_MAX) {
+                __atomic_add_fetch(&c->unreadable, 1, __ATOMIC_RELAXED);
+                continue;
             }
-            y += 20;
+            if (tail == capacity) {
+                /* Move what is left to the front before growing. */
+                memmove(queue, queue + head, (tail - head) * sizeof *queue);
+                tail -= head;
+                head = 0;
+                if (tail == capacity) {
+                    char **more = realloc(queue, capacity * 2 * sizeof *queue);
+                    if (more == NULL) {
+                        __atomic_add_fetch(&c->unreadable, 1, __ATOMIC_RELAXED);
+                        continue;
+                    }
+                    queue = more;
+                    capacity *= 2;
+                }
+            }
+            char *copy = copy_path(child);
+            if (copy == NULL) {
+                __atomic_add_fetch(&c->unreadable, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            queue[tail++] = copy;
         }
-    } else if (!p.is_folder) {
-        size_text(p.info.size, text, sizeof text);
-        ROW("Size:", text);
-    } else {
-        size_text(p.bytes, text, sizeof text);
-        if (p.counting)
-            append(text, "  (counting...)", sizeof text);
-        ROW("Size:", text);
-        char files[32], folders[32];
-        with_commas(p.files, files, sizeof files);
-        with_commas(p.folders, folders, sizeof folders);
-        snprintf(text, sizeof text, "%s file%s, %s folder%s", files, p.files == 1 ? "" : "s",
-                 folders, p.folders == 1 ? "" : "s");
-        if (p.unreadable > 0) {
-            snprintf(more, sizeof more, "; %u couldn't be read", p.unreadable);
-            append(text, more, sizeof text);
-        }
-        ROW("Contains:", text);
+        listing_free(&l);
+        free(path);
     }
+    free(queue);
+    return kui_task_cancelled(task) ? -ECANCELED : result;
+}
 
-    if (p.info.created > 0 || p.info.modified > 0) {
-        SEPARATOR();
-        if (p.info.created > 0) {
-            format_date(p.info.created, text, sizeof text);
-            ROW("Created:", text);
-        }
-        if (p.info.modified > 0) {
-            format_date(p.info.modified, text, sizeof text);
-            ROW("Modified:", text);
-        }
+/* -------------------------------------------------------------- the view -- */
+
+static kui_id prop_root(void)
+{
+    return kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("properties"));
+}
+
+kui_id properties_perm_id(int bit)
+{
+    kui_id grid = kui_child_id(kui_child_id(prop_root(), kui_key("page")), kui_key("grid"));
+    kui_id row = kui_child_id(grid, kui_key_n("row", (uint64_t)(bit / 3)));
+    kui_id cell = kui_child_id(row, kui_key_n("cell", (uint64_t)(bit % 3)));
+    return kui_child_id(cell, kui_key_n("perm", (uint64_t)(bit % 3)));
+}
+
+kui_id properties_button_id(const char *key)
+{
+    return kui_child_id(kui_child_id(prop_root(), kui_key("footer")), kui_key(key));
+}
+
+static void label_row(kui_ui *ui, uint64_t key, const char *label, const char *value)
+{
+    kui_row(ui, .key = key, .width = KUI_GROW, .height = KUI_FIXED(LINE_H),
+            .align_y = KUI_CENTER, .name = label) {
+        kui_text(ui, label, KUI_KEY("label"), .width = KUI_FIXED(LABEL_W),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+        kui_text(ui, value, KUI_KEY("value"), .width = KUI_GROW, .flags = KUI_CLIP);
     }
+}
 
-    /* ---- permissions ---- */
-    SEPARATOR();
-    if (s != NULL)
-        gfx_draw_text(s, fonts.bold, PAD, y + text_dy, "Permissions", COLOR_TEXT);
-    y += LINE_H + 2;
+static void line(kui_ui *ui, uint64_t key)
+{
+    kui_column(ui, .key = key, .width = KUI_GROW, .height = KUI_FIXED(12),
+               .pad = { .top = 5, .bottom = 6 })
+        kui_separator(ui);
+}
+
+static uint32_t perm_flags(void)
+{
+    return (p.can_edit ? 0 : KUI_DISABLED) | KUI_PERSON_ONLY;
+}
+
+static void permissions(kui_ui *ui)
+{
+    char text[FILE_PATH_MAX + 64];
+    kui_text(ui, "Permissions", KUI_KEY("perm-title"), .font = KUI_FONT(KUI_F_STRONG),
+             .height = KUI_FIXED(LINE_H + 2), .width = KUI_GROW);
     if (p.fat) {
-        ROW("Owner:", "the disk's owner (FAT32 keeps none per file)");
+        label_row(ui, kui_key("owner"), "Owner:", "the disk's owner (FAT32 keeps none per file)");
+        kui_checkbox(ui, "Read-only (nobody can change it)", KUI_KEY("read-only"),
+                     .checked = (p.mode & FILE_MODE_ALL_W) == 0, .msg = PM_READ_ONLY,
+                     .flags = perm_flags(), .height = KUI_FIXED(LINE_H + 2));
     } else {
         snprintf(text, sizeof text, "%s        Group: %s", p.owner, p.group);
-        ROW("Owner:", text);
-    }
-
-    if (p.fat) {
-        p.rect[C_READ_ONLY] = gfx_rect_make(PAD, y, width - 2 * PAD, LINE_H);
-        y += LINE_H + 2;
-    } else {
+        label_row(ui, kui_key("owner"), "Owner:", text);
         static const char *const file_columns[3] = { "Read", "Write", "Run" };
         static const char *const folder_columns[3] = { "List", "Change", "Enter" };
         static const char *const rows[3] = { "Owner", "Group", "Everyone else" };
         const char *const *columns = p.is_folder ? folder_columns : file_columns;
-        if (s != NULL)
-            for (int c = 0; c < 3; c++)
-                gfx_draw_text_in(s, font, gfx_rect_make(x_value + c * COL_W, y, COL_W, LINE_H),
-                                 columns[c], GFX_ALIGN_CENTER, COLOR_GREY_TEXT);
-        y += LINE_H;
-        for (int r = 0; r < 3; r++) {
-            if (s != NULL)
-                gfx_draw_text(s, font, PAD + 8, y + text_dy, rows[r], COLOR_TEXT);
-            for (int c = 0; c < 3; c++)
-                p.rect[r * 3 + c] = gfx_rect_make(x_value + c * COL_W, y, COL_W, LINE_H);
-            y += LINE_H + 1;
+        kui_column(ui, KUI_KEY("grid"), .width = KUI_GROW, .gap = 1, .name = "Permissions") {
+            kui_row(ui, KUI_KEY("heads"), .width = KUI_GROW, .height = KUI_FIXED(LINE_H)) {
+                kui_box(ui, .width = KUI_FIXED(LABEL_W));
+                for (int c = 0; c < 3; c++)
+                    kui_text(ui, columns[c], KUI_KEY_N("head", (uint64_t)c),
+                             .width = KUI_FIXED(COL_W), .text_align = KUI_CENTER,
+                             .color = KUI_TOKEN(KUI_C_TEXT_2));
+            }
+            for (int r = 0; r < 3; r++)
+                kui_row(ui, KUI_KEY_N("row", (uint64_t)r), .width = KUI_GROW,
+                        .height = KUI_FIXED(LINE_H), .align_y = KUI_CENTER, .name = rows[r]) {
+                    kui_text(ui, rows[r], KUI_KEY("label"), .width = KUI_FIXED(LABEL_W),
+                             .pad = { .left = 8 });
+                    for (int c = 0; c < 3; c++) {
+                        int bit = r * 3 + c;
+                        static char names[9][48];
+                        snprintf(names[bit], sizeof names[bit], "%s: %s", rows[r], columns[c]);
+                        kui_row(ui, KUI_KEY_N("cell", (uint64_t)c), .width = KUI_FIXED(COL_W),
+                                .align_x = KUI_CENTER, .align_y = KUI_CENTER) {
+                            kui_checkbox(ui, "", KUI_KEY_N("perm", (uint64_t)c),
+                                         .checked = (p.mode & (0400u >> bit)) != 0,
+                                         .msg = PM_PERM_0 + (uint32_t)bit, .name = names[bit],
+                                         .flags = perm_flags());
+                        }
+                    }
+                }
         }
-        if (p.is_folder) {
-            p.rect[C_STICKY] = gfx_rect_make(PAD, y + 2, width - 2 * PAD, LINE_H);
-            y += LINE_H + 4;
-        }
+        if (p.is_folder)
+            kui_checkbox(ui, "Only owners may delete or rename what's inside (sticky)",
+                         KUI_KEY("sticky"), .checked = (p.mode & FILE_MODE_STICKY) != 0,
+                         .msg = PM_STICKY, .flags = perm_flags(),
+                         .height = KUI_FIXED(LINE_H + 4));
         char letters[10];
         mode_text(p.mode, letters);
         snprintf(text, sizeof text, "As text: %s      As a number: %o%s", letters,
                  p.mode & 0777u, (p.mode & FILE_MODE_STICKY) ? " (+ sticky)" : "");
-        if (s != NULL)
-            gfx_draw_text(s, fonts.small, PAD, y + 3, text, COLOR_GREY_TEXT);
-        y += fonts.small->line_height + 8;
+        kui_text(ui, text, KUI_KEY("mode"), .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_2), .width = KUI_GROW,
+                 .pad = { .top = 3, .bottom = 6 });
     }
-
-    /* Why (not) - and what the last Apply did. */
-    struct gfx_rect note = gfx_rect_make(PAD, y, width - 2 * PAD, 0);
-    note.h = gfx_text_wrapped_height(fonts.small, p.note, note.w);
-    if (s != NULL)
-        gfx_draw_text_wrapped(s, fonts.small, note, p.note, GFX_ALIGN_LEFT, COLOR_GREY_TEXT);
-    y += note.h + 6;
-    if (s != NULL && p.message[0] != '\0')
-        gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(PAD, y, width - 2 * PAD, MESSAGE_H),
-                              p.message, GFX_ALIGN_LEFT,
-                              p.message_error ? COLOR_ERROR : COLOR_GOOD);
-    y += MESSAGE_H;
-
-    /* ---- the buttons, in a grey footer ---- */
-    int32_t footer_y = y;
-    if (s != NULL) {
-        int32_t bottom = s->height > footer_y + FOOTER_H ? s->height : footer_y + FOOTER_H;
-        gfx_fill_rect(s, gfx_rect_make(0, footer_y, width, bottom - footer_y), COLOR_SIDEBAR);
-        gfx_draw_hline(s, 0, footer_y, width, COLOR_LINE);
-    }
-    int32_t bx = width - PAD - 3 * BUTTON_W - 2 * 8;
-    p.rect[C_OK] = gfx_rect_make(bx, footer_y + 12, BUTTON_W, BUTTON_H);
-    p.rect[C_CANCEL] = gfx_rect_make(bx + BUTTON_W + 8, footer_y + 12, BUTTON_W, BUTTON_H);
-    p.rect[C_APPLY] = gfx_rect_make(bx + 2 * (BUTTON_W + 8), footer_y + 12, BUTTON_W, BUTTON_H);
-    y += FOOTER_H;
-#undef ROW
-#undef SEPARATOR
-    return y;
+    kui_text(ui, p.note, KUI_KEY("note"), .font = KUI_FONT(KUI_F_CAPTION),
+             .color = KUI_TOKEN(KUI_C_TEXT_2), .width = KUI_GROW, .flags = KUI_WRAP,
+             .name = "Who may change these");
+    kui_text(ui, p.message, KUI_KEY("message"), .font = KUI_FONT(KUI_F_CAPTION),
+             .color = KUI_TOKEN(p.message_error ? KUI_C_DANGER : KUI_C_GOOD), .width = KUI_GROW,
+             .height = KUI_FIXED(MESSAGE_H), .flags = KUI_WRAP | KUI_CLIP,
+             .pad = { .top = 6 }, .name = "What Apply did");
 }
 
-/* Draw the controls over what render() drew. */
-static void draw_controls(struct gfx_surface *s)
+static void sizes(kui_ui *ui)
 {
-    for (int c = 0; c < C_COUNT; c++) {
-        if (!shown(c))
-            continue;
-        struct gfx_rect r = p.rect[c];
-        bool focus = p.focused && p.focus == c;
-        if (c == C_OK || c == C_CANCEL || c == C_APPLY) {
-            static const char *const labels[] = { "OK", "Cancel", "Apply" };
-            draw_button(s, r, labels[c - C_OK], p.hover == c && enabled(c),
-                        p.pressed == c && p.hover == c, focus || (c == C_OK && p.focus < C_OK),
-                        enabled(c));
-            continue;
+    char text[FILE_PATH_MAX + 64], more[64];
+    if (p.is_volume || p.is_root) {
+        if (!p.have_fs || p.is_root)
+            return;
+        if (p.fs.device[0] != '\0')
+            label_row(ui, kui_key("disk"), "Disk:", p.fs.device);
+        if (p.serial != 0) {                /* what a rule in disks.conf names */
+            snprintf(text, sizeof text, "%04X-%04X", (unsigned)(p.serial >> 16),
+                     (unsigned)(p.serial & 0xffff));
+            label_row(ui, kui_key("serial"), "Serial number:", text);
         }
-        struct gfx_rect box;
-        bool checked;
-        const char *label = NULL;
-        if (is_perm(c)) {
-            box = gfx_rect_make(r.x + (r.w - CHECK) / 2, r.y + (r.h - CHECK) / 2, CHECK, CHECK);
-            checked = (p.mode & (0400u >> c)) != 0;
-        } else {
-            box = gfx_rect_make(r.x, r.y + (r.h - CHECK) / 2, CHECK, CHECK);
-            if (c == C_STICKY) {
-                checked = (p.mode & FILE_MODE_STICKY) != 0;
-                label = "Only owners may delete or rename what's inside (sticky)";
-            } else {
-                checked = (p.mode & FILE_MODE_ALL_W) == 0;
-                label = "Read-only (nobody can change it)";
-            }
-            gfx_draw_text_fit(s, fonts.normal, box.x + CHECK + 8,
-                              r.y + (r.h - fonts.normal->line_height) / 2, label,
-                              r.w - CHECK - 8, enabled(c) ? COLOR_TEXT : COLOR_DISABLED);
+        snprintf(text, sizeof text, "%s%s", p.fs.type, p.fs.read_only ? ", read-only" : "");
+        label_row(ui, kui_key("fs"), "File system:", text);
+        uint64_t used = p.fs.total_bytes > p.fs.free_bytes ? p.fs.total_bytes - p.fs.free_bytes
+                                                           : 0;
+        size_text(used, text, sizeof text);
+        label_row(ui, kui_key("used"), "Used space:", text);
+        size_text(p.fs.free_bytes, text, sizeof text);
+        label_row(ui, kui_key("free"), "Free space:", text);
+        size_text(p.fs.total_bytes, text, sizeof text);
+        label_row(ui, kui_key("capacity"), "Capacity:", text);
+        /* The same slim bar as the sidebar's: orange then red as it fills. */
+        kui_row(ui, KUI_KEY("bar"), .width = KUI_GROW, .height = KUI_FIXED(20),
+                .align_y = KUI_CENTER) {
+            kui_box(ui, .width = KUI_FIXED(LABEL_W));
+            if (p.fs.total_bytes > 0)
+                kui_progress(ui, KUI_KEY("used"), .width = KUI_GROW, .height = KUI_FIXED(6),
+                             .min = 0, .max = 1000, .warn_at = 900, .danger_at = 970,
+                             .value = (int32_t)usage_permille(p.fs.total_bytes,
+                                                              p.fs.free_bytes),
+                             .name = "Used space");
         }
-        draw_check_box(s, box, checked, enabled(c), enabled(c) && p.hover == c);
-        if (focus) {
-            struct gfx_rect ring = label != NULL
-                ? gfx_rect_make(box.x - 2, r.y + 1,
-                                CHECK + 12 + gfx_text_width(fonts.normal, label), r.h - 2)
-                : gfx_rect_inset(box, 3);
-            gfx_draw_round_rect(s, ring, 4, 1, COLOR_ACCENT);
-        }
-    }
-}
-
-static void redraw(void)
-{
-    if (p.window == NULL)
         return;
-    struct gfx_surface *s = wm_window_surface(p.window);
-    render(s, s->width);
-    draw_controls(s);
-    wm_window_present(p.window, NULL, 0);
-    p.dirty = false;
+    }
+    if (!p.is_folder) {
+        size_text(p.info.size, text, sizeof text);
+        label_row(ui, kui_key("size"), "Size:", text);
+        return;
+    }
+    uint64_t bytes = __atomic_load_n(&p.count.bytes, __ATOMIC_RELAXED);
+    uint32_t files = __atomic_load_n(&p.count.files, __ATOMIC_RELAXED);
+    uint32_t folders = __atomic_load_n(&p.count.folders, __ATOMIC_RELAXED);
+    uint32_t unreadable = __atomic_load_n(&p.count.unreadable, __ATOMIC_RELAXED);
+    size_text(bytes, text, sizeof text);
+    if (p.counting)
+        append(text, "  (counting...)", sizeof text);
+    label_row(ui, kui_key("size"), "Size:", text);
+    char f[32], d[32];
+    with_commas(files, f, sizeof f);
+    with_commas(folders, d, sizeof d);
+    snprintf(text, sizeof text, "%s file%s, %s folder%s", f, files == 1 ? "" : "s", d,
+             folders == 1 ? "" : "s");
+    if (unreadable > 0) {
+        snprintf(more, sizeof more, "; %u couldn't be read", unreadable);
+        append(text, more, sizeof text);
+    }
+    label_row(ui, kui_key("contains"), "Contains:", text);
 }
 
-/* ------------------------------------------------------------- actions -- */
+static void prop_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    icons_init(kui_scale(ui));
+    char text[FILE_PATH_MAX + 64];
+    kui_column(ui, KUI_KEY("properties"), .width = KUI_GROW, .height = KUI_GROW,
+               .background = KUI_TOKEN(KUI_C_WINDOW), .name = p.name) {
+        kui_column(ui, KUI_KEY("page"), .width = KUI_GROW, .height = KUI_GROW,
+                   .pad = { .left = PAD, .right = PAD, .top = PAD }) {
+            kui_row(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(BIG_ICON),
+                    .gap = 12, .align_y = KUI_CENTER) {
+                kui_image(ui, KUI_KEY("icon"), .image = icon_big(p.icon_id),
+                          .width = KUI_FIXED(BIG_ICON), .height = KUI_FIXED(BIG_ICON));
+                kui_text(ui, p.name, KUI_KEY("name"), .font = KUI_FONT(KUI_F_SUBTITLE),
+                         .width = KUI_GROW, .flags = KUI_CLIP);
+            }
+            kui_box(ui, .height = KUI_FIXED(10));
+            line(ui, kui_key("line-1"));
+            label_row(ui, kui_key("type"), "Type:", p.type);
+            if (p.is_volume)
+                label_row(ui, kui_key("opens"), "Opens at:", p.path);
+            else if (!p.is_root)
+                label_row(ui, kui_key("location"), "Location:", p.location);
+            sizes(ui);
+            if (p.info.created > 0 || p.info.modified > 0) {
+                line(ui, kui_key("line-2"));
+                if (p.info.created > 0) {
+                    format_date(p.info.created, text, sizeof text);
+                    label_row(ui, kui_key("created"), "Created:", text);
+                }
+                if (p.info.modified > 0) {
+                    format_date(p.info.modified, text, sizeof text);
+                    label_row(ui, kui_key("modified"), "Modified:", text);
+                }
+            }
+            line(ui, kui_key("line-3"));
+            permissions(ui);
+        }
+        /* The buttons, in a footer of the sidebar's colour. */
+        kui_box(ui, .width = KUI_GROW, .height = KUI_FIXED(1),
+                .background = KUI_TOKEN(KUI_C_TOOLBAR_LINE));
+        bool changed = p.can_edit && p.mode != p.saved_mode;
+        kui_row(ui, KUI_KEY("footer"), .width = KUI_GROW, .height = KUI_FIXED(FOOTER_H - 1),
+                .gap = 8, .align_x = KUI_END, .align_y = KUI_CENTER,
+                .background = KUI_TOKEN(KUI_C_SIDEBAR), .pad = { .right = PAD }) {
+            kui_button(ui, "OK", KUI_KEY("ok"), .variant = KUI_BUTTON_PRIMARY, .msg = PM_OK,
+                       .width = KUI_FIXED(BUTTON_W), .height = KUI_FIXED(BUTTON_H),
+                       .flags = changed ? KUI_PERSON_ONLY : 0);
+            kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = PM_CANCEL,
+                       .width = KUI_FIXED(BUTTON_W), .height = KUI_FIXED(BUTTON_H));
+            kui_button(ui, "Apply", KUI_KEY("apply"), .msg = PM_APPLY,
+                       .width = KUI_FIXED(BUTTON_W), .height = KUI_FIXED(BUTTON_H),
+                       .flags = (changed ? 0 : KUI_DISABLED) | KUI_PERSON_ONLY);
+        }
+    }
+}
+
+/* The window's height for what it shows (the rows above, counted as the
+ * view lays them out). */
+static int32_t prop_height(void)
+{
+    int32_t h = PAD + BIG_ICON + 10 + 12 + LINE_H;     /* title, line, Type */
+    if (!p.is_root)
+        h += LINE_H;                                    /* Location / Opens at */
+    if (p.is_volume && p.have_fs)
+        h += LINE_H * (4 + (p.fs.device[0] != '\0') + (p.serial != 0)) + 20;
+    else if (!p.is_volume && !p.is_root)
+        h += LINE_H * (p.is_folder ? 2 : 1);
+    if (p.info.created > 0 || p.info.modified > 0)
+        h += 12 + LINE_H * ((p.info.created > 0) + (p.info.modified > 0));
+    h += 12 + LINE_H + 2 + LINE_H;                      /* line, title, owner */
+    if (p.fat)
+        h += LINE_H + 2;
+    else
+        h += LINE_H + 3 * (LINE_H + 1) + (p.is_folder ? LINE_H + 4 : 0) + 16 + 9;
+    int32_t chars = (int32_t)strlen(p.note);
+    h += 16 * (1 + chars / 64) + MESSAGE_H + 6;         /* the note (wrapped), the message */
+    return h + FOOTER_H;
+}
+
+/* -------------------------------------------------------------- update -- */
 
 /* Write the edited mode. True if it is now on the disk (or nothing to do). */
 static bool apply(void)
 {
     if (!p.can_edit || p.mode == p.saved_mode)
         return true;
+    if (p.agent) {                      /* (kui refuses it first: KUI_PERSON_ONLY) */
+        strlcpy(p.message, "Refused: changing permissions is the person's to do.",
+                sizeof p.message);
+        p.message_error = true;
+        return false;
+    }
     uint32_t wanted = p.mode;
     int err = file_chmod(p.path, wanted);
     if (err < 0) {
         snprintf(p.message, sizeof p.message, "The permissions couldn't be changed: %s.",
                  refusal(err));
         p.message_error = true;
-        p.dirty = true;
         return false;
     }
     /* Read back what the file system really kept. */
@@ -581,202 +654,133 @@ static bool apply(void)
                  "now %s.", letters);
         p.message_error = true;
     }
-    p.dirty = true;
     return true;
 }
 
-static void activate(int c)
+static void edit(uint32_t bits_xor)
 {
-    if (!enabled(c))
+    if (!p.can_edit || p.agent)
         return;
     p.message[0] = '\0';
-    if (is_perm(c)) {
-        p.mode ^= 0400u >> c;
-    } else if (c == C_STICKY) {
-        p.mode ^= FILE_MODE_STICKY;
-    } else if (c == C_READ_ONLY) {
-        /* FAT keeps one bit: any w means writable. */
-        if (p.mode & FILE_MODE_ALL_W)
-            p.mode &= ~FILE_MODE_ALL_W;
-        else
-            p.mode |= FILE_MODE_OWNER_W;
-    } else if (c == C_OK) {
-        if (apply())
-            p.quit = true;
-    } else if (c == C_CANCEL) {
-        p.quit = true;
-    } else if (c == C_APPLY) {
-        apply();
-    }
-    p.dirty = true;
+    p.mode ^= bits_xor;
 }
 
-/* The next control Tab goes to, in `direction` (+1 / -1). */
-static void move_focus(int direction)
+/* Arrows move around the rwx grid (as before kui: Tab goes through all). */
+static void grid_key(uint32_t key)
 {
-    int c = p.focus;
-    for (int tries = 0; tries < C_COUNT; tries++) {
-        c = (c + direction + C_COUNT) % C_COUNT;
-        if (enabled(c)) {
-            p.focus = c;
-            p.dirty = true;
-            return;
-        }
-    }
-}
-
-static void on_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return;
-    bool ctrl = (e->modifiers & MOD_CTRL) != 0, alt = (e->modifiers & MOD_LEFT_ALT) != 0;
-    if ((alt && e->key == KEY_F4) || (ctrl && e->key == KEY_W)) {
-        p.quit = true;
-        return;
-    }
-    switch (e->key) {
-    case KEY_TAB:
-        move_focus((e->modifiers & MOD_SHIFT) ? -1 : 1);
-        return;
-    case KEY_ESCAPE:
-        p.quit = true;
-        return;
-    case KEY_ENTER:
-    case KEY_KP_ENTER:
-        activate(p.focus == C_CANCEL || p.focus == C_APPLY ? p.focus : C_OK);
-        return;
-    case KEY_SPACE:
-        activate(p.focus);
-        return;
-    case KEY_LEFT: case KEY_RIGHT: case KEY_UP: case KEY_DOWN:
-        /* Arrows move around the rwx grid. */
-        if (is_perm(p.focus)) {
-            int r = p.focus / 3, c = p.focus % 3;
-            if (e->key == KEY_LEFT) c = (c + 2) % 3;
-            if (e->key == KEY_RIGHT) c = (c + 1) % 3;
-            if (e->key == KEY_UP) r = (r + 2) % 3;
-            if (e->key == KEY_DOWN) r = (r + 1) % 3;
-            p.focus = r * 3 + c;
-            p.dirty = true;
-        }
-        return;
-    default:
-        return;
-    }
-}
-
-static int control_at(int32_t x, int32_t y)
-{
-    for (int c = 0; c < C_COUNT; c++)
-        if (shown(c) && gfx_rect_contains(p.rect[c], x, y))
-            return c;
-    return -1;
-}
-
-static void on_pointer(const struct input_event *e)
-{
-    int hit = control_at(e->x, e->y);
-    if (hit >= 0 && !enabled(hit))
-        hit = -1;
-    if (hit != p.hover) {
-        p.hover = hit;
-        p.dirty = true;
-    }
-    bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
-    bool up = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
-    if (down) {
-        p.pressed = hit;
-        if (hit >= 0)
-            p.focus = hit;
-        p.dirty = true;
-    } else if (up) {
-        int was = p.pressed;
-        p.pressed = -1;
-        p.dirty = true;
-        if (was >= 0 && was == hit)
-            activate(hit);
-    }
-}
-
-/* Handle what is queued (waiting up to `timeout` for the first), then
- * repaint if anything changed. */
-static void pump(uint64_t timeout)
-{
-    struct wm_event e;
-    int r = wm_wait_event(&e, timeout);
-    while (r == 1 && !p.quit) {
-        switch (e.type) {
-        case WM_EVENT_KEY:     on_key(&e.input); break;
-        case WM_EVENT_POINTER: on_pointer(&e.input); break;
-        case WM_EVENT_CLOSE:   p.quit = true; break;
-        case WM_EVENT_GONE:    p.quit = p.gone = true; break;
-        case WM_EVENT_TRAY:    break;          /* no tray icons */
-        case WM_EVENT_FRAME:   break;          /* never asks for frames */
-        case WM_EVENT_WINDOW_LIST: break;      /* nor watches the windows */
-        case WM_EVENT_ATTENTION: break;        /* only for the secure screen */
-        case WM_EVENT_TRAY_MENU: break;        /* no tray menus */
-        case WM_EVENT_SUMMON:  break;          /* only Search is summoned */
-        case WM_EVENT_DRAG_ENTER:            /* takes no drops: not answering */
-        case WM_EVENT_DRAG_OVER:             /* refuses them (protocol.h)     */
-        case WM_EVENT_DRAG_LEAVE:
-        case WM_EVENT_DROP:
-        case WM_EVENT_DRAG_DONE: break;     /* and starts no drags */
-        case WM_EVENT_CHOSEN:        /* we ask for no files (wm_choose) */
-        case WM_EVENT_SAVED:
-        case WM_EVENT_SETTINGS: break;      /* not on kui yet (K483) */
-        case WM_EVENT_FOCUS:   p.focused = e.on; p.dirty = true; break;
-        case WM_EVENT_RESIZE:
-        case WM_EVENT_VISIBLE: p.dirty = true; break;
-        }
-        r = wm_wait_event(&e, 0);
-    }
-    if (r < 0)
-        p.quit = p.gone = true;
-    if (p.dirty && !p.quit)
-        redraw();
-}
-
-/* ------------------------------------------------------------ counting -- */
-
-/* Let the window answer now and then while counting. False: stop. */
-static bool breathe(void)
-{
-    uint64_t now = uptime_ms();
-    if (now - p.last_breath >= PROGRESS_INTERVAL_MS) {
-        p.last_breath = now;
-        p.dirty = true;                 /* the numbers grew */
-        pump(0);
-    }
-    return !p.quit;
-}
-
-/* Add up everything below folder `path`. Unlike tree_count (made for
- * copying, where an unreadable folder must stop everything), a folder
- * that can't be read is counted and skipped: the rest still adds up. */
-static void count_folder(const char *path, int depth)
-{
-    if (!breathe())
-        return;
-    struct listing l;
-    if (depth > 64 || listing_load(&l, path) < 0) {
-        p.unreadable++;
-        return;
-    }
-    for (size_t i = 0; i < l.count && !p.quit; i++) {
-        const struct item *it = &l.items[i];
-        if (it->kind != KIND_FOLDER) {
-            p.files++;
-            p.bytes += it->size;
+    kui_ui *ui = kui_app_ui(p.kapp);
+    kui_id f = kui_focused(ui);
+    for (int bit = 0; bit < 9; bit++) {
+        if (properties_perm_id(bit) != f)
             continue;
-        }
-        p.folders++;
-        char child[FILE_PATH_MAX];
-        if (path_join(path, item_name(&l, it), child) < 0)
-            p.unreadable++;
-        else
-            count_folder(child, depth + 1);
+        int r = bit / 3, c = bit % 3;
+        if (key == KUI_KEY_LEFT) c = (c + 2) % 3;
+        else if (key == KUI_KEY_RIGHT) c = (c + 1) % 3;
+        else if (key == KUI_KEY_UP) r = (r + 2) % 3;
+        else if (key == KUI_KEY_DOWN) r = (r + 1) % 3;
+        else return;
+        kui_focus_soon(ui, properties_perm_id(r * 3 + c));
+        return;
     }
-    listing_free(&l);
+}
+
+static void prop_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
+{
+    (void)state;
+    (void)user;
+    p.agent = m->source == KUI_SOURCE_AGENT;
+    if (m->msg >= PM_PERM_0 && m->msg < PM_PERM_0 + 9) {
+        edit(0400u >> (m->msg - PM_PERM_0));
+        p.agent = false;
+        return;
+    }
+    switch (m->msg) {
+    case PM_KEYS:
+        if (m->what != KUI_WHAT_KEY)
+            break;
+        if (m->value == KUI_KEY_ESCAPE ||
+            ((m->last & KUI_MOD_CTRL) && m->value == 'w') ||
+            ((m->last & KUI_MOD_ALT) && m->value == KUI_KEY_F4))
+            kui_quit(a, 0);
+        else if (m->value == KUI_KEY_ENTER && (m->last & (KUI_MOD_CTRL | KUI_MOD_ALT)) == 0) {
+            if (apply())
+                kui_quit(a, 0);
+        } else {
+            grid_key((uint32_t)m->value);
+        }
+        break;
+    case PM_CLOSE:
+    case PM_CANCEL:
+        kui_quit(a, 0);
+        break;
+    case PM_OK:
+        if (apply())
+            kui_quit(a, 0);
+        break;
+    case PM_APPLY:
+        apply();
+        break;
+    case PM_STICKY:
+        edit(FILE_MODE_STICKY);
+        break;
+    case PM_READ_ONLY:
+        /* FAT keeps one bit: any w means writable. */
+        if (p.can_edit && !p.agent) {
+            p.message[0] = '\0';
+            if (p.mode & FILE_MODE_ALL_W)
+                p.mode &= ~FILE_MODE_ALL_W;
+            else
+                p.mode |= FILE_MODE_OWNER_W;
+        }
+        break;
+    case PM_COUNTED:
+        p.counting = false;
+        p.counted = m->value != -ECANCELED;
+        p.count_task = 0;
+        if (p.count_timer > 0)
+            kui_timer_stop(a, p.count_timer);
+        p.count_timer = 0;
+        if (m->value < 0 && m->value != -ECANCELED)
+            files_log("properties: counting %s stopped: %s", p.path, error_name((int)m->value));
+        break;
+    case PM_TICK:
+        break;                          /* the view shows the numbers so far */
+    default:
+        break;
+    }
+    p.agent = false;
+}
+
+static int prop_setup(kui_app *a, void *user)
+{
+    (void)user;
+    p.kapp = a;
+    if (!p.counting)
+        return 0;
+    strlcpy(p.count.path, p.path, sizeof p.count.path);
+    int id = kui_task_start(a, PM_COUNTED, count_work, &p.count);
+    if (id < 0) {
+        files_log("properties: can't count %s as a task: %s", p.path, error_name(id));
+        p.counting = false;
+        __atomic_store_n(&p.count.unreadable, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    p.count_task = id;
+    int t = kui_timer_start(a, PM_TICK, TICK_MS, true);
+    p.count_timer = t > 0 ? t : 0;
+    return 0;
+}
+
+static struct kui_app_def prop_def(const char *title, int32_t height)
+{
+    static const char *const taskbar_icons[ICON_COUNT] = { "folder", "file", "image", "app",
+                                                           "disk" };
+    return (struct kui_app_def){
+        .size = sizeof(struct kui_app_def), .title = title,
+        .icon = taskbar_icons[p.icon_id < ICON_COUNT ? p.icon_id : ICON_FILE],
+        .width = PROP_W, .height = height, .view = prop_view, .update = prop_update,
+        .setup = prop_setup, .close_msg = PM_CLOSE, .keys_msg = PM_KEYS,
+    };
 }
 
 /* --------------------------------------------------------------- scene -- */
@@ -787,10 +791,6 @@ int properties_scene(struct gfx_surface *out)
 {
     memset(&p, 0, sizeof p);
     memset(out, 0, sizeof *out);
-    p.hover = p.pressed = -1;
-    p.focus = C_OK;
-    p.focused = true;
-    ui_init();
     strlcpy(p.path, "/home/alice/notes.txt", sizeof p.path);
     strlcpy(p.name, "notes.txt", sizeof p.name);
     strlcpy(p.location, "/home/alice", sizeof p.location);
@@ -810,15 +810,72 @@ int properties_scene(struct gfx_surface *out)
     strlcpy(p.group, "users", sizeof p.group);
     p.can_edit = true;
     strlcpy(p.note, "You own this, so you may change these.", sizeof p.note);
-    load_big_icon();
-    int32_t height = render(NULL, PROP_W);
+    int32_t height = prop_height();
+    struct kui_app_def def = prop_def("notes.txt Properties", height);
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    if (r < 0)
+        return r;
     if (gfx_surface_alloc(out, PROP_W, height) < 0) {
+        kui_app_destroy(a);
         memset(out, 0, sizeof *out);
         return -ENOMEM;
     }
-    render(out, out->width);
-    draw_controls(out);
+    r = kui_app_frame(a, PROP_W, height);
+    if (r >= 0)
+        r = kui_app_frame(a, PROP_W, height);
+    if (r >= 0)
+        kui_paint(kui_app_ui(a), out, true);
+    kui_app_destroy(a);
+    p.kapp = NULL;
+    if (r < 0) {
+        gfx_surface_free(out);
+        memset(out, 0, sizeof *out);
+        return r;
+    }
     return 0;
+}
+
+/* The window's self-test (selftest.c): a real file's page, headless,
+ * pressed by the person and by an agent. Returns the app (destroy it). */
+int properties_open_headless(const char *path, kui_app **out)
+{
+    memset(&p, 0, sizeof p);
+    *out = NULL;
+    int err = load(path);
+    if (err < 0)
+        return err;
+    struct kui_app_def def = prop_def("Properties", prop_height());
+    err = kui_app_create(&def, out);
+    if (err < 0)
+        return err;
+    err = kui_app_frame(*out, PROP_W, prop_height());
+    if (err < 0) {
+        kui_app_destroy(*out);
+        *out = NULL;
+    }
+    return err;
+}
+
+uint32_t properties_mode(void)
+{
+    return p.mode;
+}
+
+const char *properties_message(void)
+{
+    return p.message;
+}
+
+bool properties_counting(void)
+{
+    return p.counting;
+}
+
+void properties_counts(uint32_t *files, uint32_t *folders)
+{
+    *files = __atomic_load_n(&p.count.files, __ATOMIC_RELAXED);
+    *folders = __atomic_load_n(&p.count.folders, __ATOMIC_RELAXED);
 }
 
 /* ---------------------------------------------------------------- main -- */
@@ -826,10 +883,6 @@ int properties_scene(struct gfx_surface *out)
 int properties_main(const char *path)
 {
     memset(&p, 0, sizeof p);
-    p.hover = p.pressed = -1;
-    p.focus = C_OK;
-    p.focused = true;
-    ui_init();
     int err = load(path);
     if (err < 0) {
         printf("files: %s: %s\n", path, error_name(err));
@@ -837,24 +890,12 @@ int properties_main(const char *path)
     }
     char title[WM_TITLE_MAX];
     snprintf(title, sizeof title, "%s Properties", p.name);
-    int32_t height = render(NULL, PROP_W);
-    static const char *const taskbar_icons[ICON_COUNT] = { "folder", "file", "image", "app",
-                                                           "disk" };
-    p.window = wm_window_open(title, PROP_W, height, 0, taskbar_icons[p.icon_id], &err);
-    if (p.window == NULL) {
-        printf("files: can't open a window: %s\n", error_name(err));
+    struct kui_app_def def = prop_def(title, prop_height());
+    int code = kui_run_app(&def);
+    p.kapp = NULL;
+    if (code < 0) {
+        printf("files: can't open a window: %s\n", error_name(code));
         return 1;
     }
-    redraw();
-    if (p.counting) {
-        count_folder(p.path, 0);
-        p.counting = false;
-        p.counted = true;
-        p.dirty = true;
-    }
-    while (!p.quit)
-        pump(p.dirty ? 0 : TIMEOUT_FOREVER);
-    if (p.window != NULL)
-        wm_window_close(p.window);
     return 0;
 }
