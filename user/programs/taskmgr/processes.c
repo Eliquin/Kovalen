@@ -178,6 +178,21 @@ static void cell_text(const struct proc_row *row, enum column c, const struct cl
     case COLUMN_CPU:      format_permille(row->cpu_permille, out, size); break;
     case COLUMN_CPU_TIME: format_cpu_time(row->cpu_time_ms, out, size); break;
     case COLUMN_MEMORY:   format_bytes(row->memory_bytes, out, size); break;
+    /* Another account's traffic is not ours to see (the kernel's rule,
+     * K14): a dash, as for any value not known; an ended program none. */
+    case COLUMN_DISK:
+        if (row->io_rated)
+            format_bytes_rate(row->disk_rate, out, size);
+        else if (!row->finished)
+            strlcpy(out, row->io_known ? "" : "-", size);
+        break;
+    case COLUMN_NETWORK:
+        if (row->io_rated)
+            format_bits_rate(row->net_rate > UINT64_MAX / 8 ? UINT64_MAX : row->net_rate * 8,
+                             out, size);
+        else if (!row->finished)
+            strlcpy(out, row->io_known ? "" : "-", size);
+        break;
     case COLUMN_THREADS:  snprintf(out, size, "%u", row->threads); break;
     case COLUMN_PRIORITY:
         strlcpy(out, row->finished ? "" : priority_name(PROCESS_ENTRY_PRIORITY(row->flags)),
@@ -252,6 +267,22 @@ static void heat_cell(kui_ui *ui, int c, const char *text, uint32_t permille,
                  .text_align = column_align(c), .background = KUI_ARGB(heat), .radius = 5,
                  .color = KUI_TOKEN(color));
     }
+}
+
+/* How busy a program's traffic looks: `hot` bytes per second or more is
+ * as hot as a program using the whole CPU. (Windows tints by the share
+ * of the device's speed, which the kernel doesn't know; a fixed scale is
+ * honest about what it is.) */
+#define DISK_HOT    (16ull << 20)       /* 16 MiB/s */
+#define NETWORK_HOT (1ull << 20)        /* 1 MiB/s, 8 Mbps */
+static uint32_t traffic_heat(uint64_t rate, uint64_t hot)
+{
+    if (rate == 0)
+        return 0;
+    if (rate >= hot)
+        return PERMILLE_MAX;
+    uint32_t permille = (uint32_t)(rate * PERMILLE_MAX / hot);
+    return permille > 0 ? permille : 1;
 }
 
 /* The Name cell: an indent, an icon (none for a kernel thread), the
@@ -450,6 +481,11 @@ static void program_row(kui_ui *ui, size_t i, const struct proc_row *row,
                 uint32_t share = total > 0 ? (uint32_t)(row->memory_bytes * PERMILLE_MAX / total)
                                            : 0;
                 heat_cell(ui, c, text, share > PERMILLE_MAX / 4 ? PERMILLE_MAX : share * 4, tone);
+            } else if ((c == COLUMN_DISK || c == COLUMN_NETWORK) && row->io_rated) {
+                heat_cell(ui, c, text, traffic_heat(c == COLUMN_DISK ? row->disk_rate
+                                                                     : row->net_rate,
+                                                    c == COLUMN_DISK ? DISK_HOT : NETWORK_HOT),
+                          tone);
             } else {
                 text_cell(ui, c, widths[c], text, tone);
             }

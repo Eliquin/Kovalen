@@ -292,6 +292,18 @@ static void draw_end_task(struct gfx_surface *s, uint32_t color)
     LINE(3.6f, 12.4f, 12.4f, 3.6f, 1.3f);
 }
 
+static void draw_run(struct gfx_surface *s, uint32_t color)
+{
+    /* A window's outline with a plus: "start a new one". */
+    LINE(2.5f, 3.5f, 13.5f, 3.5f, 1.3f);
+    LINE(2.5f, 3.5f, 2.5f, 12.5f, 1.3f);
+    LINE(2.5f, 12.5f, 8.0f, 12.5f, 1.3f);
+    LINE(13.5f, 3.5f, 13.5f, 8.0f, 1.3f);
+    LINE(2.5f, 6.0f, 13.5f, 6.0f, 1.3f);
+    LINE(12.0f, 9.5f, 12.0f, 15.0f, 1.3f);
+    LINE(9.25f, 12.25f, 14.75f, 12.25f, 1.3f);
+}
+
 static void draw_app(struct gfx_surface *s, bool system)
 {
     /* A small window: coloured frame, light page, a title strip. Programs
@@ -343,6 +355,7 @@ void icons_init(uint32_t scale)
         case ICON_SETTINGS:     draw_settings(s, white); break;
         case ICON_MENU:         draw_menu(s, white); break;
         case ICON_END_TASK:     draw_end_task(s, white); break;
+        case ICON_RUN:          draw_run(s, white); break;
         case ICON_COUNT:        break;
         }
     }

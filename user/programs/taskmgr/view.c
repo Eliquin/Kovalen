@@ -5,7 +5,7 @@
  *   +--------------------------------------------------------------+
  *   |  [Task Manager]       [ Type a name, PID or file... ]    [X] |  top bar
  *   +--------+-----------------------------------------------------+
- *   |  =     |  Processes            Updating every 4 s [End task] |  header
+ *   |  =     |  Processes     [Run new task] [End task]            |  header
  *   | [] Pro |  (i) spin (PID 9) was ended.                    [x] |  message
  *   | ~  Per |  +------------------------------------------------+ |
  *   | ** Ser |  |  the page (processes.c, performance.c, ...)    | |
@@ -13,6 +13,10 @@
  *   |        |  +------------------------------------------------+ |
  *   | ** Set |                                                     |
  *   +--------+-----------------------------------------------------+
+ *
+ * The header's buttons: Run new task (when there is room; Ctrl+N always)
+ * and End task, on the Processes page; the update speed when it is not
+ * the usual one and there is room.
  *
  * The title and the close button are drawn only when the Task Manager
  * has the whole screen (no desktop, so no title bar: wm_standalone).
@@ -39,6 +43,7 @@
 #define NAV_NARROW     52
 #define NAV_ITEM_H     36
 #define END_BUTTON_W   118
+#define RUN_BUTTON_W   150
 #define SPEED_LABEL_W  220
 
 const char *const page_names[PAGE_COUNT] = {
@@ -276,7 +281,10 @@ static void header(kui_ui *ui, int32_t content_w)
 {
     int32_t header_w = content_w - 40;
     bool end = app.page == PAGE_PROCESSES;
-    int32_t label_right = end ? header_w - END_BUTTON_W - 12 : header_w;
+    /* Run new task shows when there is room for it beside End task. */
+    bool run = end && header_w - END_BUTTON_W - RUN_BUTTON_W - 24 >= 260;
+    int32_t label_right = end ? header_w - END_BUTTON_W - 12 - (run ? RUN_BUTTON_W + 12 : 0)
+                              : header_w;
     bool speed = (app.page == PAGE_PROCESSES || app.page == PAGE_PERFORMANCE) &&
                  label_right - SPEED_LABEL_W >= 200 && speed_text()[0] != '\0';
     kui_row(ui, KUI_KEY("header"), .width = KUI_GROW, .height = KUI_FIXED(40),
@@ -288,6 +296,10 @@ static void header(kui_ui *ui, int32_t content_w)
                      .text_align = KUI_END,
                      .color = KUI_TOKEN(app.speed == SPEED_PAUSED ? KUI_C_WARNING
                                                                   : KUI_C_TEXT_3));
+        if (run)
+            kui_button(ui, "Run new task", KUI_KEY("run"), .template_id = end_template,
+                       .image = icon(ICON_RUN), .width = KUI_FIXED(RUN_BUTTON_W),
+                       .msg = MSG_RUN_TASK, .tooltip = "Start a program (Ctrl+N)");
         if (end) {
             /* Enabled for a selected program that still runs; greyed out
              * with the reason otherwise. */

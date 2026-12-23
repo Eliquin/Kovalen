@@ -74,6 +74,7 @@
 #include "startup.h"
 #include "security.h"
 #include "kui/kui.h"
+#include "json_string.h"
 
 /* ------------------------------------------------------------- model.c -- */
 
@@ -176,6 +177,17 @@ struct proc_row {
     uint64_t cpu_time_ms;           /* total, all its life                  */
     uint64_t start_ms;
     uint32_t cpu_permille;          /* share of the machine, last interval  */
+    /* Its file and socket traffic (K14; STATS_PROCESS), asked only while
+     * the Disk or Network column shows (monitor.want_io): one more call
+     * per program per sample. io_known: the kernel told us (it tells
+     * only the program's own account, or root); the rates need two
+     * samples (io_rated). */
+    bool     io_known;
+    bool     io_rated;
+    uint64_t disk_bytes;            /* read + written, all its life         */
+    uint64_t net_bytes;             /* received + sent, all its life        */
+    uint64_t disk_rate;             /* bytes per second, last interval      */
+    uint64_t net_rate;              /* bytes per second, last interval      */
     const char *user;               /* the account's name ("" unknown)      */
     const struct proc_extra *extra; /* path, command line; NULL unknown     */
 };
@@ -197,6 +209,16 @@ struct proc_extra {
  */
 void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row *old,
                       size_t old_count, uint64_t elapsed_ms, uint32_t cpus);
+/*
+ * Fill in disk_rate and net_rate (and io_rated) the same way, from the
+ * counters of two samples. A rate is only given when both samples know
+ * the counters (io_known); a program that started during the interval
+ * did all of its traffic in it. A counter that went backwards (a reused
+ * pid can't: pids are never reused while the machine runs, but never
+ * trust it) gives 0.
+ */
+void rows_compute_io(struct proc_row *rows, size_t count, const struct proc_row *old,
+                     size_t old_count, uint64_t elapsed_ms);
 
 /*
  * THE COLUMNS. Any of them can be shown or hidden (right-click on the
@@ -207,7 +229,7 @@ void rows_compute_cpu(struct proc_row *rows, size_t count, const struct proc_row
  */
 enum column {
     COLUMN_NAME, COLUMN_PID, COLUMN_STATUS, COLUMN_USER, COLUMN_CPU, COLUMN_CPU_TIME,
-    COLUMN_MEMORY, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
+    COLUMN_MEMORY, COLUMN_DISK, COLUMN_NETWORK, COLUMN_THREADS, COLUMN_HANDLES, COLUMN_PARENT, COLUMN_STARTED,
     COLUMN_PATH, COLUMN_COMMAND, COLUMN_PRIORITY, COLUMN_COUNT
 };
 struct column_info {
@@ -617,6 +639,10 @@ struct monitor {
     uint64_t         audio_rate;    /* bytes played per second              */
     struct ring      audio_history;
 
+    /* Ask each program's file and socket traffic too (the Disk or Network
+     * column shows, or `taskmgr --json`): set by the caller. */
+    bool             want_io;
+
     uint64_t         sample_ms;     /* uptime of the last sample            */
     uint64_t         samples;       /* how many were taken                  */
     uint64_t         sample_cost_us;/* how long the last sample took        */
@@ -639,8 +665,6 @@ void monitor_sample(struct monitor *m);
 void monitor_identify_cpu(struct monitor *m);
 /* The account names (SYS_ACCOUNT_LIST), for the User column; once. */
 void monitor_load_accounts(void);
-/* The extra facts about `pid` (path, command line), NULL if unknown. */
-const struct proc_extra *monitor_extra(int64_t pid);
 /* A microsecond clock (the time-stamp counter, calibrated by sample.c),
  * for measuring how long drawing and sampling take; 0 until calibrated. */
 uint64_t monitor_micros(void);
@@ -682,7 +706,7 @@ const char *mem_part_name(enum mem_part part);
  * the others'), the rail's pages, the hamburger, End task's. */
 enum icon {
     ICON_APP, ICON_APP_SYSTEM, ICON_PROCESSES, ICON_PERFORMANCE, ICON_SERVICES, ICON_STARTUP,
-    ICON_SETTINGS, ICON_MENU, ICON_END_TASK, ICON_COUNT
+    ICON_SETTINGS, ICON_MENU, ICON_END_TASK, ICON_RUN, ICON_COUNT
 };
 /* Draw them for the window's scale (percent); nothing to do when it is
  * the scale they have. icons_version changes when they were redrawn (the
@@ -729,7 +753,8 @@ enum menu_kind { MENU_NONE, MENU_PROCESS, MENU_COLUMNS, MENU_GRAPH, MENU_SERVICE
 enum submenu { SUBMENU_NONE, SUBMENU_PRIORITY, SUBMENU_COPY, SUBMENU_SPEED };
 
 /* The dialogs (dialogs.c; one at a time). */
-enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES, DIALOG_SERVICE, DIALOG_ADD };
+enum dialog_kind { DIALOG_NONE, DIALOG_END, DIALOG_PROPERTIES, DIALOG_SERVICE, DIALOG_ADD,
+                   DIALOG_RUN };
 
 struct app {
     kui_app *kui;                   /* NULL until setup                      */
@@ -807,7 +832,7 @@ enum {
     MSG_CLOSE = 1, MSG_KEYS, MSG_SAMPLE, MSG_SOON, MSG_MESSAGE_END, MSG_MESSAGE_CLOSE,
     MSG_REAP, MSG_SERVICES, MSG_SERVICES_DONE, MSG_STARTUP_POLL, MSG_FOCUS_LATER, MSG_FIND,
     MSG_PROPERTIES, MSG_KERNEL_ROW, MSG_GROUP_ROW,
-    MSG_SEARCH, MSG_NAV_MENU, MSG_END_TASK, MSG_QUIT, MSG_BODY_SIZE,
+    MSG_SEARCH, MSG_NAV_MENU, MSG_END_TASK, MSG_QUIT, MSG_RUN_TASK, MSG_BODY_SIZE,
     MSG_ROWS, MSG_CARDS, MSG_GRAPH, MSG_CORES, MSG_PARTS, MSG_CPU_OVERALL,
     MSG_CPU_CORES, MSG_DETAIL_MENU,
     MSG_SVC_ROWS, MSG_ST_ROWS, MSG_ST_ADD, MSG_ST_REMOVE, MSG_ST_TOGGLE,
@@ -864,6 +889,13 @@ void app_do_action(enum proc_action action);
  * it went in the message line; ending ourselves closes the window last.
  * `name` is the program the user chose, for the message. */
 void app_end_programs(const int64_t *pids, size_t count, const char *name);
+/* Start `command` ("notepad /home/a/b.txt"; double quotes keep spaces) as
+ * this account, as the Run new task box asks: the program by name (from
+ * /bin) or by full path, checked as a startup app's is (startup.h) and
+ * then by the kernel (security_check_exec: only trusted places run). The
+ * new pid (> 0; 0 in a scene), or a negative error with the reason, for
+ * the person, in `why`. */
+int64_t app_run_command(const char *command, char *why, size_t size);
 /* The window's root id, and an id under it (kui_child_id). */
 kui_id app_root_id(void);
 /* The id of the element at `path` (keys from the root down). */
@@ -973,6 +1005,17 @@ kui_id performance_cards_id(void);
 void settings_view(kui_ui *ui);
 bool settings_update(const struct kui_msg *m);
 
+/* -------------------------------------------------------------- json.c -- */
+
+/* `taskmgr --json`: two samples a second apart, then the machine's state
+ * as one JSON object (json.c's comment has the format). 0, or 1 if the
+ * process list can't be read. */
+int taskmgr_json_cli(void);
+/* The JSON document for `m` into out (`size` bytes, '\0'-ended), the
+ * groups as seen by account `our_uid`. Its length, or 0 if it doesn't
+ * fit (then out is ""): never a cut document. */
+size_t taskmgr_json(const struct monitor *m, uint32_t our_uid, char *out, size_t size);
+
 /* ----------------------------------------------------------- dialogs.c -- */
 
 /* "End spin?" - and for a tree, every program in it. */
@@ -981,6 +1024,8 @@ void dialog_confirm_end(int64_t pid, bool tree);
 void dialog_confirm_service(enum service_action a, const struct service_row *row);
 /* "Add a startup app": a command line to type. */
 void dialog_add_startup(void);
+/* "Run new task" (Ctrl+N): a command line to start now, as the person. */
+void dialog_run_task(void);
 /* The Properties box of a program; it follows the program while open. */
 void dialog_properties(int64_t pid);
 enum dialog_kind dialog_open_kind(void);
@@ -990,6 +1035,8 @@ bool dialog_update(const struct kui_msg *m);
 /* The control a new dialog's keyboard starts on when it isn't the first
  * one (Properties: Close); 0 for the first. */
 kui_id dialog_default_id(void);
+/* The open Add or Run box's command field (0 if neither is open). */
+kui_id dialog_field_id(void);
 /* After a sample: the Properties box shows the new numbers. */
 void dialog_refresh(void);
 /* Everything the Properties box says about `pid`, as "Label: value"
@@ -1003,7 +1050,7 @@ size_t process_summary_text(int64_t pid, char *out, size_t size);
  * (golden.h). Into a new surface whose pixels the caller frees; 0, or a
  * negative error. */
 enum { TASKMGR_SCENE_PROCESSES, TASKMGR_SCENE_MENU, TASKMGR_SCENE_CPU, TASKMGR_SCENE_MEMORY,
-       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_COUNT };
+       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_TRAFFIC, TASKMGR_SCENE_RUN, TASKMGR_SCENE_COUNT };
 int taskmgr_scene(int which, struct gfx_surface *out);
 /* The made-up machine in a headless window (980 x 660), its first frame
  * described: 0 and *out, or a negative error. scene_step takes the

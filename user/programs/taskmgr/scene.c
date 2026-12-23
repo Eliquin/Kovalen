@@ -96,6 +96,16 @@ static void scene_machine(void)
     scene_row(n++, 109, 105, "spin", 1000, "alice", 0, 247, 1 * MIB, 1, 3);
     m->row_count = n;
     m->running = (uint32_t)n;
+    /* Traffic (the Disk and Network columns, off by default): alice's
+     * programs are told; the services', other accounts', are not (K14). */
+    for (size_t i = 0; i < n; i++) {
+        struct proc_row *r = &m->rows[i];
+        r->io_known = r->io_rated = r->uid == app.our_uid;
+    }
+    m->rows[4].disk_rate = 2400 * 1024;         /* desktop: 2.3 MB/s, 120 Kbps */
+    m->rows[4].net_rate = 15000;
+    m->rows[5].disk_rate = 180 * 1024;          /* files */
+    m->rows[8].net_rate = 900 * 1024;           /* spin: 7.4 Mbps */
     m->threads = 16;
     m->handles = 172;
 
@@ -275,6 +285,7 @@ void scene_step(kui_app *a, uint64_t now_ms)
  * message, so state set later shows at the next one). */
 static void scene_prepare(void)
 {
+    dialog_close();                     /* none left over from a scene before */
     scene_machine();
     scene_services();
     scene_startup();
@@ -338,6 +349,16 @@ int taskmgr_scene(int which, struct gfx_surface *out)
         app.page = PAGE_SERVICES;
         strlcpy(app.service_selected, "diskk", sizeof app.service_selected);
         break;
+    case TASKMGR_SCENE_TRAFFIC:         /* Disk and Network shown, by Network */
+        app.columns |= COLUMN_BIT(COLUMN_DISK) | COLUMN_BIT(COLUMN_NETWORK);
+        app.sort_key = COLUMN_NETWORK;
+        app.sort_descending = true;
+        app.selected_pid = 109;
+        break;
+    case TASKMGR_SCENE_RUN:             /* Run new task, a command typed */
+        app.selected_pid = 107;
+        dialog_run_task();
+        break;
     default:
         break;
     }
@@ -354,6 +375,11 @@ int taskmgr_scene(int which, struct gfx_surface *out)
         kui_id menu = kui_child_id(app_root_id(), kui_key_n("menu", app.menu_generation));
         kui_act(ui, kui_child_id(menu, kui_key_n("act", ACT_PROPERTIES)), KUI_ACT_FOCUS,
                 KUI_SOURCE_PERSON, 0);
+    }
+    if (which == TASKMGR_SCENE_RUN) {
+        scene_step(a, 1000);
+        static const char typed[] = "notepad /home/alice/todo.txt";
+        kui_act_text(ui, dialog_field_id(), typed, sizeof typed - 1, KUI_SOURCE_PERSON, 0);
     }
     scene_step(a, 1000);
     scene_step(a, 1000);                /* a size a page measured, laid out */

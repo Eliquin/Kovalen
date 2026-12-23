@@ -14,7 +14,12 @@
  *   "Stop sessionk?"   before stopping or restarting a service the boot or
  *                      the session rests on (critical, the session's, the
  *                      accounts'): initk does it at once;
- *   Add a startup app  a command line to type (startup_page.c checks it).
+ *   Add a startup app  a command line to type (startup_page.c checks it);
+ *   Run new task       a command line to start now, as the person (main.c's
+ *                      app_run_command checks it, then the kernel). Its Run
+ *                      button is the person's only: starting programs is
+ *                      not something an agent does through this window
+ *                      (docs/AGENTS.md: its own grants say what it may run).
  *
  * They are kui dialogs: modal, the window behind dimmed, the keyboard in
  * the box (Tab between its controls), Esc cancels. Enter does the obvious
@@ -147,6 +152,16 @@ void dialog_add_startup(void)
     dlg.command[0] = '\0';
     dlg.problem[0] = '\0';
     opened(DIALOG_ADD);
+}
+
+void dialog_run_task(void)
+{
+    /* The last command stays typed, as Windows' box remembers it: running
+     * the same program again is one Enter. */
+    if (dlg.kind == DIALOG_RUN)
+        return;
+    dlg.problem[0] = '\0';
+    opened(DIALOG_RUN);
 }
 
 /* ---------------------------------------------------------- Properties -- */
@@ -476,6 +491,29 @@ static void add_box(kui_ui *ui)
     kui_close(ui);
 }
 
+static void run_box(kui_ui *ui)
+{
+    static const char hint[] = "Type the name of a program and its arguments, as in a "
+                               "terminal: \"notepad /home/you/todo.txt\". It runs as you; "
+                               "only programs in a trusted place can start.";
+    open_box(ui, "Run new task", PROPS_W, 250, "Run new task");
+    kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_field(ui, dlg.command, KUI_KEY("command"), .msg = MSG_DLG_FIELD,
+              .max_length = sizeof dlg.command - 1, .width = KUI_GROW,
+              .placeholder = "notepad", .name = "Program to run");
+    if (dlg.problem[0] != '\0')
+        kui_text(ui, dlg.problem, KUI_KEY("problem"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, dlg.problem, PROPS_W - 48)),
+                 .color = KUI_TOKEN(KUI_C_DANGER), .name = "Why it didn't start");
+    /* Starting a program is the person's decision: an agent can fill in
+     * the box and read it, never press Run (nor Enter in the field). */
+    buttons(ui, "Run", KUI_BUTTON_PRIMARY, MSG_DLG_OK, KUI_PERSON_ONLY, "Cancel",
+            KUI_BUTTON_NORMAL, MSG_DLG_CANCEL);
+    kui_close(ui);
+}
+
 void dialog_view(kui_ui *ui)
 {
     switch (dlg.kind) {
@@ -483,6 +521,7 @@ void dialog_view(kui_ui *ui)
     case DIALOG_PROPERTIES: properties_box(ui); break;
     case DIALOG_SERVICE:    service_box(ui); break;
     case DIALOG_ADD:        add_box(ui); break;
+    case DIALOG_RUN:        run_box(ui); break;
     case DIALOG_NONE:       break;
     }
 }
@@ -494,6 +533,13 @@ kui_id dialog_default_id(void)
     if (dlg.kind != DIALOG_PROPERTIES)
         return 0;
     return kui_child_id(kui_child_id(dialog_id(), kui_key("buttons")), kui_key("second"));
+}
+
+kui_id dialog_field_id(void)
+{
+    if (dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN)
+        return 0;
+    return kui_child_id(dialog_id(), kui_key("command"));
 }
 
 /* -------------------------------------------------------------- input -- */
@@ -524,6 +570,17 @@ static void primary(void)
             dlg.kind = DIALOG_NONE;
         else
             snprintf(dlg.problem, sizeof dlg.problem, "Can't add it: %s.", why);
+    } else if (dlg.kind == DIALOG_RUN) {
+        char why[sizeof dlg.problem - 24];
+        why[0] = '\0';
+        int64_t pid = app_run_command(dlg.command, why, sizeof why);
+        if (pid >= 0) {
+            dlg.kind = DIALOG_NONE;
+            app_message(false, "Started %s.", dlg.command);
+        } else {
+            snprintf(dlg.problem, sizeof dlg.problem, "Can't run it: %s.",
+                     why[0] != '\0' ? why : error_name((int)pid));
+        }
     } else if (dlg.kind == DIALOG_PROPERTIES) {
         copy_properties();
     }
@@ -547,7 +604,7 @@ bool dialog_update(const struct kui_msg *m)
             copy_properties();
         return true;
     case MSG_DLG_FIELD:
-        if (dlg.kind != DIALOG_ADD)
+        if (dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN)
             return true;
         if (m->text != NULL) {
             size_t n = m->text_len < sizeof dlg.command - 1 ? m->text_len
@@ -555,9 +612,15 @@ bool dialog_update(const struct kui_msg *m)
             memcpy(dlg.command, m->text, n);
             dlg.command[n] = '\0';
         }
-        if (m->value == KUI_EDIT_SUBMIT)
-            primary();
-        else
+        if (m->value == KUI_EDIT_SUBMIT) {
+            /* Enter in the Run box is pressing Run: the person's only, as
+             * the button is (an agent's submit is not a way around it). */
+            if (dlg.kind == DIALOG_RUN && m->source == KUI_SOURCE_AGENT)
+                snprintf(dlg.problem, sizeof dlg.problem,
+                         "Only the person can start a program from here.");
+            else
+                primary();
+        } else
             dlg.problem[0] = '\0';
         return true;
     default:

@@ -12,6 +12,10 @@
  *   taskmgr --kernel-threads
  *                        the kernel's threads as the Processes page shows
  *                        them under its "Kernel" line, as text (K145)
+ *   taskmgr --json       what the window would show - processors, memory,
+ *                        every program with its CPU, memory and traffic,
+ *                        disks, adapters - as JSON for programs and agents
+ *                        (json.c; docs/AI.md 3.1)
  *   taskmgr --services   the Services page's list, as text
  *   taskmgr --service start|stop|restart NAME
  *                        what the page's buttons do, without a window
@@ -35,6 +39,7 @@
  *                 enable, disable, add, remove - startup_page.c.
  *   Settings      update speed, graph mode, columns; how long a sample
  *                 and describing the window take.
+ * Ctrl+N (or Run new task) starts a program, as you, from a command line.
  * F5 updates now (also when paused). Ctrl+Q or Alt+F4 quits; from the
  * console also Esc, or the X at the top.
  *
@@ -203,8 +208,18 @@ static void sampling_rhythm(void)
         app.sample_timer = timer_start(MSG_SAMPLE, sample_every, true);
 }
 
+/* Each program's traffic costs a call per program per sample: asked only
+ * while the Disk or Network column shows (or the table sorts by one). */
+static bool traffic_wanted(void)
+{
+    uint32_t traffic = COLUMN_BIT(COLUMN_DISK) | COLUMN_BIT(COLUMN_NETWORK);
+    return (app.columns & traffic) != 0 || app.sort_key == COLUMN_DISK ||
+           app.sort_key == COLUMN_NETWORK;
+}
+
 static void take_sample(void)
 {
+    app.monitor.want_io = traffic_wanted();
     if (!app.scene)
         monitor_sample(&app.monitor);
     processes_refresh_view();
@@ -307,8 +322,11 @@ void app_toggle_column(enum column c)
 {
     if (c == COLUMN_NAME || c >= COLUMN_COUNT)
         return;                         /* Name always shows */
+    bool before = traffic_wanted();
     app.columns ^= COLUMN_BIT(c);
     app.columns |= COLUMN_BIT(COLUMN_NAME);
+    if (!before && traffic_wanted())
+        app_sample_soon();              /* the counters' baseline at once */
 }
 
 void app_reset_columns(void)
@@ -341,9 +359,10 @@ void app_close_menu(void)
 
 /* ------------------------------------------------------------- actions -- */
 
-/* Programs we started (Files, for Open file location): their exit codes
- * are collected so they don't stay in the table as "ended" forever. */
-#define CHILDREN_MAX 8
+/* Programs we started (Files, for Open file location; Run new task): their
+ * exit codes are collected so they don't stay in the table as "ended"
+ * forever. */
+#define CHILDREN_MAX 32
 static int64_t children[CHILDREN_MAX];
 static size_t child_count;
 
@@ -359,6 +378,20 @@ static void reap_children(void)
     }
     if (child_count == 0)
         timer_stop(&app.reap_timer);
+}
+
+/* Keep a child we started, for reap_children. False if there's no room:
+ * it still runs, its line just stays "ended" once it ends. */
+static bool keep_child(int64_t pid)
+{
+    if (pid <= 0)
+        return true;
+    if (child_count == CHILDREN_MAX)
+        return false;
+    children[child_count++] = pid;
+    if (app.reap_timer == 0)
+        app.reap_timer = timer_start(MSG_REAP, REAP_MS, true);
+    return true;
 }
 
 /*
@@ -458,15 +491,61 @@ static void open_location(const struct proc_row *row)
     }
     int64_t pid = sys_spawn_files(folder);
     if (pid < 0) {
-        app_message(true, "Files could not be started: %s.", error_name((int)-pid));
+        app_message(true, "Files could not be started: %s.", error_name((int)pid));
         return;
     }
-    if (pid > 0) {
-        children[child_count++] = pid;
-        if (app.reap_timer == 0)
-            app.reap_timer = timer_start(MSG_REAP, REAP_MS, true);
-    }
+    keep_child(pid);
     app_message(false, "Opened %s in Files.", folder);
+}
+
+int64_t app_run_command(const char *command, char *why, size_t size)
+{
+    static struct startup_entry e;      /* 4 KiB of words: not on the stack */
+    memset(&e, 0, sizeof e);
+    char reason[160];
+    if (startup_parse_command(command, &e, reason, sizeof reason) < 0) {
+        snprintf(why, size, "%s", reason);
+        return -EINVAL;
+    }
+    char path[STARTUP_PROGRAM_MAX + 8];
+    startup_program_path(e.program, path, sizeof path);
+    const char *argv[1 + STARTUP_ARGS_MAX];
+    argv[0] = e.program;
+    for (uint32_t a = 0; a < e.argument_count && a < STARTUP_ARGS_MAX; a++)
+        argv[1 + a] = e.arguments[a];
+    size_t argc = 1 + (e.argument_count < STARTUP_ARGS_MAX ? e.argument_count
+                                                           : STARTUP_ARGS_MAX);
+    if (app.scene) {
+        scene_note("run %s", path);
+        return 0;
+    }
+    /* The kernel's rules first, for a clear answer (it checks again at
+     * spawn; this never replaces that). */
+    int err = security_check_exec(path);
+    if (err == -ENOENT) {
+        snprintf(why, size, "there is no program %s", path);
+        return err;
+    }
+    if (err == -EUNTRUSTED) {
+        snprintf(why, size, "%s is not in a trusted place (the security service's rule)",
+                 path);
+        return err;
+    }
+    if (err < 0) {
+        snprintf(why, size, "%s: %s", path, error_name(err));
+        return err;
+    }
+    reap_children();
+    int64_t pid = spawn(path, argv, argc);
+    if (pid < 0) {
+        snprintf(why, size, "%s could not be started: %s", path, error_name((int)pid));
+        return pid;
+    }
+    if (!keep_child(pid))
+        app_message(false, "Started %s (PID %ld).", e.program, (long)pid);
+    app.selected_pid = pid;             /* the new line is chosen when it shows */
+    app_sample_soon();
+    return pid;
 }
 
 void app_do_action(enum proc_action action)
@@ -891,6 +970,8 @@ void commands_view(kui_ui *ui)
                 .shortcut = KUI_SHORTCUT(0, KUI_KEY_F5));
     kui_command(ui, KUI_KEY("find"), .name = "Search the programs", .msg = MSG_FIND,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'f'));
+    kui_command(ui, KUI_KEY("run"), .name = "Run new task", .msg = MSG_RUN_TASK,
+                .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'n'));
     kui_command(ui, KUI_KEY("quit"), .name = "Close the Task Manager", .msg = MSG_QUIT,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'q'));
     if (app.page == PAGE_PROCESSES)
@@ -947,6 +1028,10 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         return;
     case MSG_FIND:
         app_focus_later(view_search_id());
+        return;
+    case MSG_RUN_TASK:
+        if (dialog_open_kind() == DIALOG_NONE)
+            dialog_run_task();
         return;
     case MSG_PROPERTIES:
         if (app.page == PAGE_PROCESSES)
@@ -1040,6 +1125,8 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "--kernel-threads") == 0)
         return processes_kernel_threads_cli();
+    if (argc == 2 && strcmp(argv[1], "--json") == 0)
+        return taskmgr_json_cli();
     if ((argc == 2 && strcmp(argv[1], "--services") == 0) ||
         (argc == 4 && strcmp(argv[1], "--service") == 0)) {
         int code = services_cli(argc, argv);
@@ -1053,6 +1140,8 @@ int main(int argc, char **argv)
                "                            pictures\n"
                "       taskmgr --kernel-threads   the kernel's threads (as on the "
                "Processes page)\n"
+               "       taskmgr --json       what the Task Manager sees, for programs and "
+               "agents\n"
                "       taskmgr --services   list the services (as the Services page)\n"
                "       taskmgr --service start|stop|restart NAME\n");
         return 2;
