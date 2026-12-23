@@ -433,6 +433,8 @@ static int32_t part_width(enum part p)
 
 /* A part's length down a narrow side panel (icons only): 0 when it
  * isn't shown, as part_width. */
+static int32_t clock_column_height(void);
+
 static int32_t part_height(enum part p)
 {
     if (part_width(p) == 0)
@@ -444,8 +446,7 @@ static int32_t part_height(enum part p)
         int icons = n < ICONS_SHOWN ? n : ICONS_SHOWN;
         return n == 0 ? 36 : 8 + 16 + (icons - 1) * 10 + 4 + 14 + 6;
     }
-    case PART_CLOCK:   return settings_get_bool(desktop.settings, "clock", "show_date", true)
-                              ? 44 : 30;
+    case PART_CLOCK:   return clock_column_height();
     case PART_TRAY:
     case PART_KEYBOARD: return 26;
     case PART_DESKTOP: return DESKTOP_W;
@@ -756,8 +757,24 @@ static void draw_apps_glyph(struct gfx_surface *s, float cx, float cy, uint32_t 
             gfx_fill_circle(s, cx + 5.0f * (float)col, cy + 5.0f * (float)row, 1.7f, color);
 }
 
-/* The clock down a narrow side panel: the time, and under it the day. */
-static void draw_clock_column(struct gfx_surface *s, struct gfx_rect r)
+/* The clock down a narrow side panel, one short line under another so
+ * the panel stays narrow (the owner, 23 December 2026): the time split
+ * at its colons - "15", ":", "42" (":", "07" with seconds; "PM" after
+ * on a 12-hour clock) - then, with the date on, the day, its number and
+ * the month - "Wed", "23", "Dec". */
+#define CLOCK_LINES     10
+#define CLOCK_NUMBER_H  15      /* a line of the time                  */
+#define CLOCK_COLON_H   9       /* a colon between them                */
+#define CLOCK_DATE_H    13      /* a line of the date                  */
+#define CLOCK_PAD       6       /* above and below, and between the two */
+
+struct clock_line {
+    char text[8];
+    int32_t h;
+    bool date;
+};
+
+static int clock_lines(struct clock_line out[CLOCK_LINES])
 {
     int64_t seconds = 0;
     desktop_unix_time(&seconds);
@@ -765,17 +782,66 @@ static void draw_clock_column(struct gfx_surface *s, struct gfx_rect r)
     time_from_unix(seconds, &dt);
     char time[16];
     desktop_clock_time(&dt, time, sizeof time, true);
-    const struct gfx_font *f = gfx_text_width(desktop.font_bold, time) <= r.w ? desktop.font_bold
-                                                                              : desktop.font_small;
-    bool date = settings_get_bool(desktop.settings, "clock", "show_date", true);
-    gfx_draw_text_in(s, f, gfx_rect_make(r.x, r.y + (date ? 6 : 0), r.w, date ? 18 : r.h), time,
-                     GFX_ALIGN_CENTER, FLAT_TEXT);
-    if (date) {
+    int n = 0;
+    const char *t = time;
+    while (*t != '\0' && n < CLOCK_LINES - 3) {
+        size_t len = 0;                 /* up to the next colon or space */
+        while (t[len] != '\0' && t[len] != ':' && t[len] != ' ')
+            len++;
+        if (len > 0) {
+            size_t keep = len < sizeof out[n].text - 1 ? len : sizeof out[n].text - 1;
+            memcpy(out[n].text, t, keep);
+            out[n].text[keep] = '\0';
+            out[n].h = CLOCK_NUMBER_H;
+            out[n++].date = false;
+            t += len;
+        }
+        if (*t == ':' && n < CLOCK_LINES - 3) {
+            strlcpy(out[n].text, ":", sizeof out[n].text);
+            out[n].h = CLOCK_COLON_H;
+            out[n++].date = false;
+        }
+        if (*t != '\0')
+            t++;
+    }
+    if (settings_get_bool(desktop.settings, "clock", "show_date", true)) {
         static const char *const days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-        char day[16];
-        snprintf(day, sizeof day, "%s %d", days[dt.weekday % 7], dt.day);
-        gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(r.x, r.y + 24, r.w, 14), day,
-                         GFX_ALIGN_CENTER, FLAT_TEXT_DIM);
+        static const char *const months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        strlcpy(out[n].text, days[dt.weekday % 7], sizeof out[n].text);
+        snprintf(out[n + 1].text, sizeof out[n + 1].text, "%d", dt.day % 100);
+        strlcpy(out[n + 2].text, months[(dt.month + 11) % 12], sizeof out[n + 2].text);
+        for (int i = n; i < n + 3; i++) {
+            out[i].h = CLOCK_DATE_H;
+            out[i].date = true;
+        }
+        n += 3;
+    }
+    return n;
+}
+
+static int32_t clock_column_height(void)
+{
+    struct clock_line lines[CLOCK_LINES];
+    int n = clock_lines(lines);
+    int32_t h = 2 * CLOCK_PAD;
+    for (int i = 0; i < n; i++)
+        h += lines[i].h + (i > 0 && lines[i].date && !lines[i - 1].date ? CLOCK_PAD : 0);
+    return h;
+}
+
+static void draw_clock_column(struct gfx_surface *s, struct gfx_rect r)
+{
+    struct clock_line lines[CLOCK_LINES];
+    int n = clock_lines(lines);
+    int32_t y = r.y + CLOCK_PAD;
+    for (int i = 0; i < n; i++) {
+        if (i > 0 && lines[i].date && !lines[i - 1].date)
+            y += CLOCK_PAD;
+        const struct gfx_font *f = lines[i].date ? desktop.font_small : desktop.font_bold;
+        gfx_draw_text_in(s, f, gfx_rect_make(r.x, y, r.w, lines[i].h), lines[i].text,
+                         GFX_ALIGN_CENTER, lines[i].date ? FLAT_TEXT_DIM : FLAT_TEXT);
+        y += lines[i].h;
     }
 }
 
