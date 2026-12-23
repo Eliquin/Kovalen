@@ -1965,6 +1965,7 @@ static void test_pictures(void)
         [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
         [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
         [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
+        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;

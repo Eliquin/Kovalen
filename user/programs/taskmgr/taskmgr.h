@@ -1050,7 +1050,9 @@ size_t process_summary_text(int64_t pid, char *out, size_t size);
  * (golden.h). Into a new surface whose pixels the caller frees; 0, or a
  * negative error. */
 enum { TASKMGR_SCENE_PROCESSES, TASKMGR_SCENE_MENU, TASKMGR_SCENE_CPU, TASKMGR_SCENE_MEMORY,
-       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_TRAFFIC, TASKMGR_SCENE_RUN, TASKMGR_SCENE_COUNT };
+       TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_TRAFFIC, TASKMGR_SCENE_RUN,
+       TASKMGR_SCENE_CONTRAST,          /* the processes in high contrast (TK9) */
+       TASKMGR_SCENE_COUNT };
 int taskmgr_scene(int which, struct gfx_surface *out);
 /* The made-up machine in a headless window (980 x 660), its first frame
  * described: 0 and *out, or a negative error. scene_step takes the
