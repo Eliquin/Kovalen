@@ -229,6 +229,9 @@ struct kui_ui {
     uint32_t tick_did;                  /* kui_tick_did                       */
     uint32_t press_mods;                /* modifiers when the pointer went down */
     int32_t  press_x, press_y;          /* 1.1: where it went down (a drag's start) */
+    uint8_t  press_button;              /* 1.3: the button a KUI_TRACK element's
+                                           press holds (1 left, 2 middle, 3
+                                           right); 0 none                     */
     kui_id   focus_soon;                /* 1.1: kui_focus_soon's element      */
     kui_id   reveal_list;               /* 1.1: kui_list_reveal's list...      */
     uint32_t reveal_index;              /* ... and item                       */

@@ -1177,12 +1177,57 @@ static bool test_window(void)
           (gfx_get_pixel(&app.img, 700, 470) & 0xFFFFFFu) == app.color[1]);
     CHECK(!app.context_open);
     win_chord(a, 'z', MOD_LEFT_CTRL);
-    /* With the pencil, a right-click is the picture's menu. */
+    /* kui 1.3's buttons. A right-drag with the pencil draws in colour 2,
+     * one undo step, and no menu follows. */
     CHECK(win_click(a, ui_tool_id(TOOL_PENCIL)) && app.tool == TOOL_PENCIL);
+    CHECK(app.color[0] != app.color[1]);
+    CHECK(picture_point(a, 300, 60, &x0, &y0) && picture_point(a, 400, 60, &x1, &y1));
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 3, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x1, y1, 0, 0, 0, 5);
+    win_pointer(a, KUI_EV_POINTER_UP, x1, y1, 3, 0, 0, 5);
+    CHECK((gfx_get_pixel(&app.img, 350, 60) & 0xFFFFFFu) == (app.color[1] & 0xFFFFFFu));
+    CHECK(!app.context_open && history_modified(&app.hist));
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(!history_modified(&app.hist));
+    /* A right-drag of a rectangle: its outline in colour 2. */
+    app.shape_kind = SHAPE_RECT;
+    tool_select(TOOL_SHAPE);
+    paint_scene_poke(a);
+    win_step(a);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 3, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x1, y1 + 40, 0, 0, 0, 5);
+    win_pointer(a, KUI_EV_POINTER_UP, x1, y1 + 40, 3, 0, 0, 5);
+    CHECK(app.shape.active && app.shape.swapped && !app.context_open);
+    tools_commit();
+    CHECK((gfx_get_pixel(&app.img, 350, 60) & 0xFFFFFFu) == (app.color[1] & 0xFFFFFFu));
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(!history_modified(&app.hist));
+    /* With the selection tool, a right-click is the picture's menu. */
+    tool_select(TOOL_SELECT_RECT);
+    paint_scene_poke(a);
+    win_step(a);
     win_click_at(a, x0, y0, 3);
     CHECK(app.context_open);
     win_key(a, KEY_ESCAPE, 0);
     CHECK(!app.context_open);
+    /* A middle-drag pans the picture (zoomed in, so there is room). */
+    CHECK(win_click(a, ui_tool_id(TOOL_PENCIL)) && app.tool == TOOL_PENCIL);
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_key_event(a, KEY_EQUAL, '=', MOD_LEFT_CTRL, KEY_ACTION_PRESS);
+    win_key_event(a, KEY_EQUAL, '=', MOD_LEFT_CTRL, KEY_ACTION_PRESS);
+    int64_t sx = app.view.scroll_x, sy = app.view.scroll_y;
+    CHECK(picture_point(a, 400, 250, &x0, &y0));
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 2, 0, 0, 1);
+    CHECK(app.drag == DRAG_PAN);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0 - 50, y0 - 30, 0, 0, 0, 5);
+    CHECK(app.view.scroll_x == sx + 50 && app.view.scroll_y == sy + 30);
+    win_pointer(a, KUI_EV_POINTER_UP, x0 - 50, y0 - 30, 2, 0, 0, 5);
+    CHECK(app.drag == DRAG_NONE && !history_modified(&app.hist));
+    win_key_event(a, KEY_0, '0', MOD_LEFT_CTRL, KEY_ACTION_PRESS);
+    CHECK(app.view.zoom == ZOOM_ONE);
 
     /* Zoom by keys and the slider's buttons. */
     CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);

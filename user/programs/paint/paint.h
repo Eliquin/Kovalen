@@ -903,9 +903,6 @@ bool tools_cancel(void);
 enum pointer_what { POINTER_MOVE, POINTER_DOWN, POINTER_DRAG, POINTER_UP };
 void tools_pointer(enum pointer_what what, int32_t x, int32_t y, int button,
                    uint32_t modifiers);
-/* A click of colour 2 (a right-click) where the tool takes one (fill,
- * picker, magnifier): true if it did something. */
-bool tools_secondary_click(int32_t x, int32_t y);
 bool tools_key(const struct input_event *e);
 void tools_tick(void);
 uint64_t tools_next_tick(void);

@@ -4995,7 +4995,7 @@ static void test_window_asks(void)
     CHECK(!kui_app_full_screen(app) && kui_full_screen(app, true) == 0 &&
           kui_app_full_screen(app) && kui_full_screen(app, false) == 0 &&
           !kui_app_full_screen(app), "full screen asked and taken back");
-    CHECK(kui_version_minor() == 2, "1.2");
+    CHECK(kui_version_minor() >= 2, "1.2");
 
     /* watching handles: once each, then again only when asked */
     CHECK(kui_watch(app, -1, 5) == -EINVAL && kui_watch(app, 3, 0) == -EINVAL, "bad watches");
@@ -5323,6 +5323,117 @@ static void test_middle_and_modifiers(void)
     kui_event(ui, &e);
     CHECK(kui_message(ui, &m) && m.msg == 6 && m.what == KUI_WHAT_DOWN &&
           m.modifiers == KUI_MOD_SHIFT, "Shift with a tracked press");
+    kui_destroy(ui);
+}
+
+/* 1.3: KUI_ALL_BUTTONS. A tracked element that asked follows the right
+ * and middle buttons as the left (press, drag, release, .button saying
+ * which, the press's modifiers); the first button owns the drag; a right
+ * press and release that didn't move still asks for the menu (after the
+ * UP); one that dragged doesn't. Without the flag nothing changes: the
+ * right button asks for the menu at the press, the middle sends
+ * KUI_WHAT_MIDDLE, and neither drags; the left gives .button 1 both ways. */
+static void all_buttons_frame(kui_ui *ui, uint32_t flags)
+{
+    static const struct kui_painter pa = { 0 };
+    kui_begin(ui, 400, 200);
+    kui_row(ui, KUI_KEY("r")) {
+        kui_custom(ui, KUI_KEY("c"), .width = KUI_FIXED(200), .height = KUI_FIXED(100),
+                   .painter = &pa, .msg = 9, .flags = flags);
+    }
+    CHECK(kui_end(ui) == 0, "all buttons frame");
+}
+
+static void press_btn(kui_ui *ui, uint32_t kind, int32_t x, int32_t y, uint32_t button,
+                    uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = button,
+                           .modifiers = mods };
+    kui_event(ui, &e);
+}
+
+static int drain_count(kui_ui *ui)
+{
+    struct kui_msg m;
+    int n = 0;
+    while (kui_message(ui, &m))
+        n++;
+    return n;
+}
+
+static void test_all_buttons(void)
+{
+    kui_ui *ui = new_ui();
+    all_buttons_frame(ui, KUI_TRACK | KUI_ALL_BUTTONS);
+    struct gfx_rect c = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("r")),
+                                                 kui_key("c")));
+    int32_t x = c.x + 20, y = c.y + 20;
+    struct kui_msg m;
+    for (uint32_t b = 1; b <= 3; b++) {
+        press_btn(ui, KUI_EV_POINTER_DOWN, x, y, b, KUI_MOD_CTRL);
+        CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_DOWN && m.button == b &&
+              m.modifiers == KUI_MOD_CTRL && m.x == 20 && m.y == 20 && m.last == 1,
+              "a press says its button");
+        press_btn(ui, KUI_EV_POINTER_MOVE, x + 30, y + 10, 0, 0);
+        CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_DRAG && m.button == b &&
+              m.x == 50 && m.y == 30 && m.modifiers == KUI_MOD_CTRL, "a drag says it too");
+        /* another button pressed and let go meanwhile: nothing */
+        uint32_t other = b == 1 ? 3 : 1;
+        press_btn(ui, KUI_EV_POINTER_DOWN, x + 30, y + 10, other, 0);
+        press_btn(ui, KUI_EV_POINTER_UP, x + 30, y + 10, other, 0);
+        CHECK(!kui_message(ui, &m), "the first button owns the drag");
+        press_btn(ui, KUI_EV_POINTER_UP, x + 30, y + 10, b, 0);
+        CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_UP && m.button == b && m.value == 1,
+              "the release says its button");
+        CHECK(!kui_message(ui, &m), "a right drag asks for no menu");
+        press_btn(ui, KUI_EV_POINTER_MOVE, x, y, 0, 0);
+        CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_HOVER && m.button == 0,
+              "a hover holds no button");
+    }
+    /* a right-click that didn't move: DOWN, UP, then the menu, in the window */
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 3, 0);
+    press_btn(ui, KUI_EV_POINTER_UP, x + 2, y + 1, 3, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_DOWN && m.button == 3, "right down");
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_UP && m.button == 3, "right up");
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_MENU && m.msg == 9 && m.button == 0 &&
+          m.x == x + 2 && m.y == y + 1, "then the menu, where it was let go");
+    CHECK(!kui_message(ui, &m), "nothing more");
+    /* the window lost the keys during a middle drag: the drag ends */
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 2, 0);
+    struct kui_event lost = { .size = sizeof lost, .kind = KUI_EV_FOCUS_LOST };
+    kui_event(ui, &lost);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_DOWN && m.button == 2, "middle down");
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_UP && m.button == 2 && m.value == 0,
+          "ended when the window lost the keys");
+    press_btn(ui, KUI_EV_POINTER_UP, x, y, 2, 0);
+    CHECK(!kui_message(ui, &m), "its late release sends nothing");
+    drain_count(ui);
+
+    /* without the flag: today's behaviour */
+    all_buttons_frame(ui, KUI_TRACK);
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 3, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_MENU && m.x == x, "1.1: menu at the press");
+    press_btn(ui, KUI_EV_POINTER_MOVE, x + 30, y, 0, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_HOVER, "1.1: no right drag");
+    press_btn(ui, KUI_EV_POINTER_UP, x + 30, y, 3, 0);
+    CHECK(!kui_message(ui, &m), "1.1: no right release");
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 2, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_MIDDLE && m.button == 0, "1.1: middle");
+    press_btn(ui, KUI_EV_POINTER_UP, x, y, 2, 0);
+    drain_count(ui);
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 1, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_DOWN && m.button == 1, "left: button 1");
+    press_btn(ui, KUI_EV_POINTER_UP, x, y, 1, 0);
+    CHECK(kui_message(ui, &m) && m.what == KUI_WHAT_UP && m.button == 1 && m.value == 1,
+          "left release");
+    drain_count(ui);
+
+    /* the flag means nothing without KUI_TRACK */
+    all_buttons_frame(ui, KUI_ALL_BUTTONS);
+    press_btn(ui, KUI_EV_POINTER_DOWN, x, y, 2, 0);
+    CHECK(!kui_message(ui, &m) || m.what != KUI_WHAT_DOWN, "not tracked: no press");
+    press_btn(ui, KUI_EV_POINTER_UP, x, y, 2, 0);
+    CHECK(kui_version_minor() >= 3, "1.3");
     kui_destroy(ui);
 }
 
@@ -5926,6 +6037,7 @@ int main(int argc, char **argv)
     test_middle_and_modifiers();
     test_tell_size();
     test_asks_menu();
+    test_all_buttons();
     test_arrows_out();
     test_drag_items();
     test_text_select();

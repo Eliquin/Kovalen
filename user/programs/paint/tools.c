@@ -27,11 +27,10 @@
  * preview changed. Committing closes the step (one undo for the whole
  * thing); cancelling (Esc, or Undo while it is open) restores the tiles.
  *
- * Drawing uses colour 1 (the eraser always paints colour 2). A right-click
- * (kui follows only the left button, so it is a click, not a drag) does
- * the click tools' colour-2 work: fill with colour 2, pick into colour 2,
- * zoom out (tools_secondary_click). Positions are the canvas element's
- * pixels (view.c).
+ * Drawing uses colour 1 (the eraser always paints colour 2); the right
+ * button (tools_pointer's button 1) uses colour 2: strokes and shapes in
+ * it, fill with it, pick into it, zoom out. Positions are the canvas
+ * element's pixels (view.c).
  */
 #include "paint.h"
 
@@ -1467,18 +1466,6 @@ void tools_pointer(enum pointer_what what, int32_t x, int32_t y, int button,
         }
         return;
     }
-}
-
-bool tools_secondary_click(int32_t x, int32_t y)
-{
-    if ((app.tool != TOOL_FILL && app.tool != TOOL_PICKER && app.tool != TOOL_MAGNIFIER) ||
-        app.drag != DRAG_NONE || !gfx_rect_contains(app.view.workspace, x, y))
-        return false;
-    struct input_event e = { .type = INPUT_EVENT_POINTER, .x = x, .y = y };
-    on_press(&e, 1);
-    if (app.drag != DRAG_NONE)
-        on_release(&e);
-    return true;
 }
 
 uint64_t tools_next_tick(void)

@@ -20,7 +20,9 @@
  * THE CANVAS is one custom element (kui has no element for a zoomed,
  * scrolled picture with tools on it: TOOLKIT.md 6d). It takes the
  * keyboard raw (KUI_RAW_KEYS: the text tool types, Esc cancels, Space
- * pans), follows the pointer (KUI_TRACK) and both wheels, and hears its
+ * pans), follows the pointer with every button (KUI_TRACK and
+ * KUI_ALL_BUTTONS: the right draws in colour 2, the middle pans) and both
+ * wheels, and hears its
  * size. view.c paints it; the rectangles view.c and tools.c marked as
  * damaged go to kui as its changed parts, so a stroke repaints a few
  * hundred pixels, not the window.
@@ -1295,8 +1297,8 @@ static void canvas(kui_ui *ui)
     kui_row(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW) {
         kui_custom(ui, KUI_KEY("canvas"), .width = KUI_GROW, .height = KUI_GROW,
                    .painter = &canvas_painter, .msg = MSG_CANVAS, .name = name,
-                   .flags = KUI_FOCUSABLE | KUI_RAW_KEYS | KUI_TRACK | KUI_TELL_SIZE |
-                            KUI_SIDEWAYS_WHEEL,
+                   .flags = KUI_FOCUSABLE | KUI_RAW_KEYS | KUI_TRACK | KUI_ALL_BUTTONS |
+                            KUI_TELL_SIZE | KUI_SIDEWAYS_WHEEL,
                    .changed = changed_count > 0 && !changed_all ? changed : NULL,
                    .changed_count = changed_all ? 0 : (uint32_t)changed_count);
         picture_shown(ui);

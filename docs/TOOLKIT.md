@@ -803,7 +803,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Photos | (imgview) | **its title changed**; the window's **opening animation** (`wm_window_animate`) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: only the left button is tracked (K571), a templated segment keeps kui's hairline (K572) |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3 |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys |
 | Kondensar | 1,400 | its title |
 | The desktop's dialogs | - | moved (23 December 2026): each dialog a headless kui app painted into the window's own surface (dialogs.c); the rename field on the wallpaper is still look_edit (K568) |
@@ -969,6 +969,28 @@ is so. `KUI_CURSOR_NONE` hides the pointer over an element (a film
 playing). Each is the program's own call - not an element, so no agent
 reaches it - and a self-test reads them back headless (`kui_app_frames`,
 `kui_app_full_screen`). `kui_version_minor()` is 2.
+
+**Built in 1.3 (23 December 2026, for Paint; the owner's decision):**
+every mouse button on a drawing area. A `KUI_TRACK` custom element that
+also sets `KUI_ALL_BUTTONS` gets the right and middle buttons as it gets
+the left: `KUI_WHAT_DOWN`, `_DRAG` and `_UP`, with the new
+`kui_msg.button` saying which (1 left, 2 middle, 3 right; it is set for
+the left too, flag or not, and 0 on every other message) and
+`.modifiers` the press's. The first button down owns the drag: another
+pressed or let go while it is held sends nothing, and the window losing
+the keys ends it with an UP (`.value` 0). A right press and release
+within 6 points still asks for the element's menu (`KUI_WHAT_MENU`, in
+the window), after the UP instead of at the press, so a program that
+used the right button can let that menu pass; the Menu key, Shift+F10
+and agents ask as before. The middle button's messages replace
+`KUI_WHAT_MIDDLE` on such an element. Without the flag nothing changes,
+and the flag means nothing without `KUI_TRACK`. Paint's canvas uses it:
+a right-drag draws in colour 2, a middle-drag pans. Host checks in
+kui_core_test.c (`test_all_buttons`: each button's press, drag and
+release, a second button ignored, the right-click's menu after a click
+and none after a drag, the focus lost mid-drag, and 1.1's behaviour
+without the flag); the tree fuzzer now sets 1.1-1.3's flags too.
+`kui_version_minor()` is 3.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

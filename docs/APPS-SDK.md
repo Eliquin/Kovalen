@@ -329,7 +329,9 @@ it only grows, so an app built against 1.0 keeps building
 (docs/TOOLKIT.md section 7b). An app that uses something added later in
 1.x can check `kui_version_minor()` at run time (1.1: titles, tray,
 watched handles, drag and drop, more windows; 1.2: frames paced by the
-screen, full screen and a hidden pointer, for players and games).
+screen, full screen and a hidden pointer, for players and games; 1.3:
+`KUI_ALL_BUTTONS`, right- and middle-button drags on a drawing area,
+`kui_msg.button` saying which).
 
 An app in C uses Kovalen UI from the bridge: `#include "kui/kui.h"`,
 compile with `KOVALEN_MUSL_CFLAGS`, link with `KOVALEN_MUSL_LIBS`.

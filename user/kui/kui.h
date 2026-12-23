@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 2             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 3             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -474,8 +474,27 @@ enum kui_button_style {
                                            sideways wheel never reaches the
                                            element (1.0 programs don't read
                                            .last). Notepad's text */
+#define KUI_ALL_BUTTONS (1u << 13)      /* 1.3: a KUI_TRACK element follows the
+                                           right and middle buttons too: each
+                                           sends KUI_WHAT_DOWN, _DRAG and _UP
+                                           as the left does, kui_msg.button
+                                           saying which (1 left, 2 middle, 3
+                                           right; .modifiers the press's). The
+                                           first button down owns the drag:
+                                           another pressed or let go while it
+                                           is held sends nothing. A right
+                                           press and release that didn't move
+                                           (6 points) then also sends
+                                           KUI_WHAT_MENU, as a right-click
+                                           does without the flag (after the
+                                           UP, not at the press); the middle
+                                           button sends these instead of
+                                           KUI_WHAT_MIDDLE. Without the flag
+                                           nothing changes. Paint's canvas:
+                                           right-drag draws in colour 2,
+                                           middle-drag pans */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x1FFFu      /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x3FFFu      /* 1.3: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -1351,6 +1370,11 @@ struct kui_msg {
                                            (kui_window_open's number; 0 the
                                            main window, and every message
                                            not from an element)              */
+    /* 1.3 */
+    uint32_t button;                    /* a KUI_TRACK element's DOWN, DRAG
+                                           and UP: the button held (1 left,
+                                           2 middle, 3 right: KUI_ALL_BUTTONS);
+                                           0 for every other message         */
 };
 /* Take the oldest waiting message: true and *out filled, or false. */
 bool kui_message(kui_ui *ui, struct kui_msg *out);

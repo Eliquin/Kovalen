@@ -26,15 +26,18 @@
  *   arrows                         nudge the selection (Shift: 10 pixels);
  *                                  without one, scroll
  *   PgUp / PgDn                    scroll a page
- *   Space + drag                   move the picture in the window
+ *   Space + drag, middle-drag      move the picture in the window
  *   Esc                            cancel what is being drawn
  *   Alt+F / E / V / I, F10         the menus; Shift+F10 or the Menu key:
  *                                  the picture's menu
  *   Ctrl+Q                         exit
  *
  * The wheel scrolls (Shift: sideways), Ctrl+wheel zooms around the
- * pointer. A right-click picks colour 2 with the fill and the picker,
- * zooms out with the magnifier, and opens the picture's menu otherwise.
+ * pointer. The right button works in colour 2 as today: it draws with
+ * the pencil, brushes and shapes, fills, picks into colour 2 and zooms
+ * out with the magnifier; with the selection and text tools (or outside
+ * the picture's room) a right-click opens the picture's menu. The canvas
+ * asks kui for every button (KUI_ALL_BUTTONS, kui 1.3).
  *
  * THIS FILE is the program around the picture core: the arguments and
  * the settings, the UPDATE of the kui app (every message the window
@@ -1864,6 +1867,59 @@ static bool press_scrollbars(int32_t x, int32_t y)
     return false;
 }
 
+/* A right press that did the tool's colour-2 work: the menu kui sends
+ * after its release (a right-click that didn't move) is not wanted. */
+static bool right_used;
+
+/* The tools that take the right button (the others: the menu). */
+static bool right_draws(int32_t x, int32_t y)
+{
+    return app.tool != TOOL_SELECT_RECT && app.tool != TOOL_SELECT_FREE &&
+           app.tool != TOOL_TEXT && gfx_rect_contains(app.view.workspace, x, y) &&
+           look_scrollbar_hit(&app.view.vbar, x, y) == LOOK_SCROLL_NONE &&
+           look_scrollbar_hit(&app.view.hbar, x, y) == LOOK_SCROLL_NONE;
+}
+
+/* The middle button: the picture moves with the pointer. */
+static void pan_start(int32_t x, int32_t y)
+{
+    tools_pointer(POINTER_UP, x, y, 0, 0);  /* (a lost drag ends first) */
+    app.drag = DRAG_PAN;
+    app.drag_x = x;
+    app.drag_y = y;
+    drag.pan_x = app.view.scroll_x;
+    drag.pan_y = app.view.scroll_y;
+}
+
+static void pointer_down(int32_t x, int32_t y, uint32_t modifiers);
+
+static void pointer_down_with(int32_t x, int32_t y, uint32_t button, uint32_t modifiers)
+{
+    right_used = false;
+    if (button == 1) {
+        pointer_down(x, y, modifiers);
+        return;
+    }
+    track_mouse(x, y);
+    menus_close();
+    if (app.full_screen) {
+        set_full_screen(false);             /* any click ends full screen */
+        right_used = true;
+        return;
+    }
+    if (app.drag == DRAG_THUMB || app.drag == DRAG_PAN)
+        app.drag = DRAG_NONE;               /* (an up that never came) */
+    if (button == 2) {
+        if (gfx_rect_contains(app.view.workspace, x, y))
+            pan_start(x, y);
+        return;
+    }
+    if (button == 3 && right_draws(x, y)) {
+        right_used = true;
+        tools_pointer(POINTER_DOWN, x, y, 1, input_modifiers(modifiers));
+    }
+}
+
 static void pointer_down(int32_t x, int32_t y, uint32_t modifiers)
 {
     track_mouse(x, y);
@@ -1877,12 +1933,7 @@ static void pointer_down(int32_t x, int32_t y, uint32_t modifiers)
     if (press_scrollbars(x, y))
         return;
     if (app.space_held && gfx_rect_contains(app.view.workspace, x, y)) {
-        tools_pointer(POINTER_UP, x, y, 0, 0);  /* (a lost drag ends first) */
-        app.drag = DRAG_PAN;
-        app.drag_x = x;
-        app.drag_y = y;
-        drag.pan_x = app.view.scroll_x;
-        drag.pan_y = app.view.scroll_y;
+        pan_start(x, y);
         return;
     }
     tools_pointer(POINTER_DOWN, x, y, 0, input_modifiers(modifiers));
@@ -1962,7 +2013,7 @@ static void on_canvas(const struct kui_msg *m)
         }
         return;
     case KUI_WHAT_DOWN:
-        pointer_down(m->x, m->y, m->modifiers);
+        pointer_down_with(m->x, m->y, m->button == 0 ? 1 : m->button, m->modifiers);
         return;
     case KUI_WHAT_DRAG:
         pointer_drag(m->x, m->y, m->modifiers);
@@ -1973,25 +2024,19 @@ static void on_canvas(const struct kui_msg *m)
     case KUI_WHAT_WHEEL:
         wheel(m->value, m->last == KUI_WHEEL_SIDEWAYS, m->modifiers);
         return;
-    case KUI_WHAT_MENU: {
-        /* A right-click (window pixels): colour 2 for the tools that
-         * take a click of it; else the picture's menu. By keys or an
-         * agent: the menu. */
+    case KUI_WHAT_MENU:
+        /* The picture's menu (window pixels): a right-click the tool
+         * didn't use, the Menu key, Shift+F10 or an agent. */
+        if (m->source == KUI_SOURCE_PERSON && right_used) {
+            right_used = false;             /* the right button drew */
+            return;
+        }
         if (app.full_screen) {
             set_full_screen(false);
             return;
         }
-        struct gfx_rect r;
-        if (m->source == KUI_SOURCE_PERSON && app.kui != NULL &&
-            kui_rect_of(kui_app_ui(app.kui), ui_canvas_id(), &r) &&
-            gfx_rect_contains(r, m->x, m->y)) {
-            track_mouse(m->x - r.x, m->y - r.y);
-            if (tools_secondary_click(m->x - r.x, m->y - r.y))
-                return;
-        }
         context_open(m->x, m->y);
         return;
-    }
     default:
         return;
     }

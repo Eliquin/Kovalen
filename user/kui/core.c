@@ -504,6 +504,8 @@ static void take_props(struct kui_node *n, const struct kui_props *given)
     if (n->kind != KUI_CUSTOM || n->p.msg == 0)
         n->p.flags &= ~(KUI_TRACK | KUI_RAW_KEYS | KUI_TELL_SIZE);  /* only a custom
                                                                        with a message */
+    if (!(n->p.flags & KUI_TRACK))
+        n->p.flags &= ~KUI_ALL_BUTTONS;     /* 1.3: only a tracked element */
     if (n->p.msg == 0 || n->kind == KUI_LIST || n->kind == KUI_SHAREBAR || n->kind == KUI_ITEM ||
         n->kind == KUI_SHARE || n->kind == KUI_LAYER)
         n->p.flags &= ~KUI_ASKS_MENU;   /* 1.1: a control with a message (these
@@ -1718,7 +1720,16 @@ static void track_msg_mods(struct kui_ui *ui, int32_t i, uint32_t what, int32_t 
                          .source = KUI_SOURCE_PERSON, .what = what, .x = x - n->r.x,
                          .y = y - n->r.y, .value = value, .last = last,
                          .modifiers = modifiers };
+    if (what == KUI_WHAT_DOWN || what == KUI_WHAT_DRAG || what == KUI_WHAT_UP)
+        m.button = ui->press_button;    /* 1.3: which button the press holds */
     post(ui, &m);
+}
+
+/* 1.3: a tracked element's press that a button holds (KUI_ALL_BUTTONS:
+ * the first button down owns the drag). */
+static bool track_held(const struct kui_ui *ui)
+{
+    return ui->press_button != 0 && tracked(ui, node_of(ui, ui->pressed));
 }
 
 /* (the modifiers of the press: a drag's and a release's are the press's) */
@@ -2899,6 +2910,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
     case KUI_EV_MODIFIERS:
         break;
     case KUI_EV_POINTER_DOWN: {
+        if (track_held(ui)) {           /* 1.3: another button during a drag:
+                                           the press keeps its place and keys */
+            result |= KUI_HANDLED;
+            break;
+        }
         ui->focus_visible = ui->focus_always;
         ui->press_mods = e->modifiers;
         ui->press_x = e->x;
@@ -2907,6 +2923,22 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
             result |= KUI_HANDLED;
             break;
+        }
+        if (e->button == 2 || e->button == 3) {
+            /* 1.3: a KUI_ALL_BUTTONS element takes the right and middle
+             * buttons as it takes the left: a press, a drag, a release */
+            int32_t i = target_at(ui, e->x, e->y);
+            if (tracked(ui, i) && (ui->nodes[i].p.flags & KUI_ALL_BUTTONS) &&
+                !(kui__state(ui, i) & KUI_ST_DISABLED)) {
+                ui->hot = ui->pressed = ui->nodes[i].id;
+                ui->press_button = (uint8_t)e->button;
+                if (kui__focusable(&ui->nodes[i]))
+                    ui->focus = ui->nodes[i].id;
+                ui->click_id = 0;       /* no double-click across buttons */
+                track_msg(ui, i, KUI_WHAT_DOWN, e->x, e->y, 0, 1);
+                result |= KUI_HANDLED;
+                break;
+            }
         }
         if (e->button == 3) {           /* a right-click: a menu about it */
             int32_t i = target_at(ui, e->x, e->y);
@@ -2967,6 +2999,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 ui->slid = sp->id;
                 ui->slid_value = sp->p.value;
             }
+            ui->press_button = tracked(ui, i) ? 1 : 0;
             if (tracked(ui, i)) {       /* its press, with the clicks so far */
                 kui_id last_click = ui->click_id;
                 bool twice = !double_click(ui, i, e) && last_click == ui->nodes[i].id &&
@@ -2996,12 +3029,31 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_POINTER_UP: {
+        if (track_held(ui)) {           /* let go, wherever the pointer is */
+            if (e->button != ui->press_button) {
+                result |= KUI_HANDLED;  /* 1.3: not the button that holds it */
+                break;
+            }
+            int32_t held = node_of(ui, ui->pressed);
+            int32_t i = target_at(ui, e->x, e->y);
+            ui->reveal = 0;
+            track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
+            ui->pressed = 0;
+            ui->press_button = 0;
+            int32_t far = kui__px(ui, 6);
+            int32_t dx = e->x - ui->press_x, dy = e->y - ui->press_y;
+            if (e->button == 3 && dx <= far && -dx <= far && dy <= far && -dy <= far)
+                menu_request(ui, held, e->x, e->y, KUI_SOURCE_PERSON, 0);  /* 1.3: a
+                                                   right-click that didn't drag */
+            result |= KUI_HANDLED;
+            break;
+        }
         if (e->button != 1)
             break;
         int32_t i = target_at(ui, e->x, e->y);
         ui->reveal = 0;
         int32_t held = node_of(ui, ui->pressed);
-        if (tracked(ui, held)) {        /* let go, wherever the pointer is */
+        if (tracked(ui, held)) {        /* (a press it took before it tracked) */
             track_msg(ui, held, KUI_WHAT_UP, e->x, e->y, i == held, 0);
             ui->pressed = 0;
             result |= KUI_HANDLED;
@@ -3249,6 +3301,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
             const struct kui_node *t = &ui->nodes[node_of(ui, ui->pressed)];
             track_msg(ui, node_of(ui, ui->pressed), KUI_WHAT_UP, t->r.x, t->r.y, 0, 0);
         }
+        ui->press_button = 0;
         tip_hide(ui);
         ui->tip_over = ui->tip_blocked = 0;
         ui->menu_hover = 0;
