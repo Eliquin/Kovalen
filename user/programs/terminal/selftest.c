@@ -502,7 +502,7 @@ static void test_schemes_and_prefs(void)
  * hashed. Taken on the old window before the move to kui (TK7) and
  * compared side by side after it: the text, the tabs and the scroll bar
  * look as before; the find bar, the menu and Preferences are kui's own
- * controls. A changed hash is printed with the new number; the picture is
+ * controls (the owner kept kui's look, 23 December 2026). A changed hash is printed with the new number; the picture is
  * looked at (--golden-out) before the number here changes. */
 static void test_pictures(void)
 {
