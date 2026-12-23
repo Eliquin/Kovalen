@@ -174,6 +174,7 @@ Every program that saves a file now goes through this path:
 | Paint (`paint/fileio.c`) | `file_save_*` |
 | Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
 | Music's library cache (`music/library.c`) | `file_save_atomic` |
+| Music's playlists and saved queue (`music/playlist.c`) | `file_save_atomic` |
 | Search's index (`search/persist.c`) | `file_save_*` (the new file 0600) |
 | The settings library (`lib/settings.c`) | `NAME.new`, sync, `file_replace` (retrying -EBUSY) |
 | The calendar library (`lib/calendar.c`) | the same |

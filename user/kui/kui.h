@@ -442,8 +442,16 @@ enum kui_button_style {
                                            .msg with KUI_WHAT_MENU (.value its
                                            .value; .x, .y in the window). Task
                                            Manager's column chooser */
+#define KUI_ARROWS_OUT (1u << 10)       /* 1.1 (TK7): a list (not a several-at-
+                                           once one) leaves the plain arrow
+                                           keys and Space to the program
+                                           (keys_msg): a player whose arrows
+                                           seek and set the volume. PgUp,
+                                           PgDn, Home, End and Enter, and the
+                                           pointer, still work the list.
+                                           Music's song table */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x3FFu       /* 1.1: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0x7FFu       /* 1.1: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {
@@ -568,7 +576,8 @@ struct kui_props {
     uint16_t          min_height, max_height;
     struct kui_edges  pad;
     uint16_t          gap;              /* points between children (a list:
-                                           between its items, TK4c)           */
+                                           between its items, TK4c; 1.1:
+                                           tiles across as well as down)     */
     uint8_t           align_x, align_y; /* enum kui_align                     */
     uint8_t           columns;          /* KUI_GRID: 0 or 1 is one column     */
     uint8_t           variant;          /* a control's built-in look: KUI_BUTTON
@@ -614,7 +623,9 @@ struct kui_props {
     uint8_t           placement;        /* KUI_LAYER: enum kui_placement      */
     kui_id            anchor;           /* KUI_LAYER: placed by this element  */
     int32_t           at_x, at_y;       /* KUI_PLACE_AT: pixels in the window */
-    const char       *detail;           /* a menu item's shortcut (copied)    */
+    const char       *detail;           /* a menu item's shortcut (copied);
+                                           1.1: a nav item's too, for its
+                                           template's DETAIL part (a count)  */
     /* TK3c */
     const char       *tooltip;          /* shown after the pointer rests on it
                                            half a second (copied; at most 512

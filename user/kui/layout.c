@@ -433,8 +433,9 @@ static void hand_down_widths(struct kui_ui *ui)
             /* rows as wide as the list; tiles their own width, as many
              * across as fit (kui_list_open asks for that many) */
             int32_t w = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner;
-            n->list_cols = n->p.variant == KUI_LIST_TILES && w > 0 && inner / w > 1
-                         ? (uint32_t)(inner / w) : 1;
+            int32_t step = kui__tile_step(ui, n), gap = kui__px(ui, n->p.gap);
+            n->list_cols = n->p.variant == KUI_LIST_TILES && step > 0 && (inner + gap) / step > 1
+                         ? (uint32_t)((inner + gap) / step) : 1;
             for (int32_t c = n->first; c != KUI_NONE; c = ui->nodes[c].next)
                 ui->nodes[c].r.w = w;
         } else {
@@ -601,7 +602,7 @@ static void place_children(struct kui_ui *ui, uint32_t i)
             uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
             uint64_t index = (uint64_t)n->list_first + seq;
             int64_t ih = kui__item_step(ui, n);
-            int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__item_w(ui, n) : inner_w;
+            int64_t iw = n->p.variant == KUI_LIST_TILES ? kui__tile_step(ui, n) : inner_w;
             k->r.y = offset(list_y0 + (int64_t)(index / cols) * ih);
             k->r.x = offset((int64_t)x0 + (int64_t)(index % cols) * iw);
             break;

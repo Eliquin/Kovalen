@@ -256,6 +256,7 @@ static inline bool kui__as_row(uint8_t kind)
 int32_t kui__item_h(const struct kui_ui *ui, const struct kui_node *list);
 int32_t kui__item_step(const struct kui_ui *ui, const struct kui_node *list);
 int32_t kui__item_w(const struct kui_ui *ui, const struct kui_node *list);
+int32_t kui__tile_step(const struct kui_ui *ui, const struct kui_node *list);   /* 1.1 */
 
 /* date.c: Monday 0 ... Sunday 6 of a valid date; a month's length. */
 int32_t kui__weekday(int32_t date);
