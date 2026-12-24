@@ -345,6 +345,22 @@ def music(path):
     finish(img, path)
 
 
+def recorder(path):
+    """Recorder: a white microphone on its stand, on a red rounded square."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (240, 84, 84, 255),
+                                                 (176, 32, 60, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    d.rounded_rectangle([s(19), s(10), s(29), s(29)], radius=s(5), fill=white)   # the head
+    d.arc([s(14.5), s(16), s(33.5), s(33)], start=0, end=180, fill=white, width=s(2.2))
+    d.rectangle([s(22.9), s(32.5), s(25.1), s(37)], fill=white)                    # the stem
+    d.rounded_rectangle([s(17.5), s(36), s(30.5), s(38.4)], radius=s(1.2), fill=white)
+    finish(img, path)
+
+
 def task_manager(path):
     """Task Manager: a dark monitor showing a busy-processor graph."""
     img = canvas()
@@ -651,6 +667,7 @@ def main():
     task_manager(f"{out}/taskmgr.bmp")
     system_monitor(f"{out}/sysmon.bmp")
     music(f"{out}/music.bmp")
+    recorder(f"{out}/recorder.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")

@@ -1417,10 +1417,32 @@ report, mute, apps, deny/forget, stop). SYS_AUDIO ops 15-27 appended
 (`AUDIO_OP_COUNT` stays 15 for the frozen interface; `AUDIO_OP_END`).
 QEMU's microphone is fed a 1 kHz tone through an ALSA file PCM over a
 FIFO (tests/mic-tone.py) and recorded by
-`microphone_records_the_tone_fed_to_qemu`.
-Tested together with the Recorder (the next commit, which records the
-results here).
-Open: K660-K664, K667, K668.
+`microphone_records_the_tone_fed_to_qemu`. Stage 2: the Recorder
+(`user/programs/recorder`, Start menu): record, pause, stop with a level
+meter and the time, the recordings in ~/Recordings (safe save), play with
+a position slider, rename, delete (asks), Save as and Open through the
+system chooser; a strict WAV reader with a host test and a fuzzer
+(`make fuzz-wav`); `--selftest` with a fake microphone and speaker and
+five golden pictures; Record, Rename and Delete person-only.
+Bugs the new tests found and fixed: a capture start handed over the
+whole stale input ring at once (LPIB less the FIFO taken round the ring
+before LPIB passed the FIFO; `capture_records_reads_and_stops_the_input_
+when_closed` read 1/3 s in 0 ms), a 0 byte inside the microphone store
+cut a subject short, `path:` subjects need not have been absolute and
+`app:`/`bin:` names could hold '/'. The QEMU test machine now has two
+codecs when the tone is fed (playing on the timer-paced "none" back end,
+recording from ALSA paced by `in.buffer-length`; ALSA's null device took
+sound as fast as it came and broke the playing clock tests).
+Tests (QEMU without KVM, the combined branch): `make test-one REPEAT=2
+KTEST=hda_,capture_,mic_,microphone_,audio_,musl_audio,the_audio_command,
+portalk,the_file_chooser,the_recorder,desktop_shell,the_settings_app`
+124/124 on 1 CPU and 124/124 on 4 CPUs; `make host-tests` (the WAV
+reader 3353 checks under ASan/UBSan); `make fuzz-wav-quick` 1.7 million
+runs, no crash. The launcher's golden pictures changed for the new
+Recorder entry (six hashes in shellscene.c, looked at). Not run: the
+full `make test`, the Legion (K668). A fresh security review of the new
+kernel surface (docs/AUDIO.md section 4) is still to do.
+Open: K660-K668.
 
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
@@ -3563,6 +3585,8 @@ confirming.
 | K662 | Capture is 48 kHz 16-bit only (mono or stereo); a program wanting another rate or format converts it itself. Add resampling in the kernel's pump only if programs need it | microphone | open |
 | K663 | Without a desktop (a text console session) nobody can answer AUDIO_MIC_ASK: the question runs out after 120 s and the program is refused (root's programs still record). A console question (or `audio allow SUBJECT` for root) if wanted | microphone | open |
 | K664 | Combo headset jacks on Realtek codecs often need vendor verbs (COEF) to switch the jack to headset-mic mode; the driver sets only the standard verbs. Check the Legion's report and a headset recording; add the codec's sequence (learned from its datasheet or read from Linux's patch_realtek.c, never copied) if it records silence | microphone | open |
+| K665 | The Recorder keeps a recording in memory (at most 30 minutes, 165 MiB) and writes it at Stop; stream long recordings to the disk as they are made (a WAV whose sizes are written last, with a safe save at the end) | microphone | open |
+| K666 | The Recorder opens PCM WAV only (8/16/24-bit, 8-48 kHz, mono or stereo); no float, no compressed formats, no 96 kHz files (refused with the reader's words). Music's decoders could be shared later | microphone | open |
 | K667 | QEMU's HD Audio has no jack presence changes, so plugging and pulling a headset (recording moves between inputs) is tested only through the driver's test hooks; check it on the Legion | microphone | open |
 | K668 | The microphone needs the Legion: `sudo audio report` (send it back), recording from a headset in the Recorder, the question window, the indicator's Stop, Settings' mute and Turn off | microphone | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |

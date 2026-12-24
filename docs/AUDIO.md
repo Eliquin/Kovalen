@@ -1,4 +1,4 @@
-# Sound: playing and the microphone
+# Sound: playing, the microphone and the Recorder
 
 How Kovalen plays and records sound, who may record, and how a person
 sees and stops it. The code: `src/drivers/audio/` (Intel HD Audio and the
@@ -6,7 +6,8 @@ mixer), `src/proc/syscall_audio.c` (SYS_AUDIO), `src/abi/audio.h` (the
 contract, with every argument and error), `user/commands/audio.c`, the
 desktop's indicator (`user/programs/desktop/micpill.c`), the question
 window (`user/programs/portalk/micask.c`), Settings > Privacy & Security >
-Microphone (`user/programs/settings/page_microphone.c`).
+Microphone (`user/programs/settings/page_microphone.c`) and the Recorder
+(`user/programs/recorder/`).
 
 ## 1. The microphone path
 
@@ -91,7 +92,7 @@ kernel (`src/drivers/audio/mic_access.c`):
   an app shows as they are.
 
 **Seeing and stopping.** While anything records, the desktop shows a
-pill at the top of the screen: a red dot, "NAME is using the
+pill at the top of the screen: a red dot, "Recorder is using the
 microphone" (or how many apps), and **Stop**, which ends every listed
 stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`).
 **Settings > Privacy & Security > Microphone** has the global mute (the
@@ -122,7 +123,39 @@ permission store's parser (`mic_access.c`, fuzzed by
 `mic_store_refuses_every_damaged_file`), NHLT parsing (`hda_report.c`,
 bounded by the table's own length) and the input half of the HDA driver.
 
-## 5. Testing with sound in QEMU
+## 5. The Recorder
+
+`recorder` (Start menu: Recorder) is a small sound recorder in the
+manner of Windows 11's: record, pause, stop with a live level meter and
+the time; the recordings listed newest first (from `~/Recordings`, made
+when missing) with their lengths; play with a position slider; rename,
+delete (asks first), Save as (the system file chooser; the file is put
+in place only when written whole), Open (any 8/16/24-bit PCM WAV, 8-48
+kHz, mono or stereo). Recordings are 48 kHz 16-bit mono WAV, saved with
+a safe save (docs/SAFE_SAVING.md) as "Recording N". At most 30 minutes
+are kept in memory (K665: longer ones streamed to disk).
+
+- **Permission.** The first Record asks; the window says "Waiting for
+  your answer" until the person answers in the system's window, then
+  records. A refusal shows the kernel's rule and where to change it.
+- **Stopped from outside.** Stop on the indicator, Turn off in Settings
+  or a failing microphone end the recording; what was recorded is kept
+  and saved, and the window says why.
+- **Agents.** Every control is named and the state is in the meaning
+  tree (status, time, position). An agent may play, pause, open and list;
+  Record, Rename and Delete are the person's (KUI_PERSON_ONLY), and the
+  kernel refuses an agent the microphone in any case.
+- **The WAV reader** (`wav.c`) is strict: RIFF sizes checked against the
+  file, chunks bounded, one `fmt ` before `data`, PCM only (WAVE_FORMAT_
+  EXTENSIBLE with the PCM sub-format), block size and byte rate must
+  agree, at most 512 MiB of data. It has a host test
+  (`tests/host/wav_test.c`) and a fuzzer (`tools/fuzz/wav`).
+- **Tests.** `recorder --selftest` runs everything with a fake
+  microphone and speaker on the real file system, plus the golden
+  pictures (dark, light, 150%, high contrast, recording); the KTEST
+  `the_recorder_passes_its_selftest` runs it.
+
+## 6. Testing with sound in QEMU
 
 `tests/run-tests.sh` feeds QEMU's HDA microphone a 1 kHz tone when it
 can: QEMU's ALSA back end reads an ALSA "file" PCM whose input is a FIFO

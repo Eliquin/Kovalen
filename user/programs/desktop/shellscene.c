@@ -88,7 +88,7 @@ struct shot {
     uint64_t contrast;                  /* high contrast's (TK9)             */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull, 0x8d1ed77781033869ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0xeb5859aca36427f7ull, 0xa5deb802c4bde41full, 0x909fb70ec7a18e58ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
     { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x19af1cd6eb5777ffull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x66fa9501b0ffc025ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0x566c3034d5d000caull },
     { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull, 0x4136a27da31f14e7ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
 };
@@ -419,13 +419,13 @@ int shell_scene(void)
         int32_t gap;
         uint64_t expected;
     } shape_shots[] = {
-        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x98fb228f3cc1e503ull },
-        { "shell-left", "apps", "left", 56, false, 4, 0xa7a711afa08ef884ull },
+        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x99f34c7a8b2bc294ull },
+        { "shell-left", "apps", "left", 56, false, 4, 0xda07b74ed9c0b75aull },
         { "shell-left-calendar", "clock", "left", 56, false, 4, 0xd962c62ce4e48a0bull },
         { "shell-right", "windows", "right", 56, false, 4, 0x5cf2d2978f1c5515ull },
         { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
         { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
-        { "shell-gap0", "apps", "top", 28, false, 0, 0xf6dc916fbe07aa22ull },
+        { "shell-gap0", "apps", "top", 28, false, 0, 0x4abce352fc317ea1ull },
         { "shell-autohide", NULL, "top", 28, true, 4, 0x4744ba7c5cbed732ull },
     };
     for (size_t i = 0; i < sizeof shape_shots / sizeof shape_shots[0]; i++) {

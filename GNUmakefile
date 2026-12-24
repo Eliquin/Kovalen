@@ -932,6 +932,8 @@ include tools/fuzz/kosh/fuzz.mk
 # ... and of the Task Manager's JSON string writer (TK7); adds
 # fuzz-taskmgr-quick to `make test`.
 include tools/fuzz/taskmgr/fuzz.mk
+# ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
+include tools/fuzz/wav/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1000,6 +1002,20 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# The Recorder's WAV reader and writer (user/programs/recorder/wav.c) with
+# the sanitizers: each kind of file, each refusal, the conversions, and
+# random damage.
+build/host/wav_test: tests/host/wav_test.c user/programs/recorder/wav.c \
+                     user/programs/recorder/wav.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/programs/recorder -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/wav_test.c user/programs/recorder/wav.c -o $@
+.PHONY: wav-host-test
+wav-host-test: build/host/wav_test
+	@printf '==> host check: '; build/host/wav_test
+host-tests: wav-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
