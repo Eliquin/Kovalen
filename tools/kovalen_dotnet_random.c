@@ -31,8 +31,13 @@
 int32_t minipal_get_cryptographically_secure_random_bytes(uint8_t *buffer, int32_t length);
 void minipal_get_non_cryptographically_secure_random_bytes(uint8_t *buffer, int32_t length);
 
-/* Fill buffer[0, length) from the kernel's generator; 0, or -1 on failure. */
-static int32_t fill(uint8_t *buffer, int32_t length)
+int32_t kovalen_random_fill(uint8_t *buffer, int32_t length);
+
+/* Fill buffer[0, length) from the kernel's generator; 0, or -1 on failure.
+ * Also used for the runtime's stack-guard cookie
+ * (tools/kovalen_dotnet_cookie.c), and its name is what the link wrapper
+ * looks for in the linked program. */
+int32_t kovalen_random_fill(uint8_t *buffer, int32_t length)
 {
     if (length < 0 || (length > 0 && buffer == NULL))
         return -1;
@@ -51,11 +56,11 @@ static int32_t fill(uint8_t *buffer, int32_t length)
 
 int32_t minipal_get_cryptographically_secure_random_bytes(uint8_t *buffer, int32_t length)
 {
-    return fill(buffer, length);
+    return kovalen_random_fill(buffer, length);
 }
 
 void minipal_get_non_cryptographically_secure_random_bytes(uint8_t *buffer, int32_t length)
 {
-    if (fill(buffer, length) != 0)
+    if (kovalen_random_fill(buffer, length) != 0)
         abort();                    /* never predictable bytes instead */
 }

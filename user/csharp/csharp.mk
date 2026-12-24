@@ -161,12 +161,13 @@ csharp-check-test: $(CSHARP_DIR)/prog/cshello $(CSHARP_DEPS) tests/rust/mangle_e
 	@python3 -c 'import sys; p = sys.argv[1]; b = open(p, "rb").read(); \
 	    k = b"\0Kovalen.Props.Version\0"; assert b.count(k) == 1, "the mark is not there once"; \
 	    open(p, "wb").write(b.replace(k, b"\0Kovalen.Props.Versiom\0"))' $(CSHARP_CHECK)/unmarked
-	@for kind in dyn interp wx; do \
+	@for kind in dyn interp wx xstack nostack; do \
 	    python3 tests/rust/mangle_elf.py $(CSHARP_DIR)/prog/cshello $(CSHARP_CHECK)/$$kind $$kind \
 	        || exit 1; done
 	@for t in "plain|no __managedcode section" "unmarked|no Kovalen.Props.Version" \
 	          "dyn|not a fixed-address executable" "interp|has PT_INTERP" \
-	          "wx|writable and executable"; do \
+	          "wx|writable and executable" "xstack|asks for an executable stack" \
+	          "nostack|no PT_GNU_STACK"; do \
 	    kind=`echo "$$t" | cut -d'|' -f1`; want=`echo "$$t" | cut -d'|' -f2`; \
 	    if tools/csharp_check_program.sh $(CSHARP_CHECK)/$$kind $(MUSL_LIBC) \
 	            2> $(CSHARP_CHECK)/$$kind.err; then \
@@ -198,4 +199,16 @@ csharp-check-test: $(CSHARP_DIR)/prog/cshello $(CSHARP_DEPS) tests/rust/mangle_e
 	    echo "csharp-check-test: the linker wrapper took an unknown minipal random.c.o"; exit 1; fi
 	@grep -q "random.c.o is not the one this wrapper knows" $(CSHARP_CHECK)/link.err || \
 	    { cat $(CSHARP_CHECK)/link.err; echo "csharp-check-test: unknown minipal: wrong refusal"; exit 1; }
-	@echo "==> csharp check: a raw system call in linked C code, a program without NativeAOT code or Kovalen.props, a PIE, PT_INTERP and W+X are refused; the linker wrapper refuses PIE, shared, other targets and linkers, and a runtime whose cookie or random bytes it doesn't know"
+	@if tools/kovalen-dotnet-link -o $(CSHARP_CHECK)/never tests/csharp/plain.c \
+	        2> $(CSHARP_CHECK)/link.err; then \
+	    echo "csharp-check-test: the linker wrapper linked without the runtime's archives"; exit 1; fi
+	@grep -q "did not pass libRuntime.\*GC.a libaotminipal.a by path" $(CSHARP_CHECK)/link.err || \
+	    { cat $(CSHARP_CHECK)/link.err; echo "csharp-check-test: no archives: wrong refusal"; exit 1; }
+	@for a in -laotminipal -lRuntime.WorkstationGC @$(CSHARP_CHECK)/link.rsp; do \
+	    if tools/kovalen-dotnet-link $$a -o $(CSHARP_CHECK)/never tests/csharp/plain.c \
+	            2> $(CSHARP_CHECK)/link.err; then \
+	        echo "csharp-check-test: the linker wrapper took $$a"; exit 1; fi; \
+	    grep -q "refusing $$a" $(CSHARP_CHECK)/link.err || \
+	        { cat $(CSHARP_CHECK)/link.err; echo "csharp-check-test: $$a: wrong refusal"; exit 1; }; \
+	done
+	@echo "==> csharp check: a raw system call in linked C code, a program without NativeAOT code or Kovalen.props, a PIE, PT_INTERP and W+X are refused; the linker wrapper refuses PIE, shared, other targets and linkers, a runtime whose cookie or random bytes it doesn't know, a link without the runtime's archives, -l forms and response files; an executable stack or none stated"

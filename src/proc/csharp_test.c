@@ -50,8 +50,8 @@ struct cs_run {
 /* Run argv as a user with environment `env` (NULL: the account's), its
  * standard output and error in OUT, for at most `seconds`; a run that
  * takes longer is killed (code -ETIMEDOUT). */
-static struct cs_run run_cs_env(const char *const *argv, size_t argc, uint32_t seconds,
-                                const struct spawn_env *env)
+static struct cs_run run_cs_sampled(const char *const *argv, size_t argc, uint32_t seconds,
+                                    const struct spawn_env *env, size_t *most_regions)
 {
     struct cs_run r = { .code = -EIO };
     struct vfs_file *log = NULL;
@@ -83,7 +83,22 @@ static struct cs_run run_cs_env(const char *const *argv, size_t argc, uint32_t s
         return r;
     }
     int code = 0;
-    if (process_wait(p, &code, false, timer_deadline_ms((uint64_t)seconds * 1000)) < 0) {
+    uint64_t deadline = timer_deadline_ms((uint64_t)seconds * 1000);
+    bool ended = false;
+    if (most_regions != NULL) {
+        /* Its region count, every 10 ms while it runs (a sample: read
+         * without the memory lock). */
+        *most_regions = 0;
+        while (!ended && timer_ticks() < deadline) {
+            size_t now = __atomic_load_n(&p->region_count, __ATOMIC_RELAXED);
+            if (now > *most_regions)
+                *most_regions = now;
+            ended = process_wait(p, &code, false, timer_deadline_ms(10)) >= 0;
+        }
+    } else {
+        ended = process_wait(p, &code, false, deadline) >= 0;
+    }
+    if (!ended) {
         process_kill(p);
         process_wait(p, &code, false, WAIT_FOREVER);
         code = -ETIMEDOUT;
@@ -104,6 +119,12 @@ static struct cs_run run_cs_env(const char *const *argv, size_t argc, uint32_t s
     vfs_unlink(OUT);
     vfs_unlink(IN);
     return r;
+}
+
+static struct cs_run run_cs_env(const char *const *argv, size_t argc, uint32_t seconds,
+                                const struct spawn_env *env)
+{
+    return run_cs_sampled(argv, argc, seconds, env, NULL);
 }
 
 static struct cs_run run_cs(const char *const *argv, size_t argc, uint32_t seconds)
@@ -250,8 +271,8 @@ static uint64_t hex_after(const struct cs_run *r, const char *key)
 /* The system's random bytes (getrandom: waits for an unseeded generator,
  * K466/K584), per-process string hash seeds and Random.Shared's seed (the
  * runtime's random bytes, tools/kovalen_dotnet_random.c): a fixed text
- * hashes differently in two runs, and the random bytes and Random.Shared
- * differ. */
+ * hashes differently in two runs, and the random bytes, Random.Shared and
+ * the stack-guard cookie (tools/kovalen_dotnet_cookie.c) differ. */
 KTEST(csharp_random_bytes_wait_for_the_generator_and_differ)
 {
     const char *argv[] = { "cstests", "random" };
@@ -262,7 +283,11 @@ KTEST(csharp_random_bytes_wait_for_the_generator_and_differ)
     uint64_t ha = hex_after(&a, "hashes to "), hb = hex_after(&b, "hashes to ");
     uint64_t ra = hex_after(&a, "; random "), rb = hex_after(&b, "; random ");
     uint64_t sa = hex_after(&a, "; shared "), sb = hex_after(&b, "; shared ");
-    if (ha == 0 || hb == 0 || ha == hb || ra == rb || sa == sb) {
+    uint64_t ca = hex_after(&a, "; cookie "), cb = hex_after(&b, "; cookie ");
+    /* Upstream's cookie is a millisecond tick count, below 2^32 for 49
+     * days of uptime; 64 random bits have high bits (but once in 2^32). */
+    bool random_cookies = (ca >> 32) != 0 && (cb >> 32) != 0 && ca != cb;
+    if (ha == 0 || hb == 0 || ha == hb || ra == rb || sa == sb || !random_cookies) {
         show("random", &a);
         show("random", &b);
     }
@@ -272,6 +297,7 @@ KTEST(csharp_random_bytes_wait_for_the_generator_and_differ)
     KCHECK(ha != hb);                   /* the runtime's random bytes (two  */
     KCHECK(ra != rb);                   /* runs, usually in the same second) */
     KCHECK(sa != sb);
+    KCHECK(random_cookies);             /* the stack-guard cookie, from getrandom */
 }
 
 KTEST(csharp_files_and_folders_work)
@@ -564,4 +590,32 @@ KTEST(a_csharp_kui_counter_draws_the_c_counters_pixels)
     KCHECK_EQ(r.code, 2);
     KCHECK(said(&r, "usage: cscounter [--selftest]\n"));
     kfree(r.text);
+}
+
+/*
+ * The GC hands memory back by mapping MEMORY_NONE over it (MEMORY_FIXED):
+ * each piece is a mapping of its own and never merges with the
+ * reservation around it, so a long-running program's region count could
+ * creep towards PROCESS_MAX_REGIONS (8192). A soak - 150 rounds of
+ * allocating and dropping 16 MiB, an aggressive (decommitting) collection
+ * every 5th - while its region count is sampled: the most seen is
+ * reported, and must stay well under the cap (K651 records the numbers).
+ */
+KTEST(csharp_gc_soak_keeps_its_regions_few)
+{
+    const char *argv[] = { "cstests", "gc-soak" };
+    size_t most = 0;
+    struct cs_run r = run_cs_sampled(argv, 2, 600, NULL, &most);
+    bool pass = said(&r, "cstests gc-soak: PASS");
+    kprintf("csharp gc soak: at most %u regions (cap %u)\n", (unsigned)most,
+            (unsigned)PROCESS_MAX_REGIONS);
+    if (r.code != 0 || !pass)
+        show("gc-soak", &r);
+    else
+        show_notes(&r, "cstests gc-soak: PASS");
+    kfree(r.text);
+    KCHECK_EQ(r.code, 0);
+    KCHECK(pass);
+    KCHECK(most > 0);
+    KCHECK(most < PROCESS_MAX_REGIONS / 4);
 }

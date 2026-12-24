@@ -282,6 +282,14 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
     }
 }
 
+/* K640's invariant: an anonymous region promised neither whole nor page by
+ * page is a reservation, and has no access - process_protect promises it
+ * before it gets any. */
+static bool reserved_only_unusable(const struct vm_region *r)
+{
+    return r->kind != REGION_ANONYMOUS || r->charged || r->on_touch || r->prot == MEMORY_NONE;
+}
+
 /* Give the not-present page `va` of r what it should hold, whatever r's
  * protection (process_write_memory fills read-only image pages). Caller
  * holds memory_lock. Not for file regions (page_cache_fault). */
@@ -303,8 +311,10 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
     /* No RAM without a promise: an anonymous region made with no access
      * (K640) is promised when it becomes usable, so nothing may give it
      * a page before that (only process_write_memory could try). */
-    if (r->kind == REGION_ANONYMOUS && !r->charged && !r->on_touch)
+    if (r->kind == REGION_ANONYMOUS && !r->charged && !r->on_touch) {
+        KASSERT(reserved_only_unusable(r));
         return -EFAULT;
+    }
     /* Promised on touch: this page's promise first, as a mapping's would
      * be (the program's limit, its group's, the machine's). */
     if (r->on_touch &&
@@ -1046,6 +1056,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
         if (promise_first(r, prot))
             r->charged = true;          /* (committed above) */
         r->prot = prot;
+        KASSERT(reserved_only_unusable(r));
         /* A private file mapping keeps the cache's pages read-only even
          * when writable: a write must fault, to make the copy. */
         unsigned shared_flags = r->kind == REGION_FILE && !r->shared ? own & ~VMM_WRITE : own;

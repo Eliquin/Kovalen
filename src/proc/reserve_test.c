@@ -16,7 +16,9 @@
  * and their contents; mapping over and unmapping give promises back; the
  * address-space limit (8x the memory limit) still holds for reservations;
  * and nothing - not even the kernel writing into the program - gives a
- * reserved page RAM without a promise.
+ * reserved page RAM without a promise. Also: many reservations adding up
+ * to the limit, the region cap reached during a commit, MEMORY_ON_TOUCH
+ * with no access, and two threads protecting overlapping ranges.
  *
  * The exact machine-wide counts assume the KTESTs run alone, one after
  * another, as test/ktest.c runs them.
@@ -104,6 +106,7 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     if (p == NULL)
         return;
     size_t c0 = committed(p), r0 = private_pages(p), v0 = p->reserved_pages;
+    size_t regions0 = p->region_count;
     uint64_t m0 = machine_committed();
     KCHECK(GIB_PAGES > process_memory_limit_pages());   /* the case that failed */
 
@@ -156,6 +159,7 @@ KTEST(memory_reserved_none_promises_only_what_is_made_usable)
     KCHECK_EQ(committed(p), c0);
     KCHECK_EQ(private_pages(p), r0);
     KCHECK_EQ(p->reserved_pages, v0);
+    KCHECK_EQ(p->region_count, regions0);
     KCHECK_EQ(machine_committed(), m0);
 
     /* Committed pages still mapped at the end go back with the process. */
@@ -234,4 +238,206 @@ KTEST(memory_reserved_a_refused_commit_changes_nothing)
     KCHECK_EQ(committed(p), c0);
     end_sleeper(p);
     rgroup_put(g);
+}
+
+/* Unmap and check that the process is back where it started. */
+static void unmap_and_check(struct ktest_context *ktest_ctx, struct process *p, uintptr_t at,
+                            size_t pages, size_t c0, size_t regions0, size_t v0)
+{
+    KCHECK_EQ(process_unmap_range(p, at, pages * PAGE_SIZE), 0);
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(p->region_count, regions0);
+    KCHECK_EQ(p->reserved_pages, v0);
+}
+
+/*
+ * Many reservations, each well under the 4 GiB a single mapping may be,
+ * add up to the address-space limit (8x the memory limit) and no further:
+ * the one that would pass it is refused, what is left fits exactly, and
+ * one page more is refused. Nothing is promised on the way, and unmapping
+ * gives back every region and every reserved page.
+ */
+KTEST(memory_reserved_many_reservations_stop_at_the_mapped_limit)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p), regions0 = p->region_count, v0 = p->reserved_pages;
+    const size_t piece = GIB_PAGES / 4;                 /* 256 MiB */
+    const size_t limit = PROCESS_MAPPED_LIMIT_PAGES;
+    KCHECK(v0 < limit);
+    uintptr_t at = AREA;
+    size_t made = 0;
+    int err = 0;
+    /* Bounded: the limit is at most 64 GiB (8 x 8 GiB), 256 pieces. */
+    for (size_t i = 0; i < 300; i++) {
+        err = map_at(p, at, piece, MEMORY_NONE, MEMORY_FIXED_NOREPLACE);
+        if (err != 0)
+            break;
+        made++;
+        at += piece * PAGE_SIZE;
+        KCHECK(p->reserved_pages <= limit);
+    }
+    KCHECK_EQ(err, -ENOMEM);
+    KCHECK(made >= 2);                                  /* several, not one big one */
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(p->reserved_pages, v0 + made * piece);
+    /* What is left fits exactly; then not one page more. */
+    size_t left = limit - p->reserved_pages;
+    if (left > 0) {
+        KCHECK_EQ(map_at(p, at, left, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
+        at += left * PAGE_SIZE;
+    }
+    KCHECK_EQ(p->reserved_pages, limit);
+    KCHECK_EQ(map_at(p, at + PAGE_SIZE, 1, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), -ENOMEM);
+    KCHECK_EQ(committed(p), c0);
+    unmap_and_check(ktest_ctx, p, AREA, (at - AREA) / PAGE_SIZE, c0, regions0, v0);
+    end_sleeper(p);
+}
+
+/*
+ * The region cap (PROCESS_MAX_REGIONS) reached while committing: pages
+ * made usable one by one in a reservation cut it into pieces; when the
+ * next commit would need two more regions than the cap allows, it is
+ * refused with -ENOMEM before anything is promised (spares_take comes
+ * first), and the page stays without access. A change that cuts nothing
+ * still works at the cap. Unmapping gives every region back.
+ */
+KTEST(memory_reserved_the_region_cap_during_a_commit_changes_nothing)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p), regions0 = p->region_count, v0 = p->reserved_pages;
+    const size_t pages = 4 * PROCESS_MAX_REGIONS;
+    KCHECK_EQ(map_at(p, AREA, pages, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
+    size_t usable = 0, next = 1;
+    /* Every other page usable: each cuts the reservation's tail in three. */
+    while (p->region_count + 2 <= PROCESS_MAX_REGIONS && next < pages / 2) {
+        KCHECK_EQ(process_protect(p, AREA + next * PAGE_SIZE, PAGE_SIZE,
+                                  MEMORY_READ | MEMORY_WRITE), 0);
+        usable++;
+        next += 2;
+    }
+    KCHECK(p->region_count + 2 > PROCESS_MAX_REGIONS);
+    KCHECK_EQ(committed(p), c0 + usable);
+    size_t regions = p->region_count;
+    /* A page inside the tail would need two more regions: refused whole. */
+    uintptr_t inside = AREA + (next + 10) * PAGE_SIZE;
+    KCHECK_EQ(process_protect(p, inside, PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), -ENOMEM);
+    KCHECK_EQ(committed(p), c0 + usable);
+    KCHECK_EQ(p->region_count, regions);
+    KCHECK_EQ(process_handle_fault(p, inside, false, false), -EACCES);
+    /* A usable page made read-only cuts nothing: allowed at the cap. */
+    KCHECK_EQ(process_protect(p, AREA + PAGE_SIZE, PAGE_SIZE, MEMORY_READ), 0);
+    KCHECK_EQ(p->region_count, regions);
+    KCHECK_EQ(committed(p), c0 + usable);
+    unmap_and_check(ktest_ctx, p, AREA, pages, c0, regions0, v0);
+    end_sleeper(p);
+}
+
+/*
+ * MEMORY_ON_TOUCH with no access: promised page by page as touched, as
+ * any on-touch mapping - making it usable promises nothing (K586's rule,
+ * not K640's), a touch promises its page, and unmapping gives it back.
+ */
+KTEST(memory_reserved_on_touch_with_no_access_is_promised_by_touch)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p), regions0 = p->region_count, v0 = p->reserved_pages;
+    size_t t0 = p->touch_committed_pages;
+    KCHECK_EQ(map_at(p, AREA, 64, MEMORY_NONE, MEMORY_FIXED_NOREPLACE | MEMORY_ON_TOUCH), 0);
+    KCHECK_EQ(committed(p), c0);
+    KCHECK_EQ(process_handle_fault(p, AREA, true, false), -EACCES);
+    KCHECK_EQ(process_protect(p, AREA, 64 * PAGE_SIZE, MEMORY_READ | MEMORY_WRITE), 0);
+    KCHECK_EQ(committed(p), c0);                        /* nothing yet */
+    KCHECK_EQ(process_handle_fault(p, AREA + 3 * PAGE_SIZE, true, false), 0);
+    KCHECK_EQ(committed(p), c0 + 1);
+    KCHECK_EQ(p->touch_committed_pages, t0 + 1);
+    /* No access again and back: the touched page keeps its one promise. */
+    KCHECK_EQ(process_protect(p, AREA, 64 * PAGE_SIZE, MEMORY_NONE), 0);
+    KCHECK_EQ(process_protect(p, AREA, 64 * PAGE_SIZE, MEMORY_READ), 0);
+    KCHECK_EQ(committed(p), c0 + 1);
+    unmap_and_check(ktest_ctx, p, AREA, 64, c0, regions0, v0);
+    KCHECK_EQ(p->touch_committed_pages, t0);
+    end_sleeper(p);
+}
+
+/*
+ * Two threads make overlapping ranges of one reservation usable and
+ * unusable again, over and over: every page is promised exactly once
+ * (the memory lock; a page keeps its promise when made unusable), the
+ * books end exact, and unmapping gives everything back.
+ */
+#define RACE_PAGES 1024u
+
+struct protect_race {
+    struct process *p;
+    size_t from, to;                    /* the thread's own window, pages */
+    unsigned seed;
+    int failures;
+};
+
+static int protect_race_thread(void *argument)
+{
+    struct protect_race *t = argument;
+    unsigned x = t->seed;
+    for (int round = 0; round < 300; round++) {
+        x = x * 1103515245u + 12345u;
+        size_t span = t->to - t->from;
+        size_t a = t->from + (x >> 8) % span;
+        size_t b = a + 1 + (x >> 20) % (t->to - a);
+        uint32_t prot = (round & 1) ? MEMORY_NONE : MEMORY_READ | MEMORY_WRITE;
+        if (round == 0) {                               /* the whole window once */
+            a = t->from;
+            b = t->to;
+        }
+        if (process_protect(t->p, AREA + a * PAGE_SIZE, (b - a) * PAGE_SIZE, prot) != 0)
+            t->failures++;
+        /* A touch: the other thread may have just taken access away. */
+        if (prot != MEMORY_NONE) {
+            int e = process_handle_fault(t->p, AREA + a * PAGE_SIZE, true, false);
+            if (e != 0 && e != -EACCES)
+                t->failures++;
+        }
+    }
+    return 0;
+}
+
+KTEST(memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books)
+{
+    struct process *p = sleeper(NULL);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    size_t c0 = committed(p), r0 = private_pages(p), regions0 = p->region_count;
+    size_t v0 = p->reserved_pages;
+    uint64_t m0 = machine_committed();
+    KCHECK_EQ(map_at(p, AREA, RACE_PAGES, MEMORY_NONE, MEMORY_FIXED_NOREPLACE), 0);
+    struct protect_race t[2] = {
+        { .p = p, .from = 0, .to = 600, .seed = 7 },
+        { .p = p, .from = 400, .to = RACE_PAGES, .seed = 1234567 },
+    };
+    struct thread *threads[2];
+    for (int i = 0; i < 2; i++)
+        threads[i] = thread_create("reserve race", protect_race_thread, &t[i]);
+    for (int i = 0; i < 2; i++) {
+        KCHECK(threads[i] != NULL);
+        if (threads[i] != NULL)
+            thread_join(threads[i]);
+        KCHECK_EQ(t[i].failures, 0);
+    }
+    /* Each window was made usable whole once: every page promised, once. */
+    KCHECK_EQ(committed(p), c0 + RACE_PAGES);
+    KCHECK_EQ(machine_committed(), m0 + RACE_PAGES);
+    KCHECK(p->region_count <= regions0 + 2 * 300 * 2 + 1);
+    unmap_and_check(ktest_ctx, p, AREA, RACE_PAGES, c0, regions0, v0);
+    KCHECK_EQ(private_pages(p), r0);
+    KCHECK_EQ(machine_committed(), m0);
+    end_sleeper(p);
 }

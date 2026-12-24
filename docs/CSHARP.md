@@ -93,7 +93,8 @@ are refused.
 **The runtime's cookie (K648).** NativeAOT keeps its stack-guard value,
 `__security_cookie`, in read-only data; at start-up `RhInitialize` makes
 that page writable (`mprotect` through `PalVirtualProtect`), writes a
-fresh value and makes it read-only again. Kovalen does not let a program
+new value - upstream that is `minipal_lowres_ticks()`, a millisecond tick
+count, which is guessable - and makes it read-only again. Kovalen does not let a program
 change its own image's protection (`changeable()` in
 `src/proc/process_memory.c`), so the call failed and every C# program
 ended at once with exit 255 and no message. Rather than open the image to
@@ -103,9 +104,24 @@ exactly the 8-byte cookie, or the link is refused - becomes writable data
 (`.data.kovalen_cookie`), and its `PalVirtualProtect` calls go to
 `tools/kovalen_dotnet_cookie.c`, which answers "done" for exactly the
 cookie (already writable) and passes everything else to the runtime's
-own function. The cost: the cookie stays writable after start-up (as
-musl's and glibc's stack canaries in thread-local storage do); it still
-gets a fresh value at every start.
+own function. On the second call ("read-only again") it replaces the
+tick count with 8 bytes from `getrandom` (waiting for the kernel
+generator's seed); `RhInitialize` is `main()`'s first call, before any
+managed code runs (`InitializeModules` comes after), so no frame holds the
+old value, and if the generator can't answer the runtime stops at start.
+`cstests random` reports the cookie and the kernel test checks that two
+starts give different 64-bit values with high bits set (a tick count has
+none). The cost: the cookie stays writable after start-up, next to other
+writable globals (as musl's and glibc's stack canaries in thread-local
+storage are writable).
+
+The wrapper refuses a link that did not give it both archives by path
+(`-l` forms and response files are refused outright), checks that its
+rewrite of `startup.cpp.o` took (the cookie's section writable data, the
+cookie in it, no `PalVirtualProtect` call left), and checks the linked
+program afterwards (the cookie in writable data, `kovalen_cookie_protect`
+and `kovalen_random_fill` there, minipal's own random code gone),
+deleting it if not.
 
 **The runtime's random bytes (K649).** .NET's minipal reads
 `/dev/urandom`; Kovalen has none (its strong source is the kernel's
@@ -152,19 +168,30 @@ System.Native make every system call through musl's functions, so they
 pass unchanged; one of their own would reach the kernel with a Linux
 number. Then: (6) a `__managedcode` section (NativeAOT, nothing compiled
 at run time); (7) the `Kovalen.Props.Version` setting (built with
-Kovalen.props, so the GC's settings are in it).
+Kovalen.props, so the GC's settings are in it); (8) PT_GNU_STACK present
+and not executable.
+
+It is a lint, not a proof (the guard that holds is the kernel's). Its
+known gaps: functions are told apart by symbol names, so a static
+function of the program named like one of musl's would pass check 5;
+the disassembly is linear, so bytes hidden in data inside a code section
+are not seen as instructions; check 7 matches the setting's name as a
+string anywhere in the file and does not read its value.
 
 ### 3.2 The check refuses what it must: `make csharp-check-test`
 
 Part of `make test`: a C# program whose linked C code makes a raw system
 call (the refusal names the function), a plain musl C program (no
 NativeAOT code), cshello with its mark changed, cshello made a PIE, given
-PT_INTERP or a W+X segment (tests/rust/mangle_elf.py); and the linker
+PT_INTERP, a W+X segment, an executable stack or none stated
+(tests/rust/mangle_elf.py); and the linker
 wrapper refusing `-pie`, `-static-pie`, `-shared`, `-Wl,-pie`, another
 target and another linker; and a runtime whose `startup.cpp.o` holds
 more than the cookie in its read-only data (`tests/csharp/notthecookie.c`
 in an archive named like the runtime's), or whose `random.c.o` defines
-more than the two functions replaced (`tests/csharp/nottherandom.c`).
+more than the two functions replaced (`tests/csharp/nottherandom.c`); a
+link without the runtime's archives, `-laotminipal`,
+`-lRuntime.WorkstationGC` and a response file.
 
 ## 4. Memory and the garbage collector
 
@@ -269,8 +296,16 @@ Kovalen:
   ends with the runtime's refusal or runs, never hangs, and leaves
   nothing promised behind.
 - `a_csharp_kui_counter_draws_the_c_counters_pixels`: section 7.
+- `csharp_gc_soak_keeps_its_regions_few`: 150 rounds of allocating and
+  dropping 16 MiB with decommitting collections while the program's
+  region count is sampled (at most 76 seen in four runs; K651).
 - `memory_reserved_none_promises_only_what_is_made_usable`,
-  `memory_reserved_a_refused_commit_changes_nothing`: K640.
+  `memory_reserved_a_refused_commit_changes_nothing`,
+  `memory_reserved_many_reservations_stop_at_the_mapped_limit`,
+  `memory_reserved_the_region_cap_during_a_commit_changes_nothing`,
+  `memory_reserved_on_touch_with_no_access_is_promised_by_touch`,
+  `memory_reserved_two_threads_protecting_overlapping_ranges_keep_the_books`:
+  K640.
 
 Host checks: `make kui-cs-binding-test` (part of `make host-tests`).
 `make csharp-check-test` is part of `make test`.
@@ -434,3 +469,5 @@ ships must add .NET's `LICENSE.TXT` and `THIRD-PARTY-NOTICES.TXT` there
   instead (section 2.4). Other ports that open `/dev/urandom` need the
   same, or a device in `src/fs/devfs.c`.
 - K650: a C# program's start-up time (section 8), not broken down yet.
+- K651: the GC's decommitted pieces never merge with their reservation;
+  measured small (at most 76 regions in the soak), watched.

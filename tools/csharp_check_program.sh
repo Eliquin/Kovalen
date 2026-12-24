@@ -30,7 +30,20 @@
 #      themselves are checked where they matter, inside the running
 #      program: cstests gc reads them back with AppContext.GetData.)
 #
-# Like check 5, these read the file; the guard that holds is the kernel's.
+#   8. PT_GNU_STACK is there and not executable (the main stack and every
+#      thread's stay no-execute; Kovalen gives no executable stack anyway).
+#
+# This is a lint, not a proof; the guard that holds is the kernel's (W^X,
+# its own system-call numbers, its loader). Its known gaps:
+#   - Functions are told apart by symbol names: a static function in the
+#     program named like one of musl's (a local "read" with a `syscall`
+#     in it) would be taken for musl's and pass check 5.
+#   - The disassembly is linear (objdump -d): bytes hidden inside data in
+#     a code section, or code reached in the middle of an instruction, are
+#     not seen as instructions.
+#   - Check 7 looks for the setting's name as a string anywhere in the
+#     file; any string "Kovalen.Props.Version" passes it, and its value is
+#     not read here.
 # =============================================================================
 set -eu
 prog=${1:?usage: csharp_check_program.sh PROGRAM LIBC.A [KOVALEN-LIB.A...]}
@@ -45,6 +58,11 @@ fail() {
 
 readelf -SW "$prog" | grep -q ' __managedcode ' ||
     fail "no __managedcode section: not a NativeAOT program (PublishAot, user/csharp/Kovalen.props)"
+stack=$(readelf -lW "$prog" | awk '$1 == "GNU_STACK" { print $(NF-1) }')
+case $stack in
+"") fail "no PT_GNU_STACK: the stack's protection is not stated" ;;
+*E*) fail "PT_GNU_STACK asks for an executable stack ($stack)" ;;
+esac
 tr '\0' '\n' < "$prog" | grep -aqx 'Kovalen\.Props\.Version' ||
     fail "not built with user/csharp/Kovalen.props (no Kovalen.Props.Version setting): build with tools/kovalen-dotnet"
 exit 0

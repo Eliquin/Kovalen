@@ -155,6 +155,47 @@ internal sealed class Finalized
     ~Finalized() => Interlocked.Increment(ref Count);
 }
 
+// gc-soak: 150 rounds of allocating and dropping 16 MiB (small objects and
+// large ones), an aggressive collection - which hands memory back to the
+// system by mapping MEMORY_NONE over it - every 5th. The kernel's test
+// samples the program's region count meanwhile (K651); here the heap must
+// come back down and every round must finish.
+internal static class GcSoakTests
+{
+    public static void Run(string[] args)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long most = 0;
+        for (int round = 0; round < 150; round++)
+        {
+            var keep = new List<byte[]>();
+            long bytes = 0;
+            int i = 0;
+            while (bytes < 16L << 20)
+            {
+                // Mostly small, every 16th large (the large object heap).
+                int size = (i++ & 15) == 15 ? 200_000 + (round * 4096) % 100_000 : 64 + (i * 37) % 4000;
+                var a = new byte[size];
+                a[size - 1] = (byte)round;
+                keep.Add(a);
+                bytes += size;
+            }
+            most = Math.Max(most, GC.GetTotalMemory(false));
+            T.Check(keep[^1][^1] == (byte)round, "the last array of a round holds what was written");
+            keep = null;
+            if (round % 5 == 4)
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            else
+                GC.Collect();
+        }
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        var info = GC.GetGCMemoryInfo();
+        T.Note($"150 rounds in {sw.ElapsedMilliseconds} ms; heap at most {most >> 20} MiB, committed after {info.TotalCommittedBytes >> 20} MiB, " +
+               $"{GC.CollectionCount(2)} full collections");
+        T.Check(info.TotalCommittedBytes < 32L << 20, $"the committed memory came back down ({info.TotalCommittedBytes >> 20} MiB)");
+    }
+}
+
 internal static class GcTests
 {
     public static void Run(string[] args)

@@ -42,6 +42,15 @@
 #                                time in seconds; ours reads getrandom.
 #                                random.c.o must define exactly the two
 #                                functions replaced, or the link is refused.
+#   @FILE, -lRuntime.*, -laotminipal
+#                                refused: the wrapper must see both archives
+#                                by path to replace what is above.
+#
+# A link that did not pass both archives is refused, and the program it
+# made is checked afterwards: the cookie in writable data, its protect
+# calls sent to kovalen_cookie_protect, and our random bytes linked
+# (kovalen_random_fill there, minipal's own gone). If any of it is missing, the
+# program is deleted and the link fails.
 #
 # Everything else goes to kovalen-musl-gcc unchanged.
 # =============================================================================
@@ -62,6 +71,12 @@ workdir() {
     [ -n "$work" ] || work=$(mktemp -d "${TMPDIR:-/tmp}/kovalen-dotnet-link.XXXXXX")
 }
 
+# The index of section NAME in object FILE ("10" for "[10] .rodata").
+section_index() {
+    readelf -SW "$1" | sed -n 's/^ *\[ *\([0-9]*\)\] \([^ ]*\) .*/\1 \2/p' |
+        awk -v n="$2" '$2 == n { print $1 }'
+}
+
 # The runtime's startup object, with its cookie made writable (see above).
 cookie_objects() {
     archive=$1
@@ -70,17 +85,43 @@ cookie_objects() {
         echo "kovalen-dotnet-link: $archive has no startup.cpp.o" >&2; return 1; }
     # Its .rodata must hold the cookie alone: 8 bytes, the symbol at 0.
     size=$(readelf -SW "$work/startup.o" | awk '$2 == ".rodata" { print $6 } $3 == ".rodata" { print $7 }')
-    cookie=$(readelf -sW "$work/startup.o" | awk '$8 == "__security_cookie" { print $2 " " $3 " " $5 }')
+    index=$(section_index "$work/startup.o" .rodata)
+    cookie=$(readelf -sW "$work/startup.o" | awk '$8 == "__security_cookie" { print $2 " " $3 " " $5 " " $7 }')
     relocs=$(readelf -SW "$work/startup.o" | grep -c '\.rela\.rodata')
-    if [ "$size" != "000008" ] || [ "$cookie" != "0000000000000000 8 GLOBAL" ] || [ "$relocs" != 0 ]; then
+    if [ "$size" != "000008" ] || [ -z "$index" ] ||
+       [ "$cookie" != "0000000000000000 8 GLOBAL $index" ] || [ "$relocs" != 0 ]; then
         echo "kovalen-dotnet-link: the runtime's startup.cpp.o is not the one this wrapper knows" >&2
-        echo "  (.rodata size '$size', __security_cookie '$cookie', .rela.rodata $relocs);" >&2
+        echo "  (.rodata [$index] size '$size', __security_cookie '$cookie', .rela.rodata $relocs);" >&2
         echo "  see tools/kovalen_dotnet_cookie.c before linking this runtime" >&2
         return 1
     fi
     objcopy --rename-section .rodata=.data.kovalen_cookie,alloc,load,data,contents \
             --redefine-sym _Z17PalVirtualProtectPvmj=kovalen_cookie_protect \
             "$work/startup.o" || return 1
+    # The rewrite took: the cookie's section is now writable data, and the
+    # object calls kovalen_cookie_protect, never PalVirtualProtect.
+    moved=$(section_index "$work/startup.o" .data.kovalen_cookie)
+    flags=$(readelf -SW "$work/startup.o" | sed -n "s/^ *\[ *$moved\] //p")
+    now=$(readelf -sW "$work/startup.o" | awk '$8 == "__security_cookie" { print $7 }')
+    case $flags in
+    .data.kovalen_cookie*" WA "*) ;;
+    *)  flags= ;;
+    esac
+    if [ -z "$moved" ] || [ -z "$flags" ] || [ "$now" != "$moved" ] ||
+       [ -n "$(section_index "$work/startup.o" .rodata)" ]; then
+        echo "kovalen-dotnet-link: rewriting startup.cpp.o did not move its cookie into writable data" >&2
+        echo "  (section [$moved] '$flags', __security_cookie in [$now])" >&2
+        return 1
+    fi
+    undefined=$(nm -u "$work/startup.o" | awk '{ print $2 }')
+    case " $(echo $undefined) " in
+    *" _Z17PalVirtualProtectPvmj "*)
+        echo "kovalen-dotnet-link: rewriting startup.cpp.o left a PalVirtualProtect call" >&2
+        return 1 ;;
+    *" kovalen_cookie_protect "*) ;;
+    *)  echo "kovalen-dotnet-link: rewriting startup.cpp.o: no call to kovalen_cookie_protect" >&2
+        return 1 ;;
+    esac
     "$here/kovalen-musl-gcc" -O2 -Wall -Wextra -Werror -c "$here/kovalen_dotnet_cookie.c" \
             -o "$work/cookie.o" || return 1
 }
@@ -103,13 +144,30 @@ random_object() {
             -o "$work/random.o" || return 1
 }
 
+out=
 n=$#
 i=0
+expect_out=
 while [ "$i" -lt "$n" ]; do
     a=$1
     shift
     i=$((i + 1))
+    if [ -n "$expect_out" ]; then
+        out=$a
+        expect_out=
+    fi
     case $a in
+    -o)
+        expect_out=1 ;;
+    -o?*)
+        out=${a#-o} ;;
+    @*)
+        echo "kovalen-dotnet-link: refusing $a: a response file would hide the runtime's archives" >&2
+        exit 1 ;;
+    -lRuntime* | -laotminipal | -l:libRuntime* | -l:libaotminipal*)
+        echo "kovalen-dotnet-link: refusing $a: the runtime's archives must be given by path" >&2
+        echo "  (the wrapper replaces objects in them: tools/kovalen_dotnet_cookie.c, _random.c)" >&2
+        exit 1 ;;
     --target=x86_64-linux-musl | --target=x86_64-alpine-linux-musl)
         continue ;;
     --target=*)
@@ -141,5 +199,28 @@ while [ "$i" -lt "$n" ]; do
     esac
     set -- "$@" "$a"
 done
-"$here/kovalen-musl-gcc" "$@"
-exit $?
+if [ -z "$cookie_done" ] || [ -z "$random_done" ]; then
+    echo "kovalen-dotnet-link: refusing the link: it did not pass" \
+         "$([ -z "$cookie_done" ] && echo "libRuntime.*GC.a ")$([ -z "$random_done" ] && echo "libaotminipal.a ")by path," >&2
+    echo "  so the runtime's cookie and random bytes would be upstream's (docs/CSHARP.md section 2.4)" >&2
+    exit 1
+fi
+if [ -z "$out" ]; then
+    echo "kovalen-dotnet-link: refusing the link: no -o (the program is checked after the link)" >&2
+    exit 1
+fi
+"$here/kovalen-musl-gcc" "$@" || exit 1
+
+# The program as linked: what the replacements promise is there.
+symbols=$(nm "$out" | awk '{ print $2 " " $3 }')
+problem=
+echo "$symbols" | grep -qx 'T kovalen_cookie_protect' || problem="no kovalen_cookie_protect"
+echo "$symbols" | grep -qx '[Dd] __security_cookie' || problem="$problem; __security_cookie not in writable data"
+echo "$symbols" | grep -qx 'T kovalen_random_fill' || problem="$problem; our random bytes are not linked"
+echo "$symbols" | grep -q 'sMissingDevURandom' && problem="$problem; minipal's own random.c.o is linked"
+if [ -n "$problem" ]; then
+    rm -f "$out"
+    echo "kovalen-dotnet-link: the linked program is not what it must be: ${problem#; }" >&2
+    exit 1
+fi
+exit 0

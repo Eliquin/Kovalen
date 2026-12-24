@@ -14,5 +14,8 @@
     <!-- getrandom straight from Kovalen's musl (TimeRandom.cs, SystemRandom):
          a direct call, linked statically, no library loaded at run time. -->
     <DirectPInvoke Include="libc" />
+    <!-- kovalen_cookie_value, which the link wrapper puts in every program
+         (tools/kovalen_dotnet_cookie.c): read by the random part. -->
+    <DirectPInvoke Include="kovalen" />
   </ItemGroup>
 </Project>

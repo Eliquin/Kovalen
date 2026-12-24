@@ -134,7 +134,7 @@ internal static class RandomTests
         // (and Random.Shared's seed: both come from the runtime's random
         // bytes, tools/kovalen_dotnet_random.c - two runs in the same
         // second must differ.)
-        T.Note($"\"{fixedText}\" hashes to {(uint)fixedText.GetHashCode():x8}; random {Convert.ToHexString(a, 0, 8)}; shared {(ulong)Random.Shared.NextInt64():x16}");
+        T.Note($"\"{fixedText}\" hashes to {(uint)fixedText.GetHashCode():x8}; random {Convert.ToHexString(a, 0, 8)}; shared {(ulong)Random.Shared.NextInt64():x16}; cookie {SystemRandom.StackGuardCookie():x16}");
         var set = new HashSet<string>(Enumerable.Range(0, 10_000).Select(i => $"k{i}"));
         T.Check(set.Count == 10_000 && set.Contains("k9999"), "a HashSet of 10,000 strings");
     }
@@ -149,6 +149,13 @@ internal static unsafe partial class SystemRandom
     private static partial nint GetRandom(byte* buffer, nuint length, uint flags);
 
     private const int EINTR = 4;
+
+    // The runtime's stack-guard cookie, as tools/kovalen_dotnet_cookie.c
+    // set it from getrandom at start (the kernel's test compares two runs).
+    [LibraryImport("kovalen", EntryPoint = "kovalen_cookie_value")]
+    private static partial ulong CookieValue();
+
+    public static ulong StackGuardCookie() => CookieValue();
 
     public static void Fill(Span<byte> into)
     {

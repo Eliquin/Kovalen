@@ -6,7 +6,7 @@
 // "cstests PART: " are notes for the log (counts, timings).
 //
 // The parts: threads, sync, time, random, files, console, exceptions, gc,
-// env, hostile; and the ones that end the program on purpose (crash-*,
+// gc-soak, env, hostile; and the ones that end the program on purpose (crash-*,
 // exit). Each is in its own file.
 using System;
 using System.Collections.Generic;
@@ -24,6 +24,7 @@ internal static class Program
         ["console"] = ConsoleTests.Run,
         ["exceptions"] = ExceptionTests.Run,
         ["gc"] = GcTests.Run,
+        ["gc-soak"] = GcSoakTests.Run,
         ["env"] = EnvTests.Run,
         ["hostile"] = HostileTests.Run,
     };
