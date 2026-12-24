@@ -100,8 +100,13 @@ void xhci_test_fake_stop(struct xhci *x);
  */
 struct xhci_fake_video {
     bool     camera, configured, active, broken;
+    bool     pages;                     /* its ring and buffers allocated  */
+    bool     needs_restart;             /* halted, for the thread's turn   */
     uint32_t pending, td_bytes, dci;
-    uint64_t completed, missed, overruns;
+    uint32_t endpoint_state;            /* its output context's state      */
+    uint64_t completed, missed, overruns, transaction, trb_errors;
+    uint32_t restarts, stop_retries, alt0_failures;
+    uint32_t bad_trb_control;           /* the refused TRB's last dword    */
     uint32_t ep[5];                     /* its endpoint context, as configured */
     uint32_t trb_control;               /* the ring's first TRB               */
     uint32_t ports_off;                 /* broken cameras' ports turned off    */

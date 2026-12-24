@@ -154,8 +154,8 @@ KTEST(xhci_given_up_after_its_rings_keeps_its_pages)
 #define SWALLOW         0xFFFFu
 
 enum {
-    T_LINK = 6, T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_RESET_EP = 14, T_STOP_EP = 15,
-    T_SET_DEQUEUE = 16, T_NOOP_CMD = 23, T_EV_COMMAND = 33,
+    T_LINK = 6, T_ENABLE_SLOT = 9, T_DISABLE_SLOT = 10, T_CONFIGURE_EP_CMD = 12,
+    T_RESET_EP = 14, T_STOP_EP = 15, T_SET_DEQUEUE = 16, T_NOOP_CMD = 23, T_EV_COMMAND = 33,
 };
 
 struct ftrb {
@@ -177,6 +177,9 @@ struct fake_xhci {
     volatile uint16_t code[64];
     volatile uint32_t swallow_type, swallow_count;   /* no event for these */
     volatile bool abort_stops;
+    /* Stop Endpoint answered "context state" while the endpoint stays
+     * running, this many times (Intel hosts do; Linux retries). */
+    volatile uint32_t stop_cse_running;
     /* Seen. */
     volatile uint32_t seen[64];
     volatile uint32_t aborts;
@@ -226,6 +229,22 @@ static void endpoint_state(struct fake_xhci *f, uint32_t control, uint32_t state
     ep[0] = (ep[0] & ~7u) | state;
 }
 
+/* A successful Configure Endpoint (xHCI 4.6.6): the endpoints it drops are
+ * Disabled (0), the ones it adds Running (1), in the output context. */
+static void configure_states(struct fake_xhci *f, uint64_t input, uint32_t control)
+{
+    const volatile uint32_t *icc = phys_to_virt(input);
+    if (icc == NULL)
+        return;
+    uint32_t drop = icc[0], add = icc[1];
+    for (uint32_t dci = 2; dci < 32; dci++) {
+        if (drop & (1u << dci))
+            endpoint_state(f, (control & 0xFF000000u) | dci << 16, 0);
+        if (add & (1u << dci))
+            endpoint_state(f, (control & 0xFF000000u) | dci << 16, 1);
+    }
+}
+
 static void run_commands(struct fake_xhci *f)
 {
     for (int guard = 0; guard < 64; guard++) {
@@ -254,10 +273,17 @@ static void run_commands(struct fake_xhci *f)
             continue;
         }
         uint32_t code = f->code[type] ? f->code[type] : 1;
-        if ((type == T_STOP_EP || type == T_RESET_EP) && code == 1)
+        if (type == T_STOP_EP && f->stop_cse_running > 0) {
+            f->stop_cse_running--;
+            post(f, at, 19, control >> 24);             /* still running */
+            continue;
+        }
+        if ((type == T_STOP_EP || type == T_RESET_EP || type == T_SET_DEQUEUE) && code == 1)
             endpoint_state(f, control, 3);
         if (type == T_STOP_EP && code == 19)
             endpoint_state(f, control, 2);
+        if (type == T_CONFIGURE_EP_CMD && code == 1)
+            configure_states(f, t->param, control);
         post(f, at, code, control >> 24);
     }
 }
@@ -588,6 +614,9 @@ struct fake_camera {
     uint32_t refuse_commit;             /* answer the commit with a STALL    */
     uint32_t slow_stop_ms;              /* SET_INTERFACE 0 takes this long   */
     uint32_t slow_shutter_ms;           /* the privacy GET_CUR takes this long */
+    uint32_t fail_alt0;                 /* SET_INTERFACE 0 unanswered this often */
+    const volatile uint32_t *configures; /* the controller's Configure count   */
+    uint32_t configures_at_alt0;        /* ...when SET_INTERFACE 0 last came  */
 };
 
 static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint16_t value,
@@ -596,6 +625,12 @@ static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint
     struct fake_camera *c = context;
     if (type == 0x01 && request == 11) {            /* SET_INTERFACE */
         if (index == 1) {
+            if (value == 0 && c->configures != NULL)
+                c->configures_at_alt0 = *c->configures;
+            if (value == 0 && c->fail_alt0 != 0) {
+                c->fail_alt0--;
+                return 0x100;                       /* no answer in time */
+            }
             if (value == 0 && c->slow_stop_ms != 0)
                 thread_sleep_ms(c->slow_stop_ms);   /* widen the stop's window */
             __atomic_store_n(&c->alt, (uint8_t)value, __ATOMIC_RELEASE);
@@ -1031,13 +1066,16 @@ KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
     KCHECK(t != NULL);
     /* At least 200 streams closed, and on until an ending has met a stream
      * being destroyed (the window is a matter of timing: one full run under
-     * the IOMMU closed 200 without a hit), at most 5000 streams or 10 s:
+     * the IOMMU closed 200 without a hit), at most 5000 streams or 30 s:
      * each close stops the device for at least 1 ms with no reference left,
-     * and the racer runs meanwhile (on one CPU, while the closer sleeps). */
+     * and the racer runs meanwhile (on one CPU, while the closer sleeps).
+     * 30 s, not 10: since the stop no longer frees the stream's 65 pages
+     * (xhci.c, STREAM PAGES) its window is shorter, and behind the IOMMU
+     * two runs of four closed about 300 streams in 10 s without a hit. */
     uint32_t opened = 0;
     int bad_open = 0;
     uint64_t raced = camera_test_raced_destroys();
-    uint64_t until = timer_uptime_ms() + 10000;
+    uint64_t until = timer_uptime_ms() + 30000;
     while ((opened < 200 || camera_test_raced_destroys() == raced) &&
            opened < 5000 && timer_uptime_ms() < until && bad_open == 0) {
         struct kobject *s = NULL;
@@ -1103,4 +1141,227 @@ KTEST(xhci_dma_window_never_crosses_64_kib)
     KCHECK_EQ(xhci_dma_window(0x10000, 8192, 8192), 0u);
     KCHECK_EQ(xhci_dma_window(0, 4096, 0), SIZE_MAX);
     KCHECK_EQ(xhci_dma_window(0, 0x20000, 0x10001), SIZE_MAX);
+}
+
+/* ===================================================================== *
+ * The owner's Legion (24 December 2026): the stream ended on a TRB Error
+ * (code 5); the stop after it ignored a Stop Endpoint that left the
+ * endpoint running, the camera didn't answer SET_INTERFACE 0, and the
+ * ring was freed while the controller could still read it - the IOMMU
+ * blocked the read, the controller reported a Host System Error and its
+ * reset took the system's USB stick. These would have caught each part.
+ * ===================================================================== */
+
+/* Wait (at most `ms`) for the stream to stop being configured. */
+static bool stream_unconfigured(struct xhci *x, uint32_t ms)
+{
+    struct xhci_fake_video v;
+    for (uint32_t i = 0; i < ms; i++) {
+        xhci_test_fake_video(x, &v);
+        if (!v.configured)
+            return true;
+        thread_sleep_ms(1);
+    }
+    xhci_test_fake_video(x, &v);
+    return !v.configured;
+}
+
+/* Per-interval errors lose their interval and go on; a TRB Error (the
+ * endpoint in its Error state) is started again by the controller's
+ * thread, three times in ten seconds; the fourth ends the stream. */
+KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
+{
+    struct dma_stats before, during, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.endpoint_state, 1u);                /* Running after Configure */
+    dma_get_stats(&during);
+
+    /* 1500 transaction errors among 2500 good intervals: lost intervals,
+     * not the end (before: more than 1000 in a second gave it up). */
+    for (int i = 0; i < 2500; i++) {
+        KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), 0);
+        if (i < 1500)
+            KCHECK_EQ(xhci_test_fake_iso(x, 0, 4, NULL, 0), 0);
+    }
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.transaction, 1500u);
+    KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
+    struct camera_frame fr;
+    KCHECK(feed_picture(x, 0, 12, UINT32_MAX));
+    KCHECK(feed_picture(x, 1, 13, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 13));
+
+    /* A TRB Error: the endpoint is in its Error state (xHCI 4.8.3). */
+    xhci_test_fake_set_endpoint(x, v.dci, 4);
+    uint32_t dequeues = f.seen[T_SET_DEQUEUE];
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.needs_restart && !v.active && v.configured);
+    KCHECK_EQ(v.trb_errors, 1u);
+    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, 17u);   /* the Isoch TRB, kept */
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), -ENOENT);
+    xhci_test_fake_turn(x);                         /* the controller's thread */
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active && !v.needs_restart && !v.broken);
+    KCHECK_EQ(v.restarts, 1u);
+    KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
+    KCHECK_EQ(f.seen[T_SET_DEQUEUE], dequeues + 1);
+    xhci_test_fake_set_endpoint(x, v.dci, 1);       /* the doorbell ran it */
+    KCHECK(feed_picture(x, 0, 14, UINT32_MAX));
+    KCHECK(feed_picture(x, 1, 15, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 15));
+    KCHECK(report_has("1 TRB Error"));
+    KCHECK(report_has("the first TRB the controller refused"));
+    KCHECK(report_has("endpoint started again 1 time"));
+
+    /* A halted endpoint after a babble: Reset Endpoint, then started. */
+    uint32_t resets = f.seen[T_RESET_EP];
+    xhci_test_fake_set_endpoint(x, v.dci, 2);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 3, NULL, 0), 0);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.restarts, 2u);
+    KCHECK_EQ(f.seen[T_RESET_EP], resets + 1);
+
+    /* Two more in ten seconds: the third is started, the fourth ends it. */
+    for (int round = 0; round < 2; round++) {
+        xhci_test_fake_set_endpoint(x, v.dci, 4);
+        KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+        xhci_test_fake_turn(x);
+        xhci_test_fake_video(x, &v);
+        if (round == 0) {
+            KCHECK(v.active);
+            KCHECK_EQ(v.restarts, 3u);
+        }
+    }
+    KCHECK(!v.active);
+    KCHECK_EQ(v.restarts, 3u);
+    KCHECK_EQ(camera_frame(s, 100, &fr), -EIO);
+    /* The ender stopped it: dropped, setting 0 - and not one page given
+     * back while the slot lives (STREAM PAGES). */
+    KCHECK(stream_unconfigured(x, 2000));
+    KCHECK(alt_becomes_zero(&cam, 2000));
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.pages && !v.broken);
+    KCHECK_EQ(v.endpoint_state, 0u);                /* dropped: Disabled */
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, during.buffers);
+    KCHECK(report_has("it ended on its own: the stream's endpoint failed 4 times"));
+    kobject_put(s);
+
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
+
+/* A stop frees nothing the controller can reach: the endpoint must be
+ * seen stopped (a Context State Error with the endpoint still running is
+ * stopped again), it is dropped before SET_INTERFACE 0, an unanswered
+ * SET_INTERFACE 0 is tried again, and the pages stay with the device -
+ * reused by the next start, freed when its slot is disabled, kept for
+ * good when the endpoint can't be stopped. */
+KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
+{
+    struct dma_stats before, during, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    cam.configures = &f.seen[T_CONFIGURE_EP];
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    dma_get_stats(&during);
+    struct xhci_fake_video v;
+
+    /* Stop answered "context state" twice while it still runs, and the
+     * camera doesn't answer the first SET_INTERFACE 0. */
+    uint32_t stops = f.seen[T_STOP_EP];
+    f.stop_cse_running = 2;
+    cam.fail_alt0 = 1;
+    kobject_put(s);
+    KCHECK_EQ(f.seen[T_STOP_EP], stops + 3);
+    KCHECK_EQ(cam.configures_at_alt0, 2u);          /* dropped before setting 0 */
+    KCHECK_EQ(cam.alt, 0);                          /* the second try */
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured && v.pages && !v.broken);
+    KCHECK_EQ(v.stop_retries, 2u);
+    KCHECK_EQ(v.alt0_failures, 0u);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, during.buffers);       /* nothing given back */
+
+    /* The next start reuses the pages; its stream works. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, during.buffers);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* the ring starts afresh */
+    struct camera_frame fr;
+    KCHECK(feed_picture(x, 0, 21, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 21));
+
+    /* SET_INTERFACE 0 never answered: reported; the endpoint is dropped
+     * already, so the camera stays usable. */
+    cam.fail_alt0 = 2;
+    kobject_put(s);
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured && !v.broken);
+    KCHECK_EQ(v.alt0_failures, 1u);
+    KCHECK(report_has("alternate setting 0 refused 1 time (last code 256)"));
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+
+    /* The endpoint never stops: the device is broken, SET_INTERFACE 0 is
+     * not sent, and every page it had is kept, never reused. */
+    struct xhci_fake_status status;
+    xhci_test_fake_status(x, &status);
+    uint64_t kept = status.kept_pages;
+    f.stop_cse_running = 100;
+    kobject_put(s);
+    f.stop_cse_running = 0;
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.broken);
+    KCHECK_EQ(cam.alt, 3);
+    xhci_test_fake_turn(x);                         /* retire_broken */
+    xhci_test_fake_status(x, &status);
+    KCHECK(status.kept_pages >= kept + 1 + USBV_TDS);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, during.buffers);       /* kept, not freed */
+
+    fake_xhci_stop(&f, x);                          /* gives the kept ones back */
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
 }
