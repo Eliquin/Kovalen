@@ -1,0 +1,112 @@
+<!--
+  Kovalen.props - how a C# program is built for Kovalen (docs/CSHARP.md
+  section 3). tools/kovalen-dotnet gives it to every project as
+  CustomBeforeDirectoryBuildProps (the first file MSBuild imports, before a
+  project's own Directory.Build.props), so a project file holds only what is
+  its own (its name, its sources, Kovalen.Kui if it has a window).
+
+  The result is ONE static program: .NET NativeAOT compiles the program and
+  the parts of the class library it uses ahead of time on the PC, for
+  linux-musl-x64, and tools/kovalen-dotnet-link links it against
+  KOVALEN's musl (its crt1.o with the Kovalen mark, libc.a with the
+  translation layer). Nothing is compiled while the program runs (no JIT:
+  Kovalen refuses memory that is writable and executable, K92), and
+  nothing of the SDK ships.
+-->
+<Project>
+  <PropertyGroup>
+    <KovalenRoot Condition="'$(KovalenRoot)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..'))</KovalenRoot>
+    <!-- KovalenOutputRoot (given by user/csharp/csharp.mk): the build's
+         files go under it, never into the source folders. Without it they
+         go to the project's bin/ and obj/, as dotnet does. -->
+    <BaseIntermediateOutputPath Condition="'$(KovalenOutputRoot)' != ''">$(KovalenOutputRoot)obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <BaseOutputPath Condition="'$(KovalenOutputRoot)' != ''">$(KovalenOutputRoot)bin/$(MSBuildProjectName)/</BaseOutputPath>
+
+    <!-- The target: .NET 10 (LTS), NativeAOT for linux-musl-x64. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>linux-musl-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <SelfContained>true</SelfContained>
+    <!-- No apphost (the launcher for IL programs): a NativeAOT program is
+         the program itself. -->
+    <UseAppHost>false</UseAppHost>
+
+    <!-- Static, at a fixed address: Kovalen has no dynamic linker and loads
+         a program at its link address. NativeAOT then passes -static. -->
+    <StaticExecutable>true</StaticExecutable>
+    <PositionIndependentExecutable>false</PositionIndependentExecutable>
+    <CppCompilerAndLinker>$(KovalenRoot)tools/kovalen-dotnet-link</CppCompilerAndLinker>
+    <LinkerFlavor>bfd</LinkerFlavor>
+    <!-- Debugging information in build/ (the image rules strip it, as for
+         every program); symbols stay for crash reports. -->
+    <NativeDebugSymbols>true</NativeDebugSymbols>
+    <StripSymbols>false</StripSymbols>
+    <CompressSymbols>false</CompressSymbols>
+
+    <!-- What Kovalen has not: ICU (culture data: every culture behaves as
+         the invariant one, text compares by ordinal), OpenSSL (the crypto
+         classes would throw PlatformNotSupportedException: a program uses
+         kv_tls through its own binding), event tracing. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EventSourceSupport>false</EventSourceSupport>
+    <UseSystemResourceKeys>false</UseSystemResourceKeys>
+    <!-- Exceptions keep their stack trace (method names): worth the size. -->
+    <StackTraceSupport>true</StackTraceSupport>
+
+    <!-- The packages: only the pinned ones (tools/fetch_dotnet.sh), and
+         never ASP.NET's runtime pack (no program uses it). -->
+    <DisableTransitiveFrameworkReferenceDownloads>true</DisableTransitiveFrameworkReferenceDownloads>
+    <DisableImplicitNuGetFallbackFolder>true</DisableImplicitNuGetFallbackFolder>
+
+    <!-- Warnings are errors: the compiler's, the trimmer's and NativeAOT's
+         (a trimming or AOT warning means the program may fail at run time). -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <Optimize>true</Optimize>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!--
+    The garbage collector on Kovalen (docs/CSHARP.md section 4). .NET's GC
+    sets aside one range of addresses for its heap at start ("regions"),
+    by default 256 GiB or twice the RAM. Kovalen allows one mapping of at
+    most 4 GiB (MEMORY_MAP_MAX_BYTES) and a program at most eight times its
+    memory limit in all (PROCESS_MAPPED_LIMIT_PAGES; the limit is half the
+    RAM, at least 256 MiB, at most 8 GiB, so at least 2 GiB in all). So the
+    range is set here, baked into the program: 1 GiB, in 1 MiB regions
+    (large objects in 8 MiB ones). The range costs addresses only: the GC
+    reserves it PROT_NONE and makes pages usable as it needs them, and
+    Kovalen promises memory only for what is made usable (K640; section 4).
+    The heap's real limit is the program's memory limit, as for every
+    program. A program may give itself other values with the same items in
+    its project file; the environment (DOTNET_GCRegionRange ...) overrides
+    them, and a value that does not fit stops the program at start with
+    the GC's message, never anything worse.
+  -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="0x40000000" />
+    <RuntimeHostConfigurationOption Include="System.GC.RegionSize" Value="0x100000" />
+    <!-- Workstation GC, concurrent: one heap, a background thread for the
+         old generation. (Server GC makes a heap per processor.) -->
+    <RuntimeHostConfigurationOption Include="System.GC.Server" Value="false" />
+    <!-- The mark tools/csharp_check_program.sh looks for: this file's
+         settings are in the program. Its value is this file's version. -->
+    <RuntimeHostConfigurationOption Include="Kovalen.Props.Version" Value="1" />
+  </ItemGroup>
+
+  <!-- NativeAOT relinks only when its objects or libraries change; the link
+       wrapper and the two files it links in (docs/CSHARP.md section 2.4)
+       count too: when either is newer than the program, the program goes,
+       so LinkNative runs again. -->
+  <Target Name="KovalenRelinkWhenTheLinkerChanges" BeforeTargets="LinkNative"
+          Inputs="$(KovalenRoot)tools/kovalen-dotnet-link;$(KovalenRoot)tools/kovalen_dotnet_cookie.c;$(KovalenRoot)tools/kovalen_dotnet_random.c"
+          Outputs="$(NativeBinary)">
+    <Delete Files="$(NativeBinary)" />
+  </Target>
+</Project>

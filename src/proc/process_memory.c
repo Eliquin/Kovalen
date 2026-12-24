@@ -33,6 +33,22 @@
  * (mm/user_memory.h): a request the machine could not honour is refused
  * then, with -ENOMEM, instead of failing at the first touch.
  *
+ * RESERVED, NOT YET USABLE (K640, TK10)
+ * A private anonymous mapping made with no access at all (MEMORY_NONE:
+ * neither read nor write) can't be touched, so it can never need RAM: it
+ * is not promised when it is made, only its address space is set aside
+ * (reserved_pages, under the 8x mapped limit). When the program makes
+ * pages of it usable (SYS_MEMORY_PROTECT with read or write), exactly
+ * those pages are promised then, whole, before the protection changes -
+ * or the call fails with -ENOMEM and nothing changes; this is still no
+ * overcommit (every usable page is promised before it can be touched).
+ * Made inaccessible again, the pages keep their promise (their contents
+ * stay); unmapping or mapping over them gives it back. This is how a
+ * garbage-collected runtime reserves its heap's address range up front
+ * and commits it piece by piece (.NET's GC; docs/CSHARP.md section 4),
+ * as Linux's strict accounting (overcommit_memory=2) treats such
+ * mappings too.
+ *
  * PROMISED ON TOUCH (MEMORY_ON_TOUCH, K586)
  * The one exception, asked for by the program: a private anonymous
  * mapping whose pages are promised one by one in populate(), as they get
@@ -266,6 +282,14 @@ static void release_pages(struct process *p, struct vm_region *r, uintptr_t va, 
     }
 }
 
+/* K640's invariant: an anonymous region promised neither whole nor page by
+ * page is a reservation, and has no access - process_protect promises it
+ * before it gets any. */
+static bool reserved_only_unusable(const struct vm_region *r)
+{
+    return r->kind != REGION_ANONYMOUS || r->charged || r->on_touch || r->prot == MEMORY_NONE;
+}
+
 /* Give the not-present page `va` of r what it should hold, whatever r's
  * protection (process_write_memory fills read-only image pages). Caller
  * holds memory_lock. Not for file regions (page_cache_fault). */
@@ -283,6 +307,13 @@ static int populate(struct process *p, struct vm_region *r, uintptr_t va)
             user_memory_count_fault();
         }
         return err;
+    }
+    /* No RAM without a promise: an anonymous region made with no access
+     * (K640) is promised when it becomes usable, so nothing may give it
+     * a page before that (only process_write_memory could try). */
+    if (r->kind == REGION_ANONYMOUS && !r->charged && !r->on_touch) {
+        KASSERT(reserved_only_unusable(r));
+        return -EFAULT;
     }
     /* Promised on touch: this page's promise first, as a mapping's would
      * be (the program's limit, its group's, the machine's). */
@@ -835,7 +866,8 @@ int process_map(struct process *p, const struct memory_map_request *request,
         /* Promised now, or page by page as touched (K586; the system
          * call allows MEMORY_ON_TOUCH only here). */
         spec.on_touch = (request->flags & MEMORY_ON_TOUCH) != 0;
-        spec.charged = !spec.on_touch;
+        /* ... and with no access at all, when it becomes usable (K640). */
+        spec.charged = !spec.on_touch && (prot & (MEMORY_READ | MEMORY_WRITE)) != 0;
     } else {
         if (file->type != FILE_TYPE_FILE)
             return -EINVAL;
@@ -956,6 +988,19 @@ static void clip(const struct vm_region *r, uintptr_t start, uintptr_t end, uint
     *pages = b > a ? (b - a) / PAGE_SIZE : 0;
 }
 
+/* Pages of r that must be promised before r gets protection `prot`: a
+ * private file mapping's when it becomes writable (its copies will need
+ * RAM), and an anonymous region made with no access (K640) when it
+ * becomes usable at all. */
+static bool promise_first(const struct vm_region *r, uint32_t prot)
+{
+    if (r->charged || r->on_touch || r->shared)
+        return false;
+    if (r->kind == REGION_FILE)
+        return (prot & MEMORY_WRITE) != 0;
+    return r->kind == REGION_ANONYMOUS && (prot & (MEMORY_READ | MEMORY_WRITE)) != 0;
+}
+
 int process_protect(struct process *p, uintptr_t address, size_t length, uint32_t prot)
 {
     if (prot & ~MEMORY_PROT_ALL)
@@ -971,8 +1016,8 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
 
     mutex_lock(&p->memory_lock);
     err = check_range_locked(p, address, end);
-    /* Every region must allow it; private file mappings becoming writable
-     * must be committed first (their copies will need RAM). */
+    /* Every region must allow it; what promise_first names is committed
+     * first, all of it or nothing. */
     size_t to_charge = 0;
     struct vm_region *r;
     if (err == 0) {
@@ -986,7 +1031,7 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
                 continue;
             if (prot & ~r->max_prot)
                 err = -EACCES;
-            if (!r->charged && (prot & MEMORY_WRITE) && r->kind == REGION_FILE && !r->shared)
+            if (promise_first(r, prot))
                 to_charge += count;
         }
     }
@@ -1008,9 +1053,10 @@ int process_protect(struct process *p, uintptr_t address, size_t length, uint32_
             break;
         if (r->start < address)
             continue;
-        if (!r->charged && (prot & MEMORY_WRITE) && r->kind == REGION_FILE && !r->shared)
+        if (promise_first(r, prot))
             r->charged = true;          /* (committed above) */
         r->prot = prot;
+        KASSERT(reserved_only_unusable(r));
         /* A private file mapping keeps the cache's pages read-only even
          * when writable: a write must fault, to make the copy. */
         unsigned shared_flags = r->kind == REGION_FILE && !r->shared ? own & ~VMM_WRITE : own;

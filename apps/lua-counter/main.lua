@@ -44,6 +44,14 @@ function app.selftest(t)
   t:press("counter/auto")
   local px = t:pixels(400, 300, "lua-counter")
   t:check(px == "0e2f3cd5865185c9", "the window, pixel for pixel: " .. px)
+  -- A long history: kui keeps 100 steps, and the binding's copies follow
+  -- it past its own sweep (K641: a copy kui still needed was dropped).
+  for _ = 1, 300 do t:press("counter/buttons/add") end
+  local c0 = t:state().count
+  for _ = 1, 150 do t:press("counter/history/undo") end
+  t:check(t:state().count == c0 - 100, "100 steps come back, no more: " .. t:state().count)
+  for _ = 1, 150 do t:press("counter/history/redo") end
+  t:check(t:state().count == c0, "and are done again: " .. t:state().count)
 end
 
 return app

@@ -57,6 +57,7 @@ RULES=(
   "test-scrollback:^(src/drivers/(screen|scrollback|serial|keyboard)|src/input/|src/lib/kprintf|src/shell/|tests/scrollback)"
   "test-early-fault:^(src/(arch|boot)/|tests/early-fault)"
   "test-noaml:^(src/drivers/acpi|src/drivers/acpica/|tests/acpi/)"
+  "test-csharp:^(src/proc/|src/mm/|user/csharp/|user/musl/|user/kui/|tools/(kovalen-dotnet|kovalen_dotnet|fetch_dotnet|csharp_check|kui_cs_binding)|tests/csharp/)"
 )
 
 parts=()

@@ -1,0 +1,16 @@
+<!--
+  rawsyscall.csproj - a C# program whose linked C code makes a raw system
+  call: csharp-check-test builds it and expects the check to refuse it
+  (tests/csharp/rawsyscall/raw.c). Never shipped, never run.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>rawsyscall</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="raw" />
+    <NativeLibrary Include="$(KovalenNativeObjects)" />
+  </ItemGroup>
+</Project>

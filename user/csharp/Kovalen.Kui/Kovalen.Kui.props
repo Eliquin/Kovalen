@@ -1,0 +1,31 @@
+<!--
+  Kovalen.Kui.props - a C# program on Kovalen that uses Kovalen UI imports
+  this (docs/CSHARP.md section 7):
+
+    <Import Project="../Kovalen.Kui/Kovalen.Kui.props" />
+
+  The binding's sources are compiled into the program itself (not a
+  separate assembly: NativeAOT makes one program anyway, and a project
+  reference would build the library once per program, in parallel). kui
+  is linked statically from the musl bridge, libkovalen-musl.a, which
+  csharp.mk passes as KovalenMuslBridge; "kui" is a DirectPInvoke library,
+  so its calls are resolved at link time (no dlopen on Kovalen). A program
+  can add C objects of its own (KovalenNativeObjects: linked before the
+  bridge, so they may call kui), as cscounter does with the C counter it
+  compares itself with.
+-->
+<Project>
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" />
+    <DirectPInvoke Include="kui" />
+    <NativeLibrary Include="$(KovalenNativeObjects)" Condition="'$(KovalenNativeObjects)' != ''" />
+    <NativeLibrary Include="$(KovalenMuslBridge)" Condition="'$(KovalenMuslBridge)' != ''" />
+  </ItemGroup>
+  <Target Name="KovalenKuiNeedsTheBridge" BeforeTargets="Build;Publish"
+          Condition="'$(KovalenMuslBridge)' == '' Or !Exists('$(KovalenMuslBridge)')">
+    <Error Text="Kovalen.Kui: KovalenMuslBridge must name libkovalen-musl.a (make kovalen-musl; csharp.mk passes it)" />
+  </Target>
+</Project>

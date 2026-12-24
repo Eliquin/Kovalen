@@ -1,0 +1,8 @@
+<!-- cscounter.csproj - the counter in C# (TK10 stage 2; docs/CSHARP.md section 7). -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>cscounter</AssemblyName>
+  </PropertyGroup>
+  <Import Project="../Kovalen.Kui/Kovalen.Kui.props" />
+</Project>

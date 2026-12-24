@@ -78,8 +78,12 @@ void pmm_init(const struct pmm_region *regions, size_t region_count);
  * ------------------------------------------------------------------- */
 /* The bootloader's reclaimable memory sits between the files it loaded,
  * so the regions grow with the number of programs (64 overflowed at
- * about 55 files). */
-#define PMM_MAX_REGIONS 256
+ * about 55 files; 256 at 176, when TK10's C# test programs joined the
+ * test image and one usable page was left out). As many as the boot side
+ * keeps (BOOT_MAX_MEMORY_REGIONS), so this table is never the narrower
+ * one: 24 KiB of static memory, and building it stays a few hundred
+ * thousand steps at most, once, at boot. */
+#define PMM_MAX_REGIONS 1024
 /* The highest physical address x86-64 can ever have: 52 bits. Anything
  * above it in a memory map is nonsense and is ignored (counted as lost). */
 #define PMM_PHYS_LIMIT  (1ull << 52)

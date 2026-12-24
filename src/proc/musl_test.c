@@ -140,23 +140,27 @@ void ktest_run_waiting_for_randomness(struct ktest_context *ktest_ctx,
     struct cred user = CRED_USER;
     struct process *p;
     int err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &user, NULL, &p);
-    KCHECK_EQ(err, 0);
+    /* No KCHECK until the generator is given back: a KCHECK returns, and
+     * a generator left unready fails every later test that needs random
+     * bytes (accounts, the vault, disk encryption: 40 tests once, when a
+     * program was missing from the image). */
+    bool still_waiting = false;
     int code = -99999;
+    if (err == 0)
+        still_waiting = process_wait(p, &code, false, timer_deadline_ms(3000)) < 0;
+    random_set_cpu_test_source(before);
+    random_test_restore(&saved);
     if (err == 0) {
-        KCHECK(process_wait(p, &code, false, timer_deadline_ms(3000)) < 0);
-        random_set_cpu_test_source(before);
-        random_test_restore(&saved);
-        if (process_wait(p, &code, false, timer_deadline_ms(10000)) < 0) {
+        if (still_waiting && process_wait(p, &code, false, timer_deadline_ms(10000)) < 0) {
             process_kill(p);
             process_wait(p, &code, false, WAIT_FOREVER);
             code = -99999;
         }
         process_release(p);
-        KCHECK_EQ(code, 0);
-    } else {
-        random_set_cpu_test_source(before);
-        random_test_restore(&saved);
     }
+    KCHECK_EQ(err, 0);
+    KCHECK(still_waiting);
+    KCHECK_EQ(code, 0);
     KCHECK(random_ready());
 }
 

@@ -6,17 +6,20 @@ link (tools/rust_check_program.sh) must refuse each.
   dyn     the ELF type made ET_DYN (as a PIE)
   interp  the PT_NOTE program header made PT_INTERP
   wx      the first executable LOAD made writable too (W+X)
+  xstack  PT_GNU_STACK made executable (for make csharp-check-test)
+  nostack PT_GNU_STACK made a PT_NULL entry (no stack protection stated)
 """
 import struct
 import sys
 
-PT_LOAD, PT_INTERP, PT_NOTE = 1, 3, 4
+PT_NULL, PT_LOAD, PT_INTERP, PT_NOTE = 0, 1, 3, 4
+PT_GNU_STACK = 0x6474E551
 PF_X, PF_W = 1, 2
 
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit("usage: mangle_elf.py IN OUT dyn|interp|wx")
+        sys.exit("usage: mangle_elf.py IN OUT dyn|interp|wx|xstack|nostack")
     src, dst, kind = sys.argv[1:4]
     with open(src, "rb") as f:
         data = bytearray(f.read())
@@ -26,7 +29,7 @@ def main():
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     if kind == "dyn":
         struct.pack_into("<H", data, 16, 3)
-    elif kind in ("interp", "wx"):
+    elif kind in ("interp", "wx", "xstack", "nostack"):
         for i in range(phnum):
             at = phoff + i * phentsize
             p_type, p_flags = struct.unpack_from("<II", data, at)
@@ -35,6 +38,12 @@ def main():
                 break
             if kind == "wx" and p_type == PT_LOAD and p_flags & PF_X:
                 struct.pack_into("<I", data, at + 4, p_flags | PF_W)
+                break
+            if kind == "xstack" and p_type == PT_GNU_STACK:
+                struct.pack_into("<I", data, at + 4, p_flags | PF_X)
+                break
+            if kind == "nostack" and p_type == PT_GNU_STACK:
+                struct.pack_into("<I", data, at, PT_NULL)
                 break
         else:
             sys.exit("mangle_elf: no program header to change for " + kind)

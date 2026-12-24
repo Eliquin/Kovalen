@@ -761,6 +761,13 @@ and `process/posix_spawn{,p}.c`.
   promised top too (checked; a mismatch crashes at once).
   Rust's std (2 MiB per thread) went from 81 threads at once on the 256
   MiB test machine to the 256-thread cap.
+* **Reserved with no access, promised when usable** (K640, TK10; the
+  kernel's change, nothing in musl): a private anonymous `mmap` with
+  `PROT_NONE` is not promised at the mmap, only its address space is set
+  aside; `mprotect` to read or write promises exactly those pages then,
+  or fails with `ENOMEM` and changes nothing. .NET's GC reserves its
+  heap's range this way (docs/CSHARP.md section 4). Still no overcommit:
+  every usable page is promised before it can be touched.
 * **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.

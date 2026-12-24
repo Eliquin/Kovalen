@@ -299,7 +299,7 @@ bool pmm_layout_build(const struct pmm_region *input, size_t input_count,
         insert_and_merge(work, &count, add, out);
 
         /* Still one too many: leave out the smallest region. We don't
-         * fail (VMware reports ~10 regions; QEMU with all our files ~70): that memory is
+         * fail (VMware reports ~10 regions; QEMU's test image over 256 since TK10): that memory is
          * simply not used, and the statistics say so. */
         if (count > PMM_MAX_REGIONS) {
             size_t smallest = 0;

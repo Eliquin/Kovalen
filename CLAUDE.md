@@ -373,6 +373,24 @@ In short:
   Rust step 1 (wip/rust-step1), beside TK9 part 2 (caption reader, no
   speech); then TK10 (C#, built on a PC with the .NET SDK); then the
   Redox survey.
+- **Helium-839** (24 December 2026, merged to `Development` from
+  wip/rust-steps): Rust on Kovalen (stock musl std linked to Kovalen's musl,
+  winit/softbuffer patched, `make rust-sdk`, K586 stacks on touch);
+  glowmoth and wordcraft-cli are Kovalen-apps `.kapp` apps, not in the ISO.
+  Full `make test` on a45d822 passed (1510/1510, IOMMU 616/616, host 228/228,
+  fuzzers). Owner on the Legion: glowmoth smooth (3.4% CPU), wordcraft-cli
+  reads real .docx, the Kovalen Look works, 4 h video soak in the green.
+  Open: K655 (`run` needed for app commands), K656.
+- **Helium-840** (24 December 2026, merged to `Development` from
+  wip/csharp-tk10): TK10, C# by .NET NativeAOT on Kovalen's musl
+  (docs/CSHARP.md), the generated `Kovalen.Kui` binding, K640 (reserved
+  no-access memory charged when made usable; fresh review, fixes), the
+  pmm region table (1024), the C# test programs on an image of their own
+  (`make test-csharp`, `ktest.not=csharp`). Full `make test` on 2d507a5
+  passed: 1518/1518, IOMMU 616/616, no-AML 228/228, C# 18/18, 41 fuzzers,
+  every end-to-end test; run once. Not on the Legion. Open: K642-K654.
+  Next: microphone + camera + Music/flyout (wip/mic-recorder, wip/camera,
+  wip/music-volume) after one combined full `make test`.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

@@ -548,9 +548,12 @@ static uint64_t gen_of(const void *state)
     return g;
 }
 
-/* Forget the copies kui can no longer bring back: all but the present and
- * the states kui keeps for undo and redo (kui_undo_states). */
-static void snaps_sweep(kuilua *k)
+/* Forget the copies kui can no longer bring back: all but the present,
+ * `also` and the states kui keeps for undo and redo (kui_undo_states).
+ * During an update `also` is the copy just made (the new present: cur_gen
+ * still names the one before, which kui turns into an undo step only
+ * after update returns, so both must stay; K641). */
+static void snaps_sweep(kuilua *k, uint64_t also)
 {
     lua_State *L = k->L;
     const void *kept[KUI_UNDO_STATES_MAX];
@@ -564,6 +567,8 @@ static void snaps_sweep(kuilua *k)
     }
     lua_pushboolean(L, 1);
     lua_rawseti(L, -2, (lua_Integer)k->cur_gen);
+    lua_pushboolean(L, 1);
+    lua_rawseti(L, -2, (lua_Integer)also);
     lua_rawgeti(L, LUA_REGISTRYINDEX, k->snaps_ref);
     uint32_t left = 0;
     lua_pushnil(L);
@@ -593,7 +598,7 @@ static void snaps_set(kuilua *k, uint64_t gen)
     lua_pop(L, 1);
     k->snap_count++;
     if (k->snap_count > SNAPSHOTS_KEPT)
-        snaps_sweep(k);
+        snaps_sweep(k, gen);
 }
 
 static void snaps_drop(kuilua *k, uint64_t gen)

@@ -1,0 +1,11 @@
+<!--
+  cshello.csproj - the first C# program on Kovalen (TK10 stage 1; docs/CSHARP.md):
+  a greeting, its arguments, a heap allocation and a collection, a thread and
+  the clock. `cshello quiet` prints nothing (the start-up benchmark).
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>cshello</AssemblyName>
+  </PropertyGroup>
+</Project>

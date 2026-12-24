@@ -148,6 +148,11 @@ static void pmm_setup(void)
     const struct boot_info *boot = boot_info();
     /* static: 512 regions are 12 KiB, too much for the boot stack. */
     static struct pmm_region regions[BOOT_MAX_MEMORY_REGIONS];
+    /* Every region the boot side keeps fits the allocator's table, so a
+     * test image with many files loses no usable page (pmm_test checks
+     * lost_pages == 0 after boot). */
+    _Static_assert(PMM_MAX_REGIONS >= BOOT_MAX_MEMORY_REGIONS,
+                   "the pmm's region table must hold every boot memory region");
     size_t count = 0;
 
     for (size_t i = 0; i < boot->memory_count; i++) {

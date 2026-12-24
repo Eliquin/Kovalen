@@ -430,6 +430,18 @@ same. Keep the few calls only Kovalen has (`kui_run_app`,
 `kui_system_theme`, `golden_check`, `file_save_atomic`) in `main.c` and
 a small store file, as Contacts does.
 
+### Apps in C# (TK10: not in the SDK yet)
+
+C# programs build in Kovalen's own tree today (docs/CSHARP.md): NativeAOT
+on the build machine with the pinned .NET SDK (`make csharp-sdk`), one
+static program per app linked against Kovalen's musl, Kovalen UI through
+the generated `Kovalen.Kui` binding (`user/csharp/Kovalen.Kui`,
+`--selftest` included). What an app outside this repository needs is not
+packed yet: `make app-sdk` carrying `Kovalen.props`, `tools/kovalen-dotnet`,
+the link wrapper, the check and the binding, a C# app template, and
+`.kapp` packaging with .NET's licence notices (K642, K647). Until then a
+C# app is built here, as the test programs are.
+
 ## 3. Testing an app: its self-test, run by Kovalen
 
 An app is tested only through what any app has: its package, the
