@@ -306,7 +306,12 @@ static void sort_items(struct item *items, size_t n)
  * (a file that is shorter or longer now: -EIO). */
 static int hash_open_file(struct vfs_file *file, uint64_t size, uint8_t out[64])
 {
-    enum { CHUNK = 16 * 1024 };
+    /* 128 KiB a read: the page cache fills at most 32 pages (128 KiB,
+     * mm/page_cache.c FILL_RUN_PAGES) per miss, so a cold app is read in
+     * runs that long instead of 16 KiB ones - 8 times fewer device
+     * requests on a USB stick (K621). The buffer is the kernel heap's,
+     * freed below; it holds only the app's own bytes. */
+    enum { CHUNK = 128 * 1024 };
     uint8_t *buffer = kmalloc(CHUNK);
     if (buffer == NULL)
         return -ENOMEM;

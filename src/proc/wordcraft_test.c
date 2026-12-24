@@ -45,6 +45,7 @@
 #include "proc/environment.h"
 #include "boot/boot_info.h"
 #include "fs/vfs.h"
+#include "fs/tree.h"
 #include "drivers/timer.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
@@ -116,6 +117,10 @@ static void wc_uninstall(struct ktest_context *ktest_ctx, struct ktest_app_env *
     ktest_app_teardown(env);
     if (code != 0)
         ktest_fail(ktest_ctx, __FILE__, __LINE__, "uninstall " WC ": exit %d", code);
+    /* The runs' folder too: no test leaves anything in /tmp (K654). */
+    int err = tree_delete(WC_DIR, NULL);
+    if (err != 0 && err != -ENOENT)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "delete " WC_DIR ": %d", err);
 }
 
 /* A WordCraft test: its body runs with the app installed, and the app is
