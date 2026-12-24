@@ -332,6 +332,11 @@ struct process {
     bool               clear_id_logged; /* an unwritable clear-ID word, said once
                                          * in the log (syscall_thread.c, G4b)   */
     char               net_app[33];         /* APPS_NAME_MAX + 1             */
+    /* Its image is in net_app's own folder (the app itself, not a program
+     * the app started, which only inherits the name for the network log):
+     * the microphone's subject (drivers/audio/mic_access.c) counts only
+     * this as "app:NAME". Set at spawn with net_app, never changed. */
+    bool               net_app_own;
     /* Who it runs as (proc/cred.h): set at spawn, never changed. */
     struct cred        cred;
     struct list_node   sibling_node;

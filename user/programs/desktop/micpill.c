@@ -3,7 +3,7 @@
  * a pill at the top of the screen says who, and its button stops it.
  *
  *            +-------------------------------------------+
- *            |  (o)  Recorder is using the microphone  [Stop] |
+ *            |  (o)  recorder is using the microphone  [Stop] |
  *            +-------------------------------------------+
  *
  * It is the person's guarantee that nothing listens unseen (docs/
@@ -13,7 +13,13 @@
  * Classic). Root's programs and the kernel's own streams show too.
  *
  * The kernel says who records (AUDIO_CAPTURE_LIST; abi/audio.h); the
- * desktop asks every second - a stream that starts shows within one. A
+ * desktop asks every second - a stream that starts shows within one.
+ * NO RECORDING IS TOO SHORT TO SEE: the kernel keeps a program in the
+ * list for AUDIO_CAPTURE_RECENT_MS after its streams end (streams = 0),
+ * so one that opened, read and closed between two looks is still there
+ * at the next; and the pill, once shown, stays at least HOLD_MS after the
+ * last look that found anyone ("... used the microphone" once nobody
+ * records any more). A
  * click on Stop ends every listed program's recording (AUDIO_CAPTURE_STOP:
  * the person logged in may, the volume's rule); the program's reads then
  * say -ECANCELED. A program that wants to record again must open a new
@@ -23,19 +29,38 @@
 #include "desktop.h"
 
 #define POLL_MS     1000
+#define HOLD_MS     3000                /* shown at least this long          */
 #define PILL_H      34
 #define PILL_PAD    12
 #define STOP_W      58
 #define DOT_R       5.0f
 
 static struct {
-    struct audio_capture_entry who[AUDIO_CAPTURE_STREAMS_MAX];
-    size_t   count;                     /* programs recording now          */
+    struct audio_capture_entry who[AUDIO_CAPTURE_LIST_MAX];
+    size_t   count;                     /* programs shown                  */
+    size_t   live;                      /* of them, recording now          */
+    uint64_t hold_until;                /* shown at least until (HOLD_MS)  */
     uint64_t next_poll;
     bool     hover_stop, pressed_stop;
     bool     told;                      /* a failure logged once           */
     char     text[96];
 } pill;
+
+/* The name the pill shows: the subject the kernel verified ("app:NAME",
+ * "bin:NAME", the last part of "path:/..."), never the entry's `name` -
+ * argv[0], which whoever started the program chose. The kernel's own
+ * streams (tests) say "kernel". */
+static const char *shown_name(const struct audio_capture_entry *e)
+{
+    const char *s = e->subject;
+    if (strncmp(s, "app:", 4) == 0 || strncmp(s, "bin:", 4) == 0)
+        return s + 4;
+    if (strncmp(s, "path:", 5) == 0) {
+        const char *slash = strrchr(s + 5, '/');
+        return slash != NULL && slash[1] != '\0' ? slash + 1 : s + 5;
+    }
+    return s[0] != '\0' ? s : "A program";
+}
 
 static void describe(void)
 {
@@ -43,11 +68,19 @@ static void describe(void)
         pill.text[0] = '\0';
         return;
     }
-    if (pill.count == 1)
-        snprintf(pill.text, sizeof pill.text, "%s is using the microphone", pill.who[0].name);
+    const char *first = shown_name(&pill.who[0]);
+    /* Recording now first (the kernel lists them first); then the ones
+     * that just ended, said in the past tense. */
+    if (pill.live == 0 && pill.count == 1)
+        snprintf(pill.text, sizeof pill.text, "%s used the microphone", first);
+    else if (pill.live == 0)
+        snprintf(pill.text, sizeof pill.text, "%s and %lu more used the microphone",
+                 first, (unsigned long)(pill.count - 1));
+    else if (pill.count == 1)
+        snprintf(pill.text, sizeof pill.text, "%s is using the microphone", first);
     else
         snprintf(pill.text, sizeof pill.text, "%s and %lu more are using the microphone",
-                 pill.who[0].name, (unsigned long)(pill.count - 1));
+                 first, (unsigned long)(pill.count - 1));
 }
 
 static struct gfx_rect pill_rect(void)
@@ -69,24 +102,47 @@ static struct gfx_rect stop_rect(struct gfx_rect r)
     return gfx_rect_make(r.x + r.w - PILL_PAD / 2 - STOP_W, r.y + 5, STOP_W, r.h - 10);
 }
 
+size_t micpill_hold(struct audio_capture_entry *shown, size_t shown_count, uint64_t *hold_until,
+                    const struct audio_capture_entry *now, size_t now_count, uint64_t at)
+{
+    if (now_count > 0) {
+        memcpy(shown, now, now_count * sizeof now[0]);
+        *hold_until = at + HOLD_MS;
+        return now_count;
+    }
+    if (shown_count > 0 && at < *hold_until) {
+        for (size_t i = 0; i < shown_count; i++)
+            shown[i].streams = 0;               /* ended: said in the past tense */
+        return shown_count;
+    }
+    return 0;
+}
+
 static void refresh(void)
 {
-    struct audio_capture_entry who[AUDIO_CAPTURE_STREAMS_MAX];
-    long n = audio_capture_list(who, AUDIO_CAPTURE_STREAMS_MAX);
+    struct audio_capture_entry who[AUDIO_CAPTURE_LIST_MAX];
+    long n = audio_capture_list(who, AUDIO_CAPTURE_LIST_MAX);
     if (n < 0) {
         if (!pill.told && n != -ENODEV)
             program_log(LOG_PROBLEM, "desktop: can't ask who records: %s", error_name((int)n));
         pill.told = true;
         n = 0;
     }
-    size_t count = (size_t)n < AUDIO_CAPTURE_STREAMS_MAX ? (size_t)n : AUDIO_CAPTURE_STREAMS_MAX;
-    if (count == pill.count && memcmp(who, pill.who, count * sizeof who[0]) == 0)
+    size_t count = (size_t)n < AUDIO_CAPTURE_LIST_MAX ? (size_t)n : AUDIO_CAPTURE_LIST_MAX;
+    struct audio_capture_entry next[AUDIO_CAPTURE_LIST_MAX];
+    memcpy(next, pill.who, pill.count * sizeof next[0]);
+    size_t shown = micpill_hold(next, pill.count, &pill.hold_until, who, count, desktop.now);
+    if (shown == pill.count && memcmp(next, pill.who, shown * sizeof next[0]) == 0)
         return;
     damage(gfx_rect_inset(pill_rect(), -12));   /* where it was */
-    memcpy(pill.who, who, count * sizeof who[0]);
-    pill.count = count;
-    for (size_t i = 0; i < count; i++)
+    memcpy(pill.who, next, shown * sizeof next[0]);
+    pill.count = shown;
+    pill.live = 0;
+    for (size_t i = 0; i < shown; i++) {
         pill.who[i].name[sizeof pill.who[i].name - 1] = '\0';
+        pill.who[i].subject[sizeof pill.who[i].subject - 1] = '\0';
+        pill.live += pill.who[i].streams > 0;
+    }
     describe();
     damage(gfx_rect_inset(pill_rect(), -12));   /* where it is now */
 }
@@ -124,6 +180,8 @@ void micpill_draw(struct gfx_surface *s)
 static void stop_all(void)
 {
     for (size_t i = 0; i < pill.count; i++) {
+        if (pill.who[i].streams == 0)
+            continue;                           /* ended already */
         int err = audio_capture_stop(pill.who[i].pid);
         if (err < 0 && err != -ESRCH)
             program_log(LOG_PROBLEM, "desktop: can't stop %s's recording: %s",

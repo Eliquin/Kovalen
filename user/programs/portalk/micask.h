@@ -42,7 +42,7 @@ enum {
 
 struct micask {
     struct audio_mic_question q;        /* what the kernel holds          */
-    char     who[96];                   /* "Recorder wants to use the microphone" */
+    char     who[96];                   /* "\"recorder\" wants to use the mic..." */
     char     kind[96];                  /* what the subject means          */
     bool     armed;
     int      arm_timer;

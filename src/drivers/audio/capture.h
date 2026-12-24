@@ -39,7 +39,8 @@ int     capture_open(const struct capture_who *who, const struct audio_capture_c
 int64_t capture_read(struct kobject *stream, void *buffer, size_t bytes, uint32_t flags,
                      bool from_user);
 int     capture_status(struct kobject *stream, struct audio_capture_status *out);
-/* Every program recording now (one entry each); returns how many. */
+/* Every program recording now (one entry each), then those whose streams
+ * all ended within AUDIO_CAPTURE_RECENT_MS (streams 0); returns how many. */
 size_t  capture_list(struct audio_capture_entry *out, size_t max);
 /* End every stream of program `pid`: how many, or -ESRCH. */
 int     capture_stop_pid(int64_t pid);
@@ -53,6 +54,9 @@ int     capture_set_mute(bool muted);
 void    capture_mic_state(uint32_t *flags, uint32_t *streams, char *source, size_t size);
 /* `audio report`: into a kmalloc'd text (*out, *length). 0 or -ENOMEM. */
 int     capture_report(char **out, size_t *length);
+/* AUDIO_MIC_INFO's indicator half: streams opened since boot, and when
+ * one was last open (now while one is; 0: never). */
+void    capture_mic_seen(uint32_t *opened, uint64_t *last_ns);
 
 /* The audio thread (audio.c), with audio.lock held, on every pass: copy
  * what the hardware recorded to the streams, watch the input's health
@@ -60,7 +64,7 @@ int     capture_report(char **out, size_t *length);
  * period). */
 bool    capture_pass_locked(uint64_t now_ms);
 
-/* Tests: capture streams alive; how often the input was restarted after a
+/* Tests: capture streams alive (not stopped); how often the input was restarted after a
  * failure since boot; the next `count` position reads report a failed
  * input; the input back after a test broke it on purpose; total frames
  * the pump copied since boot; is the input running. */
@@ -70,5 +74,8 @@ void     capture_test_inject_errors(unsigned count);
 void     capture_test_restore(void);
 uint64_t capture_test_frames(void);
 bool     capture_test_running(void);
+/* Tests: hold the pump off (as if the audio thread never came), or let
+ * it run again. */
+void     capture_test_hold_pump(bool hold);
 
 #endif

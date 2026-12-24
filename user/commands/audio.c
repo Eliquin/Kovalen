@@ -15,8 +15,12 @@
  *
  * Allowing is not here on purpose: a program may record only after the
  * person said yes in the system's question window (portalk mic), never
- * because something typed a command. The kernel decides every rule;
- * this prints its refusals as they are.
+ * because something typed a command. Nor are un-muting, forgetting and
+ * denying another program: those are the person's own, in Settings >
+ * Privacy > Microphone - a command runs as the person's account but is
+ * not the person, so the kernel refuses it (-EPERM) and this says where
+ * to go instead. Muting, `audio stop` and the state are for everyone.
+ * The kernel decides every rule; this prints its refusals as they are.
  */
 #include "command.h"
 #include "lib/errno.h"
@@ -60,13 +64,13 @@ static int show_state(void)
         say_error(err, "can't read the microphone's state");
         return command_end(&c);
     }
-    struct audio_capture_entry who[AUDIO_CAPTURE_STREAMS_MAX];
-    long n = audio_capture_list(who, AUDIO_CAPTURE_STREAMS_MAX);
+    struct audio_capture_entry who[AUDIO_CAPTURE_LIST_MAX];
+    long n = audio_capture_list(who, AUDIO_CAPTURE_LIST_MAX);
     if (n < 0) {
         say_error(n, "can't list the recordings");
         return command_end(&c);
     }
-    size_t shown = (size_t)n < AUDIO_CAPTURE_STREAMS_MAX ? (size_t)n : AUDIO_CAPTURE_STREAMS_MAX;
+    size_t shown = (size_t)n < AUDIO_CAPTURE_LIST_MAX ? (size_t)n : AUDIO_CAPTURE_LIST_MAX;
     bool present = (info.flags & AUDIO_MIC_PRESENT) != 0;
     if (c.json) {
         json_bool(&c, "present", present);
@@ -75,6 +79,7 @@ static int show_state(void)
         json_bool(&c, "jack", (info.flags & AUDIO_MIC_JACK) != 0);
         json_bool(&c, "broken", (info.flags & AUDIO_MIC_BROKEN) != 0);
         json_uint(&c, "streams", info.streams);
+        json_uint(&c, "opened_since_boot", info.opened);
         json_array(&c, "recording");
         for (size_t i = 0; i < shown; i++) {
             json_object(&c, NULL);
@@ -83,6 +88,7 @@ static int show_state(void)
             json_string(&c, "name", who[i].name);
             json_string(&c, "subject", who[i].subject);
             json_uint(&c, "streams", who[i].streams);
+            json_bool(&c, "ended", who[i].streams == 0);
             json_end_object(&c);
         }
         json_end_array(&c);
@@ -102,7 +108,8 @@ static int show_state(void)
     if (shown == 0)
         command_print(&c, "  Nobody records now.\n");
     for (size_t i = 0; i < shown; i++)
-        command_print(&c, "  Recording: %s (pid %ld, %s, uid %u)\n", who[i].name,
+        command_print(&c, "  %s: %s (pid %ld, %s, uid %u)\n",
+                      who[i].streams > 0 ? "Recording" : "Ended just now", who[i].name,
                       (long)who[i].pid, who[i].subject, who[i].uid);
     return command_end(&c);
 }
@@ -179,6 +186,9 @@ static int set_subject(const char *subject, bool deny)
     else if (err == -EINVAL)
         command_error(&c, err, "'%s' is not a program's name here (app:NAME, bin:NAME or "
                                "path:/PATH)", subject);
+    else if (err == -EPERM)
+        command_error(&c, err, "only the person can %s, in Settings > Privacy > Microphone",
+                      deny ? "deny another program" : "forget an answer");
     else if (err < 0)
         say_error(err, deny ? "can't deny it" : "can't forget it");
     else if (!c.json)
@@ -212,9 +222,15 @@ static int selftest(void)
     const char *bad_subject[] = { "audio", "deny", "no such thing" };
     COMMAND_CHECK(failures, command_run_capture(bad_subject, 3, out, sizeof out) == 1 &&
                             command_contains(out, "not a program's name"), "a bad subject");
-    const char *never[] = { "audio", "forget", "app:never-asked-here" };
-    COMMAND_CHECK(failures, command_run_capture(never, 3, out, sizeof out) == 1 &&
-                            command_contains(out, "never asked"), "forget, never asked");
+    /* The person's own: a command is refused, and told where to go. */
+    const char *forget[] = { "audio", "forget", "app:never-asked-here" };
+    COMMAND_CHECK(failures, command_run_capture(forget, 3, out, sizeof out) == 1 &&
+                            command_contains(out, "Settings > Privacy > Microphone"),
+                  "forget: the person's own");
+    const char *on[] = { "audio", "mute", "off" };
+    COMMAND_CHECK(failures, command_run_capture(on, 3, out, sizeof out) == 1 &&
+                            command_contains(out, "Settings > Privacy > Microphone"),
+                  "un-mute: the person's own");
     const char *bad[] = { "audio", "mute", "maybe" };
     COMMAND_CHECK(failures, command_run_capture(bad, 3, out, sizeof out) == 2, "usage");
     const char *pid[] = { "audio", "stop", "x1" };
@@ -242,7 +258,10 @@ int main(int argc, char **argv)
     if (strcmp(word, "mute") == 0 && argc == 3 &&
         (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0)) {
         int err = audio_mic_mute(strcmp(argv[2], "on") == 0);
-        if (err < 0)
+        if (err == -EPERM)
+            command_error(&c, err, "only the person can turn the microphone back on, in "
+                                   "Settings > Privacy > Microphone");
+        else if (err < 0)
             say_error(err, "can't switch the microphone");
         else if (!c.json)
             command_print(&c, "Microphone %s.\n", strcmp(argv[2], "on") == 0 ? "muted"

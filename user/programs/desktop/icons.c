@@ -1831,6 +1831,8 @@ int icons_selftest(const char *only)
         places_selftest(root);
     if (all || strcmp(only, "jobs") == 0)
         jobs_selftest(root);
+    if (all)
+        micpill_selftest();
 
     /* Cleaning up, whatever happened. */
     struct op_report r;

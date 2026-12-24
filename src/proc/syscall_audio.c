@@ -33,13 +33,24 @@
  *     the person logged in, not an agent (rootrun_caller_allowed: the same
  *     facts as the root dialog's). Anyone else: -EPERM, before the
  *     question is even looked up.
- *   - MIC_SET (forget or deny) for the caller's own account (root: any),
- *     never "allow": only the window allows.
- *   - MIC_MUTE and CAPTURE_STOP follow the volume rule above: the person
- *     at the computer decides.
+ *     And only the portalk the desktop named for that question
+ *     (MIC_SHOW, the desktop's alone; mic_answer checks the pair).
+ *   - THE PERSON'S OWN (mic_person_program): un-muting (MIC_MUTE 0),
+ *     forgetting an answer (MIC_SET b = 0) and denying another subject
+ *     than the caller's own are taken only from Settings or portalk of
+ *     the boot image, started by the session's desktop, as the person
+ *     logged in, not an agent - the same facts as the root dialog's, for
+ *     the two programs that speak for the person. A program of the
+ *     person's own account is not the person: if it could un-mute or
+ *     forget a "no", it could undo what the person chose. Every un-mute,
+ *     forget and deny is in the security log (SECURITY_EVENT_MICROPHONE).
+ *   - Anyone may make things safer: mute (MIC_MUTE 1), deny itself (its
+ *     own subject and account), and CAPTURE_STOP (the volume rule above).
+ *   - MIC_SET never allows: only the window allows.
  *   - REPORT: root only, as the other diagnostics.
  * Agents never get here: SYS_AUDIO is not in an agent's lot
- * (security/agents.c), so an agent never records, asks or answers.
+ * (security/agents.c), so an agent never records, asks or answers; the
+ * microphone's ops check it again (-EACCES).
  */
 #include "proc/syscall_audio.h"
 #include "proc/process.h"
@@ -55,6 +66,7 @@
 #include "abi/audio.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
+#include "security/security.h"
 
 bool audio_may_change_volume(const struct cred *who)
 {
@@ -276,6 +288,7 @@ static int64_t mic_info_call(uint64_t out)
     struct audio_mic_info info;
     memset(&info, 0, sizeof info);
     capture_mic_state(&info.flags, &info.streams, info.source, sizeof info.source);
+    capture_mic_seen(&info.opened, &info.last_ns);
     struct capture_who who;
     capture_who_of(process_current(), &who);
     if (who.kernel) {
@@ -307,7 +320,36 @@ static int64_t mic_ask_call(void)
     return mic_ask(who.uid, who.subject, who.pid, who.name);
 }
 
-/* The question window, and only it (THE MICROPHONE at the top). */
+int mic_person_program(bool system_program, const char *path, int64_t parent_pid,
+                       int64_t desktop_pid, const struct cred *cred, bool logged_in,
+                       uint32_t person_uid)
+{
+    if (!system_program || (strcmp(path, "/bin/settings") != 0 && strcmp(path, "/bin/portalk") != 0))
+        return -EPERM;                  /* not one of the person's two programs */
+    if (desktop_pid == 0 || parent_pid != desktop_pid)
+        return -EPERM;                  /* not started by the session's desktop */
+    if (cred->agent != 0)
+        return -EPERM;
+    if (!logged_in || cred->uid != person_uid)
+        return -EPERM;                  /* nobody logged in, or not the person */
+    return 0;
+}
+
+/* mic_person_program for the calling process. */
+static int person_caller(struct process *me)
+{
+    if (me == NULL)
+        return -EPERM;
+    struct cred caller = process_cred(me);
+    char person[32];
+    struct cred person_cred;
+    bool logged_in = session_user(person, sizeof person, &person_cred);
+    return mic_person_program(me->system_program, me->path, process_parent_pid(me),
+                              session_desktop_pid(), &caller, logged_in, person_cred.uid);
+}
+
+/* The question window, and only the one shown for this question (THE
+ * MICROPHONE at the top). */
 static int64_t mic_answer_call(uint64_t id, uint64_t allow)
 {
     struct process *me = process_current();
@@ -317,26 +359,87 @@ static int64_t mic_answer_call(uint64_t id, uint64_t allow)
     char person[32];
     struct cred person_cred;
     bool logged_in = session_user(person, sizeof person, &person_cred);
+    int64_t desktop = session_desktop_pid();
     int err = rootrun_caller_allowed(me->system_program, me->path, process_parent_pid(me),
-                                     session_desktop_pid(), &caller, logged_in,
-                                     person_cred.uid);
+                                     desktop, &caller, logged_in, person_cred.uid);
     if (err < 0)
         return err;
-    return mic_answer((uint32_t)id, (unsigned)allow, caller.uid);
+    struct mic_window window = { process_pid(me), desktop };
+    return mic_answer((uint32_t)id, (unsigned)allow, caller.uid, &window);
+}
+
+/* The desktop names the portalk it started for question `id`. */
+static int64_t mic_show_call(uint64_t id, uint64_t pid)
+{
+    struct process *me = process_current();
+    int64_t desktop = session_desktop_pid();
+    if (me == NULL || desktop == 0 || process_pid(me) != desktop)
+        return -EPERM;                  /* the session's desktop only */
+    struct process *child = process_find((int64_t)pid);
+    if (child == NULL)
+        return -ESRCH;
+    char person[32];
+    struct cred person_cred;
+    bool logged_in = session_user(person, sizeof person, &person_cred);
+    struct cred c = process_cred(child);
+    int err = rootrun_caller_allowed(child->system_program, child->path,
+                                     process_parent_pid(child), desktop, &c, logged_in,
+                                     person_cred.uid);
+    process_put(child);
+    if (err < 0)
+        return -EINVAL;                 /* not the desktop's own portalk */
+    return mic_show((uint32_t)id, (int64_t)pid, desktop, person_cred.uid);
+}
+
+static int64_t mic_mute_call(bool muted)
+{
+    struct process *me = process_current();
+    if (!muted) {
+        int err = person_caller(me);
+        if (err < 0)
+            return err;                 /* THE PERSON'S OWN */
+    }
+    int err = capture_set_mute(muted);
+    if (err == 0 && !muted && me != NULL) {
+        struct cred c = process_cred(me);
+        security_event(SECURITY_EVENT_MICROPHONE, c.uid, process_pid(me), me->name,
+                       "the microphone was un-muted (by %s)", me->path);
+    }
+    return err;
 }
 
 static int64_t mic_set_call(uint64_t subject_user, uint64_t deny, uint64_t uid)
 {
-    struct cred me = process_cred(process_current());
-    if (uid > UINT32_MAX || (!cred_is_root(&me) && uid != me.uid))
+    struct process *p = process_current();
+    if (p == NULL)
         return -EPERM;
+    struct cred me = process_cred(p);
+    if (uid > UINT32_MAX)
+        return -EINVAL;
     char subject[AUDIO_MIC_SUBJECT_MAX];
     long got = copy_string_from_user(subject, (const char *)subject_user, sizeof subject);
     if (got < 0)
         return got == -ENAMETOOLONG ? -EINVAL : got;
+    if (!mic_subject_valid(subject))
+        return -EINVAL;                 /* the argument first, as every call */
+    /* Denying itself: any program. Everything else: the person's own. */
+    char mine[AUDIO_MIC_SUBJECT_MAX];
+    bool own = deny == 1 && uid == me.uid && mic_subject_of(p, mine) == 0 &&
+               strcmp(mine, subject) == 0;
+    if (!own) {
+        int err = person_caller(p);
+        if (err < 0)
+            return err;
+        if (uid != me.uid && !cred_is_root(&me))
+            return -EPERM;              /* the person's own account only */
+    }
     int err = mic_set((uint32_t)uid, subject, deny == 1);
     if (err < 0)
         return err;
+    if (!own)
+        security_event(SECURITY_EVENT_MICROPHONE, me.uid, process_pid(p), p->name,
+                       "%s %s's microphone answer for account %lu", deny == 1 ? "denied" : "forgot",
+                       subject, (unsigned long)uid);
     int stopped = capture_stop_subject((uint32_t)uid, subject);
     if (stopped > 0)
         klog_info("Microphone: %s's permission was taken back; %d recording%s stopped",
@@ -372,6 +475,8 @@ static int64_t report_call(uint64_t out, uint64_t size)
 static int64_t mic_op(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
                       const struct cred *me)
 {
+    if (me->agent != 0)
+        return -EACCES;                 /* agents never record (security/agents.c) */
     switch (op) {
     case AUDIO_CAPTURE_OPEN:
         if (b != 0 || c != 0 || d != 0)
@@ -383,7 +488,7 @@ static int64_t mic_op(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     case AUDIO_CAPTURE_LIST:
         if (c != 0 || d != 0)
             return -EINVAL;
-        return give_list(a, b, sizeof(struct audio_capture_entry), AUDIO_CAPTURE_STREAMS_MAX,
+        return give_list(a, b, sizeof(struct audio_capture_entry), AUDIO_CAPTURE_LIST_MAX,
                          fill_captures);
     case AUDIO_CAPTURE_STOP:
         if (b != 0 || c != 0 || d != 0 || (int64_t)a < 0)
@@ -398,9 +503,7 @@ static int64_t mic_op(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     case AUDIO_MIC_MUTE:
         if (a > 1 || b != 0 || c != 0 || d != 0)
             return -EINVAL;
-        if (!audio_may_change_volume(me))
-            return -EPERM;
-        return capture_set_mute(a == 1);
+        return mic_mute_call(a == 1);
     case AUDIO_MIC_ASK:
         if (a != 0 || b != 0 || c != 0 || d != 0)
             return -EINVAL;
@@ -426,6 +529,10 @@ static int64_t mic_op(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
         if (c != 0 || d != 0)
             return -EINVAL;
         return report_call(a, b);
+    case AUDIO_MIC_SHOW:
+        if (a == 0 || a > UINT32_MAX || b == 0 || (int64_t)b < 0 || c != 0 || d != 0)
+            return -EINVAL;
+        return mic_show_call(a, b);
     default:
         return -EINVAL;
     }
@@ -436,7 +543,7 @@ int64_t sys_audio(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     if (op >= AUDIO_STREAM_WRITE && op <= AUDIO_STREAM_STATUS)
         return stream_op(op, a, b, c, d);
     struct cred me = process_cred(process_current());
-    if (op >= AUDIO_CAPTURE_OPEN)
+    if (op >= AUDIO_CAPTURE_OPEN && op < AUDIO_OP_END)
         return mic_op(op, a, b, c, d, &me);
     switch (op) {
     case AUDIO_INFO: {

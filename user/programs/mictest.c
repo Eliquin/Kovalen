@@ -8,6 +8,11 @@
  *                         refused, with or without a microphone; the
  *                         answer op is refused to anyone but the question
  *                         window, the report to anyone but root
+ *   mictest person        run while someone is logged in, as that person,
+ *                         by a program that is not Settings or portalk:
+ *                         un-muting, forgetting and denying another
+ *                         program are refused (the person's own); muting
+ *                         and denying itself are not
  *   mictest refused       as an account that was never asked: the info
  *                         says "not asked" and why, opening is -EACCES,
  *                         asking puts a question up (its own account's
@@ -126,10 +131,23 @@ static void test_arguments(void)
     EXPECT(audio_mic_set("app:a\tb", true, me.uid), -EINVAL);
     EXPECT(audio_mic_set((const char *)KERNEL_ADDRESS, true, me.uid), -EFAULT);
     EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SET, "app:x", 2, me.uid), -EINVAL);
-    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SET, "app:x", 0, 1ull << 32), -EPERM);
-    if (!root)
-        EXPECT(audio_mic_set("app:mictest-other", true, me.uid + 1), -EPERM);
-    EXPECT(audio_mic_set("app:mictest-never-asked", false, me.uid), -ENOENT);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SET, "app:x", 0, 1ull << 32), -EINVAL);
+    /* Forgetting, and denying another program, are the person's own
+     * (Settings): refused here, root's programs too. */
+    EXPECT(audio_mic_set("app:mictest-other", true, me.uid + 1), -EPERM);
+    EXPECT(audio_mic_set("app:mictest-other", true, me.uid), -EPERM);
+    EXPECT(audio_mic_set("app:mictest-never-asked", false, me.uid), -EPERM);
+    /* Denying itself: allowed, but only what was asked about (-ENOENT:
+     * never asked, so refused anyway). */
+    EXPECT(audio_mic_set("bin:mictest", true, me.uid), -ENOENT);
+    /* The desktop's naming of a question's window: arguments, then the
+     * desktop only. */
+    EXPECT(audio_mic_show(0, getpid()), -EINVAL);
+    EXPECT(audio_mic_show(1, 0), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_MIC_SHOW, 1ull << 32, getpid()), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_MIC_SHOW, 1, -1), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SHOW, 1, getpid(), 1), -EINVAL);
+    EXPECT(audio_mic_show(1, getpid()), -EPERM);    /* not the session's desktop */
     /* The report. */
     static char report[256];
     if (root) {
@@ -142,13 +160,36 @@ static void test_arguments(void)
     } else {
         EXPECT(audio_report(report, sizeof report), -EPERM);
     }
-    /* Mute and stop follow the volume rule (syscall_audio.c): root or the
-     * person logged in - and in the kernel's tests nobody is logged in,
-     * so any program may (audio_volume_belongs_to_the_person_logged_in
-     * tests the refusal of the rule itself). */
+    /* Muting: anyone. Un-muting: the person's own (Settings, portalk) -
+     * with nobody logged in, nobody's (the test un-mutes in the kernel).
+     * Stop follows the volume rule: in the kernel's tests nobody is
+     * logged in, so any program may. */
     EXPECT(audio_mic_mute(true), 0);
-    EXPECT(audio_mic_mute(false), 0);
+    EXPECT(audio_mic_mute(false), -EPERM);
     EXPECT(audio_capture_stop(1), -ESRCH);          /* pid 1 records nothing */
+}
+
+/* As the person logged in, from a program that is not one of the two
+ * that speak for the person (the test made "bin:mictest-other" and
+ * "bin:mictest" allowed for this account first). */
+static int person(void)
+{
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    EXPECT(audio_mic_mute(true), 0);                    /* safer: anyone */
+    EXPECT(audio_mic_mute(false), -EPERM);              /* the person's own */
+    EXPECT(audio_mic_set("bin:mictest-other", false, me.uid), -EPERM);
+    EXPECT(audio_mic_set("bin:mictest-other", true, me.uid), -EPERM);
+    struct audio_mic_app apps[4];
+    long n = audio_mic_apps(apps, 4);
+    EXPECT(n, 2);                                       /* both still there */
+    EXPECT(audio_mic_set("bin:mictest", false, me.uid), -EPERM);   /* forget itself: no */
+    EXPECT(audio_mic_set("bin:mictest", true, me.uid), 0);        /* deny itself: yes */
+    struct audio_mic_info info;
+    EXPECT(audio_mic_info(&info), 0);
+    EXPECT(info.access, AUDIO_MIC_ACCESS_DENIED);
+    EXPECT(audio_mic_show(1, getpid()), -EPERM);
+    return failures;
 }
 
 static int refused(void)
@@ -297,6 +338,8 @@ int main(int argc, char **argv)
         printf("mictest args: %s\n", failures == 0 ? "passed" : "FAILED");
         return failures;
     }
+    if (argc == 2 && strcmp(argv[1], "person") == 0)
+        return person();
     if (argc == 2 && strcmp(argv[1], "refused") == 0)
         return refused();
     if (argc == 4 && strcmp(argv[1], "record") == 0)

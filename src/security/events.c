@@ -108,6 +108,7 @@ static const char *kind_name(uint32_t kind)
     case SECURITY_EVENT_AGENT:            return "agent";
     case SECURITY_EVENT_ROOT_DIALOG:      return "root dialog";
     case SECURITY_EVENT_RUN_AS:           return "run as";
+    case SECURITY_EVENT_MICROPHONE:       return "microphone";
     default:                              return "event";
     }
 }

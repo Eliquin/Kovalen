@@ -254,6 +254,9 @@ enum security_event_kind {
                                          * account after its password (su,
                                          * sudo), or refused there
                                          * (abi/process.h PROCESS_SPAWN_AS) */
+    SECURITY_EVENT_MICROPHONE,          /* the microphone was un-muted, or
+                                         * a remembered answer forgotten or
+                                         * denied (abi/audio.h)            */
 };
 
 struct security_event {

@@ -62,6 +62,15 @@ static uint64_t off_generation;
 
 /* --------------------------------------------------- at a program's start -- */
 
+/* Is the child's image in the folder of the app it is named after (its
+ * own app), rather than a program that app started? Only then does it
+ * count as that app elsewhere (process.h net_app_own; the microphone).
+ * `err` and `app` are apps_network_of's answer for its own image. */
+void netaccess_mark_own(struct process *child, int err, const char *app)
+{
+    child->net_app_own = err != -ENOENT && app[0] != '\0' && strcmp(child->net_app, app) == 0;
+}
+
 void netaccess_spawn(struct process *child, const struct process *parent,
                      const struct vfs_file *image)
 {
@@ -83,6 +92,7 @@ void netaccess_spawn(struct process *child, const struct process *parent,
         child->net_access = NET_ACCESS_APP_NO;
         strlcpy(child->net_app, mine == NET_ACCESS_APP_NO && app[0] ? app : parent->net_app,
                 sizeof child->net_app);
+        netaccess_mark_own(child, err, app);
         return;
     }
     child->net_access = mine;
@@ -91,6 +101,7 @@ void netaccess_spawn(struct process *child, const struct process *parent,
      * rule), but the connection log still says whose it was. */
     if (mine == NET_ACCESS_SYSTEM && parent != NULL && parent->net_app[0] != '\0')
         strlcpy(child->net_app, parent->net_app, sizeof child->net_app);
+    netaccess_mark_own(child, err, app);
 }
 
 /* ------------------------------------------------------------ the check -- */

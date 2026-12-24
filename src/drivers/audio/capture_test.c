@@ -5,8 +5,10 @@
  * hda-duplex, whose line in is what records there (tests/run-tests.sh;
  * with a tone fed in when the host can, else silence at the real rate).
  *
- * The tests that need a microphone say so and only check the refusals
- * without one (a run without intel-hda). The permission table is the
+ * The tests that need a microphone print "SKIPPED" without one (a run
+ * without intel-hda) - and FAIL when the run fed the line in a tone
+ * (tests/run-tests.sh: Kovalen/mic-tone on the host disk), since then
+ * a microphone is there to be found. The permission table is the
  * in-memory one (mic_test_reset(false)): nothing here touches the
  * security store's file, except the one test that checks it is written.
  */
@@ -18,6 +20,10 @@
 #include "proc/process.h"
 #include "proc/object.h"
 #include "proc/cred.h"
+#include "proc/syscall_audio.h"
+#include "session/session.h"
+#include "net/netaccess.h"
+#include "security/security.h"
 #include "sched/thread.h"
 #include "fs/vfs.h"
 #include "mm/kheap.h"
@@ -146,9 +152,9 @@ KTEST(mic_rules_follow_the_persons_answers)
     KCHECK_EQ(mic_questions(1000, q, AUDIO_MIC_QUESTIONS_MAX), 1);
     KCHECK_EQ(q[0].pid, 42);
     KCHECK_STR_EQ(q[0].program, "recorder");
-    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1001), -EPERM);
-    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000), 0);
-    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000), -ENOENT);    /* answered */
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1001, NULL), -EPERM);
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, NULL), 0);
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, NULL), -ENOENT);    /* answered */
     KCHECK_EQ(access_of(1000, "app:recorder", rule), AUDIO_MIC_ACCESS_ALLOWED);
     KCHECK(mic_allowed_now(1000, "app:recorder"));
     KCHECK_EQ(mic_ask(1000, "app:recorder", 42, "recorder"), -EALREADY);
@@ -165,7 +171,7 @@ KTEST(mic_rules_follow_the_persons_answers)
     KCHECK_EQ(mic_set(1000, "nonsense", true), -EINVAL);
     /* "Don't allow" is remembered too. */
     KCHECK_EQ(mic_ask(1000, "bin:tool", 43, "tool"), 0);
-    KCHECK_EQ(mic_answer(question_for(1000, "bin:tool"), AUDIO_MIC_DENY, 0), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "bin:tool"), AUDIO_MIC_DENY, 0, NULL), 0);
     KCHECK_EQ(access_of(1000, "bin:tool", rule), AUDIO_MIC_ACCESS_DENIED);
     KCHECK_EQ(mic_ask(1000, "bin:tool", 43, "tool"), -EALREADY);
     /* The list: what this account may see, and which record now. */
@@ -184,19 +190,20 @@ KTEST(mic_questions_closed_unanswered_wait_and_are_limited)
     char rule[96];
     uint32_t quiet = 0;
     KCHECK_EQ(mic_ask(1000, "app:a", 1, "a"), 0);
-    KCHECK_EQ(mic_answer(question_for(1000, "app:a"), AUDIO_MIC_NOT_NOW, 1000), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "app:a"), AUDIO_MIC_NOT_NOW, 1000, NULL), 0);
     KCHECK_EQ(mic_access(1000, "app:a", &quiet, rule, sizeof rule), AUDIO_MIC_ACCESS_QUIET);
     KCHECK(quiet > 25000 && quiet <= AUDIO_MIC_ASK_QUIET_MS);
     KCHECK_EQ(mic_ask(1000, "app:a", 1, "a"), -EAGAIN);
     struct audio_mic_app apps[2];
     KCHECK_EQ(mic_apps(0, apps, 2, NULL), 0);                /* nothing remembered */
-    /* AUDIO_MIC_QUESTIONS_MAX questions wait at most. */
+    /* AUDIO_MIC_QUESTIONS_MAX questions wait at most (of as many
+     * accounts: each has its share, below). */
     char subject[16];
     for (unsigned i = 0; i < AUDIO_MIC_QUESTIONS_MAX; i++) {
         ksnprintf(subject, sizeof subject, "app:q%u", i);
-        KCHECK_EQ(mic_ask(1000, subject, 1, "q"), 0);
+        KCHECK_EQ(mic_ask(1100 + i, subject, 1, "q"), 0);
     }
-    KCHECK_EQ(mic_ask(1000, "app:one-more", 1, "q"), -EBUSY);
+    KCHECK_EQ(mic_ask(1200, "app:one-more", 1, "q"), -EBUSY);
     struct audio_mic_question q[AUDIO_MIC_QUESTIONS_MAX];
     KCHECK_EQ(mic_questions(0, q, 2), AUDIO_MIC_QUESTIONS_MAX);  /* the count, cut copy */
     mic_test_reset(false);
@@ -212,6 +219,29 @@ static bool have_mic(void)
     capture_mic_state(&flags, &streams, source, sizeof source);
     return (flags & AUDIO_MIC_PRESENT) != 0;
 }
+
+static bool tone_fed(void)
+{
+    struct file_info info;
+    return vfs_stat("/disk/Kovalen/mic-tone", &info) == 0;
+}
+
+/* A test that needs a microphone: true if there is one; else it says
+ * SKIPPED - and fails if the run fed a tone (a microphone was meant to
+ * be there). */
+static bool need_mic(struct ktest_context *ktest_ctx, const char *test)
+{
+    if (have_mic())
+        return true;
+    kprintf("  SKIPPED: %s: no microphone (QEMU: -device intel-hda -device hda-duplex)\n",
+            test);
+    if (tone_fed())
+        ktest_fail(ktest_ctx, __FILE__, __LINE__,
+                   "the run fed the line in a tone, but there is no microphone");
+    return false;
+}
+
+#define NEED_MIC() do { if (!need_mic(ktest_ctx, __func__)) return; } while (0)
 
 static struct capture_who kernel_who(int64_t pid)
 {
@@ -264,6 +294,30 @@ static bool wait_for(bool (*condition)(void), unsigned ms)
     return condition();
 }
 
+/* Is `pid` in the indicator's list? *streams: its live streams (0: it
+ * ended lately). Programs that ended in earlier tests may be listed too. */
+static bool listed(int64_t pid, uint32_t *streams)
+{
+    static struct audio_capture_entry list[AUDIO_CAPTURE_LIST_MAX];
+    size_t n = capture_list(list, AUDIO_CAPTURE_LIST_MAX);
+    for (size_t i = 0; i < n && i < AUDIO_CAPTURE_LIST_MAX; i++)
+        if (list[i].pid == pid) {
+            if (streams != NULL)
+                *streams = list[i].streams;
+            return true;
+        }
+    return false;
+}
+
+/* Live programs in the list (streams > 0). */
+static size_t live_programs(const struct audio_capture_entry *list, size_t n)
+{
+    size_t live = 0;
+    for (size_t i = 0; i < n && i < AUDIO_CAPTURE_LIST_MAX; i++)
+        live += list[i].streams > 0;
+    return live;
+}
+
 static bool no_streams(void) { return capture_test_streams() == 0; }
 static bool one_stream(void) { return capture_test_streams() == 1; }
 static bool input_stopped(void) { return !capture_test_running(); }
@@ -284,14 +338,13 @@ KTEST(capture_refuses_bad_configurations_and_no_device)
     if (!have_mic()) {
         c = config_of(1, 0);
         KCHECK_EQ(capture_open(&who, &c, &s), -ENODEV);
-        /* Skipped: no microphone (QEMU: -device intel-hda -device hda-duplex). */
+        need_mic(ktest_ctx, __func__);          /* says so; fails if one was meant */
     }
 }
 
 KTEST(capture_records_reads_and_stops_the_input_when_closed)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     struct capture_who who = kernel_who(9001);
     struct audio_capture_config c = config_of(1, 0);
     struct kobject *s;
@@ -315,10 +368,12 @@ KTEST(capture_records_reads_and_stops_the_input_when_closed)
     KCHECK_EQ(st.buffer_frames, 48000);         /* the default second */
     KCHECK_EQ(st.channels, 1);
     KCHECK(st.source[0] != '\0');
-    /* The indicator's list: one program, the kernel. */
-    struct audio_capture_entry list[AUDIO_CAPTURE_STREAMS_MAX];
-    KCHECK_EQ(capture_list(list, AUDIO_CAPTURE_STREAMS_MAX), 1);
+    /* The indicator's list: one program recording, the kernel - first. */
+    struct audio_capture_entry list[AUDIO_CAPTURE_LIST_MAX];
+    size_t listed_n = capture_list(list, AUDIO_CAPTURE_LIST_MAX);
+    KCHECK_EQ(live_programs(list, listed_n), 1);
     KCHECK_EQ(list[0].pid, 9001);
+    KCHECK_EQ(list[0].streams, 1);
     KCHECK_STR_EQ(list[0].subject, "kernel");
     uint32_t flags, streams;
     char source[32];
@@ -348,8 +403,7 @@ KTEST(capture_records_reads_and_stops_the_input_when_closed)
 
 KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     mic_test_reset(false);
     struct capture_who who = user_who(9002, "app:captest");
     struct audio_capture_config c = config_of(2, 0);
@@ -357,7 +411,7 @@ KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
     KCHECK_EQ(capture_open(&who, &c, &s), -EACCES);         /* never asked */
     KCHECK_EQ(mic_ask(UID_USER, "app:captest", 9002, "captest"), 0);
     KCHECK_EQ(capture_open(&who, &c, &s), -EACCES);         /* asked, not answered */
-    KCHECK_EQ(mic_answer(question_for(UID_USER, "app:captest"), AUDIO_MIC_ALLOW, UID_USER), 0);
+    KCHECK_EQ(mic_answer(question_for(UID_USER, "app:captest"), AUDIO_MIC_ALLOW, UID_USER, NULL), 0);
     KCHECK_EQ(capture_open(&who, &c, &s), 0);
     KCHECK(capture_in_use(UID_USER, "app:captest"));
     static int16_t buffer[4800 * 2];
@@ -376,8 +430,9 @@ KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
     KCHECK_EQ(capture_status(s, &st), 0);
     KCHECK(st.flags & AUDIO_CAPTURE_FLAG_STOPPED);
     KCHECK_EQ(st.flags & AUDIO_CAPTURE_FLAG_RUNNING, 0);
-    struct audio_capture_entry list[AUDIO_CAPTURE_STREAMS_MAX];
-    KCHECK_EQ(capture_list(list, AUDIO_CAPTURE_STREAMS_MAX), 0);    /* not listed */
+    uint32_t live = 99;
+    KCHECK(listed(9002, &live));                    /* as ended, for the indicator */
+    KCHECK_EQ(live, 0);
     struct kobject *again;
     KCHECK_EQ(capture_open(&who, &c, &again), -EACCES);   /* denied now */
     kobject_put(s);
@@ -387,8 +442,7 @@ KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
 
 KTEST(capture_limits_streams_per_program_and_in_all)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     struct audio_capture_config c = config_of(1, AUDIO_CAPTURE_BUFFER_MS_MIN);
     struct kobject *s[AUDIO_CAPTURE_STREAMS_MAX + 1];
     struct capture_who one = kernel_who(9100);
@@ -404,9 +458,9 @@ KTEST(capture_limits_streams_per_program_and_in_all)
     }
     struct capture_who last = kernel_who(9200);
     KCHECK_EQ(capture_open(&last, &c, &extra), -ENFILE);
-    struct audio_capture_entry list[AUDIO_CAPTURE_STREAMS_MAX];
-    size_t programs = capture_list(list, AUDIO_CAPTURE_STREAMS_MAX);
-    KCHECK_EQ(programs, 1 + (AUDIO_CAPTURE_STREAMS_MAX - 2));
+    struct audio_capture_entry list[AUDIO_CAPTURE_LIST_MAX];
+    size_t programs = capture_list(list, AUDIO_CAPTURE_LIST_MAX);
+    KCHECK_EQ(live_programs(list, programs), 1 + (AUDIO_CAPTURE_STREAMS_MAX - 2));
     KCHECK_EQ(list[0].streams, 2);
     KCHECK_EQ(capture_list(list, 1), programs);                 /* the count, cut copy */
     for (size_t i = 0; i < opened; i++)
@@ -416,8 +470,7 @@ KTEST(capture_limits_streams_per_program_and_in_all)
 
 KTEST(capture_restarts_a_failed_input_once_then_gives_up)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     capture_test_restore();
     struct capture_who who = kernel_who(9300);
     struct audio_capture_config c = config_of(1, 0);
@@ -458,14 +511,28 @@ KTEST(capture_restarts_a_failed_input_once_then_gives_up)
 
 KTEST(capture_mute_records_silence)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
-    KCHECK_EQ(capture_set_mute(true), 0);
+    NEED_MIC();
     struct capture_who who = kernel_who(9400);
     struct audio_capture_config c = config_of(2, 0);
     struct kobject *s;
-    KCHECK_EQ(capture_open(&who, &c, &s), 0);
     static int16_t buffer[9600 * 2];
+    /* First, not muted: with the tone fed, the same reads carry sound -
+     * so the silence below is the mute's, not a line in with nothing on
+     * it. Without the tone there is nothing to compare: said so. */
+    KCHECK_EQ(capture_set_mute(false), 0);
+    KCHECK_EQ(capture_open(&who, &c, &s), 0);
+    KCHECK_EQ(read_frames(s, buffer, 9600, 2), 9600 * 4);    /* settle */
+    KCHECK_EQ(read_frames(s, buffer, 9600, 2), 9600 * 4);
+    size_t loud = 0;
+    for (size_t i = 0; i < 9600 * 2; i++)
+        loud += buffer[i] > 1000 || buffer[i] < -1000;
+    if (tone_fed())
+        KCHECK(loud > 9600);                    /* most of a 1 kHz sine at 8000 */
+    else
+        kprintf("  note: no tone fed: the sound before the mute is not compared\n");
+    kobject_put(s);
+    KCHECK_EQ(capture_set_mute(true), 0);
+    KCHECK_EQ(capture_open(&who, &c, &s), 0);
     KCHECK_EQ(read_frames(s, buffer, 9600, 2), 9600 * 4);
     bool silent = true;
     for (size_t i = 0; i < 9600 * 2; i++)
@@ -515,6 +582,7 @@ KTEST(microphone_system_calls_check_every_argument)
     struct cred user = CRED_USER;
     KCHECK_EQ(RUN(NULL, "mictest", "args"), 0);
     KCHECK_EQ(RUN(&user, "mictest", "args"), 0);
+    (void)capture_set_mute(false);              /* mictest muted it; only the kernel un-mutes */
     mic_test_reset(false);
 }
 
@@ -530,14 +598,13 @@ KTEST(microphone_refuses_a_program_never_asked_and_asks)
 
 KTEST(microphone_records_for_an_allowed_program)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     mic_test_reset(false);
     struct cred user = CRED_USER;
     KCHECK_EQ(RUN(NULL, "mictest", "record", "200", "2"), 0);      /* root: allowed */
     KCHECK_EQ(RUN(&user, "mictest", "record", "200", "1"), 100);   /* not asked */
     KCHECK_EQ(mic_ask(UID_USER, "bin:mictest", 1, "mictest"), 0);
-    KCHECK_EQ(mic_answer(question_for(UID_USER, "bin:mictest"), AUDIO_MIC_ALLOW, 0), 0);
+    KCHECK_EQ(mic_answer(question_for(UID_USER, "bin:mictest"), AUDIO_MIC_ALLOW, 0, NULL), 0);
     KCHECK_EQ(RUN(&user, "mictest", "record", "200", "1"), 0);
     KCHECK_EQ(capture_test_streams(), 0);
     mic_test_reset(false);
@@ -547,18 +614,13 @@ static int64_t held_pid;
 
 static bool held_listed(void)
 {
-    struct audio_capture_entry list[AUDIO_CAPTURE_STREAMS_MAX];
-    size_t n = capture_list(list, AUDIO_CAPTURE_STREAMS_MAX);
-    for (size_t i = 0; i < n && i < AUDIO_CAPTURE_STREAMS_MAX; i++)
-        if (list[i].pid == held_pid)
-            return true;
-    return false;
+    uint32_t streams = 0;
+    return listed(held_pid, &streams) && streams > 0;      /* recording */
 }
 
 KTEST(microphone_stream_of_a_killed_program_is_gone)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     const char *argv[] = { "mictest", "hold" };
     struct process *p;
     KCHECK_EQ(spawn(argv, 2, NULL, &p), 0);
@@ -576,8 +638,7 @@ KTEST(microphone_stream_of_a_killed_program_is_gone)
 
 KTEST(microphone_stopped_by_the_person_mid_read)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
+    NEED_MIC();
     const char *argv[] = { "mictest", "hold" };
     struct process *p;
     KCHECK_EQ(spawn(argv, 2, NULL, &p), 0);
@@ -599,12 +660,413 @@ KTEST(microphone_stopped_by_the_person_mid_read)
  * stream. Without it, the line in records silence and this says so. */
 KTEST(microphone_records_the_tone_fed_to_qemu)
 {
-    if (!have_mic())
-        return;                         /* Skipped: no microphone. */
-    struct file_info info;
-    if (vfs_stat("/disk/Kovalen/mic-tone", &info) < 0) {
-        kprintf("  note: no tone fed to the line in (the host has no ALSA file input): skipped\n");
+    NEED_MIC();
+    if (!tone_fed()) {
+        kprintf("  SKIPPED: no tone fed to the line in (the host has no ALSA file input)\n");
         return;
     }
     KCHECK_EQ(RUN(NULL, "mictest", "tone"), 0);
+}
+
+/* --------------------------------------- the security review's points -- */
+
+/* One account can't fill the answers another's person needs; denying a
+ * subject never asked about spends no row. */
+KTEST(mic_one_account_cannot_fill_the_answers_of_another)
+{
+    mic_test_reset(false);
+    char subject[24];
+    unsigned kept = 0;
+    for (unsigned i = 0; i < AUDIO_MIC_APPS_MAX; i++) {
+        ksnprintf(subject, sizeof subject, "path:/home/a/rec%u", i);
+        /* Asked and answered one at a time (its share of the questions). */
+        if (mic_ask(1000, subject, 1, "rec") != 0)
+            break;
+        int err = mic_answer(question_for(1000, subject), AUDIO_MIC_DENY, 0, NULL);
+        if (err == -ENOSPC)
+            break;
+        KCHECK_EQ(err, 0);
+        kept++;
+    }
+    KCHECK_EQ(kept, AUDIO_MIC_APPS_PER_ACCOUNT);
+    /* The other account's person still answers. */
+    KCHECK_EQ(mic_ask(1001, "app:recorder", 2, "recorder"), 0);
+    KCHECK_EQ(mic_answer(question_for(1001, "app:recorder"), AUDIO_MIC_ALLOW, 0, NULL), 0);
+    KCHECK(mic_allowed_now(1001, "app:recorder"));
+    /* Denying what was never asked about: refused, no row. */
+    KCHECK_EQ(mic_set(1002, "app:never", true), -ENOENT);
+    struct audio_mic_app apps[2];
+    KCHECK_EQ(mic_apps(1002, apps, 2, NULL), 0);
+    /* Asked about (a question waits): it may be denied. */
+    KCHECK_EQ(mic_ask(1002, "app:asking", 3, "asking"), 0);
+    KCHECK_EQ(mic_set(1002, "app:asking", true), 0);
+    KCHECK_EQ(mic_apps(1002, apps, 2, NULL), 1);
+    mic_test_reset(false);
+}
+
+/* The ask budget: a program copied to many paths gets no fresh prompts;
+ * cycling subjects doesn't push out the waiting; the question slots are
+ * shared fairly between accounts. */
+KTEST(mic_ask_budget_and_question_slots_are_per_account)
+{
+    mic_test_reset(false);
+    char subject[32];
+    /* AUDIO_MIC_ASK_BUDGET copies asked and ignored ("Not now")... */
+    for (unsigned i = 0; i < AUDIO_MIC_ASK_BUDGET; i++) {
+        ksnprintf(subject, sizeof subject, "path:/home/a/copy%u", i);
+        KCHECK_EQ(mic_ask(1000, subject, 1, "copy"), 0);
+        KCHECK_EQ(mic_answer(question_for(1000, subject), AUDIO_MIC_NOT_NOW, 1000, NULL), 0);
+    }
+    /* ... then the next copy, at a path never seen, must wait too. */
+    KCHECK_EQ(mic_ask(1000, "path:/home/a/copy-new", 1, "copy"), -EAGAIN);
+    char rule[96];
+    uint32_t quiet = 0;
+    KCHECK_EQ(mic_access(1000, "path:/home/a/copy-new", &quiet, rule, sizeof rule),
+              AUDIO_MIC_ACCESS_QUIET);
+    KCHECK(quiet > 25000 && quiet <= AUDIO_MIC_ASK_QUIET_MS);
+    /* Another account is not held up by it. */
+    KCHECK_EQ(mic_ask(1001, "path:/home/b/tool", 2, "tool"), 0);
+    /* Many more subjects quieted can't push out the first's own wait: the
+     * kernel table of quiet times is per account. */
+    mic_test_reset(false);
+    KCHECK_EQ(mic_ask(1000, "app:first", 1, "first"), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "app:first"), AUDIO_MIC_NOT_NOW, 1000, NULL), 0);
+    for (unsigned i = 0; i < 40; i++) {
+        ksnprintf(subject, sizeof subject, "app:cycle%u", i);
+        if (mic_ask(1001, subject, 2, "cycle") == 0)
+            (void)mic_answer(question_for(1001, subject), AUDIO_MIC_NOT_NOW, 1001, NULL);
+    }
+    KCHECK_EQ(mic_ask(1000, "app:first", 1, "first"), -EAGAIN);
+    /* The question slots: an account has its share, the next account
+     * still gets a slot. */
+    mic_test_reset(false);
+    for (unsigned i = 0; i < AUDIO_MIC_QUESTIONS_PER_ACCOUNT; i++) {
+        ksnprintf(subject, sizeof subject, "app:q%u", i);
+        KCHECK_EQ(mic_ask(1000, subject, 1, "q"), 0);
+    }
+    KCHECK_EQ(mic_ask(1000, "app:one-more", 1, "q"), -EBUSY);
+    KCHECK_EQ(mic_ask(1001, "app:other", 2, "other"), 0);
+    /* An answer starts the budget over. */
+    mic_test_reset(false);
+    for (unsigned i = 0; i < AUDIO_MIC_ASK_BUDGET - 1; i++) {
+        ksnprintf(subject, sizeof subject, "app:b%u", i);
+        KCHECK_EQ(mic_ask(1000, subject, 1, "b"), 0);
+        KCHECK_EQ(mic_answer(question_for(1000, subject), AUDIO_MIC_NOT_NOW, 1000, NULL), 0);
+    }
+    KCHECK_EQ(mic_ask(1000, "app:yes", 1, "yes"), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "app:yes"), AUDIO_MIC_ALLOW, 1000, NULL), 0);
+    KCHECK_EQ(mic_ask(1000, "app:after", 1, "after"), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "app:after"), AUDIO_MIC_NOT_NOW, 1000, NULL), 0);
+    KCHECK_EQ(mic_ask(1000, "app:after2", 1, "after"), 0);
+    mic_test_reset(false);
+}
+
+/* The store's writes are paced: a burst of changes is one or two writes,
+ * and the last change still reaches the file. */
+static bool save_done(void) { return !mic_test_save_pending(); }
+
+KTEST(mic_store_writes_are_paced)
+{
+    mic_test_reset(true);
+    char path[FILE_PATH_MAX];
+    if (!security_store_path(path)) {
+        kprintf("  SKIPPED: no security store in this run\n");
+        mic_test_reset(false);
+        return;
+    }
+    KCHECK_EQ(mic_ask(1000, "app:paced", 1, "paced"), 0);
+    KCHECK_EQ(mic_answer(question_for(1000, "app:paced"), AUDIO_MIC_ALLOW, 0, NULL), 0);
+    KCHECK(wait_for(save_done, 5000));
+    thread_sleep_ms(1100);                      /* the gap after that write */
+    uint64_t before = mic_test_writes();
+    for (unsigned i = 0; i < 20; i++) {
+        KCHECK_EQ(mic_set(1000, "app:paced", true), 0);     /* the same, again and again */
+    }
+    uint64_t during = mic_test_writes() - before;
+    KCHECK(during <= 1);
+    KCHECK(wait_for(save_done, 5000));
+    KCHECK(mic_test_writes() - before <= 2);
+    /* The file has the last word. */
+    void *data = NULL;
+    size_t size = 0;
+    KCHECK_EQ(security_store_read(MIC_STORE_NAME, MIC_STORE_MAX, &data, &size), 0);
+    struct mic_entry read[4];
+    size_t count = 0;
+    KCHECK_EQ(mic_parse(data, size, read, 4, &count), 0);
+    KCHECK_EQ(count, 1);
+    KCHECK(count == 1 && !read[0].allowed && strcmp(read[0].subject, "app:paced") == 0);
+    kfree(data);
+    /* Leave the store's file as it was found: empty. */
+    KCHECK_EQ(mic_set(1000, "app:paced", false), 0);
+    KCHECK(wait_for(save_done, 5000));
+    mic_test_reset(false);
+}
+
+/* Only the window the desktop showed a question in answers it. */
+KTEST(mic_answer_only_from_the_window_shown)
+{
+    mic_test_reset(false);
+    KCHECK_EQ(mic_ask(1000, "app:recorder", 42, "Settings"), 0);
+    uint32_t id = question_for(1000, "app:recorder");
+    struct mic_window window = { 300, 200 };            /* portalk 300, desktop 200 */
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, &window), -EPERM);    /* not shown */
+    KCHECK_EQ(mic_show(id, 300, 200, 1001), -EPERM);    /* another account's person */
+    KCHECK_EQ(mic_show(id, 0, 200, 1000), -EINVAL);
+    KCHECK_EQ(mic_show(id + 100, 300, 200, 1000), -ENOENT);
+    KCHECK_EQ(mic_show(id, 300, 200, 1000), 0);
+    struct mic_window other = { 301, 200 }, gone = { 300, 201 };
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, &other), -EPERM);   /* another portalk */
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, &gone), -EPERM);    /* another desktop */
+    KCHECK(!mic_allowed_now(1000, "app:recorder"));
+    KCHECK_EQ(mic_answer(id, AUDIO_MIC_ALLOW, 1000, &window), 0);
+    KCHECK(mic_allowed_now(1000, "app:recorder"));
+    mic_test_reset(false);
+}
+
+/* A program an app started counts as itself, not as the app. */
+KTEST(mic_subject_of_a_program_an_app_started_is_its_own)
+{
+    struct process *p = kzalloc(sizeof *p);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    char subject[AUDIO_MIC_SUBJECT_MAX];
+    strlcpy(p->path, "/home/ana/rec", sizeof p->path);
+    strlcpy(p->net_app, "tcc", sizeof p->net_app);
+    /* What netaccess_spawn decides for a /home program the app started
+     * (apps_network_of: -ENOENT, not in an app's folder). */
+    netaccess_mark_own(p, -ENOENT, "");
+    KCHECK(!p->net_app_own);
+    KCHECK_EQ(mic_subject_of(p, subject), 0);
+    KCHECK_STR_EQ(subject, "path:/home/ana/rec");
+    /* A system program an app started: itself too. */
+    p->system_program = true;
+    strlcpy(p->path, "/bin/audio", sizeof p->path);
+    KCHECK_EQ(mic_subject_of(p, subject), 0);
+    KCHECK_STR_EQ(subject, "bin:audio");
+    /* The app's own image: the app. */
+    p->system_program = false;
+    strlcpy(p->path, "/apps/tcc/tcc", sizeof p->path);
+    netaccess_mark_own(p, 0, "tcc");
+    KCHECK(p->net_app_own);
+    KCHECK_EQ(mic_subject_of(p, subject), 0);
+    KCHECK_STR_EQ(subject, "app:tcc");
+    /* Another app started by a refused app keeps that app's name for the
+     * network, but isn't it. */
+    netaccess_mark_own(p, 0, "other");
+    KCHECK(!p->net_app_own);
+    KCHECK_EQ(mic_subject_of(p, subject), 0);
+    KCHECK_STR_EQ(subject, "path:/apps/tcc/tcc");
+    kfree(p);
+}
+
+/* Un-muting and forgetting are the person's own: Settings or portalk of
+ * the boot image, the desktop's, as the person. */
+KTEST(microphone_unmute_and_forget_are_the_persons_own)
+{
+    struct cred person = { 1000, 1000, 0 }, agent = { 1000, 1000, 7 }, other = { 1001, 1001, 0 };
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 40, 40, &person, true, 1000), 0);
+    KCHECK_EQ(mic_person_program(true, "/bin/portalk", 40, 40, &person, true, 1000), 0);
+    KCHECK_EQ(mic_person_program(false, "/bin/settings", 40, 40, &person, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/mictest", 40, 40, &person, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 41, 40, &person, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 0, 0, &person, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 40, 40, &agent, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 40, 40, &other, true, 1000), -EPERM);
+    KCHECK_EQ(mic_person_program(true, "/bin/settings", 40, 40, &person, false, 1000), -EPERM);
+    /* From a program of the person's own account that is not one of the
+     * two: refused, through the system call itself. */
+    mic_test_reset(false);
+    session_test_forget();
+    struct cred user = CRED_USER;
+    session_test_login("ktuser", user);
+    KCHECK_EQ(mic_ask(UID_USER, "bin:mictest-other", 1, "x"), 0);
+    KCHECK_EQ(mic_answer(question_for(UID_USER, "bin:mictest-other"), AUDIO_MIC_ALLOW, 0, NULL),
+              0);
+    KCHECK_EQ(mic_ask(UID_USER, "bin:mictest", 1, "mictest"), 0);
+    KCHECK_EQ(mic_answer(question_for(UID_USER, "bin:mictest"), AUDIO_MIC_ALLOW, 0, NULL), 0);
+    KCHECK_EQ(RUN(&user, "mictest", "person"), 0);
+    KCHECK(mic_allowed_now(UID_USER, "bin:mictest-other"));    /* not forgotten */
+    KCHECK(!mic_allowed_now(UID_USER, "bin:mictest"));         /* it denied itself */
+    session_test_forget();
+    (void)capture_set_mute(false);
+    mic_test_reset(false);
+}
+
+/* A recording shorter than the indicator's look is still seen. */
+KTEST(capture_a_short_recording_stays_in_the_list)
+{
+    NEED_MIC();
+    struct capture_who who = kernel_who(9500);
+    struct audio_capture_config c = config_of(1, 0);
+    struct kobject *s;
+    uint32_t opened_before, opened_after;
+    uint64_t last_before, last_after;
+    capture_mic_seen(&opened_before, &last_before);
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(capture_open(&who, &c, &s), 0);
+    static int16_t buffer[2400];
+    KCHECK_EQ(read_frames(s, buffer, 2400, 1), 4800);       /* 50 ms */
+    kobject_put(s);
+    KCHECK(timer_uptime_ms() - start < 1000);               /* under a second, all of it */
+    uint32_t streams = 99;
+    KCHECK(listed(9500, &streams));
+    KCHECK_EQ(streams, 0);                                  /* ended, still listed */
+    capture_mic_seen(&opened_after, &last_after);
+    KCHECK_EQ(opened_after, opened_before + 1);
+    KCHECK(last_after > last_before);
+    thread_sleep_ms(AUDIO_CAPTURE_RECENT_MS + 200);
+    KCHECK(!listed(9500, NULL));                            /* then it goes */
+}
+
+/* Stopped streams no longer count toward the limits. */
+KTEST(capture_stopped_streams_free_their_places)
+{
+    NEED_MIC();
+    struct audio_capture_config c = config_of(1, AUDIO_CAPTURE_BUFFER_MS_MIN);
+    struct kobject *s[AUDIO_CAPTURE_STREAMS_MAX], *again[2];
+    for (size_t i = 0; i < AUDIO_CAPTURE_STREAMS_MAX; i++) {
+        struct capture_who who = kernel_who(9600 + (int64_t)(i / 2));
+        KCHECK_EQ(capture_open(&who, &c, &s[i]), 0);
+    }
+    struct capture_who late = kernel_who(9700);
+    KCHECK_EQ(capture_open(&late, &c, &again[0]), -ENFILE);
+    /* The person stops them all; the programs keep their handles open. */
+    for (int64_t pid = 9600; pid < 9600 + AUDIO_CAPTURE_STREAMS_MAX / 2; pid++)
+        KCHECK_EQ(capture_stop_pid(pid), 2);
+    KCHECK_EQ(capture_test_streams(), 0);
+    KCHECK_EQ(capture_open(&late, &c, &again[0]), 0);       /* room again */
+    struct capture_who first = kernel_who(9600);
+    KCHECK_EQ(capture_open(&first, &c, &again[1]), 0);      /* its own share too */
+    kobject_put(again[0]);
+    kobject_put(again[1]);
+    for (size_t i = 0; i < AUDIO_CAPTURE_STREAMS_MAX; i++)
+        kobject_put(s[i]);
+    KCHECK(wait_for(no_streams, 1000));
+}
+
+/* A reader never waits forever for a pump that doesn't come. */
+static struct kobject *stuck_stream;
+static volatile int64_t stuck_result;
+static volatile bool stuck_done;
+
+static int stuck_reader(void *argument)
+{
+    (void)argument;
+    static int16_t buffer[480];
+    int64_t n;
+    do
+        n = capture_read(stuck_stream, buffer, sizeof buffer, AUDIO_READ_WAIT, false);
+    while (n > 0);
+    stuck_result = n;
+    __atomic_store_n(&stuck_done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool stuck_finished(void) { return __atomic_load_n(&stuck_done, __ATOMIC_ACQUIRE); }
+
+KTEST(capture_reader_does_not_wait_forever_without_the_pump)
+{
+    NEED_MIC();
+    capture_test_restore();
+    struct capture_who who = kernel_who(9800);
+    struct audio_capture_config c = config_of(1, 0);
+    KCHECK_EQ(capture_open(&who, &c, &stuck_stream), 0);
+    static int16_t buffer[2400];
+    KCHECK_EQ(read_frames(stuck_stream, buffer, 2400, 1), 4800);
+    capture_test_hold_pump(true);
+    stuck_done = false;
+    stuck_result = 1;
+    struct thread *t = thread_create("capture stuck reader", stuck_reader, NULL);
+    KCHECK(t != NULL);
+    /* No frames come: within two stalls (restart, then broken) plus the
+     * checks it has said -EIO. */
+    bool finished = t != NULL && wait_for(stuck_finished, 12000);
+    capture_test_hold_pump(false);
+    if (!finished)
+        (void)capture_stop_pid(9800);           /* without the fix: frees the reader */
+    if (t != NULL)
+        (void)thread_join(t);
+    if (!finished)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "the reader still waited after 12 s");
+    else if (stuck_result != -EIO)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "the reader got %ld, not -EIO",
+                   (long)stuck_result);
+    kobject_put(stuck_stream);
+    capture_test_restore();
+    KCHECK(wait_for(no_streams, 1000));
+}
+
+/* Opens racing a revoke, on other CPUs: no stream outlives the revoke
+ * (capture.c A RACE WITH A REVOKE). Each opener keeps its last two
+ * streams (opening anew all the time); once the revoke is done, each kept
+ * stream must be stopped. */
+#define RACERS 2
+static volatile bool race_stop;
+static volatile unsigned race_opened;
+static struct kobject *race_kept[RACERS][2];
+
+static int race_opener(void *argument)
+{
+    int index = (int)(intptr_t)argument;
+    struct capture_who who = user_who(9900 + index, "app:racer");
+    struct audio_capture_config c = config_of(1, AUDIO_CAPTURE_BUFFER_MS_MIN);
+    unsigned next = 0;
+    while (!__atomic_load_n(&race_stop, __ATOMIC_ACQUIRE)) {
+        struct kobject **slot = &race_kept[index][next % 2];
+        if (*slot != NULL) {
+            kobject_put(*slot);
+            *slot = NULL;
+        }
+        if (capture_open(&who, &c, slot) == 0) {
+            __atomic_add_fetch(&race_opened, 1, __ATOMIC_RELAXED);
+            next++;
+        } else {
+            *slot = NULL;
+        }
+        thread_yield();
+    }
+    return 0;
+}
+
+KTEST(capture_open_racing_a_revoke_never_keeps_a_stream)
+{
+    NEED_MIC();
+    mic_test_reset(false);
+    race_opened = 0;
+    unsigned survivors = 0;
+    for (unsigned round = 0; round < 20; round++) {
+        KCHECK_EQ(mic_ask(UID_USER, "app:racer", 1, "racer"), 0);
+        KCHECK_EQ(mic_answer(question_for(UID_USER, "app:racer"), AUDIO_MIC_ALLOW, 0, NULL), 0);
+        __atomic_store_n(&race_stop, false, __ATOMIC_RELEASE);
+        struct thread *t[RACERS];
+        for (int i = 0; i < RACERS; i++)
+            t[i] = thread_create("capture racer", race_opener, (void *)(intptr_t)i);
+        thread_sleep_ms(5 + round % 7);
+        /* The revoke, as AUDIO_MIC_SET does it: the table, then the streams. */
+        int revoked = mic_set(UID_USER, "app:racer", false);
+        (void)capture_stop_subject(UID_USER, "app:racer");
+        if (revoked != 0)
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "the revoke said %d", revoked);
+        thread_sleep_ms(10);                    /* opens after the revoke: refused */
+        __atomic_store_n(&race_stop, true, __ATOMIC_RELEASE);
+        for (int i = 0; i < RACERS; i++)
+            if (t[i] != NULL)
+                (void)thread_join(t[i]);
+        for (int i = 0; i < RACERS; i++)
+            for (int k = 0; k < 2; k++) {
+                struct kobject *kept = race_kept[i][k];
+                if (kept == NULL)
+                    continue;
+                struct audio_capture_status st;
+                if (capture_status(kept, &st) != 0 || !(st.flags & AUDIO_CAPTURE_FLAG_STOPPED))
+                    survivors++;
+                kobject_put(kept);
+                race_kept[i][k] = NULL;
+            }
+    }
+    KCHECK(race_opened > 0);
+    KCHECK_EQ(survivors, 0);
+    KCHECK(wait_for(no_streams, 1000));
+    mic_test_reset(false);
 }

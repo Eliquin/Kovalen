@@ -145,7 +145,8 @@ static void set_app(size_t i, bool deny)
     subject_words(mic.apps[i].subject, words, sizeof words);
     int err = audio_mic_set(mic.apps[i].subject, deny, mic.apps[i].uid);
     if (err == -EPERM)
-        app_toast(true, "Only its own account (or root) may change %s.", words);
+        app_toast(true, "Only the person logged in may change %s, in Settings started from "
+                  "the desktop.", words);
     else if (err < 0)
         app_toast(true, "%s could not be changed: %s.", words, error_name(err));
     else
@@ -160,7 +161,8 @@ static void update(int id, int choice, const struct kui_msg *m)
     case ID_MUTE: {
         int err = audio_mic_mute(m->value != 0);
         if (err == -EPERM)
-            app_toast(true, "Only the person logged in may mute the microphone.");
+            app_toast(true, "Only the person logged in may turn the microphone back on, in "
+                      "Settings started from the desktop.");
         else if (err < 0)
             app_toast(true, "The microphone could not be switched: %s.", error_name(err));
         refresh();

@@ -420,8 +420,8 @@ static void test_folder_and_cancel(void)
 /* Approved by the owner, 21 December 2026. */
 #define GOLDEN_AGENT       0x4407788bb2428b80ull
 #define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
-#define GOLDEN_MIC         0x995a45c5d8166878ull
-#define GOLDEN_MIC_LIGHT   0x900b2e8d41b70154ull
+#define GOLDEN_MIC         0x91b9f670c12ebe3full
+#define GOLDEN_MIC_LIGHT   0x63aca76e615576b5ull
 
 static void picture(const char *name, struct chooser *c, const struct kui_choices *choices,
                     uint64_t expected)
@@ -763,11 +763,17 @@ static void test_micask(void)
     CHECK_EQ(strlen(m.q.program), sizeof q.program - 1);
     sample_mic_question(&q);
     micask_init(&m, &q);
-    CHECK_STR(m.who, "Recorder wants to use the microphone");
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    /* The verified subject, never the name it was started under. */
+    strlcpy(q.program, "Settings", sizeof q.program);
+    micask_init(&m, &q);
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    sample_mic_question(&q);
     CHECK_STR(m.kind, "The installed app \"recorder\"");
     strlcpy(q.subject, "path:/home/ana/rec", sizeof q.subject);
     micask_init(&m, &q);
     CHECK_STR(m.kind, "The program /home/ana/rec");
+    CHECK_STR(m.who, "\"rec\" wants to use the microphone");
     sample_mic_question(&q);
     micask_init(&m, &q);
     /* Allow is dead until the window has been in front for the delay;

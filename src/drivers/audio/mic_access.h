@@ -4,8 +4,9 @@
  *
  * A program counts as a SUBJECT the kernel can tell and the program
  * can't choose: its installed app ("app:NAME", the identity the hash rule
- * checked at its start - security/apps.h, process->net_app; a program an
- * app started counts as that app), else a program of the boot image
+ * checked at its start - security/apps.h, process->net_app, and only
+ * for the app's own image: a program an app started counts as itself),
+ * else a program of the boot image
  * ("bin:NAME"), else its path ("path:/home/x/tool"). The person's answer
  * is kept per account and subject: allowed or denied. The table lives in
  * memory and in the security store's `microphone` file (store.c: only
@@ -46,24 +47,41 @@ bool mic_allowed_now(uint32_t uid, const char *subject);
 
 /* Ask the person (AUDIO_MIC_ASK): 0 (a question waits, maybe one asked
  * before), -EALREADY (answered: allowed or denied), -EAGAIN (quiet time),
- * -EBUSY (AUDIO_MIC_QUESTIONS_MAX are waiting), -EPERM (nobody can allow
+ * -EBUSY (AUDIO_MIC_QUESTIONS_MAX are waiting, or the account's
+ * AUDIO_MIC_QUESTIONS_PER_ACCOUNT), -EPERM (nobody can allow
  * it: root needs no question, a service account has no person). */
 int  mic_ask(uint32_t uid, const char *subject, int64_t pid, const char *program);
 /* The questions `viewer` may see (root: all; else its own account's):
  * fills up to max, returns how many there are. Runs out old ones first. */
 size_t mic_questions(uint32_t viewer, struct audio_mic_question *out, size_t max);
-/* Question `id`'s answer (AUDIO_MIC_ALLOW, _DENY or _NOT_NOW), by `answerer` (the question's account or root;
- * the caller checked it is the question window). 0, -ENOENT (no such
- * question: answered, run out), -EPERM (another account's), or the
- * table is full (-ENOSPC: nothing is remembered; the window says so). */
-int  mic_answer(uint32_t id, unsigned answer, uint32_t answerer);
+/* The desktop `desktop_pid` shows question `id` in its portalk
+ * `portalk_pid` (AUDIO_MIC_SHOW; the caller checked both). 0, -ENOENT (no
+ * such question), -EPERM (not `person_uid`'s question), -EINVAL. */
+int  mic_show(uint32_t id, int64_t portalk_pid, int64_t desktop_pid, uint32_t person_uid);
+/* The window that answers: its pid and the desktop of now. */
+struct mic_window {
+    int64_t pid;
+    int64_t desktop;
+};
+/* Question `id`'s answer (AUDIO_MIC_ALLOW, _DENY or _NOT_NOW), by
+ * `answerer` (the question's account or root) from `window` (the caller
+ * checked it is the desktop's portalk; it must be the one mic_show named
+ * for this question, by that same desktop; NULL: the kernel itself, for
+ * tests). 0, -ENOENT (no such question: answered, run out), -EPERM
+ * (another account's, or not the window shown for it), or the table or
+ * the account's share is full (-ENOSPC: nothing is remembered; the
+ * window says so). */
+int  mic_answer(uint32_t id, unsigned answer, uint32_t answerer, const struct mic_window *window);
 /* The remembered answers `viewer` may see; `in_use(uid, subject)` marks
  * those recording now (may be NULL). Returns how many there are. */
 size_t mic_apps(uint32_t viewer, struct audio_mic_app *out, size_t max,
                 bool (*in_use)(uint32_t uid, const char *subject));
 /* Forget (deny false) or deny `uid`'s `subject`: 0, -ENOENT (forget: not
- * remembered), -ENOSPC (deny: the table is full). The caller ends the
- * subject's streams (capture_stop_subject). */
+ * remembered; deny: neither remembered nor asked about - a subject never
+ * asked about is refused anyway, and spends no row), -ENOSPC (deny: the
+ * table or the account's share is full). The caller checked who may
+ * (proc/syscall_audio.c) and ends the subject's streams
+ * (capture_stop_subject). */
 int  mic_set(uint32_t uid, const char *subject, bool deny);
 
 /* The store's text (pure; tested): mic_format writes the table, mic_parse
@@ -85,5 +103,8 @@ bool   mic_subject_valid(const char *subject);
 /* Tests: forget everything in memory; `persist` false keeps the store
  * file out of it (nothing loaded or saved) until it is set back. */
 void mic_test_reset(bool persist);
+/* Tests: the store's writes since boot, and whether one is still due. */
+uint64_t mic_test_writes(void);
+bool     mic_test_save_pending(void);
 
 #endif

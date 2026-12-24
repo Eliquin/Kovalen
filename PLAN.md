@@ -1440,9 +1440,39 @@ portalk,the_file_chooser,the_recorder,desktop_shell,the_settings_app`
 reader 3353 checks under ASan/UBSan); `make fuzz-wav-quick` 1.7 million
 runs, no crash. The launcher's golden pictures changed for the new
 Recorder entry (six hashes in shellscene.c, looked at). Not run: the
-full `make test`, the Legion (K668). A fresh security review of the new
-kernel surface (docs/AUDIO.md section 4) is still to do.
-Open: K660-K668.
+full `make test`, the Legion (K668).
+A fresh agent's security review of 9fae86e/4c12bc4, every point checked
+against the code and fixed with a test that would have caught it:
+un-muting, forgetting and denying another program were open to any
+program of the person's account (the volume rule): now the person's own
+(Settings or portalk of the boot image, the desktop's, as the person;
+`mic_person_program`), every un-mute/forget/deny in the security log
+(new SECURITY_EVENT_MICROPHONE), muting and a program denying itself
+open to all, the microphone ops refusing agents again (-EACCES);
+per-account shares of the answers (16) and the questions (2), denying
+only what was asked about, the store's writes paced to one a second by
+a thread (K669); an ask budget per account (3 unanswered in a row, then
+every subject waits, doubling) so copying a program to new paths gives
+no fresh prompts, quiet times kept per account so cycling subjects
+pushes out nothing; the indicator kept 3 s after a stream ends (kernel
+`recent` list, streams = 0; the pill holds too) so a sub-second
+recording is seen; a program an app started counts as itself, not as
+the app (`net_app_own`); the answer bound to the portalk the desktop
+named for the question (new AUDIO_MIC_SHOW, op 28) and the window's
+headline and the pill naming the verified subject, not argv[0]
+(K670); stopped streams off the limits; a waiting read looks every
+second and breaks the streams when the input is gone or no pump came
+for 3 s; the mute test compares the tone before muting, an open/revoke
+race test on threads, and tests that need a microphone say SKIPPED (and
+fail when a tone was fed). docs/AUDIO.md says root records without a
+question, seen only on the indicator. Tests: the targeted set (split in
+two runs: the kernel keeps 160 characters of `ktest=`) twice on 1 CPU
+160/160 and twice on 4 CPUs 159/160 - the one failure is
+`kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it`, which
+fails 3/3 on 4 CPUs on 4c12bc4 too (K671); `make host-tests`; `make
+fuzz-wav-quick` 1.76 million runs, no crash. The question window's two
+golden pictures changed (the headline; looked at).
+Open: K660-K671.
 
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
@@ -3589,6 +3619,9 @@ confirming.
 | K666 | The Recorder opens PCM WAV only (8/16/24-bit, 8-48 kHz, mono or stereo); no float, no compressed formats, no 96 kHz files (refused with the reader's words). Music's decoders could be shared later | microphone | open |
 | K667 | QEMU's HD Audio has no jack presence changes, so plugging and pulling a headset (recording moves between inputs) is tested only through the driver's test hooks; check it on the Legion | microphone | open |
 | K668 | The microphone needs the Legion: `sudo audio report` (send it back), recording from a headset in the Recorder, the question window, the indicator's Stop, Settings' mute and Turn off | microphone | open |
+| K669 | The microphone store's writes are paced (at most one a second, by the "microphone store" thread): a change reaches the disk within that second, and a power cut inside it loses that one change (the file is replaced whole, so the table before it stays). Write at once instead if the pacing is ever not needed (a per-account write budget, say) | microphone | open |
+| K670 | The question window and the indicator name an app by its installed name (`app:recorder` -> "recorder"), the identity the kernel checked, not the display name in its app.conf. Pass a verified display name from the app check (security/apps.c) if wanted | microphone | open |
+| K671 | `kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it` fails 3/3 on 4 CPUs in QEMU (TCG) on this host, on 4c12bc4 as on the microphone fixes: the helpers never win, because the main thread holds the capture over a slow serial print while the helpers' 3000 rounds each run out. The test (K443) needs its helpers to race while the main thread is not printing (a start barrier, or rounds bounded by time) | tests | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

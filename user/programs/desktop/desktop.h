@@ -477,6 +477,7 @@ int      selftest_failures(void);
 /* The parts in selftest.c, in folder `root`: the grid's places (places.c)
  * and the copy queue (jobs.c). */
 void     places_selftest(const char *root);
+void     micpill_selftest(void);
 void     jobs_selftest(const char *root);
 
 /* --------------------------------------------------------- places.c -- */
@@ -905,6 +906,12 @@ uint64_t micpill_tick(void);
 void micpill_draw(struct gfx_surface *s);
 bool micpill_pointer(const struct input_event *e);
 size_t micpill_programs(void);
+/* The pill's memory (pure; the desktop's self-test checks it): the
+ * entries to show after a look that found `now` at time `at` - those, or
+ * (none found) the ones `shown` until *hold_until, marked ended. Updates
+ * *hold_until; returns how many are in `shown`. */
+size_t micpill_hold(struct audio_capture_entry *shown, size_t shown_count, uint64_t *hold_until,
+                    const struct audio_capture_entry *now, size_t now_count, uint64_t at);
 bool notify_pointer(const struct input_event *e);
 uint64_t notify_tick(void);
 int notify_unseen(void);

@@ -36,6 +36,25 @@
  * is restarted, so it records from the jack's microphone (plugged in) or
  * the built-in one again (unplugged), and the log says so.
  *
+ * WHEN THE PUMP DOESN'T COME (the audio thread held up, or the device
+ * shut off as faulty, so there is no input any more): a waiting READ
+ * never waits longer than CHECK_MS at a time; then it looks. No input:
+ * every stream is broken (-EIO). Recording, but no pump for STALL_MS:
+ * the input failed (restarted once, as above, then broken). So no reader
+ * waits forever for frames that can't come.
+ *
+ * STOPPED STREAMS leave the list at once (AUDIO_CAPTURE_STOP, a revoke):
+ * they no longer count toward AUDIO_CAPTURE_STREAMS_MAX or the
+ * program's AUDIO_CAPTURE_PER_PROGRAM - their handles only read what was
+ * captured before - so a program that keeps stopped handles open can't
+ * keep others from recording.
+ *
+ * THE INDICATOR must see every recording, however short: a program
+ * whose streams ended (closed or stopped) stays in the list for
+ * AUDIO_CAPTURE_RECENT_MS (streams = 0; `recent`), longer than the
+ * desktop's one-second look, and AUDIO_MIC_INFO counts every stream
+ * opened since boot and says when one was last open.
+ *
  * A RACE WITH A REVOKE: AUDIO_MIC_SET (the person takes the permission
  * back) first changes the table, then ends the subject's streams under
  * audio.lock. OPEN checks the permission, then - attaching the stream,
@@ -74,6 +93,9 @@
 #define PEAK_HOLD_MS       50           /* the level meter's window           */
 #define PUMP_BLOCK         512          /* frames converted at once           */
 #define FRAMES_PER_MS      (AUDIO_SAMPLE_RATE / 1000)
+#define CHECK_MS           1000         /* a waiting reader looks this often  */
+#define STALL_MS           3000         /* recording, no pump: the input failed */
+#define RECENT_KEPT        AUDIO_CAPTURE_STREAMS_MAX
 
 struct capture_stream {
     struct kobject   object;            /* first: handles point here         */
@@ -112,9 +134,24 @@ static struct {
     uint64_t  frames;                   /* copied since boot (tests)         */
     uint32_t  peak;
     uint64_t  peak_ms;
+    uint64_t  pumped_ms;                /* the last pump (or start)          */
+    uint32_t  opened;                   /* streams opened since boot         */
+    uint64_t  last_live_ns;             /* when the last live stream ended   */
+    bool      hold_pump;                /* tests: as if the pump never came  */
 } cap = {
     .streams = { &cap.streams, &cap.streams },
 };
+
+/* Programs whose streams ended lately (THE INDICATOR; audio.lock). */
+static struct recent {
+    bool     used;
+    int64_t  pid;
+    uint32_t uid;
+    uint64_t since_ns;
+    uint64_t ended_ns;
+    char     name[40];
+    char     subject[AUDIO_MIC_SUBJECT_MAX];
+} recent[RECENT_KEPT];
 
 static struct spinlock wake_lock = SPINLOCK_INIT("capture wake");
 static struct wait_queue readers = WAIT_QUEUE_INIT(readers, "capture readers");
@@ -162,6 +199,7 @@ static bool input_start(struct audio_device *d)
     cap.last_ns = timer_uptime_ns();
     cap.jack = in->jack_plugged(d);
     cap.next_jack_ms = timer_uptime_ms() + JACK_CHECK_MS;
+    cap.pumped_ms = timer_uptime_ms();
     return true;
 }
 
@@ -176,7 +214,9 @@ static void input_stop(struct audio_device *d)
 static void mark_broken(struct audio_device *d, const char *why)
 {
     klog_warn("Microphone: %s; no recording until the next boot", why);
-    input_stop(d);
+    if (input_of(d) != NULL)
+        input_stop(d);
+    cap.running = false;                /* no input: nothing left to stop */
     cap.broken = true;
     list_for_each(node, &cap.streams) {
         struct capture_stream *s = list_entry(node, struct capture_stream, node);
@@ -240,6 +280,7 @@ static void pump(struct audio_device *d)
 {
     struct audio_input *in = input_of(d);
     int64_t position;
+    cap.pumped_ms = timer_uptime_ms();
     if (cap.inject_errors > 0) {
         cap.inject_errors--;
         position = AUDIO_POSITION_ERROR;
@@ -305,10 +346,31 @@ static void pump(struct audio_device *d)
     wake_readers();
 }
 
+/* WHEN THE PUMP DOESN'T COME (audio.lock): no input with streams open, or
+ * recording with no pump for STALL_MS. */
+static void check_alive_locked(void)
+{
+    struct audio_device *d = audio_hardware_locked();
+    if (cap.broken || cap.count == 0)
+        return;
+    if (input_of(d) == NULL) {
+        mark_broken(d, "the microphone is gone (its device was shut off)");
+        return;
+    }
+    if (cap.running && timer_uptime_ms() - cap.pumped_ms >= STALL_MS)
+        input_failed(d, "no sound was taken from the input for 3 s");
+}
+
 bool capture_pass_locked(uint64_t now_ms)
 {
     struct audio_device *d = audio_hardware_locked();
-    if (input_of(d) == NULL || cap.broken)
+    if (cap.hold_pump)
+        return cap.running;                     /* tests: the pump never comes */
+    if (input_of(d) == NULL) {
+        check_alive_locked();                   /* streams open: they are broken */
+        return false;
+    }
+    if (cap.broken)
         return false;
     if (!cap.running) {
         if (any_live() && !input_start(d))
@@ -345,14 +407,44 @@ static void stream_free(struct capture_stream *s)
     kfree(s);
 }
 
+/* s leaves the list (audio.lock): closed or stopped. Its program stays
+ * in the indicator's list for AUDIO_CAPTURE_RECENT_MS (THE INDICATOR). */
+static void stream_unlink(struct capture_stream *s)
+{
+    list_remove(&s->node);
+    cap.count--;
+    uint64_t now = timer_uptime_ns();
+    if (cap.count == 0)
+        cap.last_live_ns = now;
+    struct recent *r = NULL;
+    for (size_t i = 0; i < RECENT_KEPT && r == NULL; i++)
+        if (recent[i].used && recent[i].pid == s->pid)
+            r = &recent[i];
+    for (size_t i = 0; i < RECENT_KEPT && r == NULL; i++)
+        if (!recent[i].used)
+            r = &recent[i];
+    if (r == NULL) {
+        r = &recent[0];                         /* the longest ended goes */
+        for (size_t i = 1; i < RECENT_KEPT; i++)
+            if (recent[i].ended_ns < r->ended_ns)
+                r = &recent[i];
+    }
+    if (!r->used || r->pid != s->pid || s->since_ns < r->since_ns)
+        r->since_ns = s->since_ns;
+    r->used = true;
+    r->pid = s->pid;
+    r->uid = s->uid;
+    r->ended_ns = now;
+    strlcpy(r->name, s->name, sizeof r->name);
+    strlcpy(r->subject, s->subject, sizeof r->subject);
+}
+
 static void stream_destroy(struct kobject *object)
 {
     struct capture_stream *s = stream_of(object);
     audio_lock();
-    if (list_node_linked(&s->node)) {
-        list_remove(&s->node);
-        cap.count--;
-    }
+    if (list_node_linked(&s->node))
+        stream_unlink(s);
     struct audio_device *d = audio_hardware_locked();
     if (cap.running && !any_live())
         input_stop(d);                          /* the last one: stop at once */
@@ -456,6 +548,7 @@ int capture_open(const struct capture_who *who, const struct audio_capture_confi
     if (err == 0) {
         list_push_back(&cap.streams, &s->node);
         cap.count++;
+        cap.opened++;
     }
     audio_unlock();
     if (err < 0) {
@@ -520,11 +613,17 @@ int64_t capture_read(struct kobject *stream, void *buffer, size_t bytes, uint32_
             return 0;
         uint64_t f = spin_lock_irqsave(&wake_lock);
         int w = 0;
+        uint64_t deadline = timer_deadline_ms(CHECK_MS);
         while (generation == seen && w == 0)
-            w = wait_queue_wait_interruptible(&readers, &wake_lock, WAIT_FOREVER);
+            w = wait_queue_wait_interruptible(&readers, &wake_lock, deadline);
         spin_unlock_irqrestore(&wake_lock, f);
         if (w == -EINTR)
             return -EINTR;
+        if (w == -ETIMEDOUT) {
+            audio_lock();
+            check_alive_locked();               /* WHEN THE PUMP DOESN'T COME */
+            audio_unlock();
+        }
     }
 }
 
@@ -564,8 +663,7 @@ size_t capture_list(struct audio_capture_entry *out, size_t max)
     audio_lock();
     list_for_each(node, &cap.streams) {
         const struct capture_stream *s = list_entry(node, struct capture_stream, node);
-        if (__atomic_load_n(&s->stopped, __ATOMIC_RELAXED) ||
-            __atomic_load_n(&s->broken, __ATOMIC_RELAXED))
+        if (__atomic_load_n(&s->broken, __ATOMIC_RELAXED))
             continue;
         size_t i = 0;
         while (i < count && i < max && out[i].pid != s->pid)
@@ -588,6 +686,32 @@ size_t capture_list(struct audio_capture_entry *out, size_t max)
         }
         count++;
     }
+    /* Then the programs whose recording ended lately (THE INDICATOR),
+     * unless they record again. */
+    uint64_t now = timer_uptime_ns();
+    for (size_t r = 0; r < RECENT_KEPT; r++) {
+        const struct recent *e = &recent[r];
+        if (!e->used || now - e->ended_ns >= AUDIO_CAPTURE_RECENT_MS * 1000000ull)
+            continue;
+        bool recording = false;
+        list_for_each(node, &cap.streams) {
+            const struct capture_stream *s = list_entry(node, struct capture_stream, node);
+            recording |= s->pid == e->pid && !__atomic_load_n(&s->broken, __ATOMIC_RELAXED);
+        }
+        if (recording)
+            continue;
+        if (count < max) {
+            struct audio_capture_entry *o = &out[count];
+            memset(o, 0, sizeof *o);
+            o->pid = e->pid;
+            o->uid = e->uid;
+            o->streams = 0;
+            o->since_ns = e->since_ns;
+            strlcpy(o->name, e->name, sizeof o->name);
+            strlcpy(o->subject, e->subject, sizeof o->subject);
+        }
+        count++;
+    }
     audio_unlock();
     return count;
 }
@@ -597,11 +721,12 @@ static int stop_where(bool (*match)(const struct capture_stream *, const void *)
                       const void *arg)
 {
     int n = 0;
-    list_for_each(node, &cap.streams) {
+    list_for_each_safe(node, &cap.streams) {
         struct capture_stream *s = list_entry(node, struct capture_stream, node);
         if (__atomic_load_n(&s->stopped, __ATOMIC_RELAXED) || !match(s, arg))
             continue;
         __atomic_store_n(&s->stopped, true, __ATOMIC_RELEASE);
+        stream_unlink(s);                       /* STOPPED STREAMS: off the limits */
         poll_notify(&s->object);
         n++;
     }
@@ -697,6 +822,14 @@ void capture_mic_state(uint32_t *flags, uint32_t *streams, char *source, size_t 
     audio_unlock();
 }
 
+void capture_mic_seen(uint32_t *opened, uint64_t *last_ns)
+{
+    audio_lock();
+    *opened = cap.opened;
+    *last_ns = cap.count > 0 ? timer_uptime_ns() : cap.last_live_ns;
+    audio_unlock();
+}
+
 int capture_report(char **out, size_t *length)
 {
     char *text = kzalloc(AUDIO_REPORT_MAX);
@@ -766,6 +899,16 @@ uint64_t capture_test_frames(void)
     uint64_t n = cap.frames;
     audio_unlock();
     return n;
+}
+
+void capture_test_hold_pump(bool hold)
+{
+    audio_lock();
+    cap.hold_pump = hold;
+    if (!hold)
+        cap.pumped_ms = timer_uptime_ms();
+    audio_unlock();
+    audio_refill_now();
 }
 
 bool capture_test_running(void)

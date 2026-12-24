@@ -19,6 +19,10 @@
  *            (nothing copied); the fifth starting only after one ended;
  *            each handed back once; then a copy under a taken name
  *            ("x (2)") and a move.
+ *   micpill  (in the whole self-test) the microphone pill's memory: a
+ *            recording seen once - even one the kernel lists only as
+ *            just ended - stays shown for HOLD_MS, in the past tense,
+ *            then goes; a new look replaces it.
  */
 #include "desktop.h"
 
@@ -258,6 +262,39 @@ static void settings_round_trip(const char *root)
                                                                           &row),
           "no settings: nothing saved, nothing read");
     file_delete(path);
+}
+
+/* ------------------------------------------------- the microphone pill -- */
+
+void micpill_selftest(void)
+{
+    struct audio_capture_entry shown[AUDIO_CAPTURE_LIST_MAX], now[2];
+    memset(now, 0, sizeof now);
+    uint64_t hold = 0;
+    size_t count = micpill_hold(shown, 0, &hold, now, 0, 1000);
+    CHECK(count == 0, "nobody recorded: nothing shown (%lu)", (unsigned long)count);
+    /* A program that opened, read and closed between two looks: the
+     * kernel lists it as just ended (streams 0). */
+    now[0].pid = 77;
+    now[0].streams = 0;
+    strlcpy(now[0].name, "quick", sizeof now[0].name);
+    count = micpill_hold(shown, count, &hold, now, 1, 2000);
+    CHECK(count == 1 && shown[0].pid == 77, "a recording that already ended is shown");
+    count = micpill_hold(shown, count, &hold, now, 0, 3000);
+    CHECK(count == 1 && shown[0].pid == 77, "and still a second later, with nobody listed");
+    count = micpill_hold(shown, count, &hold, now, 0, 5000);
+    CHECK(count == 0, "gone %d ms after the last look that found it", 3000);
+    /* Recording now, then nobody: the pill stays, in the past tense. */
+    now[0].streams = 1;
+    count = micpill_hold(shown, count, &hold, now, 1, 6000);
+    CHECK(count == 1 && shown[0].streams == 1, "recording now");
+    count = micpill_hold(shown, count, &hold, now, 0, 7000);
+    CHECK(count == 1 && shown[0].streams == 0, "ended: still shown, as ended");
+    /* A new look with others replaces what was held. */
+    now[1].pid = 78;
+    now[1].streams = 2;
+    count = micpill_hold(shown, count, &hold, &now[1], 1, 7500);
+    CHECK(count == 1 && shown[0].pid == 78, "a new look replaces what was held");
 }
 
 void places_selftest(const char *root)

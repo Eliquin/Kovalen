@@ -13,9 +13,18 @@ void micask_init(struct micask *m, const struct audio_mic_question *q)
     /* The kernel's copy: still, never trust a string to be ended. */
     m->q.subject[sizeof m->q.subject - 1] = '\0';
     m->q.program[sizeof m->q.program - 1] = '\0';
-    const char *name = m->q.program[0] != '\0' ? m->q.program : "A program";
-    snprintf(m->who, sizeof m->who, "%s wants to use the microphone", name);
+    /* The headline names what the kernel verified - the subject - never
+     * the program's own name (q.program: argv[0], which whoever started
+     * it chose, so it could claim to be anything). */
     const char *s = m->q.subject;
+    const char *name = s;
+    if (strncmp(s, "app:", 4) == 0 || strncmp(s, "bin:", 4) == 0) {
+        name = s + 4;
+    } else if (strncmp(s, "path:", 5) == 0) {
+        const char *slash = strrchr(s + 5, '/');
+        name = slash != NULL && slash[1] != '\0' ? slash + 1 : s + 5;
+    }
+    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the microphone", name);
     if (strncmp(s, "app:", 4) == 0)
         snprintf(m->kind, sizeof m->kind, "The installed app \"%s\"", s + 4);
     else if (strncmp(s, "bin:", 4) == 0)

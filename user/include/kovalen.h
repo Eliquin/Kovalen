@@ -1010,7 +1010,8 @@ static inline long audio_capture_read(int stream, void *buffer, size_t bytes, un
 { return syscall5(SYS_AUDIO, AUDIO_CAPTURE_READ, (uint64_t)stream, (uint64_t)(uintptr_t)buffer, bytes, flags); }
 static inline int audio_capture_status(int stream, struct audio_capture_status *out)
 { return (int)syscall3(SYS_AUDIO, AUDIO_CAPTURE_STATUS, stream, out); }
-/* Who records now (the panel's indicator): fills up to `max`, returns how many. */
+/* Who records now (the panel's indicator), then who stopped within
+ * AUDIO_CAPTURE_RECENT_MS (streams 0): fills up to `max`, returns how many. */
 static inline long audio_capture_list(struct audio_capture_entry *out, size_t max)
 { return syscall3(SYS_AUDIO, AUDIO_CAPTURE_LIST, out, max); }
 /* End every recording of program `pid` (the volume rule: -EPERM). */
@@ -1018,7 +1019,8 @@ static inline int audio_capture_stop(int64_t pid)
 { return (int)syscall3(SYS_AUDIO, AUDIO_CAPTURE_STOP, pid, 0); }
 static inline int audio_mic_info(struct audio_mic_info *out)
 { return (int)syscall3(SYS_AUDIO, AUDIO_MIC_INFO, out, 0); }
-/* The one switch for every recording (the volume rule: -EPERM). */
+/* The one switch for every recording: anyone may mute; un-muting is the
+ * person's only (Settings, portalk: -EPERM for the rest). */
 static inline int audio_mic_mute(bool muted)
 { return (int)syscall3(SYS_AUDIO, AUDIO_MIC_MUTE, muted ? 1 : 0, 0); }
 /* Ask the person: 0 (asked), -EALREADY (already allowed), -EAGAIN (asked
@@ -1034,9 +1036,13 @@ static inline int audio_mic_answer(uint32_t id, unsigned answer)
 { return (int)syscall3(SYS_AUDIO, AUDIO_MIC_ANSWER, id, answer); }
 static inline long audio_mic_apps(struct audio_mic_app *out, size_t max)
 { return syscall3(SYS_AUDIO, AUDIO_MIC_APPS, out, max); }
-/* Forget (deny false) or deny `subject` for account `uid`. */
+/* Forget (deny false) or deny `subject` for account `uid`: the person's
+ * only (Settings), except a program denying itself (-EPERM). */
 static inline int audio_mic_set(const char *subject, bool deny, uint32_t uid)
 { return (int)syscall4(SYS_AUDIO, AUDIO_MIC_SET, subject, deny ? 1 : 0, uid); }
+/* The desktop only: question `id` is shown in its portalk `pid`. */
+static inline int audio_mic_show(uint32_t id, int64_t pid)
+{ return (int)syscall3(SYS_AUDIO, AUDIO_MIC_SHOW, id, pid); }
 /* The microphone report (root): the length, or -ERANGE if cut to `size`. */
 static inline long audio_report(char *out, size_t size)
 { return syscall3(SYS_AUDIO, AUDIO_REPORT, out, size); }

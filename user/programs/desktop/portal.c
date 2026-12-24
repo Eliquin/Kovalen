@@ -952,6 +952,18 @@ void portal_mic(void)
                         q->program, error_name((int)pid));
             continue;
         }
+        /* Only this portalk may answer this question (the kernel holds
+         * the pair). If the kernel won't take it, the window could never
+         * answer: end it, and say so. */
+        int shown = audio_mic_show(q->id, pid);
+        if (shown < 0) {
+            program_log(LOG_PROBLEM, "desktop: can't show %s's microphone question: %s",
+                        q->program, error_name(shown));
+            int code;
+            if (kill(pid) == 0)
+                (void)wait_child(pid, &code);   /* ended at once: not left behind */
+            continue;
+        }
         askings[slot].question = q->id;
         askings[slot].pid = pid;
         askings[slot].mic = true;
