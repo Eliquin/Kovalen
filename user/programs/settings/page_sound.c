@@ -40,7 +40,9 @@
 
 enum { ID_VOLUME = 1, ID_MUTE, ID_TEST, ID_PROGRAM, ID_PROGRAM_MUTE };
 
-#define PROGRAMS_SHOWN 8            /* rows in the Programs card            */
+/* Rows in the Apps card: every program the kernel lists, as the panel's
+ * sound flyout shows them (24 December 2026: it showed only the first 8). */
+#define PROGRAMS_SHOWN ((size_t)AUDIO_PROGRAMS_MAX)
 
 #define FEED_MS      50             /* between two AUDIO_PLAY while playing */
 #define VOLUME_STEP  1              /* the sliders' step, per cent          */
@@ -57,12 +59,20 @@ static bool playing;
 static struct audio_program programs[PROGRAMS_SHOWN];
 static size_t program_count;
 
+/* The programs with sound streams, but not the kernel's own tests (pid
+ * 0): the same list as the panel's flyout. */
 static void read_programs(void)
 {
-    long n = audio_programs(programs, PROGRAMS_SHOWN);
-    program_count = n < 0 ? 0 : n > PROGRAMS_SHOWN ? PROGRAMS_SHOWN : (size_t)n;
-    for (size_t i = 0; i < program_count; i++)
-        programs[i].name[sizeof programs[i].name - 1] = '\0';
+    static struct audio_program all[AUDIO_PROGRAMS_MAX];
+    long n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    program_count = 0;
+    for (long i = 0; i < n && i < (long)AUDIO_PROGRAMS_MAX; i++) {
+        if (all[i].pid == 0)
+            continue;
+        programs[program_count] = all[i];
+        programs[program_count].name[sizeof programs[0].name - 1] = '\0';
+        program_count++;
+    }
 }
 
 static void read_info(void)
@@ -262,10 +272,11 @@ static void view(kui_ui *ui)
     part_note(ui, "The panel's speaker icon shows and sets the same volume. Sound from "
                   "several programs plays at once, mixed.");
 
-    /* Programs: each one's own volume. */
-    part_heading(ui, "Programs");
+    /* Apps: each one's own volume (the panel's flyout has the same list,
+     * under "Apps"). */
+    part_heading(ui, "Apps");
     if (program_count == 0) {
-        part_note(ui, "No program is making sound right now.");
+        part_note(ui, "No apps are making sound right now.");
     } else {
         part_card_open(ui, "programs");
         for (size_t i = 0; i < program_count; i++) {
@@ -273,13 +284,15 @@ static void view(kui_ui *ui)
             bool pm = (pr->flags & AUDIO_PROGRAM_MUTED) != 0;
             if (i > 0)
                 part_line(ui);
-            char name[64], detail[48];
+            char name[64], detail[48], slider_name[80];
             snprintf(name, sizeof name, "%s", pr->name[0] ? pr->name : "A program");
-            snprintf(detail, sizeof detail, "%s%s", pm ? "Muted" : "",
-                     (pr->flags & AUDIO_PROGRAM_PLAYING) ? (pm ? ", playing" : "Playing")
-                                                         : "");
-            part_row_open(ui, name, detail[0] ? detail : NULL);
-            kui_slider(ui, .key = kui_key("ctl"), .name = name, .value = (int32_t)pr->volume,
+            bool on = (pr->flags & AUDIO_PROGRAM_PLAYING) != 0;
+            snprintf(detail, sizeof detail, "%s", pm ? (on ? "Muted, playing" : "Muted, paused")
+                                                     : (on ? "Playing" : "Paused"));
+            snprintf(slider_name, sizeof slider_name, "%s volume", name);
+            part_row_open(ui, name, detail);
+            kui_slider(ui, .key = kui_key("ctl"), .name = slider_name,
+                       .value = (int32_t)pr->volume,
                        .min = 0, .max = (int32_t)AUDIO_VOLUME_MAX, .step = VOLUME_STEP,
                        .msg = PMC(ID_PROGRAM, (int)i), .width = KUI_FIXED(180),
                        .flags = pm ? KUI_DISABLED : 0);
@@ -358,7 +371,7 @@ const struct page page_sound = {
     .keywords = "Volume|Loudness=Volume|Mute|Silence=Mute|Play Test Sound|"
                 "Test sound=Play Test Sound|Chime=Play Test Sound|Speaker=Output|"
                 "Headphones=Device|Output device|Audio=Output|Plays through|Format|"
-                "Programs|App volume=Programs|Program volume=Programs",
+                "Apps|App volume=Apps|Program volume=Apps|Programs=Apps",
     .icon = ICON_SOUND,
     .enter = enter,
     .view = view,
