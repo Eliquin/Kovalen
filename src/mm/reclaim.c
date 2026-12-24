@@ -22,7 +22,7 @@ size_t reclaim_clean_memory(size_t want, enum reclaim_how how)
     size_t freed = how == RECLAIM_MAY_WAIT ? page_cache_reclaim(want)
                                            : page_cache_shrink(want);
     if (freed < want)
-        freed += block_cache_reclaim(want - freed);
+        freed += block_cache_reclaim(want - freed, how == RECLAIM_MAY_WAIT);
     return freed;
 }
 

@@ -613,3 +613,36 @@ KTEST(page_cache_a_volume_unmounted_while_every_cache_syncs)
     vfs_unlink(path);
     pc_teardown();
 }
+
+/* The fresh review of K654: an evicted clean page went back to the page
+ * allocator unwiped - an encrypted volume's plain text left in free RAM -
+ * while destroy and truncation wiped. Eviction runs on every shortage
+ * now, so it wipes too. (The freed frame may be taken again at once:
+ * the check is that the file's bytes are gone, not that it is all zero.) */
+KTEST(page_cache_wipes_an_evicted_page)
+{
+    KCHECK_EQ(pc_setup(), 0);
+    const char *path = PC_MOUNT "/wipe.bin";
+    KCHECK_EQ(put_pattern(path, 11, 4 * PAGE_SIZE), 0);
+    KCHECK(reads_pattern(path, 11, 4 * PAGE_SIZE));
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(path, FILE_READ, &f), 0);
+    uint8_t one[64];
+    long n = vfs_pread(f, 0, one, sizeof one);
+    uint64_t frame = 0;
+    bool cached = page_cache_frame_for_tests(f, 0, &frame);
+    vfs_close(f);
+    size_t freed = page_cache_reclaim(SIZE_MAX);
+    size_t same = 0;
+    if (cached) {
+        const uint8_t *bytes = phys_to_virt(frame);
+        for (size_t i = 0; i < PAGE_SIZE; i++)
+            same += bytes[i] == pattern(11, i);
+    }
+    KCHECK_EQ(n, (long)sizeof one);
+    KCHECK(cached);
+    KCHECK(freed > 0);
+    KCHECK(same < PAGE_SIZE / 16);      /* the file's bytes are gone */
+    KCHECK_EQ(vfs_unlink(path), 0);
+    pc_teardown();
+}

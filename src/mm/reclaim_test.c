@@ -20,6 +20,7 @@
 #include "sync/spinlock.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "sched/thread.h"
 #include "test/ktest.h"
 
 #define DISK_BLOCKS 512                 /* 2 MiB: 512 cache blocks       */
@@ -93,7 +94,7 @@ KTEST(block_cache_gives_back_clean_blocks_and_keeps_dirty_ones)
         filled = block_write(dev, b * 8, 8, buffer) == 0;
     size_t clean = block_cache_clean_blocks();
     uint64_t free_before = free_pages_now();
-    size_t freed = block_cache_reclaim(SIZE_MAX);
+    size_t freed = block_cache_reclaim(SIZE_MAX, true);
     uint64_t free_after = free_pages_now();
     struct block_cache_stats stats;
     block_cache_stats(&stats);
@@ -110,7 +111,7 @@ KTEST(block_cache_gives_back_clean_blocks_and_keeps_dirty_ones)
     bool reads_back = disk_reads_back(dev, buffer);
     /* Nothing to give back: 0, and asking for 0 is 0. */
     block_cache_drop_clean();
-    size_t again = block_cache_reclaim(0);
+    size_t again = block_cache_reclaim(0, true);
     kfree(buffer);
     drop_disk(dev);
 
@@ -215,4 +216,82 @@ KTEST(tmp_takes_clean_cache_blocks_when_ram_is_short)
     KCHECK_EQ(written, 256 * 4096);
     KCHECK(clean_after + 128 <= clean_blocks);
     KCHECK_EQ(unlink_err, 0);
+}
+
+/* The fresh review of K654: a program's page fault only TRIED the block
+ * cache's lock, so a fault that was promised its page failed whenever
+ * another CPU held the lock for a moment, with clean blocks in RAM. With
+ * RECLAIM_MAY_WAIT it now waits; the allocator's own handler (RECLAIM_TRY)
+ * still only tries. */
+static volatile size_t waited_freed;
+
+static int reclaim_waiting(void *argument)
+{
+    (void)argument;
+    waited_freed = block_cache_reclaim(16, true);
+    return 0;
+}
+
+KTEST(a_programs_reclaim_waits_for_the_block_cache_lock)
+{
+    struct block_device *dev = make_disk("ktrecl3");
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(4096);
+    block_cache_drop_clean();
+    bool filled = buffer != NULL && fill_cache(dev, buffer);
+    waited_freed = 0;
+    block_cache_hold_lock_for_tests(true);
+    size_t tried = block_cache_reclaim(16, false);   /* busy: only tries  */
+    size_t own = block_cache_reclaim(16, true);      /* ours: never waits */
+    struct thread *t = thread_create("reclaim waiter", reclaim_waiting, NULL);
+    thread_sleep_ms(20);
+    size_t while_held = waited_freed;
+    block_cache_hold_lock_for_tests(false);
+    int joined = t != NULL ? thread_join(t) : -1;
+    block_cache_drop_clean();
+    kfree(buffer);
+    drop_disk(dev);
+
+    KCHECK(filled);
+    KCHECK_EQ(tried, 0);
+    KCHECK_EQ(own, 0);
+    KCHECK(t != NULL);
+    KCHECK_EQ(joined, 0);
+    KCHECK_EQ(while_held, 0);
+    KCHECK_EQ(waited_freed, 16);        /* it waited, then gave back */
+}
+
+/* The same review: reclaim took blocks strictly from the LRU tail and
+ * passed by the CLOCK's `referenced` bit, so a block used again and again
+ * (a FAT, a folder) went as soon as one read once. Now blocks hit lately
+ * go last. */
+KTEST(block_reclaim_keeps_blocks_hit_lately)
+{
+    struct block_device *dev = make_disk("ktrecl4");
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(4096);
+    block_cache_drop_clean();
+    /* Written, synced: clean, not hit; block 0 first, so at the tail. */
+    bool ok = buffer != NULL;
+    for (uint64_t b = 0; b < DISK_BLOCKS && ok; b++) {
+        memset(buffer, (int)(b * 7 + 1), 4096);
+        ok = block_write(dev, b * 8, 8, buffer) == 0;
+    }
+    ok = ok && block_sync(dev) == 0;
+    ok = ok && block_read(dev, 0, 8, buffer) == 0;   /* hit: referenced */
+    size_t freed = block_cache_reclaim(16, true);
+    struct block_cache_stats before, after;
+    block_cache_stats(&before);
+    ok = ok && block_read(dev, 0, 8, buffer) == 0;
+    block_cache_stats(&after);
+    bool right = buffer != NULL && buffer[0] == 1 && buffer[4095] == 1;
+    block_cache_drop_clean();
+    kfree(buffer);
+    drop_disk(dev);
+
+    KCHECK(ok);
+    KCHECK_EQ(freed, 16);
+    KCHECK_EQ(after.hits, before.hits + 1);         /* still in the cache */
+    KCHECK_EQ(after.misses, before.misses);
+    KCHECK(right);
 }

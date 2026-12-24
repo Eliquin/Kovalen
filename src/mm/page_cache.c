@@ -359,7 +359,9 @@ static int evict(struct page_cache *pc, struct cache_page *cp, bool may_write)
         if (err < 0)
             return err;
     }
-    page_free(pc, cp, false);
+    /* Wiped, as destroy and truncation do: an encrypted volume's page is
+     * its plain text, and eviction runs on every shortage now (K654). */
+    page_free(pc, cp, true);
     return 0;
 }
 
