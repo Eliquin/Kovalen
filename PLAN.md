@@ -1394,6 +1394,29 @@ the Legion.
 Open: K621 (size, and now the first start's hash), K625 (Kovalen's own
 `make test` no longer runs a Rust window program).
 
+**Groundwork for Rust apps (24 December 2026, wip/rust-ground): what egui
+and WordCraft need from Kovalen before they are ported.**
+A program's windows: the limit was 8 per program
+(`WM_WINDOWS_PER_PROGRAM`), with no reason on record (the history before
+af7a846 is squashed). What a window costs is the desktop's: its buffer
+(width x height x 4 bytes, twice for a flipped window) is shared memory
+the desktop makes and maps, plus a slot in the desktop's table (now 128,
+`MAX_WINDOWS`, from 48) and one in the program's library. A count alone
+either stops a document editor at 8 or lets one program take hundreds
+of megabytes of the desktop's memory. Now: 32 windows per program, and
+their buffers together at most `WM_PROGRAM_SCREENS` (8) screens - the old
+worst case, 8 full-screen windows. A new window over the budget is
+refused with -EDQUOT (and the desktop logs it once per program: who, how
+much); a program's own WM_SET_SIZE or WM_FULLSCREEN over it is not
+carried out; what the person does to a frame is never refused. The app
+interface lock lets this limit only grow (`tools/app_interface.py`
+GROWS, docs/APPS-SDK.md section 1: old apps' wm.c keeps its own table of
+8 and refuses the 9th itself). Tested by `wmtest raw` (KTEST
+`desktop_serves_windows_and_survives_bad_programs`): 32 then -EMFILE,
+big flipped windows until -EDQUOT within the budget (4 of the biggest
+the 1280 x 800 test screen allows), a grow and full screen over it ignored, a grow
+after a close carried out.
+
 **The microphone and the Recorder (24 December 2026, wip/mic-recorder;
 owner's decision; docs/AUDIO.md): done in QEMU, not yet on the Legion.**
 Stage 0: `audio report` (root) lists every codec's input pins with their

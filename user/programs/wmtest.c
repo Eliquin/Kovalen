@@ -154,6 +154,128 @@ static int64_t create(int32_t w, int32_t h, uint32_t flags, uint32_t request)
     return -ETIMEDOUT;
 }
 
+/* WM_CREATE for a window the desktop may make smaller than asked (the
+ * screen): its id (> 0) and the contents' size it got, or the error. */
+static int64_t create_any(int32_t w, int32_t h, uint32_t flags, uint32_t request,
+                          int32_t *got_w, int32_t *got_h)
+{
+    struct wm_create c;
+    memset(&c, 0, sizeof c);
+    c.header.type = WM_CREATE;
+    c.request = request;
+    c.width = w;
+    c.height = h;
+    c.flags = flags;
+    strlcpy(c.title, "budget window", sizeof c.title);
+    send(&c, sizeof c);
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    uint64_t deadline = uptime_ms() + ANSWER_MS;
+    while (uptime_ms() < deadline) {
+        long n = receive(data, &info, deadline - uptime_ms());
+        if (n <= 0)
+            break;
+        const struct wm_header *hd = (const struct wm_header *)data;
+        if (info.handle >= 0)
+            handle_close(info.handle);  /* the buffer: not drawn into here */
+        if (hd->type == WM_EV_CREATED && n == sizeof(struct wm_ev_created) &&
+            ((const struct wm_ev_created *)data)->request == request) {
+            *got_w = ((const struct wm_ev_created *)data)->width;
+            *got_h = ((const struct wm_ev_created *)data)->height;
+            return hd->window;
+        }
+        if (hd->type == WM_EV_FAILED && n == sizeof(struct wm_ev_failed) &&
+            ((const struct wm_ev_failed *)data)->request == request)
+            return ((const struct wm_ev_failed *)data)->error;
+    }
+    return -ETIMEDOUT;
+}
+
+/*
+ * 10. A program's window budget (protocol.h, WM_PROGRAM_SCREENS): with
+ * every window closed, flip windows as big as the screen allows (two
+ * frames each) are made until the next would hold more pixels than the
+ * budget - that one is -EDQUOT, exactly there - and a small one that
+ * still fits is made after it. A WM_SET_SIZE that would pass the budget
+ * changes nothing (no new buffer comes); within it, it does.
+ */
+static void budget_test(int32_t screen_w, int32_t screen_h, int64_t *open, size_t open_count)
+{
+    for (size_t i = 0; i < open_count; i++) {
+        if (open[i] <= 0)
+            continue;
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)open[i] };
+        send(&close_it, sizeof close_it);
+    }
+    const uint64_t budget = (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)screen_w * (uint64_t)screen_h;
+    int64_t made[WM_WINDOWS_PER_PROGRAM];
+    size_t count = 0;
+    uint64_t used = 0;
+    bool refused = false;
+    while (count < WM_WINDOWS_PER_PROGRAM && !refused) {
+        int32_t w = 0, h = 0;
+        int64_t id = create_any(WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                                WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 100 + (uint32_t)count, &w, &h);
+        if (id == -EDQUOT) {
+            refused = true;
+            break;
+        }
+        CHECK(id > 0 && w > 0 && h > 0 && w <= screen_w && h <= screen_h);
+        if (id <= 0)
+            return;
+        made[count++] = id;
+        used += 2ull * (uint64_t)w * (uint64_t)h;
+        CHECK(used <= budget);
+    }
+    /* Refused, and only because the next would not have fitted: a window
+     * the screen's size, less its frame, is more than half a screen. */
+    CHECK(refused);
+    CHECK(count >= 2 && count < WM_WINDOWS_PER_PROGRAM);
+    printf("wmtest: window budget: %u big flip windows (%llu of %llu pixels), the next -EDQUOT\n",
+           (unsigned)count, (unsigned long long)used, (unsigned long long)budget);
+    /* A small one still fits (64 x 64 x 1 frame), unless what is left is
+     * smaller than that. */
+    int32_t w = 0, h = 0;
+    int64_t small = create_any(WM_WINDOW_MIN_SIDE, WM_WINDOW_MIN_SIDE, WM_FLAG_RESIZABLE, 140, &w, &h);
+    if (budget - used >= (uint64_t)WM_WINDOW_MIN_SIDE * WM_WINDOW_MIN_SIDE) {
+        CHECK(small > 0);
+    } else {
+        CHECK(small == -EDQUOT);
+    }
+    _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+    struct port_message_info info;
+    if (small > 0) {
+        /* Grown to the screen's size: more than is left - not done. */
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, WM_WINDOW_MAX_SIDE,
+                                    WM_WINDOW_MAX_SIDE };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+        /* Full screen: the same. */
+        struct wm_fullscreen full = { { WM_FULLSCREEN, (uint32_t)small }, 1, 0 };
+        send(&full, sizeof full);
+        n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+    }
+    /* One big window gone: the small one may grow to a screen's size now
+     * (one frame, in the room of two). */
+    if (count > 0 && small > 0) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[--count] };
+        send(&close_it, sizeof close_it);
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, WM_WINDOW_MAX_SIDE,
+                                    WM_WINDOW_MAX_SIDE };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+        CHECK(n == sizeof(struct wm_ev_resize));
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+    }
+}
+
 static int raw_mode(void)
 {
     server = port_lookup(WM_PORT_NAME);
@@ -186,6 +308,7 @@ static int raw_mode(void)
     CHECK(welcome->version == WM_PROTOCOL_VERSION);
     CHECK(welcome->screen_width > 0 && welcome->screen_height > 0);
     CHECK(welcome->work_height > 0 && welcome->work_height < welcome->screen_height);
+    const int32_t screen_w = welcome->screen_width, screen_h = welcome->screen_height;
 
     /* 3b. The person's choices follow the welcome (K481): whole, from the
      * desktop, and well formed. */
@@ -207,7 +330,8 @@ static int raw_mode(void)
     CHECK(create(-5, -5, 0, 3) == -EINVAL);
     CHECK(create(100, 100, 0x80, 4) == -EINVAL);
 
-    /* 6. Up to WM_WINDOWS_PER_PROGRAM windows, then -EMFILE. */
+    /* 6. Up to WM_WINDOWS_PER_PROGRAM windows (32: a document editor's
+     * documents, dialogs and tool windows), then -EMFILE. */
     int64_t ids[WM_WINDOWS_PER_PROGRAM];
     for (int i = 0; i < WM_WINDOWS_PER_PROGRAM; i++) {
         ids[i] = create(120 + i, 90 + i, i % 2 ? WM_FLAG_RESIZABLE : 0, 10 + (uint32_t)i);
@@ -341,8 +465,12 @@ static int raw_mode(void)
     /* 9. Closing one makes room for another; the desktop still works. */
     struct wm_header close_one = { WM_DESTROY, (uint32_t)ids[0] };
     send(&close_one, sizeof close_one);
-    CHECK(create(150, 100, 0, 40) > 0);
+    ids[0] = create(150, 100, 0, 40);
+    CHECK(ids[0] > 0);
     CHECK(create(150, 100, 0, 41) == -EMFILE);
+
+    /* 10. The budget of pixels (budget_test). */
+    budget_test(screen_w, screen_h, ids, WM_WINDOWS_PER_PROGRAM);
 
     /* Leaving without closing anything: the desktop must notice (our
      * port hangs up) and remove all our windows by itself. */

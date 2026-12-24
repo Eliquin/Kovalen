@@ -30,7 +30,12 @@ build checks the headers against every lock. Adding an entry is fine,
 since apps built earlier never use it. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
 that version. One count may grow: `SYS_COUNT`, when system calls are
-added (an app never passes it).
+added (an app never passes it). And one limit may be raised:
+`WM_WINDOWS_PER_PROGRAM` (8 in version 1, 32 now). A program built for
+the lower number stays inside it - the window library it linked keeps a
+table of that size and refuses the window past it itself (-EMFILE) - and
+no program may rely on being refused at the limit; a program that talks
+the window protocol itself checks every WM_CREATE's answer.
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,

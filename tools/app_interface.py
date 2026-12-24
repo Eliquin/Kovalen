@@ -195,8 +195,12 @@ def newest_abi():
 
 
 # Counts that only say how many there are now: an app never passes them,
-# so they may GROW (an addition: new system calls), never shrink.
-GROWS = {"syscall.h:SYS_COUNT"}
+# so they may GROW (an addition: new system calls), never shrink. And
+# limits the system gives a program, which may only be raised: a program
+# built for a lower one stays inside it (wm.c's window table of the old
+# size refuses the window past it itself, -EMFILE) and never relies on
+# being refused at it (docs/APPS-SDK.md section 1).
+GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM"}
 
 
 def check():

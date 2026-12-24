@@ -373,6 +373,21 @@ static void terminate(char *field, size_t size)
     field[size - 1] = '\0';
 }
 
+/* A program asked for more window pixels than its budget allows: said
+ * in the log once per program (a program that keeps asking can't fill
+ * the log), with how much it holds. */
+static void budget_refused(struct client *c, const char *what)
+{
+    if (c->budget_told)
+        return;
+    c->budget_told = true;
+    program_log(LOG_PROBLEM, "desktop: %s of %s (pid %ld) refused: its windows hold %llu of "
+                "%llu pixels (%d screens; wm/protocol.h WM_PROGRAM_SCREENS)",
+                what, c->program, (long)c->pid,
+                (unsigned long long)client_window_pixels(c),
+                (unsigned long long)window_budget_pixels(), WM_PROGRAM_SCREENS);
+}
+
 static void on_create(struct client *c, struct wm_create *m)
 {
     terminate(m->title, sizeof m->title);
@@ -385,6 +400,12 @@ static void on_create(struct client *c, struct wm_create *m)
     }
     if (c->windows >= WM_WINDOWS_PER_PROGRAM) {
         send_failed(c, m->request, -EMFILE);
+        return;
+    }
+    /* Its windows' pixels together (windows.c, the budget). */
+    if (!window_budget_allows(c, NULL, m->width, m->height, m->flags, false)) {
+        budget_refused(c, "a new window");
+        send_failed(c, m->request, -EDQUOT);
         return;
     }
     struct window *w = window_new(c, m->title, m->width, m->height, m->flags, m->icon);
@@ -500,8 +521,15 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         const struct wm_fullscreen *m = data;
         struct window *w = owned(c, h->window);
         /* Not while the root dialog is up (K484): nothing covers it. */
-        if (size == sizeof *m && w != NULL && (m->on == 0 || portal_root_window() == NULL))
-            window_set_fullscreen(w, m->on != 0);
+        if (size != sizeof *m || w == NULL || (m->on != 0 && portal_root_window() != NULL))
+            break;
+        /* The whole screen is the program's ask: within its budget. */
+        if (m->on != 0 && !w->fullscreen &&
+            !window_budget_allows(c, w, 0, 0, w->flags, true)) {
+            budget_refused(c, "full screen");
+            break;
+        }
+        window_set_fullscreen(w, m->on != 0);
         break;
     }
     case WM_CHOOSE_PATH:
@@ -516,8 +544,13 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_SET_SIZE: {
         const struct wm_set_size *m = data;
         struct window *w = owned(c, h->window);
-        if (size == sizeof *m && w != NULL)
-            window_set_content_size(w, m->width, m->height);
+        if (size != sizeof *m || w == NULL)
+            break;
+        if (!window_budget_allows(c, w, m->width, m->height, w->flags, false)) {
+            budget_refused(c, "a bigger window");
+            break;
+        }
+        window_set_content_size(w, m->width, m->height);
         break;
     }
     case WM_MENUBAR: {

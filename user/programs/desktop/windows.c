@@ -447,6 +447,78 @@ static void copy_title(char *dst, const char *src)
     dst[i] = '\0';
 }
 
+/* A program window's contents never get bigger than the screen allows,
+ * nor smaller than the protocol's least side: what window_new and
+ * WM_SET_SIZE make of an asked size. */
+static void contents_bounds(int32_t *width, int32_t *height)
+{
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
+    if (*width > max_w) *width = max_w;
+    if (*height > max_h) *height = max_h;
+    if (*width < WM_WINDOW_MIN_SIDE) *width = WM_WINDOW_MIN_SIDE;
+    if (*height < WM_WINDOW_MIN_SIDE) *height = WM_WINDOW_MIN_SIDE;
+}
+
+/*
+ * A PROGRAM'S WINDOW BUDGET (wm/protocol.h, WM_PROGRAM_SCREENS). A
+ * program's window buffers are shared memory the DESKTOP makes and maps,
+ * so their memory is the desktop's: without a bound, one program asking
+ * for many big windows would make the desktop run out for everybody. The
+ * bound is in pixels - every buffer of the program's windows together,
+ * both frames of a WM_FLAG_FLIP window and a resize's new buffer
+ * included - at most WM_PROGRAM_SCREENS screens' worth. It is checked
+ * where the PROGRAM asks for more (WM_CREATE, WM_SET_SIZE, WM_FULLSCREEN
+ * on); what the person does with the frame (maximize, snap, drag an edge)
+ * is never refused: they decide, and their own resizes are bounded by
+ * the screen anyway.
+ */
+static uint64_t window_pixels(const struct window *w)
+{
+    if (w->client == NULL)
+        return 0;
+    uint64_t one = 0;
+    if (w->shown_memory != NULL)
+        one += (uint64_t)w->shown.width * (uint64_t)w->shown.height;
+    if (w->next_memory != NULL)
+        one += (uint64_t)w->next.width * (uint64_t)w->next.height;
+    return one * frames_of(w);
+}
+
+uint64_t window_budget_pixels(void)
+{
+    return (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t client_window_pixels(const struct client *c)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].used && windows[i].client == c)
+            sum += window_pixels(&windows[i]);
+    return sum;
+}
+
+bool window_budget_allows(const struct client *c, const struct window *replacing,
+                          int32_t width, int32_t height, uint32_t flags, bool full_screen)
+{
+    if (full_screen) {
+        width = desktop.width;
+        height = desktop.height;
+    } else {
+        contents_bounds(&width, &height);
+    }
+    uint64_t wanted = (uint64_t)width * (uint64_t)height * ((flags & WM_FLAG_FLIP) ? 2 : 1);
+    uint64_t used = client_window_pixels(c);
+    if (replacing != NULL) {
+        /* Its buffers go once the new one is drawn; a resize already on
+         * its way counts as the window's size from then on. */
+        uint64_t old = window_pixels(replacing);
+        used = used > old ? used - old : 0;
+    }
+    return used + wanted <= window_budget_pixels();
+}
+
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon)
 {
@@ -478,12 +550,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
         w->icon = icon_get(w->app >= 0 ? apps[w->app].icon : "app");
 
     /* Never bigger than the screen allows. */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
 
     /* Where: dialogs in the middle; others cascade from the top left. */
     struct gfx_rect f = frame_around(w, 0, 0, width, height);
@@ -852,12 +919,7 @@ void window_set_content_size(struct window *w, int32_t width, int32_t height)
     if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
         return;
     /* The same bounds as a new window (window_new). */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
     struct gfx_rect f = frame_around(w, w->frame.x, w->frame.y, width, height);
     /* Keep it on the screen: move it left or up if it now runs off. */
     if (f.x + f.w > desktop.width)
