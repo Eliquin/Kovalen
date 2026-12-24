@@ -50,7 +50,7 @@ every error count by completion code, how often the endpoint was started
 again, the first TRB the controller refused word for word with the
 endpoint's state, Stop retries and refused SET_INTERFACE 0 at the turn
 off, and why it ended on its own). After a failed or choppy picture on
-the Legion, send this part back: it says what the controller did (K710).
+the Legion, send this part back: it says what the controller did (K715).
 
 A camera behind a USB hub is not read yet (K691): the report says so.
 
@@ -84,8 +84,14 @@ back, as Linux's xhci-ring.c does:
 | an event naming a later TD | the earlier ones were lost (counted "without an event") |
 | Ring Overrun / Underrun (15/14) | the doorbell is rung again |
 | Transaction (4), Babble (3), Data Buffer (2), Isoch/Bandwidth Overrun (31/18) | the interval is lost, the stream goes on; given up only after more than 1000 bad intervals in a second that are also more than the good ones |
-| TRB Error (5), or any error that left the endpoint Halted or in its Error state | the controller's thread starts the endpoint again (`recover_video`: Reset Endpoint if halted, Set TR Dequeue Pointer past every transfer, all 64 queued afresh); at most 3 times in 10 s, the 4th gives it up. The first refused TRB is kept word for word for the report |
+| TRB Error (5) - also one naming the Link TRB or no TRB - or any error that left the endpoint Halted or in its Error state | the controller's thread starts the endpoint again (`recover_video`: Reset Endpoint if halted, Set TR Dequeue Pointer past every transfer, all 64 queued afresh); at most 3 times in 10 s, the 4th gives it up. The first refused TRB is kept word for word for the report |
 | Stall (6) | given up: the camera layer tells the reader `-EIO` |
+| no event for 200 ms and the endpoint reads Halted or Error | started again as above (a controller may write the state back after the event; counted "found halted with no event") |
+
+The refused TRB is kept with its ring slot (255 is the Link TRB) and its
+address as the offset in its page only: no physical address goes into
+the log or the report. A start that fails keeps the last stream's counts;
+they start again only once the endpoint is configured.
 
 Stopping (`video_stop`; the order after the owner's Legion report of 24
 December 2026, where a stop freed the ring while the controller could
@@ -100,7 +106,7 @@ still read it):
 2. Configure Endpoint drops it; it must succeed.
 3. Then SET_INTERFACE 0, which turns the camera's light off (Linux's
    `usb_set_interface` also drops the endpoints first). Unanswered or
-   refused, it is tried once more, then logged and counted (K711):
+   refused, it is tried once more, then logged and counted (K716):
    nothing on the controller depends on it any more.
 
 If 1 or 2 fails, the device is broken (below): its pages are kept for
@@ -270,7 +276,11 @@ QEMU has no USB video device, so the camera is tested on fakes:
   Context State Error with the endpoint still running is stopped again;
   the drop comes before SET_INTERFACE 0; an unanswered SET_INTERFACE 0
   is tried again, then reported; the next start reuses the pages; an
-  endpoint that never stops breaks the device and every page is kept).
+  endpoint that never stops breaks the device and every page is kept),
+  and from the review after them
+  `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt` (a TRB
+  Error naming the Link TRB or no TRB, a halt with no event, no physical
+  address kept, a failed start keeping the counts).
 - **KTESTs in `uvc_parse_test.c`**: descriptors (good and lying), probe
   round trips in all three UVC versions, and the payload assembler.
 - **Fuzzer `uvc`** (`make fuzz-drivers-uvc`; in `fuzz-check-drivers`):

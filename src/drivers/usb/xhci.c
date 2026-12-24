@@ -109,7 +109,10 @@
  * started again by the controller's thread (recover_video: Reset Endpoint
  * if halted, Set TR Dequeue Pointer past every transfer, all of them
  * queued afresh) - three times in ten seconds at most, then the stream is
- * given up. A STALL (the camera refused) gives it up at once. Every code
+ * given up. A TRB Error naming the Link TRB, or no TRB, counts too; and a
+ * stream silent for VIDEO_SILENT_MS whose endpoint reads Halted or Error
+ * is started again by the same thread (the state may be written back
+ * after the event). A STALL (the camera refused) gives it up at once. Every code
  * is counted for `camera report` (struct usbv_stats), with the first TRB
  * the controller refused, word for word.
  *
@@ -359,6 +362,7 @@ struct bulk_endpoint {
 #define VIDEO_RESTARTS_MAX 3            /* halts started again in...        */
 #define VIDEO_RESTART_WINDOW_MS 10000   /* ...this long, else it ends       */
 #define VIDEO_STOP_TRIES 4              /* Stop Endpoint while still running */
+#define VIDEO_SILENT_MS  200            /* no event this long: is it halted? */
 #define VIDEO_IRQ_EVERY  8              /* an interrupt every 8th transfer  */
 
 struct video_stream {
@@ -381,6 +385,7 @@ struct video_stream {
     uint32_t    head;                   /* the oldest in flight             */
     uint32_t    queued;                 /* transfers queued since start     */
     uint32_t    errors, good;           /* in the current second            */
+    uint64_t    last_event_ms;          /* its last event (or its start)    */
     uint64_t    error_window_ms;
     struct usbv_sink sink;
 };
@@ -761,6 +766,7 @@ static void video_queue_all(struct xhci *x, struct usb_device *d)
     for (uint32_t i = 0; i < USBV_TDS; i++)
         video_queue(s, i);
     s->active = true;
+    s->last_event_ms = timer_uptime_ms();
     doorbell(x, d->slot, s->dci);
 }
 
@@ -802,6 +808,36 @@ static void video_needs_restart(struct xhci *x, struct usb_device *d, uint32_t c
         semaphore_up(&x->wake);
 }
 
+/* A TRB Error (code 5): counted, and the first one's TRB kept for the
+ * report when the pointer lies anywhere in the ring's page - a transfer,
+ * or the Link TRB at its end. Its address is kept as its offset in the
+ * page only (the low 12 bits): which page is ours to know, and a physical
+ * address has no business in a log (review, 24 December 2026). */
+static void video_note_trb_error(struct xhci *x, struct usb_device *d, uint64_t param)
+{
+    struct video_stream *s = &d->stream;
+    struct usbv_stats *st = video_stats(d);
+    st->trb_errors++;
+    if (st->have_bad_trb)
+        return;
+    phys_addr_t at = (phys_addr_t)param;
+    if (at >= s->ring.phys && at < s->ring.phys + PAGE_SIZE && (at & 15) == 0) {
+        volatile const struct trb *t = &s->ring.trbs[(at - s->ring.phys) / 16];
+        uint64_t param_word = t->param;
+        /* The Link TRB points at a ring page, a transfer at a buffer
+         * page: either way only the offset is kept. */
+        st->bad_trb[0] = (uint32_t)param_word & 0xFFF;
+        st->bad_trb[1] = 0;
+        st->bad_trb[2] = t->status;
+        st->bad_trb[3] = t->control;
+        st->bad_slot = (uint32_t)((at - s->ring.phys) / 16);
+    } else {
+        st->bad_slot = UINT32_MAX;              /* outside the ring (or 0) */
+    }
+    st->bad_state = endpoint_state(x, d, s->dci);
+    st->have_bad_trb = true;
+}
+
 /* A completion event of a camera's stream. Controller's lock held. */
 static void video_event(struct xhci *x, struct usb_device *d, const struct trb *ev)
 {
@@ -824,6 +860,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
         s->sink.lost(s->sink.context);
         return;
     }
+    s->last_event_ms = timer_uptime_ms();
     /* Which transfer: the oldest in flight, or one after it. */
     uint32_t found = USBV_TDS;
     for (uint32_t k = 0; k < USBV_TDS; k++) {
@@ -833,8 +870,26 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
             break;
         }
     }
-    if (found == USBV_TDS)
-        return;                         /* not one of ours (a late, stale event) */
+    if (found == USBV_TDS) {
+        /* Not one of our transfers: a late, stale event - unless it says
+         * the endpoint stopped. A TRB Error may name the Link TRB (or no
+         * TRB at all), and an endpoint left Halted or in Error ignores
+         * every doorbell: ignored, the picture would just stop (review,
+         * 24 December 2026). recover_video moves the ring past all and
+         * queues every transfer afresh, so no transfer needs matching. */
+        if (code == CC_SUCCESS || code == CC_SHORT)
+            return;
+        uint32_t state = endpoint_state(x, d, s->dci);
+        if (code == CC_TRB_ERROR || state == EP_HALTED || state == EP_ERROR) {
+            st->last_error_code = code;
+            if (code == CC_TRB_ERROR)
+                video_note_trb_error(x, d, ev->param);
+            else
+                st->other_errors++;
+            video_needs_restart(x, d, code);
+        }
+        return;
+    }
     if (found > 0) {
         st->unreported += found;
         s->sink.lost(s->sink.context);
@@ -882,21 +937,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
     case CC_ISOCH_OVERRUN:     st->isoch_overrun++; break;
     case CC_BANDWIDTH_OVERRUN: st->bandwidth_overrun++; break;
     case CC_TRB_ERROR:
-        st->trb_errors++;
-        if (!st->have_bad_trb) {
-            /* The TRB as the controller read it: the owner's report says
-             * which field it refused (xHCI 6.4.1.3). */
-            phys_addr_t at = (phys_addr_t)ev->param;
-            if (at >= s->ring.phys && at < s->ring.phys + PAGE_SIZE && (at & 15) == 0) {
-                volatile const struct trb *t = &s->ring.trbs[(at - s->ring.phys) / 16];
-                st->bad_trb[0] = (uint32_t)t->param;
-                st->bad_trb[1] = (uint32_t)(t->param >> 32);
-                st->bad_trb[2] = t->status;
-                st->bad_trb[3] = t->control;
-            }
-            st->bad_state = endpoint_state(x, d, s->dci);
-            st->have_bad_trb = true;
-        }
+        video_note_trb_error(x, d, ev->param);
         break;
     default:                   st->other_errors++; break;
     }
@@ -1803,9 +1844,6 @@ static int video_start(struct xhci *x, struct usbv *v, const struct usbv_stream_
     memset(&s->sink, 0, sizeof s->sink);
     if (!stream_pages(x, s))
         return -ENOMEM;
-    uint64_t streams = v->stats.streams;
-    memset(&v->stats, 0, sizeof v->stats);
-    v->stats.streams = streams + 1;
     /* SET_INTERFACE: the alternate setting that has the endpoint. */
     uint32_t code = control(x, d, 0x01, 11, p->alt, p->interface, 0);
     if (code != CC_SUCCESS) {
@@ -1845,6 +1883,11 @@ static int video_start(struct xhci *x, struct usbv *v, const struct usbv_stream_
         return code == CC_BANDWIDTH ? -EBUSY : d->broken || x->failed ? -ENODEV : -EIO;
     }
     d->last_dci = (uint8_t)last;
+    /* The counters start again only now: a start that failed keeps the
+     * last stream's evidence for the report (review, 24 December 2026). */
+    uint64_t streams = v->stats.streams;
+    memset(&v->stats, 0, sizeof v->stats);
+    v->stats.streams = streams + 1;
     s->configured = true;
     s->sink = *sink;
     video_queue_all(x, d);
@@ -1891,7 +1934,22 @@ static void recover_video(struct xhci *x)
     for (size_t k = 0; k < MAX_DEVICES && !x->failed; k++) {
         struct usb_device *d = &x->devices[k];
         struct video_stream *s = &d->stream;
-        if (!d->used || d->broken || !s->configured || !s->needs_restart)
+        if (!d->used || d->broken || !s->configured)
+            continue;
+        /* The progress check (review, 24 December 2026): the controller
+         * may write a halted endpoint's state back after its event was
+         * read, and a halted endpoint ignores doorbells - its picture
+         * would just stop. A stream with no event for VIDEO_SILENT_MS
+         * whose endpoint now reads Halted or Error is started again. */
+        if (s->active && !s->needs_restart &&
+            timer_uptime_ms() - s->last_event_ms >= VIDEO_SILENT_MS) {
+            uint32_t state = endpoint_state(x, d, s->dci);
+            if (state == EP_HALTED || state == EP_ERROR) {
+                video_stats(d)->silent_halts++;
+                video_needs_restart(x, d, 0);
+            }
+        }
+        if (!s->needs_restart)
             continue;
         s->needs_restart = false;
         struct usbv_stats *st = video_stats(d);
@@ -1913,12 +1971,13 @@ static void recover_video(struct xhci *x)
         st->restarts++;
         klog_warn("USB camera %04x:%04x: its stream's endpoint stopped (code %u: %s; state %u); "
                   "started again (%u of %u in %u s)", d->vendor, d->product, s->restart_code,
-                  cc_words(s->restart_code), state, s->restarts, VIDEO_RESTARTS_MAX,
+                  s->restart_code == 0 ? "found halted with no event" : cc_words(s->restart_code),
+                  state, s->restarts, VIDEO_RESTARTS_MAX,
                   VIDEO_RESTART_WINDOW_MS / 1000);
         if (s->restart_code == CC_TRB_ERROR && st->have_bad_trb && st->trb_errors == 1)
-            klog_warn("USB camera %04x:%04x: the TRB it refused: %08x %08x %08x %08x",
-                      d->vendor, d->product, st->bad_trb[0], st->bad_trb[1], st->bad_trb[2],
-                      st->bad_trb[3]);
+            klog_warn("USB camera %04x:%04x: the TRB it refused (ring slot %u; address as "
+                      "its page offset): %03x %08x %08x", d->vendor, d->product, st->bad_slot,
+                      st->bad_trb[0], st->bad_trb[2], st->bad_trb[3]);
         video_queue_all(x, d);
     }
 }
@@ -3439,6 +3498,26 @@ int xhci_test_fake_iso(struct xhci *x, uint32_t skip, uint32_t code, const void 
     return err;
 }
 
+int xhci_test_fake_iso_link(struct xhci *x, uint32_t code, bool no_pointer)
+{
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    struct video_stream *s = &d->stream;
+    int err = 0;
+    if (!d->used || !s->active) {
+        err = -ENOENT;
+    } else {
+        struct trb ev = {
+            .param = no_pointer ? 0 : s->ring.phys + (RING_TRBS - 1) * sizeof(struct trb),
+            .status = code << 24,
+            .control = TRB_TYPE(TRB_EV_TRANSFER) | (uint32_t)s->dci << 16 | 1u << 24,
+        };
+        handle_event(x, &ev);
+    }
+    mutex_unlock(&x->lock);
+    return err;
+}
+
 void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out)
 {
     memset(out, 0, sizeof *out);
@@ -3467,6 +3546,11 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out)
             out->stop_retries = st->stop_retries;
             out->alt0_failures = st->alt0_failures;
             out->bad_trb_control = st->bad_trb[3];
+            out->bad_trb_low = st->bad_trb[0];
+            out->bad_trb_high = st->bad_trb[1];
+            out->bad_slot = st->bad_slot;
+            out->silent_halts = st->silent_halts;
+            out->streams = st->streams;
         }
         out->endpoint_state = s->dci != 0 ? endpoint_state(x, d, s->dci) : 0;
         out->broken = d->broken;

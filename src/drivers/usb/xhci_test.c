@@ -1365,3 +1365,92 @@ KTEST(a_usb_camera_stop_never_frees_what_the_controller_can_reach)
     KCHECK_EQ(after.buffers, before.buffers);
     camera_test_switch_persist(true);
 }
+
+/* A fresh review of wip/camera-fix (24 December 2026): a TRB Error naming
+ * the Link TRB (or no TRB) was taken for a stale event and ignored, so a
+ * stream whose endpoint sat in its Error state just stopped; an endpoint
+ * whose Halted state was written back after its event was never noticed;
+ * the refused TRB's physical address went into the log; and a start that
+ * failed wiped the last stream's counts. */
+KTEST(a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    uint64_t streams = v.streams;
+
+    /* A TRB Error naming the Link TRB at the ring's end. */
+    xhci_test_fake_set_endpoint(x, v.dci, 4);
+    KCHECK_EQ(xhci_test_fake_iso_link(x, 5, false), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.needs_restart && !v.active);
+    KCHECK_EQ(v.trb_errors, 1u);
+    KCHECK_EQ(v.bad_slot, 255u);
+    KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, 6u);    /* a Link TRB */
+    KCHECK_EQ(v.bad_trb_high, 0u);                      /* no physical address */
+    KCHECK(v.bad_trb_low <= 0xFFF);
+    KCHECK(report_has("ring slot 255 (the Link TRB)"));
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active && !v.needs_restart);
+    KCHECK_EQ(v.restarts, 1u);
+
+    /* A TRB Error naming no TRB at all. */
+    xhci_test_fake_set_endpoint(x, v.dci, 4);
+    KCHECK_EQ(xhci_test_fake_iso_link(x, 5, true), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.needs_restart);
+    KCHECK_EQ(v.trb_errors, 2u);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.restarts, 2u);
+
+    /* Halted with no event saying so: noticed once the stream has been
+     * silent for 200 ms, then started again. */
+    xhci_test_fake_set_endpoint(x, v.dci, 1);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), 0);
+    xhci_test_fake_set_endpoint(x, v.dci, 2);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);                               /* not silent long enough */
+    KCHECK_EQ(v.restarts, 2u);
+    thread_sleep_ms(250);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active && !v.broken);
+    KCHECK_EQ(v.silent_halts, 1u);
+    KCHECK_EQ(v.restarts, 3u);
+    kobject_put(s);
+
+    /* A start that fails (no bus time) keeps the last stream's counts. */
+    f.code[T_CONFIGURE_EP_CMD] = 8;
+    KCHECK(camera_open(&who, &want, &s) != 0);
+    f.code[T_CONFIGURE_EP_CMD] = 0;
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured);
+    KCHECK_EQ(v.restarts, 3u);
+    KCHECK_EQ(v.trb_errors, 2u);
+    KCHECK_EQ(v.streams, streams);
+    KCHECK(report_has("endpoint started again 3 times (1 found halted with no event)"));
+
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}

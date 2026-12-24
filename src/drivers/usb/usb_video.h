@@ -89,7 +89,11 @@ struct usbv_stats {
     uint32_t last_error_code;           /* the last code that was no success */
     uint32_t restarts;                  /* the endpoint halted, started again */
     bool     have_bad_trb;              /* the first TRB the controller refused: */
-    uint32_t bad_trb[4];                /* its four dwords as queued       */
+    uint32_t bad_trb[4];                /* its four dwords; the address in
+                                           dwords 0-1 as its page offset only */
+    uint32_t bad_slot;                  /* its slot in the ring (255: the Link
+                                           TRB), UINT32_MAX: not in the ring */
+    uint32_t silent_halts;              /* found halted with no event      */
     uint32_t bad_state;                 /* the endpoint's state just then  */
     uint32_t stop_retries;              /* Stop said "context state" while it ran */
     uint32_t alt0_failures;             /* SET_INTERFACE 0 not done        */

@@ -626,15 +626,20 @@ static void put_stream_stats(struct text *t, struct uvc_camera *c)
         (unsigned long)st.ring_overruns);
     put(t, "    errors: %lu transaction, %lu babble, %lu data buffer, %lu isoch overrun, "
         "%lu bandwidth overrun, %lu TRB Error, %lu other (last code %u); "
-        "endpoint started again %u time%s\n", (unsigned long)st.transaction,
+        "endpoint started again %u time%s (%u found halted with no event)\n",
+        (unsigned long)st.transaction,
         (unsigned long)st.babble, (unsigned long)st.data_buffer,
         (unsigned long)st.isoch_overrun, (unsigned long)st.bandwidth_overrun,
         (unsigned long)st.trb_errors, (unsigned long)st.other_errors, st.last_error_code,
-        st.restarts, st.restarts == 1 ? "" : "s");
-    if (st.have_bad_trb)
-        put(t, "    the first TRB the controller refused: %08x %08x %08x %08x, endpoint "
-            "state %u\n", st.bad_trb[0], st.bad_trb[1], st.bad_trb[2], st.bad_trb[3],
+        st.restarts, st.restarts == 1 ? "" : "s", st.silent_halts);
+    if (st.have_bad_trb && st.bad_slot == UINT32_MAX)
+        put(t, "    the first TRB Error named no TRB of the ring; endpoint state %u\n",
             st.bad_state);
+    else if (st.have_bad_trb)
+        put(t, "    the first TRB the controller refused: ring slot %u%s, address offset "
+            "%03x, %08x %08x, endpoint state %u\n", st.bad_slot,
+            st.bad_slot == 255 ? " (the Link TRB)" : "", st.bad_trb[0], st.bad_trb[2],
+            st.bad_trb[3], st.bad_state);
     if (st.stop_retries != 0 || st.alt0_failures != 0)
         put(t, "    turning off: Stop Endpoint said \"context state\" while running %u "
             "time%s; alternate setting 0 refused %u time%s (last code %u)\n",

@@ -1565,7 +1565,7 @@ error flood ends the stream only when bad intervals outnumber good ones
 (more than 1000 in a second). Code 256 is ours: no answer within 1 s
 (CC_TIMEOUT); SET_INTERFACE 0 is now tried twice, then reported, and
 can't harm the controller any more since the endpoint is dropped first.
-(3) why the controller refused a TRB is not known yet (K710): the
+(3) why the controller refused a TRB is not known yet (K715): the
 endpoint context and the Isoch TRB match the xHCI rules and Linux's
 xhci-mem.c/xhci-ring.c for a high-bandwidth high speed endpoint (Max
 Packet 1020, Max Burst 2, Mult 0, Max ESIT Payload 3060, Interval 0;
@@ -1589,7 +1589,33 @@ window is shorter); its limit is 30 s now, then 50/50 behind the IOMMU
 and 50/50 plain, no IOMMU fault logged. Not run: the full make test, the
 uvc fuzzer (uvc_parse.c untouched), the Legion.
 Not touched here: the USB stick's recovery after a controller reset
-(wip/usb-recover). Open: K710, K711.
+(wip/usb-recover). Open: K715, K716.
+A fresh independent review of wip/camera-fix (24 December 2026) found
+nothing freed early, and five points, each checked against the code and
+xHCI: (1) true: a TRB Error naming the Link TRB (slot 255) or no TRB was
+taken for a stale event and ignored - not counted, no TRB kept, no
+restart, so the picture would just stop with the endpoint in Error. Now
+an unmatched event that is a TRB Error, or finds the endpoint Halted or
+in Error, restarts the stream, and the TRB is kept from anywhere in the
+ring page (the report says "ring slot 255 (the Link TRB)"). Our Link TRB
+follows xHCI 4.11.5.1/6.4.4.1 (no Chain bit is needed: no TD spans it;
+Linux chains isochronous Link TRBs only for AMD 0.96 hosts), so it stays
+one suspect for K715, no more. (2) true: the endpoint's state may be
+written back after its event; a halted endpoint ignores doorbells. Now
+the controller's thread checks a stream silent for 200 ms and restarts
+it if it reads Halted or Error (counted: "found halted with no event").
+(3) true: the refused TRB's buffer or ring address (physical) went into
+the log; only its page offset is kept now. (4) true: a failed start
+cleared the last stream's counts; they are cleared only once Configure
+Endpoint succeeded. (5) true but harmless: usbv_stream_stats waits for
+the controller's lock, which a disk command may hold for long - but the
+same report reads the privacy shutter with a control transfer under
+that lock anyway, and it is a root-only diagnostic; left as it is. Test:
+KTEST `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt`
+(on the code before it can't pass: the unmatched TRB Error returned
+early, nothing noticed the silent halt, the failed start wiped the
+counts - by reading, the old code was not run with it). `make test-one
+KTEST=xhci,camera,uvc REPEAT=2`: plain 52/52, behind the IOMMU 52/52.
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3760,14 +3786,14 @@ confirming.
 | K691 | A camera behind a USB hub is not attached: the xHCI driver reads devices on the root ports only, no external hubs for any device yet (`camera report`'s verdict says "a camera behind a USB hub is not read yet"). Laptop webcams normally sit on a root port; an external camera on a hub needs hub support first, then the hub's transaction translator in the slot context for full speed isochronous transfers | camera | open |
 | K692 | One page (4096 bytes) per isochronous interval at most: a transfer descriptor is one TRB of one page. High speed tops out at 3x1024 = 3072 bytes a microframe, so every USB 2 camera fits; a SuperSpeed camera with more than 4 KiB an interval (bursts) is refused with -ENOSYS (the report says so). Multi-TRB TDs (a TD spanning pages with Normal TRBs chained) lift it. Also SuperSpeed: a broken camera on a USB 3 port keeps its port enabled (PED can't disable a USB 3 port; Linux leaves them too), so its light may stay on until it is unplugged; a USB 2 camera's port is turned off | camera | open |
 | K693 | Cameras that stream on a bulk endpoint (allowed by UVC; a minority of webcams) are reported, not streamed: open says -ENOSYS. A bulk stream needs a ring of bulk IN transfers of dwMaxPayloadTransferSize and the same payload assembler | camera | open |
-| K694 | The camera needs the Legion: `sudo camera report` first (send it back: the webcam's descriptors, formats and bus speed), then the Camera app's picture, the light going off at Turn camera off, the indicator's Stop, Settings' switch, the question window, and what the right-side camera switch (the e-shutter, which removes the camera from the bus) and a privacy shutter report do. Everything so far runs on a made-up camera on a pretend xHCI controller (QEMU has no USB video device) First run on the Legion (24 December 2026): the stream failed and its stop crashed the USB controller (fixed on wip/camera-fix, K710, K711); the next ISO is the next try | camera | open |
+| K694 | The camera needs the Legion: `sudo camera report` first (send it back: the webcam's descriptors, formats and bus speed), then the Camera app's picture, the light going off at Turn camera off, the indicator's Stop, Settings' switch, the question window, and what the right-side camera switch (the e-shutter, which removes the camera from the bus) and a privacy shutter report do. Everything so far runs on a made-up camera on a pretend xHCI controller (QEMU has no USB video device) First run on the Legion (24 December 2026): the stream failed and its stop crashed the USB controller (fixed on wip/camera-fix, K715, K716); the next ISO is the next try | camera | open |
 | K695 | One camera and one stream at a time: the first usable camera registered is the one opened; a second camera (a laptop's IR face camera on its own video function, an external webcam) is listed in the report but can't be chosen. CAMERA_OPEN could take a device index when a program needs it | camera | open |
 | K696 | No camera controls (brightness, contrast, exposure, white balance, focus: the processing unit and camera terminal controls), no still-image capture method, and the UVC status interrupt endpoint is not read (button presses, control changes, a privacy shutter changing): the shutter is read with GET_CUR when asked, cached 1 s, one read at a time. The payload headers' PTS and SCR are checked and skipped, not used: a picture's time is when its last payload arrived (camera_frame.time_ns); a program syncing pictures to sound would want the camera's clock | camera | open |
 | K697 | Motion JPEG pictures are decoded in the Camera app in full size each frame (user/gfx/jpeg.c, into the picture's own surface); at 1280x720 30 fps on the Legion that is real processor time. Measure it there (System Monitor), and decode at half size (scale_shift) when the window is smaller, or keep YUY2 where the bus allows (the default) | camera | open |
 | K698 | CAMERA_LIST and CAMERA_INFO (and the microphone's AUDIO_CAPTURE_LIST and AUDIO_MIC_INFO) tell any program that is not an agent which program of which account uses the camera or microphone now: its pid, uid and program name. Same as the microphone (by design, for the indicator and `camera`/`audio` on a shared machine); a fresh review (24 December 2026) asked whether another account's users should be hidden from a person's programs (shown as "another account"). The owner decides | camera | open |
 | K699 | Without a desktop (a text console session) nobody can answer CAMERA_ASK, as for the microphone (K663): the question runs out after 120 s and the program is refused; root's programs still get the camera. A console question (or `camera allow SUBJECT` for root) if wanted | camera | open |
-| K710 | The Legion's camera stream met a TRB Error (code 5) on 24 December 2026: the controller refused one of our Isoch TRBs, why is not known (the TRB and the endpoint context match xHCI 4.11.2.3, 6.2.3, 6.4.1.3 and Linux's xhci for high speed, 1020x3 bytes, interval 1). The stream now survives it (started again, 3 times in 10 s) and `camera report` shows the refused TRB word for word, the endpoint's state and every completion code's count. Owner: open the Camera app, then send `sudo camera report`'s "last stream" lines; the fix follows from them | camera, xHCI | open |
-| K711 | A camera that doesn't answer SET_INTERFACE 0 at the turn off (twice) may keep its light on: its endpoint is dropped first, so the controller is safe, and the report counts it ("alternate setting 0 refused"), but nothing turns the sensor off. If the Legion shows it, turn its USB 2 port off as for a broken camera (it comes back after a port reset) | camera | open |
+| K715 | The Legion's camera stream met a TRB Error (code 5) on 24 December 2026: the controller refused one of our Isoch TRBs, why is not known (the TRB and the endpoint context match xHCI 4.11.2.3, 6.2.3, 6.4.1.3 and Linux's xhci for high speed, 1020x3 bytes, interval 1). The stream now survives it (started again, 3 times in 10 s) and `camera report` shows the refused TRB word for word, the endpoint's state and every completion code's count. Owner: open the Camera app, then send `sudo camera report`'s "last stream" lines; the fix follows from them | camera, xHCI | open |
+| K716 | A camera that doesn't answer SET_INTERFACE 0 at the turn off (twice) may keep its light on: its endpoint is dropped first, so the controller is safe, and the report counts it ("alternate setting 0 refused"), but nothing turns the sensor off. If the Legion shows it, turn its USB 2 port off as for a broken camera (it comes back after a port reset) | camera | open |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too) | shell, Settings | open |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too | Music | open |
