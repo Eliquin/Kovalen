@@ -82,6 +82,10 @@ enum net_access {
  * refuses the network. */
 void netaccess_spawn(struct process *child, const struct process *parent,
                      const struct vfs_file *image);
+/* Part of netaccess_spawn (and its test): child->net_app_own from
+ * apps_network_of's answer (`err`, `app`) for the child's own image, once
+ * child->net_app is set. */
+void netaccess_mark_own(struct process *child, int err, const char *app);
 
 /* May the calling thread's process use the network? `what` names the use
  * for the log ("a socket", "a ping"). 0 or -EACCES (logged). Kernel

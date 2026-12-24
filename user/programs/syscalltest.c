@@ -1242,7 +1242,7 @@ static void test_audio_streams(void)
     EXPECT(audio_program_volume(-5, 50, false), -EINVAL);
     long r = audio_program_volume(999999999, 50, false);
     EXPECT(r == -ESRCH || r == -EPERM, 1);          /* (-EPERM: someone else logged in) */
-    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_COUNT, 0, 0), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_END, 0, 0), -EINVAL);
 }
 
 /* SYS_LOCK (op, handle, struct file_lock *, timeout_ms): every bad argument. */

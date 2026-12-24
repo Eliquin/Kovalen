@@ -1348,6 +1348,8 @@ const char *usb_kind_text(uint32_t kinds, uint8_t device_class)
         return "Storage";
     if (kinds & HWINFO_USB_HID_OTHER)
         return "Input device";
+    if (kinds & HWINFO_USB_CAMERA)
+        return "Camera";
     switch (device_class) {
     case 0x01: return "Audio";
     case 0x02: return "Communications";

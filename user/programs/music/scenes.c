@@ -54,9 +54,9 @@ static const struct scene_song {
 
 /* The cache text of the made-up library: library.c's format 2 (a line per
  * folder and per song, tab-separated; none of these names has a tab). */
-static char *scene_cache(size_t *length)
+static char *scene_cache(size_t *length, unsigned extra)
 {
-    size_t cap = 8192, n = 0;
+    size_t cap = 8192 + (size_t)extra * 320, n = 0;
     char *text = malloc(cap);
     if (text == NULL)
         return NULL;
@@ -80,12 +80,31 @@ static char *scene_cache(size_t *length)
         }
         n += (size_t)w;
     }
+    /* A big library for the scrolling checks (scene_open_big): `extra`
+     * made-up songs, two to an album, each album its own folder, thirty
+     * artists - enough albums, artists and folders that every tiles view
+     * scrolls several screens. */
+    for (unsigned i = 0; i < extra; i++) {
+        unsigned artist = i % 30, album = i / 2;
+        w = snprintf(text + n, cap - n,
+                     "song\t/disk0/Music/Made Up %02u/Record %03u/%02u.wav\t%u\t%lld\t%u\t"
+                     "48000\t2\t16\t0\t%u\t0\t%u\t0\t%u\t0\t0\tTune %03u\tMade Up %02u\t"
+                     "Record %03u\t\t\n",
+                     artist, album, i % 2 + 1, 5000000u + i * 1000u,
+                     (long long)1797000000 + (long long)i * 60, (unsigned)FMT_WAV,
+                     120000u + i * 1000u, i % 2 + 1, 2000u + album % 25, i, artist, album);
+        if (w < 0 || (size_t)w >= cap - n) {
+            free(text);
+            return NULL;
+        }
+        n += (size_t)w;
+    }
     *length = n;
     return text;
 }
 
 /* A made-up app: the library, the queue and the settings a scene has. */
-static int scene_library(void)
+static int scene_library(unsigned extra)
 {
     app_reset();
     app.scene = true;
@@ -97,7 +116,7 @@ static int scene_library(void)
     queue_init(&app.queue, 12345);
     library_init(&app.lib);
     size_t length = 0;
-    char *text = scene_cache(&length);
+    char *text = scene_cache(&length, extra);
     if (text == NULL)
         return -ENOMEM;
     int err = file_save_atomic(SCENE_CACHE, text, length);
@@ -105,7 +124,7 @@ static int scene_library(void)
     if (err == 0)
         err = library_load(&app.lib, SCENE_CACHE);
     file_delete(SCENE_CACHE);
-    if (err == 0 && app.lib.count != SCENE_SONGS)
+    if (err == 0 && app.lib.count != SCENE_SONGS + extra)
         err = -EIO;
     return err;
 }
@@ -144,8 +163,13 @@ static void scene_queue(void)
 
 int scene_open(kui_app **out)
 {
+    return scene_open_big(out, 0);
+}
+
+int scene_open_big(kui_app **out, unsigned extra)
+{
     *out = NULL;
-    int err = scene_library();
+    int err = scene_library(extra);
     if (err < 0) {
         app_free();
         return err;

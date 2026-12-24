@@ -278,12 +278,42 @@ static bool setup(struct ktest_context *ctx)
     return true;
 }
 
+/*
+ * What the tests put in /tmp (it is RAM, for every later test: the runner
+ * fails a test that leaves file data there, src/test/ktest.c; K654):
+ * kondensar's output and input files and the folders the ramfs cases
+ * extract into. Deleted after every test, passed or failed.
+ */
+static void leave_tmp_clean(struct ktest_context *ctx)
+{
+    static const char *const ours[] = {
+        "/tmp/kondensar-test.out", "/tmp/kondensar-test.in", "/tmp/kzlink", "/tmp/kzowner",
+    };
+    for (size_t i = 0; i < sizeof ours / sizeof ours[0]; i++) {
+        int err = tree_delete(ours[i], NULL);
+        if (err < 0 && err != -ENOENT)
+            ktest_fail(ctx, __FILE__, __LINE__, "%s stays in /tmp (%d)", ours[i], err);
+    }
+}
+
+/* A Kondensar test: nothing to do without the archives (setup), and
+ * /tmp left clean after its body - a failed check returns from the body,
+ * not from the test. */
+#define KZ_TEST(name)                                                        \
+    static void name##_body(struct ktest_context *ktest_ctx);                \
+    KTEST(name)                                                              \
+    {                                                                        \
+        if (!setup(ktest_ctx))                                               \
+            return;                                                          \
+        name##_body(ktest_ctx);                                              \
+        leave_tmp_clean(ktest_ctx);                                          \
+    }                                                                        \
+    static void name##_body(__attribute__((unused)) struct ktest_context *ktest_ctx)
+
 /* ------------------------------------------------------------- the tests -- */
 
-KTEST(kondensar_reads_and_extracts_the_hosts_archives)
+KZ_TEST(kondensar_reads_and_extracts_the_hosts_archives)
 {
-    if (!setup(ktest_ctx))
-        return;
     KCHECK_RUN(KZ(CRED_ROOT), EXIT_OK);                   /* help */
     KCHECK(said("kondensar list"));
     KCHECK_RUN(KZ(CRED_ROOT, "frobnicate"), EXIT_USAGE);
@@ -357,10 +387,8 @@ KTEST(kondensar_reads_and_extracts_the_hosts_archives)
     KCHECK_EQ(count_tree(target, NULL), 0);
 }
 
-KTEST(kondensar_creates_what_it_and_the_host_can_read_back)
+KZ_TEST(kondensar_creates_what_it_and_the_host_can_read_back)
 {
-    if (!setup(ktest_ctx))
-        return;
     vfs_mkdir(OUT_DIR);
     static const char *const made[] = { "made.zip", "made.tar", "made.tar.gz" };
     const char *source = at(kz, "src/.");
@@ -398,10 +426,8 @@ KTEST(kondensar_creates_what_it_and_the_host_can_read_back)
     KCHECK_EQ(vfs_sync_all(), 0);
 }
 
-KTEST(kondensar_refuses_every_unsafe_archive)
+KZ_TEST(kondensar_refuses_every_unsafe_archive)
 {
-    if (!setup(ktest_ctx))
-        return;
     /* Zip slip, absolute names, drive letters, backslashes: nothing is
      * written, inside the target or out of it. */
     static const char *const unsafe[] = {
@@ -475,10 +501,8 @@ KTEST(kondensar_refuses_every_unsafe_archive)
     }
 }
 
-KTEST(kondensar_cancel_leaves_nothing_partial)
+KZ_TEST(kondensar_cancel_leaves_nothing_partial)
 {
-    if (!setup(ktest_ctx))
-        return;
     /* Cancelled 300 KiB in (as Esc would; the option makes it repeatable). */
     const char *target = fresh("cancel");
     KCHECK_RUN(KZ(CRED_ROOT, "extract", at(kz, "stored.zip"), "-C", target,
@@ -512,10 +536,8 @@ KTEST(kondensar_cancel_leaves_nothing_partial)
     KCHECK_EQ(code, KZ_ERR_CANCELLED);
 }
 
-KTEST(kondensar_files_belong_to_whoever_extracts)
+KZ_TEST(kondensar_files_belong_to_whoever_extracts)
 {
-    if (!setup(ktest_ctx))
-        return;
     /* As an ordinary account, on a file system with owners (ramfs). */
     vfs_mkdir("/tmp/kzowner");
     vfs_chmod("/tmp/kzowner", 0777);

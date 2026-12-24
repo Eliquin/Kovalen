@@ -1,4 +1,5 @@
-/* xhci.h - USB 3 host controllers (xHCI): keyboards and mice. See xhci.c. */
+/* xhci.h - USB 3 host controllers (xHCI): keyboards, mice, disks and
+ * cameras. See xhci.c. */
 #ifndef DRIVERS_USB_XHCI_H
 #define DRIVERS_USB_XHCI_H
 
@@ -86,6 +87,45 @@ struct mutex *xhci_test_fake_lock(struct xhci *x);
 struct hwinfo_usb;
 void xhci_test_fake_describe(struct xhci *x, struct hwinfo_usb *out);
 void xhci_test_fake_stop(struct xhci *x);
+
+/*
+ * Pretend hardware for cameras (uvc_test.c): a USB Video Class device on
+ * port 1 with configuration descriptor `config`, at `speed` (3 high),
+ * handed to uvc.c as attach() would; its control transfers answered by
+ * `answer` (returns an xHCI completion code: 1 success, 6 STALL). Then
+ * xhci_test_fake_iso completes the stream's transfer `skip` after the
+ * oldest in flight (UINT32_MAX: an event naming none) with `code` and
+ * `bytes` of `data`, as the controller would; -ENOENT when no stream
+ * runs. xhci_test_fake_unplug unplugs it.
+ */
+struct xhci_fake_video {
+    bool     camera, configured, active, broken;
+    uint32_t pending, td_bytes, dci;
+    uint64_t completed, missed, overruns;
+    uint32_t ep[5];                     /* its endpoint context, as configured */
+    uint32_t trb_control;               /* the ring's first TRB               */
+    uint32_t ports_off;                 /* broken cameras' ports turned off    */
+    uint32_t portsc;                    /* port 1's PORTSC as last written     */
+};
+int  xhci_test_fake_camera(struct xhci *x, const uint8_t *config, size_t length, uint8_t speed,
+                           uint32_t (*answer)(void *context, uint8_t type, uint8_t request,
+                                              uint16_t value, uint16_t index, uint8_t *data,
+                                              uint16_t length),
+                           void *context);
+int  xhci_test_fake_iso(struct xhci *x, uint32_t skip, uint32_t code, const void *data,
+                        uint32_t bytes);
+void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out);
+void xhci_test_fake_unplug(struct xhci *x);
+/* The camera's device breaks (its control endpoint can't be recovered)
+ * and the controller's thread retires it, as recover_endpoint's failure
+ * would lead to. */
+void xhci_test_fake_break_camera(struct xhci *x);
+
+/* Where in a DMA run of `room` bytes at physical `phys` a buffer of
+ * `want` bytes (at most 64 KiB) starts so that it crosses no 64 KiB
+ * boundary (one Data TRB, xHCI 6.4.1): its offset, or SIZE_MAX if none
+ * fits. Pure; read_config's rule, and its test. */
+size_t xhci_dma_window(uint64_t phys, size_t room, size_t want);
 
 /* For the benchmarks (storage_bench.c): SCSI commands sent to USB disks
  * so far, on every controller; and one No Op command's round trip on the

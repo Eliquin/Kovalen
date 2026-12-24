@@ -297,6 +297,10 @@ KTEST(desktop_file_chooser_leaves_no_temporary_file_when_the_program_goes)
         KCHECK(gone_round(true, delays[i]));
     stop_desktop(desktop);
     vfs_unlink(GONE_STEP);
+    /* wmtest's folder too: /tmp is RAM, and the runner fails a test that
+     * leaves names there (K654). */
+    (void)gone_leftovers();
+    vfs_rmdir(GONE_DIR);
 }
 
 /* ------------------------------------------- Notepad on the chooser -- */

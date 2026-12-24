@@ -277,9 +277,14 @@ KTEST(fpu_avx_programs_give_back_all_kernel_memory)
     for (int round = 0; round < 2; round++)
         KCHECK_EQ(run_as_user(argv, 6), 0);
     tcp_end_time_wait_for_tests();
-    KCHECK(mem_settle_like(&before, 10000, &after));
+    /* Apart from the block cache (leakcheck.h, 9.): avxtest's damaged-
+     * image cases log a line each, and the log keeper writes it to the
+     * system disk - a cache block or three more, for good, once the
+     * cache is not full (K654: it gives clean blocks back under memory
+     * pressure now, so it often isn't). */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK_EQ(after.threads, before.threads);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(after.empty_kernel_tables, 0);
 }

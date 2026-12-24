@@ -2216,7 +2216,7 @@ static int choose_mode(void)
     }
     if (dir >= 0)
         handle_close(dir);
-    file_delete(CHOOSE_DIR);
+    CHECK(dir_delete(CHOOSE_DIR) == 0);     /* (a folder: file_delete left it, K654) */
     wm_window_close(w);
     return failures == 0 ? 0 : 1;
 }

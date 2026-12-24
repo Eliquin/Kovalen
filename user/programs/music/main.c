@@ -17,13 +17,19 @@
  *                way). Double-click (or Enter) plays the list from there.
  *   Albums, Artists, Folders
  *                tiles with the cover (a picture in the file's tags) or
- *                the initials; click one for its songs
+ *                the initials; a click selects one, a double click (or
+ *                Enter) opens its songs (owner, 24 December 2026; also
+ *                Playlists). The wheel, the scroll bar (drag it, click its
+ *                track) and PgUp/PgDn/Home/End scroll every view
  *   Queue        what plays next: drag a song to move it, Delete removes
  *                it, Alt+Up/Down moves it
  *   Now playing  at the bottom: cover, title and artist (click: the
  *                queue), shuffle, previous, play/pause, next, repeat (off,
  *                all, one), the seek bar, the time, a small visualiser
- *                (click it to turn it off), mute and the volume
+ *                (click it to turn it off), mute and the volume: Music's
+ *                own (AUDIO_PROGRAM_VOLUME, the row the panel's sound
+ *                flyout and Settings > Sound show for Music), never the
+ *                master: the other sound plays on
  *   Right-click a song: Play, Play next, Add to queue, Open file location
  *   (Files opens on its folder), Properties. Songs Music can't play (AAC,
  *   Ogg, damaged files...) are grey, and say why.
@@ -57,7 +63,8 @@
  * the window share one thread (music.h). A tick timer feeds the engine
  * (TICK_PLAYING_MS while playing, with the visualiser), scans a slice of
  * the library while a scan runs, and stops when there is nothing to do;
- * a slower one looks after the volume changed elsewhere, programs Music
+ * a slower one looks after Music's volume changed elsewhere (the panel's
+ * flyout, Settings > Sound, `volume app music N`), programs Music
  * started, and a shutdown asked by SIGTERM.
  */
 #include "music.h"
@@ -362,6 +369,7 @@ void arm_timers(void)
 static void tick(void)
 {
     engine_pump();
+    music_volume_pump();
     if (app.lib.scanning) {
         /* more of the scan when nothing plays: the sound comes first */
         scan_step(app.player.state == PLAYER_PLAYING ? SCAN_SLICE_PLAYING_MS : SCAN_SLICE_MS);
@@ -402,20 +410,40 @@ static void select_item(long i)
         (void)kui_act_value(kui_app_ui(app.kui), ui_list_id(), i, KUI_SOURCE_PROGRAM, 0);
 }
 
-/* The list's rows in sight (PgUp and PgDn), from its laid-out height. */
+/* Tiles across the list, as kui lays them out (its inside: the list less
+ * its padding, ui.c's 16 at the left and the scroll bar's room at the
+ * right; one tile and its gap per step). 1 for the song rows. Shift+Up
+ * and Shift+Down move by this many, as kui's own Down does in a tiles
+ * list. (Before 24 December 2026 the padding was counted in, so PgDn
+ * could land in another column, and Shift+Up/Down moved by one tile.) */
+static long tiles_across(void)
+{
+    struct gfx_rect r;
+    if (!showing_tiles() || app.kui == NULL || !kui_rect_of(kui_app_ui(app.kui), ui_list_id(), &r))
+        return 1;
+    uint32_t scale = kui_scale(kui_app_ui(app.kui));
+    int32_t inside = r.w - kui_scaled(16 + LIST_BAR_ROOM, scale);
+    int32_t step = kui_scaled(TILE_W + TILE_GAP, scale);
+    long per = step > 0 ? (inside + kui_scaled(TILE_GAP, scale)) / step : 1;
+    return per > 1 ? per : 1;
+}
+
+/* The items a page moves (PgUp and PgDn), from the list's laid-out size:
+ * a screenful of rows less one, or of whole tile rows (the chosen tile
+ * keeps its column). */
 static long page_rows(void)
 {
     struct gfx_rect r;
     if (app.kui == NULL || !kui_rect_of(kui_app_ui(app.kui), ui_list_id(), &r))
         return 10;
     uint32_t scale = kui_scale(kui_app_ui(app.kui));
-    int32_t step = kui_scaled(showing_tiles() ? TILE_H + TILE_GAP : ROW_H, scale);
-    long rows = step > 0 ? r.h / step : 1;
     if (showing_tiles()) {
-        int32_t across = kui_scaled(TILE_W + TILE_GAP, scale);
-        long per = across > 0 ? (r.w + kui_scaled(TILE_GAP, scale)) / across : 1;
-        return (per > 0 ? per : 1) * (rows > 0 ? rows : 1);
+        int32_t step = kui_scaled(TILE_H + TILE_GAP, scale);
+        long rows = step > 0 ? (r.h - kui_scaled(8, scale)) / step : 1;
+        return tiles_across() * (rows > 1 ? rows : 1);
     }
+    int32_t step = kui_scaled(ROW_H, scale);
+    long rows = step > 0 ? r.h / step : 1;
     return rows > 1 ? rows - 1 : 1;
 }
 
@@ -499,20 +527,26 @@ static void on_key(uint32_t key, uint32_t mods)
         cmd_play_pause();
         return;
     case KUI_KEY_LEFT:
-        cmd_seek_by(-5000);
+        if (shift && showing_tiles())
+            select_item(app.selected - 1);  /* tiles: the one before */
+        else
+            cmd_seek_by(-5000);
         return;
     case KUI_KEY_RIGHT:
-        cmd_seek_by(5000);
+        if (shift && showing_tiles())
+            select_item(app.selected < 0 ? 0 : app.selected + 1);
+        else
+            cmd_seek_by(5000);
         return;
     case KUI_KEY_UP:
         if (shift)
-            select_item(app.selected - 1);
+            select_item(app.selected - tiles_across());
         else
             cmd_set_volume((int)app.volume + 5);
         return;
     case KUI_KEY_DOWN:
         if (shift)
-            select_item(app.selected + 1);
+            select_item(app.selected < 0 ? 0 : app.selected + tiles_across());
         else
             cmd_set_volume((int)app.volume - 5);
         return;
@@ -579,7 +613,6 @@ static int32_t points(int64_t pixels)
 static void on_pick(const struct kui_msg *m)
 {
     long n = item_count();
-    bool by_item = m->element != ui_list_id();      /* a click, not the keys */
     if (m->what == KUI_WHAT_MENU) {
         if (m->value < 0 || m->value >= n)
             return;
@@ -593,15 +626,19 @@ static void on_pick(const struct kui_msg *m)
     if (m->value < 0 || m->value >= n)
         return;
     app.selected = (long)m->value;
+    /* A click only chooses - a song, an album, an artist, a folder, a
+     * playlist - and a double-click or Enter opens it (the owner, 24
+     * December 2026: a single click used to open a tile, unlike Files,
+     * Photos and the song rows). An agent opens one by name with
+     * kui_act_choose(list, KUI_WHAT_ACTIVATE, index). */
     if (m->what == KUI_WHAT_ACTIVATE) {
-        if (showing_tiles())
+        if (showing_tiles()) {
             cmd_open_group(app.selected);
-        else
+            if (m->source == KUI_SOURCE_PERSON)
+                focus_list_soon();          /* the opened list takes the keys */
+        } else {
             cmd_play_row(app.selected);
-    } else if (m->what == KUI_WHAT_PRESS && showing_tiles() && by_item &&
-               m->source != KUI_SOURCE_PROGRAM) {
-        cmd_open_group(app.selected);       /* one click opens a tile, as before */
-        focus_list_soon();
+        }
     }
 }
 
@@ -656,36 +693,6 @@ static void on_grip(const struct kui_msg *m, long row)
     }
 }
 
-/* A tile: one click (or an agent's press) opens it, as before; the
- * right button its menu. */
-static void on_tile(const struct kui_msg *m, long tile)
-{
-    if (!showing_tiles() || tile < 0 || (size_t)tile >= app.tile_count)
-        return;
-    switch (m->what) {
-    case KUI_WHAT_DOWN:
-        app.selected = tile;
-        (void)kui_act(kui_app_ui(app.kui), ui_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
-        break;
-    case KUI_WHAT_PRESS:
-        cmd_open_group(tile);
-        focus_list_soon();
-        break;
-    case KUI_WHAT_UP:
-        if (m->value == 1) {
-            cmd_open_group(tile);
-            focus_list_soon();
-        }
-        break;
-    case KUI_WHAT_MENU:
-        app.selected = tile;
-        menu_open_for_tile(tile, m->x, m->y);
-        break;
-    default:
-        break;
-    }
-}
-
 /* The tray icon: a left click plays or pauses; its menu (right click)
  * holds Play/Pause, Next, Previous, Show Music and Quit Music. */
 static void tray_click(const struct kui_msg *m)
@@ -706,8 +713,6 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 
     if (msg >= MSG_ROW_BASE && msg < MSG_ROW_BASE + MSG_INDEX_LIMIT) {
         on_grip(m, (long)(msg - MSG_ROW_BASE));
-    } else if (msg >= MSG_TILE_BASE && msg < MSG_TILE_BASE + MSG_INDEX_LIMIT) {
-        on_tile(m, (long)(msg - MSG_TILE_BASE));
     } else if (msg >= MSG_VIEW && msg < MSG_VIEW + VIEW_COUNT) {
         app_set_view((enum view)(msg - MSG_VIEW));
         if (person)
@@ -973,6 +978,7 @@ int main(int argc, char **argv)
     start_argv = argv;
 
     app_reset();
+    app.volume = 100;                   /* a program's volume starts at 100 (abi/audio.h) */
     signal_handle(SIGTERM, on_sigterm, 0);
     app.prefs = settings_open("music");     /* NULL: the defaults */
     queue_init(&app.queue, uptime_ms() * 2654435761u + (uint64_t)getpid());

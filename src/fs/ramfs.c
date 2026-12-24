@@ -65,12 +65,16 @@
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/memory.h"
+#include "mm/reclaim.h"
 #include "lib/time.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 
 #define RESERVE_PAGES  RAMFS_RESERVE_PAGES  /* never the last 4 MiB (vfs.h) */
+/* Clean cache pages to give back at once when short, beyond the need:
+ * a big write then doesn't come back for every page. */
+#define RECLAIM_BATCH_PAGES 64
 #define MAX_FILE_SIZE  (1ull << 32)  /* like FAT32: up to 4 GiB        */
 #define MAX_LINKS      65000         /* names one file may have        */
 #define MAX_FILE_PAGES (MAX_FILE_SIZE / PAGE_SIZE)
@@ -160,11 +164,26 @@ static bool injected_failure(struct ramfs *r)
 
 /* May the file system take `pages` more pages of RAM (for data, a page
  * array or the heap blocks of a name), keeping the kernel's reserve? */
-static bool can_take_pages(uint64_t pages)
+static bool free_above_reserve(uint64_t pages)
 {
     struct pmm_stats stats;
     pmm_get_stats(&stats);
     return stats.free_pages > RESERVE_PAGES && stats.free_pages - RESERVE_PAGES > pages;
+}
+
+/* Pages for a file or a record, above the reserve. Short of them, the
+ * caches' clean pages are given back first (mm/reclaim.h; K654: before,
+ * /tmp was "full" while the page and block caches held 45 MiB of clean
+ * copies). Only TRYING their locks: this thread holds the file system's. */
+static bool can_take_pages(uint64_t pages)
+{
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (free_above_reserve(pages))
+            return true;
+        if (reclaim_clean_memory(pages + RECLAIM_BATCH_PAGES, RECLAIM_TRY) == 0)
+            return false;
+    }
+    return free_above_reserve(pages);
 }
 
 /* A heap block for the file system's own records, under the reserve. */
@@ -983,7 +1002,10 @@ static int ramfs_statfs(struct filesystem *fs, struct fs_info *out)
     struct pmm_stats stats;
     pmm_get_stats(&stats);
     struct ramfs *r = ramfs_of(fs);
-    uint64_t available = stats.free_pages > RESERVE_PAGES ? stats.free_pages - RESERVE_PAGES : 0;
+    /* What a write can have: the caches' clean pages count (can_take_pages
+     * gives them back first). */
+    uint64_t takeable = stats.free_pages + reclaim_clean_pages();
+    uint64_t available = takeable > RESERVE_PAGES ? takeable - RESERVE_PAGES : 0;
     if (r->limits.max_pages != 0) {
         uint64_t left = r->limits.max_pages > r->pages_used
                             ? r->limits.max_pages - r->pages_used : 0;

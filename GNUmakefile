@@ -262,7 +262,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -968,6 +968,8 @@ include tools/fuzz/kosh/fuzz.mk
 # ... and of the Task Manager's JSON string writer (TK7); adds
 # fuzz-taskmgr-quick to `make test`.
 include tools/fuzz/taskmgr/fuzz.mk
+# ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
+include tools/fuzz/wav/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1036,6 +1038,20 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# The Recorder's WAV reader and writer (user/programs/recorder/wav.c) with
+# the sanitizers: each kind of file, each refusal, the conversions, and
+# random damage.
+build/host/wav_test: tests/host/wav_test.c user/programs/recorder/wav.c \
+                     user/programs/recorder/wav.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/programs/recorder -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/wav_test.c user/programs/recorder/wav.c -o $@
+.PHONY: wav-host-test
+wav-host-test: build/host/wav_test
+	@printf '==> host check: '; build/host/wav_test
+host-tests: wav-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py
@@ -1533,6 +1549,9 @@ test-soak:
 # over, to chase a failure that comes once in many runs:
 #   make test-one KTEST=futex_in_shared_memory REPEAT=50
 # KTEST_CMDLINE adds boot options, e.g. KTEST=tickless KTEST_CMDLINE=nohz=off.
+# Every test up to one, in the full run's order, with a memory line after
+# each (src/test/ktest.c; tools/ktest_mem.py sums them up):
+#   make test-one KTEST_CMDLINE="ktest.until=notepad_editing ktest.mem=1"
 KTEST ?=
 REPEAT ?= 1
 KTEST_CMDLINE ?=
@@ -1541,16 +1560,16 @@ KTEST_CMDLINE ?=
 KTEST_CSHARP := $(findstring csharp,$(KTEST))
 KTEST_BASE_CONF := $(if $(KTEST_CSHARP),build/limine-csharp.conf,build/limine-test.conf)
 build/limine-ktest.conf: $(KTEST_BASE_CONF) FORCE
-	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
+	@test -n "$(KTEST)$(findstring ktest.until=,$(KTEST_CMDLINE))" || { echo "make test-one: say which test, KTEST=part-of-its-name (or KTEST_CMDLINE=ktest.until=NAME: every test up to that one)"; exit 1; }
 	@# The kernel keeps 255 characters of its command line and drops a word
 	@# cut at the end (boot_cmdline_copy). A long line loses its last words
 	@# first - the test image's options (sata=rw, usbdisk=rw ...), so tests
 	@# would run without them - and a ktest= word reaching past character
 	@# 255 is dropped whole, so the run would be every test, for an hour.
 	@# Refuse any line that long instead.
-	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
+	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
 	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
-	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
+	@sed 's|^\( *cmdline: selftest\)|\1$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
 build/kovalen-ktest.iso: build/limine-ktest.conf \
                          $(if $(KTEST_CSHARP),$(CSHARP_ISO_INPUTS),$(TEST_ISO_INPUTS)) | $(LIMINE_DIR)

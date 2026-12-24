@@ -245,7 +245,7 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
 
     /* Now take the RAM away: only a few pages above the reserve left, and
      * no page cache to drop. */
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     struct grab held = { PHYS_NULL, 0 };
     /* Down to the reserves: still far too little for the program's
      * promised pages, but /tmp (a ramfs, which keeps its own larger
@@ -271,9 +271,11 @@ KTEST(running_out_of_ram_at_first_touch_ends_only_that_program)
     /* And programs still start and get memory. */
     const char *again[] = { "maptest", "touch-futex" };
     KCHECK_EQ(run(again, 2), 0);
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    /* Apart from the block cache: RAM was taken away, so it gave its
+     * clean blocks back and fills again meanwhile (mem_drop_caches). */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /*
@@ -287,7 +289,7 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
     /* The test empties the page cache below, and programs' files live in
      * it (K90): empty it for both counts, or the "after" one has the
      * pages of whatever ran before this test free. */
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     mem_snapshot_now(&before);
     const char *go = "/tmp/maptest-go";
     vfs_unlink(go);
@@ -305,7 +307,7 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
     struct user_memory_stats s0, s1;
     user_memory_get_stats(&s0);
 
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     struct grab held = { PHYS_NULL, 0 };
     /* Down to the reserves: still far too little for the program's
      * promised pages, but /tmp (a ramfs, which keeps its own larger
@@ -328,10 +330,12 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
     KCHECK_EQ(big_code, EXIT_KILLED);   /* the biggest was ended */
     KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 1);
     KCHECK(mem_settle(before.threads, 10000, &after));
-    page_cache_reclaim(SIZE_MAX);       /* maptest's own pages, now unused */
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    mem_drop_caches();       /* maptest's own pages, now unused */
+    /* Apart from the block cache: RAM was taken away, so it gave its
+     * clean blocks back and fills again meanwhile (mem_drop_caches). */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /*
@@ -682,7 +686,7 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     /* Programs' files are cached too (K90): start and end with the caches
      * empty, so the counts compare and only this file's pages are free
      * to be taken first. */
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     mem_snapshot_now(&before);
     struct vfs_file *f = make_cache_file();
     KCHECK(f != NULL);
@@ -712,7 +716,7 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     bool rereads = file_reads_right(f);
 
     /* The per-file limit. */
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     page_cache_set_file_limit_for_tests(8);
     bool limited_reads = file_reads_right(f);
     size_t limited = page_cache_resident(pc);
@@ -728,10 +732,12 @@ KTEST(clean_cache_pages_are_evicted_under_pressure)
     KCHECK(rereads);
     KCHECK(limited_reads);
     KCHECK(limited <= 8);
-    page_cache_reclaim(SIZE_MAX);
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    mem_drop_caches();
+    /* Apart from the block cache: RAM was taken away, so it gave its
+     * clean blocks back and fills again meanwhile (mem_drop_caches). */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /* A cache in use that grows between two measurements - a live program

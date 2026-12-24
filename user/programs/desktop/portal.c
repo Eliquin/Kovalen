@@ -757,6 +757,7 @@ static struct {
     int64_t  pid;                       /* its portalk                      */
     bool     checked;                   /* its identity was looked at       */
     bool     placed;
+    uint8_t  device;                    /* 0 an agent's; ASK_MIC, ASK_CAMERA */
 } askings[ASKING_MAX];
 static uint32_t asked[ASKED_KEPT];
 static uint32_t asked_next;
@@ -845,7 +846,7 @@ void portal_agents(void)
             memset(&askings[i], 0, sizeof askings[i]);
             continue;
         }
-        if (n < 0)
+        if (n < 0 || askings[i].device != 0)
             continue;                   /* not known now: its window stays */
         const struct agent_question *q = question_find(n, askings[i].question);
         if (q == NULL || q->state != AGENT_QUESTION_WAITING)
@@ -883,6 +884,141 @@ void portal_agents(void)
         askings[slot].question = q->id;
         askings[slot].pid = pid;
     }
+}
+
+/* ------------------------------- microphone and camera questions -- */
+
+/* A program asked to record (AUDIO_MIC_ASK; docs/AUDIO.md "Who may
+ * record") or for the camera (CAMERA_ASK; docs/CAMERA.md): the kernel
+ * keeps the question, this shows it in a system window (`portalk mic ID`,
+ * `portalk camera ID`), the only program whose answer the kernel takes.
+ * The same slots as the agents' questions: two windows at most, each
+ * question shown once; a window whose question ended (answered, run out)
+ * is closed. The two kernels' question records have one layout (micask.h
+ * checks it; here only id, uid and program are read). */
+enum { ASK_MIC = 1, ASK_CAMERA = 2 };
+
+struct device_question {
+    uint32_t id, uid;
+    char     program[40];
+};
+
+static struct {
+    uint32_t ids[ASKED_KEPT];
+    uint32_t next;
+} device_asked[2];
+
+static bool device_asked_before(int kind, uint32_t id)
+{
+    for (int i = 0; i < ASKED_KEPT; i++)
+        if (device_asked[kind - 1].ids[i] == id)
+            return true;
+    return false;
+}
+
+/* The kernel's waiting questions for one device, or a negative error. */
+static long device_questions(int kind, struct device_question *out, size_t max)
+{
+    if (kind == ASK_MIC) {
+        struct audio_mic_question qs[AUDIO_MIC_QUESTIONS_MAX];
+        long n = audio_mic_questions(qs, AUDIO_MIC_QUESTIONS_MAX);
+        size_t count = n < 0 ? 0 : (size_t)n < AUDIO_MIC_QUESTIONS_MAX ? (size_t)n
+                                                                      : AUDIO_MIC_QUESTIONS_MAX;
+        for (size_t k = 0; k < count && k < max; k++) {
+            out[k].id = qs[k].id;
+            out[k].uid = qs[k].uid;
+            memcpy(out[k].program, qs[k].program, sizeof out[k].program);
+            out[k].program[sizeof out[k].program - 1] = '\0';
+        }
+        return n < 0 ? n : (long)(count < max ? count : max);
+    }
+    struct camera_question qs[CAMERA_QUESTIONS_MAX];
+    long n = camera_questions(qs, CAMERA_QUESTIONS_MAX);
+    size_t count = n < 0 ? 0 : (size_t)n < CAMERA_QUESTIONS_MAX ? (size_t)n : CAMERA_QUESTIONS_MAX;
+    for (size_t k = 0; k < count && k < max; k++) {
+        out[k].id = qs[k].id;
+        out[k].uid = qs[k].uid;
+        memcpy(out[k].program, qs[k].program, sizeof out[k].program);
+        out[k].program[sizeof out[k].program - 1] = '\0';
+    }
+    return n < 0 ? n : (long)(count < max ? count : max);
+}
+
+static void portal_device(int kind)
+{
+    const char *what = kind == ASK_MIC ? "microphone" : "camera";
+    struct device_question qs[CAMERA_QUESTIONS_MAX > AUDIO_MIC_QUESTIONS_MAX
+                              ? CAMERA_QUESTIONS_MAX : AUDIO_MIC_QUESTIONS_MAX];
+    long n = device_questions(kind, qs, sizeof qs / sizeof qs[0]);
+    if (n < 0) {
+        static bool told[2];
+        if (!told[kind - 1] && n != -ENODEV)
+            program_log(LOG_PROBLEM, "desktop: can't read the %s's questions: %s", what,
+                        error_name((int)n));
+        told[kind - 1] = true;
+        return;
+    }
+    size_t count = (size_t)n;
+    for (int i = 0; i < ASKING_MAX; i++) {
+        if (askings[i].question == 0 || askings[i].device != kind)
+            continue;
+        int code;
+        if (wait_child_no_hang(askings[i].pid, &code) != -EAGAIN) {
+            memset(&askings[i], 0, sizeof askings[i]);
+            continue;
+        }
+        bool waiting = false;
+        for (size_t k = 0; k < count; k++)
+            waiting |= qs[k].id == askings[i].question;
+        if (!waiting)
+            (void)kill(askings[i].pid);         /* reaped next time */
+    }
+    for (size_t k = 0; k < count; k++) {
+        const struct device_question *q = &qs[k];
+        if (q->uid != desktop.uid || device_asked_before(kind, q->id))
+            continue;
+        int slot = -1;
+        for (int j = 0; j < ASKING_MAX && slot < 0; j++)
+            if (askings[j].question == 0)
+                slot = j;
+        if (slot < 0)
+            break;                              /* the rest wait their turn */
+        char id[16];
+        snprintf(id, sizeof id, "%u", q->id);
+        const char *argv[] = { PORTAL_PROGRAM, kind == ASK_MIC ? "mic" : "camera", id };
+        int64_t pid = spawn(PORTAL_PROGRAM, argv, 3);
+        device_asked[kind - 1].ids[device_asked[kind - 1].next++ % ASKED_KEPT] = q->id;
+        if (pid < 0) {
+            program_log(LOG_PROBLEM, "desktop: can't show %s's %s question: %s",
+                        q->program, what, error_name((int)pid));
+            continue;
+        }
+        /* Only this portalk may answer this question (the kernel holds
+         * the pair). If the kernel won't take it, the window could never
+         * answer: end it, and say so. */
+        int shown = kind == ASK_MIC ? audio_mic_show(q->id, pid) : camera_show(q->id, pid);
+        if (shown < 0) {
+            program_log(LOG_PROBLEM, "desktop: can't show %s's %s question: %s",
+                        q->program, what, error_name(shown));
+            int code;
+            if (kill(pid) == 0)
+                (void)wait_child(pid, &code);   /* ended at once: not left behind */
+            continue;
+        }
+        askings[slot].question = q->id;
+        askings[slot].pid = pid;
+        askings[slot].device = (uint8_t)kind;
+    }
+}
+
+void portal_mic(void)
+{
+    portal_device(ASK_MIC);
+}
+
+void portal_camera(void)
+{
+    portal_device(ASK_CAMERA);
 }
 
 void portal_stop_key(void)

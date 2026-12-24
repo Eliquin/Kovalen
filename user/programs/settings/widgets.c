@@ -73,6 +73,7 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         [ICON_ETHERNET]   = 0xFF2A7BB8, [ICON_DEVICES]   = 0xFF5E6AD2,
         [ICON_STARTUP]    = 0xFFD98A2B, [ICON_SOFTWARE]  = 0xFF3A8F7C,
         [ICON_HARDWARE]   = 0xFF5A6B78, [ICON_FIREWALL]  = 0xFFC2502E,
+        [ICON_CAMERA]     = 0xFF4F5B66,
     };
     if ((unsigned)kind >= ICON_COUNT)
         return;
@@ -329,6 +330,15 @@ void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t siz
         LINE(10, 8.4, 10, 11.7, 1.1);
         LINE(8, 11.7, 8, 14.8, 1.1);
         LINE(12.5, 11.7, 12.5, 14.8, 1.1);
+        break;
+    case ICON_CAMERA:
+        /* A camera: its body, the lens ring and the viewfinder bump. */
+        gfx_draw_round_rect(s, gfx_rect_make((int32_t)PX(3.5), (int32_t)PY(6.5), (int32_t)U(13),
+                                             (int32_t)U(9)),
+                            (int32_t)U(1.4), (int32_t)(U(1.2) + 0.5f), white);
+        gfx_fill_round_rect(s, gfx_rect_make((int32_t)PX(7.5), (int32_t)PY(4.5), (int32_t)U(5),
+                                             (int32_t)U(2.4)), (int32_t)U(0.8), white);
+        gfx_draw_circle(s, PX(10), PY(11), U(2.6), U(1.3), white);
         break;
     case ICON_COUNT:
         break;

@@ -131,6 +131,37 @@ if [ -n "${TEST_MONITOR:-}" ]; then
     EXTRA_QEMU_ARGS+=(-monitor "unix:${TEST_MONITOR},server,nowait")
 fi
 
+# --- the sound card's line in ------------------------------------------------
+# The microphone tests (src/drivers/audio/capture_test.c) record from
+# hda-duplex's line in (a second codec beside the one that plays, below). When this QEMU has its ALSA backend and the host
+# has libasound, the line in hears a 1 kHz tone: ALSA's "file" plugin
+# (built into libasound) reads it from a FIFO that tests/mic-tone.py keeps
+# full, over a "null" capture device - no sound card needed. The guest
+# learns it from Kovalen/mic-tone on the host disk and then checks the
+# recording is that tone. Without it the line in records silence at the
+# real rate (-audiodev none), and the tone test says it was skipped.
+# TEST_MIC_TONE=0 leaves the tone out (the line in on "none" too).
+MIC_TONE=0
+MIC_TONE_PID=""
+MIC_TONE_FIFO="build/test-mic-tone.fifo"
+MIC_TONE_CONF="build/test-mic-tone.asoundrc"
+if [ "${TEST_MIC_TONE:-1}" != 0 ] &&
+   qemu-system-x86_64 -device help 2>/dev/null | grep -q '"intel-hda"' &&
+   qemu-system-x86_64 -audiodev help 2>/dev/null | grep -qx 'alsa' &&
+   python3 -c "import ctypes; ctypes.CDLL('libasound.so.2')" 2>/dev/null; then
+    rm -f "${MIC_TONE_FIFO}"
+    if mkfifo "${MIC_TONE_FIFO}"; then
+        printf 'pcm.kovalentone {\n    type file\n    slave.pcm { type null }\n    file "/dev/null"\n    infile "%s"\n    format "raw"\n}\npcm.kovalennull { type null }\n' \
+            "$(pwd)/${MIC_TONE_FIFO}" > "${MIC_TONE_CONF}"
+        timeout "${TIMEOUT_SECONDS}" python3 tests/mic-tone.py "${MIC_TONE_FIFO}" &
+        MIC_TONE_PID=$!
+        MIC_TONE=1
+    fi
+fi
+if [ "${MIC_TONE}" != 1 ]; then
+    echo "note: no ALSA file input for QEMU's line in; the microphone tests record silence" >&2
+fi
+
 # --- the disks ----------------------------------------------------------------
 MKFS="$(command -v mkfs.fat || command -v /sbin/mkfs.fat || command -v /usr/sbin/mkfs.fat || true)"
 FSCK="$(command -v fsck.fat || command -v /sbin/fsck.fat || command -v /usr/sbin/fsck.fat || true)"
@@ -219,6 +250,13 @@ PY
             MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" "$f" \
                 "::/Kovalen/extapps/$(basename "$f")"
         done
+    fi
+    if [ "${MIC_TONE}" = 1 ]; then
+        printf '1000 Hz sine, amplitude 8000, on the line in\n' > build/mic-tone.txt
+        MTOOLS_SKIP_CHECK=1 mmd -D s -i "${HOST_DISK}@@$(( PART_START * 512 ))" ::/Kovalen \
+            2>/dev/null || true
+        MTOOLS_SKIP_CHECK=1 mcopy -i "${HOST_DISK}@@$(( PART_START * 512 ))" build/mic-tone.txt \
+            ::/Kovalen/mic-tone
     fi
     DISK_ARGS+=(-drive "file=${HOST_DISK},if=none,id=hostdisk,format=raw"
                 -device ide-hd,drive=hostdisk,bus=ahci.0,serial=HOSTDISK)
@@ -407,6 +445,18 @@ fi
 AUDIO_ARGS=()
 if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"intel-hda"'; then
     AUDIO_ARGS=(-audiodev none,id=snd -device intel-hda -device hda-duplex,audiodev=snd)
+    if [ "${MIC_TONE}" = 1 ]; then
+        # Two codecs: playing stays on the timer-paced "none" back end
+        # (ALSA's null device takes sound as fast as it comes, and the
+        # playing clock tests measure the real rate), recording on ALSA.
+        # The driver plays through the first of equal codecs (codec 0,
+        # hda-output's line out) and records from the only line in.
+        export ALSA_CONFIG_PATH="$(pwd)/${MIC_TONE_CONF}"
+        AUDIO_ARGS=(-audiodev none,id=snd
+                    -audiodev "alsa,id=mic,in.dev=kovalentone,out.dev=kovalennull,in.try-poll=off,in.buffer-length=10000,timer-period=10000"
+                    -device intel-hda -device hda-output,audiodev=snd,cad=0
+                    -device hda-duplex,audiodev=mic,cad=1)
+    fi
 else
     echo "note: this QEMU has no intel-hda; the sound tests run without a device" >&2
 fi
@@ -452,6 +502,12 @@ timeout "${TIMEOUT_SECONDS}" qemu-system-x86_64 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -no-reboot
 STATUS=$?
+# The line in's tone writer (it would end by itself: no reader, no pipe).
+if [ -n "${MIC_TONE_PID}" ]; then
+    kill "${MIC_TONE_PID}" 2>/dev/null
+    wait "${MIC_TONE_PID}" 2>/dev/null
+    rm -f "${MIC_TONE_FIFO}"
+fi
 
 # Show the kernel's test output.
 cat "${LOG}"

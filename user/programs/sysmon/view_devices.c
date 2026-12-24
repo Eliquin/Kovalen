@@ -318,6 +318,7 @@ static void add_usb(struct builder *b, const struct inventory *inv)
                          : (u->kinds & HWINFO_USB_MOUSE) ? "mouse"
                          : (u->kinds & HWINFO_USB_STORAGE) ? "storage"
                          : (u->kinds & HWINFO_USB_HID_OTHER) ? "input device"
+                         : (u->kinds & HWINFO_USB_CAMERA) ? "camera"
                          : u->device_class == 0x09 ? "hub"
                          : u->device_class == 0xE0 ? "wireless (Bluetooth)" : "device";
         snprintf(name, sizeof name, "USB %s %04x:%04x", kind, u->vendor, u->product);

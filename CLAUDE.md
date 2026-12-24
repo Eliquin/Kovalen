@@ -391,6 +391,19 @@ In short:
   every end-to-end test; run once. Not on the Legion. Open: K642-K654.
   Next: microphone + camera + Music/flyout (wip/mic-recorder, wip/camera,
   wip/music-volume) after one combined full `make test`.
+- **Helium-841** (24 December 2026, merged to `Development` from
+  wip/media-int): the microphone (HDA capture, privacy store, Recorder),
+  the camera (xHCI isochronous, UVC, SYS_CAMERA, the Camera app: on/off,
+  no recording), Music (scrolling, click selects, its own volume), the
+  sound flyout's Apps list (only apps with sound), kui 1.6, and K654: the
+  caches' clean pages are given back when RAM is short (mm/reclaim.c,
+  reviewed by a fresh agent, three fixes with tests) and tests leave /tmp
+  empty. Full `make test` on fade7ea/b7b2ff8 passed all parts but one
+  camera timing test (fixed); on the final code plain kernel 1572/1573
+  (K450's mm_stress flake, 3/3 rerun) and IOMMU 660/660. Not on the
+  Legion yet: `sudo audio report`, `sudo camera report`, the Camera app,
+  Music and the flyout to check. Open: K669-K671, K680-K683, K690-K699
+  (K698 needs the owner).
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

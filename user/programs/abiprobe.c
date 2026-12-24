@@ -967,8 +967,20 @@ static int mode_reserved(void)
     int code;
     while (wait_child(-1, &code) > 0)
         ;
+    /* Nothing left in /tmp (RAM for every later program; the kernel's test
+     * run fails a test that leaves names there, K654). The file is closed
+     * first: an open file can't be deleted by any of its names, so ZPATH
+     * and the hard link a control made as ZLINK both stayed before. */
+    handle_close((int)z_tokens[Z_FILE & 0xff]);
+    file_delete(ZLINK);
     file_delete(ZPATH);
     file_delete(ZREAD);
+    struct file_info left;
+    if (file_stat(ZPATH, &left) != -ENOENT || syscall4(SYS_LINK, LINK_LSTAT, ZLINK, &left, 0) !=
+        -ENOENT || syscall4(SYS_LINK, LINK_LSTAT, ZREAD, &left, 0) != -ENOENT) {
+        printf("abiprobe reserved: FAILED: its files stay in /tmp\n");
+        failures++;
+    }
     printf("abiprobe reserved: %d of %d rows refused as the rule says; %d controls taken\n",
            refused, (int)rows, controls);
     return failures;

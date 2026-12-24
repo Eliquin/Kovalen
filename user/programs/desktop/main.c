@@ -773,6 +773,8 @@ static void on_pointer(const struct input_event *e)
         }
         if (bar_pointer(e)) {
             windows_pointer_away(e);
+        } else if (micpill_pointer(e)) {
+            windows_pointer_away(e);
         } else if (notify_pointer(e)) {
             windows_pointer_away(e);
         } else if (windows_pointer(e)) {
@@ -1302,6 +1304,9 @@ int main(int argc, char **argv)
         t = notify_tick();
         if (t < timeout)
             timeout = t;
+        t = micpill_tick();
+        if (t < timeout)
+            timeout = t;
         t = idle_tick();
         if (t < timeout)
             timeout = t;
@@ -1318,6 +1323,8 @@ int main(int argc, char **argv)
             apps_reap();
             portal_reap();
             portal_agents();
+            portal_mic();
+            portal_camera();
             portal_stop_key();
             next_reap = desktop.now + REAP_MS;
         }

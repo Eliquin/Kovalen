@@ -26,6 +26,7 @@ enum driver_id {
     DRIVER_XHCI,
     DRIVER_USB_HID,
     DRIVER_USB_STORAGE,
+    DRIVER_USB_VIDEO,
     DRIVER_AHCI,
     DRIVER_NVME,
     DRIVER_HDA,

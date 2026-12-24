@@ -125,6 +125,15 @@ static int rewind_disk(void)
 
 /* ---------------------------------------------------------- the programs -- */
 
+/* The program's output and input files go once it ended (its output is
+ * in `output`): /tmp is RAM for every later test, and the runner fails a
+ * test that leaves files there (src/test/ktest.c; K654). */
+static void forget_std_files(void)
+{
+    vfs_unlink("/tmp/ktsafe.out");
+    vfs_unlink("/tmp/ktsafe.in");
+}
+
 /* Run a program as root, its output kept in `output` (shown when a check
  * fails) and its input an empty file (a program the test starts is not
  * the console's foreground one). The exit code, or a negative error. */
@@ -150,8 +159,10 @@ static int run(const char *const *argv, size_t argc)
     err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &root, &std, &p);
     vfs_close(log);
     vfs_close(in);
-    if (err < 0)
+    if (err < 0) {
+        forget_std_files();
         return err;
+    }
     int code = -1;
     if (process_wait(p, &code, false, timer_deadline_ms(120000)) < 0) {
         process_kill(p);
@@ -169,6 +180,7 @@ static int run(const char *const *argv, size_t argc)
         }
         kfree(data);
     }
+    forget_std_files();
     return code;
 }
 

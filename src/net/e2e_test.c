@@ -464,9 +464,32 @@ static void talk_with_the_host(struct ktest_context *ktest_ctx, struct e2e_run *
     host_side(ktest_ctx, run->control);
 }
 
+/* The files the programs above download into /tmp, and those they must
+ * never leave there (a refused or cut download). /tmp is RAM: left there
+ * they held 12 MiB for the rest of the run (K654). */
+static const char *const downloads[] = {
+    "/tmp/e2e.bin", "/tmp/e2e2.bin", "/tmp/redirect-chunked", "/tmp/e2e-wrong.bin",
+    "/tmp/tls.bin", "/tmp/tls-proper.bin", "/tmp/tls-cut.bin", "/tmp/tls-down.bin",
+    "/tmp/tls-bad.bin",
+};
+
+/* Delete them all; false (and said) if one can't be. */
+static bool delete_downloads(void)
+{
+    bool ok = true;
+    for (size_t i = 0; i < sizeof downloads / sizeof downloads[0]; i++) {
+        int err = vfs_unlink(downloads[i]);
+        if (err < 0 && err != -ENOENT) {
+            kprintf("\n      %s not deleted: %d", downloads[i], err);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 /* Repeatable in one boot (REPEAT=2: tests/net-host.py serves a round
- * after another), and it leaves no firewall rule behind, passed or failed
- * (K403). */
+ * after another), and it leaves no firewall rule and no file behind,
+ * passed or failed (K403, K654). */
 KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
 {
     struct netdev *dev = NULL;
@@ -498,12 +521,14 @@ KTEST_WITH_NETK(net_tools_end_to_end_with_the_host)
     kfree(run.tls);
     int control_removed = control_rule ? firewall_rule_remove(control_rule) : 0;
     int httpd_removed = httpd_rule ? firewall_rule_remove(httpd_rule) : 0;
+    bool deleted = delete_downloads();
     if (run.skipped)
         kprintf("(skipped - no host helper connected) ");
     KCHECK(control_rule != 0 && httpd_rule != 0);
     KCHECK_EQ(control_removed, 0);
     KCHECK_EQ(httpd_removed, 0);
     KCHECK_EQ(firewall_get_rules2(NULL, 0), rules_before);
+    KCHECK(deleted);
     /* K497: a round - and the next one, with REPEAT=2 - never gets the
      * host blocked as a scanner; what the guard let pass as stragglers is
      * shown, for the record. */

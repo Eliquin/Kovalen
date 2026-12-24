@@ -33,6 +33,8 @@ category really has parts of its own.
 | Privacy & Security | `security` | `privacy` |
 | - Firewall | `security/firewall` | `firewall` |
 | - AI and agents | `security/agents` | `agents`, `ai` |
+| - Microphone | `privacy/microphone` | `microphone`, `mic` |
+| - Camera | `privacy/camera` | `camera`, `webcam` |
 | Power & Battery | `power` | `battery` |
 | Storage | `storage` | |
 | About | `about` | `system`, `info` |
@@ -89,7 +91,7 @@ they all look alike and a change of look is made once. A dialog is a
   do or weaken the computer's defences are the person's alone
   (`KUI_PERSON_ONLY` on the page's column and on its dialogs, as a
   dialog's parent is the window): AI and agents, Firewall, Privacy &
-  Security, Accounts, Sign-in & Lock, Apps, Startup apps, Network and
+  Security, Microphone, Camera, Accounts, Sign-in & Lock, Apps, Startup apps, Network and
   Wi-Fi. An agent's action there is refused with "the element is for the
   person only"; everywhere else (display, sound, personalisation ...)
   agents act as the person would.

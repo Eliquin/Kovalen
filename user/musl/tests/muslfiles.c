@@ -620,6 +620,42 @@ static int child(void)
 	return 7;
 }
 
+/* Names in /tmp (not below it). */
+static int tmp_names(void)
+{
+	DIR *d = opendir("/tmp");
+	int n = 0;
+	if (!d)
+		return -1;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL)
+		if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0)
+			n++;
+	closedir(d);
+	return n;
+}
+
+/* tmpfile(): a working file that has no name and goes with its last
+ * close (overlay/src/stdio/tmpfile.c; K654: musl's own left each one in
+ * /tmp for good, Kovalen refusing to delete an open file). */
+static void check_tmpfile(void)
+{
+	int before = tmp_names();
+	FILE *f = tmpfile();
+	CHECK(f != NULL);
+	if (!f)
+		return;
+	CHECK(tmp_names() == before);
+	CHECK(fputs("temporary\n", f) >= 0 && fflush(f) == 0);
+	rewind(f);
+	char line[32];
+	CHECK(fgets(line, sizeof line, f) != NULL && strcmp(line, "temporary\n") == 0);
+	struct stat st;
+	CHECK(fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 10);
+	CHECK(fclose(f) == 0);
+	CHECK(tmp_names() == before);
+}
+
 static void check_misc(void)
 {
 	struct rlimit rl;
@@ -659,6 +695,7 @@ int main(int argc, char **argv)
 	check_udp();
 	check_spawn(argv[0]);
 	check_shell(argv[0]);
+	check_tmpfile();
 	check_misc();
 	if (failures == 0)
 		printf("muslfiles: all checks passed\n");

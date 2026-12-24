@@ -6015,6 +6015,188 @@ static void arrows_view(kui_ui *ui, uint32_t flags, int32_t value)
     kui_end(ui);
 }
 
+/* 24 December 2026 (the owner on Music's albums): the bar of kui's own
+ * scroll containers takes the pointer - near it widens, the thumb drags,
+ * the track pages - and the content under it keeps its clicks when there
+ * is nothing to scroll; a press on the bar chooses no item; a list whose
+ * size changed (more tiles across) is described again so the items now
+ * in sight are there (ui->list_short). */
+static uint32_t cb_count;
+
+static void cb_frame(kui_ui *ui, int32_t lw, uint16_t pad_right)
+{
+    struct kui_range in;
+    kui_begin(ui, 700, 400);
+    kui_list(ui, in, KUI_KEY("t"), .variant = KUI_LIST_TILES, .width = KUI_FIXED(lw),
+             .height = KUI_FIXED(300), .count = cb_count, .item_width = 100,
+             .item_height = 50, .gap = 20, .msg = 3, .pad = { .right = pad_right })
+        for (uint32_t i = in.first; i < in.first + in.count; i++)
+            kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i);
+    kui_end(ui);
+}
+
+static int32_t cb_scroll(kui_ui *ui)
+{
+    int32_t l = node_of(ui, kui_child_id(root_id(), kui_key("t")));
+    return l == KUI_NONE ? -1 : ui->records.slots[ui->nodes[l].record].scroll_y;
+}
+
+static int cb_presses(kui_ui *ui, int64_t *value)
+{
+    int n = 0;
+    struct kui_msg m;
+    while (kui_message(ui, &m))
+        if (m.msg == 3 && m.what == KUI_WHAT_PRESS) {
+            n++;
+            *value = m.value;
+        }
+    return n;
+}
+
+static void test_container_bar(const struct kui_theme *dark)
+{
+    kui_id list = kui_child_id(root_id(), kui_key("t"));
+    kui_ui *ui = new_ui();
+    kui_set_theme(ui, dark);
+    cb_count = 60;                      /* 3 across (400 inside), 20 rows of 70 */
+    cb_frame(ui, 424, 24);
+    cb_frame(ui, 424, 24);
+    struct gfx_rect lr = rect_of(ui, list);
+    int32_t bx = lr.x + lr.w - 6;       /* on the bar (12 points of room) */
+    struct canvas rest, near, inc;
+    canvas_init(&rest, 700, 400);
+    canvas_init(&near, 700, 400);
+    canvas_init(&inc, 700, 400);
+    kui_paint(ui, &rest.s, true);
+    kui_paint(ui, &inc.s, true);
+    /* near: the wider pill on its track, damage painted as everything */
+    pointer(ui, KUI_EV_POINTER_MOVE, bx, lr.y + 150);
+    CHECK(ui->bar_node == list && ui->bar.hot == KUI_SCROLLBAR_FORWARD,
+          "bar: the pointer near it (hot %d)", (int)ui->bar.hot);
+    check_incremental(ui, &inc, "bar: near");
+    kui_paint(ui, &near.s, true);
+    CHECK(memcmp(rest.pixels, near.pixels, 700u * 400u * 4u) != 0, "bar: near looks different");
+    pointer(ui, KUI_EV_POINTER_MOVE, 690, 390);     /* off the list */
+    CHECK(ui->bar_node == 0, "bar: left");
+    check_incremental(ui, &inc, "bar: left");
+    CHECK(memcmp(rest.pixels, inc.pixels, 700u * 400u * 4u) == 0, "bar: at rest again");
+    /* the thumb dragged to the end: the last tile reachable */
+    int64_t v = -1;
+    (void)cb_presses(ui, &v);
+    pointer(ui, KUI_EV_POINTER_MOVE, bx, lr.y + 10);
+    pointer(ui, KUI_EV_POINTER_DOWN, bx, lr.y + 10);
+    CHECK(ui->bar.dragging, "bar: the thumb taken");
+    pointer(ui, KUI_EV_POINTER_MOVE, bx, lr.y + 160);
+    int32_t mid = cb_scroll(ui);
+    pointer(ui, KUI_EV_POINTER_MOVE, bx + 300, lr.y + lr.h + 900);  /* far outside */
+    pointer(ui, KUI_EV_POINTER_UP, bx + 300, lr.y + lr.h + 900);
+    CHECK(!ui->bar.dragging, "bar: let go");
+    int32_t most = 20 * 70 - 20 - 300;
+    CHECK(mid > 0 && mid < most && cb_scroll(ui) == most, "bar: dragged (%d, then %d of %d)",
+          mid, cb_scroll(ui), most);
+    CHECK(cb_presses(ui, &v) == 0, "bar: the drag chose nothing");
+    cb_frame(ui, 424, 24);
+    struct gfx_rect last = rect_of(ui, kui_child_id(list, kui_key_n("i", 59)));
+    CHECK(last.w == 100 && last.y >= lr.y && last.y + last.h <= lr.y + lr.h,
+          "bar: the last tile in sight at the end " RECT_FMT, RECT_ARGS(last));
+    /* the track above the thumb pages back by what is in sight */
+    pointer(ui, KUI_EV_POINTER_MOVE, bx, lr.y + 4);
+    pointer(ui, KUI_EV_POINTER_DOWN, bx, lr.y + 4);
+    pointer(ui, KUI_EV_POINTER_UP, bx, lr.y + 4);
+    CHECK(cb_scroll(ui) == most - 300, "bar: a page back (%d)", cb_scroll(ui));
+    CHECK(cb_presses(ui, &v) == 0, "bar: the page chose nothing");
+    /* a tile left of the bar still takes its click */
+    cb_frame(ui, 424, 24);
+    struct gfx_rect some = rect_of(ui, kui_child_id(list, kui_key_n("i", 40)));
+    click(ui, some);
+    CHECK(cb_presses(ui, &v) == 1 && v == 40, "bar: a tile's click (%lld)", (long long)v);
+    /* wider: four across; the frame described with three is short */
+    cb_frame(ui, 544, 24);
+    CHECK(ui->list_short, "bar: four across now: describe again");
+    cb_frame(ui, 544, 24);
+    CHECK(!ui->list_short, "bar: described with four");
+    lr = rect_of(ui, list);
+    int32_t s4 = cb_scroll(ui);
+    bool all = true;
+    for (uint32_t i = 0; i < 60; i++) {
+        int64_t top = 0 + (int64_t)(i / 4) * 70 - s4;
+        if (top >= 0 && top + 50 <= 300)
+            all &= rect_of(ui, kui_child_id(list, kui_key_n("i", i))).w == 100;
+    }
+    CHECK(all, "bar: every tile in sight described at four across (scroll %d)", s4);
+    free(rest.pixels);
+    free(near.pixels);
+    free(inc.pixels);
+    kui_destroy(ui);
+
+    /* nothing to scroll: the bar's room is the content's */
+    ui = new_ui();
+    cb_count = 3;
+    cb_frame(ui, 340, 0);               /* (inside 340: tiles to 340) */
+    cb_frame(ui, 340, 0);
+    lr = rect_of(ui, list);
+    struct gfx_rect t2 = rect_of(ui, kui_child_id(list, kui_key_n("i", 2)));
+    CHECK(t2.x + t2.w > lr.x + lr.w - 12, "bar: the third tile reaches the bar's room");
+    pointer(ui, KUI_EV_POINTER_MOVE, t2.x + t2.w - 3, t2.y + 10);
+    pointer(ui, KUI_EV_POINTER_DOWN, t2.x + t2.w - 3, t2.y + 10);
+    pointer(ui, KUI_EV_POINTER_UP, t2.x + t2.w - 3, t2.y + 10);
+    CHECK(cb_presses(ui, &v) == 1 && v == 2 && ui->bar_node == 0,
+          "bar: none, so the tile under its room takes the click");
+    kui_destroy(ui);
+
+    /* a modal dialog over a list keeps the list's bar out of reach */
+    ui = new_ui();
+    cb_count = 60;
+    for (int pass = 0; pass < 2; pass++) {
+        struct kui_range in;
+        kui_begin(ui, 700, 400);
+        kui_list(ui, in, KUI_KEY("t"), .variant = KUI_LIST_TILES, .width = KUI_FIXED(424),
+                 .height = KUI_FIXED(300), .count = cb_count, .item_width = 100,
+                 .item_height = 50, .gap = 20, .msg = 3)
+            for (uint32_t i = in.first; i < in.first + in.count; i++)
+                kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i);
+        kui_dialog_open(ui, KUI_P(KUI_KEY("d"), .msg = 9), "Sure?");
+        kui_text(ui, "A question", KUI_KEY("q"));
+        kui_close(ui);
+        kui_end(ui);
+    }
+    lr = rect_of(ui, list);
+    pointer(ui, KUI_EV_POINTER_MOVE, lr.x + lr.w - 6, lr.y + 10);
+    pointer(ui, KUI_EV_POINTER_DOWN, lr.x + lr.w - 6, lr.y + 10);
+    CHECK(ui->bar_node == 0 && !ui->bar.dragging, "bar: behind a dialog, out of reach");
+    kui_destroy(ui);
+
+    /* 1.6 KUI_WHEEL_PASSES: a row's tracked handle leaves the wheel to the
+     * list (Music's queue); without the flag the handle takes it, as before */
+    for (int passes = 0; passes <= 1; passes++) {
+        static const struct kui_painter none = { 0 };
+        ui = new_ui();
+        for (int pass = 0; pass < 2; pass++) {
+            struct kui_range in;
+            kui_begin(ui, 400, 300);
+            kui_list(ui, in, KUI_KEY("t"), .width = KUI_FIXED(300), .height = KUI_FIXED(200),
+                     .count = 50, .item_height = 30, .msg = 3)
+                for (uint32_t i = in.first; i < in.first + in.count; i++)
+                    kui_item(ui, KUI_KEY_N("i", i), .value = (int32_t)i)
+                        kui_custom(ui, KUI_KEY("grip"), .width = KUI_GROW, .height = KUI_GROW,
+                                   .painter = &none, .msg = 40 + i,
+                                   .flags = KUI_TRACK | (passes ? KUI_WHEEL_PASSES : 0));
+            kui_end(ui);
+        }
+        lr = rect_of(ui, list);
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_WHEEL, .x = lr.x + 100,
+                               .y = lr.y + 40, .delta = 2 };
+        kui_event(ui, &e);
+        int wheels = 0;
+        struct kui_msg m;
+        while (kui_message(ui, &m))
+            wheels += m.what == KUI_WHAT_WHEEL;
+        CHECK(passes ? cb_scroll(ui) > 0 && wheels == 0 : cb_scroll(ui) == 0 && wheels == 1,
+              "wheel passes %d: scrolled %d, %d wheel messages", passes, cb_scroll(ui), wheels);
+        kui_destroy(ui);
+    }
+}
+
 static void test_arrows_out(void)
 {
     kui_ui *ui = new_ui();
@@ -6559,6 +6741,7 @@ int main(int argc, char **argv)
     test_asks_menu();
     test_all_buttons();
     test_scrollbar(&dark);
+    test_container_bar(&dark);
     test_badge_round(&dark);
     test_arrows_out();
     test_drag_items();

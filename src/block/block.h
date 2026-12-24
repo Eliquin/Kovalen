@@ -478,6 +478,26 @@ uint64_t block_cache_set_limit(uint64_t max);
  * block_sync first). Returns how many. For leak tests that compare memory
  * before and after disk work: the cache otherwise keeps what it read. */
 size_t block_cache_drop_clean(void);
+/*
+ * MEMORY PRESSURE (K654). The cache's clean blocks are a copy of what is
+ * on the disk: when RAM runs short they are given back, like the page
+ * cache's clean pages (mm/reclaim.h asks both). block_cache_reclaim frees
+ * up to `want` clean blocks nobody is using, least recently used first,
+ * and returns how many (blocks hit lately last, a bounded walk). With
+ * `may_wait` it waits for the cache's lock - for a program's page fault,
+ * which must not fail while clean blocks are there; otherwise (the page
+ * allocator's shortage handler, ramfs) it only TRIES it, so it can be
+ * called from inside an allocation too. A thread that holds the lock
+ * already (new_block allocates under it) never waits: 0 when the lock is
+ * busy that way or nothing is clean.
+ * block_cache_clean_blocks is how many blocks that could give back now
+ * (a snapshot, unlocked: blocks in use at the moment are counted too).
+ */
+size_t block_cache_reclaim(size_t want, bool may_wait);
+size_t block_cache_clean_blocks(void);
+/* Take (true) or give back (false) the cache's lock: for the test that a
+ * program's reclaim waits for it. */
+void block_cache_hold_lock_for_tests(bool hold);
 
 /* Throw out every cached block of a disk that was never registered and
  * is about to be freed by its driver (a disk made and formatted, then

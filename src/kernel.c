@@ -80,6 +80,7 @@
 #include "lib/panic.h"
 #include "mm/memory.h"
 #include "mm/pmm.h"
+#include "mm/reclaim.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
 #include "session/session.h"
@@ -576,6 +577,9 @@ static void step_storage(void)
      * the other controllers. The block layer itself is ours and can't
      * hang, so it starts here. */
     block_init();
+    /* From now on, RAM short means the page cache's and the block cache's
+     * clean pages are given back first (mm/reclaim.h). */
+    reclaim_init();
     static const struct boot_stage_work works[] = {
         { "ahci", "ahci", start_ahci, &disks_sata, 0 },
         { "nvme", "nvme", start_nvme, &disks_nvme, 0 },

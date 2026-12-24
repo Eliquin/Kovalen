@@ -12,7 +12,7 @@
 #include "mm/user_memory.h"
 #include "sched/rgroup.h"
 #include "mm/pmm.h"
-#include "mm/page_cache.h"
+#include "mm/reclaim.h"
 #include "proc/process.h"       /* USER_MEMORY_RESERVE_PAGES */
 #include "lib/errno.h"
 #include "lib/panic.h"
@@ -25,12 +25,13 @@ static uint64_t refused_atomic_total;
 static uint64_t out_of_memory_total;
 
 /* Pages that could be had right now: free RAM above the kernel's reserve,
- * plus clean page-cache pages (they can always be dropped and read again). */
+ * plus the page cache's and the block cache's clean pages (they can
+ * always be dropped and read again: mm/reclaim.h). */
 static int64_t takeable_pages(void)
 {
     struct pmm_stats stats;
     pmm_get_stats(&stats);
-    return (int64_t)stats.free_pages + (int64_t)page_cache_clean_pages() -
+    return (int64_t)stats.free_pages + (int64_t)reclaim_clean_pages() -
            (int64_t)USER_MEMORY_RESERVE_PAGES;
 }
 
@@ -126,9 +127,10 @@ phys_addr_t user_page_alloc(void)
             if (frame != PHYS_NULL)
                 return frame;
         }
-        /* Short of RAM: clean page-cache pages are the one thing that can
-         * be given back at once. Nothing more to drop - give up. */
-        if (page_cache_reclaim(RECLAIM_BATCH) == 0)
+        /* Short of RAM: clean cache pages (the page cache's, then the
+         * block cache's) are the one thing that can be given back at
+         * once. Nothing more to drop - give up. */
+        if (reclaim_clean_memory(RECLAIM_BATCH, RECLAIM_MAY_WAIT) == 0)
             break;
     }
     return PHYS_NULL;

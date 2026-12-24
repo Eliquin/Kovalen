@@ -6,9 +6,10 @@
  * is theirs to decide, so they are custom elements, not KUI_SCROLL
  * containers. Until 1.4 they drew look's old scroll bar by hand. This is
  * the toolkit's bar for them, in the look the owner decided
- * (DEFAULT_LOOK.md batch 2, B, "Argus"): at rest exactly the bar kui's own
- * scroll containers draw (paint.c scroll_bar shares kui__scroll_thumb with
- * it, so the two can't drift apart): a 4-point pill 2 points in from the
+ * (DEFAULT_LOOK.md batch 2, B, "Argus"). Since 1.6 kui's own scroll
+ * containers use it too (paint.c scroll_bar draws it, core.c drives it:
+ * kui__container_bar), so their bars drag, page and light up the same
+ * way and the two can't drift apart. At rest: a 4-point pill 2 points in from the
  * far edge, at least 24 points long, in scroll-thumb; with the pointer on
  * the bar a faint track (scroll-track) 10 points wide behind a 6-point
  * pill; on the thumb scroll-thumb-near; while dragged scroll-thumb-drag.
@@ -23,7 +24,7 @@
 #include "kui/internal.h"
 
 /* The thumb along a track: where it starts (from the track's start) and
- * how long it is, both pixels. Shared with paint.c's scroll containers. */
+ * how long it is, both pixels. */
 void kui__scroll_thumb(int32_t track, int32_t min_length, int64_t visible, int64_t total,
                        int64_t position, int64_t range, int32_t *at, int32_t *length)
 {

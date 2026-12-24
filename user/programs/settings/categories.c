@@ -28,7 +28,7 @@
  *     Region
  *   Accessibility
  *   Privacy & Security trusted places, randomness
- *     Firewall, AI and agents                 (later: App permissions)
+ *     Firewall, AI and agents, Microphone, Camera   (later: Location)
  *   Power & Battery, Storage
  *   About              the summary of both
  *     Software, Hardware
@@ -64,11 +64,13 @@ const struct category categories[] = {
     { &page_security, -1 },         /* 19: Privacy & Security */
     { &page_firewall, 19 },
     { &page_agents, 19 },
-    { &page_power, -1 },            /* 22 */
+    { &page_microphone, 19 },
+    { &page_camera, 19 },
+    { &page_power, -1 },            /* 24 */
     { &page_storage, -1 },
-    { &page_about, -1 },            /* 24 */
-    { &page_software, 24 },
-    { &page_hardware, 24 },
+    { &page_about, -1 },            /* 26 */
+    { &page_software, 26 },
+    { &page_hardware, 26 },
 };
 const int category_count = (int)(sizeof categories / sizeof categories[0]);
 

@@ -733,6 +733,7 @@ const char *driver_kind_name(uint8_t kind)
     case HWINFO_DRIVER_BUS:         return "Buses";
     case HWINFO_DRIVER_SYSTEM:      return "System";
     case HWINFO_DRIVER_FILE_SYSTEM: return "File systems";
+    case HWINFO_DRIVER_CAMERA:      return "Cameras";
     }
     return "Other";
 }

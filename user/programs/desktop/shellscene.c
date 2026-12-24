@@ -11,7 +11,10 @@
  * and high contrast (TK9). The clock is fixed (Wednesday 23
  * December 2026, 15:42), so the panel and the calendar draw the same
  * every time. What the machine has (Wi-Fi, a sound card, a battery) is
- * whatever the test machine has; the pictures are taken on QEMU.
+ * whatever the test machine has; the pictures are taken on QEMU. The
+ * sound flyout lists made-up apps (volume_use_fixed), and is drawn folded
+ * and scrolled too, with what its speakers, sliders, Apps line, keys,
+ * wheel and bar do checked by their names (volume_scene).
  *
  * Why: the shell's look is about to change (PLAN.md, the shell's stages:
  * the theme, the items, the position); its pictures before and after
@@ -88,10 +91,13 @@ struct shot {
     uint64_t contrast;                  /* high contrast's (TK9)             */
 };
 static const struct shot shots[] = {
-    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x66bb0be90c939b9eull, 0x3e3c56ba9e3b7c40ull, 0x8d1ed77781033869ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
+    { "shell-panel", 0x60cdc466c8bc383cull, 0xe05cf96bd89accc1ull, 0xbe27f250911698dfull }, { "shell-launcher", 0x141ae6661beb4db6ull, 0x41cd00f121e28768ull, 0x6dfafc6edfccc822ull }, { "shell-windows", 0xa3dfb8d6b06231c5ull, 0xf5eee69d5c985ef9ull, 0x9c4a77d19f942285ull },
     { "shell-calendar", 0x6cf09bb4a341b94full, 0xf3015a4729602abeull, 0x19af1cd6eb5777ffull }, { "shell-power", 0xe35b7661008919bdull, 0x6e6995f6dc131171ull, 0x66fa9501b0ffc025ull }, { "shell-notify", 0x7a73a19bbccf3f3eull, 0x027f4fddf9404777ull, 0x566c3034d5d000caull },
-    { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0xe64caba9e80f51e5ull, 0x1b3f8c1febfab82aull, 0x4136a27da31f14e7ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
+    { "shell-network", 0x96f7adcaf7a3d94cull, 0xf063674f55f81b79ull, 0x6d26a4a2bff10bc0ull }, { "shell-volume", 0x2b4b3575d319c157ull, 0xe4c3e8e1403156b7ull, 0xbfa355d034b9fe95ull }, { "shell-tray", 0xb78b5c79f6565bb8ull, 0xd1e34c1663a386bdull, 0xf44c46de7ca7ad81ull },
 };
+
+static const struct audio_program scene_programs[6];
+static struct audio_info scene_sound;
 
 static void open_for(const char *name)
 {
@@ -109,8 +115,11 @@ static void open_for(const char *name)
         panel_open_part("bell");
     else if (strcmp(name, "shell-network") == 0)
         panel_open_part("network");
-    else if (strcmp(name, "shell-volume") == 0)
+    else if (strcmp(name, "shell-volume") == 0) {
+        /* made-up apps, the same every time (the machine's own master) */
+        volume_use_fixed(&scene_sound, scene_programs, 3);
         panel_open_part("volume");
+    }
     else if (strcmp(name, "shell-tray") == 0)
         panel_open_part("tray");
 }
@@ -298,6 +307,286 @@ static int look_shots(struct gfx_surface *screen, struct window *win)
     return failures;
 }
 
+
+/* ------------------------------------------------ the sound flyout -- */
+
+/* The apps the flyout lists in the pictures, in place of whatever the
+ * test machine plays: Music playing at 80 %, Settings paused at full
+ * volume, and a program the Applications list doesn't know (its own name
+ * and the generic icon) muted at 40 %. The master is the machine's own. */
+static const struct audio_program scene_programs[6] = {
+    { .pid = 101, .volume = 80, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "music" },
+    { .pid = 102, .volume = 100, .flags = 0, .streams = 1, .name = "settings" },
+    { .pid = 103, .volume = 40, .flags = AUDIO_PROGRAM_MUTED, .streams = 2, .name = "audiotest" },
+    /* more than the four in sight: the list scrolls */
+    { .pid = 104, .volume = 55, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "calc" },
+    { .pid = 105, .volume = 70, .flags = 0, .streams = 1, .name = "paint" },
+    { .pid = 106, .volume = 25, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "notepad" },
+};
+
+/* (scene_sound: the machine's sound card, read once by shell_scene) */
+
+static void use_programs(int count)
+{
+    volume_use_fixed(&scene_sound, scene_programs, count);
+}
+
+/* The open flyout's line for the part named `name` (NULL: its first
+ * line), copied to `line`; false if there is none. */
+static bool flyout_line(const char *name, char *line, size_t size)
+{
+    static char all[4096];
+    volume_flyout_describe(all, sizeof all);
+    char want[96];
+    snprintf(want, sizeof want, "name=\"%s\"", name != NULL ? name : "Sound");
+    for (const char *at = all; *at != '\0';) {
+        const char *end = strchr(at, '\n');
+        size_t len = end != NULL ? (size_t)(end - at) : strlen(at);
+        if (len < size) {
+            memcpy(line, at, len);
+            line[len] = '\0';
+            if (strstr(line, want) != NULL)
+                return true;
+        }
+        if (end == NULL)
+            break;
+        at = end + 1;
+    }
+    line[0] = '\0';
+    return false;
+}
+
+/* Does the part's line hold `what`? */
+static bool flyout_has(const char *name, const char *what)
+{
+    char line[256];
+    return flyout_line(name, line, sizeof line) && strstr(line, what) != NULL;
+}
+
+static void flyout_key(uint16_t key, uint16_t modifiers)
+{
+    struct input_event e = { .type = INPUT_EVENT_KEY, .key = key, .action = KEY_ACTION_PRESS,
+                             .modifiers = modifiers };
+    if (popup.key != NULL)
+        popup.key(&e);
+}
+
+static void flyout_pointer(int32_t x, int32_t y, uint32_t buttons, uint32_t changed, int wheel)
+{
+    struct input_event e = { .type = INPUT_EVENT_POINTER, .x = x, .y = y, .buttons = buttons,
+                             .changed = changed, .wheel = wheel };
+    if (popup.pointer != NULL)
+        popup.pointer(&e);
+}
+
+static void flyout_click(int32_t x, int32_t y)
+{
+    flyout_pointer(x, y, BUTTON_LEFT, BUTTON_LEFT, 0);
+    flyout_pointer(x, y, 0, BUTTON_LEFT, 0);
+}
+
+#define VCHECK(condition, ...) do {                                             \
+        if (!(condition)) {                                                     \
+            printf("desktop shell scene: sound flyout: " __VA_ARGS__);          \
+            printf("\n");                                                       \
+            failures++;                                                         \
+        }                                                                       \
+    } while (0)
+
+/* The flyout's pictures (folded, and scrolled with the keys' ring on the
+ * last app's speaker, in each theme) and what it does: speakers mute
+ * one app alone, the master stays, the list folds and that is kept, the
+ * keys reach every part, the wheel and the bar scroll. */
+static int volume_scene(struct gfx_surface *screen, const char *folder)
+{
+    int failures = 0;
+    struct settings *saved = desktop.settings;
+    desktop.settings = settings_open_in(folder, "desktop");
+    VCHECK(desktop.settings != NULL, "a settings file in %s", folder);
+
+    static const struct { const char *name; uint64_t dark, light, contrast; } pics[] = {
+        { "shell-volume-folded", 0xdc8fb531eef87484ull, 0xe83661545db347f6ull, 0xf89a6222de9e488full },
+        { "shell-volume-scrolled", 0x1c50769e2cb14133ull, 0x770218b10e5c994cull, 0x34a0b85e51fe3922ull },
+    };
+    static const char *const suffix[] = { "", "-light", "-contrast" };
+    for (int look_i = 0; look_i <= 2; look_i++) {
+        desktop.choices.dark = look_i != 1;
+        desktop.choices.high_contrast = look_i == 2;
+        shell_look_refresh();
+        for (size_t i = 0; i < sizeof pics / sizeof pics[0]; i++) {
+            popup_close();
+            bool folded = i == 0;
+            use_programs(folded ? 3 : 6);
+            panel_open_part("volume");
+            VCHECK(popup.kind == POPUP_VOLUME, "it opens");
+            if (popup.kind != POPUP_VOLUME)
+                continue;
+            if (folded) {
+                flyout_key(KEY_TAB, 0);         /* master speaker, slider, Apps */
+                flyout_key(KEY_TAB, 0);
+                flyout_key(KEY_TAB, 0);
+                flyout_key(KEY_SPACE, 0);       /* folds it; the ring stays on it */
+            } else {
+                flyout_key(KEY_TAB, MOD_LEFT_SHIFT);    /* backwards: the last part */
+                flyout_key(KEY_TAB, MOD_LEFT_SHIFT);    /* the last app's speaker   */
+            }
+            gfx_reset_clip(screen);
+            compose_scene(screen);
+            char name[64];
+            snprintf(name, sizeof name, "%s%s", pics[i].name, suffix[look_i]);
+            uint64_t want = look_i == 0 ? pics[i].dark : look_i == 1 ? pics[i].light
+                                                                     : pics[i].contrast;
+            if (golden_check("desktop", name, screen, want) < 0)
+                failures++;
+            if (folded) {
+                VCHECK(flyout_has("Apps", "state=folded focused"), "Space folds the list");
+                flyout_key(KEY_ENTER, 0);       /* and Enter opens it again */
+                VCHECK(flyout_has("Apps", "state=open"), "Enter unfolds it");
+            } else {
+                VCHECK(flyout_has("Mute Notepad", "focused") &&
+                       !flyout_has("Mute Notepad", "hidden") &&
+                       flyout_has("Mute Music", "hidden"),
+                       "Shift+Tab reaches the last app and scrolls it into sight");
+            }
+        }
+    }
+    desktop.choices.dark = 1;
+    desktop.choices.high_contrast = 0;
+    shell_look_refresh();
+
+    /* What it does, in the dark theme with three apps. */
+    popup_close();
+    use_programs(3);
+    panel_open_part("volume");
+    if (popup.kind != POPUP_VOLUME) {
+        VCHECK(false, "it opens for the checks");
+        goto out;
+    }
+    char first[256];
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "apps=open") && strstr(first, "rows=3") &&
+           strstr(first, "status=\"1 playing\""), "three apps, one playing: %s", first);
+    VCHECK(flyout_has("Mute Music", "state=sounding") &&
+           flyout_has("Settings volume", "value=100") &&
+           flyout_has("Unmute audiotest", "state=muted"),
+           "each app by the name the person knows, with its state");
+    unsigned master_before = scene_sound.volume;
+    char master_line[256];
+    flyout_line("Master volume", master_line, sizeof master_line);
+
+    /* A click on Music's speaker mutes Music alone. Its row is the first:
+     * the speaker at the flyout's left, 32 below the row's top. */
+    struct gfx_rect p = popup.rect;
+    int32_t music_speaker_x = p.x + 28, music_speaker_y = p.y + 118 + 35;
+    flyout_click(music_speaker_x, music_speaker_y);
+    VCHECK(flyout_has("Unmute Music", "state=muted"), "a click on its speaker mutes Music");
+    VCHECK(flyout_has("Mute Settings", "state=sounding") && flyout_has("Master volume", "value="),
+           "the other apps play on");
+    char master_now[256];
+    flyout_line("Master volume", master_now, sizeof master_now);
+    VCHECK(strcmp(master_line, master_now) == 0 && flyout_has("Mute all sound", "sounding") ==
+           (strstr(master_line, "muted") == NULL), "the master stays: %s", master_now);
+    flyout_click(music_speaker_x, music_speaker_y);
+    VCHECK(flyout_has("Mute Music", "state=sounding"), "a second click unmutes it");
+
+    /* The keys: Tab to Music's slider (master speaker, master slider,
+     * Apps, Music's speaker, Music's slider), End, Left, Home. */
+    for (int i = 0; i < 5; i++)
+        flyout_key(KEY_TAB, 0);
+    VCHECK(flyout_has("Music volume", "focused"), "five Tabs reach Music's slider");
+    flyout_key(KEY_END, 0);
+    VCHECK(flyout_has("Music volume", "value=100"), "End: 100 %%");
+    flyout_key(KEY_LEFT, 0);
+    VCHECK(flyout_has("Music volume", "value=95"), "Left: 5 %% less");
+    flyout_key(KEY_HOME, 0);
+    VCHECK(flyout_has("Music volume", "value=0"), "Home: 0 %%");
+    flyout_key(KEY_TAB, MOD_LEFT_SHIFT);
+    flyout_key(KEY_SPACE, 0);
+    VCHECK(flyout_has("Unmute Music", "muted"), "Space on its speaker mutes it");
+    flyout_key(KEY_SPACE, 0);
+    VCHECK(flyout_has("Mute Music", "state=sounding") && flyout_has("Music volume", "value=30"),
+           "and unmutes it, at 30 %% when it was at 0");
+    flyout_line("Master volume", master_now, sizeof master_now);
+    VCHECK(scene_sound.volume == master_before && strcmp(master_line, master_now) == 0,
+           "the keys on an app leave the master alone: %s", master_now);
+
+    /* The Apps line folds the list; it is kept (the settings file), and
+     * a new desktop (the setting read again) finds it folded. */
+    flyout_click(p.x + p.w / 2, p.y + 86 + 14);
+    VCHECK(flyout_has("Apps", "state=folded") && !flyout_has("Music volume", "value"),
+           "a click on Apps folds the list");
+    VCHECK(popup.rect.h == 118 + 36, "folded, the flyout is shorter: %d", popup.rect.h);
+    if (desktop.settings != NULL) {
+        struct settings *again = settings_open_in(folder, "desktop");
+        VCHECK(again != NULL && !settings_get_bool(again, "sound", "apps_open", true),
+               "the folded list is kept");
+        if (again != NULL)
+            settings_close(again);
+    }
+    popup_close();
+    use_programs(3);                    /* reads the setting again */
+    panel_open_part("volume");
+    VCHECK(flyout_has("Apps", "state=folded"), "and found folded next time");
+    flyout_click(popup.rect.x + popup.rect.w / 2, popup.rect.y + 86 + 14);
+    VCHECK(flyout_has("Apps", "state=open"), "a click opens it again");
+
+    /* Six apps: four in sight; the wheel over the list scrolls, the
+     * wheel over a slider moves that slider, the bar drags. */
+    popup_close();
+    use_programs(6);
+    panel_open_part("volume");
+    p = popup.rect;
+    VCHECK(p.h == 118 + 4 * 52 + 36, "four rows in sight: %d", p.h);
+    VCHECK(flyout_has("Mute Calculator", "sounding") && !flyout_has("Mute Calculator", "hidden") &&
+           flyout_has("Mute Paint", "hidden"), "the fifth and sixth out of sight");
+    int32_t name_y = p.y + 118 + 10;    /* over Music's name: no slider there */
+    flyout_pointer(p.x + 150, name_y, 0, 0, -1);
+    VCHECK(strstr((flyout_line(NULL, first, sizeof first), first), "first=1") != NULL,
+           "the wheel scrolls the list: %s", first);
+    flyout_pointer(p.x + 150, name_y, 0, 0, -5);
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "first=2") != NULL, "no further than the end: %s", first);
+    VCHECK(!flyout_has("Mute Notepad", "hidden"), "the last app in sight");
+    flyout_pointer(p.x + 150, name_y, 0, 0, 5);
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "first=0") != NULL, "and back to the top: %s", first);
+    /* the wheel over Settings' slider (the second row's) */
+    int32_t settings_slider_y = p.y + 118 + 52 + 35;
+    flyout_pointer(p.x + 150, settings_slider_y, 0, 0, -2);
+    VCHECK(flyout_has("Settings volume", "value=90"), "the wheel over a slider moves it");
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "first=0") != NULL, "and doesn't scroll the list");
+    /* the bar: its thumb at the top, dragged to the bottom */
+    int32_t bar_x = p.x + p.w - 8, bar_top = p.y + 118 + 6;
+    flyout_pointer(bar_x, bar_top, BUTTON_LEFT, BUTTON_LEFT, 0);
+    VCHECK(popup.grabbed, "the bar's thumb is held");
+    flyout_pointer(bar_x, bar_top + 400, BUTTON_LEFT, 0, 0);
+    flyout_pointer(bar_x, bar_top + 400, 0, BUTTON_LEFT, 0);
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "first=2") != NULL && !popup.grabbed,
+           "dragged to the end, let go: %s", first);
+    /* a click on the bar's track above the thumb: a page back */
+    flyout_click(bar_x, bar_top);
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "first=0") != NULL, "the track pages back: %s", first);
+
+    /* None making sound: the flyout says so. */
+    popup_close();
+    use_programs(0);
+    panel_open_part("volume");
+    flyout_line(NULL, first, sizeof first);
+    VCHECK(strstr(first, "rows=0") && strstr(first, "status=\"none\""), "no apps: %s", first);
+    VCHECK(popup.rect.h == 118 + 30 + 36, "a line saying so: %d", popup.rect.h);
+out:
+    popup_close();
+    use_programs(3);                    /* back as the main pictures had it */
+    if (desktop.settings != NULL)
+        settings_close(desktop.settings);
+    desktop.settings = saved;
+    use_programs(3);                    /* (the setting: open, as by default) */
+    return failures;
+}
+
 int shell_scene(void)
 {
     desktop.width = 1280;
@@ -339,6 +628,11 @@ int shell_scene(void)
     }
 
     int failures = 0;
+    /* The sound card's master, for the sound flyout's made-up apps. */
+    if (audio_info(&scene_sound) != 0) {
+        printf("desktop shell scene: no sound card to draw the sound flyout with\n");
+        failures++;
+    }
     /* dark, light, then high contrast (TK9: over the dark theme, as the
      * person who turns it on may have either) */
     for (int light = 0; light <= 2; light++) {
@@ -382,6 +676,19 @@ int shell_scene(void)
     }
     popup_close();
     desktop.choices.high_contrast = 0;
+    /* The sound flyout's apps (24 December 2026): folded, scrolled, and
+     * what its parts do; its settings in a folder of its own. */
+    char folder[64];
+    snprintf(folder, sizeof folder, "/tmp/desktop-shell-%lld", (long long)getpid());
+    if (dir_create(folder) == 0) {
+        failures += volume_scene(&screen, folder);
+        struct op_report r;
+        report_init(&r);
+        delete_tree(folder, &r, NULL);
+    } else {
+        printf("desktop shell scene: couldn't make %s\n", folder);
+        failures++;
+    }
     /* Shell stage 2: the items rearranged - the clock at the end, the
      * bell and the sound hidden, the open apps in the centre - in the
      * dark theme, with the launcher and the calendar opening under
@@ -419,13 +726,13 @@ int shell_scene(void)
         int32_t gap;
         uint64_t expected;
     } shape_shots[] = {
-        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x98fb228f3cc1e503ull },
-        { "shell-left", "apps", "left", 56, false, 4, 0xa7a711afa08ef884ull },
+        { "shell-bottom", "apps", "bottom", 28, false, 4, 0x999a75c81d4b37eaull },
+        { "shell-left", "apps", "left", 56, false, 4, 0xcb76eec1f88ebca5ull },
         { "shell-left-calendar", "clock", "left", 56, false, 4, 0xd962c62ce4e48a0bull },
         { "shell-right", "windows", "right", 56, false, 4, 0x5cf2d2978f1c5515ull },
         { "shell-right-wide", "windows", "right", 200, false, 4, 0xc0ae7f5620f5a223ull },
         { "shell-top-thick", "power", "top", 48, false, 4, 0x72494bdf07dd5209ull },
-        { "shell-gap0", "apps", "top", 28, false, 0, 0xf6dc916fbe07aa22ull },
+        { "shell-gap0", "apps", "top", 28, false, 0, 0xca456ba95b2c790full },
         { "shell-autohide", NULL, "top", 28, true, 4, 0x4744ba7c5cbed732ull },
     };
     for (size_t i = 0; i < sizeof shape_shots / sizeof shape_shots[0]; i++) {

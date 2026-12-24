@@ -32,6 +32,7 @@
 #include <stddef.h>
 #include "abi/clipboard.h"
 #include "abi/audio.h"
+#include "abi/camera.h"
 
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
@@ -265,6 +266,10 @@ enum syscall_number {
      * times (K236; abi/file.h, FILE TIMES, has the rules). */
     SYS_FILE_TIMES      = 96, /* (uint32_t op = FILE_TIMES_*, uint64_t a, uint64_t b,
                                *  uint32_t flags)                         -> 0 */
+    /* The camera: who may use it, its pictures in shared memory, the
+     * switch, the indicator's list (abi/camera.h). */
+    SYS_CAMERA          = 97, /* (uint32_t op, uint64_t a, uint64_t b, uint64_t c,
+                               *  uint64_t d)                             -> see abi/camera.h */
     SYS_COUNT
 };
 

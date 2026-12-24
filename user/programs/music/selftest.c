@@ -2366,6 +2366,296 @@ static bool test_window(void)
     return true;
 }
 
+/* ---------------------------------------------- scrolling, clicking -- */
+
+/* The list's "scroll=Y/MAX" from the meaning tree (its line has first=):
+ * what an agent reads, and the numbers the bar is drawn from. */
+static bool list_scroll(kui_app *a, int *y, int *most)
+{
+    static char text[262144];
+    size_t n = kui_meaning(kui_app_ui(a), text, sizeof text);
+    if (n >= sizeof text)
+        return false;
+    for (char *line = text; line != NULL && *line; ) {
+        char *end = strchr(line, '\n');
+        if (end != NULL)
+            *end = '\0';
+        char *at = strstr(line, " first=");
+        char *sc = at != NULL ? strstr(at, " scroll=") : NULL;
+        if (sc != NULL) {
+            const char *c = sc + 8;     /* past " scroll=" */
+            int v[2] = { 0, 0 };
+            for (int k = 0; k < 2; k++) {
+                if (*c < '0' || *c > '9')
+                    return false;
+                while (*c >= '0' && *c <= '9' && v[k] < 100000000)
+                    v[k] = v[k] * 10 + (*c++ - '0');
+                if (k == 0 && *c++ != '/')
+                    return false;
+            }
+            *y = v[0];
+            *most = v[1];
+            return true;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* The last item of the shown view is in sight inside the list, and the
+ * list is scrolled to its end (the bar's thumb at the bottom). */
+static bool at_end(kui_app *a, const char *view, const char *how)
+{
+    long count = item_count();
+    kui_id last = kui_child_id(ui_list_id(), kui_key_n(showing_tiles() ? "tile" : "row",
+                                                       (uint64_t)(count - 1)));
+    struct gfx_rect lr, ir;
+    int y = -1, most = -1;
+    bool ok = count > 0 && kui_rect_of(kui_app_ui(a), ui_list_id(), &lr) &&
+              kui_rect_of(kui_app_ui(a), last, &ir) && ir.y >= lr.y &&
+              ir.y + ir.h <= lr.y + lr.h && list_scroll(a, &y, &most) && most > 0 && y == most;
+    if (!ok)
+        printf("music selftest: %s, %s: the last of %ld items not reached (scroll %d of %d)\n",
+               view, how, count, y, most);
+    return ok;
+}
+
+static void wheel_down(kui_app *a, int32_t x, int32_t y, uint64_t *clock, int times)
+{
+    int at = 0, most = 1;
+    for (int i = 0; i < times && !(list_scroll(a, &at, &most) && at == most); i++) {
+        *clock += 20;
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_WHEEL, .x = x, .y = y,
+                               .delta = 3, .time_ms = *clock };
+        kui_app_event(a, &e);
+        scene_step(a, clock, NULL);
+    }
+}
+
+/* Each view scrolled to its end three ways - the wheel over its rows or
+ * tiles, the scroll bar's thumb dragged, the End key - at 100% and 150%
+ * (the owner, 24 December 2026: only the Songs view scrolled right: the
+ * wheel over a tile or a queue row went to an element that dropped it,
+ * and kui's bar couldn't be taken hold of). Then a tile: a click
+ * chooses it and opens nothing, a double-click opens it, Enter opens it,
+ * an agent opens it by name, its menu comes by kui_act. */
+static bool test_scrolling(void)
+{
+    kui_app *a = NULL;
+    uint64_t clock = 1000;
+    CHECK(scene_open_big(&a, 160) == 0);
+    static const enum view views[] = { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS,
+                                       VIEW_QUEUE };
+    uint32_t *ids = calloc(app.lib.count, sizeof *ids);
+    CHECK(ids != NULL);
+    for (size_t i = 0; i < app.lib.count; i++)
+        ids[i] = app.lib.songs[i].id;
+    CHECK(queue_set(&app.queue, ids, app.lib.count, 0) == 0);
+    free(ids);
+    for (uint32_t scale = 100; scale <= 150; scale += 50) {
+        struct kui_choices c = *kui_get_choices(NULL);
+        c.scale = scale;
+        CHECK(kui_app_follow(a, &c, kui_system_theme(c.dark)) >= 0);   /* the scale */
+        for (size_t v = 0; v < sizeof views / sizeof views[0]; v++) {
+            const char *name = views[v] == VIEW_SONGS ? "Songs" : views[v] == VIEW_ALBUMS
+                             ? "Albums" : views[v] == VIEW_ARTISTS ? "Artists"
+                             : views[v] == VIEW_FOLDERS ? "Folders" : "Queue";
+            for (int how = 0; how < 3; how++) {
+                app_set_view(views[v]);
+                app.list_generation++;          /* a fresh list, from the top */
+                scene_changed(a);
+                scene_step(a, &clock, NULL);
+                scene_step(a, &clock, NULL);
+                CHECK(item_count() > 20);
+                struct gfx_rect lr;
+                CHECK(kui_rect_of(kui_app_ui(a), ui_list_id(), &lr));
+                int y = -1, most = -1;
+                CHECK(list_scroll(a, &y, &most) && y == 0 && most > 0);
+                if (how == 0) {                 /* the wheel over an item */
+                    wheel_down(a, lr.x + lr.w / 3, lr.y + lr.h / 2, &clock, 200);
+                } else if (how == 1) {          /* the thumb, top to past the end */
+                    int32_t x = lr.x + lr.w - kui_scaled(5, scale);
+                    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, lr.y + 4, &clock);
+                    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, lr.y + 4, &clock);
+                    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, lr.y + lr.h / 2, &clock);
+                    scene_step(a, &clock, NULL);
+                    CHECK(list_scroll(a, &y, &most) && y > 0 && y < most);
+                    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, lr.y + lr.h + 300, &clock);
+                    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, lr.y + lr.h + 300, &clock);
+                    scene_step(a, &clock, NULL);
+                    CHECK(app.group_open < 0);  /* the bar opened nothing */
+                } else {                        /* the keys */
+                    win_app = a;
+                    win_clock = clock;
+                    win_focus_list();
+                    win_key(KUI_KEY_END, 0);
+                    clock = win_clock;
+                    CHECK(app.selected == item_count() - 1);
+                }
+                scene_step(a, &clock, NULL);
+                if (!at_end(a, name, how == 0 ? "wheel" : how == 1 ? "bar" : "End"))
+                    CHECK(!"scrolled to the end");
+                /* and back to the top by the bar's track: a page at a time */
+                if (how == 1) {
+                    int32_t x = lr.x + lr.w - kui_scaled(5, scale);
+                    for (int k = 0; k < 200 && list_scroll(a, &y, &most) && y > 0; k++) {
+                        scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, lr.y + 2, &clock);
+                        scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, lr.y + 2, &clock);
+                        scene_step(a, &clock, NULL);
+                    }
+                    CHECK(list_scroll(a, &y, &most) && y == 0);
+                }
+            }
+        }
+    }
+    struct kui_choices c = *kui_get_choices(NULL);
+    CHECK(kui_app_follow(a, &c, kui_system_theme(c.dark)) >= 0);   /* the scale */
+
+    /* Albums: a click chooses, a double-click opens, Enter opens */
+    app_set_view(VIEW_ALBUMS);
+    app.list_generation++;
+    scene_changed(a);
+    scene_step(a, &clock, NULL);
+    scene_step(a, &clock, NULL);
+    int32_t x, y;
+    kui_id tile2 = kui_child_id(ui_list_id(), kui_key_n("tile", 2));
+    CHECK(scene_center(a, tile2, &x, &y));
+    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+    scene_step(a, &clock, NULL);
+    CHECK(app.selected == 2 && app.group_open < 0);
+    CHECK(kui_focused(kui_app_ui(a)) == ui_list_id());
+    clock += 1000;                              /* not a double-click */
+    kui_id tile1 = kui_child_id(ui_list_id(), kui_key_n("tile", 1));
+    CHECK(scene_center(a, tile1, &x, &y));
+    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+    scene_step(a, &clock, NULL);
+    CHECK(app.selected == 1 && app.group_open < 0);
+    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+    scene_step(a, &clock, NULL);
+    CHECK(app.group_open >= 0);                 /* the second click opened it */
+    win_app = a;
+    win_clock = clock;
+    win_key(KUI_KEY_BACKSPACE, 0);
+    CHECK(app.group_open < 0 && showing_tiles());
+    win_focus_list();
+    win_key(KUI_KEY_HOME, 0);
+    win_key(KUI_KEY_ENTER, 0);
+    CHECK(app.group_open >= 0);
+    win_key(KUI_KEY_BACKSPACE, 0);
+    /* an agent: chooses by name, opens with ACTIVATE, asks for its menu */
+    scene_step(a, &clock, NULL);
+    CHECK(kui_act_choose(kui_app_ui(a), ui_list_id(), KUI_WHAT_PRESS, 3, 0, KUI_SOURCE_AGENT,
+                         7) == 0);
+    scene_step(a, &clock, NULL);
+    CHECK(app.selected == 3 && app.group_open < 0);
+    CHECK(kui_act(kui_app_ui(a), kui_child_id(ui_list_id(), kui_key_n("tile", 3)), KUI_ACT_MENU,
+                  KUI_SOURCE_AGENT, 7) == 0);
+    scene_step(a, &clock, NULL);
+    CHECK(app.menu_open && app.menu_tile);
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(!app.menu_open);
+    CHECK(kui_act_choose(kui_app_ui(a), ui_list_id(), KUI_WHAT_ACTIVATE, 3, 0, KUI_SOURCE_AGENT,
+                         7) == 0);
+    scene_step(a, &clock, NULL);
+    CHECK(app.group_open >= 0);
+    /* the same in Artists and Folders: a click only chooses */
+    static const enum view more[] = { VIEW_ARTISTS, VIEW_FOLDERS };
+    for (size_t v = 0; v < 2; v++) {
+        app_set_view(more[v]);
+        app.list_generation++;
+        scene_changed(a);
+        scene_step(a, &clock, NULL);
+        scene_step(a, &clock, NULL);
+        clock += 1000;
+        CHECK(scene_center(a, kui_child_id(ui_list_id(), kui_key_n("tile", 4)), &x, &y));
+        scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+        scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+        scene_step(a, &clock, NULL);
+        CHECK(app.selected == 4 && app.group_open < 0);
+        scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+        scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+        scene_step(a, &clock, NULL);
+        CHECK(app.group_open >= 0);
+    }
+    scene_close(a);
+    win_app = NULL;
+    return true;
+}
+
+/* ------------------------------------------------------- own volume -- */
+
+/* The owner (24 December 2026): Music's slider and mute change Music's
+ * own volume only - its program volume, the number the panel's flyout
+ * shows on Music's row - never the master. Through the real kernel: a
+ * change before Music has a stream waits; a silent stream makes Music
+ * known and the change is handed over; mute likewise; a change made in
+ * the flyout (the program volume set from outside) shows in Music; and
+ * the master's volume and mute never move. */
+static bool own_row(struct audio_program *out)
+{
+    struct audio_program all[AUDIO_PROGRAMS_MAX];
+    long n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    for (long i = 0; i < n && i < (long)AUDIO_PROGRAMS_MAX; i++)
+        if (all[i].pid == getpid()) {
+            *out = all[i];
+            return true;
+        }
+    return false;
+}
+
+static bool test_own_volume(void)
+{
+    struct audio_info before, after;
+    if (audio_info(&before) == -ENODEV) {
+        printf("music selftest: own volume: no sound device, the kernel part not run\n");
+        return true;
+    }
+    CHECK(audio_info(&before) == 0);
+    app_reset();
+    app.volume = 100;
+    app.no_device = false;
+    /* before Music has a stream: kept, the master untouched */
+    struct audio_program row;
+    CHECK(!own_row(&row));
+    cmd_set_volume(40);
+    CHECK(app.volume == 40 && app.volume_pending && !app.muted);
+    CHECK(audio_info(&after) == 0 && after.volume == before.volume &&
+          (after.flags & AUDIO_FLAG_MUTED) == (before.flags & AUDIO_FLAG_MUTED));
+    /* a stream: Music is listed, and the 40 is handed over */
+    struct audio_stream_config silent = { AUDIO_FORMAT_S16, 2, 48000, 0, 0, 0, { 0, 0 } };
+    int stream = audio_stream_open(&silent);
+    CHECK(stream >= 0);
+    check_audio();
+    CHECK(!app.volume_pending && own_row(&row) && row.volume == 40 &&
+          !(row.flags & AUDIO_PROGRAM_MUTED));
+    /* the slider again, then mute: Music's row only */
+    cmd_set_volume(25);
+    CHECK(own_row(&row) && row.volume == 25 && app.volume == 25);
+    cmd_toggle_mute();
+    CHECK(app.muted && own_row(&row) && (row.flags & AUDIO_PROGRAM_MUTED) && row.volume == 25);
+    CHECK(audio_info(&after) == 0 && after.volume == before.volume &&
+          (after.flags & AUDIO_FLAG_MUTED) == (before.flags & AUDIO_FLAG_MUTED));
+    /* moving the slider up unmutes Music (as before kui) */
+    cmd_set_volume(30);
+    CHECK(!app.muted && own_row(&row) && !(row.flags & AUDIO_PROGRAM_MUTED) && row.volume == 30);
+    /* the flyout's row moved (the program volume set from outside): Music
+     * shows it at its next look */
+    CHECK(audio_program_volume(getpid(), 65, true) == 0);
+    check_audio();
+    CHECK(app.volume == 65 && app.muted);
+    CHECK(audio_info(&after) == 0 && after.volume == before.volume &&
+          (after.flags & AUDIO_FLAG_MUTED) == (before.flags & AUDIO_FLAG_MUTED));
+    /* 100 and not muted: the kernel forgets the name's volume (K116) */
+    CHECK(audio_program_volume(getpid(), 100, false) == 0);
+    CHECK(handle_close(stream) == 0);
+    app_reset();
+    return true;
+}
+
 /* --------------------------------------------------------------- main -- */
 
 int music_selftest(int argc, char **argv)
@@ -2377,6 +2667,8 @@ int music_selftest(int argc, char **argv)
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
         { "fuzz", test_fuzz }, { "playlists", test_playlists }, { "speed", test_speed }, { "pictures", test_pictures }, { "window", test_window },
+        { "scrolling", test_scrolling },
+        { "own volume", test_own_volume },
     };
     int failed = 0;
     uint64_t start = uptime_ms();

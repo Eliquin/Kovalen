@@ -22,6 +22,18 @@ void kobject_get(struct kobject *object)
     KASSERT(old > 0 && old < UINT32_MAX);
 }
 
+bool kobject_try_get(struct kobject *object)
+{
+    uint32_t old = __atomic_load_n(&object->references, __ATOMIC_RELAXED);
+    do {
+        if (old == 0)
+            return false;               /* its destroy runs, or is about to */
+        KASSERT(old < UINT32_MAX);
+    } while (!__atomic_compare_exchange_n(&object->references, &old, old + 1, true,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return true;
+}
+
 void kobject_put(struct kobject *object)
 {
     uint32_t old = __atomic_fetch_sub(&object->references, 1, __ATOMIC_ACQ_REL);

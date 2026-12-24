@@ -1446,6 +1446,70 @@ size_t block_cache_drop_clean(void)
     return freed;
 }
 
+size_t block_cache_reclaim(size_t want, bool may_wait)
+{
+    if (want == 0)
+        return 0;
+    /* A program's page fault may wait for the lock (nothing that holds
+     * cache_lock takes a page cache's, the registry's or an address
+     * space's lock, and no disk is waited for under it); the allocator's
+     * shortage handler and ramfs only try it. A thread that holds it
+     * already (new_block allocates under it) never waits for itself. */
+    if (may_wait && !mutex_is_held_by_me(&cache_lock))
+        mutex_lock(&cache_lock);
+    else if (!mutex_trylock(&cache_lock))
+        return 0;
+    size_t freed = 0;
+    /* From the LRU list's tail: the blocks used least recently. Dirty and
+     * failed ones are never dropped (failed ones are not on the list at
+     * all). The first pass passes over blocks hit since the CLOCK last
+     * came by (a FAT or a folder used again and again), the second takes
+     * them too. The walk is bounded - with most blocks dirty or in use it
+     * would otherwise cross the whole cache, under cache_lock, on every
+     * shortage - to a few times `want` (saturating: SIZE_MAX walks all). */
+    size_t walk = want > SIZE_MAX / 4 ? SIZE_MAX : want * 4;
+    if (walk < 256)
+        walk = 256;
+    for (int pass = 0; pass < 2 && freed < want; pass++) {
+        size_t budget = walk;           /* each pass its own: the first may
+                                         * pass over nothing but hit blocks */
+        struct list_node *n = lru.prev;
+        while (n != &lru && freed < want && budget > 0) {
+            struct cache_block *b = list_entry(n, struct cache_block, lru_node);
+            struct list_node *previous = n->prev;
+            budget--;
+            if (!b->dirty &&
+                (pass == 1 || !__atomic_load_n(&b->referenced, __ATOMIC_RELAXED)) &&
+                unhash_if_unused_locked(b)) {
+                list_remove(&b->lru_node);
+                forget_locked(b);       /* no plain text left in free memory */
+                freed++;
+            }
+            n = previous;
+        }
+    }
+    mutex_unlock(&cache_lock);
+    if (freed > 0)
+        room_made();
+    return freed;
+}
+
+void block_cache_hold_lock_for_tests(bool hold)
+{
+    if (hold)
+        mutex_lock(&cache_lock);
+    else
+        mutex_unlock(&cache_lock);
+}
+
+size_t block_cache_clean_blocks(void)
+{
+    uint64_t all = __atomic_load_n(&block_count, __ATOMIC_RELAXED);
+    uint64_t kept = __atomic_load_n(&dirty_count, __ATOMIC_RELAXED) +
+                    __atomic_load_n(&failed_count, __ATOMIC_RELAXED);
+    return all > kept ? (size_t)(all - kept) : 0;
+}
+
 /* Free a block that is out of the hash table and off the LRU and dirty
  * lists already (cache_lock held). What it held leaves no copy in free
  * memory: an encrypted volume's cache is its plain text. */

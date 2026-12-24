@@ -27,7 +27,24 @@
  *   -- programs --
  *   AUDIO_PROGRAMS       struct audio_program *out   max entries  0      programs in all
  *   AUDIO_PROGRAM_VOLUME pid                  volume 0..100   mute 0/1   0
- * An argument an op doesn't use must be 0 (d too, except for WRITE).
+ *   -- the microphone (below, THE MICROPHONE) --
+ *   AUDIO_CAPTURE_OPEN   const struct audio_capture_config *  0  0       a handle
+ *   AUDIO_CAPTURE_READ   handle               void *          bytes      bytes read
+ *                                                             (d: AUDIO_READ_WAIT)
+ *   AUDIO_CAPTURE_STATUS handle               struct audio_capture_status *  0
+ *   AUDIO_CAPTURE_LIST   struct audio_capture_entry *out      max  0     entries in all
+ *   AUDIO_CAPTURE_STOP   pid                  0               0          streams stopped
+ *   AUDIO_MIC_INFO       struct audio_mic_info *              0  0       0
+ *   AUDIO_MIC_MUTE       0 on, 1 muted        0               0          0
+ *   AUDIO_MIC_ASK        0                    0               0          0
+ *   AUDIO_MIC_QUESTIONS  struct audio_mic_question *out       max  0     questions in all
+ *   AUDIO_MIC_ANSWER     question id          AUDIO_MIC_ALLOW.. 0          0
+ *   AUDIO_MIC_APPS       struct audio_mic_app *out            max  0     entries in all
+ *   AUDIO_MIC_SET        const char *subject  0 forget, 1 deny  uid      0
+ *   AUDIO_REPORT         char *out            size            0          length
+ *   AUDIO_MIC_SHOW       question id          portalk's pid   0          0
+ * An argument an op doesn't use must be 0 (d too, except for WRITE and
+ * CAPTURE_READ).
  *
  * Errors: -ENODEV  there is no sound device (or none that can play: no
  *                  controller, no codec, no usable output). The first six
@@ -174,6 +191,97 @@
  * program's volume (AUDIO_PROGRAM_VOLUME). Reading (AUDIO_INFO,
  * AUDIO_PROGRAMS) is open to all, and so is a stream's own volume: the
  * handle is the program's own.
+ *
+ * THE MICROPHONE (docs/AUDIO.md; drivers/audio/capture.c, mic_access.c)
+ * Recording is the person's to allow, app by app, and always visible:
+ *   - A program records through a CAPTURE STREAM (AUDIO_CAPTURE_OPEN, a
+ *     handle of kernel object type 13, RIGHT_READ only: it can't be sent
+ *     to another program). Samples are 48000 Hz, 16-bit signed little-
+ *     endian, 1 or 2 channels as asked (mono is the average of a stereo
+ *     source; stereo repeats a mono one). The stream buffers
+ *     buffer_ms (0: AUDIO_CAPTURE_BUFFER_MS_DEFAULT); what doesn't fit
+ *     because the program didn't read is LOST (counted: lost_frames),
+ *     never stalling anyone else.
+ *   - READ takes whole frames that were captured, at most `bytes`
+ *     (a multiple of the frame), and returns how many bytes (0: none yet).
+ *     With AUDIO_READ_WAIT it waits until at least one frame is there
+ *     (-EINTR when a signal comes or the program is being ended). After
+ *     the person stopped the stream (AUDIO_CAPTURE_STOP, the panel's
+ *     microphone), or took the program's permission back: what was
+ *     captured before is still read, then -ECANCELED. After the hardware
+ *     failed for good: the same, then -EIO. SYS_HANDLE_WAIT says READABLE
+ *     when a frame is there, or when the stream ended.
+ *   - OPEN is refused (-EACCES) unless the PERSON allowed the program -
+ *     its installed app ("app:NAME", the identity the kernel checked at
+ *     start: security/apps.h), or for a program of the boot image
+ *     "bin:NAME", or else "path:/its/path". AUDIO_MIC_INFO says, for the
+ *     caller: its subject, the access (AUDIO_MIC_ACCESS_*) and the rule
+ *     that decides in words. A program not asked about yet asks with
+ *     AUDIO_MIC_ASK: the desktop then shows the person a system window
+ *     (`portalk mic ID`), and the person's answer is remembered for that
+ *     subject and account (the security store's `microphone` file, which
+ *     no program - root's included - can write). Asking again after an
+ *     unanswered question (closed, or nobody there for
+ *     AUDIO_MIC_ASK_WAIT_MS) waits AUDIO_MIC_ASK_QUIET_MS, doubling up to
+ *     32 minutes (-EAGAIN meanwhile; AUDIO_MIC_INFO's quiet_ms says how
+ *     long). An account also has a budget: after AUDIO_MIC_ASK_BUDGET
+ *     unanswered questions in a row (any programs: a copy of a program
+ *     under a new path is a new subject, not a new budget) none of its
+ *     programs may ask for the same quiet time, doubling too; an answer
+ *     (allow or deny) starts the budget over. At most
+ *     AUDIO_MIC_QUESTIONS_PER_ACCOUNT questions of one account wait at
+ *     once (-EBUSY), so one account can't keep another's from being
+ *     asked. A program of a service account (uid 1-999) has no person to
+ *     ask: refused. ROOT'S PROGRAMS (uid 0) RECORD WITHOUT A QUESTION
+ *     (root can read every recording on the disk anyway); only the
+ *     indicator shows them. An AGENT (abi/agent.h) never records:
+ *     SYS_AUDIO is not in its lot at all (-EACCES for every op).
+ *   - AUDIO_MIC_ANSWER is taken only from the system's question window:
+ *     /bin/portalk from the boot image, started by the session's desktop,
+ *     running as the person the question is for, not an agent - and only
+ *     the one portalk the desktop named for that question (AUDIO_MIC_SHOW,
+ *     which only the session's desktop may call) (-EPERM for anyone else -
+ *     so no program allows itself). Answers: AUDIO_MIC_ALLOW or
+ *     AUDIO_MIC_DENY, both remembered, or AUDIO_MIC_NOT_NOW (the window
+ *     was closed): nothing remembered, the quiet time starts.
+ *   - AUDIO_MIC_APPS lists the remembered answers the caller may see
+ *     (its own account's; root: all); AUDIO_MIC_SET with b = 0 forgets
+ *     one (it is asked again), b = 1 makes it "denied" - and either ends
+ *     that subject's open streams of that account at once (-ECANCELED
+ *     to their reads). c is the account. FORGETTING, and denying a
+ *     subject other than the caller's own, are THE PERSON'S ONLY: taken
+ *     from Settings or portalk of the boot image, started by the
+ *     session's desktop, as the person logged in, not an agent (-EPERM
+ *     for anyone else). Denying itself (its own subject, its own
+ *     account) any program may. Denying needs the subject to be
+ *     remembered or asked about already (-ENOENT: one never asked about
+ *     is refused anyway). One account keeps at
+ *     most AUDIO_MIC_APPS_PER_ACCOUNT answers (-ENOSPC). Allowing is
+ *     never done here: only the question window allows.
+ *   - The MIC MUTE (AUDIO_MIC_MUTE) zeroes every sample in the kernel
+ *     before any program sees it, and mutes the codec's input amplifier
+ *     where it has one; streams stay open and flag
+ *     AUDIO_CAPTURE_FLAG_MUTED. Muting is open to every program (not
+ *     agents); UN-MUTING is the person's only, as forgetting above
+ *     (-EPERM), and every un-mute is in the security log.
+ *   - AUDIO_CAPTURE_LIST shows who records now (open to all, like
+ *     AUDIO_PROGRAMS): the panel's microphone indicator reads it every
+ *     second. A program whose streams all ended (closed, or stopped)
+ *     within the last AUDIO_CAPTURE_RECENT_MS is listed too, with
+ *     streams = 0, so a recording shorter than the indicator's look is
+ *     still seen. AUDIO_CAPTURE_STOP ends every capture stream of program
+ *     `pid` (the volume rule decides who; -ESRCH if it has none). A
+ *     stopped stream no longer counts toward the limits (its handle only
+ *     reads what it had).
+ *   - AUDIO_MIC_SHOW: the session's desktop (only it: -EPERM) names the
+ *     portalk it started for question `a` (b: its pid; it must be the
+ *     desktop's own /bin/portalk as the person: else -EINVAL). Only that
+ *     portalk's AUDIO_MIC_ANSWER counts for the question.
+ *   - AUDIO_REPORT: the microphone report (`audio report`): what the
+ *     driver found for recording, in words. Root only (-EPERM), as the
+ *     other diagnostics; -ERANGE when it didn't fit in `size` (cut, still
+ *     ended).
+ * -ENODEV from CAPTURE_OPEN and MIC_ASK: nothing to record from.
  */
 #ifndef ABI_AUDIO_H
 #define ABI_AUDIO_H
@@ -196,7 +304,25 @@
 #define AUDIO_STREAM_STATUS 12u
 #define AUDIO_PROGRAMS      13u
 #define AUDIO_PROGRAM_VOLUME 14u
-#define AUDIO_OP_COUNT      15u         /* ops are 0 .. AUDIO_OP_COUNT - 1   */
+#define AUDIO_CAPTURE_OPEN  15u
+#define AUDIO_CAPTURE_READ  16u
+#define AUDIO_CAPTURE_STATUS 17u
+#define AUDIO_CAPTURE_LIST  18u
+#define AUDIO_CAPTURE_STOP  19u
+#define AUDIO_MIC_INFO      20u
+#define AUDIO_MIC_MUTE      21u
+#define AUDIO_MIC_ASK       22u
+#define AUDIO_MIC_QUESTIONS 23u
+#define AUDIO_MIC_ANSWER    24u
+#define AUDIO_MIC_APPS      25u
+#define AUDIO_MIC_SET       26u
+#define AUDIO_REPORT        27u
+#define AUDIO_MIC_SHOW      28u
+/* AUDIO_OP_COUNT is frozen in app interface v1 (src/abi/interface): the
+ * ops 0-14 that version had. The ops that exist now are 0 ..
+ * AUDIO_OP_END - 1; AUDIO_OP_END itself is refused with -EINVAL. */
+#define AUDIO_OP_COUNT      15u         /* the ops of app interface v1       */
+#define AUDIO_OP_END        29u         /* ops are 0 .. AUDIO_OP_END - 1     */
 
 #define AUDIO_FADE_MAX_MS   1000u       /* the longest AUDIO_FADE_OUT        */
 
@@ -311,5 +437,142 @@ struct audio_info {
 };
 
 _Static_assert(sizeof(struct audio_info) == 128, "ABI: audio_info");
+
+/* ---- the microphone (THE MICROPHONE above) ---------------------------- */
+
+#define AUDIO_CAPTURE_BUFFER_MS_DEFAULT 1000u
+#define AUDIO_CAPTURE_BUFFER_MS_MIN     100u
+#define AUDIO_CAPTURE_BUFFER_MS_MAX     2000u
+#define AUDIO_CAPTURE_STREAMS_MAX       8u      /* in all                    */
+#define AUDIO_CAPTURE_PER_PROGRAM       2u
+#define AUDIO_CAPTURE_RECENT_MS         3000u   /* ended, still listed       */
+#define AUDIO_CAPTURE_LIST_MAX          (2u * AUDIO_CAPTURE_STREAMS_MAX)
+#define AUDIO_REPORT_MAX                (64u * 1024)
+#define AUDIO_MIC_SUBJECT_MAX           48      /* with its 0                */
+#define AUDIO_MIC_APPS_MAX              64      /* remembered answers        */
+#define AUDIO_MIC_QUESTIONS_MAX         8
+#define AUDIO_MIC_APPS_PER_ACCOUNT      16      /* answers one account keeps */
+#define AUDIO_MIC_QUESTIONS_PER_ACCOUNT 2       /* waiting at once           */
+#define AUDIO_MIC_ASK_BUDGET            3       /* unanswered, then all wait */
+#define AUDIO_MIC_ASK_WAIT_MS           120000u /* a question runs out       */
+#define AUDIO_MIC_ASK_QUIET_MS          30000u  /* then: wait before asking  */
+
+/* AUDIO_MIC_ANSWER's answers */
+#define AUDIO_MIC_DENY                  0u
+#define AUDIO_MIC_ALLOW                 1u
+#define AUDIO_MIC_NOT_NOW               2u
+
+/* AUDIO_CAPTURE_READ's last argument */
+#define AUDIO_READ_WAIT             (1u << 0)
+
+struct audio_capture_config {
+    uint32_t channels;              /* 1 or 2                                 */
+    uint32_t buffer_ms;             /* 0 or _BUFFER_MS_MIN .. _MAX            */
+    uint32_t flags;                 /* 0                                      */
+    uint32_t reserved[5];           /* 0                                      */
+};
+
+_Static_assert(sizeof(struct audio_capture_config) == 32, "ABI: audio_capture_config");
+
+/* audio_capture_status.flags */
+#define AUDIO_CAPTURE_FLAG_RUNNING  (1u << 0)   /* samples are coming in       */
+#define AUDIO_CAPTURE_FLAG_MUTED    (1u << 1)   /* the mic mute: they are zero */
+#define AUDIO_CAPTURE_FLAG_STOPPED  (1u << 2)   /* the person stopped it, or took
+                                                   the permission back         */
+#define AUDIO_CAPTURE_FLAG_BROKEN   (1u << 3)   /* the hardware failed for good */
+#define AUDIO_CAPTURE_FLAG_JACK     (1u << 4)   /* a microphone jack has a plug */
+
+struct audio_capture_status {
+    uint64_t captured_frames;       /* frames put in the buffer since OPEN    */
+    uint64_t read_frames;           /* ... and read by the program            */
+    uint64_t lost_frames;           /* not kept: the buffer was full          */
+    uint64_t time_ns;               /* CLOCK_ID_MONOTONIC when the last one
+                                       captured was taken from the hardware   */
+    uint32_t queued_frames;         /* captured, not read yet                 */
+    uint32_t buffer_frames;
+    uint32_t flags;                 /* AUDIO_CAPTURE_FLAG_*                   */
+    uint32_t channels;
+    uint32_t rate;                  /* AUDIO_SAMPLE_RATE                      */
+    uint32_t peak;                  /* loudest sample of the last ~50 ms,
+                                       0..32767 (the level meter)             */
+    char     source[32];            /* "Microphone jack", "Built-in microphone",
+                                       "Line in"                              */
+    uint32_t reserved[6];           /* 0                                      */
+};
+
+_Static_assert(sizeof(struct audio_capture_status) == 112, "ABI: audio_capture_status");
+
+struct audio_capture_entry {
+    int64_t  pid;                   /* 0: the kernel itself (its tests)       */
+    uint32_t uid;
+    uint32_t streams;               /* 0: ended in the last RECENT_MS         */
+    uint64_t since_ns;              /* CLOCK_ID_MONOTONIC: its first stream   */
+    char     name[40];              /* the program's name                     */
+    char     subject[AUDIO_MIC_SUBJECT_MAX];  /* "app:NAME", "bin:NAME" ...   */
+};
+
+_Static_assert(sizeof(struct audio_capture_entry) == 112, "ABI: audio_capture_entry");
+
+/* audio_mic_info.flags */
+#define AUDIO_MIC_PRESENT     (1u << 0) /* there is something to record from  */
+#define AUDIO_MIC_MUTED       (1u << 1)
+#define AUDIO_MIC_JACK        (1u << 2) /* a microphone jack has a plug in it */
+#define AUDIO_MIC_IN_USE      (1u << 3) /* a capture stream is open now       */
+#define AUDIO_MIC_BROKEN      (1u << 4) /* the input failed for good          */
+
+/* audio_mic_info.access: may the CALLER record? */
+enum audio_mic_access {
+    AUDIO_MIC_ACCESS_ALLOWED = 1,   /* the person allowed it (or root, kernel) */
+    AUDIO_MIC_ACCESS_DENIED,        /* the person said no (Settings undoes it) */
+    AUDIO_MIC_ACCESS_NOT_ASKED,     /* AUDIO_MIC_ASK asks the person           */
+    AUDIO_MIC_ACCESS_ASKING,        /* a question is waiting for the person    */
+    AUDIO_MIC_ACCESS_QUIET,         /* asked lately, unanswered: quiet_ms      */
+    AUDIO_MIC_ACCESS_REFUSED,       /* no one can allow it (a service account,
+                                       a subject too long): `rule` says why    */
+};
+
+struct audio_mic_info {
+    uint32_t flags;                 /* AUDIO_MIC_*                            */
+    uint32_t access;                /* enum audio_mic_access                  */
+    uint32_t streams;               /* capture streams open now (everyone's)  */
+    uint32_t quiet_ms;              /* ACCESS_QUIET: until it may ask again   */
+    char     source[32];            /* what records (or would): "Line in"     */
+    char     subject[AUDIO_MIC_SUBJECT_MAX];  /* who the caller counts as     */
+    char     rule[96];              /* in words: what decides                 */
+    uint32_t opened;                /* capture streams opened since boot      */
+    uint32_t reserved;
+    uint64_t last_ns;               /* CLOCK_ID_MONOTONIC: when a stream was
+                                     * last open (0: never)                   */
+};
+
+_Static_assert(sizeof(struct audio_mic_info) == 208, "ABI: audio_mic_info");
+
+#define AUDIO_MIC_QUESTION_WAITING  1u
+
+struct audio_mic_question {
+    uint32_t id;
+    uint32_t uid;                   /* the account asked for                  */
+    int64_t  pid;                   /* the program that asked                 */
+    uint64_t asked_ns;              /* CLOCK_ID_MONOTONIC                     */
+    uint32_t state;                 /* AUDIO_MIC_QUESTION_WAITING             */
+    uint32_t reserved;
+    char     subject[AUDIO_MIC_SUBJECT_MAX];
+    char     program[40];           /* its name                               */
+};
+
+_Static_assert(sizeof(struct audio_mic_question) == 120, "ABI: audio_mic_question");
+
+/* audio_mic_app.flags */
+#define AUDIO_MIC_APP_ALLOWED  (1u << 0)        /* else: denied                */
+#define AUDIO_MIC_APP_IN_USE   (1u << 1)        /* records now                 */
+
+struct audio_mic_app {
+    uint32_t uid;
+    uint32_t flags;                 /* AUDIO_MIC_APP_*                        */
+    uint64_t reserved;
+    char     subject[AUDIO_MIC_SUBJECT_MAX];
+};
+
+_Static_assert(sizeof(struct audio_mic_app) == 64, "ABI: audio_mic_app");
 
 #endif
