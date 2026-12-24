@@ -399,19 +399,28 @@ there.
   first `HashMap` until the generator is ready - possibly until a person
   types. `GRND_RANDOM | GRND_INSECURE` is refused (`EINVAL`), as on
   Linux.
-- **`std::env::current_exe`** reads `/proc/self/exe`: it fails (`NotFound`)
-  on Kovalen (K587, with thread names and backtraces below). Programs that
-  need their own path use `args[0]`.
-- **Thread names** (`Builder::name`) are kept by std and shown in its
-  panic messages; musl's `pthread_setname_np` writes `/proc/.../comm`,
-  which Kovalen does not have, so the name never reaches the kernel (std
-  ignores the error).
+- **`std::env::current_exe`** reads `/proc/self/exe`. Kovalen has no
+  `/proc`; its musl answers that one link itself (K587, closed): with the
+  path the kernel gave the program at its start (`AT_EXECFN`: the file it
+  was started from, resolved and absolute). Every other `/proc` name is
+  still `NotFound`, and so is `open("/proc/self/exe")` itself.
+- **Thread names** (`Builder::name`) reach the kernel (K587): std names a
+  thread from inside it (`prctl(PR_SET_NAME)`, cut to 15 bytes as on
+  Linux), and musl's `pthread_setname_np` / `pthread_getname_np` are
+  Kovalen's own on `SYS_THREAD`'s `THREAD_SET_NAME` / `THREAD_GET_NAME`
+  (abi/thread.h): any thread of the same program, up to 31 bytes; another
+  program's threads are `ESRCH`. Crash reports, the kernel's thread list
+  and the wake-up list show the names (controls and broken UTF-8 as
+  `?`). Task Manager lists programs, not threads (K700).
 - **Panics never unwind** (`panic=abort`): `catch_unwind` cannot catch,
   and a crate that needs unwinding (some test harnesses) does not work.
   `cargo test` on Kovalen is not a goal of step 1.
-- **Backtraces** (`RUST_BACKTRACE=1`): std's symboliser reads the
-  program's own file through `/proc/self/exe`, so it prints addresses at
-  most. Not checked.
+- **Backtraces** (`RUST_BACKTRACE=1`, `Backtrace::force_capture`): std's
+  symboliser finds the program's own file through `current_exe` and reads
+  its symbol table (the image keeps it: programs are shipped
+  `strip --strip-debug`), so frames are named - functions that were not
+  inlined; no file and line without debug information. Checked by
+  `rusttests self` (K587).
 - **DNS names** in `to_socket_addrs` go through musl's resolver
   (`/etc/hosts`, then DNS): reported by `rusttests net`, not checked.
 - **IPv6** (`[::1]`): Kovalen has no IPv6; std returns the error.

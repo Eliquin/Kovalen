@@ -58,6 +58,7 @@
 #include <stdbool.h>
 #include "lib/list.h"
 #include "sched/wait.h"
+#include "sched/thread.h"        /* THREAD_NAME_MAX */
 #include "sync/mutex.h"
 #include "proc/object.h"
 #include "abi/syscall.h"
@@ -722,6 +723,15 @@ int  process_set_priority(struct process *p, uint8_t priority);
 int  process_set_suspended(struct process *p, bool suspended);
 /* Is `p` suspended (for tests and the task manager list)? */
 bool process_is_suspended(struct process *p);
+
+/* Name thread `tid` of p (0: the calling thread, which must be p's) with
+ * `set` (THREAD_NAME_MAX bytes, '\0'-ended and checked by the caller), or
+ * read its name into `get` (THREAD_NAME_MAX bytes): exactly one of them.
+ * -ESRCH if p has no such live thread. THREAD_SET_NAME (K587). */
+int process_thread_name(struct process *p, uint64_t tid, const char *set, char *get);
+/* The names of p's live threads, at most `max` of them, into `out`: how
+ * many. A snapshot for diagnostics and tests (K587). */
+size_t process_thread_names(struct process *p, char (*out)[THREAD_NAME_MAX], size_t max);
 /* Number of threads `p` has right now (0 once finished). */
 uint32_t process_thread_count(struct process *p);
 

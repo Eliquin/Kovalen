@@ -78,6 +78,25 @@
  *       MEMORY_UNMAP would (abi/memory.h) - all the mappings there, so a
  *       stack whose guard page was protected separately goes as a whole.
  *       An error from the unmap is returned and the thread goes on.
+ *   THREAD_SET_NAME (tid, const char *name) -> 0
+ *       Name thread `tid` of the CALLING program (0: the calling thread)
+ *       - the name crash reports, the kernel's thread lists and the
+ *       wake-up list (`power report`, "program: thread") show for it;
+ *       a thread starts with its program's name. `name` is UTF-8 of at
+ *       most THREAD_NAME_LENGTH_MAX bytes before its '\0'
+ *       (-ENAMETOOLONG beyond: nothing is cut here, the caller decides
+ *       where), "" gives the program's name back; control characters,
+ *       broken UTF-8 and the marks that turn text around are kept as '?'
+ *       (the name is shown to people: the program log's rule). Only the
+ *       program's own threads (K587): -ESRCH for a thread id that is not
+ *       one of them (another program's, an ended thread, no such
+ *       thread). -EFAULT for an unreadable name. pthread_setname_np and
+ *       prctl(PR_SET_NAME) in Kovalen's musl; Rust's
+ *       std::thread::Builder::name.
+ *   THREAD_GET_NAME (tid, char *out, size_t size) -> its length
+ *       The name of thread `tid` of the calling program (0: the caller),
+ *       '\0'-terminated into `out`. -ERANGE: `size` is too small for it
+ *       (nothing written); -ESRCH, -EFAULT as above.
  *
  * THREAD IDS
  * THREAD_SELF's ids are unique system-wide and never reused; C libraries
@@ -169,6 +188,12 @@
 #define THREAD_CREATE_EX    6u
 #define THREAD_SET_CLEAR_ID 7u
 #define THREAD_EXIT_RANGE   8u
+#define THREAD_SET_NAME     9u
+#define THREAD_GET_NAME     10u
+
+/* THREAD_SET_NAME: the longest name, in bytes without its '\0' (the
+ * kernel keeps 32 with it: THREAD_NAME_MAX in sched/thread.h). */
+#define THREAD_NAME_LENGTH_MAX 31u
 
 #include <stdint.h>
 struct thread_create {
