@@ -33,6 +33,8 @@ static const struct app builtin_apps[] = {
       "music", NULL, false, NULL },
     { "recorder", "Recorder", "Record from the microphone, play it back, keep and share recordings",
       "recorder", NULL, false, NULL },
+    { "cameraapp", "Camera", "Turn the camera on or off and see its picture",
+      "cameraapp", NULL, false, NULL },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", NULL, false, NULL },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",

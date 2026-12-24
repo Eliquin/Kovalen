@@ -422,6 +422,7 @@ static void test_folder_and_cancel(void)
 #define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
 #define GOLDEN_MIC         0x91b9f670c12ebe3full
 #define GOLDEN_MIC_LIGHT   0x63aca76e615576b5ull
+#define GOLDEN_CAMERA      0x1152207d1710a8acull
 
 static void picture(const char *name, struct chooser *c, const struct kui_choices *choices,
                     uint64_t expected)
@@ -820,18 +821,35 @@ static void test_micask(void)
     mic_arm(&m);
     mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
     CHECK(strstr(m.info, "64 answers") != NULL);
+    CHECK(strstr(m.info, "Privacy > Microphone") != NULL);
+    /* The camera's question: the same window naming the camera, and the
+     * flag survives init (portalk sets it before). */
+    m.camera = true;
+    micask_init(&m, &q);
+    CHECK(m.camera);
+    CHECK_STR(m.who, "\"recorder\" wants to use the camera");
+    mic_answer_gives = -ENOSPC;
+    mic_arm(&m);
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
+    CHECK(strstr(m.info, "Privacy > Camera") != NULL);
+    mic_answer_gives = 0;
+    micask_init(&m, &q);
+    mic_send(&m, MIC_MSG_DENY, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_how, CAMERA_DENY);
+    m.camera = false;
     kui_app_destroy(mic_app);
     mic_app = NULL;
 }
 
 static void micask_picture(const char *name, const struct kui_choices *choices, bool armed,
-                           uint64_t expected)
+                           bool camera, uint64_t expected)
 {
     checks++;
     static struct micask m;
     struct audio_mic_question q;
     sample_mic_question(&q);
     m.answer = fake_mic_answer;
+    m.camera = camera;
     micask_init(&m, &q);
     m.armed = armed;
     struct gfx_surface s;
@@ -1344,8 +1362,9 @@ int portalk_selftest(void)
     light.dark = 0;
     asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
     test_micask();
-    micask_picture("mic", NULL, true, GOLDEN_MIC);
-    micask_picture("mic-light", &light, false, GOLDEN_MIC_LIGHT);
+    micask_picture("mic", NULL, true, false, GOLDEN_MIC);
+    micask_picture("mic-light", &light, false, false, GOLDEN_MIC_LIGHT);
+    micask_picture("camera", NULL, true, true, GOLDEN_CAMERA);
     test_root();
     root_picture("root", NULL, WM_ROOT_UNINSTALL_APP, "paint", 0, GOLDEN_ROOT);
     root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,

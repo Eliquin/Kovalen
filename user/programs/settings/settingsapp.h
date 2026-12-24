@@ -570,7 +570,7 @@ enum icon_kind {
     ICON_SOUND, ICON_KEYBOARD, ICON_MOUSE, ICON_USERS, ICON_LOCK, ICON_DATETIME,
     ICON_STORAGE, ICON_ABOUT, ICON_SECURITY, ICON_WIFI, ICON_POWER, ICON_APPS,
     ICON_ACCESSIBILITY, ICON_REGION, ICON_AGENTS, ICON_ETHERNET, ICON_DEVICES,
-    ICON_STARTUP, ICON_SOFTWARE, ICON_HARDWARE, ICON_FIREWALL,
+    ICON_STARTUP, ICON_SOFTWARE, ICON_HARDWARE, ICON_FIREWALL, ICON_CAMERA,
     ICON_COUNT
 };
 void draw_category_icon(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
@@ -738,7 +738,7 @@ extern const struct page page_appearance, page_wallpaper, page_panel, page_displ
                          page_firewall, page_power, page_datetime, page_storage, page_apps,
                          page_startup, page_about, page_software, page_hardware,
                          page_accessibility, page_region, page_agents,
-                         page_microphone;
+                         page_microphone, page_camera;
 
 /* categories.c: the sidebar's tree, in order. */
 struct category {

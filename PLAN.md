@@ -1474,6 +1474,48 @@ fuzz-wav-quick` 1.76 million runs, no crash. The question window's two
 golden pictures changed (the headline; looked at).
 Open: K660-K671.
 
+
+**The camera and the Camera app (24 December 2026, wip/camera, built on
+wip/mic-recorder; owner's request: "an app that can turn on or off my
+laptop camera. No recording for the moment"; docs/CAMERA.md): done in
+QEMU on a made-up webcam, not yet on the Legion.** `camera report`
+(root) lists every USB video device, its units, the privacy shutter,
+streaming interfaces, alternate settings, endpoints, formats, sizes and
+rates, descriptor problems, what Kovalen would show and a Verdict line;
+the owner runs it on the Legion first (K694). xHCI isochronous IN
+(one page per interval, K692; missed service, overruns and transaction
+errors survived; stalls and floods given up; stop = Stop Endpoint,
+SET_INTERFACE 0 so the light goes off, drop). The UVC driver
+(uvc_parse.c, pure and fuzzed; uvc.c): probe/commit, YUY2/NV12 up to
+1280x720 at 15+ fps when the bus has room, else MJPEG; pictures written
+straight into the reader's read-only shared memory, three slots, damaged
+pictures never given. SYS_CAMERA (97): agents refused on every op, the
+person's answer per program (security/device_access.c, the microphone's
+rules made generic and shared), the camera switch (damaged reads as
+off), person-only changes in the security log, root-only report.
+User side: portalk's "Let PROGRAM use the camera?" window, the camera
+pill beside the microphone's with Stop, Settings > Privacy & Security >
+Camera, and the Camera app on kui (one On/Off button, the live picture
+scaled with its aspect kept, a status line with device, size, format and
+measured fps, a plain message for every refusal; turning on is
+person-only, an agent can read the state but never gets the picture).
+The JPEG decoder gained the standard Huffman tables Motion JPEG leaves
+out. No photos or videos (K690). Tests: KTESTs for the parser, the
+probe, the assembler, the whole stream through the pretend controller
+(a_usb_camera_streams_through_the_controller_and_turns_off), the
+privacy store and switch, the agents' lot, the camera command and the
+app's selftest with 7 golden images (off, on, light, high contrast,
+150%, no camera, denied) and portalk's camera question golden.
+`make test-one REPEAT=2`, 1 CPU: the camera, microphone, xHCI, desktop,
+Settings, file chooser and picture sets 112/116 at first (four failures
+in the new tests: two test mistakes, a missing message size, a wrong
+words check; fixed), then 158/158 (camera, camera_, agents, sysmon,
+driver list, every command's selftest). 4 CPUs, REPEAT=2: 111/112, the
+one failure `kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it`
+(the known K671, caught by the `capture_` prefix; not camera code). make host-tests
+passed; the uvc fuzzer ran 43.7 million inputs with no crash. Not run:
+the full make test (with the microphone, before the merge), the Legion.
+Open: K690-K699.
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system

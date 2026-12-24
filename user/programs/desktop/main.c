@@ -1324,6 +1324,7 @@ int main(int argc, char **argv)
             portal_reap();
             portal_agents();
             portal_mic();
+            portal_camera();
             portal_stop_key();
             next_reap = desktop.now + REAP_MS;
         }

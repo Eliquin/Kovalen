@@ -1,6 +1,12 @@
 /*
  * micask.h - the person's answer to "may this program record?" (abi/
- * audio.h THE MICROPHONE, AUDIO_MIC_ASK; docs/AUDIO.md "Who may record").
+ * audio.h THE MICROPHONE, AUDIO_MIC_ASK; docs/AUDIO.md "Who may record")
+ * and to "may this program use the camera?" (abi/camera.h, CAMERA_ASK;
+ * docs/CAMERA.md): the same window and the same rules, its words naming
+ * the device (micask.camera). A camera question comes as a struct
+ * camera_question, laid out exactly as audio_mic_question (checked
+ * below), and is answered with CAMERA_ALLOW/DENY/NOT_NOW - the same
+ * numbers as the microphone's.
  *
  * A program asked for the microphone; the desktop starts `portalk mic
  * QUESTION` for it, as the person, and this window shows the question:
@@ -40,7 +46,18 @@ enum {
 #define MICASK_WIDTH    480
 #define MICASK_HEIGHT   300
 
+_Static_assert(sizeof(struct camera_question) == sizeof(struct audio_mic_question) &&
+               offsetof(struct camera_question, subject) ==
+                   offsetof(struct audio_mic_question, subject) &&
+               offsetof(struct camera_question, program) ==
+                   offsetof(struct audio_mic_question, program) &&
+               CAMERA_SUBJECT_MAX == AUDIO_MIC_SUBJECT_MAX,
+               "a camera question reads as a microphone question");
+_Static_assert(CAMERA_ALLOW == AUDIO_MIC_ALLOW && CAMERA_DENY == AUDIO_MIC_DENY &&
+               CAMERA_NOT_NOW == AUDIO_MIC_NOT_NOW, "the same answers");
+
 struct micask {
+    bool     camera;                    /* the camera's question (kept by init) */
     struct audio_mic_question q;        /* what the kernel holds          */
     char     who[96];                   /* "\"recorder\" wants to use the mic..." */
     char     kind[96];                  /* what the subject means          */

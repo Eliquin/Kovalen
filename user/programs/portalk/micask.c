@@ -1,14 +1,16 @@
 /*
  * micask.c - the window where a person answers a program's request to
- * record (micask.h says what and why).
+ * record or to use the camera (micask.h says what and why).
  */
 #include "micask.h"
 
 void micask_init(struct micask *m, const struct audio_mic_question *q)
 {
     int (*answer)(uint32_t, unsigned) = m->answer;
+    bool camera = m->camera;
     memset(m, 0, sizeof *m);
     m->answer = answer;
+    m->camera = camera;
     m->q = *q;
     /* The kernel's copy: still, never trust a string to be ended. */
     m->q.subject[sizeof m->q.subject - 1] = '\0';
@@ -24,7 +26,8 @@ void micask_init(struct micask *m, const struct audio_mic_question *q)
         const char *slash = strrchr(s + 5, '/');
         name = slash != NULL && slash[1] != '\0' ? slash + 1 : s + 5;
     }
-    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the microphone", name);
+    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the %s", name,
+             camera ? "camera" : "microphone");
     if (strncmp(s, "app:", 4) == 0)
         snprintf(m->kind, sizeof m->kind, "The installed app \"%s\"", s + 4);
     else if (strncmp(s, "bin:", 4) == 0)
@@ -51,7 +54,8 @@ static void give(kui_app *app, struct micask *m, unsigned how)
                  "Nothing was changed.");
     else if (r == -ENOSPC)
         snprintf(m->info, sizeof m->info, "Kovalen remembers 64 answers at most: remove some in "
-                 "Settings > Privacy > Microphone. Nothing was changed.");
+                 "Settings > Privacy > %s. Nothing was changed.",
+                 m->camera ? "Camera" : "Microphone");
     else
         snprintf(m->info, sizeof m->info, "The answer couldn't be given: %s. Nothing was changed.",
                  error_name(r));
@@ -114,9 +118,13 @@ void micask_view(kui_ui *ui, const void *state, void *user)
                    .pad = { .left = 24, .right = 24, .top = 18, .bottom = 12 }) {
             kui_text(ui, m->who, KUI_KEY("who"), .width = KUI_GROW, .height = KUI_FIXED(24),
                      .font = KUI_FONT(KUI_F_STRONG), .name = m->who);
-            kui_text(ui, "It will hear what the microphone picks up while it records. The "
-                         "indicator at the top of the screen shows whenever it does, and "
-                         "stops it with one click.",
+            kui_text(ui, m->camera
+                         ? "It will see what the camera sees while it has it on, and the "
+                           "camera's light comes on. The indicator at the top of the screen "
+                           "shows whenever it does, and turns the camera off with one click."
+                         : "It will hear what the microphone picks up while it records. The "
+                           "indicator at the top of the screen shows whenever it does, and "
+                           "stops it with one click.",
                      KUI_KEY("intro"), .width = KUI_GROW, .height = KUI_FIXED(60),
                      .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_TEXT_2));
             kui_column(ui, KUI_KEY("what-box"), .width = KUI_GROW, .pad = KUI_EDGES_XY(12, 8),
@@ -133,7 +141,8 @@ void micask_view(kui_ui *ui, const void *state, void *user)
         kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(56), .gap = 8,
                 .pad = KUI_EDGES_XY(24, 12), .align_y = KUI_CENTER,
                 .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
-            kui_text(ui, "Change it in Settings > Microphone.", KUI_KEY("later"),
+            kui_text(ui, m->camera ? "Change it in Settings > Camera."
+                                   : "Change it in Settings > Microphone.", KUI_KEY("later"),
                      .width = KUI_GROW, .height = KUI_GROW, .font = KUI_FONT(KUI_F_CAPTION),
                      .color = KUI_TOKEN(KUI_C_TEXT_3));
             if (m->over) {

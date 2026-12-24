@@ -13,6 +13,9 @@
  *                     started by the desktop when a program of the person
  *                     asks to record (micask.h): show the question; the
  *                     person allows, doesn't, or closes it (not now)
+ *   portalk camera QUESTION
+ *                     the same for a program asking for the camera
+ *                     (abi/camera.h CAMERA_ASK; the same window)
  *   portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT
  *                     started by the desktop when a program asks for root
  *                     work (TK5c; rootask.h): root's password, then the
@@ -429,6 +432,56 @@ static int mic_question(int argc, char **argv)
     return 0;
 }
 
+/* ------------------------------------------------ a camera question -- */
+
+static int give_camera_answer(uint32_t question, unsigned how)
+{
+    return camera_answer(question, how);
+}
+
+static int camera_question(int argc, char **argv)
+{
+    uint32_t id;
+    if (argc != 3 || !parse_number(argv[2], &id) || id == 0) {
+        printf("portalk: started by the desktop only\n");
+        return 2;
+    }
+    /* As for the microphone: the question as the kernel holds it, only
+     * our own account's. */
+    static struct camera_question all[CAMERA_QUESTIONS_MAX];
+    long n = camera_questions(all, CAMERA_QUESTIONS_MAX);
+    const struct camera_question *q = NULL;
+    for (long i = 0; i < n && i < (long)CAMERA_QUESTIONS_MAX; i++)
+        if (all[i].id == id)
+            q = &all[i];
+    struct account_entry me;
+    if (n < 0 || q == NULL || identity(&me) < 0 || q->uid != me.uid) {
+        printf("portalk: camera question #%u isn't waiting for this person\n", id);
+        return 1;
+    }
+    struct audio_mic_question same;             /* the same layout (micask.h) */
+    memcpy(&same, q, sizeof same);
+    static struct micask m;
+    m.answer = give_camera_answer;
+    m.camera = true;
+    micask_init(&m, &same);
+    char title[WM_TITLE_MAX];
+    snprintf(title, sizeof title, "Camera - %s", m.q.program);
+    struct kui_app_def def = {
+        .size = sizeof def, .title = title, .icon = "info", .width = MICASK_WIDTH,
+        .height = MICASK_HEIGHT, .state = &m, .view = micask_view, .update = micask_update,
+        .close_msg = MIC_MSG_LATER,
+        .shown_msg = MIC_MSG_SHOWN,
+    };
+    int r = kui_run_app(&def);
+    if (r < 0) {
+        program_log(LOG_PROBLEM, "portalk: can't show %s's camera question: %s",
+                    m.q.program, error_name(r));
+        return 1;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------ the root dialog -- */
 
 /* The job: the kernel starts it (LOGIN_ROOT_RUN); we read its output from
@@ -632,6 +685,8 @@ int main(int argc, char **argv)
         return agent_question(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "mic") == 0)
         return mic_question(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "camera") == 0)
+        return camera_question(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "root") == 0)
         return root_work(argc, argv);
     printf("portalk: the system file chooser; the desktop starts it when a program asks\n"

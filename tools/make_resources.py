@@ -361,6 +361,23 @@ def recorder(path):
     finish(img, path)
 
 
+def camera_app(path):
+    """Camera: a white camera with its lens, on a slate-blue rounded square."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (92, 120, 150, 255),
+                                                 (44, 58, 80, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    d.rounded_rectangle([s(10), s(16), s(38), s(35)], radius=s(4), fill=white)      # the body
+    d.rounded_rectangle([s(18), s(12), s(30), s(17)], radius=s(1.5), fill=white)    # the top
+    d.ellipse([s(17), s(18.5), s(31), s(32.5)], fill=(44, 58, 80, 255))             # the lens
+    d.ellipse([s(20), s(21.5), s(28), s(29.5)], fill=(120, 170, 220, 255))
+    d.ellipse([s(33), s(19), s(35.5), s(21.5)], fill=(46, 184, 92, 255))           # its light
+    finish(img, path)
+
+
 def task_manager(path):
     """Task Manager: a dark monitor showing a busy-processor graph."""
     img = canvas()
@@ -668,6 +685,7 @@ def main():
     system_monitor(f"{out}/sysmon.bmp")
     music(f"{out}/music.bmp")
     recorder(f"{out}/recorder.bmp")
+    camera_app(f"{out}/cameraapp.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")
