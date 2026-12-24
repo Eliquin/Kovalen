@@ -111,6 +111,17 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
 }
 void hid_tick(struct hid_state *state) { (void)state; }
 void hid_release_all(struct hid_state *state) { (void)state; }
+/* A camera (uvc.c) is started from the controller's thread only, never
+ * from the parsers fuzzed here; its descriptors have their own fuzzer
+ * (tools/fuzz/drivers/fuzz_uvc.c). */
+#include "drivers/usb/usb_video.h"
+struct uvc_camera *uvc_attach(struct usbv *v, uint8_t *config, size_t length, uint8_t speed,
+                              uint16_t vendor, uint16_t product, uint8_t port)
+{
+    (void)v; (void)config; (void)length; (void)speed; (void)vendor; (void)product; (void)port;
+    return NULL;
+}
+void uvc_detach(struct uvc_camera *camera, bool broken) { (void)camera; (void)broken; }
 
 #include "drivers/usb/xhci.c"
 #include "drivers/usb/msc.c"
