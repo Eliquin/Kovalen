@@ -36,6 +36,7 @@ enum kobject_type {
     KOBJECT_PROCESS = 11,   /* a process handle (proc/syscall_process.c) */
     KOBJECT_RGROUP = 12,    /* a resource group (proc/syscall_process.c) */
     KOBJECT_AUDIO_CAPTURE = 13, /* a microphone stream (drivers/audio/capture.c) */
+    KOBJECT_CAMERA = 14,    /* a camera stream (drivers/camera/camera.c) */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 

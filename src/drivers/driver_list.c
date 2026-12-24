@@ -37,6 +37,7 @@ static struct driver_entry list[DRIVER_COUNT] = {
     ENTRY(DRIVER_XHCI,         "xhci",     "USB controllers (xHCI)",                 BUS),
     ENTRY(DRIVER_USB_HID,      "usbhid",   "USB keyboards and mice",                 INPUT),
     ENTRY(DRIVER_USB_STORAGE,  "usbdisk",  "USB disks and sticks",                   STORAGE),
+    ENTRY(DRIVER_USB_VIDEO,    "usbvideo", "USB cameras (USB Video Class)",          CAMERA),
     ENTRY(DRIVER_AHCI,         "ahci",     "SATA disks (AHCI)",                      STORAGE),
     ENTRY(DRIVER_NVME,         "nvme",     "NVMe disks",                             STORAGE),
     ENTRY(DRIVER_HDA,          "hda",      "Sound (Intel High Definition Audio)",    SOUND),

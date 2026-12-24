@@ -257,6 +257,9 @@ enum security_event_kind {
     SECURITY_EVENT_MICROPHONE,          /* the microphone was un-muted, or
                                          * a remembered answer forgotten or
                                          * denied (abi/audio.h)            */
+    SECURITY_EVENT_CAMERA,              /* the camera switch was turned on,
+                                         * or a remembered answer forgotten
+                                         * or denied (abi/camera.h)        */
 };
 
 struct security_event {

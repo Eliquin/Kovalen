@@ -110,3 +110,52 @@ for n in range(2, 40):
     words.append((0x00400000 if n % 3 == 0 else 0x00000101) | (n << 8))
 put("hda_codec", "graph", bytes([0]) + b"".join(le32(w) for w in words))
 put("hda_codec", "dies", bytes([3]) + b"".join(le32(w) for w in words))
+
+# --- uvc: 0 + a camera's configuration descriptor, or 1 + slot byte +
+# (length, payload) pairs (fuzz_uvc.c). The camera is uvc_test_config.h's.
+def le16(v):
+    return bytes([v & 0xFF, (v >> 8) & 0xFF])
+
+def frame(subtype, index, w, h, intervals):
+    d = bytes([26 + 4 * len(intervals), 0x24, subtype, index, 0]) + le16(w) + le16(h)
+    d += le32(w * h * 160, w * h * 480, w * h * 2, intervals[0]) + bytes([len(intervals)])
+    return d + le32(*intervals)
+
+def camera_config():
+    vc = (bytes([13, 0x24, 1]) + le16(0x0110) + le16(51) + le32(48000000) + bytes([1, 1]) +
+          bytes([18, 0x24, 2, 1]) + le16(0x0201) + bytes([0, 0]) + le16(0) * 3 +
+          bytes([3, 0x0E, 0x00, 0x04]) +
+          bytes([11, 0x24, 5, 2, 1, 0, 0, 2, 0x7F, 0x15, 0]) +
+          bytes([9, 0x24, 3, 3]) + le16(0x0101) + bytes([0, 2, 0]))
+    guid = b"YUY2" + bytes([0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71])
+    vs = (bytes([27, 0x24, 4, 1, 3]) + guid + bytes([16, 1, 0, 0, 0, 0]) +
+          frame(5, 1, 640, 480, [333333, 666666]) + frame(5, 2, 1280, 720, [1000000]) +
+          frame(5, 3, 320, 240, [333333]) +
+          bytes([11, 0x24, 6, 2, 2, 1, 1, 0, 0, 0, 0]) +
+          frame(7, 1, 1280, 720, [333333]) + frame(7, 2, 640, 480, [333333]))
+    header = bytes([15, 0x24, 1, 2]) + le16(15 + len(vs)) + bytes([0x81, 0, 3, 0, 0, 0, 1, 0, 0])
+    body = (bytes([8, 0x0B, 0, 2, 0x0E, 3, 0, 0]) + bytes([9, 4, 0, 0, 1, 0x0E, 1, 0, 0]) + vc +
+            bytes([7, 5, 0x83, 3]) + le16(16) + bytes([6]) +
+            bytes([9, 4, 1, 0, 0, 0x0E, 2, 0, 0]) + header + vs)
+    for alt, mps in ((1, 128), (2, 1024), (3, 0x13FC)):
+        body += bytes([9, 4, 1, alt, 1, 0x0E, 2, 0, 0, 7, 5, 0x81, 5]) + le16(mps) + bytes([1])
+    total = 9 + len(body)
+    return bytes([9, 2]) + le16(total) + bytes([2, 1, 0, 0x80, 250]) + body
+
+put("uvc", "config", bytes([0]) + camera_config())
+put("uvc", "config-cut", bytes([0]) + camera_config()[:200])
+def payloads(fid_flip, jpeg):
+    s = bytearray([1, (0x80 if jpeg else 0) | 3])
+    first = bytes([0xFF, 0xD8]) if jpeg else bytes([1, 2])
+    for k in range(6):
+        fid = (k // 3) & 1 if fid_flip else 0
+        eof = 0x02 if k % 3 == 2 and not fid_flip else 0
+        data = (first if k % 3 == 0 else bytes()) + bytes(range(k, k + 30))
+        p = bytes([2, 0x80 | fid | eof]) + data
+        s += bytes([len(p)]) + p
+        if k == 4:
+            s += bytes([255])                               # a lost packet
+    return bytes(s)
+put("uvc", "payloads-eof", payloads(False, False))
+put("uvc", "payloads-fid", payloads(True, False))
+put("uvc", "payloads-jpeg", payloads(False, True))

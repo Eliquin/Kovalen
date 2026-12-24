@@ -576,6 +576,7 @@ _Static_assert(sizeof(struct hwinfo_pci) == 24 + 280 * HWINFO_PCI_MAX, "struct h
 #define HWINFO_USB_MOUSE        (1u << 1)
 #define HWINFO_USB_STORAGE      (1u << 2)
 #define HWINFO_USB_HID_OTHER    (1u << 3)
+#define HWINFO_USB_CAMERA       (1u << 4)   /* a USB Video Class camera (drivers/usb/uvc.c) */
 
 struct hwinfo_usb_device {
     uint8_t  controller;                    /* 0, 1, ... (xHCI controllers)   */
@@ -967,6 +968,7 @@ _Static_assert(sizeof(struct hwinfo_system) == HWINFO_SYSTEM_V4_SIZE + 16,
 #define HWINFO_DRIVER_BUS           6u      /* USB controllers                 */
 #define HWINFO_DRIVER_SYSTEM        7u      /* clock, ACPI, IOMMU, serial port */
 #define HWINFO_DRIVER_FILE_SYSTEM   8u
+#define HWINFO_DRIVER_CAMERA        9u      /* cameras (USB Video Class)       */
 
 /* hwinfo_driver.state */
 #define HWINFO_DRIVER_UNUSED        0u      /* built in; no device for it      */

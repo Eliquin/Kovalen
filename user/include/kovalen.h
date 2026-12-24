@@ -1047,6 +1047,61 @@ static inline int audio_mic_show(uint32_t id, int64_t pid)
 static inline long audio_report(char *out, size_t size)
 { return syscall3(SYS_AUDIO, AUDIO_REPORT, out, size); }
 
+/* The camera (abi/camera.h). Seeing a picture needs the person's
+ * permission for this program, as recording does: camera_info() says
+ * whether it has it, camera_ask() puts the question on the screen. The
+ * pictures come in shared memory: camera_buffer() gives its handle (map
+ * it with MAP_READ), camera_frame() the newest picture's slot. Close the
+ * stream with handle_close(): the camera (and its light) goes off. */
+static inline int camera_info(struct camera_info *out)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_INFO, out, 0); }
+/* A handle, or -EACCES (not allowed, or the camera switch is off: see
+ * camera_info), -ENODEV (no camera), -EBUSY (another program has it),
+ * -ENOSYS (none of its formats can be shown), -EIO, -EINVAL, -ENOMEM. */
+static inline int camera_open(const struct camera_config *config)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_OPEN, config, 0); }
+/* The shared memory's handle (RIGHT_READ: map it with MAP_READ). */
+static inline int camera_buffer(int stream)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_BUFFER, stream, 0); }
+/* The newest whole picture: 0, -EAGAIN (none yet, timeout 0),
+ * -ETIMEDOUT, -ECANCELED (the person stopped it), -EIO (failed or
+ * unplugged), -EINTR. */
+static inline int camera_frame(int stream, struct camera_frame *out, uint32_t timeout_ms)
+{ return (int)syscall4(SYS_CAMERA, CAMERA_FRAME, stream, out, timeout_ms); }
+static inline int camera_status(int stream, struct camera_status *out)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_STATUS, stream, out); }
+/* Who uses the camera now (the indicator), then who stopped within
+ * CAMERA_RECENT_MS (streams 0): fills up to `max`, returns how many. */
+static inline long camera_list(struct camera_entry *out, size_t max)
+{ return syscall3(SYS_CAMERA, CAMERA_LIST, out, max); }
+/* End program `pid`'s picture (the volume rule: -EPERM; -ESRCH). */
+static inline int camera_stop(int64_t pid)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_STOP, pid, 0); }
+/* The camera switch: anyone may turn it off; on is the person's only
+ * (Settings, portalk: -EPERM for the rest). */
+static inline int camera_switch(bool off)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_SWITCH, off ? 1 : 0, 0); }
+/* Ask the person: as audio_mic_ask (-ENODEV: no camera). */
+static inline int camera_ask(void)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_ASK, 0, 0); }
+static inline long camera_questions(struct camera_question *out, size_t max)
+{ return syscall3(SYS_CAMERA, CAMERA_QUESTIONS, out, max); }
+/* The question window only (portalk camera): CAMERA_ALLOW, _DENY, _NOT_NOW. */
+static inline int camera_answer(uint32_t id, unsigned answer)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_ANSWER, id, answer); }
+static inline long camera_apps(struct camera_app *out, size_t max)
+{ return syscall3(SYS_CAMERA, CAMERA_APPS, out, max); }
+/* Forget (deny false) or deny `subject` for account `uid`: the person's
+ * only (Settings), except a program denying itself (-EPERM). */
+static inline int camera_set(const char *subject, bool deny, uint32_t uid)
+{ return (int)syscall4(SYS_CAMERA, CAMERA_SET, subject, deny ? 1 : 0, uid); }
+/* The desktop only: question `id` is shown in its portalk `pid`. */
+static inline int camera_show(uint32_t id, int64_t pid)
+{ return (int)syscall3(SYS_CAMERA, CAMERA_SHOW, id, pid); }
+/* The camera report (root): the length, or -ERANGE if cut to `size`. */
+static inline long camera_report(char *out, size_t size)
+{ return syscall3(SYS_CAMERA, CAMERA_REPORT, out, size); }
+
 /* ---------------------------------------------------------------------------
  * Output and input (stdio.c)
  * ------------------------------------------------------------------------- */

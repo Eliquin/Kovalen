@@ -35,7 +35,7 @@
 
 KTEST(mic_store_text_round_trips)
 {
-    struct mic_entry in[3] = {
+    struct devaccess_entry in[3] = {
         { true, true, 1000, "app:recorder" },
         { true, false, 1001, "bin:sometool" },
         { true, true, 1000, "path:/home/ana/tools/rec" },
@@ -48,7 +48,7 @@ KTEST(mic_store_text_round_trips)
                         "deny 1001 bin:sometool\n"
                         "allow 1000 path:/home/ana/tools/rec\n"
                         "end\n");
-    struct mic_entry out[4];
+    struct devaccess_entry out[4];
     size_t count = 0;
     KCHECK_EQ(mic_parse(text, n, out, 4, &count), 0);
     KCHECK_EQ(count, 3);
@@ -85,7 +85,7 @@ KTEST(mic_store_refuses_every_damaged_file)
         "kovalen microphone v1\nallow 1000 app:abcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n"
         "end\n",                                                    /* too long */
     };
-    struct mic_entry out[4];
+    struct devaccess_entry out[4];
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         size_t count = 99;
         int err = mic_parse(bad[i], strlen(bad[i]), out, 4, &count);
@@ -790,7 +790,7 @@ KTEST(mic_store_writes_are_paced)
     void *data = NULL;
     size_t size = 0;
     KCHECK_EQ(security_store_read(MIC_STORE_NAME, MIC_STORE_MAX, &data, &size), 0);
-    struct mic_entry read[4];
+    struct devaccess_entry read[4];
     size_t count = 0;
     KCHECK_EQ(mic_parse(data, size, read, 4, &count), 0);
     KCHECK_EQ(count, 1);

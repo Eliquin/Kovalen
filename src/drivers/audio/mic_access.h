@@ -13,10 +13,15 @@
  * the security service and the kernel may write there - root's programs
  * included - so no program can allow itself by editing a file).
  *
- * LOCKS: mic_lock (a spinlock, a leaf) guards the table, the questions
- * and the quiet times; capture.c takes it under audio.lock to check a
- * stream again as it attaches (capture.c, "A RACE WITH A REVOKE"). Saving
- * and loading the file take save_mutex, never with mic_lock held.
+ * The work is security/device_access.c's (one instance for the
+ * microphone, one for the camera: the same rules, separate answers);
+ * this file is the microphone's instance and its words.
+ *
+ * LOCKS: the instance's lock (a spinlock, a leaf) guards the table, the
+ * questions and the quiet times; capture.c takes it under audio.lock to
+ * check a stream again as it attaches (capture.c, "A RACE WITH A
+ * REVOKE"). Saving and loading the file take the instance's save mutex,
+ * never with the leaf lock held.
  */
 #ifndef DRIVERS_AUDIO_MIC_ACCESS_H
 #define DRIVERS_AUDIO_MIC_ACCESS_H
@@ -86,15 +91,11 @@ int  mic_set(uint32_t uid, const char *subject, bool deny);
 
 /* The store's text (pure; tested): mic_format writes the table, mic_parse
  * reads one - every line checked, the whole refused (-EINVAL) if any line
- * is wrong or the end line is missing (a cut write). */
-struct mic_entry {
-    bool     used;
-    bool     allowed;
-    uint32_t uid;
-    char     subject[AUDIO_MIC_SUBJECT_MAX];
-};
-size_t mic_format(const struct mic_entry *entries, size_t count, char *out, size_t size);
-int    mic_parse(const char *text, size_t length, struct mic_entry *out, size_t max,
+ * is wrong or the end line is missing (a cut write). The table's rows are
+ * security/device_access.h's (the camera keeps the same rules). */
+#include "security/device_access.h"
+size_t mic_format(const struct devaccess_entry *entries, size_t count, char *out, size_t size);
+int    mic_parse(const char *text, size_t length, struct devaccess_entry *out, size_t max,
                  size_t *count);
 /* Is this a subject the table may hold ("app:", "bin:" or "path:", then
  * 1..AUDIO_MIC_SUBJECT_MAX - 1 - prefix bytes of printable text)? */

@@ -560,3 +560,296 @@ KTEST(xhci_describe_does_not_wait_for_a_long_command)
     kfree(out);
     fake_xhci_stop(&f, x);
 }
+
+/* ===================================================================== *
+ * Cameras (CAMERAS in xhci.c, uvc.c, drivers/camera/camera.c): a made-up
+ * laptop webcam (uvc_test_config.h) on the pretend controller. Its
+ * control transfers are answered below as a UVC 1.1 camera would; its
+ * isochronous transfers are completed by the test, payload by payload.
+ * ===================================================================== */
+#include "drivers/usb/uvc_parse.h"
+#include "drivers/usb/uvc_test_config.h"
+#include "drivers/usb/usb_video.h"
+#include "drivers/camera/camera.h"
+#include "drivers/camera/camera_access.h"
+#include "proc/object.h"
+#include "proc/shm.h"
+#include "lib/errno.h"
+
+#define T_CONFIGURE_EP  12
+
+struct fake_camera {
+    uint8_t  alt;                       /* the streaming interface's setting */
+    uint32_t alt_changes;
+    uint8_t  probe[34];
+    bool     committed;
+    uint8_t  shutter;
+    uint32_t refuse_commit;             /* answer the commit with a STALL    */
+};
+
+static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint16_t value,
+                              uint16_t index, uint8_t *data, uint16_t length)
+{
+    struct fake_camera *c = context;
+    if (type == 0x01 && request == 11) {            /* SET_INTERFACE */
+        if (index == 1) {
+            c->alt = (uint8_t)value;
+            c->alt_changes++;
+        }
+        return 1;
+    }
+    if (type == 0x21 && request == 0x01 && index == 1 && length == 34) {
+        if (value == 0x0100) {                      /* SET_CUR probe */
+            memcpy(c->probe, data, 34);
+            return 1;
+        }
+        if (value == 0x0200) {                      /* SET_CUR commit */
+            if (c->refuse_commit)
+                return 6;
+            c->committed = true;
+            return 1;
+        }
+    }
+    if (type == 0xA1 && request == 0x81 && value == 0x0100 && index == 1 && length == 34) {
+        struct uvc_probe p;
+        uvc_probe_read(c->probe, 34, &p);
+        p.max_frame_bytes = p.format_index == 1 ? 614400 : 200000;
+        p.max_payload_bytes = 3060;
+        uvc_probe_write(&p, data, 34);
+        return 1;
+    }
+    if (type == 0xA1 && request == 0x81 && value == 0x1100 && index == 0x0100 && length == 1) {
+        data[0] = c->shutter;                       /* privacy control */
+        return 1;
+    }
+    return 6;                                       /* STALL: not a request we know */
+}
+
+/* One whole 640x480 YUY2 picture, `pattern`-filled, in payloads of 3058
+ * bytes (3060 a microframe less the 2-byte header), the last with EOF. */
+static bool feed_picture(struct xhci *x, uint8_t fid, uint8_t pattern, uint32_t stop_after)
+{
+    static uint8_t p[3060];
+    const uint32_t total = 640 * 480 * 2, room = sizeof p - 2;
+    uint32_t sent = 0, count = 0;
+    while (sent < total && count < stop_after) {
+        uint32_t n = total - sent < room ? total - sent : room;
+        p[0] = 2;
+        p[1] = (uint8_t)(0x80 | fid | (sent + n == total ? UVC_HEADER_EOF : 0));
+        for (uint32_t k = 0; k < n; k++)
+            p[2 + k] = (uint8_t)((sent + k) * 7 + pattern);
+        if (xhci_test_fake_iso(x, 0, 1, p, n + 2) != 0)
+            return false;
+        sent += n;
+        count++;
+    }
+    return true;
+}
+
+/* Is slot `slot` of the stream's buffer the picture `pattern` made? */
+static bool picture_is(struct kobject *stream, const struct camera_frame *fr, uint8_t pattern)
+{
+    struct kobject *object;
+    if (camera_buffer(stream, &object) != 0)
+        return false;
+    struct shm *shm = shm_from_object(object);
+    bool same = true;
+    for (uint32_t k = 0; k < fr->bytes && same; k += 997) {
+        uint64_t at = (uint64_t)fr->offset + k;
+        const uint8_t *page = phys_to_virt(shm->frames[at / 4096]);
+        same = page[at % 4096] == (uint8_t)(k * 7 + pattern);
+    }
+    kobject_put(object);
+    return same;
+}
+
+static bool report_has(const char *words)
+{
+    char *text;
+    size_t length;
+    if (camera_report(&text, &length) != 0)
+        return false;
+    bool found = strstr(text, words) != NULL;
+    kfree(text);
+    return found;
+}
+
+KTEST(a_usb_camera_streams_through_the_controller_and_turns_off)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    unsigned cameras = camera_test_devices();
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    KCHECK_EQ(camera_test_devices(), cameras + 1);
+    struct hwinfo_usb usb;
+    xhci_test_fake_describe(x, &usb);
+    KCHECK(usb.count == 1 && (usb.devices[0].kinds & HWINFO_USB_CAMERA));
+
+    /* The report: the device, its shutter, what we would show. */
+    KCHECK(report_has("USB video device 1234:0005"));
+    KCHECK(report_has("privacy shutter: reported; now open"));
+    KCHECK(report_has("format 1: YUY2, 16 bits a pixel, 3 sizes"));
+    KCHECK(report_has("Kovalen would show: YUY2 640x480 at 30"));
+    KCHECK(report_has("Verdict: the camera can be used"));
+    cam.shutter = 1;
+    KCHECK(report_has("now CLOSED"));
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(info.flags & CAMERA_PRESENT);
+    KCHECK(info.flags & CAMERA_SHUTTER);
+    cam.shutter = 0;
+
+    /* Open (the kernel itself: no question): probe, commit, setting 3. */
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK(cam.committed);
+    KCHECK_EQ(cam.alt, 3);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.configured && v.active);
+    KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
+    KCHECK_EQ(v.td_bytes, 3060u);
+    KCHECK_EQ(v.dci, 3u);
+    KCHECK_EQ((v.ep[1] >> 3) & 7, 5u);              /* isochronous IN */
+    KCHECK_EQ(v.ep[1] >> 16, 1020u);                /* max packet */
+    KCHECK_EQ((v.ep[1] >> 8) & 0xFF, 2u);           /* 3 transactions a microframe */
+    KCHECK_EQ((v.ep[1] >> 1) & 3, 0u);              /* no retries */
+    KCHECK_EQ((v.ep[0] >> 16) & 0xFF, 0u);          /* every microframe */
+    KCHECK_EQ(v.ep[4] >> 16, 3060u);                /* Max ESIT payload */
+    KCHECK_EQ((v.trb_control >> 10) & 0x3F, 17u);   /* Isoch TRB */
+    KCHECK(v.trb_control & (1u << 31));             /* SIA */
+    KCHECK_EQ((v.trb_control >> 16) & 15, 2u);      /* TLBPC: 3 packets */
+    KCHECK_EQ(f.seen[T_CONFIGURE_EP], 1u);
+    /* One program at a time. */
+    struct kobject *second = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &second), -EBUSY);
+
+    /* A whole picture, straight into a slot. */
+    struct camera_frame fr;
+    KCHECK_EQ(camera_frame(s, 0, &fr), -EAGAIN);
+    KCHECK(feed_picture(x, 0, 11, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK_EQ(fr.bytes, 614400u);
+    KCHECK_EQ(fr.width, 640u);
+    KCHECK_EQ(fr.stride, 1280u);
+    KCHECK_EQ(fr.format, CAMERA_FORMAT_YUY2);
+    KCHECK_EQ(fr.sequence, 1u);
+    KCHECK(picture_is(s, &fr, 11));
+    /* The next picture goes elsewhere: the held slot is never written. */
+    KCHECK(feed_picture(x, 1, 22, UINT32_MAX));
+    KCHECK(picture_is(s, &fr, 11));
+    struct camera_frame fr2;
+    KCHECK_EQ(camera_frame(s, 100, &fr2), 0);
+    KCHECK(fr2.slot != fr.slot);
+    KCHECK(picture_is(s, &fr2, 22));
+    /* Two pictures before the program looks: the older is skipped. */
+    KCHECK(feed_picture(x, 0, 33, UINT32_MAX));
+    KCHECK(feed_picture(x, 1, 44, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK_EQ(fr.skipped, 1u);
+    KCHECK(picture_is(s, &fr, 44));
+
+    /* A missed interval in the middle: that picture is never given. */
+    KCHECK(feed_picture(x, 0, 55, 50));
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 23, NULL, 0), 0);    /* missed service */
+    KCHECK(feed_picture(x, 0, 55, UINT32_MAX));             /* rest: wrong size */
+    KCHECK_EQ(camera_frame(s, 0, &fr), -EAGAIN);
+    struct camera_status st;
+    KCHECK_EQ(camera_status(s, &st), 0);
+    KCHECK(st.damaged >= 1);
+    KCHECK(st.flags & CAMERA_STREAM_RUNNING);
+    /* An event naming a later transfer: the ones before were lost; the
+     * ring keeps every transfer queued. Missed without a name, and a ring
+     * overrun, change nothing else. */
+    KCHECK_EQ(xhci_test_fake_iso(x, 2, 1, NULL, 0), 0);
+    KCHECK_EQ(xhci_test_fake_iso(x, UINT32_MAX, 23, NULL, 0), 0);
+    KCHECK_EQ(xhci_test_fake_iso(x, UINT32_MAX, 15, NULL, 0), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.pending, (uint32_t)USBV_TDS);
+    KCHECK_EQ(v.overruns, 1u);
+    KCHECK(v.missed >= 2);
+    /* Those losses came between pictures: one of them may have been the
+     * next picture's first payload, so that picture is never given (as
+     * Linux's uvcvideo marks its next buffer in error); the one after is. */
+    uint64_t damaged = st.damaged;
+    KCHECK(feed_picture(x, 1, 66, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 0, &fr), -EAGAIN);
+    KCHECK(feed_picture(x, 0, 67, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 67));
+    KCHECK_EQ(camera_status(s, &st), 0);
+    KCHECK(st.damaged > damaged);
+
+    /* Closed: stopped, setting 0 (the light goes off), endpoint dropped. */
+    uint32_t stops = f.seen[T_STOP_EP];
+    kobject_put(s);
+    KCHECK_EQ(cam.alt, 0);
+    KCHECK_EQ(f.seen[T_STOP_EP], stops + 1);
+    KCHECK_EQ(f.seen[T_CONFIGURE_EP], 2u);
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured && !v.active && !v.broken);
+    struct camera_entry list[CAMERA_LIST_MAX];
+    KCHECK_EQ(camera_list(list, CAMERA_LIST_MAX), 1u);      /* ended just now */
+    KCHECK_EQ(list[0].streams, 0u);
+
+    /* The switch off ends a stream at once; open is refused while off. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(camera_set_off(true), 0);
+    KCHECK_EQ(cam.alt, 0);
+    KCHECK_EQ(camera_frame(s, 0, &fr), -ECANCELED);
+    kobject_put(s);
+    KCHECK_EQ(camera_open(&who, &want, &s), -EACCES);
+    KCHECK_EQ(camera_set_off(false), 0);
+
+    /* The endpoint halts (a STALL): given up, -EIO for the reader. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 6, NULL, 0), 0);
+    KCHECK_EQ(camera_frame(s, 0, &fr), -EIO);
+    KCHECK_EQ(cam.alt, 0);                          /* the reader's call stopped it */
+    kobject_put(s);
+
+    /* The camera refuses the commit: nothing starts. */
+    cam.refuse_commit = 1;
+    KCHECK_EQ(camera_open(&who, &want, &s), -EIO);
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured);
+    cam.refuse_commit = 0;
+
+    /* A program the person never allowed: refused before the camera. */
+    cam_test_reset(false);
+    struct camera_who app = { .pid = 4242, .uid = 1000, .subject = "app:cameratest",
+                              .name = "cameratest" };
+    KCHECK_EQ(camera_open(&app, &want, &s), -EACCES);
+    struct camera_config odd = { .flags = 1 };
+    KCHECK_EQ(camera_open(&who, &odd, &s), -EINVAL);
+
+    /* Unplugged while streaming: -EIO at once, the camera gone. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK(feed_picture(x, 0, 77, 30));
+    xhci_test_fake_unplug(x);
+    KCHECK_EQ(camera_frame(s, 100, &fr), -EIO);
+    KCHECK_EQ(camera_status(s, &st), 0);
+    KCHECK(st.flags & CAMERA_STREAM_GONE);
+    KCHECK_EQ(camera_test_devices(), cameras);
+    KCHECK_EQ(camera_open(&who, &want, &second), cameras == 0 ? -ENODEV : -EBUSY);
+    kobject_put(s);
+    if (cameras == 0)
+        KCHECK(report_has("Verdict: no camera found"));
+
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
