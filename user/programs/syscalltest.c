@@ -948,6 +948,8 @@ static void test_memory(void)
     EXPECT(map_request(0, 4096, RW, MEMORY_ANONYMOUS, -1, 0), -EINVAL);   /* neither */
     EXPECT(map_request(0, 4096, RW, ANON | MEMORY_SHARED, -1, 0), -EINVAL); /* both */
     EXPECT(map_request(0, 4096, RW, ANON | 1u << 20, -1, 0), -EINVAL);    /* unknown flag */
+    EXPECT(map_request(0, 4096, RW, MEMORY_SHARED | MEMORY_ANONYMOUS | MEMORY_ON_TOUCH, -1, 0),
+           -EINVAL);                            /* on touch: private anonymous only (K586) */
     EXPECT(map_request(0x40000000, 4096, RW, ANON | MEMORY_FIXED | MEMORY_FIXED_NOREPLACE,
                        -1, 0), -EINVAL);
     EXPECT(map_request(0, 4096, 1u << 8, ANON, -1, 0), -EINVAL);          /* unknown prot */

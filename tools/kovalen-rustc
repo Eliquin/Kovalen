@@ -1,0 +1,20 @@
+#!/bin/sh
+# =============================================================================
+# kovalen-rustc - build a Rust program for Kovalen (docs/RUST.md). Use it
+# like rustc:
+#
+#   tools/kovalen-rustc -O -o hello hello.rs
+#
+# It is the PC's rustc with Rust's stock x86_64-unknown-linux-musl standard
+# library, linked by tools/kovalen-musl-gcc against KOVALEN'S musl: musl's
+# Linux system calls become Kovalen's inside the C library, and crt1.o
+# carries the Kovalen mark the loader asks for. The result is a static
+# program, W^X, loaded at its link address. The flags and why each is
+# there: tools/kovalen-rust-env.sh. `make musl` builds the sysroot first.
+# =============================================================================
+kv_rust_tool=kovalen-rustc
+. "$(cd "$(dirname "$0")" && pwd)/kovalen-rust-env.sh"
+exec rustc --target "$KV_RUST_TARGET" \
+    -C link-self-contained=no -C "linker=$KV_RUST_LINKER" \
+    -C relocation-model=static -C target-feature=+crt-static -C panic=abort \
+    -L "native=$KV_RUST_UNWIND" --cfg=rustix_use_libc --cfg=kovalen "$@"

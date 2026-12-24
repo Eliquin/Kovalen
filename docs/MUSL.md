@@ -178,6 +178,7 @@ make kovalen-musl    # build/musl/kovalen/libkovalen-musl.a
 | Part | What a program gets |
 |---|---|
 | `user/wm` | `wm/wm.h`: windows on the desktop (or the whole screen without one), events, frame callbacks, whole frames (`WM_FLAG_FLIP`), full screen, clipboard, drag and drop |
+| `user/wm/wm_flat.c` | `wm/wm_flat.h`: the same windows with only numbers and plain structs across the interface, for other languages (Rust's winit and softbuffer back ends, docs/RUST.md section 8) |
 | `user/gfx` (+ its fonts) | `gfx/gfx.h`: surfaces, rectangles, text, images, gradients |
 | `user/look` | `look/look.h`, `look/edit.h`: the system's look (colours, frames) and the one-line text field |
 | `user/lib`: `audio.c`, `clipboard.c`, `util.c`, `settings.c`, `settings_format.c`, `safesave.c` | `kovalen.h`'s sound streams (`audio_stream_*`, the clock `audio_stream_position`), the clipboard, `uptime_ms`/`uptime_ns`, `error_name`, settings, safe saving |
@@ -731,7 +732,35 @@ and `process/posix_spawn{,p}.c`.
   between two small mappings, and a page touched after its `munmap` reads
   zeroes instead of faulting (K247). Bigger, shared, file, fixed and other
   mappings go to the kernel as before; a `MAP_FIXED` mapping over arena
-  pages takes them out of the arena for good.
+  pages takes them out of the arena for good. `mprotect` goes to the
+  kernel too, but the arena remembers the pages it touched and makes them
+  read and write again when they are unmapped (K585: a guard page a
+  program made inside a small mapping - Rust's std does it for every
+  thread's signal stack - came back from the next `mmap` still
+  `PROT_NONE`, and malloc faulted on it). If that can't be undone (a
+  split refused at the region cap, the kernel out of memory), the page
+  stays out of circulation and is never handed out protected. Range calls
+  (munmap, `MAP_FIXED`, mprotect) walk the chunks the range meets, not the
+  range page by page under the arena's spin lock; a `MAP_FIXED` over
+  arena pages takes them out of the arena before the kernel maps it, so
+  no other thread is handed one meanwhile.
+* **Thread stacks promised on touch** (K586; `memory.c` and
+  `user/musl/patches/0001-thread-stacks-promised-on-touch.patch`):
+  `MAP_STACK` on private anonymous memory becomes
+  `MEMORY_ON_TOUCH` (abi/memory.h): its pages are promised one by one as
+  they are touched, not all at the mmap - what Linux's overcommit gives
+  every mapping. musl's `pthread_create` maps every thread stack with
+  `MAP_STACK` (the patch) and maps the top of it (TLS and the thread
+  structure, written at once) again as ordinary memory, so a thread that
+  can't have those fails with `EAGAIN` at its creation. A touch deeper in
+  the stack that can't be promised ends the program (`EXIT_OUT_OF_MEMORY`).
+  `MAP_NORESERVE` is not taken as a promise on touch: everything but
+  stacks stays no-overcommit, so it is promised whole at the mmap (an
+  mmap larger than can be promised fails with `ENOMEM` at once). The
+  start arguments `pthread_create` writes below the TLS are inside the
+  promised top too (checked; a mismatch crashes at once).
+  Rust's std (2 MiB per thread) went from 81 threads at once on the 256
+  MiB test machine to the 256-thread cap.
 * **Fixed by the host fuzzer**: `recvfrom` with `MSG_WAITALL` wrote the
   sender's address a second time using the length the first write had
   already changed to the full size - a write past a short address buffer.
@@ -783,7 +812,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | A file lock in the way: `FILE_LOCK_TRY` `-EAGAIN`; `FILE_LOCK_WAIT` with a timeout: `-ETIMEDOUT` | Linux-like: Linux's F_SETLKW has no timeout | proc/syscall_lock.c, abi/file.h | F_SETLK, F_OFD_SETLK, flock: `EAGAIN`/`EWOULDBLOCK` |
 | `SIGNAL_WAIT` at its deadline: `-EAGAIN` | Linux's (sigtimedwait) | proc/signal.c | passes it |
 | `SYS_WAIT` with `WAIT_NO_HANG` and the child still running: `-EAGAIN` | Kovalen's own (waitpid's WNOHANG returns 0) | proc/syscall.c `sys_wait` | `wait4`/`waitid`: 0 (process.c) |
-| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom` waits as Linux's does (tries again until seeded, K466); `GRND_NONBLOCK` and `GRND_INSECURE`: `EAGAIN` (time.c) |
+| `SOCKET_RANDOM` before the generator is seeded: waits a second, then `-EAGAIN` | Kovalen's own (Linux's getrandom blocks) | net/socket.c | `getrandom` waits as Linux's does (tries again until seeded, K466); `GRND_INSECURE` waits too (K584: Linux never fails it; Rust's HashMap panics on `EAGAIN`), still never giving unseeded bytes; `GRND_NONBLOCK`: `EAGAIN` (time.c) |
 | `SYS_CONSOLE_READ` with `CONSOLE_READ_TIMEOUT` that times out: 0 bytes, no error | Kovalen's own | proc/syscall.c `sys_console_read` | `read` of a console with VMIN/VTIME: 0 |
 | `SYS_HANDLE_WAIT` timing out: 0 ready, no error | Linux's (poll) | proc/syscall.c | `poll`, `select`, `epoll_wait`: 0 |
 | A wait cut short by a signal: `-EINTR`; with `SIGNAL_RESTART` made again with the same arguments, a sleep or futex wait only until the first call's deadline; `SYS_HANDLE_WAIT`, `SIGNAL_SUSPEND`, `SIGNAL_WAIT` never | Linux-like (SA_RESTART; Linux's poll and sigsuspend aren't restarted either) | proc/signal.c `restartable_after_handler`, abi/signal.h | SA_RESTART is `SIGNAL_RESTART` |
@@ -838,7 +867,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `getgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getgroups` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getpid` | **1 (done)** | `SYS_GETPID`; inline fast path |
-| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK`/`GRND_INSECURE` (K466) |
+| `getrandom` | **1 (done)** | `SOCKET_RANDOM` in 256-byte pieces; waits for an unseeded generator unless `GRND_NONBLOCK` (K466; `GRND_INSECURE` waits too, K584: a program asking at boot where the generator seeds slowly waits, possibly for a person's input); `GRND_RANDOM \| GRND_INSECURE`: `EINVAL`, as Linux |
 | `getresgid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getresuid` | **1 (done)** | `SYS_IDENTITY` (read once): Kovalen has one identity per process |
 | `getrlimit` | **1 (done)** | read only: RLIMIT_STACK the main stack's size (256 KiB, or what the program was linked to ask for: section 4.6), RLIMIT_NOFILE 1024, others unlimited; lowering accepted but not enforced, raising above the maximum EPERM |
@@ -848,7 +877,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `lseek` | **1 (done)** | `FILE_SEEK`; ESPIPE for console, pipes, sockets |
 | `madvise` | **1 (done)** | `MEMORY_ADVISE` (MADV_FREE as MADV_DONTNEED) |
 | `membarrier` | **1 (done)** | ENOSYS: musl falls back to its signal-based barrier |
-| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV. Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
+| `mmap` | **1 (done)** | `MEMORY_MAP` (prot/flags translated; a file fd → its handle); MAP_32BIT, MAP_HUGETLB → EINVAL; non-file fd → ENODEV; MAP_STACK on private anonymous memory → `MEMORY_ON_TOUCH` (K586, section 5.6); MAP_NORESERVE ignored (promised whole, as every mapping). Small private read/write anonymous ones from the arena (Phase 3, section 5.6) |
 | `mprotect` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `msync` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC` |
 | `munmap` | **1 (done)** | `MEMORY_UNMAP` / `MEMORY_PROTECT` / `MEMORY_SYNC`; arena pages: `MEMORY_ADVICE_DONT_NEED` and marked free |
@@ -1252,7 +1281,8 @@ deadlines already exist: `wait_queue_wait_interruptible_ns`).
     `/dev/zero` (also as a spawned child's output), `shm_open` between
     two programs, and the arena (3000 small mappings - three times the
     region limit - unmapped and mapped again zeroed, `MAP_FIXED` laid over
-    them, 40 MB of small mallocs).
+    them, 40 MB of small mallocs, 600 guard pages made with `mprotect`
+    and unmapped, K585).
   - `muslterm` (section 4.5; `user/musl/tests/muslterm.c`): termios
     through the layer while someone else types. On the screen's console
     (`musl_raw_mode_reads_single_bytes_and_the_console_mode_comes_back`,

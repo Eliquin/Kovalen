@@ -61,6 +61,23 @@
  *       commit) leaves the range unmapped, as Linux's MAP_FIXED does:
  *       the old contents are gone either way. A program that must not
  *       lose them maps with MEMORY_FIXED_NOREPLACE into a free range.
+ *   MEMORY_ON_TOUCH (added December 2026, K586): only with
+ *       MEMORY_PRIVATE | MEMORY_ANONYMOUS (else -EINVAL). The mapping's
+ *       memory is promised page by page as it is first touched, not all
+ *       when it is made (see "MEMORY ON DEMAND" in mm/user_memory.h):
+ *       for thread stacks, of which a program touches only a little. The
+ *       address space is still set aside, and the per-program and
+ *       resource-group limits count the pages touched. A touch whose
+ *       page cannot be promised then ends the program (EXIT_OUT_OF_MEMORY
+ *       and a line in the log); no other program is ended for a refused
+ *       promise (a promised page that then finds no RAM is handled as
+ *       any other: the biggest program may be ended for it), and a
+ *       system call copying to such a page fails with -EFAULT and the
+ *       program ends on its way back. Giving pages back (MEMORY_UNMAP,
+ *       MEMORY_ADVICE_DONT_NEED, the program's end) takes back exactly
+ *       the promises of the pages touched. musl's thread stacks use it
+ *       (docs/MUSL.md); a program wanting the classic promise leaves it
+ *       out.
  *   prot: MEMORY_READ, MEMORY_WRITE (implies read on x86), or
  *       MEMORY_NONE (reserved, any access ends the program).
  *       MEMORY_EXEC is refused (-EPERM): code may only come from program
@@ -164,8 +181,9 @@
 #define MEMORY_ANONYMOUS        (1u << 2)
 #define MEMORY_FIXED            (1u << 3)
 #define MEMORY_FIXED_NOREPLACE  (1u << 4)
+#define MEMORY_ON_TOUCH         (1u << 5)   /* added December 2026 (K586) */
 #define MEMORY_MAP_FLAGS    (MEMORY_SHARED | MEMORY_PRIVATE | MEMORY_ANONYMOUS | \
-                             MEMORY_FIXED | MEMORY_FIXED_NOREPLACE)
+                             MEMORY_FIXED | MEMORY_FIXED_NOREPLACE | MEMORY_ON_TOUCH)
 
 /* MEMORY_SYNC flags. */
 #define MEMORY_SYNC_NOW         (1u << 0)

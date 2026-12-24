@@ -1,0 +1,59 @@
+#!/bin/sh
+# =============================================================================
+# kovalen-cargo - cargo for Kovalen programs (docs/RUST.md). Use it like
+# cargo, in a crate's folder:
+#
+#   tools/kovalen-cargo build --release
+#   -> target/x86_64-unknown-linux-musl/release/NAME, a Kovalen program
+#
+# It runs the PC's cargo for Rust's stock x86_64-unknown-linux-musl target
+# with the same flags as tools/kovalen-rustc (tools/kovalen-rust-env.sh
+# says why each), given to the crates of the target only - build scripts
+# and procedural macros still run on the PC as usual:
+#
+#   CARGO_BUILD_TARGET                      x86_64-unknown-linux-musl
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER   tools/kovalen-musl-gcc
+#   CARGO_ENCODED_RUSTFLAGS                 the flags, then the caller's own
+#                                           RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS
+#                                           (with --cfg=rustix_use_libc:
+#                                           rustix, under many crates, makes
+#                                           raw Linux system calls unless
+#                                           told to go through libc)
+#   CARGO_PROFILE_{DEV,RELEASE}_PANIC       abort
+#   CC_/AR_x86_64_unknown_linux_musl        kovalen-musl-gcc and ar, so a
+#                                           crate's C code (the cc crate) is
+#                                           built against Kovalen's musl too
+#
+# The same can be written into a crate's .cargo/config.toml (docs/RUST.md
+# section 2.2); this wrapper needs no file in the crate. A crate that
+# depends on crates.io fetches them as cargo always does (on the PC).
+# CARGO_ENCODED_RUSTFLAGS takes the place of every `rustflags` in a
+# crate's .cargo/config.toml (cargo's rule: the environment wins, the
+# files' flags are not added): pass such flags in RUSTFLAGS instead.
+# =============================================================================
+kv_rust_tool=kovalen-cargo
+. "$(cd "$(dirname "$0")" && pwd)/kovalen-rust-env.sh"
+command -v cargo > /dev/null 2>&1 ||
+    kv_rust_fail "cargo is not installed - install Rust with rustup (https://rustup.rs)"
+
+# CARGO_ENCODED_RUSTFLAGS: the flags separated by the 0x1f byte, so a path
+# with spaces stays one flag. Cargo reads it before RUSTFLAGS, so the
+# caller's flags are folded in after ours rather than lost.
+us=$(printf '\037')
+flags="-Clink-self-contained=no${us}-Crelocation-model=static${us}-Ctarget-feature=+crt-static${us}-Cpanic=abort${us}-Lnative=$KV_RUST_UNWIND${us}--cfg=rustix_use_libc${us}--cfg=kovalen"
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    flags="$flags$us$CARGO_ENCODED_RUSTFLAGS"
+elif [ -n "${RUSTFLAGS:-}" ]; then
+    # Split on blanks as cargo splits RUSTFLAGS - but never expanded as
+    # file names (set -f): a flag like -Cllvm-args=* stays as written.
+    set -f
+    for f in $RUSTFLAGS; do flags="$flags$us$f"; done
+    set +f
+fi
+unset RUSTFLAGS
+export CARGO_ENCODED_RUSTFLAGS="$flags"
+export CARGO_BUILD_TARGET="$KV_RUST_TARGET"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$KV_RUST_LINKER"
+export CARGO_PROFILE_DEV_PANIC=abort CARGO_PROFILE_RELEASE_PANIC=abort
+export CC_x86_64_unknown_linux_musl="$KV_RUST_LINKER" AR_x86_64_unknown_linux_musl=ar
+exec cargo "$@"

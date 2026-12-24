@@ -840,6 +840,10 @@ user/
   programs/           the programs (one .c file each)
   programs/desktop/   the desktop: window manager, panel and launcher, taskbar, Start menu
   user.ld             the memory layout of a program
+  musl/               Kovalen's port of musl, the C library of ported programs
+                      (docs/MUSL.md)
+  rust/               Rust programs on Rust's own std and Kovalen's musl, built
+                      with tools/kovalen-rustc and kovalen-cargo (docs/RUST.md)
 res/                  icons and wallpapers (PNG), shown as /res
 res/defaults/         every program's default settings, shown as /res/defaults
 res/fonts/            the font file (every font and size), shown as /res/fonts
@@ -2290,6 +2294,33 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   contributors (Trusted Firmware; Apache-2.0): TLS for `fetch https://`
   and apps (docs/TLS.md), built unchanged with musl; fetched with its
   checksum by `tools/fetch_mbedtls.sh`, never committed.
+- Rust's standard library (Apache-2.0 OR MIT) and LLVM's libunwind
+  (Apache-2.0 WITH LLVM-exception AND NCSA), from the PC's rustup tool
+  chain, in the Rust test programs of the test images only (docs/RUST.md
+  section 6; `tools/rust_notices.sh` writes their notices). Never
+  committed, nothing fetched by this repository.
+- [winit](https://github.com/rust-windowing/winit) 0.30.13 (Apache-2.0),
+  [softbuffer](https://github.com/rust-windowing/softbuffer) 0.4.8 (MIT OR
+  Apache-2.0) and raw-window-handle 0.6.2 (MIT OR Apache-2.0 OR Zlib) by
+  the rust-windowing contributors, with Kovalen back ends (docs/RUST.md
+  section 8): fetched from crates.io with their SHA-256s by
+  `tools/fetch_rust_crates.sh` and patched from `user/rust/patches/`,
+  never committed; their small dependencies (bitflags, cursor-icon, dpi,
+  smol_str, tracing, pin-project-lite, cfg_aliases: MIT and/or Apache-2.0)
+  are pinned in the program's `Cargo.lock`. No image of this repository
+  carries them: Kovalen-apps' game `glowmoth` links them through the app
+  SDK (docs/RUST.md section 10), its package with their notices.
+- [WordCraft](https://github.com/storytold/wordcraft) 0.22.0 (commit
+  c2505f8a) by the WordCraft contributors (MIT OR Apache-2.0; used under
+  MIT): its command line `wordcraft-cli`, built unchanged with the Rust
+  tools, is an app of Kovalen-apps (`wordcraft.kapp`; docs/RUST.md
+  section 9): no image of this repository carries it, and its source is
+  fetched there (by SHA-256), never here. Kovalen's
+  `tools/rust_licence_check.py` checks the licences of the 343 crates it
+  links at each build: all permissive, and one MPL-2.0 crate
+  (`option-ext`) the owner accepted (PLAN.md K620), whose source goes in
+  the package. Its embedded fonts (Source Sans 3, Source Serif 4, Inter,
+  JetBrains Mono) are SIL OFL 1.1.
 - Mozilla's root certificates (MPL-2.0), as curl's project extracts them:
   `/res/certs/roots.pem`, unchanged; fetched with its checksum by
   `tools/fetch_cacerts.sh`, never committed.

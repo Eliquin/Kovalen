@@ -1132,6 +1132,268 @@ needs. The order:
    Then WordCraft as a desktop app.
 5. **The other ArtCraft apps**, one at a time.
 
+**Rust step 1 (23 December 2026, wip/rust-step1; docs/RUST.md): done,
+not yet on the Legion.** Rust's stock `x86_64-unknown-linux-musl`
+standard library (Rust 1.97.0 from rustup on the PC; nothing fetched or
+committed) linked against Kovalen's musl: `tools/kovalen-rustc` and
+`tools/kovalen-cargo` (the flags in `tools/kovalen-rust-env.sh`:
+`link-self-contained=no`, Kovalen's `kovalen-musl-gcc` as the linker,
+static, no PIE, `panic=abort`, only Rust's `libunwind.a` on the search
+path, `--cfg=rustix_use_libc`), `user/rust/rust.mk` (`make rust`; a crate
+with cargo `--locked --offline`, a single file with rustc), and
+`tools/rust_check_program.sh` after every link (the Kovalen mark,
+Kovalen's musl, static, W^X, no raw system call outside musl; its own
+check `make rust-check-test`, part of `make test`). The app SDK names
+them (`KOVALEN_RUSTC`, `KOVALEN_CARGO`, `KOVALEN_RUST_CHECK`,
+`KOVALEN_RUST_NOTICES`). Test programs `rusthello` (a cargo crate) and
+`rusttests` (threads, sync, thread-locals, files, time, env, alloc,
+process, net, random, exit codes, panics, a thread's stack overflow), on
+the test images only (`RUST_PROGRAMS`, `build/test/hashes.b2`): `make`
+and `make release` don't need Rust, the test images do. 14 KTESTs
+(src/proc/rust_test.c) and two benchmarks (src/proc/rust_bench.c). Fixed
+in the musl port, each with a test: K584 (`GRND_INSECURE` waits, so a
+HashMap never panics early), K585 (the arena gave back pages still
+`PROT_NONE` after an `mprotect`: Rust programs crashed in malloc once
+threads ended), K586 (the owner's choice: thread stacks promised page by
+page as they are touched, `MEMORY_ON_TOUCH`; 250 Rust threads at once
+instead of 81). Open: K587 (`/proc`-based std features: `current_exe`,
+thread names, backtraces), K588 (Rust's start-up is slower, not broken
+down yet), K589 (the wall clock steps in QEMU). Licences: Rust's
+std Apache-2.0 OR MIT, LLVM's libunwind Apache-2.0 WITH LLVM-exception
+AND NCSA, musl MIT - nothing GPL; `tools/rust_notices.sh` writes the
+notices a package with a Rust program carries (no stick carries Rust
+yet). Tests: the Rust KTESTs with every musl test (`KTEST=rust_,a_rust,musl`,
+35 tests) twice in one boot on 1 CPU (70/70) and on 4 CPUs (70/70);
+the other ported programs' tests (`musl,lua,sqlite,minigzip,tls,fetch,
+avtest,frames,libc_bench`) 28/28 on 1 CPU; `make rust-check-test`;
+`make bench KBENCH=rust` (docs/RUST.md section 5). The full `make test`
+did NOT run.
+
+The outside review of 25a7e78 (a fresh agent, 23 December 2026), each
+point checked against the code: (1) true - `__kv_arena_protected` walked a
+huge mprotect page by page under the arena's spin lock: the range calls
+now walk the chunks the range meets (test: mprotect of 2^50 bytes returns
+at once); (2) true - a failed re-protect still freed the page: now one
+call per run, checked, and a page that fails stays out of circulation
+(test at the region cap); (3) true - an objdump failure passed: checked,
+and no system call found at all is a failure; (4) true in part - prefixed
+forms, `sysenter` and `int $0x80` are found now, and docs/RUST.md says
+it is a lint and what each does at run time (#GP, SIGSEGV); "global
+symbols only" would refuse every program (musl's own static helpers make
+system calls), so local names stay, written down as a gap of the lint;
+(5) true - documented (a slow-seeding boot waits), and
+`GRND_RANDOM | GRND_INSECURE` is EINVAL now, as Linux (muslhello);
+(6) true - the RandomState check proved nothing: the KTEST compares a
+fixed value's hash across two runs now; (7) recorded as K589; (8) true -
+documented, and RUSTFLAGS is no longer glob-expanded (`set -f`); (9) the
+tested version is recorded (`KV_RUST_TESTED`, a note when another runs)
+and `build/rust/toolchain.txt` rebuilds the programs when rustc changes;
+shipped programs pin with rust-toolchain.toml (Kovalen-apps, later);
+(10) done - `make rust-check-test` refuses a stripped program, a PIE's
+type, PT_INTERP and W+X; (11) true, pre-existing - MAP_FIXED over free
+arena pages marked them after the kernel mapped: now before, under the
+lock (tests: a page mapped over is never handed out again; MAP_FIXED over
+the program's own arena pages for 2,000 rounds while another thread maps
+small pages. A first version of that test mapped over a FREE page while
+the other thread allocated - which the other thread can take before the
+call, the program's own race - and failed on 4 CPUs for that reason). Tests for K586 and the review, 23 December 2026, in QEMU: the mm,
+musl, Rust and memory set (`KTEST=memory,maptest,rust_,a_rust,musl,
+system_calls_reject,running_out,commit_accounting,bad_accesses,
+a_fault_under`, 97 tests) twice on 1 CPU: 193/194 (K590, mm_stress;
+3/3 alone); twice on 4 CPUs: 191/194 (K590 again, and the first
+version of the MAP_FIXED race test, both failures its own flaw, see
+above); after that fix, `musl,rust_,a_rust,memory_on_touch` twice:
+78/78 on 1 CPU and 78/78 on 4 CPUs. `make rust-check-test` passes. Not
+run: the full `make test`, the Legion.
+
+A second fresh review of d9f185d (K586), 23 December 2026; the kernel's
+books it found right. Verdicts: (1) true - musl's start arguments
+(struct start_args, then __clone's struct start) are written by the
+creating thread below the TLS, outside the promised top when TLS and
+thread data end near a page boundary: `top` now includes them with 64
+bytes of alignment room, and pthread_create crashes at once if they
+would fall below it (the check runs at every thread creation in every
+test; a program whose TLS lands exactly on that boundary was not built).
+(2) true - the coordinator's decision: only MAP_STACK means on-touch;
+MAP_NORESERVE is ordinary memory promised whole (muslevents: a 1 GiB
+MAP_NORESERVE mmap fails with ENOMEM, a 1 GiB MAP_STACK one maps). (3)
+true - process 1 can't be killed, so a refused touch in its system
+call's copy just fails the call: now said in fault.c and its log line
+rate-limited (one per 10 s, with a count); not an assertion, since a
+musl initk's thread stacks may be on-touch. Not tested (process 1 can't
+be made to fault in a test). (4) true - the kill's first reason is kept:
+`process_kill_because` sets `kill_exit_code` only if no kill is pending,
+and a fault from ring 3 ends with a pending kill's code (test:
+memory_on_touch_a_kill_keeps_its_first_reason, both orders). (5) true -
+only a refused promise picks no victim; a promised page that then finds
+no RAM goes the ordinary out-of-memory way (K94): abi/memory.h,
+user_memory.h, fault.c, RUST.md and K586 corrected (d9f185d's commit
+message says "never an OOM victim"; it can't be changed, pushed). New
+tests as asked: a bystander program (outside the group, on-touch memory
+of its own) runs while the victims are ended and must exit 0; ordinary
+memory mapped over a partly touched on-touch mapping and the reverse;
+touches racing DONT_NEED and unmaps; a program ending while four threads
+touch; each with the machine's promised pages back to the start
+(on_touch_test.c notes that these exact counts assume KTESTs run alone).
+Tests after these fixes, in QEMU: the same mm, musl, Rust and memory set
+(now 101 tests) twice on 1 CPU: 201/202, and twice on 4 CPUs: 201/202;
+the one failure each time is K590 (mm_stress's one page more free, in
+the second repetition only, right after a test whose program crashes).
+A first 4-CPU run crashed the test kernel through K591 (fixed); the
+first versions of the NORESERVE test asked for more than one mapping
+(4 GiB) and one program (8x its limit) may have, and were corrected.
+
+**Rust step 4, first half: windows (23 December 2026, wip/rust-winit;
+docs/RUST.md section 8): done, not yet on the Legion.** Rust programs
+open Kovalen windows through winit 0.30.13 and softbuffer 0.4.8, each
+with a Kovalen back end (`user/rust/patches/`: new files and a small
+patch, applied by `tools/fetch_rust_crates.sh` to the crates fetched from
+crates.io by SHA-256; raw-window-handle 0.6.2 gains a Kovalen handle),
+over a safe crate `kovalen-window` (`user/rust/lib/`) and a flat C
+interface to the window client (`user/wm/wm_flat.c`, in the musl bridge).
+winit picks it by `--cfg=kovalen`, which `kovalen-cargo` and
+`kovalen-rustc` now pass. `rust_check_program.sh` takes the bridge as an
+optional third argument (its functions make Kovalen's own system calls).
+The test program `glowmoth` (an original game, plain winit + softbuffer
+code; test images only) checks its rules and three golden pictures, then
+hostile sizes and calls in a real window, then is played by the KTEST
+`rust_window_game_plays_resizes_and_closes` (keys, pointer, click,
+maximize, Alt+F4). Licences: winit Apache-2.0, the rest MIT and/or
+Apache-2.0 (or Zlib); nothing GPL, LGPL, AGPL or MPL. glowmoth: 1,088,968
+bytes shipped. Tests: the new KTEST with every Rust and musl-window test
+(`KTEST=rust_,a_rust,musl_window REPEAT=2`, 17 tests twice in one boot) on
+1 CPU 34/34 and on 4 CPUs 34/34; `make rust-check-test`. A screenshot of
+the maximized game in its window was taken in the test (TEST_MONITOR,
+docs/RUST.md 8.2). A fresh agent then reviewed 791484a; its seven
+findings were checked and fixed, each with a test that fails without the
+fix: closing the last window ended the event loop with "desktop gone"
+(wm.h disconnects then; the flat wait now watches only the wake pipe with
+no window open; the self-test closes its window inside the loop, opens a
+new one and must end with 0), pixels were never checked on the screen
+(F2 shows a position-coded picture the KTEST reads back from the
+framebuffer), the cross-thread wake had no test (another thread sends 20
+user events and a redraw request while the loop waits with no time
+limit), the waiter could be starved by a thread calling the library
+nonstop (it now polls once before letting go, and such a thread yields to
+a pending waiter a bounded number of times; the self-test runs one during
+play), the standalone wake pipe was never emptied (it is now),
+`rust_check_program.sh` accepted any local name of the bridge (now only
+globals by name, locals by name and size; `make rust-check-test` refuses
+a raw call under a bridge helper's name), and the fetch script took
+fuzzy patches and missed a deleted crate under a kept stamp (`-F0`; the
+stamp is redone). Each fix was undone in a QEMU run to see the test fail: the no-window
+wait (the loop ended with -EPIPE, no new window), the copy's offset (the
+read-back named the first wrong pixel), the wake's pipe write (the loop
+never woke: no ready file) and the rust-check case (the old script let
+the call through) all failed as they should; undoing the starvation fix
+did NOT fail the test, on 1 or 4 CPUs (K614). Tests after the fixes:
+`KTEST=rust_,a_rust,musl_window REPEAT=2` on 1 CPU 34/34 and on 4 CPUs
+34/34; `make rust-check-test`. The full `make test` did NOT run.
+Open: K610 (egui, next), K611 (clipboard, drag and drop, IME), K612 (the
+Legion), K613 (the test images fetch crates), K614 (the starvation test does not fail without its fix).
+
+**Rust step 3, `wordcraft-cli` (23 December 2026, wip/rust-wordcraft;
+docs/RUST.md section 9): done, not yet on the Legion.** WordCraft's
+command line (github.com/storytold/wordcraft, commit c2505f8a, 0.22.0,
+MIT OR Apache-2.0) built from its own sources **unchanged** - no patch,
+no feature changed - with `tools/kovalen-cargo` on step 1's tools: 343
+crates linked, 74 MB as shipped, passing `tools/rust_check_program.sh`
+(no raw system call in 45 MB of code, `ring`'s C and assembly included).
+Nothing in Kovalen's musl needed changing (so nothing in `user/musl` for
+the merge with wip/rust-step1). Kernel: `PROGRAM_FILE_MAX` 16 to 128 MiB
+(src/proc/process.h; pages are mapped from the page cache on first touch,
+so the size costs nothing by itself). Build: `tools/fetch_wordcraft.sh`
+(the source archive by SHA-256; `--crates`: `cargo fetch --locked`, the
+lock file's checksums, into `build/wordcraft/cargo-home`),
+`user/rust/wordcraft.mk` (`cargo rustc --locked --offline`, an 8 MiB main
+stack at the final link only), `tools/rust_licence_check.py` (every
+linked crate's licence at each build; anything not permissive stops it;
+the list in `build/wordcraft/licences.txt`). First build about 17
+minutes and 3 GB of disk. Tests: its own image `build/kovalen-wordcraft.iso`
+(`make test-wordcraft`, part of `make test`; WORDCRAFT_PROGRAMS), because
+boot files stay in RAM and 74 MB on every test image broke `rusttests
+threads` on the 256 MiB test machine. 7 KTESTs (src/proc/wordcraft_test.c):
+Markdown to .docx made by WordCraft itself, `text`, `info`/`inspect`, PDF
+(header, xref, `%%EOF`, 6 pages as `info` counts), PNG of page 1 (A4,
+596 x 842, the same BLAKE2b every run; saved to `build/golden/`),
+broken files (empty, garbage, cut, a lying ZIP directory, damaged:
+exit 1 with a message in about 0.3 s, never a hang or a crash), usage
+errors. `make test-wordcraft REPEAT=2`: 1 CPU 14/14, 4 CPUs 14/14; on the
+usual test image the seven say the program is not there and the Rust
+tests pass (`rust_,a_rust,answers_version`, 15/15). Measured (QEMU, no
+KVM, 1 CPU): start-up 150 ms, `text` 1.6 s, .docx to PDF 3.0 s (15 MiB
+promised, 5 MiB in RAM), page to PNG 3.0 s (26 MiB, 14 MiB). Open: K620
+(an MPL-2.0 crate: the owner decides before anything that ships links
+it), K621 (the size), K622 (the permissive licences outside section 7's
+list: the owner confirms), K623 (what is not tested), K624 (opening a
+document takes 1.4 s). The full `make test` did NOT run.
+
+**Rust apps moved to Kovalen-apps (24 December 2026, wip/rust-steps;
+owner's decision; docs/RUST.md section 10).** `glowmoth` and
+`wordcraft-cli` are no longer in this repository or on any of its images:
+they are apps of Kovalen-apps (`glowmoth/`, `wordcraft/`), built against
+`make app-sdk` and installed as `.kapp` files like every other app. Kept
+here: the Rust support any program needs (the wrappers, the env, the
+check, the musl patch, K586, `user/wm/wm_flat`, the kovalen-window crate,
+the winit/softbuffer/raw-window-handle patches and their fetch script)
+and the test programs rusthello and rusttests (test images only). Gone:
+`user/rust/glowmoth`, `user/rust/wordcraft.mk`, `tools/fetch_wordcraft.sh`
+(now Kovalen-apps' `wordcraft/fetch_wordcraft.sh`), WORDCRAFT_PROGRAMS,
+the WordCraft test image and `make test-wordcraft` (and its place in
+`make test`). The SDK now names what a Rust app needs
+(`KOVALEN_RUST_LICENCES`, `KOVALEN_MUSL_LIBC`, `KOVALEN_MUSL_BRIDGE_LIB`,
+`KOVALEN_MUSL_BRIDGE`, `KOVALEN_RUST_CRATES`, `KOVALEN_RUST_WINDOW_CRATE`;
+`make rust-sdk` makes the patched crates and the bridge, apart from
+app-sdk so an app without Rust fetches nothing; docs/APPS-SDK.md).
+`tools/rust_licence_check.py` grew what a package needs: `--notices DIR`
+(every linked crate with its licence, authors and the licence texts of
+its source, each text once), `--accept CRATE=LICENCE` (an MPL-2.0 crate
+now fails the build unless the owner accepted that crate; an acceptance
+that no crate needs is refused), and cargo run through kovalen-cargo, so
+`cfg(kovalen)` and `rustix_use_libc` decide the target-specific crates
+(the old list named winit's X11/Wayland crates for glowmoth, none of
+which is linked, and missed `errno` in wordcraft-cli); its own test is in
+`make rust-check-test` (tests/rust/licence_check_test.py). The KTESTs
+moved to the app-package path: `rust_window_game_plays_resizes_and_closes`
+and the seven `wordcraft_cli_*` install the package from the test disk
+(test/app_install.h), run the program by its name and uninstall it; with
+no package (no TEST_KAPPS) they say so and pass, but asked for by name
+(`ktest=wordcraft...`) a missing wordcraft.kapp fails them. glowmoth
+gained `--selftest --unattended` (everything that needs no one at the
+keys) for its app.conf's selftest line; wordcraft-cli's is `info` of a
+Markdown file (the line may hold 64 bytes). `PROGRAM_FILE_MAX` stays 128
+MiB: it holds for installed apps too, and wordcraft-cli is 74 MB.
+Sizes: glowmoth.kapp 502,243 bytes (glowmoth 1,089,080 installed);
+wordcraft.kapp 27,977,940 bytes, 73,595,864 for the program installed
+(the package's licence notices 1.3 MB). Installing wordcraft.kapp (QEMU
+without KVM, 1 CPU) takes 5.7-6.5 s; its first start after the install
+hashes the whole app (the hash rule): `--version` 1.16-1.18 s against
+0.16-0.17 s for the next start, which the verdict cache answers - about
+1.0 s once per install and per boot (K621). Tests: in QEMU without KVM: Kovalen-apps' `make test-glowmoth REPEAT=2`
+(the app runner with the unattended selftest, then the KTEST, which
+installs the package and plays) 4/4 and 2/2 on 1 CPU, 4/4 and 2/2 on 4
+CPUs; `make test-wordcraft REPEAT=2` 4/4 and 14/14 on 1 CPU, 4/4 and
+14/14 on 4 CPUs; here `KTEST=rust_,a_rust,musl,memory_on_touch,
+musl_window,app_packages REPEAT=2` 92/92 on 1 CPU and 92/92 on 4 CPUs
+(the app tests saying there is no package), after one fix: twice in four
+1-CPU runs before it, `memory_on_touch_a_refused_touch_ends_only_that_
+program` found 1-2 kernel heap objects fewer at its end - its two
+out-of-memory reports go to the log keeper, which writes the system
+disk, and the app package tests before it had read the host disk, so a
+disk cache block left; it now compares apart from the block cache, as
+proc_test.c does (K375), and prints the counts if the heap differs (not
+seen again in three 1-CPU runs and one 4-CPU run of the set); `make
+host-tests` and `make rust-check-test` pass; Kovalen-apps' `make video`
+and `make tetris` still build. The release image (unsigned, `make
+release`) has the same 211 files as `Development`'s (99e88b8), none of
+them a Rust program: 50,485,248 bytes against 50,415,616 (+68 KiB: the
+kernel +61,776 bytes - K586's on-touch stacks, the Rust KTESTs and
+benchmarks it carries - and muslwindow and kui-lua +4.2 KB each,
+the musl programs about 120 bytes each). Not run: the full `make test`,
+the Legion.
+Open: K621 (size, and now the first start's hash), K625 (Kovalen's own
+`make test` no longer runs a Rust window program).
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3249,6 +3511,25 @@ confirming.
 | K581 | The Classic layout (taskbar, start menu, its calendar and pop-ups, the desktop's push buttons: ui.c `draw_dark_glass`, `draw_glass_hover`, `draw_selection`, `draw_button`) keeps its fixed Windows 7 colours in high contrast; only the Pantheon layout follows (K482). Its pictures are needed first: the shell scene draws only Pantheon | TK9 | open |
 | K582 | Custom painters not yet high-contrast aware (`kui_high_contrast`, TOOLKIT.md 1.5): Terminal's grid keeps its own grey ground and palette (ANSI colours are content, the ground and selection are not); Calendar's event chips keep white text on the event's colour (about 4:1, under 7:1). Notepad's selected text was fixed in TK9 (black on cyan). Paint's and System Monitor's scenes were not seen in high contrast (their self-tests set their own look after the app starts). The review's check of literal colours that are content (23 December 2026): Disks' partition colours were lost (fixed: a share's colour is content, and the Delete tool and banner edges use tokens); Paint's colour wells are swatches (kept); Calendar's event colours are in its custom-painted chips (kept, the text contrast above); System Monitor's graphs and charts (summary, power, thermal, sensors, diagnostics) are custom painters that keep their series colours but also their grounds and grid lines - open here; its status pills (a token's tint, the word inside says it) and Task Manager's heat colours give way to the window, as Windows' do; Calculator's key faces and Photos' backdrops are decoration and give way | TK9 | open |
 | K583 | At 150% text (Settings > Accessibility > Text size) the windows keep their 100% layout, as designed, but fixed widths cut words: Task Manager's "Run new task" (no ellipsis) and its numbers, Music's "Play all" and search hint, Calendar's toolbar ("T...", "Mo...", "+ Ne..."; Today and New event fixed by TK7's kui-measured buttons, its 150% picture updated at the merge; the Month tab still cut), Kondensar's Packed and Modified columns run together, Photos' title is cut at the top. Widths from `look_button_width` are measured at 100% text; they should be measured at the window's text size (or be FIT). Calendar's day numbers turned into "..." and were fixed in TK9. Terminal: K533 | TK9 | open |
+| K584 | Rust's standard library seeds every `HashMap` with `getrandom(GRND_INSECURE)` and panics on `EAGAIN`; the musl layer answered `EAGAIN` for `GRND_INSECURE` while the generator was not seeded (K466), so a Rust program started that early would panic at its first HashMap (Rust step 1) **Done:** `GRND_INSECURE` now waits like a plain `getrandom` (time.c; Linux never fails it, and Kovalen still gives no unseeded bytes); with `GRND_NONBLOCK` it says `EAGAIN`. KTESTs `musl_getrandom_waits_for_an_unseeded_generator` (a new `muslhello random-wait-insecure` mode, and `GRND_NONBLOCK|GRND_INSECURE` gives `EAGAIN`) and `rust_hashmap_waits_for_an_unseeded_generator` | Rust step 1 | done |
+| K585 | The musl layer's small-mapping arena (arena.c) passed `mprotect` to the kernel but forgot it: a page a program made `PROT_NONE` inside a small mapping and then unmapped came back from the next small `mmap` still `PROT_NONE`, and malloc faulted writing to it (`alloc_slot`). Rust's std guards every thread's signal stack this way, so Rust programs crashed after their first threads ended (found by rusttests) **Done:** the arena remembers which of its pages an `mprotect` touched and makes them read and write again when they are unmapped (and before handing them out); the kernel merges the pieces again. muslevents' arena check gained 600 rounds of guard-then-unmap (more than the 1024 regions a program may have, so pieces that were not merged would show) and a read-only-and-back page (KTEST `musl_eventfd_timerfd_signalfd_epoll_memfd_and_shm_work`); every rusttests part runs threads | Rust step 1 | done |
+| K586 | ~~Kovalen promises a mapping's memory when it is made (no overcommit), and Rust's std gives every thread a 2 MiB stack: on the 256 MiB test machine a program got about 80 such threads~~ **Done (owner's choice of 23 December 2026: stacks promised on touch):** `MEMORY_ON_TOUCH` (abi/memory.h, append-only flag 1 << 5; private anonymous only, else -EINVAL): such a region is not charged; populate() promises each page with the same user_memory_commit (the program's, its resource group's and the machine's limits) when it gets RAM, release_pages() takes back exactly the promises of the pages that had RAM, and process_free_all_memory the rest in one sum (`touch_committed_pages`); all under the memory lock, so two threads touching one page promise it once. A refused promise fails the fault with -EDQUOT and mm/fault.c ends only that program (EXIT_OUT_OF_MEMORY and a log line naming the cause, also when the kernel touched the page for a system call: `kill_exit_code`); no other program is chosen for a refused promise (a promise given whose page then finds no RAM goes the ordinary out-of-memory way, K94, which may end the biggest program). musl: MAP_STACK on private anonymous memory becomes the flag (MAP_NORESERVE does not: everything else stays no-overcommit); `pthread_create` maps stacks with MAP_STACK and maps the top (TLS, thread structure, the start arguments it writes, checked) again as promised memory, so a thread that can't have those still fails at creation with EAGAIN (user/musl/patches/, the first patch to musl). Rust: 250 default-stack threads at once (the 256-thread cap is the limit now) and 2,000 in rounds, where 81 fit before. Tests: src/proc/on_touch_test.c (4 KTESTs: only touched pages promised, guard page, DONT_NEED, splits, the process end; the group's limit and the machine's RAM taken away at a touch; four threads touching the same 512 pages; a program ended at its own touch and at a system call's), maptest on-touch modes, syscalltest's refusal, rusttests threads | Rust step 1 | done |
+| K587 | std features that read `/proc`, which Kovalen does not have: `std::env::current_exe` (`/proc/self/exe`: an error), thread names (`pthread_setname_np` writes `/proc/self/task/N/comm`: the name never reaches the kernel or Task Manager), backtrace symbols (`RUST_BACKTRACE`, the program's own file through `/proc/self/exe`). Fix in the musl layer, not a `/proc`: `readlink("/proc/self/exe")` answered with the program's path (the kernel knows it), and `pthread_setname_np` on a Kovalen thread-name call if one is added | Rust step 1 | open |
+| K588 | A Rust program starts slower than a C one on the same musl: `rusthello quiet` 52.8 ms against `muslhello quiet` 19.2 ms, started and waited for (`make bench KBENCH=rust`, QEMU without KVM, 4 CPUs; the median of 21). Not broken down yet: std's own set-up (poll on fds 0-2, two `sigaction`s, the signal stack's `mmap` + `mprotect` + `sigaltstack`) is a few system calls, so most is likely the bigger file (620 KB against 156 KB: more pages faulted in from the page cache) and Rust's start-up code. Measure on the Legion, then break it down with `profile` before changing anything | Rust step 1 | open |
+| K589 | The wall clock steps by about half a second now and then in QEMU: `rusttests time` saw `Instant` 200 ms against `SystemTime` 752 ms over one 200 ms sleep (23 December 2026, 1 CPU, TCG). Most likely the rtc-align thread (src/drivers/rtc.c, K104) re-anchoring the wall clock to the RTC's second each minute after the tick clock drifted from QEMU's host-time RTC (no -rtc option: clock=host). The test now needs agreement in one of three tries and prints each disagreement. Check on the Legion how far the tick clock drifts per minute (the log of the re-anchor); if it is more than a few ms, slew the wall clock instead of stepping it | Rust step 1 | open |
+| K590 | `mm_stress_four_threads_take_and_give_back_every_kind_of_memory` failed in the second repetition of a targeted set, on 1 CPU and on 4 (23 December 2026, wip/rust-step1): one page MORE free after the test than before (45868/45869, 45807/45808; heap blocks equal). Both times it ran right after `security_code_written_into_memory_never_runs`, whose program crashes: most likely a page of that ended program freed after mm_stress's first reading (the readings are taken at rest since K374, but nothing waits for an ended program's memory). Alone it passed 3/3. Make the reading wait until no program is being taken apart, then check it is gone | Rust step 1 tests | open |
+| K591 | `pmm_survives_running_out_of_memory` returned from a failed check while holding every free page (KCHECK returns): on 4 CPUs a background allocation made its exact count one short, and every later test failed for want of memory, one with a NULL thread in `threads_give_back_all_their_memory` crashing the test kernel (23 December 2026, wip/rust-step1). **Fixed there:** it gives everything back before checking, and allows 8 pages of background activity. Open: `threads_give_back_all_their_memory` and others call thread_join on a thread_create that can fail (a NULL check each) | Rust step 1 tests | open |
+| K610 | egui on Kovalen (Rust step 4's second half): egui with a processor renderer (its shapes and text drawn into the softbuffer picture) over the winit back end, with a demo and a golden test; the way to WordCraft. Not started: the winit/softbuffer back end came first (docs/RUST.md section 8) | Rust step 4 | open (next) |
+| K611 | The flat window interface (`user/wm/wm_flat.h`) and so winit's back end have no clipboard, drag and drop or IME yet (winit has no clipboard of its own; egui and WordCraft need ours): add them over `wm.h`'s clipboard and drag calls, each with a test | Rust step 4 | open |
+| K612 | Rust windows not yet on the Legion: check glowmoth there (an app of Kovalen-apps since 24 December 2026: install glowmoth.kapp), and measure the frame pacing (frame callbacks against the 250 ms fallback) and `kvw_present`'s copy per frame at the panel's size before changing anything | Rust step 4 | open (owner) |
+| K613 | Building glowmoth (Kovalen-apps, since 24 December 2026) fetches its crates.io dependencies (`kovalen-cargo fetch --locked`; pinned by SHA-256 in its Cargo.lock) and `make rust-sdk` the three patched crates (`tools/fetch_rust_crates.sh`, cached in `external/rust-crates/`) when the caches lack them: a machine with no network builds them only with warm caches. Kovalen's own test images no longer fetch anything for Rust (rusthello has no dependencies, and only a crate that names the patched crates depends on them). Vendor them into `external/` (`cargo vendor`, checked) if offline builds are wanted | Rust step 4 | open |
+| K614 | The waiter's starvation fix (kovalen-window: a waiter told to let go polls once first; a thread calling the library nonstop yields to a pending waiter) has a test that runs the case - a thread calling the library nonstop through the whole played part of glowmoth's self-test - but undoing the fix did not make it fail in QEMU on 1 or 4 CPUs (Kovalen's futex hand-off kept the waiter fed). A test that forces the interleaving (a host build of kovalen-window over a fake C library, or a hook that holds `WANT` up) would show it | Rust step 4 | open |
+| K620 | `wordcraft-cli` links `option-ext` 0.2.0, licensed MPL-2.0 (through `dirs` 7, which craft-ai-agents uses for the user's folders; Rust step 3). MPL-2.0 is file-level copyleft: linking the unchanged file into an MIT program is allowed if that file's source stays available (as the MPL-2.0 Mozilla roots are already carried, `/res/certs`). Only on the WordCraft test image today; `tools/rust_licence_check.py` reports it at each build. Options for the owner: accept MPL-2.0 for unchanged crates (with the source named in the notices), or replace the crate with a [patch] of our own (91 lines with its documentation) before anything that ships links it | Rust step 3 | closed: owner accepted it unchanged, 24 December 2026 (the MPL-2.0 file's source stays available, as with the Mozilla roots) |
+| K621 | `wordcraft-cli` is 74 MB as shipped (60.5 MB without symbols: 45.5 MB code): the command line links all of WordCraft's engine - the MCP server, Zotero, the network client for downloadable fonts (`ureq`, `rustls`, `ring`), every picture codec, ICU, 19 fonts. Since 24 December 2026 it is a `.kapp` (Kovalen-apps' wordcraft.kapp, 27,977,940 bytes; pages from the page cache, not boot RAM). The size now costs at install and at the first start: installing takes 5.7-6.5 s, and the first start after an install or a boot hashes the whole app (the hash rule) - `--version` 1.16-1.18 s against 0.16-0.17 s when the verdict cache answers (QEMU without KVM, 1 CPU); the Legion is not measured. Ask upstream about features to leave the network and MCP parts out of a converter-only build; measure the first start on the Legion from a USB stick before deciding on more (a kept verdict across boots would need a trusted stamp) | Rust step 3 | open |
+| K622 | Licences in `wordcraft-cli` outside PLAN.md section 7's list (MIT/BSD/ISC/zlib/Apache), all permissive and allowed by `tools/rust_licence_check.py` with the reason for each: Unicode-3.0 (ICU's crates and data; Rust's std has it too), BSL-1.0 (`xxhash-rust`), CC0-1.0 (`notify`), IJG (`jpeg-encoder`, with MIT OR Apache-2.0), CDLA-Permissive-2.0 (`webpki-roots`' CA list, data), Unlicense OR MIT, 0BSD and MIT-0 choices; the fonts are SIL OFL 1.1. The owner confirms the list (or names what to drop) | Rust step 3 | closed: owner accepted these licences, 24 December 2026 |
+| K623 | What of `wordcraft-cli` is not tested on Kovalen: the MCP server, Zotero, `run` scripts, password-protected files, formats other than Markdown/.docx/text/JSON/PDF/PNG, the network (font downloads), system fonts (`fontconfig` is loaded with `dlopen`, which a static program cannot do: WordCraft falls back to its own fonts); hostile input beyond the seven broken files of `wordcraft_cli_refuses_broken_word_files_cleanly` (no ZIP bomb, no fuzzing of the .docx reader on Kovalen) | Rust step 3 | open |
+| K624 | Opening a document in `wordcraft-cli` costs about 1.4 s more than starting it under QEMU without KVM (`--version` 150 ms, `text` of a 6-page .docx 1.6 s; 1 CPU). Not broken down: likely the 19 bundled fonts parsed into the font database and ICU's data at the first use. Measure on the Legion first, then `profile` | Rust step 3 | open |
+| K625 | Since glowmoth moved to Kovalen-apps (24 December 2026), Kovalen's own `make test` runs no Rust window program: the flat interface (`user/wm/wm_flat.c`), the kovalen-window crate and the patched winit/softbuffer back ends are tested only by Kovalen-apps' `make test-glowmoth` (and the C window client by the musl window tests). A change to them must run that test; a small window test program of Kovalen's own on the test image (or a host test of wm_flat) would close it | Rust step 4 | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

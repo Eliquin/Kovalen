@@ -30,6 +30,24 @@
 #                         $(KOVALEN_MAKE_KAPP) FOLDER OUT.kapp --runner
 #                         $(KOVALEN_KUI_LUA) --notices $(KOVALEN_KUI_LUA_NOTICES)
 #   KOVALEN_KUI_LUA_NOTICES  the runner's licence notices (Lua's, musl's)
+#   KOVALEN_RUSTC, KOVALEN_CARGO  rustc and cargo for Kovalen programs
+#                         (docs/RUST.md): Rust's stock
+#                         x86_64-unknown-linux-musl std on Kovalen's musl;
+#                         they need rustup's tool chain only when used
+#   KOVALEN_RUST_CHECK    tools/rust_check_program.sh PROGRAM LIBC.A [BRIDGE.A]
+#   KOVALEN_RUST_NOTICES  tools/rust_notices.sh: OUT gets the notices a
+#                         package with a Rust program carries
+#   KOVALEN_RUST_LICENCES tools/rust_licence_check.py: every crate a Rust
+#                         program links, its licence checked, the list and
+#                         the crates' licence texts for the package
+#   KOVALEN_MUSL_LIBC     musl's libc.a (the check's LIBC.A)
+#   KOVALEN_MUSL_BRIDGE_LIB  the bridge, libkovalen-musl.a (the check's
+#                         BRIDGE.A for a program with windows)
+#   KOVALEN_MUSL_BRIDGE   its folder: the kovalen-window crate links it
+#                         from there (its build.rs reads this variable)
+#   KOVALEN_RUST_CRATES   the patched winit, softbuffer, raw-window-handle
+#                         (build/rust/crates; `make rust-sdk` makes them)
+#   KOVALEN_RUST_WINDOW_CRATE  the kovalen-window crate (user/rust/lib)
 #   MUSL_VERSION, MUSL_COPYRIGHT          musl and its licence file
 #   FFMPEG_VERSION, FFMPEG_SHA256, FFMPEG_CFLAGS, FFMPEG_LIBS,
 #   FFMPEG_LICENSE (LICENSE.md), FFMPEG_LGPL (COPYING.LGPLv2.1)
@@ -63,6 +81,16 @@ $(APP_SDK): $(FFMPEG_STAMP) $(KOVALEN_MUSL_LIB) $(KV_TLS_LIB) $(MUSL_LIBC) $(MUS
 	echo "KOVALEN_KUI_LUA := $$root/build/kapps/kui-lua"; \
 	echo "KOVALEN_KUI_LUA_NOTICES := $$root/build/kapps/kui-lua-notices"; \
 	echo "KOVALEN_MUSL_SYSROOT := $(abspath $(MUSL_SYSROOT))"; \
+	echo "KOVALEN_RUSTC := $$root/tools/kovalen-rustc"; \
+	echo "KOVALEN_CARGO := $$root/tools/kovalen-cargo"; \
+	echo "KOVALEN_RUST_CHECK := $$root/tools/rust_check_program.sh"; \
+	echo "KOVALEN_RUST_NOTICES := $$root/tools/rust_notices.sh"; \
+	echo "KOVALEN_RUST_LICENCES := python3 -I $$root/tools/rust_licence_check.py"; \
+	echo "KOVALEN_MUSL_LIBC := $(abspath $(MUSL_LIBC))"; \
+	echo "KOVALEN_MUSL_BRIDGE_LIB := $(abspath $(KOVALEN_MUSL_LIB))"; \
+	echo "KOVALEN_MUSL_BRIDGE := $(abspath $(KOVALEN_MUSL_DIR))"; \
+	echo "KOVALEN_RUST_CRATES := $$root/$(RUST_DIR)/crates"; \
+	echo "KOVALEN_RUST_WINDOW_CRATE := $$root/user/rust/lib/kovalen-window"; \
 	echo "MUSL_VERSION := $(MUSL_VERSION)"; \
 	echo "KV_TLS_LIBS := $(KV_TLS_LIBS)"; \
 	echo "KV_TLS_DEPS := $(abspath $(KV_TLS_LIB) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC))"; \

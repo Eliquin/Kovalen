@@ -21,7 +21,23 @@
  * else (bigger, shared, file, fixed, another protection) goes to the
  * kernel as before. A MAP_FIXED mapping laid over arena pages takes them
  * out of the arena for good ("foreign": their munmap goes to the kernel).
- * mprotect and madvise go to the kernel unchanged.
+ * mprotect and madvise go to the kernel unchanged - but an mprotect of
+ * arena pages is remembered ("protected"), and such a page gets read and
+ * write back when it is unmapped (and, to be sure, before it is handed out
+ * again), as a fresh mapping would have. Without that, a page a program
+ * made a guard (PROT_NONE) and then unmapped came back from the next
+ * small mmap still PROT_NONE, and malloc faulted writing to it: Rust's
+ * standard library guards each thread's signal stack this way (K585,
+ * Rust step 1). The kernel merges the pieces again once they are alike.
+ * Making a page read and write again can fail (a split at the program's
+ * region cap, the kernel out of memory): such a page is never handed out
+ * still protected - it stays out of circulation, marked used, and the
+ * caller of the allocation maps memory of its own.
+ *
+ * Every range operation (munmap, MAP_FIXED, mprotect) walks the chunks
+ * the range meets, not the range page by page: a range may be as big as
+ * the address space (an mprotect of 2^50 bytes), and the lock is a spin
+ * lock every other thread's malloc waits on.
  */
 #include "kovalen_impl.h"
 
@@ -38,6 +54,7 @@ struct chunk {
 	unsigned free;
 	uint64_t used[CHUNK_WORDS];
 	uint64_t foreign[CHUNK_WORDS];
+	uint64_t protected[CHUNK_WORDS];        /* mprotect touched it (K585) */
 };
 
 static struct chunk chunks[ARENA_CHUNKS];
@@ -69,6 +86,34 @@ static void set_bit(uint64_t *map, unsigned i, int on)
 		map[i / 64] &= ~(1ull << (i % 64));
 }
 
+/* Pages [first, first + pages) of c read and write again where an
+ * mprotect changed them (K585), one call per run of such pages. 0, or the
+ * kernel's error: then the pages of the run that failed keep their mark
+ * (the caller must not hand them out). Called with the lock held. */
+static long unprotect_run(struct chunk *c, unsigned first, unsigned pages)
+{
+	unsigned i = first, end = first + pages;
+	while (i < end) {
+		if (!bit(c->protected, i)) {
+			i++;
+			continue;
+		}
+		unsigned run = i;
+		while (run < end && bit(c->protected, run))
+			run++;
+		long err = __kv_err(KV4(SYS_MEMORY, MEMORY_PROTECT,
+		                        c->base + ((unsigned long)i << APAGE_SHIFT),
+		                        (unsigned long)(run - i) << APAGE_SHIFT,
+		                        MEMORY_READ | MEMORY_WRITE));
+		if (err < 0)
+			return err;
+		for (unsigned k = i; k < run; k++)
+			set_bit(c->protected, k, 0);
+		i = run;
+	}
+	return 0;
+}
+
 /* The first run of `pages` free pages in c, or -1. */
 static int find_run(const struct chunk *c, unsigned pages)
 {
@@ -84,14 +129,31 @@ static int find_run(const struct chunk *c, unsigned pages)
 	return -1;
 }
 
-static struct chunk *chunk_of(unsigned long address)
+/* The chunk holding `address`, or else the lowest one starting in
+ * (address, end); 0 if neither. With the lock held. */
+static struct chunk *next_chunk(unsigned long address, unsigned long end)
 {
+	struct chunk *best = 0;
 	for (int i = 0; i < ARENA_CHUNKS; i++) {
 		unsigned long b = chunks[i].base;
-		if (b != 0 && address >= b && address - b < CHUNK_BYTES)
+		if (b == 0)
+			continue;
+		if (address >= b && address - b < CHUNK_BYTES)
 			return &chunks[i];
+		if (b > address && b < end && (best == 0 || b < best->base))
+			best = &chunks[i];
 	}
-	return 0;
+	return best;
+}
+
+/* The pages of c inside [address, end): [*first, *last). */
+static void clip_to(const struct chunk *c, unsigned long address, unsigned long end,
+                    unsigned *first, unsigned *last)
+{
+	unsigned long from = address > c->base ? address : c->base;
+	unsigned long to = end - c->base < CHUNK_BYTES ? end : c->base + CHUNK_BYTES;
+	*first = (unsigned)((from - c->base) >> APAGE_SHIFT);
+	*last = (unsigned)((to - c->base + APAGE - 1) >> APAGE_SHIFT);
 }
 
 hidden unsigned long __kv_arena_alloc(unsigned long length)
@@ -114,6 +176,10 @@ hidden unsigned long __kv_arena_alloc(unsigned long length)
 		int at = find_run(c, pages);
 		if (at < 0)
 			continue;
+		/* Never handed out still protected: if that can't be undone
+		 * now, this run stays free and the next chunk is tried. */
+		if (unprotect_run(c, (unsigned)at, pages) < 0)
+			continue;
 		for (unsigned k = 0; k < pages; k++)
 			set_bit(c->used, (unsigned)at + k, 1);
 		c->free -= pages;
@@ -128,7 +194,7 @@ hidden unsigned long __kv_arena_alloc(unsigned long length)
 		long base = KV2(SYS_MEMORY, MEMORY_MAP, &r);
 		if (base > 0) {
 			for (int w = 0; w < CHUNK_WORDS; w++)
-				empty->used[w] = empty->foreign[w] = 0;
+				empty->used[w] = empty->foreign[w] = empty->protected[w] = 0;
 			for (unsigned k = 0; k < pages; k++)
 				set_bit(empty->used, k, 1);
 			empty->free = CHUNK_PAGES - pages;
@@ -153,58 +219,104 @@ hidden int __kv_arena_touches(unsigned long address, unsigned long end)
 	return 0;
 }
 
-/* munmap of [address, end) (page aligned) that touches the arena. */
+/* munmap of [address, end) (page aligned, end > address) that touches the
+ * arena. */
 hidden long __kv_arena_unmap(unsigned long address, unsigned long end)
 {
 	long result = 0;
 	take();
 	unsigned long a = address;
 	while (a < end) {
-		struct chunk *c = chunk_of(a);
-		if (c == 0) {
+		struct chunk *c = next_chunk(a, end);
+		unsigned long upto = c == 0 ? end : c->base > a ? c->base : a;
+		if (upto > a) {
 			/* Not the arena's: the kernel unmaps the run up to the
 			 * next chunk (or the end). */
-			unsigned long b = a + APAGE;
-			while (b < end && chunk_of(b) == 0)
-				b += APAGE;
-			long err = __kv_err(KV3(SYS_MEMORY, MEMORY_UNMAP, a, b - a));
+			long err = __kv_err(KV3(SYS_MEMORY, MEMORY_UNMAP, a, upto - a));
 			if (err < 0)
 				result = err;
-			a = b;
+			a = upto;
 			continue;
 		}
-		unsigned i = (unsigned)((a - c->base) >> APAGE_SHIFT);
-		if (bit(c->foreign, i)) {
-			KV3(SYS_MEMORY, MEMORY_UNMAP, a, APAGE);
-		} else if (bit(c->used, i)) {
-			KV4(SYS_MEMORY, MEMORY_ADVISE, a, APAGE, MEMORY_ADVICE_DONT_NEED);
+		unsigned first, last;
+		clip_to(c, a, end, &first, &last);
+		unsigned long base = c->base;
+		for (unsigned i = first; i < last; i++) {
+			unsigned long page = c->base + ((unsigned long)i << APAGE_SHIFT);
+			if (bit(c->foreign, i)) {
+				KV3(SYS_MEMORY, MEMORY_UNMAP, page, APAGE);
+				continue;
+			}
+			if (!bit(c->used, i))
+				continue;
+			KV4(SYS_MEMORY, MEMORY_ADVISE, page, APAGE, MEMORY_ADVICE_DONT_NEED);
+			/* A page that can't be made read and write again stays
+			 * used: out of circulation (its RAM is given back all
+			 * the same), never handed out protected. */
+			if (unprotect_run(c, i, 1) < 0)
+				continue;
 			set_bit(c->used, i, 0);
 			if (++c->free == CHUNK_PAGES) {
-				KV3(SYS_MEMORY, MEMORY_UNMAP, c->base, CHUNK_BYTES);
+				/* All free (the rest of the range in it too):
+				 * the whole chunk goes. */
+				KV3(SYS_MEMORY, MEMORY_UNMAP, base, CHUNK_BYTES);
 				__atomic_store_n(&c->base, 0, __ATOMIC_RELEASE);
+				last = CHUNK_PAGES;
+				break;
 			}
 		}
-		a += APAGE;
+		unsigned long next = base + ((unsigned long)last << APAGE_SHIFT);
+		a = next < end ? next : end;
 	}
 	give();
 	return result;
 }
 
-/* A MAP_FIXED mapping now covers [address, end): its arena pages are the
- * program's own from here on. */
+/* A MAP_FIXED mapping is about to cover [address, end) (end > address):
+ * its arena pages are the program's own from here on. Called BEFORE the
+ * kernel maps (a free page marked only after could be handed to another
+ * thread in between); if the mapping then fails they stay out of the
+ * arena all the same - the kernel may have removed them already
+ * (abi/memory.h: a failed MEMORY_FIXED leaves the range unmapped), and
+ * a foreign page's munmap simply goes to the kernel. */
 hidden void __kv_arena_foreign(unsigned long address, unsigned long end)
 {
 	take();
-	for (unsigned long a = address & ~(APAGE - 1); a < end; a += APAGE) {
-		struct chunk *c = chunk_of(a);
-		if (c == 0)
-			continue;
-		unsigned i = (unsigned)((a - c->base) >> APAGE_SHIFT);
-		if (!bit(c->used, i)) {
-			set_bit(c->used, i, 1);
-			c->free--;
+	unsigned long a = address & ~(APAGE - 1);
+	struct chunk *c;
+	while (a < end && (c = next_chunk(a, end)) != 0) {
+		unsigned first, last;
+		clip_to(c, a, end, &first, &last);
+		for (unsigned i = first; i < last; i++) {
+			if (!bit(c->used, i)) {
+				set_bit(c->used, i, 1);
+				c->free--;
+			}
+			set_bit(c->foreign, i, 1);
 		}
-		set_bit(c->foreign, i, 1);
+		a = c->base + ((unsigned long)last << APAGE_SHIFT);
+	}
+	give();
+}
+
+/* An mprotect of [address, end) (end > address) that touches the arena,
+ * about to go to the kernel: remember its arena pages, so they are made
+ * read and write again before they are handed out again (K585). Marked
+ * before the call: a mark too many costs one MEMORY_PROTECT later, a
+ * mark missing would hand out a protected page. Foreign pages are the
+ * program's own and are left alone. */
+hidden void __kv_arena_protected(unsigned long address, unsigned long end)
+{
+	take();
+	unsigned long a = address & ~(APAGE - 1);
+	struct chunk *c;
+	while (a < end && (c = next_chunk(a, end)) != 0) {
+		unsigned first, last;
+		clip_to(c, a, end, &first, &last);
+		for (unsigned i = first; i < last; i++)
+			if (!bit(c->foreign, i))
+				set_bit(c->protected, i, 1);
+		a = c->base + ((unsigned long)last << APAGE_SHIFT);
 	}
 	give();
 }

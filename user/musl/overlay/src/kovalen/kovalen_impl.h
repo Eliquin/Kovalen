@@ -81,6 +81,7 @@ hidden unsigned long __kv_arena_alloc(unsigned long length);
 hidden int __kv_arena_touches(unsigned long address, unsigned long end);
 hidden long __kv_arena_unmap(unsigned long address, unsigned long end);
 hidden void __kv_arena_foreign(unsigned long address, unsigned long end);
+hidden void __kv_arena_protected(unsigned long address, unsigned long end);
 hidden long __kv_close(long fd);
 /* Descriptors 0-2 looked at: before any call that makes a handle. */
 hidden void __kv_std_resolve(void);

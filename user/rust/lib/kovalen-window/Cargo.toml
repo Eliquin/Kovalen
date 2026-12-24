@@ -1,0 +1,25 @@
+# kovalen-window - Kovalen's windows for Rust (docs/RUST.md section 8).
+#
+# The window client of Kovalen's C library (user/wm/wm.h) through its flat
+# interface (user/wm/wm_flat.h), compiled into the musl bridge
+# (build/musl/kovalen/libkovalen-musl.a, docs/MUSL.md section 3.1), with a
+# safe Rust interface on top: windows by number, events as an enum, one
+# lock around the single-threaded C library and a wake-up pipe so other
+# threads can reach it. The Kovalen back ends of winit and softbuffer
+# (user/rust/patches/) are built on it; a program may use it directly too.
+#
+# Kovalen programs only: build with tools/kovalen-cargo (which sets
+# --cfg=kovalen); the build script says so otherwise.
+[package]
+name = "kovalen-window"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+links = "kovalen-musl"
+build = "build.rs"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kovalen)"] }

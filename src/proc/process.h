@@ -197,6 +197,10 @@ struct vm_region {
                                        REGION_IMAGE                        */
     bool               charged;     /* its pages are committed
                                        (mm/user_memory.h)                  */
+    bool               on_touch;    /* REGION_ANONYMOUS, MEMORY_ON_TOUCH:
+                                       not charged; each page is committed
+                                       when it gets RAM and uncommitted
+                                       when it gives it back (K586)        */
     uint64_t           mapping_id;  /* the same for every piece of one
                                        mapping (SYS_MEMORY_UNMAP removes
                                        all of them)                        */
@@ -261,6 +265,12 @@ struct process {
     uint64_t           energy_round_ns;     /* the round's share, between passes */
     /* The exit group (above): set by the first thread in process_exit. */
     bool               exiting;
+    /* Why it was killed: the exit code its threads end with on their way
+     * back to user mode. Set by the FIRST kill only (process_kill_because,
+     * under the process lock), so a SYS_KILL already pending keeps
+     * EXIT_KILLED even if a refused touch comes after (and the other way
+     * round). 0: no kill yet. Read atomically. */
+    int                kill_exit_code;
     /* A thread left: THREAD_JOIN and the exiter wait here. */
     struct wait_queue  threads_changed;
     /* SYS_SCHED: the priority all its threads run at (SCHED_PRIORITY_*),
@@ -286,6 +296,9 @@ struct process {
     size_t             private_pages;
     size_t             mapped_pages;
     size_t             committed_pages; /* promised (mm/user_memory.h)    */
+    size_t             touch_committed_pages; /* of those, the pages of
+                                           MEMORY_ON_TOUCH mappings that
+                                           have RAM (memory_lock)         */
     size_t             reserved_pages;  /* in all regions: the address
                                            space it set aside             */
     size_t             region_count;
@@ -399,8 +412,14 @@ struct process {
     uint64_t           start_argv;
 };
 
-/* Largest program file process_spawn will load. */
-#define PROGRAM_FILE_MAX   (16u << 20)
+/* Largest program file process_spawn will load - from /bin or an
+ * installed app's folder alike. A program's pages come from the file's
+ * page cache when first touched (proc/elf_file.c), so the size costs no
+ * memory by itself; the cap only keeps out nonsense. 128 MiB: the
+ * wordcraft-cli app (Kovalen-apps; Rust step 3, docs/RUST.md section 9)
+ * is 74 MB as shipped, all of a document engine with its fonts; 16 MiB,
+ * the old cap, refused it. Its KTESTs (proc/wordcraft_test.c) start it. */
+#define PROGRAM_FILE_MAX   (128u << 20)
 
 /*
  * Start `program` - a name in /bin ("hello") or a full path
@@ -549,6 +568,10 @@ void process_unclaim_collect(struct process *p);
  * user mode, even if it's waiting for something - SIGKILL, which no
  * handler can catch. 0 or -ESRCH (finished). */
 int  process_kill(struct process *p);
+/* The same, ending it with `code` (EXIT_OUT_OF_MEMORY from mm/fault.c) -
+ * unless a kill is already pending, whose reason is kept. 0, -ESRCH, or
+ * -EPERM for process 1 (only the kernel's end). */
+int  process_kill_because(struct process *p, int code);
 
 /*
  * End ANY program, on behalf of `caller` (a task manager; NULL = the

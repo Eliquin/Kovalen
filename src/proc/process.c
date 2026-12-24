@@ -855,12 +855,21 @@ struct process *process_find(int64_t pid)
 
 int process_kill(struct process *p)
 {
+    return process_kill_because(p, EXIT_KILLED);
+}
+
+int process_kill_because(struct process *p, int code)
+{
     check_process(p);
+    KASSERT(code != 0);
     uint64_t flags = spin_lock_irqsave(&process_lock);
     int result = -ESRCH;
     if (p == init_process && p->state == PROCESS_ALIVE) {
         result = -EPERM;                /* process 1: only the kernel's end */
     } else if (p->state == PROCESS_ALIVE && p->thread_count > 0) {
+        /* The first reason stays (process.h): a later kill only wakes. */
+        if (__atomic_load_n(&p->kill_exit_code, __ATOMIC_RELAXED) == 0)
+            __atomic_store_n(&p->kill_exit_code, code, __ATOMIC_RELEASE);
         /* Every thread: the first to notice becomes the exiter (process.h). */
         list_for_each(node, &p->threads)
             thread_interrupt(list_entry(node, struct thread, process_node));
@@ -1382,8 +1391,10 @@ void process_return_to_user_check(struct interrupt_frame *frame)
      * no lock and is in the middle of nothing in the kernel. */
     if (!t->stop_requested && rgroup_throttled(p->rgroup))
         rgroup_wait_for_period(p->rgroup);
-    if (t->stop_requested)
-        process_exit(EXIT_KILLED);
+    if (t->stop_requested) {
+        int code = __atomic_load_n(&p->kill_exit_code, __ATOMIC_ACQUIRE);
+        process_exit(code != 0 ? code : EXIT_KILLED);
+    }
     /* Signals (proc/signal.h): run a handler, or end the program. */
     if (t->signal_pending && frame != NULL)
         signal_deliver(frame);

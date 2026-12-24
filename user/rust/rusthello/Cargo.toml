@@ -1,0 +1,15 @@
+# rusthello - the smallest Rust program for Kovalen, built with cargo
+# through tools/kovalen-cargo (docs/RUST.md). The GNUmakefile builds it
+# into build/rust/bin/rusthello for the test image.
+[package]
+name = "rusthello"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+debug = 1

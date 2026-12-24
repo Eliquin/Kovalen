@@ -40,6 +40,9 @@ static int64_t memory_map_op(struct process *p, uint64_t user_request)
     if ((flags & ~MEMORY_MAP_FLAGS) || shared == private ||
         ((flags & MEMORY_FIXED) && (flags & MEMORY_FIXED_NOREPLACE)))
         return -EINVAL;
+    /* Promised on touch: private anonymous memory only (abi/memory.h). */
+    if ((flags & MEMORY_ON_TOUCH) && (shared || !(flags & MEMORY_ANONYMOUS)))
+        return -EINVAL;
     if (request.protection & ~MEMORY_PROT_ALL)
         return -EINVAL;
     if (request.length == 0 || request.length > MEMORY_MAP_MAX_BYTES)
