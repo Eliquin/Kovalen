@@ -190,8 +190,13 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 RUST_PROGRAMS := rusthello rusttests
 # C# programs (docs/CSHARP.md, TK10; user/csharp/csharp.mk): compiled ahead
 # of time by .NET NativeAOT on the PC (the pinned SDK, tools/fetch_dotnet.sh)
-# and linked against Kovalen's musl. Test programs, like the Rust ones: on
-# the test images only, so kovalen.iso and the release never need the SDK.
+# and linked against Kovalen's musl. Test programs, never on kovalen.iso or
+# the release (they never need the SDK), and not on the usual test images
+# either: 10.7 MB of boot files stay in RAM, which left the 256 MiB test
+# machine short for Notepad's 50 MB self-test (K652, owner's decision).
+# They go on an image of their own, build/kovalen-csharp.iso: `make
+# test-csharp`, part of `make test`. The usual images leave the C# tests
+# out by name (tests/limine-test.conf: ktest.not=csharp; src/test/ktest.c).
 CSHARP_PROGRAMS := cshello cstests cscounter
 # The old-binary check (G4b; docs/APPS-SDK.md section 1): version 1
 # programs built from pinned sources that include nothing of today's tree
@@ -249,7 +254,9 @@ LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
-TEST_IMAGE_PROGRAMS := $(PROGRAMS) $(RUST_PROGRAMS) $(CSHARP_PROGRAMS)
+TEST_IMAGE_PROGRAMS := $(PROGRAMS) $(RUST_PROGRAMS)
+# The C# test image's programs (build/kovalen-csharp.iso).
+CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # Programs that only the kernel's tests run: they go on the test ISO and
 # stay off kovalen.iso, so the user's stick carries only real programs
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
@@ -550,8 +557,6 @@ SHIP_KERNEL   := build/ship/kernel.elf
 SHIP_PROGRAMS := $(addprefix build/ship/bin/,$(PROGRAMS))
 SHIP_RUST_PROGRAMS := $(addprefix build/ship/bin/,$(RUST_PROGRAMS))
 SHIP_CSHARP_PROGRAMS := $(addprefix build/ship/bin/,$(CSHARP_PROGRAMS))
-# The programs in other languages that only the test images carry.
-SHIP_LANG_PROGRAMS := $(SHIP_RUST_PROGRAMS) $(SHIP_CSHARP_PROGRAMS)
 
 $(SHIP_KERNEL): build/kernel.elf
 	@mkdir -p $(dir $@)
@@ -610,11 +615,19 @@ build/hashes.b2: $(SHIP_KERNEL) build/files.b2
 
 # The test images' list (build/limine-test.conf and the images made from
 # it): every program and the Rust test programs, which only they carry.
-build/test/files.b2: $(HASHED_FILES) $(SHIP_LANG_PROGRAMS)
-	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_LANG_PROGRAMS))
+build/test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS))
 
 build/test/hashes.b2: $(SHIP_KERNEL) build/test/files.b2
 	$(call make_hashes,$(SHIP_KERNEL),build/test/files.b2)
+
+# The C# test image's list (build/limine-csharp.conf): the test images'
+# files and the C# test programs.
+build/csharp-test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS) $(SHIP_CSHARP_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS) $(SHIP_CSHARP_PROGRAMS))
+
+build/csharp-test/hashes.b2: $(SHIP_KERNEL) build/csharp-test/files.b2
+	$(call make_hashes,$(SHIP_KERNEL),build/csharp-test/files.b2)
 
 # A release stick's list names only what is on it: no test programs.
 build/release/files.b2: $(HASHED_FILES)
@@ -636,6 +649,15 @@ build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_
 
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/test/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@,$(TEST_IMAGE_PROGRAMS),build/test/hashes.b2)
+
+# The C# test image's menu: the test menu with the C# programs, and
+# without the ktest.not=csharp that leaves their tests out elsewhere.
+build/limine-csharp.conf: tests/limine-test.conf GNUmakefile build/csharp-test/hashes.b2 \
+                          tools/secureboot/add_hashes.sh
+	$(call make_conf,tests/limine-test.conf,$@.base,$(CSHARP_IMAGE_PROGRAMS),build/csharp-test/hashes.b2)
+	@grep -q '^ *cmdline: selftest.* ktest.not=csharp' $@.base || \
+	    { echo "error: tests/limine-test.conf: no ktest.not=csharp on the selftest line"; exit 1; }
+	@sed 's| ktest.not=csharp||' $@.base > $@.new && rm -f $@.base && mv -f $@.new $@
 
 # A release stick's menu can't be edited (K131): no `e` on an entry, no
 # blank entry - at the keyboard, the menu's entries are all there is. The
@@ -692,8 +714,10 @@ build/signing.list: FORCE
 # when given, marks a test image: no note about signing. Its fourth and
 # fifth give the release kernel and hash list; only that release stick is
 # signed (signs_iso), unless SIGN_DEVELOPMENT=1. Its sixth, when given,
-# marks an image made from build/limine-test.conf: the Rust and C# test
-# programs go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS).
+# marks an image made from build/limine-test.conf: the Rust test programs
+# go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS); "csharp"
+# there adds the C# test programs (build/limine-csharp.conf; its list of
+# hashes is the fifth argument, CSHARP_ISO_INPUTS).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
 signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
 
@@ -703,7 +727,7 @@ define make_iso
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp $(if $(4),$(4),$(SHIP_KERNEL)) $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
-	    $(if $(6),$(SHIP_LANG_PROGRAMS)) \
+	    $(if $(6),$(SHIP_RUST_PROGRAMS)) $(if $(filter csharp,$(6)),$(SHIP_CSHARP_PROGRAMS)) \
 	    $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
@@ -740,7 +764,11 @@ ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEF
               tools/secureboot/check_required.sh src/boot/boot_policy.c \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 # The images made from build/limine-test.conf (make_iso's sixth argument).
-TEST_ISO_INPUTS := $(ISO_INPUTS) build/test/hashes.b2 $(SHIP_LANG_PROGRAMS)
+TEST_ISO_INPUTS := $(ISO_INPUTS) build/test/hashes.b2 $(SHIP_RUST_PROGRAMS)
+# The images made from build/limine-csharp.conf (make_iso's sixth argument
+# "csharp").
+CSHARP_ISO_INPUTS := $(ISO_INPUTS) build/csharp-test/hashes.b2 $(SHIP_RUST_PROGRAMS) \
+                     $(SHIP_CSHARP_PROGRAMS)
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
@@ -1454,6 +1482,23 @@ test-noaml: build/kovalen-noaml.iso build/kondensar-archives/.made \
 .PHONY: test-noaml
 test: test-noaml
 
+# C# on Kovalen (TK10; src/proc/csharp_test.c, docs/CSHARP.md section 6):
+# the test image with the C# test programs added, running only the C#
+# tests and the runner's two checks of where they run (ktest_test.c;
+# ONE_TEST, as test-one). An image of its own because its 10.7 MB
+# of boot files stay in RAM (K652, owner's decision). REPEAT=N runs them N
+# times over in one boot; TEST_SMP=4 on 4 CPUs.
+build/limine-csharp-test.conf: build/limine-csharp.conf FORCE
+	@sed 's|^\( *cmdline: selftest\)|\1 ktest=csharp,c_sharp ktest.repeat=$(REPEAT)|' $< > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+build/kovalen-csharp.iso: build/limine-csharp-test.conf $(CSHARP_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-csharp-test.conf,$@,test,,build/csharp-test/hashes.b2,csharp)
+test-csharp: build/kovalen-csharp.iso \
+             | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu test-noaml)
+	ONE_TEST=1 tests/run-tests.sh build/kovalen-csharp.iso
+.PHONY: test-csharp
+test: test-csharp
+
 # The parts of `make test` that cover what changed since the last full
 # test that passed (tests/quick-test.sh): for work in progress and merges.
 # A release ISO still needs the full `make test`, which records the commit
@@ -1491,7 +1536,11 @@ test-soak:
 KTEST ?=
 REPEAT ?= 1
 KTEST_CMDLINE ?=
-build/limine-ktest.conf: build/limine-test.conf FORCE
+# A KTEST naming the C# tests runs on the C# test image (the usual one
+# leaves them out with ktest.not=csharp; docs/CSHARP.md section 6).
+KTEST_CSHARP := $(findstring csharp,$(KTEST))
+KTEST_BASE_CONF := $(if $(KTEST_CSHARP),build/limine-csharp.conf,build/limine-test.conf)
+build/limine-ktest.conf: $(KTEST_BASE_CONF) FORCE
 	@test -n "$(KTEST)" || { echo "make test-one: say which test, KTEST=part-of-its-name"; exit 1; }
 	@# The kernel keeps 255 characters of its command line and drops a word
 	@# cut at the end (boot_cmdline_copy). A long line loses its last words
@@ -1503,8 +1552,9 @@ build/limine-ktest.conf: build/limine-test.conf FORCE
 	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1 ktest=$(KTEST) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
-build/kovalen-ktest.iso: build/limine-ktest.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-ktest.conf,$@,test,,,rust)
+build/kovalen-ktest.iso: build/limine-ktest.conf \
+                         $(if $(KTEST_CSHARP),$(CSHARP_ISO_INPUTS),$(TEST_ISO_INPUTS)) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-ktest.conf,$@,test,,$(if $(KTEST_CSHARP),build/csharp-test/hashes.b2),$(if $(KTEST_CSHARP),csharp,rust))
 test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
 
@@ -1534,11 +1584,13 @@ KBENCH ?=
 BENCH_REPEAT ?= 1
 BENCH_NAME ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(if $(shell git status --porcelain --untracked-files=no 2>/dev/null),-dirty)$(if $(KBENCH),-$(subst $(COMMA),+,$(KBENCH)))
 COMMA := ,
-build/limine-bench.conf: build/limine-test.conf FORCE
+# On the C# test image: the bench machine has 1 GiB, and csharp_bench
+# starts cshello.
+build/limine-bench.conf: build/limine-csharp.conf FORCE
 	@sed 's|^\( *cmdline: selftest\)|\1 kbench$(if $(KBENCH), kbench.only=$(KBENCH)) kbench.repeat=$(BENCH_REPEAT)|' $< > $@.new
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
-build/kovalen-bench.iso: build/limine-bench.conf $(TEST_ISO_INPUTS) | $(LIMINE_DIR)
-	$(call make_iso,build/limine-bench.conf,$@,test,,,rust)
+build/kovalen-bench.iso: build/limine-bench.conf $(CSHARP_ISO_INPUTS) | $(LIMINE_DIR)
+	$(call make_iso,build/limine-bench.conf,$@,test,,build/csharp-test/hashes.b2,csharp)
 bench: build/kovalen-bench.iso
 	flock /tmp/kovalen-qemu.lock tests/run-bench.sh build/kovalen-bench.iso $(BENCH_NAME)
 .PHONY: bench

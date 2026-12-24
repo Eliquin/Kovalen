@@ -17,7 +17,7 @@ The owner's decisions (23-24 December 2026): C# runs only as Kovalen
 programs (no Windows compatibility layer); the .NET SDK (MIT) may be used
 on the build machine, fetched and pinned like every other source; nothing
 of the SDK ships, only each app's compiled program; the C# test programs
-are on the test images only (as the Rust ones); kui stays a static
+are on a test image of their own (K652; section 6); kui stays a static
 library (TK8d option A), so the binding links it into each program.
 
 ## 1. The idea
@@ -273,8 +273,30 @@ binding of the program's own (K644); sockets and `HttpClient` untested (K645);
 
 ## 6. Tests
 
-Kernel tests (`make test-one KTEST=csharp`), each runs the programs on
-Kovalen:
+The C# test programs (cshello, cstests, cscounter: 10.7 MB) are on an
+image of their own, `build/kovalen-csharp.iso`: the test image's files
+and the C# programs. Boot files stay in RAM, and on the usual images
+they left the 256 MiB test machine with 177 MiB free after boot instead
+of 188, too little for Notepad's 50 MB self-test late in the full run
+(K652; the owner chose this image over more RAM for every test). `make
+test-csharp` (part of `make test`; `REPEAT=N`, `TEST_SMP=4`) boots it and
+runs only the C# tests and the runner's two checks below
+(`ktest=csharp,c_sharp`). The usual test images (plain,
+IOMMU, no-AML) leave them out by name with `ktest.not=csharp`
+(tests/limine-test.conf, src/test/ktest.c), and the run says how many it
+left out. `make test-one KTEST=...` picks the C# image whenever KTEST
+contains `csharp`; `make bench` runs on it too (csharp_bench starts
+cshello). Run on an image without the programs anyway, every C# test
+fails with "cshello is not on this image" rather than passing with
+nothing checked. `ktest_not_leaves_out_exactly_the_c_sharp_tests`
+holds the word to exactly this file's tests, and
+`ktest_c_sharp_tests_run_where_their_programs_are` checks on every image
+that the C# tests run where the programs are and are left out by name
+where they are not (src/test/ktest_test.c). The `memory_reserved` and
+`memory_on_touch` tests need no C# program and stay in the plain run.
+
+Kernel tests (`make test-csharp`, or `make test-one KTEST=csharp`), each
+runs the programs on Kovalen:
 
 - `a_csharp_program_runs_on_kovalens_musl`: cshello on the console and
   into a file.
@@ -299,7 +321,8 @@ Kovalen:
 - `csharp_gc_soak_keeps_its_regions_few`: 150 rounds of allocating and
   dropping 16 MiB with decommitting collections while the program's
   region count is sampled (at most 76 seen in four runs; K651).
-- `memory_reserved_none_promises_only_what_is_made_usable`,
+- In the plain run (no C# program needed):
+  `memory_reserved_none_promises_only_what_is_made_usable`,
   `memory_reserved_a_refused_commit_changes_nothing`,
   `memory_reserved_many_reservations_stop_at_the_mapped_limit`,
   `memory_reserved_the_region_cap_during_a_commit_changes_nothing`,
@@ -449,7 +472,7 @@ Foundation), with the code .NET itself took from others under the notices
 in its `THIRD-PARTY-NOTICES.TXT` (all permissive: MIT, BSD, zlib, Apache
 2.0 with the LLVM exception for libunwind, Unicode, Boost; nothing GPL);
 Kovalen's musl (MIT) and, with Kovalen.Kui, kui (MIT, this repository).
-The test programs are on the test images only, so no stick carries them
+The test programs are on the C# test image only, so no stick carries them
 and `/res/licenses` does not list .NET yet; the first C# program that
 ships must add .NET's `LICENSE.TXT` and `THIRD-PARTY-NOTICES.TXT` there
 (K647).

@@ -1913,7 +1913,13 @@ when each device may reach only its own memory, and a test makes the
 `edu` device write outside its memory to see the IOMMU stop it. The
 IOMMU run has only the tests of the code that reaches devices (drivers,
 disks, file systems, the network: `IOMMU_TEST_DIRS` in the GNUmakefile,
-the kernel's `ktest.dirs=` option); the plain run has them all.
+the kernel's `ktest.dirs=` option); the plain run has them all but the
+C# tests. Those run on an image of their own with the C# test programs
+(`make test-csharp`, docs/CSHARP.md section 6): their 10.7 MB of boot
+files would stay in the 256 MiB test machine's RAM for every other test
+(K652). The usual test images leave them out by name with the kernel's
+`ktest.not=csharp` option (tests/limine-test.conf), and `make test-one
+KTEST=...csharp...` picks the C# image by itself.
 
 **Kondensar** is tested three ways, all on archives made at test time
 (`tests/make-kondensar-archives.py`: the host's own zip, tar and gzip,

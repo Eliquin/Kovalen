@@ -15,11 +15,16 @@
  * output goes to a file the test reads: "cstests PART: PASS (N checks)"
  * and exit 0, or FAIL lines (printed here when a run fails).
  *
- * The programs are on the test images only (GNUmakefile CSHARP_PROGRAMS).
+ * The programs are on the C# test image only (build/kovalen-csharp.iso,
+ * `make test-csharp`; GNUmakefile CSHARP_PROGRAMS): the usual test images
+ * leave these tests out with "ktest.not=csharp" (src/test/ktest.c). Run on
+ * an image without the programs anyway, every test fails and says so
+ * (NEED_CSHARP_PROGRAMS) rather than passing with nothing checked.
  */
 #include "test/ktest.h"
 #include "proc/musl_test.h"
 #include "proc/process.h"
+#include "proc/programs.h"
 #include "proc/cred.h"
 #include "proc/environment.h"
 #include "fs/vfs.h"
@@ -39,6 +44,27 @@
 /* musl's abort() raises signal 6 (SIGABRT in <signal.h>; Kovalen's
  * numbers are the same, abi/signal.h gives 6 no name of its own). */
 #define MUSL_SIGABRT 6
+
+/* Are the C# test programs on this image? If not, the test fails with
+ * the reason (the 256 MiB test machine's usual images leave them out:
+ * docs/CSHARP.md section 6). */
+static bool csharp_programs_here(struct ktest_context *ktest_ctx)
+{
+    static const char *const names[] = { "cshello", "cstests", "cscounter" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const void *image;
+        size_t size;
+        if (!program_find(names[i], &image, &size)) {
+            kprintf("    %s is not on this image: the C# tests run on build/kovalen-csharp.iso "
+                    "(make test-csharp, or make test-one KTEST=csharp...)\n", names[i]);
+            ktest_fail(ktest_ctx, __FILE__, __LINE__, "%s is not in /bin", names[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+#define NEED_CSHARP_PROGRAMS() do { if (!csharp_programs_here(ktest_ctx)) return; } while (0)
 
 /* What a run said and how it ended. */
 struct cs_run {
@@ -201,6 +227,7 @@ static void run_part(struct ktest_context *ktest_ctx, const char *const *argv, s
 
 KTEST(a_csharp_program_runs_on_kovalens_musl)
 {
+    NEED_CSHARP_PROGRAMS();
     /* On the console first (its standard output is the terminal's). */
     const char *quiet[] = { "cshello", "quiet" };
     struct cred user = CRED_USER;
@@ -233,18 +260,21 @@ KTEST(a_csharp_program_runs_on_kovalens_musl)
 
 KTEST(csharp_threads_start_join_and_pool)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "threads" };
     run_part(ktest_ctx, argv, 2, 240);
 }
 
 KTEST(csharp_locks_waits_and_channels_work)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "sync" };
     run_part(ktest_ctx, argv, 2, 240);
 }
 
 KTEST(csharp_time_is_monotonic_and_sleeps_hold)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "time" };
     run_part(ktest_ctx, argv, 2, 60);
 }
@@ -275,6 +305,7 @@ static uint64_t hex_after(const struct cs_run *r, const char *key)
  * the stack-guard cookie (tools/kovalen_dotnet_cookie.c) differ. */
 KTEST(csharp_random_bytes_wait_for_the_generator_and_differ)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "random" };
     ktest_run_waiting_for_randomness(ktest_ctx, argv, 2);
     struct cs_run a = { 0 }, b = { 0 };
@@ -302,6 +333,7 @@ KTEST(csharp_random_bytes_wait_for_the_generator_and_differ)
 
 KTEST(csharp_files_and_folders_work)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "files" };
     run_part(ktest_ctx, argv, 2, 120);
 }
@@ -310,6 +342,7 @@ KTEST(csharp_files_and_folders_work)
  * order, the error stream's line and the UTF-8 text too. */
 KTEST(csharp_console_output_arrives_whole)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "console" };
     struct cs_run r = { 0 };
     run_part_env(ktest_ctx, argv, 2, 60, NULL, &r);
@@ -342,6 +375,7 @@ KTEST(csharp_console_output_arrives_whole)
 
 KTEST(csharp_exceptions_and_hardware_faults_are_caught)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "exceptions" };
     run_part(ktest_ctx, argv, 2, 120);
 }
@@ -351,6 +385,7 @@ KTEST(csharp_exceptions_and_hardware_faults_are_caught)
  * promised comes back when it ends. */
 KTEST(csharp_gc_collects_within_kovalens_limits)
 {
+    NEED_CSHARP_PROGRAMS();
     struct user_memory_stats s0, s1;
     user_memory_get_stats(&s0);
     const char *argv[] = { "cstests", "gc" };
@@ -367,6 +402,7 @@ KTEST(csharp_gc_collects_within_kovalens_limits)
  * allocating past it is an OutOfMemoryException the program catches. */
 KTEST(csharp_running_out_of_heap_is_an_exception)
 {
+    NEED_CSHARP_PROGRAMS();
     static const char block[] = "PATH=/bin\0DOTNET_GCHeapHardLimit=0x4000000";
     struct spawn_env env = CS_ENV(block, 2);
     const char *argv[] = { "cstests", "oom" };
@@ -375,12 +411,14 @@ KTEST(csharp_running_out_of_heap_is_an_exception)
 
 KTEST(csharp_arguments_and_environment_arrive)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "env", "alpha", "two words", "\xc3\xbcn\xc3\xaf" };
     run_part(ktest_ctx, argv, 5, 60);
 }
 
 KTEST(csharp_exit_codes_reach_the_parent)
 {
+    NEED_CSHARP_PROGRAMS();
     static const struct {
         const char *how, *arg;
         int code;
@@ -408,6 +446,7 @@ KTEST(csharp_exit_codes_reach_the_parent)
  * fine afterwards. */
 KTEST(a_csharp_crash_ends_with_a_clear_message)
 {
+    NEED_CSHARP_PROGRAMS();
     static const struct {
         const char *part;
         int code;
@@ -466,6 +505,7 @@ static bool put_file(const char *path, const void *data, size_t size)
 
 KTEST(csharp_hostile_input_is_refused_cleanly)
 {
+    NEED_CSHARP_PROGRAMS();
     vfs_mkdir(HOSTILE_DIR);
     uint8_t *buf = kmalloc(200001);
     KCHECK(buf != NULL);
@@ -571,6 +611,7 @@ KTEST(csharp_hostile_input_is_refused_cleanly)
  */
 KTEST(a_csharp_kui_counter_draws_the_c_counters_pixels)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cscounter", "--selftest" };
     struct cs_run r = run_cs(argv, 2, 180);
     bool passed = said(&r, "checks, 0 failed\n") && !said(&r, "FAILED");
@@ -603,6 +644,7 @@ KTEST(a_csharp_kui_counter_draws_the_c_counters_pixels)
  */
 KTEST(csharp_gc_soak_keeps_its_regions_few)
 {
+    NEED_CSHARP_PROGRAMS();
     const char *argv[] = { "cstests", "gc-soak" };
     size_t most = 0;
     struct cs_run r = run_cs_sampled(argv, 2, 600, NULL, &most);

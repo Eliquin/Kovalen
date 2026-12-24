@@ -90,6 +90,11 @@ static void check_left_clean(struct ktest_context *ctx)
  * "ktest.dirs=src/drivers/,src/net/" runs only the tests whose source
  * file starts with one of those (comma-separated) paths: `make test-iommu`
  * runs the tests of the code that reaches devices this way.
+ * "ktest.not=WORD" (or "a,b") leaves out the tests whose name contains
+ * WORD, even if ktest= names them, and the run says how many it left
+ * out: the usual test images carry "ktest.not=csharp" because the C#
+ * test programs are on an image of their own (`make test-csharp`,
+ * docs/CSHARP.md section 6).
  */
 bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size)
 {
@@ -174,22 +179,29 @@ bool ktest_run_all(void)
     size_t count = total;
 
     const char *cmdline = boot_info()->cmdline;
-    char only[160] = "", dirs[160] = "", repeat_text[8];
+    char only[160] = "", dirs[160] = "", left_out[64] = "", repeat_text[8];
     unsigned repeat = 1;
     ktest_option_value(cmdline, "ktest", only, sizeof only);
     ktest_option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
+    ktest_option_value(cmdline, "ktest.not", left_out, sizeof left_out);
     if (ktest_option_value(cmdline, "ktest.repeat", repeat_text, sizeof repeat_text)) {
         unsigned n = 0;
         for (const char *c = repeat_text; *c >= '0' && *c <= '9' && n < 100000; c++)
             n = n * 10 + (unsigned)(*c - '0');
         repeat = n < 1 ? 1 : n > 1000 ? 1000 : n;
     }
-    if (only[0] != '\0' || dirs[0] != '\0') {
+    size_t excluded = 0;
+    if (only[0] != '\0' || dirs[0] != '\0' || left_out[0] != '\0') {
         count = 0;
-        for (size_t i = 0; i < total; i++)
-            if (ktest_name_matches(__kernel_tests_start[i]->name, only) &&
-                in_dirs(__kernel_tests_start[i]->file, dirs))
+        for (size_t i = 0; i < total; i++) {
+            if (!ktest_name_matches(__kernel_tests_start[i]->name, only) ||
+                !in_dirs(__kernel_tests_start[i]->file, dirs))
+                continue;
+            if (left_out[0] != '\0' && ktest_name_matches(__kernel_tests_start[i]->name, left_out))
+                excluded++;
+            else
                 count++;
+        }
     }
     total = count * repeat;
 
@@ -202,6 +214,9 @@ bool ktest_run_all(void)
                 total, only[0] ? only : "", repeat, repeat == 1 ? "" : "s");
     else
         kprintf("Running %zu kernel tests...\n", total);
+    if (excluded > 0)
+        kprintf("  (%zu left out by ktest.not=%s: they run on an image of their own)\n",
+                excluded, left_out);
 
     size_t all = (size_t)((uintptr_t)__kernel_tests_end - (uintptr_t)__kernel_tests_start) /
                  sizeof(__kernel_tests_start[0]);
@@ -210,7 +225,8 @@ bool ktest_run_all(void)
     for (size_t i = 0; i < all; i++) {
         const struct ktest *test = __kernel_tests_start[i];
         if (!ktest_name_matches(test->name, only) ||
-            !in_dirs(test->file, dirs))
+            !in_dirs(test->file, dirs) ||
+            (left_out[0] != '\0' && ktest_name_matches(test->name, left_out)))
             continue;
         struct ktest_context ctx = { .failed = false };
 

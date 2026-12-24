@@ -22,7 +22,8 @@
 # SHA-512 pinned) into external/ and unpacks them into build/csharp/sdk;
 # the builds restore offline from that folder alone. Like the Rust
 # programs these are test programs (CSHARP_PROGRAMS in the GNUmakefile), on
-# the test images only: `make` and `make release` never need the SDK.
+# the C# test image only (`make test-csharp`, K652): `make` and `make
+# release` never need the SDK.
 #
 #   make csharp              build every C# program
 #   make csharp-check-test   the check refuses what it must (part of make test)
@@ -137,7 +138,7 @@ host-tests: kui-cs-binding-test
 # plain musl program (no NativeAOT code), cshello without its Kovalen.props
 # mark, and cshello made a PIE, given PT_INTERP or a W+X segment; and the
 # linker wrapper refuses a PIE, a shared object, another target and another
-# linker. Part of `make test` (the test images need the SDK anyway).
+# linker. Part of `make test` (the C# test image needs the SDK anyway).
 CSHARP_CHECK := $(CSHARP_DIR)/check
 .PHONY: csharp-check-test
 csharp-check-test: $(CSHARP_DIR)/prog/cshello $(CSHARP_DEPS) tests/rust/mangle_elf.py \
