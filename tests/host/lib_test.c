@@ -350,6 +350,32 @@ static void test_dns(void)
 {
     uint8_t m[512];
     struct dns_answer a;
+    /* RFC 6761's localhost names (K655's follow-up): the name itself and
+     * every name under it, any case, one final dot; nothing else. */
+    static const char *const local[] = { "localhost", "localhost.", "LocalHost",
+                                         "a.localhost", "my-app.dev.localhost.",
+                                         "X.LOCALHOST" };
+    static const char *const not_local[] = { "", ".", "localhost..", "notlocalhost",
+                                             "localhost.com", "localhost.example",
+                                             "a..localhost", ".localhost", "local host",
+                                             "localhos", "xlocalhost." };
+    for (size_t i = 0; i < sizeof local / sizeof local[0]; i++)
+        CHECK(dns_is_localhost_name(local[i]));
+    for (size_t i = 0; i < sizeof not_local / sizeof not_local[0]; i++)
+        CHECK(!dns_is_localhost_name(not_local[i]));
+    /* The longest valid name (253 characters, labels of 1-63) and one
+     * character more. */
+    char longest[300];
+    for (size_t length = 253; length <= 254; length++) {
+        size_t front = length - 10;                   /* before ".localhost" */
+        for (size_t i = 0; i < front; i++)
+            longest[i] = i % 60 == 59 ? '.' : 'a';
+        if (longest[front - 1] == '.')
+            longest[front - 1] = 'a';
+        memcpy(longest + front, ".localhost", 11);
+        CHECK(strlen(longest) == length);
+        CHECK(dns_is_localhost_name(longest) == (length == 253));
+    }
     static const struct { uint32_t ttl, want; } cases[] = {
         { 0, 0 }, { 300, 300 }, { 86400, 86400 }, { 86401, DNS_TTL_MAX },
         { 0x7FFFFFFFu, DNS_TTL_MAX }, { 0x80000000u, 0 }, { 0xFFFFFFFFu, 0 },

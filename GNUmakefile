@@ -162,7 +162,8 @@ FOLDER_PROGRAMS := $(patsubst user/programs/%/,%,$(sort $(dir $(wildcard user/pr
 COMMAND_PROGRAMS := $(basename $(notdir $(wildcard user/commands/*.c)))
 # Programs built with Kovalen's musl (user/musl/musl.mk, docs/MUSL.md):
 # their own build rules, but shipped and hashed like the rest.
-MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslevents muslcrash muslterm muslbench libctest lua \
+MUSL_PROGRAMS := muslhello muslthreads muslsignals muslfiles muslnet muslevents muslcrash muslterm muslbench \
+                 libctest lua \
                  muslstack muslstack256 muslstackhuge \
                  minigzip sqlite3 muslwindow muslframes avtest fetch tlstest tlsselftest kui-lua
 # The ones the user's stick carries too: real programs to try on the

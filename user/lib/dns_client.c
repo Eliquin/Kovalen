@@ -135,10 +135,6 @@ static bool hosts_line(const char *line, size_t length, const char *host, uint32
 
 static bool hosts_lookup(const char *host, uint32_t *out)
 {
-    if (same_name("localhost", 9, host)) {
-        *out = NET_IPV4(127, 0, 0, 1);
-        return true;
-    }
     int f = file_open(HOSTS_FILE, FILE_READ);
     if (f < 0)
         return false;
@@ -394,7 +390,31 @@ static void fill_options(const struct dns_options *given, struct dns_options *o)
         o->timeout_ms = DEFAULT_TIMEOUT_MS;
 }
 
-/* Answers that need no server: a number, localhost, /config/hosts. */
+/*
+ * Answers that need no server: a number, a localhost name, /config/hosts.
+ *
+ * LOCALHOST NAMES (RFC 6761 section 6.3): "localhost", "localhost." and
+ * every name under it ("app.localhost") are this machine, always: the
+ * answer is 127.0.0.1, and no server is ever asked - not even one the
+ * caller names, nor with no_hosts - since a server's answer could send
+ * "local" traffic elsewhere. Kovalen has no IPv6 (a socket for it is
+ * refused), so an AAAA question about them has no address (-ENODATA),
+ * again without asking. (Before: only "localhost" itself and only for A;
+ * "app.localhost" and AAAA went to the servers.)
+ */
+static int localhost_answer(const char *host, const struct dns_options *o,
+                            struct dns_lookup_result *out)
+{
+    if (o->type != DNS_TYPE_A)
+        return -ENODATA;
+    out->answer.status = DNS_OK;
+    out->answer.count = 1;
+    out->answer.addresses[0] = NET_IPV4(127, 0, 0, 1);
+    strlcpy(out->answer.canonical, host, sizeof out->answer.canonical);
+    out->from_hosts = true;
+    return 0;
+}
+
 static bool local_answer(const char *host, const struct dns_options *o,
                          struct dns_lookup_result *out)
 {
@@ -421,6 +441,8 @@ int dns_lookup(const char *host, const struct dns_options *options,
     if (host == NULL || (o.type != DNS_TYPE_A && o.type != DNS_TYPE_AAAA))
         return -EINVAL;
     uint64_t start = uptime_ms();
+    if (dns_is_localhost_name(host))
+        return localhost_answer(host, &o, out);
     if (local_answer(host, &o, out))
         return 0;
     if (!dns_name_valid(host))

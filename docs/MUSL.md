@@ -804,6 +804,44 @@ fail for that reason (`user/musl/libc-test/expected-failures.txt`).
 and `posix_spawnp` of `echo` and of `sh` (KTEST
 `musl_files_pipes_sockets_and_spawn_work`).
 
+### 5.6c Name lookups: localhost and the hosts file
+
+musl's resolver (`getaddrinfo`, `gethostbyname`, `getnameinfo`; Rust's
+`ToSocketAddrs` calls `getaddrinfo`) is musl's own, unchanged but for
+one patch (`user/musl/patches/0010-localhost-names-and-hosts-file.patch`,
+December 2026). Before it, `getaddrinfo("localhost")` found no
+`/etc/hosts` (Kovalen has no `/etc`), then asked a DNS server at
+127.0.0.1 - musl's default without `/etc/resolv.conf` - where nobody
+listens: about 5 seconds, then `EAI_AGAIN`. With the patch:
+
+* **Localhost names** (RFC 6761 section 6.3): `localhost`, `localhost.`
+  and every name ending in `.localhost`, in any case, are 127.0.0.1,
+  answered first and never asked of a server (a server's answer could
+  send local traffic off the machine; a hosts line can't redirect them
+  either). Kovalen has no IPv6 (an `AF_INET6` socket is refused), so the
+  answer is 127.0.0.1 alone; `AF_INET6` alone gets `EAI_NODATA`, and
+  `AI_V4MAPPED` gives `::ffff:127.0.0.1` as for any IPv4 answer. Kovalen's
+  own resolver (`user/lib/dns_client.c`, `dns.h`) follows the same rule
+  (`dns_is_localhost_name`, src/lib/dns.c).
+* **The hosts file** is `/config/hosts`, each person's, the one
+  Kovalen's resolver reads, for names and for `getnameinfo`'s reverse.
+* **`getnameinfo`** names a loopback address (127.0.0.0/8, `::1`,
+  `::ffff:127.x`) "localhost" when the hosts file doesn't, with no PTR
+  question.
+
+**Other names still don't resolve in a musl program** (K720): without
+`/etc/resolv.conf`, musl asks 127.0.0.1, so every real name fails after
+about 5 s. Kovalen's own programs use `dns_client.c` (DHCP's or your own
+servers, random IDs from the kernel's generator, the cache); routing
+musl's DNS step to it is planned there.
+
+`muslnet` checks all of this, each answer timed (KTEST
+`musl_resolver_answers_localhost_names_itself`): the names, `AF_INET`,
+`AF_INET6` with and without `AI_V4MAPPED`, `AI_NUMERICHOST`,
+`gethostbyname`, `getnameinfo` both ways, a TCP connection to
+"localhost", and `/config/hosts` (only when the account has none: a
+person's file is never touched).
+
 ### 5.7 What a Kovalen answer means, next to Linux's (G4b)
 
 Kovalen's errors carry Linux's numbers (section 5.1), but not every

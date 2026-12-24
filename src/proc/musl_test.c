@@ -333,6 +333,17 @@ KTEST(musl_files_pipes_sockets_and_spawn_work)
     KCHECK_EQ(mode.depth, 0);                       /* put back at its end */
 }
 
+/* musl's name lookups (user/musl/patches/0010-...): localhost names
+ * (RFC 6761) are 127.0.0.1 at once, never asked of a server; the
+ * loopback address is "localhost"; the hosts file is /config/hosts.
+ * Before the patch getaddrinfo("localhost") asked a DNS server at
+ * 127.0.0.1 and failed after about 5 s (docs/MUSL.md section 5.6c). */
+KTEST(musl_resolver_answers_localhost_names_itself)
+{
+    const char *argv[] = { "muslnet" };
+    run_checks(ktest_ctx, "muslnet", argv, 1);
+}
+
 /* K321: musl's rename over an existing file replaces it, as on Linux,
  * where Kovalen's own rename refuses the name - on the RAM file system,
  * then on FAT32 and exFAT volumes on RAM disks (`muslfiles rename DIR`:
