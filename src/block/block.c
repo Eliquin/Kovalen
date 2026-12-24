@@ -1446,6 +1446,39 @@ size_t block_cache_drop_clean(void)
     return freed;
 }
 
+size_t block_cache_reclaim(size_t want)
+{
+    if (want == 0 || !mutex_trylock(&cache_lock))
+        return 0;
+    size_t freed = 0;
+    /* From the LRU list's tail: the blocks used least recently. Each is
+     * looked at once; dirty and failed ones are never dropped (failed
+     * ones are not on the list at all). */
+    struct list_node *n = lru.prev;
+    while (n != &lru && freed < want) {
+        struct cache_block *b = list_entry(n, struct cache_block, lru_node);
+        struct list_node *previous = n->prev;
+        if (!b->dirty && unhash_if_unused_locked(b)) {
+            list_remove(&b->lru_node);
+            forget_locked(b);           /* no plain text left in free memory */
+            freed++;
+        }
+        n = previous;
+    }
+    mutex_unlock(&cache_lock);
+    if (freed > 0)
+        room_made();
+    return freed;
+}
+
+size_t block_cache_clean_blocks(void)
+{
+    uint64_t all = __atomic_load_n(&block_count, __ATOMIC_RELAXED);
+    uint64_t kept = __atomic_load_n(&dirty_count, __ATOMIC_RELAXED) +
+                    __atomic_load_n(&failed_count, __ATOMIC_RELAXED);
+    return all > kept ? (size_t)(all - kept) : 0;
+}
+
 /* Free a block that is out of the hash table and off the LRU and dirty
  * lists already (cache_lock held). What it held leaves no copy in free
  * memory: an encrypted volume's cache is its plain text. */

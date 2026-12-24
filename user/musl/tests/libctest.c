@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +125,35 @@ static int run_child(const char *self, const char *name, char *out, size_t *out_
 	return status;
 }
 
+/*
+ * libc-test's tests make their files as /tmp/testsuite-XXXXXX and unlink
+ * them at the end, often while still open - which Kovalen refuses outside
+ * /dev/shm - or not at all when they fail first (fflush-exit, which has
+ * no fork). Once the test's program has ended they can go: removed after
+ * each test, so the run leaves nothing in /tmp (RAM, for every later
+ * program; K654). Returns how many.
+ */
+static int remove_test_files(void)
+{
+	char names[16][64];
+	int n = 0;
+	DIR *d = opendir("/tmp");
+	if (!d)
+		return 0;
+	struct dirent *e;
+	while (n < 16 && (e = readdir(d)) != NULL)
+		if (strncmp(e->d_name, "testsuite-", 10) == 0 && strlen(e->d_name) < 64)
+			strcpy(names[n++], e->d_name);
+	closedir(d);
+	int removed = 0;
+	for (int i = 0; i < n; i++) {
+		char path[80];
+		snprintf(path, sizeof path, "/tmp/%.63s", names[i]);
+		removed += unlink(path) == 0;
+	}
+	return removed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "run") == 0) {
@@ -145,6 +175,9 @@ int main(int argc, char **argv)
 		size_t len;
 		int status = run_child(argv[0], name, out, &len);
 		run++;
+		int removed = remove_test_files();
+		if (removed > 0)
+			printf("libctest: %s left %d file(s) in /tmp; removed\n", name, removed);
 		int ok = status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 		int exp = expected(name);
 		if (ok) {

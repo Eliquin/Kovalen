@@ -266,7 +266,7 @@ KTEST(memory_on_touch_a_refused_promise_fails_only_that_touch)
     KCHECK_EQ(rgroup_set_memory_limit(g, 0), 0);
 
     /* The machine: nothing above the kernel's reserve left to promise. */
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     grab_down_to(USER_MEMORY_RESERVE_PAGES);
     int refused = process_handle_fault(p, AREA + 7 * PAGE_SIZE, true, false);
     size_t during = committed(p);
@@ -368,7 +368,7 @@ static int run_grouped(const char *const *argv, size_t argc, struct rgroup *g)
 KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
 {
     struct mem_snapshot before, after;
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     mem_snapshot_now(&before);
     uint64_t m0 = machine_committed();
     struct rgroup *g = rgroup_create("on-touch end");
@@ -409,7 +409,7 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     rgroup_put(g);
     vfs_unlink("/tmp/maptest-on-touch");
     KCHECK_EQ(machine_committed(), m0);
-    page_cache_reclaim(SIZE_MAX);
+    mem_drop_caches();
     /* The block cache is left out (leakcheck.h, 9.: K375), as in
      * proc_test.c: the two out-of-memory reports above go to the kernel
      * log, which the log keeper writes to the system disk, so a block may

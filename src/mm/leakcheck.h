@@ -131,6 +131,17 @@ static inline uint64_t mem_pages_apart_from_disk_cache(const struct mem_snapshot
 }
 
 /*
+ * Empty both caches of disk copies: the page cache's clean pages and the
+ * block cache's clean blocks. Since K654 both are given back when RAM runs
+ * short (mm/reclaim.h), and both count as takeable for a program's
+ * promise: a test that takes the RAM away (grab ... down to a reserve)
+ * drops them first, or a program still gets pages out of them. The block
+ * cache then fills again with whatever the system writes meanwhile (the
+ * log keeper, 9.), so such a test compares apart from the disk cache.
+ */
+void mem_drop_caches(void);
+
+/*
  * Wait until exactly `threads` thread descriptors exist (at most
  * `timeout_ms`), release the heap's cached empty slabs, and take the
  * snapshot. Returns false - with the snapshot still filled in - if the

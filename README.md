@@ -1925,6 +1925,17 @@ files would stay in the 256 MiB test machine's RAM for every other test
 `ktest.not=csharp` option (tests/limine-test.conf), and `make test-one
 KTEST=...csharp...` picks the C# image by itself.
 
+**Memory over the run.** The tests run one after another in one
+256 MiB machine, so what one keeps, every later one lacks. `make test-one
+KTEST_CMDLINE="ktest.until=notepad_editing ktest.mem=1"` runs every test
+up to the first one with that in its name, in the full run's order
+(`ktest.until=`), and prints after each one where the memory is
+(`ktest.mem=1`: a `mem: free= cache= clean= blocks= heap= tmp= promised=
+procs= names=` line, sizes in KiB, src/test/ktest.c); `tools/ktest_mem.py
+build/test-serial.log` sums such a log up into the tests that kept the
+most. Every run fails a test that leaves file data or names in `/tmp`
+(it is RAM, for every later test; K654).
+
 **Kondensar** is tested three ways, all on archives made at test time
 (`tests/make-kondensar-archives.py`: the host's own zip, tar and gzip,
 and hostile ones built byte by byte - zip slip, absolute names, a bomb, a

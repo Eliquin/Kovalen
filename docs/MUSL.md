@@ -355,7 +355,12 @@ unchanged: it opens a file in `/dev/shm` and maps it `MAP_SHARED`, which
 Kovalen's page cache keeps coherent between programs - so the video frame
 path can share a frame buffer by name. No new system call was needed.
 `memfd_create` is a file in `/dev/shm` made with no name at all
-(`FILE_UNNAMED`, abi/file.h; K246; section 5.6).
+(`FILE_UNNAMED`, abi/file.h; K246; section 5.6). `tmpfile()` is one
+too (user/musl/overlay/src/stdio/tmpfile.c, K654): musl's own made
+`/tmp/tmpfile_XXXXXX` and unlinked it while open, which Kovalen refuses
+outside `/dev/shm`, so every temporary file stayed in `/tmp`, in RAM, for
+good. Without `/dev/shm` it fails with ENOSYS rather than leave a file
+(`muslfiles` checks that it works and leaves no name).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
 

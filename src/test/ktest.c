@@ -20,6 +20,10 @@
 #include "lib/string.h"
 #include "block/block.h"
 #include "sched/thread.h"
+#include "mm/page_cache.h"
+#include "mm/user_memory.h"
+#include "proc/process.h"
+#include "fs/vfs.h"
 
 /* The list of test pointers, collected by the linker (see linker.ld). */
 extern const struct ktest *const __kernel_tests_start[];
@@ -83,6 +87,66 @@ static void check_left_clean(struct ktest_context *ctx)
 }
 
 /*
+ * /tmp is a ramfs: what a test leaves there stays in RAM for every later
+ * test. The net tools' end-to-end test left 12 MiB of downloads there,
+ * and with them Notepad's 50 MB save, about 360 tests later, failed
+ * (K654). So a test that ends with more file data in /tmp than it began
+ * with, or more names in /tmp itself, fails, naming what is there. (Both:
+ * a helper that truncates and refills its output file hides a new file's
+ * bytes, and a folder left behind has none.)
+ */
+static uint64_t tmp_used_bytes(void)
+{
+    struct fs_info info;
+    if (vfs_statfs("/tmp", &info) < 0 || info.total_bytes < info.free_bytes)
+        return 0;
+    return info.total_bytes - info.free_bytes;
+}
+
+/* How many names /tmp itself holds (not below): for the "mem:" line. */
+static size_t tmp_names(void)
+{
+    struct vfs_file *dir;
+    if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) < 0)
+        return 0;
+    size_t count = 0;
+    struct file_entry entry;
+    while (vfs_readdir(dir, &entry) == 1 && count < 100000)
+        count++;
+    vfs_close(dir);
+    return count;
+}
+
+static void check_tmp_left_clean(struct ktest_context *ctx, uint64_t before,
+                                 size_t names_before)
+{
+    uint64_t after = tmp_used_bytes();
+    size_t names_after = tmp_names();
+    if (after <= before && names_after <= names_before)
+        return;
+    char names[160] = "";
+    size_t used = 0;
+    struct vfs_file *dir;
+    if (vfs_open("/tmp", FILE_READ | FILE_DIRECTORY, &dir) == 0) {
+        struct file_entry entry;
+        while (vfs_readdir(dir, &entry) == 1 && used + 4 < sizeof names) {
+            int n = ksnprintf(names + used, sizeof names - used, "%s%s", used ? " " : "",
+                              entry.name);
+            if (n < 0 || (size_t)n >= sizeof names - used) {
+                strlcpy(names + used, used ? " ..." : "...", sizeof names - used);
+                break;
+            }
+            used += (size_t)n;
+        }
+        vfs_close(dir);
+    }
+    ktest_fail(ctx, __FILE__, __LINE__,
+               "the test left %lu KiB and %zu name(s) in /tmp (RAM, for every later test): %s",
+               after > before ? (after - before) / 1024 : 0,
+               names_after > names_before ? names_after - names_before : 0, names);
+}
+
+/*
  * Boot options for chasing a rare failure: "ktest=WORD" runs only the
  * tests whose name contains WORD ("ktest=a,b": a or b), and
  * "ktest.repeat=N" (1-1000) runs them
@@ -95,6 +159,11 @@ static void check_left_clean(struct ktest_context *ctx)
  * out: the usual test images carry "ktest.not=csharp" because the C#
  * test programs are on an image of their own (`make test-csharp`,
  * docs/CSHARP.md section 6).
+ * "ktest.until=WORD" stops after the first test (in the run's order)
+ * whose name contains WORD: the run up to one test, in the order of the
+ * full run, for a failure that only comes after the tests before it.
+ * "ktest.mem=1" prints, after each test, where the memory is (one line,
+ * the format at print_memory_line below): for memory a test leaves behind.
  */
 bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size)
 {
@@ -169,6 +238,43 @@ bool ktest_name_matches(const char *name, const char *only)
     return false;
 }
 
+/*
+ * "ktest.mem=1": one line after each test, every figure in KiB:
+ *
+ *     mem: free=F cache=C clean=L blocks=B heap=H tmp=T promised=P procs=N names=M
+ *
+ * free      the page allocator's free pages (deferred frees included);
+ * cache     the page cache (file pages), clean= of those, droppable;
+ * blocks    the disk block cache (4 KiB blocks);
+ * heap      the kernel heap's slab and large-block pages;
+ * tmp       what the files in /tmp hold (a ramfs: RAM);
+ * promised  memory promised to programs and not yet given RAM;
+ * procs     programs alive (a number, not KiB);
+ * names     names in /tmp itself (a number: files and folders left there).
+ *
+ * The difference between two lines is what the test between them kept.
+ * tools/ktest_mem.py sums a log's lines into the tests that keep the most.
+ */
+static void print_memory_line(void)
+{
+    struct pmm_stats pmm;
+    pmm_get_stats(&pmm);
+    struct kheap_stats heap;
+    kheap_get_stats(&heap);
+    struct block_cache_stats blocks;
+    block_cache_stats(&blocks);
+    struct fs_info tmp;
+    uint64_t tmp_bytes = 0;
+    if (vfs_statfs("/tmp", &tmp) == 0 && tmp.total_bytes >= tmp.free_bytes)
+        tmp_bytes = tmp.total_bytes - tmp.free_bytes;
+    kprintf("    mem: free=%lu cache=%lu clean=%lu blocks=%lu heap=%lu tmp=%lu "
+            "promised=%lu procs=%zu names=%zu\n",
+            pmm.free_pages * 4, (uint64_t)page_cache_pages() * 4,
+            (uint64_t)page_cache_clean_pages() * 4, blocks.blocks * 4,
+            (heap.slab_pages + heap.large_pages + heap.registry_pages) * 4,
+            tmp_bytes / 1024, user_memory_promised_pages() * 4, process_count(), tmp_names());
+}
+
 bool ktest_run_all(void)
 {
     /* The linker symbols are separate objects to C: compute the count from
@@ -180,7 +286,11 @@ bool ktest_run_all(void)
 
     const char *cmdline = boot_info()->cmdline;
     char only[160] = "", dirs[160] = "", left_out[64] = "", repeat_text[8];
+    char until[64] = "", mem_text[4] = "";
     unsigned repeat = 1;
+    ktest_option_value(cmdline, "ktest.until", until, sizeof until);
+    bool show_memory = ktest_option_value(cmdline, "ktest.mem", mem_text, sizeof mem_text) &&
+                       strcmp(mem_text, "1") == 0;
     ktest_option_value(cmdline, "ktest", only, sizeof only);
     ktest_option_value(cmdline, "ktest.dirs", dirs, sizeof dirs);
     ktest_option_value(cmdline, "ktest.not", left_out, sizeof left_out);
@@ -191,16 +301,19 @@ bool ktest_run_all(void)
         repeat = n < 1 ? 1 : n > 1000 ? 1000 : n;
     }
     size_t excluded = 0;
-    if (only[0] != '\0' || dirs[0] != '\0' || left_out[0] != '\0') {
+    if (only[0] != '\0' || dirs[0] != '\0' || left_out[0] != '\0' || until[0] != '\0') {
         count = 0;
         for (size_t i = 0; i < total; i++) {
             if (!ktest_name_matches(__kernel_tests_start[i]->name, only) ||
                 !in_dirs(__kernel_tests_start[i]->file, dirs))
                 continue;
-            if (left_out[0] != '\0' && ktest_name_matches(__kernel_tests_start[i]->name, left_out))
+            if (left_out[0] != '\0' && ktest_name_matches(__kernel_tests_start[i]->name, left_out)) {
                 excluded++;
-            else
-                count++;
+                continue;
+            }
+            count++;
+            if (until[0] != '\0' && ktest_name_matches(__kernel_tests_start[i]->name, until))
+                break;
         }
     }
     total = count * repeat;
@@ -217,24 +330,32 @@ bool ktest_run_all(void)
     if (excluded > 0)
         kprintf("  (%zu left out by ktest.not=%s: they run on an image of their own)\n",
                 excluded, left_out);
+    if (until[0] != '\0')
+        kprintf("  (stopping after the first test with '%s' in its name)\n", until);
+    if (show_memory)
+        print_memory_line();
 
     size_t all = (size_t)((uintptr_t)__kernel_tests_end - (uintptr_t)__kernel_tests_start) /
                  sizeof(__kernel_tests_start[0]);
     size_t run_number = 0;
     for (size_t round = 0; round < repeat; round++)
-    for (size_t i = 0; i < all; i++) {
+    for (size_t i = 0, in_round = 0; i < all && in_round < count; i++) {
         const struct ktest *test = __kernel_tests_start[i];
         if (!ktest_name_matches(test->name, only) ||
             !in_dirs(test->file, dirs) ||
             (left_out[0] != '\0' && ktest_name_matches(test->name, left_out)))
             continue;
+        in_round++;
         struct ktest_context ctx = { .failed = false };
 
         kprintf("  [%2zu/%zu] %-45s ", ++run_number, total, test->name);
+        uint64_t tmp_before = tmp_used_bytes();
+        size_t names_before = tmp_names();
         uint64_t start = timer_ticks();
         test->function(&ctx);
         uint64_t elapsed_ms = timer_ticks_to_ms(timer_ticks() - start);
         check_left_clean(&ctx);
+        check_tmp_left_clean(&ctx, tmp_before, names_before);
 
         if (ctx.failed) {
             screen_set_color(COLOR_RED);
@@ -247,6 +368,8 @@ bool ktest_run_all(void)
             passed++;
         }
         screen_set_color(COLOR_GRAY);
+        if (show_memory)
+            print_memory_line();
     }
 
     /* Shut the disks down properly, like `shutdown` does: the host checks

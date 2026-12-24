@@ -669,6 +669,13 @@ int rec_selftest(void)
     test_refusals_and_failures();
     test_window();
     test_pictures();
+    /* Nothing stays in /tmp (RAM, for every later program; the kernel's
+     * test run fails a test that leaves names there, K654). */
+    clean_dir();
+    struct file_info info;
+    int gone = dir_delete(TEST_DIR);
+    CHECK(gone == 0 || gone == -ENOENT);
+    CHECK(file_stat(TEST_DIR, &info) == -ENOENT);
     printf("recorder selftest: %d checks, %d failed\n", checks, failures);
     return failures > 255 ? 255 : failures;
 }

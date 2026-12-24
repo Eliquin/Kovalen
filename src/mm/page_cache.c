@@ -137,8 +137,6 @@ static size_t total_pages;
 static size_t total_dirty;
 static size_t file_limit = PAGE_CACHE_FILE_MAX_PAGES;
 
-static size_t shrink_for_kernel(size_t want);
-
 static void registry_init_locked(void)
 {
     if (registry_ready)
@@ -146,7 +144,6 @@ static void registry_init_locked(void)
     for (int i = 0; i < REGISTRY_BUCKETS; i++)
         list_init(&registry[i]);
     registry_ready = true;
-    pmm_set_shortage_handler(shrink_for_kernel);
 }
 
 static struct list_node *registry_bucket(const struct filesystem *fs, uint64_t id)
@@ -1318,13 +1315,13 @@ size_t page_cache_reclaim(size_t want)
 }
 
 /*
- * The page allocator is out of pages (pmm_set_shortage_handler): give it
- * clean pages nobody maps - never mapped ones (that would mean changing
- * page tables from inside any allocation). Only where this thread may
- * take a mutex, and only TRYING the cache locks: the allocating thread
- * may hold any of them.
+ * RAM is short and the caller may hold any lock (mm/reclaim.c: the page
+ * allocator's shortage handler, a ramfs write): give back clean pages
+ * nobody maps - never mapped ones (that would mean changing page tables
+ * from inside any allocation). Only where this thread may take a mutex,
+ * and only TRYING the locks: the thread may hold any of them.
  */
-static size_t shrink_for_kernel(size_t want)
+size_t page_cache_shrink(size_t want)
 {
     if (!sched_started() || !interrupts_enabled() || this_cpu_preempt_count() != 0)
         return 0;

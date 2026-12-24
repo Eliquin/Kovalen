@@ -1,0 +1,218 @@
+/*
+ * reclaim_test.c - the caches' clean pages are given back when RAM runs
+ * short (mm/reclaim.h, K654).
+ *
+ * The full kernel test run found it: after ~360 tests the block cache
+ * held 23 MiB and the page cache 23 MiB of clean copies, /tmp (a ramfs)
+ * refused a write with free RAM at its reserve, and Notepad's 50 MB save
+ * failed. These tests make the same situation small: clean blocks in the
+ * cache, free RAM held down to just above ramfs's reserve, then a write
+ * into /tmp that only fits if the cache gives its blocks back.
+ */
+#include <stdint.h>
+#include "mm/reclaim.h"
+#include "mm/page_cache.h"
+#include "mm/pmm.h"
+#include "mm/memory.h"
+#include "mm/kheap.h"
+#include "block/block.h"
+#include "fs/vfs.h"
+#include "sync/spinlock.h"
+#include "lib/errno.h"
+#include "lib/string.h"
+#include "test/ktest.h"
+
+#define DISK_BLOCKS 512                 /* 2 MiB: 512 cache blocks       */
+
+static uint64_t free_pages_now(void)
+{
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    return stats.free_pages;
+}
+
+static struct block_device *make_disk(const char *name)
+{
+    struct block_device *dev = ramdisk_create(name, DISK_BLOCKS * 8);
+    if (dev != NULL && block_register(dev) < 0) {
+        ramdisk_destroy(dev);
+        dev = NULL;
+    }
+    return dev;
+}
+
+static void drop_disk(struct block_device *dev)
+{
+    block_remove_partitions(dev);
+    block_unregister(dev);
+    ramdisk_destroy(dev);
+}
+
+/* Write every block of dev (distinct bytes), sync, then read them all:
+ * DISK_BLOCKS clean blocks in the cache. false if a call failed. */
+static bool fill_cache(struct block_device *dev, uint8_t *buffer)
+{
+    for (uint64_t b = 0; b < DISK_BLOCKS; b++) {
+        memset(buffer, (int)(b * 7 + 1), 4096);
+        if (block_write(dev, b * 8, 8, buffer) < 0)
+            return false;
+    }
+    if (block_sync(dev) < 0)
+        return false;
+    for (uint64_t b = 0; b < DISK_BLOCKS; b++)
+        if (block_read(dev, b * 8, 8, buffer) < 0)
+            return false;
+    return true;
+}
+
+static bool disk_reads_back(struct block_device *dev, uint8_t *buffer)
+{
+    for (uint64_t b = 0; b < DISK_BLOCKS; b++) {
+        if (block_read(dev, b * 8, 8, buffer) < 0)
+            return false;
+        if (buffer[0] != (uint8_t)(b * 7 + 1) || buffer[4095] != (uint8_t)(b * 7 + 1))
+            return false;
+    }
+    return true;
+}
+
+KTEST(block_cache_gives_back_clean_blocks_and_keeps_dirty_ones)
+{
+    struct block_device *dev = make_disk("ktrecl0");
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(4096);
+    if (buffer == NULL) {
+        drop_disk(dev);
+        KCHECK(buffer != NULL);
+    }
+    block_cache_drop_clean();
+    bool filled = fill_cache(dev, buffer);
+    /* Eight blocks changed and not written yet: never dropped. */
+    memset(buffer, 0xD1, 4096);
+    for (uint64_t b = 0; b < 8 && filled; b++)
+        filled = block_write(dev, b * 8, 8, buffer) == 0;
+    size_t clean = block_cache_clean_blocks();
+    uint64_t free_before = free_pages_now();
+    size_t freed = block_cache_reclaim(SIZE_MAX);
+    uint64_t free_after = free_pages_now();
+    struct block_cache_stats stats;
+    block_cache_stats(&stats);
+    bool dirty_kept = true;
+    for (uint64_t b = 0; b < 8 && filled; b++)
+        dirty_kept = dirty_kept && block_read(dev, b * 8, 8, buffer) == 0 &&
+                     buffer[0] == 0xD1 && buffer[4095] == 0xD1;
+    bool synced = block_sync(dev) == 0;
+    /* Put the disk's first blocks back as fill_cache wrote them. */
+    for (uint64_t b = 0; b < 8; b++) {
+        memset(buffer, (int)(b * 7 + 1), 4096);
+        synced = synced && block_write(dev, b * 8, 8, buffer) == 0;
+    }
+    bool reads_back = disk_reads_back(dev, buffer);
+    /* Nothing to give back: 0, and asking for 0 is 0. */
+    block_cache_drop_clean();
+    size_t again = block_cache_reclaim(0);
+    kfree(buffer);
+    drop_disk(dev);
+
+    KCHECK(filled);
+    KCHECK(clean >= DISK_BLOCKS - 8);
+    KCHECK(freed >= DISK_BLOCKS - 8);
+    /* Each block's page went back to the page allocator (others may have
+     * taken a few meanwhile: the margin). */
+    KCHECK(free_after + 64 >= free_before + DISK_BLOCKS - 8);
+    KCHECK(stats.dirty >= 8);
+    KCHECK(dirty_kept);
+    KCHECK(synced);
+    KCHECK(reads_back);
+    KCHECK_EQ(again, 0);
+}
+
+KTEST(reclaim_gives_nothing_where_it_may_not_sleep)
+{
+    struct block_device *dev = make_disk("ktrecl1");
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(4096);
+    bool filled = buffer != NULL && fill_cache(dev, buffer);
+    static struct spinlock lock = SPINLOCK_INIT("reclaim test");
+    spin_lock(&lock);
+    size_t under_spinlock = reclaim_clean_memory(64, RECLAIM_TRY);
+    spin_unlock(&lock);
+    size_t freed = reclaim_clean_memory(64, RECLAIM_TRY);
+    kfree(buffer);
+    drop_disk(dev);
+    KCHECK(filled);
+    KCHECK_EQ(under_spinlock, 0);
+    KCHECK(freed > 0);
+}
+
+/*
+ * The case Notepad met: free RAM down at ramfs's reserve, clean blocks in
+ * the cache. A write of 1 MiB into /tmp takes them; before K654 it was a
+ * short write (-ENOSPC) with 2 MiB of clean cache in RAM. And a program's
+ * promise (user_memory) counts them as takeable.
+ */
+KTEST(tmp_takes_clean_cache_blocks_when_ram_is_short)
+{
+    struct block_device *dev = make_disk("ktrecl2");
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(4096);
+    bool filled = buffer != NULL && fill_cache(dev, buffer);
+    /* The page cache's clean pages first, so only the block cache can
+     * give: what is measured is its part. */
+    page_cache_reclaim(SIZE_MAX);
+    size_t clean_blocks = block_cache_clean_blocks();
+
+    /* Hold free RAM down to 128 pages above ramfs's reserve: less than
+     * the 256 pages the write needs. (The pages are chained through
+     * their own first word; the shortage handler stays: it is part of
+     * what is tested, and it is only asked when RAM is out.) */
+    phys_addr_t held = PHYS_NULL;
+    uint64_t held_pages = 0;
+    while (free_pages_now() > RAMFS_RESERVE_PAGES + 128) {
+        phys_addr_t page = pmm_alloc_page();
+        if (page == PHYS_NULL)
+            break;
+        *(phys_addr_t *)phys_to_virt(page) = held;
+        held = page;
+        held_pages++;
+    }
+    uint64_t free_low = free_pages_now();
+    struct fs_info info;
+    int statfs_err = vfs_statfs("/tmp", &info);
+
+    long written = -1;
+    struct vfs_file *f;
+    int open_err = vfs_open("/tmp/ktreclaim.bin", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (open_err == 0) {
+        written = 0;
+        for (int i = 0; i < 256 && filled; i++) {
+            memset(buffer, i, 4096);
+            long n = vfs_write(f, buffer, 4096);
+            if (n != 4096)
+                break;
+            written += n;
+        }
+        vfs_close(f);
+    }
+    size_t clean_after = block_cache_clean_blocks();
+
+    while (held != PHYS_NULL) {
+        phys_addr_t next = *(phys_addr_t *)phys_to_virt(held);
+        pmm_free_page(held);
+        held = next;
+    }
+    int unlink_err = vfs_unlink("/tmp/ktreclaim.bin");
+    kfree(buffer);
+    drop_disk(dev);
+
+    KCHECK(filled);
+    KCHECK(clean_blocks >= DISK_BLOCKS);
+    KCHECK(held_pages > 0 && free_low <= RAMFS_RESERVE_PAGES + 128);
+    /* statfs says the clean blocks are room. */
+    KCHECK_EQ(statfs_err, 0);
+    KCHECK(info.free_bytes >= (uint64_t)(DISK_BLOCKS + 64) * 4096);
+    KCHECK_EQ(open_err, 0);
+    KCHECK_EQ(written, 256 * 4096);
+    KCHECK(clean_after + 128 <= clean_blocks);
+    KCHECK_EQ(unlink_err, 0);
+}

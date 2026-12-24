@@ -86,10 +86,12 @@
  * if dirty - and simply read again if touched again), and all caches
  * together at most a quarter of RAM. When RAM runs short, clean pages
  * (mapped or not: their mappings are removed first and fault them in
- * again) are given back (page_cache_reclaim, called by user_page_alloc),
- * idle caches' pages first, then pages nobody maps, then mapped ones. And
- * before the page allocator itself says "no more" to the kernel, it asks
- * the cache for idle and unmapped clean pages (pmm_set_shortage_handler).
+ * again) are given back (page_cache_reclaim, called by user_page_alloc
+ * through mm/reclaim.h), idle caches' pages first, then pages nobody
+ * maps, then mapped ones. And before the page allocator itself says "no
+ * more" to the kernel, or a ramfs write says "full", the cache is asked
+ * for idle and unmapped clean pages (page_cache_shrink, through
+ * mm/reclaim.h, which asks the block cache next).
  *
  * LOCKING
  * Each cache has a mutex. Order: a process's memory_lock, then a cache's
@@ -203,6 +205,10 @@ int  page_cache_sync_range(struct page_cache *pc, struct vm_region *r, uintptr_t
 /* Give back up to `want` clean pages from caches whose lock is free right
  * now. Returns how many were freed. */
 size_t page_cache_reclaim(size_t want);
+/* The same, for a caller that may hold any lock: only TRIES the list's
+ * lock too, and leaves pages a program maps alone (mm/reclaim.h,
+ * RECLAIM_TRY). */
+size_t page_cache_shrink(size_t want);
 /* Pages held by all caches, and of those the ones known to be clean. */
 size_t page_cache_pages(void);
 size_t page_cache_clean_pages(void);

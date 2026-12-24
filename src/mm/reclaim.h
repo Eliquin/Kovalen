@@ -1,0 +1,55 @@
+/*
+ * reclaim.h - giving back RAM that only holds copies (K654).
+ *
+ * Two caches keep copies of what is on the disks, in RAM nobody else is
+ * using: the PAGE CACHE (mm/page_cache.h: file pages, kept after use for
+ * the next read) and the BLOCK CACHE (block/block.h: disk blocks - FAT
+ * tables, folders, ext4's metadata - for every file system). Their clean
+ * pages can be dropped at any moment and read again later, so when RAM
+ * runs short they are what is given back first - for every kind of
+ * memory: a program's page (user_page_alloc), a file in /tmp (ramfs is
+ * RAM), the kernel's own allocations (the page allocator's shortage
+ * handler).
+ *
+ * Before K654 only the page cache was asked, and only by programs and
+ * the kernel: the block cache (up to an eighth of RAM, twice that at its
+ * hard cap) was never given back, and a ramfs write asked nobody - /tmp
+ * was "full" while 45 MiB of clean cache sat in RAM, and Notepad's 50 MB
+ * save into /tmp failed after the ~360 tests that filled both caches.
+ *
+ * ORDER: the page cache's clean pages first (idle caches' pages, then
+ * pages nobody maps; mapped ones too only with RECLAIM_MAY_WAIT), then the
+ * block cache's clean blocks, least recently used first. Dirty data is
+ * never dropped and never written from here (that would wait for a disk).
+ */
+#ifndef MM_RECLAIM_H
+#define MM_RECLAIM_H
+
+#include <stddef.h>
+
+enum reclaim_how {
+    /* Only TRY each lock, never sleep for one, and leave pages a program
+     * maps alone: for a caller that may hold any lock of a file system,
+     * a cache or the allocators' (ramfs's write, the page allocator). */
+    RECLAIM_TRY,
+    /* Wait for the page caches' list and take mapped clean pages too
+     * (their mappings are removed; they fault back in): only for a
+     * caller holding none of those locks (a program's page fault). */
+    RECLAIM_MAY_WAIT,
+};
+
+/* Give back up to `want` clean pages; returns how many went back to the
+ * page allocator. Thread context, may sleep (RECLAIM_TRY only when a
+ * lock is free); 0 where the scheduler isn't running, interrupts are off
+ * or a spinlock is held. */
+size_t reclaim_clean_memory(size_t want, enum reclaim_how how);
+
+/* How many pages reclaim_clean_memory could give back right now (a
+ * snapshot: pages in use at this moment are counted too). */
+size_t reclaim_clean_pages(void);
+
+/* Make reclaim_clean_memory(RECLAIM_TRY) the page allocator's shortage
+ * handler (pmm_set_shortage_handler). Once, at boot, after block_init. */
+void reclaim_init(void);
+
+#endif

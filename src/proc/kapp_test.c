@@ -29,6 +29,15 @@
 
 static char *output;
 
+/* The program's output and input files go once it ended (its output is
+ * in `output`): /tmp is RAM for every later test, and the runner fails a
+ * test that leaves names there (src/test/ktest.c; K654). */
+static void forget_std_files(void)
+{
+    vfs_unlink("/tmp/kapp-test.out");
+    vfs_unlink("/tmp/kapp-test.in");
+}
+
 static int run_as(struct cred who, const char *const *argv, size_t argc)
 {
     kfree(output);
@@ -51,8 +60,10 @@ static int run_as(struct cred who, const char *const *argv, size_t argc)
     err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &who, &std, &p);
     vfs_close(log);
     vfs_close(in);
-    if (err < 0)
+    if (err < 0) {
+        forget_std_files();
         return err;
+    }
     int code = -1;
     if (process_wait(p, &code, false, timer_deadline_ms(120000)) < 0) {
         process_kill(p);
@@ -70,6 +81,7 @@ static int run_as(struct cred who, const char *const *argv, size_t argc)
         }
         kfree(data);
     }
+    forget_std_files();
     return code;
 }
 

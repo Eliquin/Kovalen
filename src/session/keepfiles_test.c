@@ -561,6 +561,10 @@ KTEST(keepfiles_unmounts_only_the_sticks_boot_partitions)
     vault_test_forget();
     storage_unmount("/tmp/ktkother");
     storage_unmount("/tmp/ktkboot");
+    /* The mount points too: /tmp is RAM for every later test, and the
+     * runner fails a test that leaves names there (K654). */
+    vfs_rmdir("/tmp/ktkother");
+    vfs_rmdir("/tmp/ktkboot");
     drop_disk(&stick);
     drop_disk(&other);
     bootdisk_pretend(NULL);

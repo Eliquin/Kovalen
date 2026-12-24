@@ -1787,7 +1787,10 @@ static bool test_big_file(void)
     CHECK(ms < 5000);
     CHECK(doc_length(&doc) == total);
     t = uptime_ns();
-    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    int saved = doc_save(&doc, path, detail, sizeof detail);
+    if (saved != 0)
+        printf("notepad selftest: save 50 MB: %d: %s\n", saved, detail);   /* what to see */
+    CHECK(saved == 0);
     report("save 50 MB", ms = ms_since(t));
     CHECK(ms < 5000);
     struct file_info info;
@@ -2328,6 +2331,10 @@ static bool test_window(void)
     m.last = 99;
     CHECK(kui_app_deliver(a, &m));
     CHECK(strcmp(app.doc.path, chosen_path) == 0);
+    /* (In a scene Notepad leaves a stale answer's handle to the test,
+     * main.c chosen(): closed here, or chosen.txt stays open and can't be
+     * deleted - it stayed in /tmp after every run, K654.) */
+    CHECK(handle_close(h) == 0);
     /* The window's X while Go to line is open: that closes first, then
      * Notepad (nothing unsaved: no question). */
     win_chord(a, 'g', MOD_CTRL);
@@ -2478,22 +2485,54 @@ static bool test_pictures(void)
 
 /* ---------------------------------------------------------------- main -- */
 
-/* Remove what the tests made (best effort: a failed test may leave more). */
+/* Delete every file in `folder` (one level: the names are read first, a
+ * batch at a time, then deleted, so the listing never changes under the
+ * read) and the folder itself; a folder in it is emptied the same way. */
+static void delete_folder(const char *folder, int depth)
+{
+    for (int pass = 0; pass < 64; pass++) {
+        int h = file_open(folder, FILE_READ | FILE_DIRECTORY);
+        if (h < 0)
+            return;
+        static char names[32][FILE_NAME_MAX];
+        bool dirs[32];
+        int n = 0;
+        struct file_entry e;
+        while (n < 32 && dir_read(h, &e) == 1) {
+            if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0)
+                continue;
+            strlcpy(names[n], e.name, sizeof names[n]);
+            dirs[n++] = e.type == FILE_TYPE_DIR;
+        }
+        handle_close(h);
+        if (n == 0)
+            break;
+        char path[FILE_PATH_MAX];
+        for (int i = 0; i < n; i++) {
+            snprintf(path, sizeof path, "%s/%s", folder, names[i]);
+            if (!dirs[i])
+                file_delete(path);
+            else if (depth < 4)
+                delete_folder(path, depth + 1);
+        }
+    }
+    dir_delete(folder);
+}
+
+/* Why TEST_DIR/name can't be deleted (for the report): the error. */
+static int file_delete_error(const char *name)
+{
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, TEST_DIR "/%s", name);
+    return file_delete(path);
+}
+
+/* Remove everything the tests made, also what a failed test left: /tmp
+ * is RAM, for every later program (the kernel's test run fails a test
+ * that leaves files there; K654). */
 static void clean_up(void)
 {
-    static const char *const names[] = {
-        "lf.txt", "crlf.txt", "mixed.txt", "bom.txt", "empty.txt", "cr-cr-lf.txt",
-        "copy.txt", "prog.bin", "prog2.bin", "latin1.txt", "safe.txt", "oom.txt",
-        "cr.txt", "nul.txt", "bom-only.txt", "mixed2.txt", "crlf-big.txt", "crlf-big2.txt",
-        "broken.txt", "watched.txt", "big.txt", "big50.txt",
-    };
-    char path[FILE_PATH_MAX];
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-        snprintf(path, sizeof path, TEST_DIR "/%s", names[i]);
-        file_delete(path);
-    }
-    dir_delete(TEST_DIR "/recovery");
-    dir_delete(TEST_DIR);
+    delete_folder(TEST_DIR, 0);
     free(perf_pixels);
     perf_pixels = NULL;
 }
@@ -2547,6 +2586,18 @@ int notepad_selftest(void)
     np_fail_after = -1;
     np_save_fail_step = 0;
     clean_up();
+    struct file_info left;
+    if (file_stat(TEST_DIR, &left) != -ENOENT) {
+        printf("notepad selftest: %s stays after the tests:", TEST_DIR);
+        int h = file_open(TEST_DIR, FILE_READ | FILE_DIRECTORY);
+        struct file_entry e;
+        while (h >= 0 && dir_read(h, &e) == 1)
+            printf(" %s (%d)", e.name, file_delete_error(e.name));
+        if (h >= 0)
+            handle_close(h);
+        printf("\n");
+        failed++;
+    }
     /* The heap must have survived all of that intact. */
     malloc_check();
     if (failed > 0) {

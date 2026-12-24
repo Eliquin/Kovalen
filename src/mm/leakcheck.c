@@ -1,6 +1,7 @@
 /*
  * leakcheck.c - exact memory snapshots for leak tests. See leakcheck.h.
  */
+#include <stdint.h>
 #include "mm/leakcheck.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
@@ -83,6 +84,12 @@ void mem_snapshot_now(struct mem_snapshot *out)
     out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages +
                             heap.slab_pages + cached;
     out->heap_allocations = heap.live_allocations - cached;
+}
+
+void mem_drop_caches(void)
+{
+    page_cache_reclaim(SIZE_MAX);
+    block_cache_drop_clean();
 }
 
 bool mem_settle(uint64_t threads, uint64_t timeout_ms, struct mem_snapshot *out)
