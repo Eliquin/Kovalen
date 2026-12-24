@@ -103,6 +103,8 @@
 #include "drivers/audio/audio.h"
 #include "drivers/audio/audio_device.h"
 #include "drivers/audio/mixer.h"
+#include "drivers/audio/audio_internal.h"
+#include "drivers/audio/capture.h"
 #include "drivers/timer.h"
 #include "proc/object.h"
 #include "proc/process.h"
@@ -249,6 +251,26 @@ static int started(void)
     if (state() == STARTING)
         audio_wait_ready(READY_WAIT_MS);
     return state() == STARTING ? -EAGAIN : 0;
+}
+
+void audio_lock(void)
+{
+    mutex_lock(&audio.lock);
+}
+
+void audio_unlock(void)
+{
+    mutex_unlock(&audio.lock);
+}
+
+struct audio_device *audio_hardware_locked(void)
+{
+    return audio.hardware;
+}
+
+int audio_started(void)
+{
+    return started();
 }
 
 void audio_refill_now(void)
@@ -1408,6 +1430,7 @@ static int audio_thread(void *argument)
         uint64_t now = timer_uptime_ms();
         mix_pass(now);
         sweep();
+        bool capturing = capture_pass_locked(now);     /* the microphone (capture.c) */
         if (now >= next_forget) {
             forget_ended_programs();
             next_forget = now + FORGET_CHECK_MS;
@@ -1424,7 +1447,8 @@ static int audio_thread(void *argument)
         if (running)
             power_activity(HWINFO_ACT_AUDIO_PERIODS, 1);    /* the power kit */
 
-        uint64_t deadline = start_ns + (running ? AUDIO_PERIOD_MS : IDLE_WAKE_MS) * 1000000ull;
+        uint64_t deadline = start_ns + (running || capturing ? AUDIO_PERIOD_MS : IDLE_WAKE_MS) *
+                                       1000000ull;
         uint64_t flags = spin_lock_irqsave(&wake_lock);
         passes++;
         if (!wait_queue_empty(&progress_queue))

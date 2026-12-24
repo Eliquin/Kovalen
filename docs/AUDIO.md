@@ -1,0 +1,133 @@
+# Sound: playing and the microphone
+
+How Kovalen plays and records sound, who may record, and how a person
+sees and stops it. The code: `src/drivers/audio/` (Intel HD Audio and the
+mixer), `src/proc/syscall_audio.c` (SYS_AUDIO), `src/abi/audio.h` (the
+contract, with every argument and error), `user/commands/audio.c`, the
+desktop's indicator (`user/programs/desktop/micpill.c`), the question
+window (`user/programs/portalk/micask.c`), Settings > Privacy & Security >
+Microphone (`user/programs/settings/page_microphone.c`).
+
+## 1. The microphone path
+
+Intel HD Audio (HDA) codecs describe themselves as a graph of widgets.
+At start the driver walks it for **inputs**: pin widgets that can take
+input (pin capabilities, input bit), with a connection from an ADC (audio
+input converter) through selectors and mixers. Each input is classed by
+its pin configuration default: the **mic jack** (a headset or mic socket
+with presence detection), the **built-in microphone** (an internal
+analogue mic pin) and **line in**. The first present one in that order
+records (`hda_find_inputs`, `hda_codec.c`). Digital pins (S/PDIF in) and
+pins no ADC reaches are skipped.
+
+Setting an input up (`hda_codec_setup_input`): the pin's input enabled
+with the right bias (VREF 80% for a mic that wants it, 100% or 50% when
+those are what it offers, none for line in), the input amplifiers and
+the selector path unmuted at 0 dB (a boost of up to +20 dB for a mic
+pin, where the pin has one), the ADC's converter set to 48 kHz 16-bit
+stereo on its own stream tag. The controller's first input stream
+(input streams come first in the stream descriptors) runs a buffer
+descriptor list of 8 entries over a 64 KiB ring; the position is the
+link position (LPIB) less the FIFO, as for playing.
+
+**Robustness.** The capture pass runs on the mixer thread under the
+audio lock (5 ms while recording). A stream that stops moving for
+50 ms, or shows FIFO or descriptor errors, is shut off and restarted
+once; a second failure within 10 s marks the microphone broken
+(readers drain what was captured, then get `-EIO`). Jack presence is
+looked at every 500 ms: plugging a headset moves recording to it, pulling
+it moves back. Nothing waits on the hardware without a time-out.
+
+**Built-in microphones that HDA can't reach.** On many laptops since
+2019 - the Legion 5 15IMH6 among them, likely - the built-in microphones
+are a **digital array** wired to the processor's audio DSP (Intel SST /
+Sound Open Firmware), not to the HDA codec. ACPI's **NHLT** table lists
+such arrays. `audio report` reads it and says so in its **Verdict** line:
+that the built-in microphone is a digital array on the audio DSP, which
+Kovalen does not drive (K660), and that a microphone in the headset jack
+works. Kovalen has no DSP driver; the headset
+jack (and a codec's own analogue mic, where there is one) is the target.
+
+## 2. `audio report`
+
+`sudo audio report` (root only: it reads every codec register it
+prints) shows, for each codec: its vendor and device, every pin with
+its configuration default (where, what, connection), its capabilities
+(input, output, presence detection, VREF levels, amplifiers) and
+whether something is plugged in; every ADC and the path from each input
+pin to it; which input was chosen. Then the platform: the controller's
+PCI id, whether a DSP is present (Intel SST/SOF class), NHLT's endpoints
+(digital mic arrays and their microphone counts), and the **Verdict**:
+which microphone records, or why none can. `audio report --json` gives
+the same for a program. `audio` alone shows the state: whether there is
+a microphone, its name, mute, the streams open and the apps allowed.
+
+## 3. Who may record
+
+Recording is gated per program and per account, by the person, in the
+kernel (`src/drivers/audio/mic_access.c`):
+
+- A program counts as a **subject**: `app:NAME` for an installed app,
+  `bin:NAME` for a program of the boot image, else `path:PATH`.
+- **Root's** programs may record (root can read every recording on the
+  disk anyway); the indicator shows them all the same. A **service
+  account** (uid 1-999) never records: there is no person to ask.
+- **Agents never record.** SYS_AUDIO is not in an agent's lot at all
+  (docs/AGENTS.md); nothing grants it. (K661: a grant for a later agent
+  feature would be the person's choice per agent, if ever wanted.)
+- Anyone else: the first `AUDIO_CAPTURE_OPEN` is refused with `-EACCES`;
+  the program then calls `AUDIO_MIC_ASK`. The desktop shows the system's
+  question window (`portalk mic ID`, with the system mark; Allow is armed
+  a second after it is really in front of the person, K486). **Allow** and
+  **Don't allow** are remembered for that subject and account in the
+  security store's `microphone` file, which no program - root's included
+  - can write. Closing the window is "not now": nothing is remembered and
+  the program waits 30 s before it may ask again, doubling to 32 minutes.
+  A question nobody answers ends after 120 s; at most 8 wait at once.
+- `AUDIO_MIC_ANSWER` is taken only from `/bin/portalk` of the boot image,
+  started by the session's desktop, running as the person the question
+  is for, not an agent: no program allows itself.
+- Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
+  an app shows as they are.
+
+**Seeing and stopping.** While anything records, the desktop shows a
+pill at the top of the screen: a red dot, "NAME is using the
+microphone" (or how many apps), and **Stop**, which ends every listed
+stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`).
+**Settings > Privacy & Security > Microphone** has the global mute (the
+microphone records silence: programs keep running, nothing is heard) and
+the list of apps that asked, with **Turn off** (remembered as denied; an
+open stream ends at once) and **Forget** (asked again next time). The
+page is the person's alone (KUI_PERSON_ONLY). `audio mute on|off`,
+`audio apps`, `audio deny|forget SUBJECT` and `audio stop PID` do the
+same from the shell, with the same permission checks.
+
+## 4. Capture streams (the contract)
+
+`AUDIO_CAPTURE_OPEN` gives a handle (a kernel object, read-only right)
+for 48 kHz 16-bit, mono (the left and right averaged) or stereo, with a
+buffer of 100 ms to 2 s (1 s by default). `AUDIO_CAPTURE_READ` takes whole
+frames, waiting with `AUDIO_READ_WAIT`; what the program doesn't read in
+time is counted as lost, never blocks the hardware. `AUDIO_CAPTURE_STATUS`
+gives the counts and the **peak** of the last ~50 ms (a level meter
+without reading the samples twice). Limits: 8 streams in all, 2 per
+program (`-ENFILE`, `-EMFILE`). A program that dies or closes its handle
+ends its stream; the input stops when the last one goes. The app
+interface (src/abi/interface/v1.lock) is appended to, not changed:
+`AUDIO_OP_COUNT` stays 15 for old programs, `AUDIO_OP_END` is 28.
+
+New kernel surface (for review): SYS_AUDIO ops 15-27 (argument checks in
+`syscall_audio.c`), the capture object and its rings (`capture.c`), the
+permission store's parser (`mic_access.c`, fuzzed by
+`mic_store_refuses_every_damaged_file`), NHLT parsing (`hda_report.c`,
+bounded by the table's own length) and the input half of the HDA driver.
+
+## 5. Testing with sound in QEMU
+
+`tests/run-tests.sh` feeds QEMU's HDA microphone a 1 kHz tone when it
+can: QEMU's ALSA back end reads an ALSA "file" PCM whose input is a FIFO
+written by `tests/mic-tone.py` (no sound hardware or server on the host).
+The KTEST `microphone_records_the_tone_fed_to_qemu` records half a second
+and counts the zero crossings (900-1100 a second) and the peak. Without
+ALSA on the host the test says so and passes; the rest of the capture
+tests use the driver's test hooks.

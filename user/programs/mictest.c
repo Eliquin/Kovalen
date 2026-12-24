@@ -1,0 +1,310 @@
+/*
+ * mictest - checks the microphone's system calls from a program
+ * (abi/audio.h THE MICROPHONE; drivers/audio/capture_test.c runs it).
+ * Exit code: the number of failed checks (details printed), except where
+ * a mode says otherwise.
+ *
+ *   mictest args          every bad argument of every microphone op is
+ *                         refused, with or without a microphone; the
+ *                         answer op is refused to anyone but the question
+ *                         window, the report to anyone but root
+ *   mictest refused       as an account that was never asked: the info
+ *                         says "not asked" and why, opening is -EACCES,
+ *                         asking puts a question up (its own account's
+ *                         list shows it)
+ *   mictest record MS CH  records MS milliseconds of CH (1 or 2) channels
+ *                         and checks the counts add up; prints the peak
+ *   mictest hold          records until the stream is ended: exits 7 on
+ *                         -ECANCELED (the person stopped it), 8 on -EIO;
+ *                         or is killed meanwhile (the test's point)
+ *   mictest tone          records a second and checks it is the 1 kHz tone
+ *                         tests/run-tests.sh feeds QEMU's line in
+ */
+#include "kovalen.h"
+
+static int failures;
+
+#define EXPECT(call, expected)                                                 \
+    do {                                                                       \
+        int64_t got_ = (int64_t)(call);                                        \
+        if (got_ != (int64_t)(expected)) {                                     \
+            printf("mictest: FAILED line %d: %s = %ld, expected %ld\n",        \
+                   __LINE__, #call, (long)got_, (long)(expected));             \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define CHECK(condition)                                                       \
+    do {                                                                       \
+        if (!(condition)) {                                                    \
+            printf("mictest: FAILED line %d: %s\n", __LINE__, #condition);     \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define KERNEL_ADDRESS  0xffffffff80000000ull
+#define END_OF_USER     0x0000800000000000ull
+
+static int16_t samples[48000 * 2];      /* a second of stereo */
+
+static int open_capture(uint32_t channels, uint32_t buffer_ms)
+{
+    struct audio_capture_config c;
+    memset(&c, 0, sizeof c);
+    c.channels = channels;
+    c.buffer_ms = buffer_ms;
+    return audio_capture_open(&c);
+}
+
+static void test_arguments(void)
+{
+    struct account_entry me;
+    bool root = identity(&me) == 0 && me.uid == 0;
+    struct audio_capture_config c;
+    memset(&c, 0, sizeof c);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_END, 0, 0), -EINVAL);
+    /* Configurations: checked before anything else, device or not. */
+    c.channels = 3;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.channels = 0;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.channels = 1;
+    c.buffer_ms = AUDIO_CAPTURE_BUFFER_MS_MIN - 1;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.buffer_ms = AUDIO_CAPTURE_BUFFER_MS_MAX + 1;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.buffer_ms = 0;
+    c.flags = 1;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.flags = 0;
+    c.reserved[4] = 1;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    EXPECT(audio_capture_open((void *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(audio_capture_open(NULL), -EFAULT);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_CAPTURE_OPEN, &c, 1), -EINVAL);
+    /* Reads and status on what is no capture stream. */
+    EXPECT(audio_capture_read(9999, samples, 4, 0), -EBADF);
+    EXPECT(audio_capture_read(0, samples, 4, 2), -EINVAL);          /* unknown flag */
+    EXPECT(audio_capture_read(0, (void *)KERNEL_ADDRESS, 4, 0), -EFAULT);
+    EXPECT(audio_capture_read(0, (void *)(END_OF_USER - 2), 4, 0), -EFAULT);
+    struct audio_capture_status st;
+    EXPECT(audio_capture_status(9999, &st), -EBADF);
+    EXPECT(audio_capture_status(0, (void *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_CAPTURE_STATUS, 0, &st, 1), -EINVAL);
+    int pipe_handles[2];
+    if (pipe_create(pipe_handles, 0) == 0) {
+        EXPECT(audio_capture_read(pipe_handles[0], samples, 4, 0), -EBADF);    /* wrong kind */
+        handle_close(pipe_handles[0]);
+        handle_close(pipe_handles[1]);
+    }
+    /* Lists: a bad buffer, a count that is cut to the limit. */
+    struct audio_capture_entry list[2];
+    EXPECT(audio_capture_list((void *)KERNEL_ADDRESS, 1), -EFAULT);
+    CHECK(audio_capture_list(list, 0) >= 0);
+    CHECK(audio_capture_list(NULL, 0) >= 0);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_CAPTURE_LIST, list, 2, 1), -EINVAL);
+    EXPECT(audio_mic_questions((void *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(audio_mic_apps((void *)KERNEL_ADDRESS, 1), -EFAULT);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_APPS, list, 2, 1), -EINVAL);
+    /* Stop, mute, info, ask. */
+    EXPECT(audio_capture_stop(-1), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_CAPTURE_STOP, 1, 1, 0), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_MIC_MUTE, 2, 0), -EINVAL);
+    EXPECT(audio_mic_info((void *)KERNEL_ADDRESS), -EFAULT);
+    EXPECT(audio_mic_info(NULL), -EFAULT);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_MIC_ASK, 1, 0), -EINVAL);
+    /* The answer: arguments first, then only the question window. */
+    EXPECT(audio_mic_answer(0, AUDIO_MIC_ALLOW), -EINVAL);
+    EXPECT(audio_mic_answer(1, 3), -EINVAL);
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_MIC_ANSWER, 1ull << 32, 1), -EINVAL);
+    EXPECT(audio_mic_answer(1, AUDIO_MIC_ALLOW), -EPERM);  /* not /bin/portalk of the desktop */
+    EXPECT(audio_mic_answer(1, AUDIO_MIC_NOT_NOW), -EPERM);
+    /* Set: a subject that can't be one, a pointer that isn't, another
+     * account (root only), an "allow" that doesn't exist. */
+    EXPECT(audio_mic_set("nonsense", true, me.uid), -EINVAL);
+    EXPECT(audio_mic_set("app:", true, me.uid), -EINVAL);
+    EXPECT(audio_mic_set("app:a\tb", true, me.uid), -EINVAL);
+    EXPECT(audio_mic_set((const char *)KERNEL_ADDRESS, true, me.uid), -EFAULT);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SET, "app:x", 2, me.uid), -EINVAL);
+    EXPECT(syscall4(SYS_AUDIO, AUDIO_MIC_SET, "app:x", 0, 1ull << 32), -EPERM);
+    if (!root)
+        EXPECT(audio_mic_set("app:mictest-other", true, me.uid + 1), -EPERM);
+    EXPECT(audio_mic_set("app:mictest-never-asked", false, me.uid), -ENOENT);
+    /* The report. */
+    static char report[256];
+    if (root) {
+        EXPECT(audio_report(report, 0), -EINVAL);
+        EXPECT(audio_report(report, AUDIO_REPORT_MAX + 1), -EINVAL);
+        EXPECT(audio_report((void *)KERNEL_ADDRESS, 64), -EFAULT);
+        long n = audio_report(report, sizeof report);
+        CHECK(n == -ERANGE || (n > 0 && (size_t)n < sizeof report));
+        CHECK(strlen(report) < sizeof report);
+    } else {
+        EXPECT(audio_report(report, sizeof report), -EPERM);
+    }
+    /* Mute and stop follow the volume rule (syscall_audio.c): root or the
+     * person logged in - and in the kernel's tests nobody is logged in,
+     * so any program may (audio_volume_belongs_to_the_person_logged_in
+     * tests the refusal of the rule itself). */
+    EXPECT(audio_mic_mute(true), 0);
+    EXPECT(audio_mic_mute(false), 0);
+    EXPECT(audio_capture_stop(1), -ESRCH);          /* pid 1 records nothing */
+}
+
+static int refused(void)
+{
+    struct audio_mic_info info;
+    EXPECT(audio_mic_info(&info), 0);
+    if (!(info.flags & AUDIO_MIC_PRESENT)) {
+        EXPECT(open_capture(1, 0), -EACCES);    /* the permission before the device */
+        EXPECT(audio_mic_ask(), -ENODEV);
+        return failures;
+    }
+    EXPECT(info.access, AUDIO_MIC_ACCESS_NOT_ASKED);
+    CHECK(strcmp(info.subject, "bin:mictest") == 0);
+    CHECK(strstr(info.rule, "not asked") != NULL);
+    EXPECT(open_capture(1, 0), -EACCES);
+    EXPECT(audio_mic_ask(), 0);
+    EXPECT(audio_mic_ask(), 0);                 /* the same question, still up */
+    EXPECT(audio_mic_info(&info), 0);
+    EXPECT(info.access, AUDIO_MIC_ACCESS_ASKING);
+    EXPECT(open_capture(1, 0), -EACCES);
+    struct account_entry me;
+    EXPECT(identity(&me), 0);
+    uint32_t me_uid = me.uid;
+    struct audio_mic_question q[AUDIO_MIC_QUESTIONS_MAX];
+    long n = audio_mic_questions(q, AUDIO_MIC_QUESTIONS_MAX);
+    CHECK(n >= 1);
+    bool mine = false;
+    for (long i = 0; i < n && i < (long)AUDIO_MIC_QUESTIONS_MAX; i++) {
+        CHECK(q[i].uid == me_uid);  /* only its own account's */
+        mine |= strcmp(q[i].subject, "bin:mictest") == 0 && q[i].pid == getpid();
+    }
+    CHECK(mine);
+    return failures;
+}
+
+static int record(unsigned ms, unsigned channels)
+{
+    int s = open_capture(channels, 0);
+    if (s < 0) {
+        printf("mictest: can't record: %d\n", s);
+        return 100;
+    }
+    size_t frame = channels * 2, want = (size_t)ms * 48 * frame, got = 0;
+    if (want > sizeof samples)
+        want = sizeof samples;
+    EXPECT(audio_capture_read(s, samples, 3, 0), -EINVAL);  /* not whole frames */
+    while (got < want) {
+        long n = audio_capture_read(s, (uint8_t *)samples + got, want - got, AUDIO_READ_WAIT);
+        if (n <= 0) {
+            printf("mictest: read: %ld\n", n);
+            failures++;
+            break;
+        }
+        CHECK(n % (long)frame == 0);
+        got += (size_t)n;
+    }
+    struct audio_capture_status st;
+    EXPECT(audio_capture_status(s, &st), 0);
+    EXPECT(st.channels, channels);
+    EXPECT(st.rate, AUDIO_SAMPLE_RATE);
+    CHECK(st.read_frames == got / frame);
+    CHECK(st.captured_frames >= st.read_frames);
+    CHECK(st.flags & AUDIO_CAPTURE_FLAG_RUNNING);
+    CHECK(st.source[0] != '\0');
+    int peak = 0;
+    for (size_t i = 0; i < got / 2; i++) {
+        int v = samples[i] < 0 ? -samples[i] : samples[i];
+        if (v > peak)
+            peak = v;
+    }
+    printf("mictest: recorded %lu frames, lost %lu, peak %d, from %s\n",
+           (unsigned long)(got / frame), (unsigned long)st.lost_frames, peak, st.source);
+    handle_close(s);
+    return failures;
+}
+
+static int hold(void)
+{
+    int s = open_capture(2, 0);
+    if (s < 0) {
+        printf("mictest: can't record: %d\n", s);
+        return 100;
+    }
+    printf("mictest: recording\n");
+    for (;;) {
+        long n = audio_capture_read(s, samples, sizeof samples, AUDIO_READ_WAIT);
+        if (n == -ECANCELED)
+            return 7;
+        if (n == -EIO)
+            return 8;
+        if (n < 0) {
+            printf("mictest: read: %ld\n", n);
+            return 9;
+        }
+    }
+}
+
+/* tests/run-tests.sh feeds a 1 kHz sine, amplitude 8000, to the line in. */
+static int tone(void)
+{
+    int s = open_capture(1, 0);
+    if (s < 0) {
+        printf("mictest: can't record: %d\n", s);
+        return 100;
+    }
+    size_t want = 48000 * 2, got = 0;            /* a second, mono */
+    while (got < want) {
+        long n = audio_capture_read(s, (uint8_t *)samples + got, want - got, AUDIO_READ_WAIT);
+        if (n <= 0) {
+            printf("mictest: read: %ld\n", n);
+            return 100;
+        }
+        got += (size_t)n;
+    }
+    handle_close(s);
+    /* The second half (the start may still be the input settling). */
+    const int16_t *x = samples + 24000;
+    unsigned crossings = 0;
+    int peak = 0;
+    for (size_t i = 1; i < 24000; i++) {
+        if ((x[i - 1] < 0) != (x[i] < 0))
+            crossings++;
+        int v = x[i] < 0 ? -x[i] : x[i];
+        if (v > peak)
+            peak = v;
+    }
+    printf("mictest: tone: %u zero crossings in 0.5 s (1 kHz: 1000), peak %d\n", crossings,
+           peak);
+    CHECK(crossings >= 900 && crossings <= 1100);
+    CHECK(peak >= 2000);
+    return failures;
+}
+
+static unsigned number(const char *s)
+{
+    unsigned n = 0;
+    while (*s >= '0' && *s <= '9' && n < 100000)
+        n = n * 10 + (unsigned)(*s++ - '0');
+    return n;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "args") == 0) {
+        test_arguments();
+        printf("mictest args: %s\n", failures == 0 ? "passed" : "FAILED");
+        return failures;
+    }
+    if (argc == 2 && strcmp(argv[1], "refused") == 0)
+        return refused();
+    if (argc == 4 && strcmp(argv[1], "record") == 0)
+        return record(number(argv[2]), number(argv[3]));
+    if (argc == 2 && strcmp(argv[1], "hold") == 0)
+        return hold();
+    if (argc == 2 && strcmp(argv[1], "tone") == 0)
+        return tone();
+    printf("usage: mictest args | refused | record MS CHANNELS | hold | tone\n");
+    return 2;
+}

@@ -737,7 +737,8 @@ extern const struct page page_appearance, page_wallpaper, page_panel, page_displ
                          page_keyboard, page_mouse, page_users, page_lock, page_security,
                          page_firewall, page_power, page_datetime, page_storage, page_apps,
                          page_startup, page_about, page_software, page_hardware,
-                         page_accessibility, page_region, page_agents;
+                         page_accessibility, page_region, page_agents,
+                         page_microphone;
 
 /* categories.c: the sidebar's tree, in order. */
 struct category {

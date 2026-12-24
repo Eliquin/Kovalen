@@ -899,6 +899,12 @@ bool power_question_open(void);
 /* Notifications (notify.c): toasts, and the bell's list. */
 void notify(const char *title, const char *body, const char *icon);
 void notify_draw(struct gfx_surface *s);
+/* The microphone indicator (micpill.c): a pill over every window while
+ * any program records, with a Stop button. */
+uint64_t micpill_tick(void);
+void micpill_draw(struct gfx_surface *s);
+bool micpill_pointer(const struct input_event *e);
+size_t micpill_programs(void);
 bool notify_pointer(const struct input_event *e);
 uint64_t notify_tick(void);
 int notify_unseen(void);
@@ -967,6 +973,9 @@ void portal_reap(void);
 /* Agents' questions to the person (TK5b): show new ones, close ended
  * ones; every REAP_MS. */
 void portal_agents(void);
+/* Programs asking to record (docs/AUDIO.md): show new questions in
+ * `portalk mic ID`, close ended ones; every REAP_MS. */
+void portal_mic(void);
 /* Ctrl+Alt+Pause (K434): a notice when the kernel has paused every
  * agent (AGENT_STOP_KEY's count moved); every REAP_MS. */
 void portal_stop_key(void);

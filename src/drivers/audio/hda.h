@@ -43,6 +43,7 @@
 #define HDA_MAX_CONNECTIONS  16     /* inputs we remember per widget          */
 #define HDA_PATH_MAX         5      /* widgets from pin to DAC, both included */
 #define HDA_MAX_PATHS        4      /* outputs we drive at once               */
+#define HDA_MAX_INPUTS       6      /* input paths we remember (microphones)  */
 
 /* Widget types (bits 23:20 of the widget capabilities). */
 #define HDA_WIDGET_OUTPUT    0x0    /* DAC                                    */
@@ -88,6 +89,24 @@
 #define HDA_DEVICE_SPDIF_OUT 0x4
 #define HDA_DEVICE_DIGITAL_OUT 0x5
 #define HDA_CONFIG_NO_DETECT (1u << 8)  /* misc: "jack detect override"       */
+/* The input side (the microphone, Stage 1 of docs/AUDIO.md). */
+#define HDA_CONFIG_LOCATION(c)  (((c) >> 24) & 0x3F)  /* 0x10 bit: inside     */
+#define HDA_CONFIG_CONN_TYPE(c) (((c) >> 16) & 0xF)   /* 1: 1/8" jack, 6: digital */
+#define HDA_DEVICE_LINE_IN   0x8
+#define HDA_DEVICE_AUX       0x9
+#define HDA_DEVICE_MIC_IN    0xA
+#define HDA_DEVICE_SPDIF_IN  0xC
+#define HDA_DEVICE_DIGITAL_IN 0xD
+#define HDA_CONN_TYPE_DIGITAL 0x6           /* "other digital": a digital mic  */
+/* Pin capabilities bits 15:8: the microphone bias voltages ("VREF") the
+ * pin can give; pin control bits 2:0 choose one. An electret microphone
+ * (a headset's, a laptop's analog one) needs it to work at all. */
+#define HDA_PINCAP_VREF(c)   (((c) >> 8) & 0xFF)
+#define HDA_VREF_HIZ         (1u << 0)
+#define HDA_VREF_50          (1u << 1)
+#define HDA_VREF_GROUND      (1u << 2)
+#define HDA_VREF_80          (1u << 4)
+#define HDA_VREF_100         (1u << 5)
 
 /* Amplifier capabilities (parameters 0x0D in, 0x12 out). */
 #define HDA_AMP_OFFSET(c)    ((c) & 0x7F)           /* the step that is 0 dB  */
@@ -127,6 +146,29 @@ struct hda_path {
     struct hda_amp volume;          /* the amp the volume goes to (nid 0: none) */
 };
 
+/* Where we can record from (hda_find_inputs). */
+enum hda_input_kind {
+    HDA_INPUT_MIC_JACK = 1,         /* a microphone (or headset) jack         */
+    HDA_INPUT_INTERNAL_MIC,         /* a built-in microphone wired to the codec */
+    HDA_INPUT_LINE_IN,              /* a line-in (or aux) socket              */
+};
+
+/* A route from an ADC to an input pin - the other way round from a
+ * hda_path: nodes[0] is the ADC (the audio input converter), nodes[length
+ * - 1] the pin; select[i] is the position in nodes[i]'s connection list of
+ * nodes[i + 1] (what SET_CONN_SELECT and an input amp's index name). */
+struct hda_input {
+    uint8_t  nodes[HDA_PATH_MAX];
+    uint8_t  select[HDA_PATH_MAX];
+    uint8_t  length;
+    uint8_t  kind;                  /* enum hda_input_kind                    */
+    bool     can_sense;             /* we can see a plug in the jack          */
+    bool     codec_dmic;            /* a digital microphone on the codec      */
+    bool     stereo;                /* the ADC delivers two channels          */
+    struct hda_amp gain;            /* where the mic mute goes (nid 0: none)  */
+    struct hda_amp boost;           /* the pin's input amp: mic boost (0: none) */
+};
+
 struct hda_codec {
     uint8_t  address;               /* 0..14 on the link                      */
     bool     dead;                  /* stopped answering: no more commands   */
@@ -137,6 +179,8 @@ struct hda_codec {
     struct hda_widget widgets[HDA_MAX_NODES];       /* by NID                 */
     struct hda_path paths[HDA_MAX_PATHS];           /* best first             */
     size_t   path_count;
+    struct hda_input inputs[HDA_MAX_INPUTS];        /* best first             */
+    size_t   input_count;
     bool     jacks_checked;         /* hda_codec_check_jacks ran once         */
     bool     headphones;            /* ...and saw headphones plugged in       */
     char     name[48];
@@ -154,6 +198,20 @@ size_t hda_find_paths(struct hda_codec *codec);
  * (or the top), and each percent below takes off the same number of dB,
  * down to about -48 dB at 1 %. Volume 0 is the lowest step (and muted). */
 unsigned hda_volume_to_gain(uint32_t amp_caps, unsigned volume);
+
+/* Find where to record from, best first: a microphone jack, then a
+ * built-in microphone wired to the codec, then line in (analog ADCs
+ * only). Fills codec->inputs; returns how many. Which one records is
+ * chosen when a recording starts (a plugged-in jack first). */
+size_t hda_find_inputs(struct hda_codec *codec);
+/* "Microphone jack", "Built-in microphone", "Line in". */
+const char *hda_input_name(unsigned kind);
+/* The gain step nearest to `db` decibels on an amp with these caps (a
+ * mic boost: +20 dB), never above the top. 0 for a fixed amp. */
+unsigned hda_gain_for_db(uint32_t amp_caps, unsigned db);
+/* The bias voltage to give a microphone pin with these pin caps, as the
+ * pin control's bits 2:0: 80 %, else 100 %, else 50 %, else none (0). */
+unsigned hda_mic_vref(uint32_t pin_caps);
 
 /* "Realtek ALC257", "QEMU HDA codec", "NVIDIA HDMI", ... */
 void hda_codec_name(uint32_t vendor_id, char *out, size_t size);
@@ -237,6 +295,42 @@ void hda_codec_set_volume(struct hda_controller *c, struct hda_codec *codec,
 /* Look at the headphone jacks; switch the speakers off while headphones
  * are plugged in. Returns true if headphones are plugged in. */
 bool hda_codec_check_jacks(struct hda_controller *c, struct hda_codec *codec);
+/* The input side (docs/AUDIO.md "The microphone"). setup_input routes
+ * `in` (pin on with its bias, selectors, amps at 0 dB, the boost) and
+ * points its ADC at stream `tag` in 48 kHz 16-bit (stereo if the ADC is).
+ * stop_input points the ADC at no stream and turns the pin's input off.
+ * input_present: is something plugged into its jack (false for a pin
+ * that can't tell). input_mute: the mic mute, on the ADC's amp. */
+void hda_codec_setup_input(struct hda_controller *c, struct hda_codec *codec,
+                           const struct hda_input *in, unsigned tag);
+void hda_codec_stop_input(struct hda_controller *c, struct hda_codec *codec,
+                          const struct hda_input *in);
+bool hda_codec_input_present(struct hda_controller *c, struct hda_codec *codec,
+                             const struct hda_input *in);
+void hda_codec_input_mute(struct hda_controller *c, struct hda_codec *codec,
+                          const struct hda_input *in, bool muted);
+
+/* ---- hda_report.c: the microphone report (`audio report`; pure) ------- */
+
+/* What the codec offers for recording, in words: every pin that can take
+ * input (its configuration default decoded), every ADC and what feeds it,
+ * and the input paths found. Appends to out (always ended). */
+void hda_report_codec(const struct hda_codec *codec, char *out, size_t size);
+
+/* What the firmware's NHLT table (Intel's "Non-HD Audio Link Table")
+ * says about microphones that bypass the HD Audio codec: digital
+ * microphones on the audio DSP's PDM link (Intel SST/SOF), and I2S (SSP)
+ * devices. Hostile input: every length is checked. */
+struct hda_nhlt_summary {
+    bool     valid;                 /* the table could be read whole          */
+    unsigned endpoints;             /* as many as could be read               */
+    unsigned dmic_capture;          /* PDM (digital microphone) endpoints     */
+    unsigned ssp;                   /* I2S/SSP endpoints                      */
+    unsigned hda;                   /* HD Audio link endpoints                */
+    unsigned dmic_mics;             /* microphones in the DMIC arrays (0: not said) */
+};
+void hda_nhlt_parse(const uint8_t *table, uint32_t length, struct hda_nhlt_summary *out);
+
 /* Read back an amp's left gain and mute (tests). False: no answer. */
 bool hda_codec_read_amp(struct hda_controller *c, struct hda_codec *codec,
                         const struct hda_amp *amp, unsigned *gain, bool *muted);

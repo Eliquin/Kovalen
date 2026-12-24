@@ -56,6 +56,22 @@
  * reset is left alone. Nothing here can stop the boot (and it runs in its
  * own thread anyway: see audio.c).
  *
+ * RECORDING (docs/AUDIO.md "The microphone"): an INPUT stream - the
+ * first input descriptor, or a bidirectional one the output doesn't use -
+ * that the controller writes into a ring of its own (CAPTURE_RING_BYTES)
+ * from the codec's ADC, whose tag is CAPTURE_TAG. Its LPIB counts bytes
+ * taken from the link; up to a FIFO's worth of them may not be in memory
+ * yet, so the position handed to the audio layer is LPIB less the FIFO
+ * (Linux's "position fix" for capture does the same). The same health
+ * check watches it (a FIFO error is an overrun here). Which pin it records
+ * from is chosen at each start (hda_input_choose): a microphone jack with
+ * a plug in it, else a built-in microphone, else a line in.
+ *
+ * THE REPORT (`audio report`, hda_report.c): what every controller and
+ * codec offered for recording is written down at probe time
+ * (boot_report), when every controller is still known; the live part
+ * (the source now, the jacks) is added when asked.
+ *
  * REAL LAPTOPS: Intel chipsets (here: the Comet Lake "cAVS" controller of
  * a Lenovo Legion 5) put a Realtek ALC codec at address 0 and the
  * processor graphics' HDMI codec at address 2; an NVIDIA graphics card
@@ -70,6 +86,7 @@
 #include "drivers/audio/audio_device.h"
 #include "drivers/pci.h"
 #include "drivers/pci_msi.h"
+#include "drivers/acpi.h"
 #include "sync/semaphore.h"
 #include "drivers/timer.h"
 #include "mm/dma.h"
@@ -142,7 +159,10 @@
 #define SD_STS_CLEAR    0x1C        /* buffer complete, FIFO error, descriptor error */
 
 #define FORMAT_48K_16BIT_STEREO 0x0011
+#define FORMAT_48K_16BIT_MONO   0x0010
 #define STREAM_TAG      1
+#define CAPTURE_TAG     2           /* input and output tags may match; we
+                                     * keep them apart for a clear log     */
 
 #define VERB_TIMEOUT_MS 20          /* a codec answers in microseconds       */
 #define RESET_TIMEOUT_MS 100
@@ -152,6 +172,16 @@
 #define RING_PAGES      32
 #define RING_BYTES      (RING_PAGES * PAGE_SIZE)
 #define BDL_ENTRIES     8
+
+/* The ring the input stream records into: 16 pages = 64 KiB = 0.34 s of
+ * 48 kHz 16-bit stereo, emptied every 5 ms by the audio thread. */
+#define CAPTURE_RING_PAGES  16
+#define CAPTURE_RING_BYTES  (CAPTURE_RING_PAGES * PAGE_SIZE)
+
+/* What the probe saw, for the report (THE REPORT above). Written only by
+ * the audio thread while it probes, read after (audio.c waits for it). */
+#define BOOT_REPORT_SIZE 12288
+static char boot_report[BOOT_REPORT_SIZE];
 
 struct bdl_entry {
     uint64_t address;
@@ -198,6 +228,22 @@ struct hda_controller {
     uint8_t *ring;
     phys_addr_t ring_phys;
     struct hda_stream_watch watch;  /* is the stream healthy (A BROKEN STREAM) */
+
+    /* The input stream (RECORDING), and the codec it records from. */
+    struct hda_codec *in_codec;     /* NULL: nothing to record from          */
+    const struct hda_input *in_path;/* recording from this now (or last)     */
+    unsigned in_index;
+    volatile uint8_t *in_sd;
+    bool     in_bidirectional;
+    struct bdl_entry *in_bdl;
+    phys_addr_t in_bdl_phys;
+    uint8_t *in_ring;
+    phys_addr_t in_ring_phys;
+    size_t   in_margin;             /* the FIFO: bytes not in memory yet     */
+    bool     in_filled;             /* LPIB has passed in_margin since start */
+    bool     in_running;
+    struct hda_stream_watch in_watch;
+    struct audio_input input;
 
     struct audio_device device;
 };
@@ -505,6 +551,8 @@ static void controller_free(struct hda_controller *c)
         rings_stop(c);
         if (c->sd != NULL)
             stream_stop(c->sd);
+        if (c->in_sd != NULL)
+            stream_stop(c->in_sd);
         wr32(c, REG_GCTL, rd32(c, REG_GCTL) & ~GCTL_CRST);     /* link off */
         wait_reg(c, REG_GCTL, 32, GCTL_CRST, 0, RESET_TIMEOUT_MS);
         vmm_unmap_physical((void *)c->regs, c->regs_size);
@@ -520,6 +568,8 @@ static void controller_free(struct hda_controller *c)
     dma_free_coherent((void *)c->corb, PAGE_SIZE);
     dma_free_coherent(c->bdl, PAGE_SIZE);
     dma_free_coherent(c->ring, RING_BYTES);
+    dma_free_coherent(c->in_bdl, PAGE_SIZE);
+    dma_free_coherent(c->in_ring, CAPTURE_RING_BYTES);
     kfree(c);
 }
 
@@ -547,6 +597,18 @@ static void describe_paths(const struct hda_codec *codec, char *out, size_t size
         ksnprintf(out + len, size - len, "%s%s (%s)", i > 0 ? ", " : "",
                   hda_device_name(p->device), hops);
     }
+}
+
+static void report_put(const char *format, ...) KPRINTF_FORMAT(1, 2);
+static void report_put(const char *format, ...)
+{
+    size_t len = strnlen(boot_report, sizeof boot_report);
+    if (len + 1 >= sizeof boot_report)
+        return;
+    va_list args;
+    va_start(args, format);
+    kvsnprintf(boot_report + len, sizeof boot_report - len, format, args);
+    va_end(args);
 }
 
 /* Map the controller, reset it, read every codec. NULL: not usable. */
@@ -580,6 +642,11 @@ static struct hda_controller *controller_probe(const struct pci_device *pci)
     }
     if (c->codec_mask == 0)
         klog_info("HDA %02x:%02x.%u: no codec answered", pci->bus, pci->slot, pci->function);
+    report_put("HD Audio controller %02x:%02x.%u (%04x:%04x, class %02x/%02x): "
+               "%u input, %u output, %u bidirectional streams%s\n",
+               pci->bus, pci->slot, pci->function, pci->vendor_id, pci->device_id,
+               pci->class_code, pci->subclass, c->input_streams, c->output_streams,
+               c->bidi_streams, c->codec_mask == 0 ? "; no codec answered" : "");
 
     for (unsigned address = 0; address < 15; address++) {
         if (!(c->codec_mask & (1u << address)))
@@ -592,9 +659,13 @@ static struct hda_controller *controller_probe(const struct pci_device *pci)
         if (!hda_codec_probe(c, codec)) {
             klog_detail("HDA %02x:%02x.%u codec %u: %s", pci->bus, pci->slot, pci->function,
                         address, codec->dead ? "does not answer" : "no audio function");
+            report_put("  Codec %u: %s\n", address,
+                       codec->dead ? "does not answer" : "no audio function (a modem?)");
             continue;
         }
         hda_find_paths(codec);
+        hda_find_inputs(codec);
+        hda_report_codec(codec, boot_report, sizeof boot_report);
         char paths[128];
         describe_paths(codec, paths, sizeof paths);
         klog_detail("HDA %02x:%02x.%u codec %u: %s, %s", pci->bus, pci->slot, pci->function,
@@ -877,6 +948,296 @@ static bool output_setup(struct hda_controller *c)
     return true;
 }
 
+/* ------------------------------------------------------- the input -- */
+
+/* Reset a stream descriptor (output's stream_reset, for any). */
+static bool sd_reset(volatile uint8_t *sd)
+{
+    stream_stop(sd);
+    sd[SD_CTL] = SD_CTL_RESET;
+    uint64_t deadline = timer_deadline_ms(50);
+    while (!(sd[SD_CTL] & SD_CTL_RESET) && timer_ticks() < deadline)
+        cpu_relax();
+    sd[SD_CTL] = 0;
+    deadline = timer_deadline_ms(50);
+    while ((sd[SD_CTL] & SD_CTL_RESET) && timer_ticks() < deadline)
+        cpu_relax();
+    return !(sd[SD_CTL] & SD_CTL_RESET);
+}
+
+/* Which input records now: a microphone jack with a plug in it; else the
+ * first that is not a jack known to be empty (a built-in microphone, a
+ * line in, a jack that can't tell); else the first. */
+static const struct hda_input *input_choose(struct hda_controller *c)
+{
+    struct hda_codec *codec = c->in_codec;
+    const struct hda_input *first_usable = NULL;
+    for (size_t i = 0; i < codec->input_count; i++) {
+        const struct hda_input *in = &codec->inputs[i];
+        bool plugged = hda_codec_input_present(c, codec, in);
+        if (in->kind == HDA_INPUT_MIC_JACK && plugged)
+            return in;
+        if (first_usable == NULL && (!in->can_sense || plugged))
+            first_usable = in;
+    }
+    return first_usable != NULL ? first_usable : &codec->inputs[0];
+}
+
+static bool in_start(struct audio_device *d)
+{
+    struct hda_controller *c = controller_of(d);
+    if (c->dead || c->in_codec->dead)
+        return false;
+    const struct hda_input *in = input_choose(c);
+    if (c->in_path != NULL && c->in_path != in)
+        hda_codec_stop_input(c, c->in_codec, c->in_path);   /* the last source off */
+    c->in_path = in;
+    hda_codec_setup_input(c, c->in_codec, in, CAPTURE_TAG);
+    c->input.channels = in->stereo ? 2 : 1;
+    strlcpy(c->input.source, hda_input_name(in->kind), sizeof c->input.source);
+
+    volatile uint8_t *sd = c->in_sd;
+    if (!sd_reset(sd))
+        return false;
+    sd[SD_STS] = SD_STS_CLEAR;
+    memset(c->in_ring, 0, CAPTURE_RING_BYTES);
+    *(volatile uint32_t *)(sd + SD_CBL) = CAPTURE_RING_BYTES;
+    *(volatile uint16_t *)(sd + SD_LVI) = BDL_ENTRIES - 1;
+    *(volatile uint16_t *)(sd + SD_FMT) = in->stereo ? FORMAT_48K_16BIT_STEREO
+                                                      : FORMAT_48K_16BIT_MONO;
+    *(volatile uint32_t *)(sd + SD_BDPL) = (uint32_t)c->in_bdl_phys;
+    *(volatile uint32_t *)(sd + SD_BDPU) = (uint32_t)(c->in_bdl_phys >> 32);
+    /* Bidirectional: bit 3 clear is input. */
+    sd[SD_CTL + 2] = (uint8_t)(CAPTURE_TAG << 4);
+    wr32(c, REG_SSYNC, rd32(c, REG_SSYNC) & ~(1u << c->in_index));
+    uint32_t fifo = *(volatile uint16_t *)(sd + SD_FIFOS);
+    if (fifo > 4096)
+        fifo = 4096;
+    size_t frame = c->input.channels * 2;
+    c->in_margin = (fifo + 1 + frame - 1) / frame * frame;
+    c->in_filled = false;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    sd[SD_CTL] = SD_CTL_RUN;
+    hda_stream_watch_start(&c->in_watch, timer_uptime_ns());
+    c->in_running = true;
+    return true;
+}
+
+static void in_stop(struct audio_device *d)
+{
+    struct hda_controller *c = controller_of(d);
+    stream_stop(c->in_sd);
+    c->in_running = false;
+    if (c->in_path != NULL)
+        hda_codec_stop_input(c, c->in_codec, c->in_path);
+}
+
+static int64_t in_position(struct audio_device *d)
+{
+    struct hda_controller *c = controller_of(d);
+    struct audio_input *input = &c->input;
+    uint32_t lpib = *(volatile uint32_t *)(c->in_sd + SD_LPIB);
+    uint8_t status = c->in_sd[SD_STS];
+    if (lpib == 0xFFFFFFFFu && rd32(c, REG_GCTL) == 0xFFFFFFFFu)
+        return AUDIO_POSITION_GONE;
+    switch (hda_stream_check(&c->in_watch, status, lpib, timer_uptime_ns())) {
+    case HDA_STREAM_OK:
+        break;
+    case HDA_STREAM_FIFO_ERROR:
+        c->in_sd[SD_STS] = HDA_SD_STS_FIFOE;
+        input->fault = "the input stream overran its FIFO";
+        return AUDIO_POSITION_ERROR;
+    case HDA_STREAM_DESCRIPTOR_ERROR:
+        c->in_sd[SD_STS] = HDA_SD_STS_DESE;
+        input->fault = "the input stream could not read its buffer list";
+        return AUDIO_POSITION_ERROR;
+    case HDA_STREAM_STALLED:
+        input->fault = "the input stream stopped moving";
+        return AUDIO_POSITION_ERROR;
+    }
+    /* In memory: up to LPIB less what may still be in the FIFO (RECORDING
+     * at the top), in whole frames. */
+    size_t frame = input->channels * 2;
+    /* Just started: LPIB counts from 0, and until it passes the FIFO's
+     * size nothing is in memory yet - "LPIB less the FIFO" taken round
+     * the ring would hand over its stale end as if just recorded (the
+     * whole ring at once: a test caught it). */
+    if (!c->in_filled) {
+        if (lpib % CAPTURE_RING_BYTES < c->in_margin)
+            return 0;
+        c->in_filled = true;
+    }
+    uint64_t at = (uint64_t)(lpib % CAPTURE_RING_BYTES) + CAPTURE_RING_BYTES - c->in_margin;
+    at %= CAPTURE_RING_BYTES;
+    return (int64_t)(at / frame * frame);
+}
+
+static bool in_jack_plugged(struct audio_device *d)
+{
+    struct hda_controller *c = controller_of(d);
+    struct hda_codec *codec = c->in_codec;
+    for (size_t i = 0; i < codec->input_count; i++)
+        if (codec->inputs[i].kind == HDA_INPUT_MIC_JACK &&
+            hda_codec_input_present(c, codec, &codec->inputs[i]))
+            return true;
+    return false;
+}
+
+static void in_set_mute(struct audio_device *d, bool muted)
+{
+    struct hda_controller *c = controller_of(d);
+    if (c->in_path != NULL)
+        hda_codec_input_mute(c, c->in_codec, c->in_path, muted);
+}
+
+/* The input stream's memory and the device's input ops. False: none
+ * (nothing to record from, no stream left for it, no memory) - the
+ * output works the same either way. */
+static bool input_setup(struct hda_controller *c)
+{
+    c->in_codec = NULL;
+    if (c->codec->input_count > 0) {
+        c->in_codec = c->codec;
+    } else {
+        for (unsigned i = 0; i < 15 && c->in_codec == NULL; i++)
+            if (c->codecs[i] != NULL && !c->codecs[i]->dead && c->codecs[i]->input_count > 0)
+                c->in_codec = c->codecs[i];
+    }
+    if (c->in_codec == NULL) {
+        klog_detail("HDA: nothing to record from (no microphone or line in on a codec)");
+        return false;
+    }
+    if (c->input_streams > 0) {
+        c->in_index = 0;
+    } else if (c->bidi_streams > (c->sd_bidirectional ? 1u : 0u)) {
+        c->in_index = c->input_streams + c->output_streams + (c->sd_bidirectional ? 1 : 0);
+        c->in_bidirectional = true;
+    } else {
+        klog_warn("HDA: a microphone is there, but the controller has no input stream");
+        return false;
+    }
+    c->in_sd = c->regs + REG_STREAMS + c->in_index * SD_SIZE;
+    unsigned dma_flags = c->addr64 ? 0 : DMA_32BIT;
+    c->in_bdl = dma_alloc_coherent(c->pci, PAGE_SIZE, dma_flags, &c->in_bdl_phys);
+    c->in_ring = dma_alloc_coherent(c->pci, CAPTURE_RING_BYTES, dma_flags, &c->in_ring_phys);
+    if (c->in_bdl == NULL || c->in_ring == NULL) {
+        klog_warn("HDA: no memory for the input stream; no recording");
+        dma_free_coherent(c->in_bdl, PAGE_SIZE);
+        dma_free_coherent(c->in_ring, CAPTURE_RING_BYTES);
+        c->in_bdl = NULL;
+        c->in_ring = NULL;
+        c->in_sd = NULL;
+        return false;
+    }
+    memset(c->in_ring, 0, CAPTURE_RING_BYTES);
+    for (unsigned i = 0; i < BDL_ENTRIES; i++) {
+        c->in_bdl[i].address = c->in_ring_phys + i * (CAPTURE_RING_BYTES / BDL_ENTRIES);
+        c->in_bdl[i].length = CAPTURE_RING_BYTES / BDL_ENTRIES;
+        c->in_bdl[i].flags = 0;
+    }
+    struct audio_input *input = &c->input;
+    input->ring = c->in_ring;
+    input->ring_bytes = CAPTURE_RING_BYTES;
+    input->channels = c->in_codec->inputs[0].stereo ? 2 : 1;
+    strlcpy(input->source, hda_input_name(c->in_codec->inputs[0].kind), sizeof input->source);
+    input->start = in_start;
+    input->stop = in_stop;
+    input->position = in_position;
+    input->jack_plugged = in_jack_plugged;
+    input->set_mute = in_set_mute;
+    c->device.input = input;
+    return true;
+}
+
+/* -------------------------------------------------------- the report -- */
+
+static void report_platform(char *out, size_t size);
+
+void hda_report_boot(char *out, size_t size)
+{
+    size_t len = strnlen(out, size);
+    if (boot_report[0] == '\0')
+        ksnprintf(out + len, size - len, "No HD Audio controller was found at boot.\n");
+    else
+        ksnprintf(out + len, size - len, "%s", boot_report);
+    report_platform(out, size);
+}
+
+/* The chipset's audio DSP, and the firmware's NHLT table: is the built-in
+ * microphone on the DSP (hda_report.c, WHY IT EXISTS)? */
+static void report_platform(char *out, size_t size)
+{
+    size_t len;
+    bool dsp_class = false;
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *pci = pci_device_at(i);
+        if (pci == NULL || pci->class_code != 0x04 || pci->subclass == 0x03)
+            continue;
+        len = strnlen(out, size);
+        ksnprintf(out + len, size - len, "Other audio function %02x:%02x.%u (%04x:%04x, class "
+                  "%02x/%02x)%s\n", pci->bus, pci->slot, pci->function, pci->vendor_id,
+                  pci->device_id, pci->class_code, pci->subclass,
+                  pci->vendor_id == 0x8086 ? ": an Intel audio DSP (SST/SOF)" : "");
+        dsp_class |= pci->vendor_id == 0x8086;
+    }
+    uint32_t length = 0;
+    const void *table = acpi_table_map("NHLT", &length);
+    struct hda_nhlt_summary n;
+    hda_nhlt_parse(table, length, &n);
+    if (table != NULL)
+        acpi_table_unmap(table, length);
+    len = strnlen(out, size);
+    if (table == NULL)
+        ksnprintf(out + len, size - len, "NHLT table: none (no microphone on the audio DSP)\n");
+    else if (!n.valid)
+        ksnprintf(out + len, size - len, "NHLT table: present but damaged (%u endpoints read)\n",
+                  n.endpoints);
+    else
+        ksnprintf(out + len, size - len, "NHLT table: %u endpoints: %u digital-microphone "
+                  "capture (PDM%s%u mics), %u I2S/SSP, %u HD Audio\n", n.endpoints,
+                  n.dmic_capture, n.dmic_mics ? ", " : ", ", n.dmic_mics, n.ssp, n.hda);
+    len = strnlen(out, size);
+    if (n.valid && n.dmic_capture > 0)
+        ksnprintf(out + len, size - len, "Verdict: the built-in microphone is a digital "
+                  "microphone array on the chipset's audio DSP (Intel SST/SOF). Kovalen does not "
+                  "drive the DSP, so it can't record from it; a microphone in the headset jack "
+                  "(on the codec) works.%s\n",
+                  dsp_class ? "" : " (The DSP is not shown as its own PCI function: the "
+                  "firmware set the controller to plain HD Audio.)");
+    else
+        ksnprintf(out + len, size - len, "Verdict: no digital microphone on the audio DSP; a "
+                  "built-in microphone, if there is one, is on the codec (an input path above "
+                  "says \"Built-in microphone\").\n");
+}
+
+static void dev_report(struct audio_device *d, char *out, size_t size)
+{
+    struct hda_controller *c = controller_of(d);
+    hda_report_boot(out, size);
+    size_t len = strnlen(out, size);
+    ksnprintf(out + len, size - len, "Playing on: codec %u (%s)\n", c->codec->address,
+              c->codec->name);
+    len = strnlen(out, size);
+    if (c->device.input == NULL) {
+        ksnprintf(out + len, size - len, "Recording: not possible (nothing to record from, or "
+                  "no input stream)\n");
+        return;
+    }
+    ksnprintf(out + len, size - len, "Recording from: codec %u, input stream %u%s; now: %s\n",
+              c->in_codec->address, c->in_index, c->in_bidirectional ? " (bidirectional)" : "",
+              c->in_running ? c->input.source : "not recording");
+    struct hda_codec *codec = c->in_codec;
+    for (size_t i = 0; i < codec->input_count; i++) {
+        const struct hda_input *in = &codec->inputs[i];
+        if (!in->can_sense)
+            continue;
+        bool plugged = hda_codec_input_present(c, codec, in);
+        len = strnlen(out, size);
+        ksnprintf(out + len, size - len, "  %s (pin %02x): %s\n", hda_input_name(in->kind),
+                  in->nodes[in->length - 1], plugged ? "something is plugged in" : "empty");
+    }
+}
+
 /* Is this PCI device an HD Audio controller? 04/03 always; Intel's audio
  * DSPs (04/01) also carry one (checked when mapped). */
 static bool is_candidate(const struct pci_device *d)
@@ -925,6 +1286,8 @@ struct audio_device *hda_probe(void)
         controller_free(best);
         return NULL;
     }
+    best->device.report = dev_report;
+    bool can_record = input_setup(best);
     interrupts_setup(best);
     driver_attach(DRIVER_HDA, where);
     playing = best;
@@ -935,10 +1298,12 @@ struct audio_device *hda_probe(void)
         strlcpy(irqs, ", answers by ", sizeof irqs);
         pci_msi_describe(&best->msi, irqs + strlen(irqs), sizeof irqs - strlen(irqs));
     }
-    klog_ok("Sound: %s (HD Audio at %02x:%02x.%x): %s, %s volume%s%s", best->device.name,
+    klog_ok("Sound: %s (HD Audio at %02x:%02x.%x): %s, %s volume%s%s%s%s", best->device.name,
             best->pci->bus, best->pci->slot, best->pci->function, outputs,
             best->device.hw_volume ? "hardware" : "software",
-            best->immediate ? ", immediate commands" : "", irqs);
+            best->immediate ? ", immediate commands" : "", irqs,
+            can_record ? "; records from: " : "; can't record",
+            can_record ? best->input.source : "");
     return &best->device;
 }
 

@@ -39,7 +39,7 @@ static int16_t tone[4800 * 2];          /* 100 ms */
 static void test_arguments(void)
 {
     struct audio_info info;
-    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_COUNT, 0, 0), -EINVAL);    /* no such op */
+    EXPECT(syscall3(SYS_AUDIO, AUDIO_OP_END, 0, 0), -EINVAL);    /* no such op */
     EXPECT(syscall3(SYS_AUDIO, 1ull << 32, 0, 0), -EINVAL);
     EXPECT(syscall3(SYS_AUDIO, UINT64_MAX, &info, 0), -EINVAL);
     EXPECT(syscall5(SYS_AUDIO, AUDIO_INFO, (uint64_t)&info, 0, 1, 0), -EINVAL);

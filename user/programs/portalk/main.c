@@ -9,6 +9,10 @@
  *                     started by the desktop when an agent of the person
  *                     asks for a right (TK5b; agentask.h): show the
  *                     question; the person allows or denies
+ *   portalk mic QUESTION
+ *                     started by the desktop when a program of the person
+ *                     asks to record (micask.h): show the question; the
+ *                     person allows, doesn't, or closes it (not now)
  *   portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT
  *                     started by the desktop when a program asks for root
  *                     work (TK5c; rootask.h): root's password, then the
@@ -46,6 +50,7 @@
  */
 #include "chooser.h"
 #include "agentask.h"
+#include "micask.h"
 #include "rootask.h"
 #include "apppackage.h"
 #include "settings.h"
@@ -377,6 +382,53 @@ static int agent_question(int argc, char **argv)
     return 0;
 }
 
+/* ------------------------------------------- a microphone question -- */
+
+static int give_mic_answer(uint32_t question, unsigned how)
+{
+    return audio_mic_answer(question, how);
+}
+
+static int mic_question(int argc, char **argv)
+{
+    uint32_t id;
+    if (argc != 3 || !parse_number(argv[2], &id) || id == 0) {
+        printf("portalk: started by the desktop only\n");
+        return 2;
+    }
+    /* The question as the kernel holds it (never from our argv): the
+     * kernel lists only our own account's. */
+    static struct audio_mic_question all[AUDIO_MIC_QUESTIONS_MAX];
+    long n = audio_mic_questions(all, AUDIO_MIC_QUESTIONS_MAX);
+    const struct audio_mic_question *q = NULL;
+    for (long i = 0; i < n && i < (long)AUDIO_MIC_QUESTIONS_MAX; i++)
+        if (all[i].id == id)
+            q = &all[i];
+    struct account_entry me;
+    if (n < 0 || q == NULL || identity(&me) < 0 || q->uid != me.uid) {
+        printf("portalk: microphone question #%u isn't waiting for this person\n", id);
+        return 1;
+    }
+    static struct micask m;
+    m.answer = give_mic_answer;
+    micask_init(&m, q);
+    char title[WM_TITLE_MAX];
+    snprintf(title, sizeof title, "Microphone - %s", m.q.program);
+    struct kui_app_def def = {
+        .size = sizeof def, .title = title, .icon = "info", .width = MICASK_WIDTH,
+        .height = MICASK_HEIGHT, .state = &m, .view = micask_view, .update = micask_update,
+        .close_msg = MIC_MSG_LATER,
+        .shown_msg = MIC_MSG_SHOWN,     /* Allow goes live MICASK_ARM_MS after (K486) */
+    };
+    int r = kui_run_app(&def);
+    if (r < 0) {
+        program_log(LOG_PROBLEM, "portalk: can't show %s's microphone question: %s",
+                    m.q.program, error_name(r));
+        return 1;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------ the root dialog -- */
 
 /* The job: the kernel starts it (LOGIN_ROOT_RUN); we read its output from
@@ -578,6 +630,8 @@ int main(int argc, char **argv)
         return choose(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "agent") == 0)
         return agent_question(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "mic") == 0)
+        return mic_question(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "root") == 0)
         return root_work(argc, argv);
     printf("portalk: the system file chooser; the desktop starts it when a program asks\n"

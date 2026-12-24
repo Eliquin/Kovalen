@@ -757,6 +757,7 @@ static struct {
     int64_t  pid;                       /* its portalk                      */
     bool     checked;                   /* its identity was looked at       */
     bool     placed;
+    bool     mic;                       /* a microphone question (portal_mic) */
 } askings[ASKING_MAX];
 static uint32_t asked[ASKED_KEPT];
 static uint32_t asked_next;
@@ -845,7 +846,7 @@ void portal_agents(void)
             memset(&askings[i], 0, sizeof askings[i]);
             continue;
         }
-        if (n < 0)
+        if (n < 0 || askings[i].mic)
             continue;                   /* not known now: its window stays */
         const struct agent_question *q = question_find(n, askings[i].question);
         if (q == NULL || q->state != AGENT_QUESTION_WAITING)
@@ -882,6 +883,78 @@ void portal_agents(void)
         }
         askings[slot].question = q->id;
         askings[slot].pid = pid;
+    }
+}
+
+/* ------------------------------------------- microphone questions -- */
+
+/* A program asked to record (AUDIO_MIC_ASK; docs/AUDIO.md "Who may
+ * record"): the kernel keeps the question, this shows it in a system
+ * window (`portalk mic ID`), the only program whose answer the kernel
+ * takes. The same slots as the agents' questions: two windows at most,
+ * each question shown once; a window whose question ended (answered,
+ * run out) is closed. */
+static uint32_t mic_asked[ASKED_KEPT];
+static uint32_t mic_asked_next;
+
+static bool mic_asked_before(uint32_t id)
+{
+    for (int i = 0; i < ASKED_KEPT; i++)
+        if (mic_asked[i] == id)
+            return true;
+    return false;
+}
+
+void portal_mic(void)
+{
+    struct audio_mic_question qs[AUDIO_MIC_QUESTIONS_MAX];
+    long n = audio_mic_questions(qs, AUDIO_MIC_QUESTIONS_MAX);
+    if (n < 0) {
+        static bool told;
+        if (!told)
+            program_log(LOG_PROBLEM, "desktop: can't read the microphone's questions: %s",
+                        error_name((int)n));
+        told = true;
+        return;
+    }
+    size_t count = (size_t)n < AUDIO_MIC_QUESTIONS_MAX ? (size_t)n : AUDIO_MIC_QUESTIONS_MAX;
+    for (int i = 0; i < ASKING_MAX; i++) {
+        if (askings[i].question == 0 || !askings[i].mic)
+            continue;
+        int code;
+        if (wait_child_no_hang(askings[i].pid, &code) != -EAGAIN) {
+            memset(&askings[i], 0, sizeof askings[i]);
+            continue;
+        }
+        bool waiting = false;
+        for (size_t k = 0; k < count; k++)
+            waiting |= qs[k].id == askings[i].question;
+        if (!waiting)
+            (void)kill(askings[i].pid);         /* reaped next time */
+    }
+    for (size_t k = 0; k < count; k++) {
+        const struct audio_mic_question *q = &qs[k];
+        if (q->uid != desktop.uid || mic_asked_before(q->id))
+            continue;
+        int slot = -1;
+        for (int j = 0; j < ASKING_MAX && slot < 0; j++)
+            if (askings[j].question == 0)
+                slot = j;
+        if (slot < 0)
+            break;                              /* the rest wait their turn */
+        char id[16];
+        snprintf(id, sizeof id, "%u", q->id);
+        const char *argv[] = { PORTAL_PROGRAM, "mic", id };
+        int64_t pid = spawn(PORTAL_PROGRAM, argv, 3);
+        mic_asked[mic_asked_next++ % ASKED_KEPT] = q->id;
+        if (pid < 0) {
+            program_log(LOG_PROBLEM, "desktop: can't show %s's microphone question: %s",
+                        q->program, error_name((int)pid));
+            continue;
+        }
+        askings[slot].question = q->id;
+        askings[slot].pid = pid;
+        askings[slot].mic = true;
     }
 }
 

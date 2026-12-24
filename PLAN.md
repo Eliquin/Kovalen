@@ -1394,6 +1394,34 @@ the Legion.
 Open: K621 (size, and now the first start's hash), K625 (Kovalen's own
 `make test` no longer runs a Rust window program).
 
+**The microphone and the Recorder (24 December 2026, wip/mic-recorder;
+owner's decision; docs/AUDIO.md): done in QEMU, not yet on the Legion.**
+Stage 0: `audio report` (root) lists every codec's input pins with their
+configuration, ADCs and the path from each input, which input records,
+the controller, whether a DSP (Intel SST/SOF) is there, ACPI NHLT's
+digital microphone arrays, and a Verdict: whether the built-in
+microphone is reachable through HD Audio or sits on the DSP (then the
+headset jack is the target, K660). Stage 1: HD Audio capture (the first
+input stream, its own ring and BDL, the input path's pin bias, boost,
+amplifiers and selectors, jack presence every 500 ms, a stalled or
+faulting stream restarted once then marked broken, never a wait without
+a time-out), capture streams as kernel objects (48 kHz 16-bit mono or
+stereo, 8 in all and 2 per program, the peak for a meter), and the
+person's control: per program and account the first use asks in the
+system's window (`portalk mic`, armed as K486), the answer kept in the
+security store, Settings > Privacy & Security > Microphone (global
+mute, the apps with Turn off and Forget; person-only), the desktop's
+indicator with Stop, every refusal naming its rule, and agents never
+recording (no SYS_AUDIO in their lot). The `audio` command (state,
+report, mute, apps, deny/forget, stop). SYS_AUDIO ops 15-27 appended
+(`AUDIO_OP_COUNT` stays 15 for the frozen interface; `AUDIO_OP_END`).
+QEMU's microphone is fed a 1 kHz tone through an ALSA file PCM over a
+FIFO (tests/mic-tone.py) and recorded by
+`microphone_records_the_tone_fed_to_qemu`.
+Tested together with the Recorder (the next commit, which records the
+results here).
+Open: K660-K664, K667, K668.
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3530,6 +3558,13 @@ confirming.
 | K623 | What of `wordcraft-cli` is not tested on Kovalen: the MCP server, Zotero, `run` scripts, password-protected files, formats other than Markdown/.docx/text/JSON/PDF/PNG, the network (font downloads), system fonts (`fontconfig` is loaded with `dlopen`, which a static program cannot do: WordCraft falls back to its own fonts); hostile input beyond the seven broken files of `wordcraft_cli_refuses_broken_word_files_cleanly` (no ZIP bomb, no fuzzing of the .docx reader on Kovalen) | Rust step 3 | open |
 | K624 | Opening a document in `wordcraft-cli` costs about 1.4 s more than starting it under QEMU without KVM (`--version` 150 ms, `text` of a 6-page .docx 1.6 s; 1 CPU). Not broken down: likely the 19 bundled fonts parsed into the font database and ICU's data at the first use. Measure on the Legion first, then `profile` | Rust step 3 | open |
 | K625 | Since glowmoth moved to Kovalen-apps (24 December 2026), Kovalen's own `make test` runs no Rust window program: the flat interface (`user/wm/wm_flat.c`), the kovalen-window crate and the patched winit/softbuffer back ends are tested only by Kovalen-apps' `make test-glowmoth` (and the C window client by the musl window tests). A change to them must run that test; a small window test program of Kovalen's own on the test image (or a host test of wm_flat) would close it | Rust step 4 | open |
+| K660 | The Legion's built-in microphones are most likely a digital array on the processor's audio DSP (Intel SST / Sound Open Firmware; NHLT lists it), which Kovalen does not drive: only the headset jack (and a codec's analogue mic, where there is one) records. A DSP driver means SOF's firmware (signed by Intel, BSD-licensed), its IPC and topology, and the DMIC pipeline - a project of its own. `sudo audio report` on the Legion decides first | microphone | open |
+| K661 | Agents never record: SYS_AUDIO is not in an agent's lot. A later agent feature that needs to hear (dictation for an assistant) would need a per-agent grant the person gives and the indicator shows - decide with the owner if wanted | microphone | open |
+| K662 | Capture is 48 kHz 16-bit only (mono or stereo); a program wanting another rate or format converts it itself. Add resampling in the kernel's pump only if programs need it | microphone | open |
+| K663 | Without a desktop (a text console session) nobody can answer AUDIO_MIC_ASK: the question runs out after 120 s and the program is refused (root's programs still record). A console question (or `audio allow SUBJECT` for root) if wanted | microphone | open |
+| K664 | Combo headset jacks on Realtek codecs often need vendor verbs (COEF) to switch the jack to headset-mic mode; the driver sets only the standard verbs. Check the Legion's report and a headset recording; add the codec's sequence (learned from its datasheet or read from Linux's patch_realtek.c, never copied) if it records silence | microphone | open |
+| K667 | QEMU's HD Audio has no jack presence changes, so plugging and pulling a headset (recording moves between inputs) is tested only through the driver's test hooks; check it on the Legion | microphone | open |
+| K668 | The microphone needs the Legion: `sudo audio report` (send it back), recording from a headset in the Recorder, the question window, the indicator's Stop, Settings' mute and Turn off | microphone | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |
