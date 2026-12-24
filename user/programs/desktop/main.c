@@ -408,6 +408,10 @@ static void on_create(struct client *c, struct wm_create *m)
         send_failed(c, m->request, -EDQUOT);
         return;
     }
+    if (!window_slot_free(c)) {
+        send_failed(c, m->request, -ENFILE);    /* the session's table is full */
+        return;
+    }
     struct window *w = window_new(c, m->title, m->width, m->height, m->flags, m->icon);
     if (w == NULL) {
         send_failed(c, m->request, -ENOMEM);

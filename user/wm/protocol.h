@@ -93,7 +93,9 @@
  * the person does with a frame - maximize, snap, an edge dragged - is
  * never refused. A window's own cost apart from its pixels is small: a
  * slot in the desktop's table (MAX_WINDOWS for the whole session) and
- * in the library's.
+ * in the library's. The table keeps a few slots for the system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog):
+ * when only those are left, a program's WM_CREATE is -ENFILE.
  */
 #define WM_WINDOWS_PER_PROGRAM 32
 #define WM_PROGRAM_SCREENS  8
@@ -833,7 +835,9 @@ struct wm_ev_created {
 struct wm_ev_failed {
     struct wm_header header;
     uint32_t request;
-    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT... */
+    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT,
+                                       -ENFILE (the desktop's table is
+                                       full but for the system's own)...  */
 };
 
 /* Pointer coordinates (x, y) are relative to the window's contents;

@@ -264,6 +264,7 @@ pub struct Error {
 pub const ENOENT: i32 = 2;
 pub const EBUSY: i32 = 16;
 pub const EINVAL: i32 = 22;
+pub const ENFILE: i32 = 23;
 pub const EMFILE: i32 = 24;
 pub const EPIPE: i32 = 32;
 pub const ERANGE: i32 = 34;
@@ -456,13 +457,17 @@ pub fn open(title: &str, width: u32, height: u32, resizable: bool) -> Result<Win
         let flags = if resizable { ffi::KVW_RESIZABLE } else { 0 };
         // SAFETY: the title is NUL-terminated; kvw_open writes one u32.
         let r = unsafe { ffi::kvw_open(title.as_ptr(), w, h, flags, &mut number) };
-        // The two limits say which (wm/protocol.h "A PROGRAM'S WINDOWS").
+        // The limits say which (wm/protocol.h "A PROGRAM'S WINDOWS").
         check(
             match -r {
                 EMFILE => "cannot open a window: this program has as many open as Kovalen allows (32)",
                 EDQUOT => {
                     "cannot open a window: this program's windows would hold more pixels than \
                      Kovalen allows one program (8 screens); close or shrink one"
+                }
+                ENFILE => {
+                    "cannot open a window: the desktop has as many open as it allows; \
+                     close some (the system's own windows still open)"
                 }
                 _ => "cannot open a window",
             },

@@ -35,6 +35,13 @@
  *   wmtest choose-gone   one Save, then nothing: the kernel test presses
  *                   Save and kills this program at once (K485: no
  *                   temporary file may be left behind)
+ *   wmtest fill N   opens small windows until refused, writes how many
+ *                   and the refusal to /tmp/wmtest-fill.N, and keeps them
+ *                   until /tmp/wmtest-fill.done exists
+ *   wmtest choose-full   with the desktop's table filled by programs: an
+ *                   Open, which the kernel test cancels (Esc) - the
+ *                   chooser's window must still open in the slots kept
+ *                   for the system's own (WINDOWS_RESERVED)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -274,6 +281,97 @@ static void budget_test(int32_t screen_w, int32_t screen_h, int64_t *open, size_
         if (n > 0 && info.handle >= 0)
             handle_close(info.handle);
     }
+    /* All gone again, for the next step. */
+    for (size_t i = 0; i < count; i++) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[i] };
+        send(&close_it, sizeof close_it);
+    }
+    if (small > 0) {
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)small };
+        send(&close_it, sizeof close_it);
+    }
+}
+
+/*
+ * 11. A resize's new buffer is made while the shown one is still mapped
+ * (until the program presents into the new one), so a bigger window
+ * costs its old pixels AND its new ones for a while. Big flip windows
+ * fill the budget but for R pixels; a 64 x 64 flip window (8192 pixels)
+ * goes in, then grows to a size whose two frames are more than R less
+ * its own 8192 but no more than R: that would pass the budget while both
+ * buffers are mapped, so it is not done (no resize comes). One that
+ * fits beside the old buffer is.
+ */
+static void budget_overshoot_test(int32_t screen_w, int32_t screen_h)
+{
+    const uint64_t budget = (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)screen_w * (uint64_t)screen_h;
+    int64_t made[WM_WINDOWS_PER_PROGRAM];
+    size_t count = 0;
+    uint64_t used = 0;
+    int32_t max_w = 0, max_h = 0;
+    while (count + 1 < WM_WINDOWS_PER_PROGRAM) {
+        int32_t w = 0, h = 0;
+        int64_t id = create_any(WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                                WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 200 + (uint32_t)count, &w, &h);
+        if (id == -EDQUOT)
+            break;
+        CHECK(id > 0);
+        if (id <= 0)
+            return;
+        made[count++] = id;
+        max_w = w;
+        max_h = h;
+        used += 2ull * (uint64_t)w * (uint64_t)h;
+    }
+    const uint64_t area = (uint64_t)max_w * (uint64_t)max_h;
+    uint64_t left = budget - used;
+    if (left < 8192 + 2 * 4096 && count > 0) {
+        /* Too little room for the small window and a grow: one fewer. */
+        struct wm_header close_it = { WM_DESTROY, (uint32_t)made[--count] };
+        send(&close_it, sizeof close_it);
+        left += 2 * area;
+    }
+    /* Two frames of w x h: more than left - 8192, at most left. */
+    int32_t want_w = 0, want_h = 0;
+    for (int32_t h = max_h; h >= WM_WINDOW_MIN_SIDE && want_w == 0; h--) {
+        uint64_t w = left / 2 / (uint64_t)h;
+        if (w > (uint64_t)max_w || w < WM_WINDOW_MIN_SIDE)
+            continue;
+        if (2 * w * (uint64_t)h + 8192 > left && w * (uint64_t)h > 4096) {
+            want_w = (int32_t)w;
+            want_h = h;
+        }
+    }
+    CHECK(want_w > 0);
+    int32_t w = 0, h = 0;
+    int64_t small = create_any(WM_WINDOW_MIN_SIDE, WM_WINDOW_MIN_SIDE,
+                               WM_FLAG_FLIP | WM_FLAG_RESIZABLE, 260, &w, &h);
+    CHECK(small > 0 && w == WM_WINDOW_MIN_SIDE && h == WM_WINDOW_MIN_SIDE);
+    if (small > 0 && want_w > 0) {
+        printf("wmtest: budget left %llu: 64 x 64 flip grown to %d x %d is not done\n",
+               (unsigned long long)left, want_w, want_h);
+        _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        struct wm_set_size grow = { { WM_SET_SIZE, (uint32_t)small }, want_w, want_h };
+        send(&grow, sizeof grow);
+        long n = expect(WM_EV_RESIZE, data, &info, SILENCE_MS);
+        CHECK(n == 0);
+        if (n > 0 && info.handle >= 0)
+            handle_close(info.handle);
+        /* Fitting beside its old 8192: done. */
+        int32_t fit_h = want_h;
+        int32_t fit_w = (int32_t)((left - 8192) / 2 / (uint64_t)fit_h);
+        if (fit_w > want_w)
+            fit_w = want_w;
+        if (fit_w > WM_WINDOW_MIN_SIDE && (uint64_t)fit_w * (uint64_t)fit_h > 4096) {
+            struct wm_set_size fit = { { WM_SET_SIZE, (uint32_t)small }, fit_w, fit_h };
+            send(&fit, sizeof fit);
+            n = expect(WM_EV_RESIZE, data, &info, ANSWER_MS);
+            CHECK(n == sizeof(struct wm_ev_resize));
+            if (n > 0 && info.handle >= 0)
+                handle_close(info.handle);
+        }
+    }
 }
 
 static int raw_mode(void)
@@ -471,6 +569,8 @@ static int raw_mode(void)
 
     /* 10. The budget of pixels (budget_test). */
     budget_test(screen_w, screen_h, ids, WM_WINDOWS_PER_PROGRAM);
+    /* 11. A resize costs both buffers until it is drawn. */
+    budget_overshoot_test(screen_w, screen_h);
 
     /* Leaving without closing anything: the desktop must notice (our
      * port hangs up) and remove all our windows by itself. */
@@ -2138,6 +2238,69 @@ static bool kill_blocked(void)
     return false;
 }
 
+/* ------------------------------------------- the desktop's table full -- */
+
+#define FILL_FILE  "/tmp/wmtest-fill."
+#define FILL_DONE  "/tmp/wmtest-fill.done"
+
+static int fill_mode(const char *n)
+{
+    static struct wm_window *open[WM_WINDOWS_PER_PROGRAM];
+    int count = 0, err = 0;
+    while (count < WM_WINDOWS_PER_PROGRAM) {
+        struct wm_window *w = wm_window_open("wmtest fill", 64, 64, 0, "app", &err);
+        if (w == NULL)
+            break;
+        open[count++] = w;
+        err = 0;
+    }
+    char path[48], text[48];
+    snprintf(path, sizeof path, FILL_FILE "%s", n);
+    snprintf(text, sizeof text, "%d %d", count, err);
+    write_file(path, text);
+    uint64_t deadline = uptime_ms() + 120000;
+    while (!exists(FILL_DONE) && uptime_ms() < deadline) {
+        struct wm_event e;
+        (void)wm_wait_event(&e, 100);   /* keep reading: never cut off as hung */
+    }
+    for (int i = 0; i < count; i++)
+        wm_window_close(open[i]);
+    return 0;
+}
+
+static int choose_full_mode(void)
+{
+    CHECK(wm_connect() == 0);
+    /* A program's window is refused now: only the kept slots are left. */
+    int err = 0;
+    struct wm_window *more = wm_window_open("wmtest one more", 64, 64, 0, "app", &err);
+    CHECK(more == NULL && err == -ENFILE);
+    if (more != NULL)
+        wm_window_close(more);
+    CHECK(wm_choose(NULL, 1, WM_CHOOSE_OPEN, "/tmp", "", "") == 0);
+    /* The chooser's window came up (portalk's, in the kept slots). */
+    static struct wm_window_entry list[160];
+    bool shown = false;
+    for (int tries = 0; tries < 50 && !shown; tries++) {
+        long n = wm_list_windows(list, 160);
+        for (long i = 0; i < n; i++)
+            shown |= strcmp(list[i].program, "portalk") == 0;
+        if (!shown)
+            sleep_ms(100);
+    }
+    CHECK(shown);
+    write_file(CHOOSE_STEP "1", "");    /* the kernel test presses Esc */
+    struct wm_event e;
+    bool got = wait_for(WM_EVENT_CHOSEN, &e, 30000);
+    CHECK(got);
+    if (got) {
+        CHECK(e.choose.request == 1 && e.choose.status == -ECANCELED);
+        if (e.choose.status != -ECANCELED)
+            printf("wmtest choose-full: the chooser said %s\n", error_name(e.choose.status));
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 /* `wmtest root ACTION ARGUMENT [delete]` (TK5c): ask the desktop for one
  * of the system's root jobs and wait for the person (the kernel test at
  * the keyboard). A second ask while the first is open is -EBUSY at once:
@@ -2384,6 +2547,10 @@ int main(int argc, char **argv)
         r = choose_mode();
     else if (argc == 2 && strcmp(argv[1], "choose-gone") == 0)
         r = choose_gone_mode();
+    else if (argc == 2 && strcmp(argv[1], "choose-full") == 0)
+        r = choose_full_mode();
+    else if (argc == 3 && strcmp(argv[1], "fill") == 0)
+        return fill_mode(argv[2]);
     else if ((argc == 4 || (argc == 5 && strcmp(argv[4], "delete") == 0)) &&
              strcmp(argv[1], "root") == 0)
         return root_mode(argv[2], argv[3], argc == 5);
@@ -2393,7 +2560,7 @@ int main(int argc, char **argv)
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
-               "              choose-gone]\n"
+               "              choose-gone | choose-full | fill N]\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;

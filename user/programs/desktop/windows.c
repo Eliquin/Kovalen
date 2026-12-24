@@ -508,21 +508,45 @@ bool window_budget_allows(const struct client *c, const struct window *replacing
     } else {
         contents_bounds(&width, &height);
     }
-    uint64_t wanted = (uint64_t)width * (uint64_t)height * ((flags & WM_FLAG_FLIP) ? 2 : 1);
+    uint64_t frames = (flags & WM_FLAG_FLIP) ? 2 : 1;
+    uint64_t wanted = (uint64_t)width * (uint64_t)height * frames;
     uint64_t used = client_window_pixels(c);
-    if (replacing != NULL) {
-        /* Its buffers go once the new one is drawn; a resize already on
-         * its way counts as the window's size from then on. */
-        uint64_t old = window_pixels(replacing);
-        used = used > old ? used - old : 0;
+    if (replacing != NULL && replacing->client != NULL) {
+        /*
+         * The new buffer is made while the shown one is still mapped (it
+         * goes only when the program presents into the new one), so the
+         * window holds both at once. A resize already on its way becomes
+         * the shown buffer first (request_buffer sends one at a time), so
+         * the larger of the two is what stays beside the new one.
+         */
+        uint64_t shown = replacing->shown_memory != NULL
+            ? (uint64_t)replacing->shown.width * (uint64_t)replacing->shown.height * frames : 0;
+        uint64_t next = replacing->next_memory != NULL
+            ? (uint64_t)replacing->next.width * (uint64_t)replacing->next.height * frames : 0;
+        /* No bigger than it is: always allowed, even over the budget (the
+         * person maximized it); what it holds only goes down after. */
+        if (wanted <= shown)
+            return true;
+        uint64_t mine = window_pixels(replacing);
+        used = used > mine ? used - mine : 0;
+        used += shown > next ? shown : next;
     }
     return used + wanted <= window_budget_pixels();
+}
+
+bool window_slot_free(const struct client *c)
+{
+    int used = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        used += windows[i].used;
+    bool system = c == NULL || portal_is_portal(c->pid);
+    return used < (system ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
 }
 
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon)
 {
-    if (stack_count >= MAX_WINDOWS)
+    if (stack_count >= MAX_WINDOWS || !window_slot_free(c))
         return NULL;
     struct window *w = NULL;
     for (int i = 0; i < MAX_WINDOWS && w == NULL; i++)

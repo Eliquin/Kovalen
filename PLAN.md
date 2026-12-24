@@ -1416,6 +1416,35 @@ GROWS, docs/APPS-SDK.md section 1: old apps' wm.c keeps its own table of
 big flipped windows until -EDQUOT within the budget (4 of the biggest
 the 1280 x 800 test screen allows), a grow and full screen over it ignored, a grow
 after a close carried out.
+A fresh security review (24 December 2026) found five points, each
+checked against the code: (1) true - nothing kept the desktop's table
+for its own windows, so four programs of 32 could stop the file chooser,
+the root dialog and the desktop's dialogs from opening. Now 8 of the
+128 slots (`WINDOWS_RESERVED`) are only for the desktop's and the
+portal's windows; a program's window past the rest is -ENFILE (KTEST
+`desktop_keeps_window_slots_for_the_file_chooser`: four `wmtest fill`
+programs get 120 between them, then the chooser opens and is cancelled).
+The budget is still per program, not per account, so many programs
+together can still hold 24 x 8 screens (K704: the owner's choice).
+(3) true - a resize's new buffer is made while the shown one stays
+mapped, but the budget counted only the new one; now it counts the
+larger of the shown and a pending buffer beside the new one, and a
+request no bigger than the window is always carried out (a shrink after
+the person maximized it; `wmtest raw` step 11 checks the grow between
+the two rules). (5) true - the zero-width and invisible characters
+(U+00AD, U+180E, U+200B-U+200D, U+2060-U+2064, U+FEFF) passed into
+thread names and the program log; now '?' (`a_program_log_line_is_one_safe_line`,
+threadtest). (2) true but harmless - `__kovalen_fd_adopt` asked whether
+a handle was named before resolving 0-2, but fd.c's constructor resolves
+them before main, so a chooser's answer can't come first; resolved first
+now anyway (no test can fail without it: the constructor always runs).
+(4) true but harmless today - wm_flat kept pointers into wm.c's drag
+and chooser slots, which newer messages can free during any call that
+waits for an answer; the one caller in the tree (kovalen-window) copies
+them before any other call, but wm_flat.h is a public interface: it now
+keeps its own copy until the next `kvw_wait` (-ENOMEM if it can't). No
+test makes the freeing happen on demand (it needs a drag or answer to
+arrive inside another call); `rust_window_crate_...` runs the paths.
 K587 (closed): Rust's `std::env::current_exe` works - Kovalen's musl
 answers `readlink("/proc/self/exe")` with the path the kernel gave the
 program (`AT_EXECFN`), no `/proc` - and so std's backtraces name the
@@ -1453,7 +1482,7 @@ Open, Save and Cancel in the chooser with this test's keys. No new
 parser of outside data, so no new fuzzer: a drag's paths are checked by
 the desktop and wm.c (`wm_drag_paths_check`), the clipboard's contents
 read by clipboard.c, and the flat layer only copies what they give.
-Open: K701-K703.
+Open: K701-K704.
 
 **The microphone and the Recorder (24 December 2026, wip/mic-recorder;
 owner's decision; docs/AUDIO.md): done in QEMU, not yet on the Legion.**
@@ -3775,6 +3804,7 @@ confirming.
 | K701 | Kovalen has no input method (IME): text comes as each key's character, with dead keys and AltGr applied by Kovalen's layouts, so languages that need composition (Chinese, Japanese, Korean) can't be typed in any app, and winit's `Ime` events never come. An IME belongs in the input layer and the desktop (a candidate window the system draws), then wm.h and the flat interface | Rust groundwork | open |
 | K702 | The clipboard has no "it changed" notification: a program that shows whether Paste is possible polls `clipboard_sequence` (kovalen-window: `clipboard::sequence`). A WM_EV_CLIPBOARD from the desktop (or a kernel wait on the sequence) if apps need it | Rust groundwork | open |
 | K703 | winit's file-drop mapping (`HoveredFile`, `DroppedFile`, `HoveredFileCancelled`) and the patched crates as a whole are run only by Kovalen-apps' glowmoth test, which drags nothing: `rustwindow` tests the kovalen-window drags under it. A winit test program on Kovalen's test image would need the patched crates there (K613: fetched) | Rust groundwork | open |
+| K704 | A program's window budget (32 windows, 8 screens of pixels) is per program, and the desktop takes 24 programs: one account running many programs can still make the desktop hold up to 24 x 8 screens of buffers (about 1.6 GB at 1920 x 1080; the system's own windows keep 8 slots of their own since the review, so the chooser and the root dialog still open). Options for the owner: (a) one budget per account (uid) across its programs; (b) one budget for all programs together, with the person's own windows first; (c) per app (catalog identity), so one app's many processes share one. (a) is the simplest and closes the gap for an ordinary account | Rust groundwork review | open |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too) | shell, Settings | open |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too | Music | open |

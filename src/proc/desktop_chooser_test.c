@@ -23,6 +23,9 @@
  *                       went" reach the desktop). The portal ends by
  *                       itself and no temporary file is left behind.
  *   notepad, paint      Save as and Open in real apps (TK5d), with keys.
+ *   wmtest fill, choose-full   the desktop's window table filled by four
+ *                       programs: the chooser still opens in the slots
+ *                       kept for the system's own windows.
  *
  * The chooser's own rules are `portalk --selftest` (portalk_test.c).
  */
@@ -516,4 +519,85 @@ KTEST(paint_saves_and_opens_through_the_file_chooser)
     finish(paint, 5000);
     stop_desktop(desktop);
     paint_clean();
+}
+
+/* ---------------------------- the chooser with the table full (review) -- */
+
+#define FILL_FILE   "/tmp/wmtest-fill."
+#define FILL_DONE   "/tmp/wmtest-fill.done"
+#define FILLERS     4
+/* desktop.h: MAX_WINDOWS 128 less WINDOWS_RESERVED 8 for the system's
+ * own windows; this desktop has none open of its own at the start. */
+#define PROGRAM_WINDOWS 120
+
+/* The windows filler `n` got, or -1 (it wrote "COUNT ERROR"). */
+static int filled(int n, uint64_t ms)
+{
+    char path[48];
+    ksnprintf(path, sizeof path, FILL_FILE "%d", n);
+    if (!wait_file(path, ms))
+        return -1;
+    struct vfs_file *f;
+    if (vfs_open(path, FILE_READ, &f) < 0)
+        return -1;
+    char text[48];
+    long got = vfs_read(f, text, sizeof text - 1);
+    vfs_close(f);
+    if (got <= 0)
+        return -1;
+    text[got] = '\0';
+    int count = 0;
+    for (int i = 0; text[i] >= '0' && text[i] <= '9'; i++)
+        count = count * 10 + (text[i] - '0');
+    kprintf("chooser test: filler %d says \"%s\"\n", n, text);
+    return count;
+}
+
+static void forget_fill(void)
+{
+    vfs_unlink(FILL_DONE);
+    for (int i = 0; i < FILLERS; i++) {
+        char path[48];
+        ksnprintf(path, sizeof path, FILL_FILE "%d", i);
+        vfs_unlink(path);
+    }
+}
+
+/* Four programs of 32 windows each would fill the desktop's 128: the
+ * file chooser (portalk) must still open in the slots kept for the
+ * system's own windows, and a program's window past them is -ENFILE. */
+KTEST(desktop_keeps_window_slots_for_the_file_chooser)
+{
+    if (screen_width() == 0)
+        return;
+    forget_steps();
+    forget_fill();
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *fillers[FILLERS];
+    int total = 0;
+    for (int i = 0; i < FILLERS; i++) {
+        /* One at a time: each must have its windows before the next. */
+        char n[4] = { (char)('0' + i), '\0' };
+        const char *argv[] = { "wmtest", "fill", n };
+        if (process_spawn("wmtest", argv, 3, NULL, &fillers[i]) < 0)
+            fillers[i] = NULL;
+        KCHECK(fillers[i] != NULL);
+        int got = filled(i, 60000);
+        KCHECK(got >= 0);
+        total += got > 0 ? got : 0;
+    }
+    KCHECK_EQ(total, PROGRAM_WINDOWS);
+    struct process *test = start("wmtest", "choose-full");
+    KCHECK(test != NULL);
+    static const uint16_t cancel_keys[] = { KEY_ESCAPE };
+    KCHECK(press_for(1, cancel_keys, 1));
+    KCHECK_EQ(finish(test, 60000), 0);
+    KCHECK(portals_gone(5000));
+    KCHECK(put_file(FILL_DONE, ""));
+    for (int i = 0; i < FILLERS; i++)
+        KCHECK_EQ(finish(fillers[i], 30000), 0);
+    stop_desktop(desktop);
+    forget_steps();
+    forget_fill();
 }

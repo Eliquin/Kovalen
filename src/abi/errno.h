@@ -32,7 +32,7 @@
 #define EISDIR   21     /* is a directory                                   */
 #define ENODEV   19     /* no such device                                   */
 #define EINVAL   22     /* invalid argument                                 */
-#define ENFILE   23     /* too many of that object in the whole system       */
+#define ENFILE   23     /* too many of that object in the whole system (the desktop's window table, wm/protocol.h) */
 #define EMFILE   24     /* too many open handles                            */
 #define ENOTTY   25     /* not the keyboard: input is a pipe or a file (a
                          * password is typed, never piped)                  */

@@ -93,6 +93,13 @@
  * windows.c) and a turn in the per-frame walks over the stack. */
 #define MAX_WINDOWS         128
 _Static_assert(MAX_WINDOWS >= 2 * WM_WINDOWS_PER_PROGRAM, "one program can't take every window");
+/* Of those, slots only the system's own windows may take: the desktop's
+ * dialogs and the portal's (the file chooser, the root dialog). Programs
+ * filling the table (four of 32) must not keep the person from saving
+ * or from answering a question; a program's window past the rest is
+ * refused with -ENFILE. */
+#define WINDOWS_RESERVED    8
+_Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room for programs");
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
 #define BACKLOG             32      /* messages waiting for a busy program */
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
@@ -354,6 +361,9 @@ void window_set_content_size(struct window *w, int32_t width, int32_t height);
  * (its buffers given back), or as a new one (NULL). */
 uint64_t window_budget_pixels(void);
 uint64_t client_window_pixels(const struct client *c);
+/* May c (NULL: the desktop) have one more window now? An ordinary
+ * program not when only the reserved slots are left (WINDOWS_RESERVED). */
+bool window_slot_free(const struct client *c);
 bool window_budget_allows(const struct client *c, const struct window *replacing,
                           int32_t width, int32_t height, uint32_t flags, bool full_screen);
 /* The topmost shown window is full screen: no panel or taskbar now. */

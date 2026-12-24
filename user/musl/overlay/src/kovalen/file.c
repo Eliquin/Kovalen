@@ -250,6 +250,11 @@ int __kovalen_fd_adopt(int handle, int access, const char *path)
 {
 	if (access != 0 && access != 1)
 		return -KE_INVAL;
+	/* 0-2 resolved first, so "named" is the whole truth: an unresolved
+	 * standard number would otherwise look free here and then be made
+	 * stdout too. (fd.c's constructor resolves them before main, so this
+	 * is the second line of defence, not the first.) */
+	__kv_std_resolve();
 	if ((unsigned)handle >= KV_HANDLES || __kv_handle_named(handle))
 		return -KE_BADF;
 	struct file_info info;

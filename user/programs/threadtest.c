@@ -155,6 +155,11 @@ static void check_thread_names(void)
     CHECK(name_is(0, "tt?[2J????" "?!"));   /* split: no trigraph */
     CHECK(thread_set_name(0, "tt-\xc3\xbc") == 0);
     CHECK(name_is(0, "tt-\xc3\xbc"));
+    /* Nor what shows as nothing: "tt<zero-width space>-main" would look
+     * like "tt-main" in Task Manager. */
+    CHECK(thread_set_name(0, "tt\xe2\x80\x8b-main\xef\xbb\xbf") == 0);
+    CHECK(name_is(0, "tt?" "?" "?-main?" "??"));   /* split: no trigraph */
+    CHECK(thread_set_name(0, "tt-\xc3\xbc") == 0);   /* back, for below */
     /* Bad pointers and sizes. */
     CHECK(thread_set_name(0, (const char *)0x1000) == -EFAULT);
     char small[4];

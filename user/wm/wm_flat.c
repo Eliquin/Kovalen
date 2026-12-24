@@ -5,8 +5,8 @@
  * A thin layer over wm.h: a table of the windows opened through it (their
  * numbers and wm.h's pointers), the event translated field by field into
  * struct kvw_event, and pixels copied into the window at present time.
- * It holds no state of wm.h's own beyond the last event's paths (until
- * the next kvw_wait); it compiles into libkovalen.a and the musl bridge
+ * It holds no state of wm.h's own beyond a copy of the last event's
+ * paths (until the next kvw_wait); it compiles into libkovalen.a and the musl bridge
  * alike (C library calls: memcpy, memset, strlen, malloc and free only -
  * the clipboard's memory - and Kovalen's own calls).
  */
@@ -48,13 +48,58 @@ static struct {
 } windows[WM_WINDOWS_PER_PROGRAM];
 static uint32_t next_number = 1;
 
-/* The paths of the event kvw_wait gave last (kvw_event_path): wm.h's,
- * which it keeps for longer than until the next kvw_wait. */
+/* The paths of the event kvw_wait gave last (kvw_event_path), COPIED
+ * here: wm.h's own slots (its drags[] and choose_paths[]) are reused
+ * when newer messages arrive, and they can arrive inside any call that
+ * waits for an answer (kvw_open, kvw_choose, ...), so a pointer into
+ * them could be freed memory by the time the caller asks. One block for
+ * a drag's paths, freed at the next kvw_wait; the chosen path in place. */
 static struct {
-    size_t             count;
-    const char *const *paths;           /* DRAG_ENTER, OVER, DROP           */
-    const char        *chosen;          /* CHOSEN                           */
+    size_t  count;
+    char  **paths;                      /* DRAG_ENTER, OVER, DROP (malloc)  */
+    bool    lost;                       /* no memory for the copy: -ENOMEM  */
+    bool    has_chosen;                 /* CHOSEN                           */
+    char    chosen[FILE_PATH_MAX];
 } last;
+
+static void last_forget(void)
+{
+    free(last.paths);                   /* pointers and text: one block */
+    last.paths = NULL;
+    last.count = 0;
+    last.lost = false;
+    last.has_chosen = false;
+    last.chosen[0] = '\0';
+}
+
+/* A drag's paths copied into one block: the pointers, then the text. */
+static void last_keep_paths(const char *const *paths, size_t count)
+{
+    last_forget();
+    size_t total = count * sizeof(char *);
+    for (size_t i = 0; i < count; i++) {
+        size_t length = strlen(paths[i]) + 1;
+        if (total + length < total) {   /* can't happen with wm.h's limits */
+            last.lost = true;
+            return;
+        }
+        total += length;
+    }
+    char **block = malloc(total > 0 ? total : 1);
+    if (block == NULL) {
+        last.lost = true;
+        return;
+    }
+    char *text = (char *)(block + count);
+    for (size_t i = 0; i < count; i++) {
+        size_t length = strlen(paths[i]) + 1;
+        memcpy(text, paths[i], length);
+        block[i] = text;
+        text += length;
+    }
+    last.paths = block;
+    last.count = count;
+}
 
 /* Chooser requests asked here and not yet answered (or Saves not yet
  * finished): wm.h stays connected for them, and kvw_wait must listen to
@@ -334,8 +379,10 @@ int kvw_event_path(size_t index, char *out, size_t size, size_t *needed)
 {
     if (needed != NULL)
         *needed = 0;
+    if (last.lost)
+        return -ENOMEM;
     const char *path = NULL;
-    if (last.chosen != NULL && index == 0)
+    if (last.has_chosen && index == 0)
         path = last.chosen;
     else if (last.paths != NULL && index < last.count)
         path = last.paths[index];
@@ -545,8 +592,7 @@ static void drag_fields(const struct wm_drag_info *d, struct kvw_event *out, boo
     out->drag_result = d->result;
     if (with_paths && d->paths != NULL && d->count <= UINT32_MAX) {
         out->count = (uint32_t)d->count;
-        last.paths = d->paths;
-        last.count = d->count;
+        last_keep_paths(d->paths, d->count);
     }
 }
 
@@ -639,9 +685,12 @@ static bool translate(const struct wm_event *e, struct kvw_event *out)
         if (choices_open > 0 && (e->choose.mode != WM_CHOOSE_SAVE || e->choose.status != 0))
             choices_open--;             /* answered (a Save: once finished) */
         out->file = chosen_file(&e->choose, &out->status);
-        if (out->status == 0 && e->choose.path != NULL && e->choose.path[0] == '/') {
+        if (out->status == 0 && e->choose.path != NULL && e->choose.path[0] == '/' &&
+            strlen(e->choose.path) < sizeof last.chosen) {
             out->count = 1;
-            last.chosen = e->choose.path;
+            last_forget();
+            memcpy(last.chosen, e->choose.path, strlen(e->choose.path) + 1);
+            last.has_chosen = true;
         } else if (out->file >= 0) {
             /* A file without its path: never handed out half. */
 #ifdef KOVALEN_MUSL
@@ -705,9 +754,7 @@ static int wait_without_windows(uint64_t timeout_ms, int wake)
 
 int kvw_wait(struct kvw_event *out, uint64_t timeout_ms, int wake)
 {
-    last.count = 0;                     /* the last event's paths: gone */
-    last.paths = NULL;
-    last.chosen = NULL;
+    last_forget();                      /* the last event's paths: gone */
     if (out == NULL)
         return -EINVAL;
     if (!any_window_open() && choices_open == 0)
@@ -723,9 +770,7 @@ int kvw_wait(struct kvw_event *out, uint64_t timeout_ms, int wake)
         }
         struct wm_event e;
         uint32_t ready = 0;
-        last.count = 0;
-        last.paths = NULL;
-        last.chosen = NULL;
+        last_forget();
         int got = wake >= 0 ? wm_wait_event_or(&e, left, wake, &ready)
                             : wm_wait_event(&e, left);
         if (got <= 0 || got == 2)

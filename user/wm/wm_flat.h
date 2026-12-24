@@ -229,7 +229,9 @@ int kvw_choices(struct kvw_choices *out, size_t size);
  * `index` is copied into out[size], '\0'-terminated: its length, or
  * -ERANGE (out too small: the length + 1 needed is in *needed), -ENOENT
  * (no such path: another event, an index past count, or paths no longer
- * kept). Ask right after kvw_wait, before the next one.
+ * kept), -ENOMEM (no memory was left to keep them). They are copies
+ * kept here until the next kvw_wait, so other kvw_ calls in between
+ * (kvw_open, kvw_choose, a drag answer...) don't spoil them.
  */
 int kvw_event_path(size_t index, char *out, size_t size, size_t *needed);
 

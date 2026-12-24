@@ -35,7 +35,10 @@ added (an app never passes it). And one limit may be raised:
 the lower number stays inside it - the window library it linked keeps a
 table of that size and refuses the window past it itself (-EMFILE) - and
 no program may rely on being refused at the limit; a program that talks
-the window protocol itself checks every WM_CREATE's answer.
+the window protocol itself checks every WM_CREATE's answer (-EMFILE: its
+own 32; -EDQUOT: its 8 screens of pixels; -ENFILE: the desktop's table
+is full but for the few slots kept for the system's own windows, the
+file chooser and the root dialog among them).
 
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,
