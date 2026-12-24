@@ -140,15 +140,6 @@ int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), vo
     return code;
 }
 
-/* Ends with a '&' of its own (a quoted "&" or \& is an argument). */
-static bool ends_with_ampersand(const char *text)
-{
-    size_t n = strlen(text);
-    while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == '\t'))
-        n--;
-    return n > 0 && text[n - 1] == '&' && (n == 1 || text[n - 2] == ' ' || text[n - 2] == '\t');
-}
-
 /*
  * A program name with no '/' is /bin's when /bin has it - the spawn looks
  * there first (proc/process.c) - and an installed app of the same name is
@@ -183,9 +174,14 @@ static bool run_program(const char *args, const char *typed)
 {
     char line[SHELL_LINE_MAX];
     strlcpy(line, args, sizeof line);
-    bool background = ends_with_ampersand(line);
     const char *words[SPAWN_MAX_ARGS + 1];
-    int count = shell_split(line, words, SPAWN_MAX_ARGS + 1);
+    bool last_plain;
+    int count = shell_split_plain(line, words, SPAWN_MAX_ARGS + 1, &last_plain);
+    /* The background is a last word '&' typed on its own: a quoted "&",
+     * \& or an escaped space before it (a\ & is the one word "a &") make
+     * it an argument (security review K721: the raw line's end said
+     * background for a\ &, and the real argument was dropped). */
+    bool background = count > 0 && last_plain && strcmp(words[count - 1], "&") == 0;
     if (count < 0) {
         kprintf("%s: too many arguments, or a quote that is not closed\n",
                 typed != NULL ? typed : "run");

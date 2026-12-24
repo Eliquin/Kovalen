@@ -194,6 +194,32 @@ KTEST(shell_run_tells_a_quoted_ampersand_from_the_background)
     kprintf_capture(NULL, 0);
     KCHECK(strncmp(said, "Started hello (process ", 23) == 0);
     KCHECK(strstr(said, ") finished\n") != NULL);
+    /* An escaped space or \& before the '&' makes it an argument, not
+     * the background (security review K721: "a\ &" was one argument
+     * "a &", dropped as if it were the '&'). */
+    kprintf_capture(said, sizeof said);
+    cmd_run("hello a\\ &");
+    kprintf_capture(NULL, 0);
+    KCHECK(strstr(said, ") finished\n") != NULL);
+    kprintf_capture(said, sizeof said);
+    cmd_run("hello \\&");
+    kprintf_capture(NULL, 0);
+    KCHECK(strstr(said, ") finished\n") != NULL);
+    {
+        const char *w[4];
+        char line[64];
+        bool plain;
+        strlcpy(line, "hello a\\ &", sizeof line);
+        KCHECK_EQ(shell_split_plain(line, w, 4, &plain), 2);
+        KCHECK_STR_EQ(w[1], "a &");
+        KCHECK(!plain);
+        strlcpy(line, "hello a &", sizeof line);
+        KCHECK_EQ(shell_split_plain(line, w, 4, &plain), 3);
+        KCHECK(plain);
+        strlcpy(line, "hello '&'", sizeof line);
+        KCHECK_EQ(shell_split_plain(line, w, 4, &plain), 2);
+        KCHECK(!plain);
+    }
     kprintf_capture(said, sizeof said);
     cmd_run("hello 'not closed");
     kprintf_capture(NULL, 0);

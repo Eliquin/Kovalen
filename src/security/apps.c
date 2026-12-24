@@ -43,6 +43,7 @@
  */
 #include "security/apps.h"
 #include "security/shell_names.h"
+#include "shell/complete.h"
 #include "security/security.h"
 #include "abi/security.h"
 #include "fs/vfs.h"
@@ -310,9 +311,18 @@ static int hash_open_file(struct vfs_file *file, uint64_t size, uint8_t out[64])
      * mm/page_cache.c FILL_RUN_PAGES) per miss, so a cold app is read in
      * runs that long instead of 16 KiB ones - 8 times fewer device
      * requests on a USB stick (K621). The buffer is the kernel heap's,
-     * freed below; it holds only the app's own bytes. */
+     * freed below; it holds only the app's own bytes. A smaller file
+     * gets a buffer just its size (whole pages, plus one so the read
+     * that finds the end has room): up to 64 KiB the heap keeps freed
+     * blocks mapped (mm/kheap.c KEPT_MAX_PAGES), so an app of many small
+     * files doesn't map, unmap and shoot down the TLB once per file
+     * (security review K721). */
     enum { CHUNK = 128 * 1024 };
-    uint8_t *buffer = kmalloc(CHUNK);
+    uint64_t want = size < CHUNK ? (size + 1 + 4095) & ~(uint64_t)4095 : CHUNK;
+    if (want > CHUNK)
+        want = CHUNK;
+    size_t chunk = (size_t)want;
+    uint8_t *buffer = kmalloc(chunk);
     if (buffer == NULL)
         return -ENOMEM;
     struct blake2b s;
@@ -320,7 +330,7 @@ static int hash_open_file(struct vfs_file *file, uint64_t size, uint8_t out[64])
     uint64_t done = 0;
     int err = 0;
     for (;;) {
-        long n = vfs_pread(file, done, buffer, CHUNK);
+        long n = vfs_pread(file, done, buffer, chunk);
         if (n < 0) {
             err = (int)n;
             break;
@@ -1285,6 +1295,12 @@ int apps_begin(const char *name, char *staging_out)
         return -EEXIST;                     /* a system program's name     */
     if (shell_name_reserved(name))
         return -EEXIST;                     /* one of kosh's own (K655)    */
+    /* The kernel shell's commands too (run, format, service, ...): the
+     * kernel shell runs its own command first, and in kosh an app named
+     * `run` would take `run X` (security review K721). */
+    for (size_t i = 0; i < shell_command_count(); i++)
+        if (strcmp(shell_command_name(i), name) == 0)
+            return -EEXIST;
     uint8_t random[8];
     random_bytes(random, sizeof random);
     char gen[APPS_GEN_DIGITS + 1];

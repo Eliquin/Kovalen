@@ -64,17 +64,36 @@ bool shell_window_may_act(const char *command)
  */
 int shell_split(char *line, const char **words, int max)
 {
+    return shell_split_plain(line, words, max, NULL);
+}
+
+/*
+ * shell_split, and also says whether the last word was typed plainly (no
+ * quote and no \ in it): `run` takes a last word "&" as the background
+ * only then, so "&", '&', \& and a\ & (the one word "a &") stay arguments.
+ */
+int shell_split_plain(char *line, const char **words, int max, bool *last_plain)
+{
     int count = 0;
     char *r = line, *w = line;
+    bool plain = true;
+    if (last_plain != NULL)
+        *last_plain = false;
     for (;;) {
         while (*r == ' ' || *r == '\t')
             r++;
-        if (*r == '\0')
+        if (*r == '\0') {
+            if (last_plain != NULL)
+                *last_plain = count > 0 && plain;
             return count;
+        }
         if (count == max)
             return -1;
         words[count++] = w;
+        plain = true;
         while (*r != '\0' && *r != ' ' && *r != '\t') {
+            if (*r == '\'' || *r == '"' || (*r == '\\' && r[1] != '\0'))
+                plain = false;
             if (*r == '\'') {
                 r++;
                 while (*r != '\0' && *r != '\'')
@@ -104,8 +123,11 @@ int shell_split(char *line, const char **words, int max)
          * the separator, or the line's own '\0'. */
         bool last = *r == '\0';
         *w++ = '\0';
-        if (last)
+        if (last) {
+            if (last_plain != NULL)
+                *last_plain = plain;
             return count;
+        }
         r++;
     }
 }

@@ -548,6 +548,13 @@ KTEST(apps_install_update_uninstall_and_power_cuts)
     KCHECK_EQ(apps_begin("exit", staging), -EEXIST);
     KCHECK_EQ(apps_begin("hw", staging), -EEXIST);
     KCHECK_EQ(apps_begin("install", staging), -EEXIST);
+    /* And the kernel shell's commands (security review K721): an app
+     * named `run` would take kosh's `run X`. Every one of them. */
+    KCHECK_EQ(apps_begin("run", staging), -EEXIST);
+    KCHECK_EQ(apps_begin("format", staging), -EEXIST);
+    for (size_t i = 0; i < shell_command_count(); i++)
+        if (apps_name_ok(shell_command_name(i)))
+            KCHECK_EQ(apps_begin(shell_command_name(i), staging), -EEXIST);
     KCHECK_EQ(count_hidden(), 0);
     KCHECK_EQ(vfs_mkdir(TOP "/Kovalen/Home/keep"), 0);
     KCHECK_EQ(apps_commit("kthello", TOP "/Kovalen/Home/keep", "kthello"), -EINVAL);
