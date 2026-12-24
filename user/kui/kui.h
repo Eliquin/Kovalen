@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 5             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 6             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -518,8 +518,16 @@ enum kui_button_style {
                                            keeps pictures. Everything else an
                                            app colours gives way there to the
                                            theme (TOOLKIT.md "Built in 1.5") */
+#define KUI_WHEEL_PASSES (1u << 15)    /* 1.6 (24 December 2026): a KUI_TRACK
+                                           element that leaves the wheel to the
+                                           scroll box or list around it (moves,
+                                           presses and drags stay its own): a
+                                           row's drag handle over all of a list
+                                           row - Music's queue - must not stop
+                                           the list scrolling under the
+                                           pointer */
 #define KUI_FLAG_MASK  0x7Fu         /* 1.0's flags                        */
-#define KUI_FLAGS_KNOWN 0x7FFFu      /* 1.5: every flag kui knows          */
+#define KUI_FLAGS_KNOWN 0xFFFFu      /* 1.6: every flag kui knows          */
 
 /* The marks a KUI_MARK draws (.mark), scaled to its rectangle. */
 enum kui_mark {

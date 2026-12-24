@@ -291,6 +291,37 @@ static void tell_sizes(struct kui_ui *ui)
     }
 }
 
+/* (24 December 2026) A list describes the items kui_list_open asked for,
+ * worked out from the LAST frame's size of the list (the new one isn't
+ * laid out yet). When the list changed size - wider tiles fit more
+ * across, so item i moves to another row; a taller list shows more rows -
+ * the items described may not be the ones now in sight: rows left blank
+ * until the next input. Note it (ui->list_short) and kui_app_frame
+ * describes the frame once more, as for a list reveal. */
+static void lists_short(struct kui_ui *ui)
+{
+    ui->list_short = false;
+    for (uint32_t i = 0; i < ui->node_count; i++) {
+        const struct kui_node *n = &ui->nodes[i];
+        if (n->kind != KUI_LIST || n->p.count == 0)
+            continue;
+        const struct kui_record *r = &ui->records.slots[n->record];
+        int64_t step = kui__item_step(ui, n);
+        if (step <= 0 || r->view_h <= 0)
+            continue;
+        uint64_t cols = n->list_cols > 0 ? n->list_cols : 1;
+        uint64_t first = (uint64_t)(r->scroll_y > 0 ? r->scroll_y : 0) / (uint64_t)step * cols;
+        uint64_t last = first + ((uint64_t)r->view_h / (uint64_t)step + 1) * cols;
+        if (last > n->p.count)
+            last = n->p.count;
+        if (first > last)
+            first = last;
+        uint64_t had_from = n->list_first, had_to = had_from + n->children;
+        if (first < had_from || (last > had_to && n->children < ui->max_elements))
+            ui->list_short = true;
+    }
+}
+
 /* The look changed under a finished frame (scale, theme): lay it out
  * again and note each element's new area, so the next frame's damage
  * covers where things are now drawn - a pop-up's shadow at 200% reaches
@@ -1484,6 +1515,7 @@ int kui_end(kui_ui *ui)
     kui__edit_sync(ui);
     kui__layout(ui);
     tell_sizes(ui);
+    lists_short(ui);
     kui__edit_scroll(ui);
 
     /* a list of several at once: the focus ring is round its current item */
@@ -1506,6 +1538,10 @@ int kui_end(kui_ui *ui)
         ui->hot = 0;
     if (node_of(ui, ui->pressed) == KUI_NONE)
         ui->pressed = 0;
+    if (ui->bar_node != 0 && node_of(ui, ui->bar_node) == KUI_NONE) {
+        ui->bar_node = 0;               /* its container went: a drag ends */
+        memset(&ui->bar, 0, sizeof ui->bar);
+    }
     int32_t focused = node_of(ui, ui->focus);
     if (focused == KUI_NONE || !kui__focusable(&ui->nodes[focused])) {
         /* the pop-up that had the keyboard went: back where it came from */
@@ -1728,6 +1764,109 @@ static int32_t scroll_above(const struct kui_ui *ui, int32_t i)
         if (kui__scrolls(ui->nodes[i].kind))
             return i;
     return KUI_NONE;
+}
+
+/* --------------------- the scroll bar of kui's own containers -- */
+
+static bool scroll_by(struct kui_ui *ui, int32_t i, int64_t by);
+
+/* (24 December 2026, the owner on Music: a bar you can see but not take
+ * hold of.) Until now a KUI_SCROLL's or KUI_LIST's bar was only drawn:
+ * the wheel and the keys scrolled, the pointer couldn't. Now it is 1.4's
+ * kui_scrollbar, the custom elements' bar, driven by kui itself: the
+ * pointer near it widens it on its faint track (DEFAULT_LOOK batch 2, B),
+ * a press on the thumb drags it, a press on the track pages. Its room is
+ * KUI_SCROLLBAR_ROOM points along the container's right edge, taken only
+ * while there is something to scroll (no thumb: the room is the
+ * content's, as before). */
+bool kui__container_bar(const struct kui_ui *ui, const struct kui_node *n,
+                        struct kui_scrollbar *out)
+{
+    if (!kui__scrolls(n->kind) || n->record >= ui->records.capacity)
+        return false;
+    const struct kui_record *r = &ui->records.slots[n->record];
+    if (r->scroll_max <= 0 || n->content_h <= 0 || n->r.w <= 0 || n->r.h <= 0)
+        return false;
+    int32_t room = kui__px(ui, KUI_SCROLLBAR_ROOM);
+    if (room > n->r.w)
+        room = n->r.w;
+    memset(out, 0, sizeof *out);
+    out->size = sizeof *out;
+    out->rect = gfx_rect_make(n->r.x + n->r.w - room, n->r.y, room, n->r.h);
+    out->total = n->content_h;
+    out->visible = n->r.h;
+    out->position = r->scroll_y;
+    if (ui->bar_node != 0 && ui->bar_node == n->id) {
+        out->hot = ui->bar.hot;
+        out->dragging = ui->bar.dragging;
+        out->grab = ui->bar.grab;
+    }
+    return true;
+}
+
+/* The scroll container whose bar is under (x, y), or KUI_NONE: the
+ * topmost element there and the containers around it (so a pop-up over
+ * a list keeps its points, and a modal dialog all of them). */
+static int32_t bar_at(const struct kui_ui *ui, int32_t x, int32_t y)
+{
+    for (int32_t i = topmost_at(ui, x, y); i != KUI_NONE; i = ui->nodes[i].parent) {
+        const struct kui_node *n = &ui->nodes[i];
+        struct kui_scrollbar sb;
+        if (!kui__scrolls(n->kind) || (n->p.flags & KUI_DISABLED) ||
+            !gfx_rect_contains(n->vis, x, y) || !kui__container_bar(ui, n, &sb))
+            continue;
+        if (kui_scrollbar_hit(&sb, x, y, ui->scale) != KUI_SCROLLBAR_NONE)
+            return i;
+    }
+    return KUI_NONE;
+}
+
+/* Container s's bar takes pointer message `what` at (x, y): its state
+ * kept in ui->bar, the container scrolled where the bar says (*moved),
+ * the bar redrawn when it looks different. What kui_scrollbar_pointer
+ * did. */
+static uint32_t bar_pointer(struct kui_ui *ui, int32_t s, uint32_t what, uint8_t button,
+                            int32_t x, int32_t y, bool *moved)
+{
+    struct kui_scrollbar sb;
+    if (s == KUI_NONE || !kui__container_bar(ui, &ui->nodes[s], &sb)) {
+        memset(&ui->bar, 0, sizeof ui->bar);
+        ui->bar_node = 0;
+        return 0;
+    }
+    if (ui->bar_node != ui->nodes[s].id) {      /* a new bar: from rest */
+        sb.hot = 0;
+        sb.dragging = false;
+        sb.grab = 0;
+    }
+    struct kui_msg m = { .size = sizeof m, .what = what, .button = button };
+    uint32_t did = kui_scrollbar_pointer(&sb, &m, x, y, ui->scale);
+    struct gfx_rect band = sb.rect;
+    ui->bar = sb;
+    ui->bar_node = sb.hot != KUI_SCROLLBAR_NONE || sb.dragging ? ui->nodes[s].id : 0;
+    if (did & KUI_SCROLLBAR_MOVED) {
+        struct kui_record *r = kui__record(ui, &ui->nodes[s]);
+        *moved |= scroll_by(ui, s, sb.position - r->scroll_y);
+    }
+    if (did & KUI_SCROLLBAR_REDRAW)
+        gfx_damage_add(&ui->damage, band);
+    return did;
+}
+
+/* The pointer moved to (x, y), not dragging a bar: the bar it is near
+ * (if any) shows it, the one it left goes back to rest. True if it is
+ * over a bar (the bar is what is under it, not the content). */
+static bool bar_hover(struct kui_ui *ui, int32_t x, int32_t y, bool *moved)
+{
+    int32_t b = bar_at(ui, x, y);
+    int32_t was = node_of(ui, ui->bar_node);
+    if (was != KUI_NONE && was != b)
+        bar_pointer(ui, was, KUI_WHAT_LEAVE, 0, x, y, moved);
+    else if (was == KUI_NONE)
+        ui->bar_node = 0;
+    if (b != KUI_NONE)
+        bar_pointer(ui, b, KUI_WHAT_HOVER, 0, x, y, moved);
+    return b != KUI_NONE;
 }
 
 static bool post(struct kui_ui *ui, const struct kui_msg *m);
@@ -2881,6 +3020,11 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
 
     switch (e->kind) {
     case KUI_EV_POINTER_MOVE: {
+        if (ui->bar.dragging) {         /* a container's bar: wherever the pointer is */
+            bar_pointer(ui, node_of(ui, ui->bar_node), KUI_WHAT_DRAG, 1, e->x, e->y, &moved);
+            result |= KUI_HANDLED;
+            break;
+        }
         /* dragging a slider: it follows the pointer, wherever it is */
         int32_t held = node_of(ui, ui->pressed);
         if (tracked(ui, held)) {        /* a tracked element: its drag */
@@ -2928,7 +3072,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
                 break;
             }
         }
-        int32_t i = target_at(ui, e->x, e->y);
+        /* over a container's bar: the bar is what is under the pointer */
+        int32_t i = bar_hover(ui, e->x, e->y, &moved) ? KUI_NONE : target_at(ui, e->x, e->y);
         int32_t was = node_of(ui, ui->hot);
         if (tracked(ui, was) && was != i)
             track_msg(ui, was, KUI_WHAT_LEAVE, e->x, e->y, 0, 0);
@@ -2942,6 +3087,8 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_POINTER_LEAVE:
+        if (!ui->bar.dragging && ui->bar_node != 0)
+            bar_pointer(ui, node_of(ui, ui->bar_node), KUI_WHAT_LEAVE, 0, e->x, e->y, &moved);
         if (tracked(ui, node_of(ui, ui->hot)))
             track_msg(ui, node_of(ui, ui->hot), KUI_WHAT_LEAVE, e->x, e->y, 0, 0);
         ui->hot = 0;
@@ -2965,6 +3112,15 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         if (dismiss_at(ui, e->x, e->y)) {   /* outside every pop-up: closes them */
             result |= KUI_HANDLED;
             break;
+        }
+        if (e->button == 1) {           /* a container's bar: its thumb or track */
+            int32_t b = bar_at(ui, e->x, e->y);
+            if (b != KUI_NONE &&
+                (bar_pointer(ui, b, KUI_WHAT_DOWN, 1, e->x, e->y, &moved) & KUI_SCROLLBAR_USED)) {
+                ui->click_id = 0;       /* no double-click across the bar */
+                result |= KUI_HANDLED;
+                break;
+            }
         }
         if (e->button == 2 || e->button == 3) {
             /* 1.3: a KUI_ALL_BUTTONS element takes the right and middle
@@ -3071,6 +3227,14 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         break;
     }
     case KUI_EV_POINTER_UP: {
+        if (ui->bar.dragging) {         /* the bar let go, wherever the pointer is */
+            if (e->button == 1) {
+                bar_pointer(ui, node_of(ui, ui->bar_node), KUI_WHAT_UP, 1, e->x, e->y, &moved);
+                bar_hover(ui, e->x, e->y, &moved);
+            }
+            result |= KUI_HANDLED;
+            break;
+        }
         if (track_held(ui)) {           /* let go, wherever the pointer is */
             if (e->button != ui->press_button) {
                 result |= KUI_HANDLED;  /* 1.3: not the button that holds it */
@@ -3140,6 +3304,7 @@ uint32_t kui_event(kui_ui *ui, const struct kui_event *e)
         /* a sideways wheel only to an element that asked for it: 1.0
          * programs read a wheel as up and down (.last is new in 1.1) */
         if (tracked(ui, under) && delta != 0 &&
+            !(ui->nodes[under].p.flags & KUI_WHEEL_PASSES) &&     /* 1.6 */
             (!sideways || (ui->nodes[under].p.flags & KUI_SIDEWAYS_WHEEL))) {     /* the element's own wheel, with
                                                        the wheel's own modifiers
                                                        (1.1: Ctrl zooms, Shift goes

@@ -561,26 +561,16 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     }
 }
 
-/* The thin overlay scroll bar (DEFAULT_LOOK batch 2, B). */
+/* The overlay scroll bar (DEFAULT_LOOK batch 2, B): 1.4's kui_scrollbar
+ * for kui's own containers too (24 December 2026), so at rest it is the
+ * thin pill it always was, and with the pointer near it, on its thumb or
+ * dragging it, the wider pill on its faint track (core.c takes the
+ * pointer: kui__container_bar). */
 static void scroll_bar(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n)
 {
-    const struct kui_record *r = &ui->records.slots[n->record];
-    if (r->scroll_max <= 0 || n->content_h <= 0)
-        return;
-    int32_t w = size(ui, KUI_S_SCROLL_THIN), inset = kui__px(ui, 2);
-    int32_t track = n->r.h - 2 * inset;
-    if (track <= 0)
-        return;
-    /* the same arithmetic as 1.4's kui_scrollbar (scrollbar.c), so a
-     * custom element's bar at rest is this one */
-    int32_t at, th;
-    kui__scroll_thumb(track, kui__px(ui, 24), n->r.h, n->content_h, r->scroll_y, r->scroll_max,
-                      &at, &th);
-    if (th <= 0)
-        return;
-    struct gfx_rect thumb = gfx_rect_make(n->r.x + n->r.w - inset - w, n->r.y + inset + at, w,
-                                          th);
-    gfx_fill_round_rect(s, thumb, w / 2, ui->theme.color[KUI_C_SCROLL_THUMB]);
+    struct kui_scrollbar sb;
+    if (kui__container_bar(ui, n, &sb))
+        kui_scrollbar_paint(s, &sb, 0, 0, &ui->theme, ui->scale);
 }
 
 /* ---------------------------------------------------------- share bars -- */

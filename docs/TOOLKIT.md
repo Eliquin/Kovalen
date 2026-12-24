@@ -1090,6 +1090,50 @@ every text pair at least 7:1, every edge, mark and focus ring at least
 tree fuzzer turns high contrast on and off between frames.
 `kui_version_minor()` is 5.
 
+**Built in 1.6 (24 December 2026, from the owner's Legion report on
+Music's scrolling):** scroll containers whose bars work, and a tracked
+element that lets the wheel pass.
+
+- **A scroll container's bar is a real bar.** Until 1.6 kui only drew
+  it: it could not be dragged, a click on its track did nothing and it
+  never lit up. Now `core.c` drives it with 1.4's `kui_scrollbar`
+  (`kui__container_bar`: the right `KUI_SCROLLBAR_ROOM` strip of the
+  container, the content's height, what is in sight, the scroll
+  position): the pointer near it shows the faint track and the wider
+  pill, the thumb drags (the content follows, and the drag chooses
+  nothing under it), a click on the track pages, and the near and
+  dragged faces are those of 1.4. At rest it draws exactly as before
+  (paint.c draws it with `kui_scrollbar_paint` now), so no picture
+  changed. A modal dialog keeps the bar under it out of reach, a
+  disabled container's bar does nothing, and when nothing scrolls the
+  strip belongs to the content again.
+- **`KUI_WHEEL_PASSES`** (bit 15): a `KUI_TRACK` element got every
+  wheel turn over it, so a tracked element covering a list's row or tile
+  (Music's drag grip on a queue row) stopped the list scrolling there.
+  With the flag the wheel goes on to the scroll container around it; the
+  element still gets its presses, drags and keys. `wheel-passes="true"`
+  is not offered in layout files yet: only C programs have tracked
+  elements. `KUI_FLAGS_KNOWN` grew to bit 15.
+- **A list described again when it falls short.** `kui_list_open`
+  works out the rows in sight from the last frame's size; after a
+  resize, a scale change or wider tiles (more columns) the rows described
+  could stop short of the bottom of the view, which stayed blank until
+  the next scroll. `kui_end` now notices (`lists_short`) and
+  `kui_app_frame` describes the frame once more, as it does when an
+  element is first revealed.
+- **The meaning tree says how far a list is scrolled**: a list's line
+  ends in ` scroll=Y/MAX` (points; `0/0` when nothing scrolls), added at
+  the end of the line as the tree's rules ask, so an agent knows whether
+  the last item is in sight.
+
+Host checks in kui_core_test.c (`test_container_bar`: the near face and
+its partial repaint, the thumb dragged to the end with nothing chosen,
+the last tile in sight, the track paging back, a click left of the bar
+reaching the tile, a wider list described again, no bar when nothing
+scrolls, a modal dialog over it, the wheel passing and not passing).
+Music's self-test scrolls every view to its end at 100% and 150% by the
+wheel, the bar and the End key. `kui_version_minor()` is 6.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 
