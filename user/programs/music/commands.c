@@ -785,6 +785,46 @@ void cmd_seek_by(int64_t delta_ms)
     cmd_seek_ms(to < 0 ? 0 : (uint64_t)to);
 }
 
+/* Music's own volume (owner, 24 December 2026): the slider, M and the
+ * volume keys change Music's program volume (AUDIO_PROGRAM_VOLUME for its
+ * own pid) - the same number the panel's sound flyout and Settings > Sound
+ * show on Music's row - never the master volume, which belongs to the
+ * person's panel and Settings. The kernel knows a program only once it has
+ * a sound stream (-ESRCH before Music first plays), so a change made
+ * before then is kept (volume_pending) and handed over as soon as Music
+ * is listed; after that the kernel's number is the truth, read back every
+ * housekeeping round, so a change in the flyout shows here too. */
+static void own_volume_error(int err, const char *what);
+
+static int apply_own_volume(void)
+{
+    if (app.scene)
+        return 0;                       /* a scene's device is made up */
+    int err = audio_program_volume(getpid(), app.volume, app.muted);
+    if (err == -ESRCH) {
+        app.volume_pending = true;      /* no stream yet: when there is one */
+        return 0;
+    }
+    if (err == 0)
+        app.volume_pending = false;
+    return err;
+}
+
+/* Music's row in the kernel's list of programs that play: true and *out
+ * if it has one. */
+static bool own_program(struct audio_program *out)
+{
+    struct audio_program all[AUDIO_PROGRAMS_MAX];
+    long n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    int64_t me = getpid();
+    for (long i = 0; i < n && i < (long)AUDIO_PROGRAMS_MAX; i++)
+        if (all[i].pid == me) {
+            *out = all[i];
+            return true;
+        }
+    return false;
+}
+
 void check_audio(void)
 {
     struct audio_info info;
@@ -793,10 +833,36 @@ void check_audio(void)
     if (app.scene)
         return;                         /* a scene's device is made up */
     app.no_device = err == -ENODEV;
-    if (err == 0) {
-        app.volume = info.volume > 100 ? 100 : info.volume;
-        app.muted = (info.flags & AUDIO_FLAG_MUTED) != 0;
+    if (err != 0)
+        return;
+    struct audio_program mine;
+    if (!own_program(&mine))
+        return;                         /* not playing yet: ours stands */
+    if (app.volume_pending) {
+        int r = apply_own_volume();     /* what the person set before */
+        if (r == 0)
+            return;
+        app.volume_pending = false;     /* refused: the kernel's number stands */
+        own_volume_error(r, "changed");
     }
+    app.volume = mine.volume > 100 ? 100 : mine.volume;
+    app.muted = (mine.flags & AUDIO_PROGRAM_MUTED) != 0;
+}
+
+void music_volume_pump(void)
+{
+    if (app.volume_pending && app.player.state == PLAYER_PLAYING)
+        check_audio();                  /* the first stream is there now */
+}
+
+static void own_volume_error(int err, const char *what)
+{
+    if (err == -EPERM)
+        app_message(true, "Only the person logged in may change Music's volume.");
+    else if (err == -ENODEV)
+        app.no_device = true;
+    else if (err < 0)
+        app_message(true, "Music's volume can't be %s: %s.", what, error_name(-err));
 }
 
 void cmd_set_volume(int volume)
@@ -805,33 +871,26 @@ void cmd_set_volume(int volume)
         volume = 0;
     if (volume > 100)
         volume = 100;
-    int err = app.scene ? 0 : audio_set_volume((unsigned)volume);
-    if (err == 0 && app.muted && volume > 0) {
-        if (!app.scene)
-            audio_set_mute(false);
-        app.muted = false;
+    uint32_t was_volume = app.volume;
+    bool was_muted = app.muted;
+    app.volume = (uint32_t)volume;
+    if (volume > 0)
+        app.muted = false;              /* moving the slider up unmutes, as before */
+    int err = apply_own_volume();
+    if (err < 0) {
+        app.volume = was_volume;        /* not changed: show what is */
+        app.muted = was_muted;
     }
-    if (err == -EPERM)
-        app_message(true, "Only the person logged in may change the volume.");
-    else if (err == -ENODEV)
-        app.no_device = true;
-    else if (err == 0)
-        app.volume = (uint32_t)volume;
-    else
-        app_message(true, "The volume can't be changed: %s.", error_name(-err));
+    own_volume_error(err, "changed");
 }
 
 void cmd_toggle_mute(void)
 {
-    int err = app.scene ? 0 : audio_set_mute(!app.muted);
-    if (err == 0)
+    app.muted = !app.muted;
+    int err = apply_own_volume();
+    if (err < 0)
         app.muted = !app.muted;
-    else if (err == -EPERM)
-        app_message(true, "Only the person logged in may mute the sound.");
-    else if (err == -ENODEV)
-        app.no_device = true;
-    else
-        app_message(true, "The sound can't be muted: %s.", error_name(-err));
+    own_volume_error(err, "muted");
 }
 
 void cmd_toggle_shuffle(void)

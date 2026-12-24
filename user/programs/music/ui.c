@@ -32,7 +32,6 @@
  */
 #include "music.h"
 
-#define BAR_ROOM     24             /* right of the table: its scroll bar     */
 #define ROWS_SHOWN   256            /* rows or tiles a frame can show         */
 #define TABLE_X      12             /* the table's left, in the main area     */
 
@@ -225,7 +224,6 @@ static struct art_ref now_ref, prop_ref;
 static struct kui_painter now_p, prop_p;
 static struct mark_ref mark_ref;
 static struct kui_painter mark_p;
-static const struct kui_painter overlay_p = { 0 };    /* draws nothing */
 static const struct kui_painter nothing_p = { 0 };
 static uint8_t grip_edge[ROWS_SHOWN];
 static struct kui_painter grip_painters[ROWS_SHOWN];
@@ -478,7 +476,7 @@ static void table_header(kui_ui *ui, const struct columns *c)
                        .text_align = i == COL_TIME || i == COL_YEAR ? KUI_END : KUI_START);
         }
     }
-    kui_column(ui, .width = KUI_GROW, .pad = { .left = TABLE_X, .right = BAR_ROOM })
+    kui_column(ui, .width = KUI_GROW, .pad = { .left = TABLE_X, .right = LIST_BAR_ROOM })
         kui_separator(ui);
 }
 
@@ -578,9 +576,13 @@ static void song_row(kui_ui *ui, uint32_t row, uint32_t slot, const struct colum
                 uint8_t edge = 0;
                 if (app.dragging && app.drop_row == (long)row && app.drop_row != app.drag_row)
                     edge = app.drop_row > app.drag_row ? 2 : 1;
+                /* (the wheel is the list's: kui 1.6 KUI_WHEEL_PASSES; it
+                 * was swallowed here, so the queue didn't scroll under
+                 * the pointer) */
                 kui_custom(ui, KUI_KEY("grip"), .width = KUI_GROW, .height = KUI_GROW,
                            .painter = grip_painter(slot, edge), .msg = MSG_ROW_BASE + row,
-                           .flags = KUI_TRACK, .name = "Drag to move in the queue");
+                           .flags = KUI_TRACK | KUI_WHEEL_PASSES,
+                           .name = "Drag to move in the queue");
             }
         }
     }
@@ -625,10 +627,6 @@ static void tile(kui_ui *ui, uint32_t t, uint32_t slot)
                          .height = KUI_FIXED(20), .pad = { .left = 2, .right = 2 },
                          .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
             }
-            /* one click opens it, as before; the keys only choose */
-            kui_custom(ui, KUI_KEY("open"), .width = KUI_GROW, .height = KUI_GROW,
-                       .painter = &overlay_p, .msg = MSG_TILE_BASE + t, .flags = KUI_TRACK,
-                       .name = name);
         }
     }
 }
@@ -669,7 +667,7 @@ static void empty_page(kui_ui *ui)
 
 static void body(kui_ui *ui)
 {
-    int32_t list_w = app.main_w - TABLE_X - BAR_ROOM;
+    int32_t list_w = app.main_w - TABLE_X - LIST_BAR_ROOM;
     struct columns c;
     columns_for(list_w > 0 ? list_w : 0, &c);
     bool tiles = showing_tiles();
@@ -691,8 +689,8 @@ static void body(kui_ui *ui)
              .variant = tiles ? KUI_LIST_TILES : 0,
              .item_height = tiles ? TILE_H : ROW_H, .item_width = tiles ? TILE_W : 0,
              .gap = tiles ? TILE_GAP : 0,
-             .pad = tiles ? (struct kui_edges){ .left = 16, .top = 8, .right = BAR_ROOM }
-                          : (struct kui_edges){ .left = TABLE_X, .right = BAR_ROOM }) {
+             .pad = tiles ? (struct kui_edges){ .left = 16, .top = 8, .right = LIST_BAR_ROOM }
+                          : (struct kui_edges){ .left = TABLE_X, .right = LIST_BAR_ROOM }) {
         for (uint32_t i = in.first; i < in.first + in.count && i < count; i++) {
             if (i - in.first >= ROWS_SHOWN)
                 break;
@@ -853,11 +851,12 @@ static void bar_right(kui_ui *ui)
         }
         if (show_volume) {
             char vol[48];
-            snprintf(vol, sizeof vol, "Volume: %u%%%s", app.volume, app.muted ? ", muted" : "");
+            snprintf(vol, sizeof vol, "Music volume: %u%%%s", app.volume, app.muted ? ", muted" : "");
             kui_custom(ui, KUI_KEY("mute"), .width = KUI_FIXED(32), .height = KUI_FIXED(32),
                        .painter = bar_painter(BP_MUTE), .msg = MSG_MUTE,
                        .flags = KUI_FOCUSABLE | KUI_TRACK | (app.no_device ? KUI_DISABLED : 0),
-                       .name = app.muted ? "Unmute" : "Mute", .tooltip = "Mute (M)");
+                       .name = app.muted ? "Unmute Music" : "Mute Music",
+                       .tooltip = "Mute Music (M); the other sound plays on");
             kui_box(ui, .width = KUI_FIXED(8));
             kui_column(ui, KUI_KEY("level"), .width = KUI_FIXED(104), .height = KUI_FIXED(44),
                        .align_y = KUI_CENTER) {
