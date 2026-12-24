@@ -394,6 +394,7 @@ struct xhci {
     bool     mapped;                    /* cap is our mapping of BAR 0     */
     uint32_t ev_dequeue, ev_cycle;
     uint8_t  port_major[MAX_PORTS + 1]; /* 2 or 3 (USB version), 0 = unknown */
+    uint32_t camera_ports_off;          /* camera_port_off (tests)               */
     struct usb_device *port_device[MAX_PORTS + 1];
     uint8_t  port_failed[MAX_PORTS + 1]; /* attempts that failed */
     bool     unsupported;               /* attach(): a device we can't use */
@@ -1035,6 +1036,8 @@ static uint32_t control_into(struct xhci *x, struct usb_device *d, uint8_t type,
     if (x->test_control != NULL)                /* pretend hardware only */
         return x->test_control(x->test_control_context, type, request, value, index, d->buf,
                                length);
+    /* One Data TRB: never across a 64 KiB boundary (xHCI 6.4.1). */
+    KASSERT(length == 0 || (data >> 16) == ((data + length - 1) >> 16));
     bool in = (type & 0x80) != 0;
     uint64_t setup = type | (uint64_t)request << 8 | (uint64_t)value << 16 |
                      (uint64_t)index << 32 | (uint64_t)length << 48;
@@ -1726,6 +1729,18 @@ void usbv_release(struct usbv *v)
     kfree(v);
 }
 
+size_t xhci_dma_window(uint64_t phys, size_t room, size_t want)
+{
+    if (want == 0 || want > room || want > 0x10000)
+        return SIZE_MAX;
+    uint64_t next = (phys | 0xFFFFull) + 1;     /* the first boundary after phys */
+    if (phys + want <= next)
+        return 0;                               /* from the start */
+    if (next - phys <= room - want && ((next + want - 1) >> 16) == (next >> 16))
+        return (size_t)(next - phys);           /* from the boundary */
+    return SIZE_MAX;
+}
+
 /* Read the whole configuration descriptor (`total` bytes) into memory of
  * its own, for a camera (CAMERAS). NULL if it can't be had. */
 static uint8_t *read_config(struct xhci *x, struct usb_device *d, uint16_t total,
@@ -1738,16 +1753,23 @@ static uint8_t *read_config(struct xhci *x, struct usb_device *d, uint16_t total
     if (want <= PAGE_SIZE) {
         memcpy(copy, d->buf, want);             /* read already */
     } else {
+        /* One Data TRB must not cross a 64 KiB boundary (xHCI 1.2 sections
+         * 4.11.7.1 and 6.4.1), and the page allocator gives any run of
+         * pages. Twice the room is taken: a run of 2n pages crosses at
+         * most one boundary (2n <= 8 pages < 64 KiB), so one side of it
+         * holds n whole pages that cross none (xhci_dma_window). */
+        size_t room = 2 * ALIGN_UP(want, PAGE_SIZE);
         phys_addr_t phys;
-        void *big = dma_alloc_coherent(x->pci, want, x->addr64 ? 0 : DMA_32BIT, &phys);
-        uint32_t code = big == NULL ? CC_BROKEN
-                      : control_into(x, d, 0x80, 6, 2u << 8, 0, (uint16_t)want, phys);
+        void *big = dma_alloc_coherent(x->pci, room, x->addr64 ? 0 : DMA_32BIT, &phys);
+        size_t at = big == NULL ? 0 : xhci_dma_window(phys, room, want);
+        uint32_t code = big == NULL || at == SIZE_MAX ? CC_BROKEN
+                      : control_into(x, d, 0x80, 6, 2u << 8, 0, (uint16_t)want, phys + at);
         if (code == CC_SUCCESS)
-            memcpy(copy, big, want);
+            memcpy(copy, (uint8_t *)big + at, want);
         /* A device broken meanwhile may still write it: then it is never
          * freed (and not listed in x->kept, which holds single pages). */
         if (big != NULL && !d->broken)
-            dma_free_coherent(big, want);
+            dma_free_coherent(big, room);
         if (code != CC_SUCCESS) {
             kfree(copy);
             return NULL;
@@ -2140,6 +2162,26 @@ static void publish_devices(struct xhci *x)
     spin_unlock_irqrestore(&x->summary_lock, flags);
 }
 
+/* A broken camera's light (a review found it could stay on): disabling
+ * its slot stops the controller's transfers, but the camera keeps its
+ * streaming alternate setting, and nothing can tell it otherwise - its
+ * control endpoint is what broke. So its USB 2 port is disabled (PED
+ * written 1, xHCI 1.2 section 5.4.8): no more SOFs, and a device without
+ * bus activity for 3 ms suspends (USB 2.0 section 7.1.7.6), where it may
+ * draw only suspend current - the sensor and its light go off. A USB 3
+ * port can't be disabled that way (Linux's xhci-hub.c leaves SuperSpeed
+ * ports enabled too); laptop webcams are USB 2 (K692 notes it). Plugged
+ * in again, the port is reset and the camera attached afresh. */
+static void camera_port_off(struct xhci *x, uint32_t port)
+{
+    if (x->port_major[port] == 3)
+        return;
+    uint32_t v = port_read(x, port);
+    port_write(x, port, (v & (PORT_KEEP)) | PORT_ENABLED);
+    x->camera_ports_off++;
+    klog_warn("USB: port %u: the broken camera's port is turned off (its light with it)", port);
+}
+
 /* Devices marked broken (recover_endpoint): forgotten, pages kept; the
  * port is not tried again until the device is plugged in again. Lock
  * held, controller not failed (its reset forgets every device anyway). */
@@ -2152,6 +2194,7 @@ static void retire_broken(struct xhci *x)
             continue;
         x->port_device[port] = NULL;
         x->port_failed[port] = ATTACH_TRIES;
+        bool camera = d->camera != NULL;
         video_gone(d, true);
         if (d->hid_count > 0) {
             char id[16];
@@ -2161,6 +2204,8 @@ static void retire_broken(struct xhci *x)
         /* The slot is disabled (stopping all its endpoints) if the
          * controller will; the pages stay either way. */
         command(x, 0, TRB_TYPE(TRB_DISABLE_SLOT) | (uint32_t)d->slot << 24, NULL);
+        if (camera)
+            camera_port_off(x, port);
         device_forget_keeping_pages(x, d, "could not be recovered");
         any = true;
     }
@@ -3093,6 +3138,8 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out)
 {
     memset(out, 0, sizeof *out);
     mutex_lock(&x->lock);
+    out->ports_off = x->camera_ports_off;
+    out->portsc = rd32(x->op, OP_PORTSC(1));
     const struct usb_device *d = &x->devices[0];
     const struct video_stream *s = &d->stream;
     if (d->used) {
@@ -3116,6 +3163,16 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out)
                 out->trb_control = s->ring.trbs[0].control;
         }
     }
+    mutex_unlock(&x->lock);
+}
+
+void xhci_test_fake_break_camera(struct xhci *x)
+{
+    mutex_lock(&x->lock);
+    if (x->devices[0].used)
+        x->devices[0].broken = true;
+    retire_broken(x);
+    publish_devices(x);
     mutex_unlock(&x->lock);
 }
 

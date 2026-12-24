@@ -171,8 +171,9 @@ static int64_t info_call(uint64_t out)
     if (info.flags & CAMERA_OFF) {
         /* The switch decides before any answer (abi/camera.h). */
         info.access = CAMERA_ACCESS_REFUSED;
-        strlcpy(info.rule, "the camera is turned off (Settings > Privacy > Camera)",
-                sizeof info.rule);
+        strlcpy(info.rule, (info.flags & CAMERA_SWITCH_UNREAD) ?
+                "refused: the camera switch can't be read yet, so the camera stays off" :
+                "the camera is turned off (Settings > Privacy > Camera)", sizeof info.rule);
     } else if (who.kernel) {
         info.access = CAMERA_ACCESS_ALLOWED;
         strlcpy(info.rule, "the kernel itself", sizeof info.rule);

@@ -97,6 +97,11 @@ static int refused(struct camapp *c, int err)
         camapp_notice(c, true, "The camera isn't allowed for this app.");
         return err;
     }
+    if ((info.flags & CAMERA_OFF) && (info.flags & CAMERA_SWITCH_UNREAD)) {
+        camapp_notice(c, true, "The camera switch can't be read yet, so the camera stays "
+                      "off. Try again in a little while.");
+        return err;
+    }
     if (info.flags & CAMERA_OFF) {
         camapp_notice(c, true, "The camera is turned off for every app. Turn it on in "
                       "Settings > Privacy & Security > Camera.");

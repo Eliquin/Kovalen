@@ -142,6 +142,7 @@ KTEST(xhci_given_up_after_its_rings_keeps_its_pages)
  * ===================================================================== */
 #include "drivers/usb/xhci.h"
 #include "drivers/timer.h"
+#include "lib/kprintf.h"
 #include "mm/memory.h"
 #include "sync/mutex.h"
 #include "abi/hwinfo.h"
@@ -585,6 +586,8 @@ struct fake_camera {
     bool     committed;
     uint8_t  shutter;
     uint32_t refuse_commit;             /* answer the commit with a STALL    */
+    uint32_t slow_stop_ms;              /* SET_INTERFACE 0 takes this long   */
+    uint32_t slow_shutter_ms;           /* the privacy GET_CUR takes this long */
 };
 
 static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint16_t value,
@@ -593,7 +596,9 @@ static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint
     struct fake_camera *c = context;
     if (type == 0x01 && request == 11) {            /* SET_INTERFACE */
         if (index == 1) {
-            c->alt = (uint8_t)value;
+            if (value == 0 && c->slow_stop_ms != 0)
+                thread_sleep_ms(c->slow_stop_ms);   /* widen the stop's window */
+            __atomic_store_n(&c->alt, (uint8_t)value, __ATOMIC_RELEASE);
             c->alt_changes++;
         }
         return 1;
@@ -619,6 +624,8 @@ static uint32_t camera_answer(void *context, uint8_t type, uint8_t request, uint
         return 1;
     }
     if (type == 0xA1 && request == 0x81 && value == 0x1100 && index == 0x0100 && length == 1) {
+        if (c->slow_shutter_ms != 0)
+            thread_sleep_ms(c->slow_shutter_ms);
         data[0] = c->shutter;                       /* privacy control */
         return 1;
     }
@@ -852,4 +859,245 @@ KTEST(a_usb_camera_streams_through_the_controller_and_turns_off)
     dma_get_stats(&after);
     KCHECK_EQ(after.buffers, before.buffers);
     camera_test_switch_persist(true);
+}
+
+/* Wait (at most `ms`) for the camera's setting to become 0. */
+static bool alt_becomes_zero(const struct fake_camera *c, uint32_t ms)
+{
+    for (uint32_t i = 0; i < ms; i++) {
+        if (__atomic_load_n(&c->alt, __ATOMIC_ACQUIRE) == 0)
+            return true;
+        thread_sleep_ms(1);
+    }
+    return __atomic_load_n(&c->alt, __ATOMIC_ACQUIRE) == 0;
+}
+
+static int shutter_reader(void *argument)
+{
+    (void)argument;
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    return 0;
+}
+
+/* A review found: a failed stream kept its device streaming (the light
+ * on) until its program next called, and the indicator didn't list it;
+ * a broken camera's light could stay on after its slot was disabled.
+ * Now the camera's own thread stops a failed stream at once, it is listed
+ * until then, and a broken camera's USB 2 port is turned off. */
+KTEST(a_failed_usb_camera_is_stopped_at_once_and_a_broken_ones_port_turned_off)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    unsigned cameras = camera_test_devices();
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+
+    /* One shutter read at a time (a review: a flood of INFO calls each
+     * read it, holding the driver's lock in front of a stop): a second
+     * caller while one reads takes the last value, at once. */
+    cam.slow_shutter_ms = 60;
+    camera_test_forget_shutter();
+    uint64_t reads = camera_test_shutter_reads();
+    struct thread *reader = thread_create("camera shutter", shutter_reader, NULL);
+    KCHECK(reader != NULL);
+    for (int i = 0; i < 1000 && camera_test_shutter_reads() == reads; i++)
+        thread_sleep_ms(1);
+    uint64_t t0 = timer_uptime_ms();
+    struct camera_info quick;
+    memset(&quick, 0, sizeof quick);
+    camera_state(&quick);
+    uint64_t took = timer_uptime_ms() - t0;
+    KCHECK_EQ(thread_join(reader), 0);
+    KCHECK_EQ(camera_test_shutter_reads(), reads + 1);
+    KCHECK(took < 40);
+    cam.slow_shutter_ms = 0;
+
+    /* The endpoint halts; the program never calls again. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+    uint64_t ended = camera_test_ender_ended();
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 6, NULL, 0), 0);
+    /* While its setting is still 3 (the controller's lock held: nothing
+     * can change it), it is listed as in use, with its program. */
+    mutex_lock(xhci_test_fake_lock(x));
+    if (__atomic_load_n(&cam.alt, __ATOMIC_ACQUIRE) != 0) {
+        struct camera_entry list[CAMERA_LIST_MAX];
+        KCHECK(camera_list(list, CAMERA_LIST_MAX) >= 1);
+        KCHECK_EQ(list[0].streams, 1u);
+        struct camera_info info;
+        memset(&info, 0, sizeof info);
+        camera_state(&info);
+        KCHECK(info.flags & CAMERA_IN_USE);
+    }
+    mutex_unlock(xhci_test_fake_lock(x));
+    KCHECK(alt_becomes_zero(&cam, 2000));           /* no call of the program's */
+    for (int i = 0; i < 2000 && camera_test_ender_ended() == ended; i++)
+        thread_sleep_ms(1);
+    KCHECK_EQ(camera_test_ender_ended(), ended + 1);
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(!(info.flags & CAMERA_IN_USE));
+    struct camera_frame fr;
+    KCHECK_EQ(camera_frame(s, 0, &fr), -EIO);       /* the program learns */
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK(!v.configured);
+    kobject_put(s);
+
+    /* The device breaks while streaming: its port is turned off. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    KCHECK(feed_picture(x, 0, 88, 20));
+    xhci_test_fake_video(x, &v);
+    uint32_t off_before = v.ports_off;
+    xhci_test_fake_break_camera(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.ports_off, off_before + 1);
+    KCHECK(v.portsc & 2u);                          /* PED written 1: disable */
+    KCHECK_EQ(camera_frame(s, 100, &fr), -EIO);
+    KCHECK_EQ(camera_test_devices(), cameras);
+    kobject_put(s);
+
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    camera_test_switch_persist(true);
+}
+
+/* A review found a panic: the last handle's put stops the device while
+ * the stream is still current with no reference left, and a STOP, the
+ * switch or a revoke then took a reference to it (kobject_get at 0).
+ * Here one thread closes streams while another keeps ending them, with
+ * a slow stop to keep the window open. */
+static volatile bool racer_done;
+static volatile uint64_t racer_rounds;
+
+static int camera_racer(void *argument)
+{
+    (void)argument;
+    uint64_t i = 0;
+    while (!__atomic_load_n(&racer_done, __ATOMIC_ACQUIRE)) {
+        switch (i++ % 3) {
+        case 0:
+            (void)camera_set_off(true);
+            (void)camera_set_off(false);
+            break;
+        case 1:
+            (void)camera_stop_pid(0);
+            break;
+        default:
+            (void)camera_stop_subject(0, "kernel");
+            break;
+        }
+        __atomic_fetch_add(&racer_rounds, 1, __ATOMIC_RELAXED);
+        thread_yield();
+    }
+    return 0;
+}
+
+KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    cam.slow_stop_ms = 1;
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    __atomic_store_n(&racer_done, false, __ATOMIC_RELEASE);
+    racer_rounds = 0;
+    struct thread *t = thread_create("camera racer", camera_racer, NULL);
+    KCHECK(t != NULL);
+    /* Until 200 streams were closed, at most 10 s: each close stops the
+     * device for at least 1 ms with no reference left, and the racer runs
+     * meanwhile (on one CPU, while the closer sleeps). */
+    uint32_t opened = 0;
+    int bad_open = 0;
+    uint64_t raced = camera_test_raced_destroys();
+    uint64_t until = timer_uptime_ms() + 10000;
+    while (opened < 200 && timer_uptime_ms() < until && bad_open == 0) {
+        struct kobject *s = NULL;
+        int err = camera_open(&who, &want, &s);
+        if (err != 0 && err != -EACCES && err != -EBUSY)
+            bad_open = err;
+        if (err != 0) {
+            thread_sleep_ms(1);
+            continue;
+        }
+        opened++;
+        kobject_put(s);                             /* the last handle, mostly */
+    }
+    __atomic_store_n(&racer_done, true, __ATOMIC_RELEASE);
+    int joined = thread_join(t);
+    raced = camera_test_raced_destroys() - raced;
+    bool off_at_end = alt_becomes_zero(&cam, 100);
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    /* The pretend controller stopped before any check can end the test. */
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    camera_test_switch_persist(true);
+    kprintf("  camera race: %u streams closed, %lu endings raced them, %lu met a stream "
+            "being destroyed\n", opened, (unsigned long)racer_rounds, (unsigned long)raced);
+    KCHECK_EQ(bad_open, 0);
+    KCHECK_EQ(joined, 0);
+    KCHECK(opened >= 50);
+    KCHECK(raced > 0);                              /* the window was really hit */
+    KCHECK(off_at_end);
+    KCHECK(!(info.flags & CAMERA_IN_USE));
+    KCHECK(!(info.flags & CAMERA_OFF));
+    KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/* A review found that a camera's long configuration descriptor was read
+ * with one Data TRB into any run of pages, which may cross a 64 KiB
+ * boundary (xHCI 6.4.1 forbids it). read_config takes twice the room and
+ * xhci_dma_window picks a side that crosses none; control_into asserts
+ * the rule for every transfer. */
+KTEST(xhci_dma_window_never_crosses_64_kib)
+{
+    const size_t want = 16384, room = 2 * 16384;
+    /* Every page-aligned start within a few boundaries. */
+    for (uint64_t phys = 0x100000; phys < 0x100000 + 4 * 0x10000; phys += 4096) {
+        size_t at = xhci_dma_window(phys, room, want);
+        KCHECK(at != SIZE_MAX);
+        KCHECK(at + want <= room);
+        uint64_t first = phys + at, last = phys + at + want - 1;
+        KCHECK_EQ(first >> 16, last >> 16);
+    }
+    /* Odd sizes, and sizes that can't fit. */
+    for (size_t w = 4097; w <= 16384; w += 1531) {
+        size_t r = 2 * ((w + 4095) & ~(size_t)4095);
+        for (uint64_t phys = 0x2F000; phys < 0x52000; phys += 4096) {
+            size_t at = xhci_dma_window(phys, r, w);
+            KCHECK(at != SIZE_MAX);
+            KCHECK_EQ((phys + at) >> 16, (phys + at + w - 1) >> 16);
+        }
+    }
+    KCHECK_EQ(xhci_dma_window(0xF000, 8192, 8192), SIZE_MAX);   /* crosses, no room */
+    KCHECK_EQ(xhci_dma_window(0x10000, 8192, 8192), 0u);
+    KCHECK_EQ(xhci_dma_window(0, 4096, 0), SIZE_MAX);
+    KCHECK_EQ(xhci_dma_window(0, 0x20000, 0x10001), SIZE_MAX);
 }

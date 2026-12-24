@@ -233,6 +233,9 @@ _Static_assert(sizeof(struct camera_entry) == 112, "ABI: camera_entry");
 #define CAMERA_SHUTTER      (1u << 4)   /* its privacy shutter is closed
                                            (the camera reports it: UVC's
                                            privacy control)                   */
+#define CAMERA_SWITCH_UNREAD (1u << 5)  /* with CAMERA_OFF: the stored switch
+                                           can't be read yet, so the camera
+                                           counts as off until it can          */
 
 /* camera_info.access: may the CALLER use the camera? */
 enum camera_access {

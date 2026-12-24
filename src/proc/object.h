@@ -20,6 +20,7 @@
 #define PROC_OBJECT_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "sync/spinlock.h"
 
 enum kobject_type {
@@ -72,6 +73,12 @@ void kobject_init(struct kobject *object, enum kobject_type type,
                   const struct kobject_ops *ops);
 void kobject_get(struct kobject *object);
 void kobject_put(struct kobject *object);
+/* A reference, unless the last one is already gone (the object is being
+ * destroyed): for a registry that lists an object without holding a
+ * reference to it and drops it from its destroy (camera.c's current
+ * stream). The memory must still be valid: the caller holds the lock
+ * the destroy takes before freeing. false: leave the object alone. */
+bool kobject_try_get(struct kobject *object);
 
 /* Per process. The desktop needs a few per window (a port to each
  * program, the window's shared memory), so this is generous. */

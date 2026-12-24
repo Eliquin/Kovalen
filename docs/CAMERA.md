@@ -83,6 +83,20 @@ stay with it (the controller may still write them) until the device is
 freed. An unplug (or a controller restart) marks the stream gone; the
 reader then gets `-EIO`.
 
+When the stream is given up (a stall, an error flood), the controller's
+thread can't call the driver back, so the camera layer's own thread
+(`camera-end`) stops it at once - SET_INTERFACE 0, the light off -
+without waiting for the program to call; until then it stays listed as
+in use, with Stop. A camera whose device breaks (its control endpoint
+can't be recovered) has its slot disabled and its USB 2 port turned off
+(PED, xHCI 5.4.8): with no more SOFs it suspends (USB 2.0 7.1.7.6) and
+its light goes off; a USB 3 port is left enabled (K692).
+
+The long configuration descriptor (more than a page) is read with one
+Data TRB, which must not cross a 64 KiB boundary (xHCI 6.4.1): the
+buffer is twice the size and the side that crosses none is used
+(`xhci_dma_window`); every control transfer asserts the rule.
+
 **Bulk-streaming cameras** (a few UVC cameras stream on a bulk endpoint)
 are reported, but not streamed yet (K693): the report says "Kovalen
 can't show its picture: it streams over a bulk endpoint (PLAN.md K693)".
@@ -134,6 +148,12 @@ driver's locks (uvc's, then the controller's), before the layer's state
 lock, before the sink's spinlock (the payload path, called from the
 controller's thread). The state lock is never held across a driver call.
 
+The current stream holds no reference: the handle's last put stops the
+device while it is still current (so nothing else can start it
+meanwhile), and whoever ends a stream from the list (STOP, the switch,
+a revoke, the ender) takes it with `kobject_try_get`, leaving it alone at
+0 - its destroy is already turning the light off.
+
 ## 5. Who may use the camera
 
 The microphone's rules (docs/AUDIO.md section 3), with answers of their
@@ -152,7 +172,9 @@ write a second):
 - **The camera switch** (Settings > Privacy & Security > Camera, or
   `camera off`): off, no program gets a picture and an open stream ends
   at once. Kept across restarts (`camera-switch`, "on" or "off"; a
-  damaged file reads as off). Off is anyone's; on is the person's only.
+  damaged file reads as off; a file that can't be read at all - an I/O
+  error - counts as off, says so, CAMERA_SWITCH_UNREAD, and is read
+  again at the next call). Off is anyone's; on is the person's only.
 - Settings lists the apps that asked: Turn off (deny; ends its stream at
   once) and Forget (asked again). Allowing happens only in the question
   window.
@@ -202,6 +224,14 @@ QEMU has no USB video device, so the camera is tested on fakes:
   service and overruns, stop (light off: setting 0; endpoint dropped),
   the switch, a stall, a refused commit, permissions, an unplug
   mid-stream, and that every DMA buffer is given back.
+- **KTESTs from the review** (24 December 2026):
+  `a_failed_usb_camera_is_stopped_at_once_and_a_broken_ones_port_turned_off`
+  (one shutter read at a time; a stalled stream stopped by the ender
+  with no call of the program's, listed until then; a broken camera's
+  port turned off), `a_closing_camera_stream_races_the_switch_and_stop_safely`
+  (400 last-handle closes with a slow stop against a thread switching
+  off, stopping and revoking), `xhci_dma_window_never_crosses_64_kib`,
+  and `camera_switch_that_cant_be_read_keeps_the_camera_off`.
 - **KTESTs in `uvc_parse_test.c`**: descriptors (good and lying), probe
   round trips in all three UVC versions, and the payload assembler.
 - **Fuzzer `uvc`** (`make fuzz-drivers-uvc`; in `fuzz-check-drivers`):

@@ -31,10 +31,31 @@
  * (camera_unregister). The device is stopped - its light goes off - at
  * once wherever the ending runs in a thread that may call the driver
  * (a system call); where it can't (the controller's thread, holding the
- * controller's lock: unplugged, failed), the stream is marked and the
- * device stopped by the reader's next call or the handle's end. A
- * stopped stream leaves `current` only once its device stopped, so the
- * next OPEN never finds the device still streaming.
+ * controller's lock), the stream is marked and: a failed camera's
+ * stream is stopped at once by the camera's own thread ("camera-end",
+ * THE ENDER), and stays current - so listed for the indicator, with
+ * Stop - until its device stopped; an unplugged camera's stream leaves
+ * `current` at once (the device is gone; the controller turned its port
+ * off if it broke) and the rest is let go by the reader's next call or
+ * the handle's end. A stopped stream leaves `current` only once its
+ * device stopped, so the next OPEN never finds the device still
+ * streaming.
+ *
+ * THE LAST HANDLE AND `current` (a review found the panic): `current`
+ * holds no reference. The handle's last put starts stream_destroy, which
+ * stops the device - slow USB work - while the stream is still current,
+ * so no other OPEN can start the device meanwhile. Whoever takes the
+ * stream from `current` (stop_where, the ender) therefore uses
+ * kobject_try_get: at 0 the destroy is ending it already, and its light
+ * goes off as that destroy finishes. The memory stays valid as long as
+ * cam.lock is held: the destroy clears `current` under it before freeing.
+ *
+ * THE SWITCH WHILE IT CAN'T BE READ: with a store whose camera switch
+ * can't be read (an I/O error, not "no file"), the camera counts as off
+ * (CAMERA_OFF | CAMERA_SWITCH_UNREAD) and the read is tried again at the
+ * next call: what the person said is never assumed. With no store at all
+ * nothing the person said can be on the disk, so the default (on), or
+ * what they set since the start, holds.
  *
  * A RACE WITH A REVOKE: as for the microphone (capture.c): OPEN checks
  * the permission, and checks it again (cam_allowed_now) while it makes
@@ -63,6 +84,7 @@
 #include "proc/shm.h"
 #include "security/security.h"
 #include "sched/wait.h"
+#include "sched/thread.h"
 #include "sched/poll.h"
 #include "sync/mutex.h"
 #include "sync/spinlock.h"
@@ -120,6 +142,10 @@ static struct {
     struct camera_stream *current;          /* the stream using the camera  */
     bool     opening;                       /* an OPEN is on its way        */
     bool     off, switch_loaded, persist;
+    bool     switch_unread;                 /* the store's switch failed to read */
+    int      test_read_fault;               /* tests: the switch read fails so  */
+    bool     shutter_reading;               /* one shutter read at a time       */
+    uint64_t shutter_reads;                 /* how many were made (tests)       */
     bool     broken;                        /* the last camera to go failed */
     uint32_t opened;
     uint64_t last_live_ns;
@@ -174,7 +200,8 @@ static void switch_load_locked(void)
         return;                                 /* asked again later */
     void *data = NULL;
     size_t size = 0;
-    int err = security_store_read(SWITCH_FILE, 64, &data, &size);
+    int err = cam.test_read_fault != 0 ? cam.test_read_fault
+                                       : security_store_read(SWITCH_FILE, 64, &data, &size);
     if (err == 0) {
         if (size == 4 && memcmp(data, "off\n", 4) == 0)
             cam.off = true;
@@ -187,11 +214,18 @@ static void switch_load_locked(void)
         }
     } else if (err != -ENOENT) {
         kfree(data);
-        klog_warn("Camera: the camera switch can't be read (%s); asked again later",
-                  error_name(err));
+        /* Fail closed (THE SWITCH WHILE IT CAN'T BE READ). */
+        if (!cam.switch_unread)
+            klog_warn("Camera: the camera switch can't be read (%s); the camera stays off "
+                      "until it can", error_name(err));
+        cam.off = true;
+        cam.switch_unread = true;
         return;
+    } else {
+        cam.off = false;                        /* never set: on, the default */
     }
     kfree(data);
+    cam.switch_unread = false;
     cam.switch_loaded = true;
 }
 
@@ -202,6 +236,71 @@ bool camera_is_off(void)
     bool off = cam.off;
     mutex_unlock(&cam.lock);
     return off;
+}
+
+/* -------------------------------------------------------- the ender -- */
+
+/* THE ENDER: a kernel thread that stops a failed camera's stream at once,
+ * since camera_sink_failed runs where the driver can't be called (the
+ * controller's lock). Started by the first OPEN; it sleeps (idle) until
+ * asked. */
+static struct wait_queue ender_queue = WAIT_QUEUE_INIT(ender_queue, "camera ender");
+static bool ender_asked;                    /* wake_lock */
+static bool ender_started;                  /* ender_lock */
+static uint64_t ender_ended;                /* streams it stopped (tests)   */
+static uint64_t raced_destroys;             /* cam.lock: stop_where met one at 0 */
+
+static void stream_end(struct camera_stream *s);
+
+static void ender_ask(void)
+{
+    uint64_t f = spin_lock_irqsave(&wake_lock);
+    ender_asked = true;
+    wait_queue_wake_all(&ender_queue);
+    spin_unlock_irqrestore(&wake_lock, f);
+}
+
+static __attribute__((noreturn)) int ender_thread(void *argument)
+{
+    (void)argument;
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&wake_lock);
+        while (!ender_asked)
+            (void)wait_queue_wait_idle(&ender_queue, &wake_lock, WAIT_FOREVER);
+        ender_asked = false;
+        spin_unlock_irqrestore(&wake_lock, f);
+        mutex_lock(&cam.lock);
+        struct camera_stream *s = cam.current;
+        bool take = s != NULL &&
+                    __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == STATE_BROKEN &&
+                    kobject_try_get(&s->object);
+        mutex_unlock(&cam.lock);
+        if (!take)
+            continue;                           /* ended meanwhile, or being destroyed */
+        stream_end(s);                          /* the light goes off now */
+        __atomic_fetch_add(&ender_ended, 1, __ATOMIC_RELAXED);
+        kobject_put(&s->object);
+    }
+}
+
+/* Start the ender if it isn't (process context, no lock held). */
+static struct mutex ender_lock = MUTEX_INIT(ender_lock, "camera ender start");
+
+static int ender_start(void)
+{
+    mutex_lock(&ender_lock);
+    int err = 0;
+    if (!ender_started) {
+        struct thread *t = thread_create("camera-end", ender_thread, NULL);
+        if (t == NULL) {
+            err = -ENOMEM;                      /* the next OPEN tries again */
+        } else {
+            thread_detach(t);
+            ender_started = true;
+        }
+    }
+    mutex_unlock(&ender_lock);
+    return err;
 }
 
 /* ---------------------------------------------------------- devices -- */
@@ -360,6 +459,7 @@ void camera_sink_failed(struct camera_sink *sink, const char *why)
     uint32_t running = STATE_RUNNING;
     __atomic_compare_exchange_n(&s->state, &running, STATE_BROKEN, false, __ATOMIC_ACQ_REL,
                                 __ATOMIC_ACQUIRE);
+    ender_ask();                                /* its device stopped at once */
     wake_readers();
     poll_notify(&s->object);
 }
@@ -455,6 +555,9 @@ int camera_open(const struct camera_who *who, const struct camera_config *config
         return -EINVAL;
     if (!may_use(who))
         return -EACCES;
+    int ender = ender_start();
+    if (ender < 0)
+        return ender;
     /* Reserve the camera (ONE PROGRAM AT A TIME). */
     mutex_lock(&cam.lock);
     switch_load_locked();
@@ -665,8 +768,10 @@ size_t camera_list(struct camera_entry *out, size_t max)
 {
     size_t count = 0;
     mutex_lock(&cam.lock);
+    /* Current, whatever its state: a failed stream is listed until its
+     * device stopped (THE ENDER), since its light may still be on. */
     const struct camera_stream *s = cam.current;
-    if (s != NULL && __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == STATE_RUNNING) {
+    if (s != NULL) {
         if (count < max) {
             struct camera_entry *e = &out[count];
             memset(e, 0, sizeof *e);
@@ -711,10 +816,16 @@ static int stop_where(bool (*match)(const struct camera_stream *, const void *),
         mutex_unlock(&cam.lock);
         return 0;
     }
+    if (!kobject_try_get(&s->object)) {
+        /* Its last handle went: stream_destroy is stopping it (THE LAST
+         * HANDLE AND `current`). Ended all the same. */
+        raced_destroys++;
+        mutex_unlock(&cam.lock);
+        return 1;
+    }
     uint32_t running = STATE_RUNNING;
     __atomic_compare_exchange_n(&s->state, &running, STATE_STOPPED, false, __ATOMIC_ACQ_REL,
                                 __ATOMIC_ACQUIRE);
-    kobject_get(&s->object);
     mutex_unlock(&cam.lock);
     poll_notify(&s->object);
     wake_readers();
@@ -764,8 +875,7 @@ bool camera_in_use(uint32_t uid, const char *subject)
 {
     mutex_lock(&cam.lock);
     const struct camera_stream *s = cam.current;
-    bool found = s != NULL && s->uid == uid && strcmp(s->subject, subject) == 0 &&
-                 __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == STATE_RUNNING;
+    bool found = s != NULL && s->uid == uid && strcmp(s->subject, subject) == 0;
     mutex_unlock(&cam.lock);
     return found;
 }
@@ -785,6 +895,7 @@ int camera_set_off(bool off)
             klog_warn("Camera: the camera switch could not be saved (%s); it is %s until "
                       "the machine restarts", error_name(err), off ? "off" : "on");
         cam.switch_loaded = true;
+        cam.switch_unread = false;              /* the person's word decides now */
     }
     mutex_unlock(&cam.lock);
     if (off)
@@ -804,9 +915,10 @@ void camera_state(struct camera_info *info)
     if (dev == NULL && cam.count > 0)
         dev = cam.devices[0];
     const struct camera_stream *s = cam.current;
-    bool live = s != NULL && __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == STATE_RUNNING;
+    bool live = s != NULL;                      /* as camera_list */
     info->flags = (dev != NULL && dev->usable ? CAMERA_PRESENT : 0) |
                   (live ? CAMERA_IN_USE : 0) | (cam.off ? CAMERA_OFF : 0) |
+                  (cam.switch_unread ? CAMERA_SWITCH_UNREAD : 0) |
                   (cam.broken && dev == NULL ? CAMERA_BROKEN : 0);
     info->streams = live ? 1 : 0;
     if (dev != NULL) {
@@ -820,11 +932,16 @@ void camera_state(struct camera_info *info)
     info->last_ns = live ? timer_uptime_ns() : cam.last_live_ns;
     uint64_t now = timer_uptime_ms();
     bool cached = cam.shutter_ms != 0 && now - cam.shutter_ms < SHUTTER_CACHE_MS;
-    if (cached && cam.shutter_closed)
+    /* One read at a time: while one is on its way, others take the last
+     * value (a flood of INFO calls must not queue reads in front of the
+     * person's stop, which waits for the driver's lock). */
+    if ((cached || cam.shutter_reading) && cam.shutter_closed)
         info->flags |= CAMERA_SHUTTER;
-    if (!cached && dev != NULL && dev->has_shutter) {
+    if (!cached && !cam.shutter_reading && dev != NULL && dev->has_shutter) {
         shutter_dev = (struct camera_device *)dev;
         shutter_dev->ops->get(shutter_dev);
+        cam.shutter_reading = true;
+        cam.shutter_reads++;
     }
     mutex_unlock(&cam.lock);
     if (shutter_dev != NULL) {
@@ -834,6 +951,7 @@ void camera_state(struct camera_info *info)
         mutex_lock(&cam.lock);
         cam.shutter_closed = err == 0 && closed;
         cam.shutter_ms = timer_uptime_ms();
+        cam.shutter_reading = false;
         mutex_unlock(&cam.lock);
         if (err == 0 && closed)
             info->flags |= CAMERA_SHUTTER;
@@ -928,7 +1046,45 @@ void camera_test_switch_persist(bool persist)
     mutex_lock(&cam.lock);
     cam.persist = persist;
     cam.switch_loaded = !persist;
+    cam.switch_unread = false;
     if (!persist)
         cam.off = false;
+    mutex_unlock(&cam.lock);
+}
+
+void camera_test_switch_read_fault(int err)
+{
+    mutex_lock(&cam.lock);
+    cam.test_read_fault = err;
+    if (err != 0)
+        cam.switch_loaded = false;              /* read again, and fail */
+    mutex_unlock(&cam.lock);
+}
+
+uint64_t camera_test_ender_ended(void)
+{
+    return __atomic_load_n(&ender_ended, __ATOMIC_RELAXED);
+}
+
+uint64_t camera_test_raced_destroys(void)
+{
+    mutex_lock(&cam.lock);
+    uint64_t n = raced_destroys;
+    mutex_unlock(&cam.lock);
+    return n;
+}
+
+uint64_t camera_test_shutter_reads(void)
+{
+    mutex_lock(&cam.lock);
+    uint64_t n = cam.shutter_reads;
+    mutex_unlock(&cam.lock);
+    return n;
+}
+
+void camera_test_forget_shutter(void)
+{
+    mutex_lock(&cam.lock);
+    cam.shutter_ms = 0;
     mutex_unlock(&cam.lock);
 }

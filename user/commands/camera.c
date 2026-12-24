@@ -76,6 +76,7 @@ static int show_state(void)
         json_bool(&c, "present", present);
         json_string(&c, "device", info.device);
         json_bool(&c, "off", (info.flags & CAMERA_OFF) != 0);
+        json_bool(&c, "switch_unread", (info.flags & CAMERA_SWITCH_UNREAD) != 0);
         json_bool(&c, "shutter_closed", (info.flags & CAMERA_SHUTTER) != 0);
         json_bool(&c, "broken", (info.flags & CAMERA_BROKEN) != 0);
         json_bool(&c, "in_use", (info.flags & CAMERA_IN_USE) != 0);
@@ -101,12 +102,15 @@ static int show_state(void)
                       info.device[0] ? "found, but its picture can't be shown"
                       : (info.flags & CAMERA_BROKEN) ? "failed and let go"
                       : "none");
-        if (info.flags & CAMERA_OFF)
+        if (info.flags & CAMERA_SWITCH_UNREAD)
+            command_print(&c, "  The saved camera switch can't be read yet: off until it can.\n");
+        else if (info.flags & CAMERA_OFF)
             command_print(&c, "  The camera switch is off.\n");
         return command_end(&c);
     }
     command_print(&c, "Camera: %s%s%s\n", info.device,
-                  (info.flags & CAMERA_OFF) ? ", switched off" : "",
+                  (info.flags & CAMERA_SWITCH_UNREAD) ? ", off (its switch can't be read yet)"
+                  : (info.flags & CAMERA_OFF) ? ", switched off" : "",
                   (info.flags & CAMERA_SHUTTER) ? ", privacy shutter closed" : "");
     if (shown == 0)
         command_print(&c, "  Nobody uses it now.\n");

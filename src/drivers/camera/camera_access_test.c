@@ -132,3 +132,49 @@ KTEST(camera_switch_turns_off_for_everyone_and_is_kept)
     camera_test_switch_persist(true);
     KCHECK(!camera_is_off());
 }
+
+/* A review found that a store whose switch can't be read (an I/O error,
+ * not "no file") left the camera on although the person had turned it
+ * off. It fails closed now: off, and said why, until the read works. */
+KTEST(camera_switch_that_cant_be_read_keeps_the_camera_off)
+{
+    char path[FILE_PATH_MAX];
+    if (!security_store_path(path)) {
+        kprintf("  SKIPPED: no security store in this run\n");
+        return;
+    }
+    camera_test_switch_persist(true);
+    KCHECK_EQ(camera_set_off(false), 0);        /* the person said on */
+    camera_test_switch_read_fault(-EIO);
+    KCHECK(camera_is_off());
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(info.flags & CAMERA_OFF);
+    KCHECK(info.flags & CAMERA_SWITCH_UNREAD);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), -EACCES);
+    /* Still failing: still off, asked again each time. */
+    KCHECK(camera_is_off());
+    /* The read works again: what the store says ("on") decides. */
+    camera_test_switch_read_fault(0);
+    KCHECK(!camera_is_off());
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(!(info.flags & (CAMERA_OFF | CAMERA_SWITCH_UNREAD)));
+    /* The person's own word while it can't be read decides too. */
+    camera_test_switch_read_fault(-EIO);
+    camera_test_switch_persist(true);
+    KCHECK(camera_is_off());
+    KCHECK_EQ(camera_set_off(false), 0);
+    KCHECK(!camera_is_off());
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(!(info.flags & CAMERA_SWITCH_UNREAD));
+    camera_test_switch_read_fault(0);
+    camera_test_switch_persist(true);
+    KCHECK(!camera_is_off());
+}

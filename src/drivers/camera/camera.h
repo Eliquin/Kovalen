@@ -139,5 +139,13 @@ int     camera_report(char **out, size_t *length);
  * memory only) or not. */
 unsigned camera_test_devices(void);
 void     camera_test_switch_persist(bool persist);
+/* Tests: the store's switch reads fail with `err` (0: read it again for
+ * real); streams the ender stopped; shutter reads made; the shutter's
+ * cached value forgotten. */
+void     camera_test_switch_read_fault(int err);
+uint64_t camera_test_ender_ended(void);
+uint64_t camera_test_shutter_reads(void);
+uint64_t camera_test_raced_destroys(void);      /* a STOP met a closing stream */
+void     camera_test_forget_shutter(void);
 
 #endif

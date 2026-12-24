@@ -84,6 +84,8 @@ static void view(kui_ui *ui)
     char line[128];
     if (!cam.known)
         snprintf(line, sizeof line, "Kovalen could not say: %s", error_name(cam.error));
+    else if (off && (cam.info.flags & CAMERA_SWITCH_UNREAD))
+        strlcpy(line, "Off: the saved camera switch can't be read yet", sizeof line);
     else if (off)
         strlcpy(line, "Off: no app can use the camera", sizeof line);
     else if (!present)
