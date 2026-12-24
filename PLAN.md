@@ -1151,6 +1151,28 @@ needs. The order:
    the real driver is done only when the owner has checked it on the
    Legion (internal panel, an HDMI screen, a USB-C screen; hybrid and
    dGPU-only modes).
+   **SDL2 and a NES emulator (owner, 24 December 2026; K631).** SDL2
+   (zlib) with a Kovalen backend - video on our window protocol drawn
+   in software, keyboard, mouse and game controllers, sound on
+   `audio_stream_*`, timers and threads from musl - modelled on Redox's
+   Orbital driver (docs/REDOX_SURVEY.md); SDL2 is fetched and pinned by
+   SHA-256 and shipped only inside apps. Its first user is a NES
+   emulator (the owner's choice), as a `.kapp` in Kovalen-apps: a
+   maintained emulator under a permissive licence, chosen when the step
+   starts with its licence checked (candidates: TetaNES's core, Rust,
+   MIT/Apache-2.0, under our own frontend; a GPL one only as a separate
+   app with its full source published), credited to its creators in
+   its About box. No game files ship with it: the person brings their
+   own (from a USB stick: Kovalen reads FAT and exFAT); free homebrew
+   games may be used for its tests, where their licence allows.
+   ROM files are hostile input: checked (iNES/NES 2.0 header, sizes,
+   mappers it doesn't know refused with a clear message) and fuzzed.
+   Tests: SDL2's own test programs on Kovalen, the emulator's
+   `--selftest` (a homebrew test ROM's frames against golden images,
+   sound buffers, input), save states that survive a power cut; the
+   owner checks it on the Legion with a USB game controller and the
+   keyboard. Order: after the WordCraft groundwork, beside the egui
+   work (K610).
 3. **`wordcraft-cli`**: .docx to PDF, PNG and text, and inspecting
    documents - the proof that the engine runs here.
 4. **An egui backend for Kovalen**: our window protocol's input in,
@@ -3277,6 +3299,7 @@ confirming.
 | K582 | Custom painters not yet high-contrast aware (`kui_high_contrast`, TOOLKIT.md 1.5): Terminal's grid keeps its own grey ground and palette (ANSI colours are content, the ground and selection are not); Calendar's event chips keep white text on the event's colour (about 4:1, under 7:1). Notepad's selected text was fixed in TK9 (black on cyan). Paint's and System Monitor's scenes were not seen in high contrast (their self-tests set their own look after the app starts). The review's check of literal colours that are content (23 December 2026): Disks' partition colours were lost (fixed: a share's colour is content, and the Delete tool and banner edges use tokens); Paint's colour wells are swatches (kept); Calendar's event colours are in its custom-painted chips (kept, the text contrast above); System Monitor's graphs and charts (summary, power, thermal, sensors, diagnostics) are custom painters that keep their series colours but also their grounds and grid lines - open here; its status pills (a token's tint, the word inside says it) and Task Manager's heat colours give way to the window, as Windows' do; Calculator's key faces and Photos' backdrops are decoration and give way | TK9 | open |
 | K583 | At 150% text (Settings > Accessibility > Text size) the windows keep their 100% layout, as designed, but fixed widths cut words: Task Manager's "Run new task" (no ellipsis) and its numbers, Music's "Play all" and search hint, Calendar's toolbar ("T...", "Mo...", "+ Ne..."; Today and New event fixed by TK7's kui-measured buttons, its 150% picture updated at the merge; the Month tab still cut), Kondensar's Packed and Modified columns run together, Photos' title is cut at the top. Widths from `look_button_width` are measured at 100% text; they should be measured at the window's text size (or be FIT). Calendar's day numbers turned into "..." and were fixed in TK9. Terminal: K533 | TK9 | open |
 | K630 | The display step: a Comet Lake mode-setting driver (resolutions, refresh rates, outside screens over HDMI and USB-C/DisplayPort, page flips at vertical blank), the firmware's mode kept as the fallback, EDID treated as hostile (fuzzer), Settings > Display with a self-undoing mode change; display only, no 3D. Plan in the Rust/Redox steps ("The display step"); models: Redox's `ihdgd` (MIT) and Intel's PRMs | Display | planned (owner, 24 December 2026) |
+| K631 | SDL2 with a Kovalen backend (video in software, input and game controllers, sound), then a NES emulator as a `.kapp` in Kovalen-apps (permissive licence, credited; no game files shipped; ROMs fuzzed). Plan in the Rust/Redox steps ("SDL2 and a NES emulator") | Ports | planned (owner, 24 December 2026) |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |
