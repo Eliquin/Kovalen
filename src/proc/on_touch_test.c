@@ -31,6 +31,7 @@
 #include "mm/page_cache.h"
 #include "mm/pmm.h"
 #include "mm/leakcheck.h"
+#include "lib/kprintf.h"
 #include "sched/rgroup.h"
 #include "sched/thread.h"
 #include "abi/memory.h"
@@ -409,9 +410,19 @@ KTEST(memory_on_touch_a_refused_touch_ends_only_that_program)
     vfs_unlink("/tmp/maptest-on-touch");
     KCHECK_EQ(machine_committed(), m0);
     page_cache_reclaim(SIZE_MAX);
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    /* The block cache is left out (leakcheck.h, 9.: K375), as in
+     * proc_test.c: the two out-of-memory reports above go to the kernel
+     * log, which the log keeper writes to the system disk, so a block may
+     * come into or leave the cache meanwhile - one heap object more or
+     * fewer that is no leak of this test's (seen: 1-2 fewer, after the
+     * app package tests had read the host disk). */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    if (after.heap_allocations != before.heap_allocations)
+        kprintf("    heap objects %lu -> %lu, disk cache blocks %lu -> %lu\n",
+                (unsigned long)before.heap_allocations, (unsigned long)after.heap_allocations,
+                (unsigned long)before.disk_cache_blocks, (unsigned long)after.disk_cache_blocks);
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /*

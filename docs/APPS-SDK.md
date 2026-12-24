@@ -213,8 +213,12 @@ includes it:
 | `KV_TLS_LIBS`, `KV_TLS_DEPS` | TLS (`kv_tls.h`, docs/TLS.md): `libkvtls.a` (kv_tls and Mbed TLS) with the bridge; link it last |
 | `MBEDTLS_VERSION`, `MBEDTLS_LICENSE` | Mbed TLS's version and its licence file |
 | `KOVALEN_RUSTC`, `KOVALEN_CARGO` | rustc and cargo making Kovalen programs from Rust (docs/RUST.md): Rust's stock `x86_64-unknown-linux-musl` standard library linked against Kovalen's musl. They need rustup's tool chain on the PC only when an app uses them |
-| `KOVALEN_RUST_CHECK` | `tools/rust_check_program.sh PROGRAM LIBC.A`: the Kovalen mark, Kovalen's musl, static, W^X, no raw system call outside musl (docs/RUST.md section 3.3) |
+| `KOVALEN_RUST_CHECK` | `tools/rust_check_program.sh PROGRAM LIBC.A [BRIDGE.A]`: the Kovalen mark, Kovalen's musl, static, W^X, no raw system call outside musl (and the bridge, for a program with windows; docs/RUST.md section 3.3) |
 | `KOVALEN_RUST_NOTICES` | `tools/rust_notices.sh OUT`: the licence notices a package with a Rust program carries (Rust's std, LLVM's libunwind, musl; docs/RUST.md section 6) |
+| `KOVALEN_RUST_LICENCES` | `tools/rust_licence_check.py MANIFEST PACKAGE [--list FILE] [--notices DIR] [--accept CRATE=LICENCE]`: every crate the program links, its licence checked against PLAN.md section 7 (the build stops otherwise), the list, and `DIR/crates.txt` with each crate's licence texts for the package (docs/RUST.md section 10) |
+| `KOVALEN_MUSL_LIBC`, `KOVALEN_MUSL_BRIDGE_LIB` | musl's `libc.a` and the bridge `libkovalen-musl.a`: the check's `LIBC.A` and `BRIDGE.A` |
+| `KOVALEN_MUSL_BRIDGE` | the bridge's folder; the kovalen-window crate's build script links it from there (set it in the environment of `KOVALEN_CARGO`) |
+| `KOVALEN_RUST_CRATES`, `KOVALEN_RUST_WINDOW_CRATE` | winit, softbuffer and raw-window-handle with Kovalen's back ends (`build/rust/crates`, made by `make rust-sdk`), and the kovalen-window crate (`user/rust/lib/kovalen-window`): a Rust program with windows (docs/RUST.md sections 8 and 10) |
 | `KOVALEN_KUI_LUA`, `KOVALEN_KUI_LUA_NOTICES` | the Lua runner an app written in Lua carries as its program, and its licence notices (Lua's, musl's): "Apps in Lua" below |
 
 The file is rewritten only when its contents change, so an app's rules
@@ -295,6 +299,18 @@ A settings default under `/res/defaults` is part of the image, so an app
 does not get one. It has its defaults built in, as settings already
 allows (`settings_get_*` with a default value). Its user settings go to
 `/config/NAME.conf` as usual.
+
+### Apps in Rust
+
+A Rust program is built with `KOVALEN_CARGO` (or `KOVALEN_RUSTC`),
+checked with `KOVALEN_RUST_CHECK` and `KOVALEN_RUST_LICENCES`, and packed
+with its notices (`KOVALEN_RUST_NOTICES` and the licence check's
+`crates.txt`). One with windows (winit and softbuffer) first runs
+`make -C $(KOVALEN_ROOT) rust-sdk`, which makes the patched crates and the
+bridge; apart from `app-sdk` so that an app without Rust never fetches
+crates. docs/RUST.md section 10 has the steps, and Kovalen-apps'
+`glowmoth/` (a game in a window) and `wordcraft/` (WordCraft's command
+line, built unchanged from its fetched sources) are the two models.
 
 ### Apps in Lua (TK6)
 
@@ -473,7 +489,20 @@ screen checks and says so.
 
 **Packages on the test disk.** `TEST_KAPPS="/abs/a.kapp ..."` makes
 `tests/run-tests.sh` copy them to `Kovalen/extapps`. The host disk is
-64 MB, so they must fit beside the test clips. From Kovalen-apps,
+512 MiB, so they must fit beside the test clips (the largest today,
+wordcraft.kapp, is about 28 MB).
+
+**An app's own KTESTs.** Kovalen may keep deeper tests of an app than its
+self-test can make - a KTEST that plays a game the way a person would, or
+checks a converter's output byte by byte (glowmoth's
+`rust_window_test.c`, wordcraft-cli's `wordcraft_test.c`, TinyCC's in
+`kapp_test.c`). Such a test installs the package from the test disk
+itself (`test/app_install.h`: `ktest_app_kapp`, `ktest_app_setup`,
+`ktest_app_install`, `ktest_app_uninstall`, `ktest_app_teardown`), runs
+the app by its name, and uninstalls it; without the package it says so
+and passes. The app's repository runs it with `make test-one
+KTEST=... TEST_KAPPS=...` (Kovalen-apps' `make test-glowmoth`,
+`test-wordcraft`, `test-tcc`). From Kovalen-apps,
 `make test-video` runs:
 
 ```bash

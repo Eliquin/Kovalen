@@ -2307,18 +2307,20 @@ The [OSDev Wiki](https://wiki.osdev.org) explains all of these topics in depth.
   `tools/fetch_rust_crates.sh` and patched from `user/rust/patches/`,
   never committed; their small dependencies (bitflags, cursor-icon, dpi,
   smol_str, tracing, pin-project-lite, cfg_aliases: MIT and/or Apache-2.0)
-  are pinned in the program's `Cargo.lock`. In the Rust test program
-  `glowmoth`, on the test images only.
+  are pinned in the program's `Cargo.lock`. No image of this repository
+  carries them: Kovalen-apps' game `glowmoth` links them through the app
+  SDK (docs/RUST.md section 10), its package with their notices.
 - [WordCraft](https://github.com/storytold/wordcraft) 0.22.0 (commit
   c2505f8a) by the WordCraft contributors (MIT OR Apache-2.0; used under
   MIT): its command line `wordcraft-cli`, built unchanged with the Rust
-  tools, on a test image of its own only (docs/RUST.md section 9). Its
-  source is fetched with its SHA-256 by `tools/fetch_wordcraft.sh`, the
-  343 crates it links by cargo with the lock file's checksums; none is
-  committed. Their licences are checked at each build
-  (`tools/rust_licence_check.py`): all permissive, one MPL-2.0 crate
-  (`option-ext`) waits for the owner (PLAN.md K620). Its embedded fonts
-  (Source Sans 3, Source Serif 4, Inter, JetBrains Mono) are SIL OFL 1.1.
+  tools, is an app of Kovalen-apps (`wordcraft.kapp`; docs/RUST.md
+  section 9): no image of this repository carries it, and its source is
+  fetched there (by SHA-256), never here. Kovalen's
+  `tools/rust_licence_check.py` checks the licences of the 343 crates it
+  links at each build: all permissive, and one MPL-2.0 crate
+  (`option-ext`) the owner accepted (PLAN.md K620), whose source goes in
+  the package. Its embedded fonts (Source Sans 3, Source Serif 4, Inter,
+  JetBrains Mono) are SIL OFL 1.1.
 - Mozilla's root certificates (MPL-2.0), as curl's project extracts them:
   `/res/certs/roots.pem`, unchanged; fetched with its checksum by
   `tools/fetch_cacerts.sh`, never committed.

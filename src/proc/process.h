@@ -412,12 +412,13 @@ struct process {
     uint64_t           start_argv;
 };
 
-/* Largest program file process_spawn will load. A program's pages come
- * from the file's page cache when first touched (proc/elf_file.c), so the
- * size costs no memory by itself; the cap only keeps out nonsense. 128
- * MiB: WordCraft's command line (Rust step 3, docs/RUST.md section 9) is
- * 74 MB as shipped, all of a document engine with its fonts; 16 MiB, the
- * old cap, refused it. */
+/* Largest program file process_spawn will load - from /bin or an
+ * installed app's folder alike. A program's pages come from the file's
+ * page cache when first touched (proc/elf_file.c), so the size costs no
+ * memory by itself; the cap only keeps out nonsense. 128 MiB: the
+ * wordcraft-cli app (Kovalen-apps; Rust step 3, docs/RUST.md section 9)
+ * is 74 MB as shipped, all of a document engine with its fonts; 16 MiB,
+ * the old cap, refused it. Its KTESTs (proc/wordcraft_test.c) start it. */
 #define PROGRAM_FILE_MAX   (128u << 20)
 
 /*
