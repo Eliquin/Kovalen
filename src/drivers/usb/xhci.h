@@ -20,6 +20,12 @@ uint64_t xhci_controllers_leaked(void);
 struct hwinfo_usb;
 void xhci_describe(struct hwinfo_usb *out);
 
+/* A USB string descriptor (`got` bytes asked) as printable ASCII in
+ * out[size]; false if it is not one. For the serial numbers of disks
+ * (K710); pure, for the tests. */
+#include <stdbool.h>
+bool xhci_string_ascii(const uint8_t *desc, size_t got, char *out, size_t size);
+
 /* For the tests (xhci_test.c): set up a pretend controller whose
  * registers are `size` bytes of RAM at `regs`, with no PCI device (so
  * DMA addresses are physical), and give up on it as a real one would be

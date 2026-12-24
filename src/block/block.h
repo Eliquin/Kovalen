@@ -51,6 +51,9 @@
  *                         plugged in again or Kovalen restarts, as when the
  *                         cache gave up on its own before G5).
  * A disk that goes away (unplugged) with failed blocks loses them, loudly.
+ * A USB disk in use that drops off its bus first waits to come back (its
+ * driver holds its reads and writes meanwhile; K710, A DISK THAT COMES
+ * BACK below): only one that is not back in time goes away.
  */
 #ifndef BLOCK_BLOCK_H
 #define BLOCK_BLOCK_H
@@ -196,6 +199,11 @@ struct block_device {
                                          * 0 = closed                       */
     bool     claimed;                   /* whole disks: being changed by the
                                          * disk manager (block_claim)       */
+    bool     reattaching;               /* whole disks: the hardware went
+                                         * away and the driver waits for it
+                                         * to come back (USB, K710): its
+                                         * reads and writes wait meanwhile
+                                         * (atomic)                        */
     bool     stacked;                   /* whole disks: its driver writes to
                                          * another device THROUGH this cache
                                          * (an encrypted volume). Its dirty
@@ -509,6 +517,27 @@ void block_cache_forget_disk(struct block_device *dev);
  * `disk` - for tests and diagnostics. `disk` is only compared, never
  * followed, so it may be a disk already freed. */
 size_t block_cache_blocks_of(const struct block_device *disk);
+
+/*
+ * A DISK THAT COMES BACK (K710; drivers/usb/msc.c). A USB disk whose
+ * controller was reset, or whose bus dropped for a moment, comes back as
+ * a new USB device. Before its driver takes it for the disk it was (and
+ * lets the kept writes go to it), it checks that the content is the
+ * same: these help.
+ * block_sample_clean: up to `max` of whole disk `disk`'s CLEAN cached
+ * blocks (most recently used first; ones in use at this moment are
+ * skipped), copied with their place - each is what the disk held when it
+ * was read or last written. Returns how many. Thread context.
+ * block_has_unwritten: does the cache hold data of `disk` that the disk
+ * does not have yet (dirty, or kept after failed writes)?
+ */
+struct block_sample {
+    uint64_t lba;                       /* first sector                     */
+    uint32_t sectors;                   /* 8, or fewer at the disk's end    */
+    uint8_t  data[8 * SECTOR_SIZE];
+};
+size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max);
+bool   block_has_unwritten(struct block_device *disk);
 
 /* Ramdisks (ramdisk.c): memory pages are only taken when written. */
 struct block_device *ramdisk_create(const char *name, uint64_t sectors);

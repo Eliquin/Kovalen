@@ -217,6 +217,26 @@ writer on FAT32, exFAT and ext4 and by securityk on ext4: after the volume's own
 line is lost but the oldest copy's, no link is broken, and the next
 start's append continues the chain.
 
+### A disk that drops off its bus for a moment (K710)
+
+A save that is under way when its USB disk vanishes for a moment - its
+controller reset after a host system error, a short bus drop - is not
+failed. The USB disk driver (`drivers/usb/msc.c`, "WHEN THE DISK GOES
+AWAY FOR A MOMENT") holds the reads and writes of a disk in use for up
+to 30 s; when the stick comes back as a new USB device and is checked to
+be the same one (the same USB ids, serial number, size and block size,
+the same first 40 sectors - its partition table with its random
+identifiers - and the same content in every clean block the cache holds
+of it), the waiting writes go to it and the save finishes as if nothing
+happened: no file system turns read-only, the encrypted volume above it
+stays open, open files carry on. A different stick, or anything the check
+is unsure of, is refused (it becomes a new disk; nothing is written to
+it). Not back in time: as before, the disk is lost - the save fails, the
+volume is unmounted when its files are closed, and the log says so and
+what to do. The limit (K711): a stick that lost its power in the gap may
+have dropped writes it held in its own cache since the last flush; the
+check catches that only where it compares.
+
 ## 5. The tests
 
 `src/proc/safe_save_test.c` runs each saver's real save code - the

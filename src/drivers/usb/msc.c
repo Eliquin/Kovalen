@@ -17,6 +17,41 @@
  *
  * All numbers in SCSI commands are big-endian (most significant byte
  * first) - unlike everything else on a PC.
+ *
+ * WHEN THE DISK GOES AWAY FOR A MOMENT (K710)
+ * A USB disk can vanish without being unplugged: its controller is reset
+ * after a host system error (xhci.c: every device on it starts again),
+ * or its bus drops for a moment. It then comes back as a NEW USB device.
+ * Before K710 that was a new disk too: the old one (usb0) stayed dead
+ * with everything mounted from it - the system disk and the encrypted
+ * vault above it - while the same stick sat there as usb1. Now:
+ *   - When the transport goes, a disk that is in use (mounted, an
+ *     encrypted volume on it) or holds unwritten data is not forgotten
+ *     at once: it WAITS for REATTACH_MS (struct msc_disk.state). Its
+ *     reads and writes wait too (transport_get) instead of failing, and
+ *     a command that met the loss is sent again once the disk is back.
+ *   - A USB disk that appears is first compared with the waiting ones
+ *     (find_waiting, same_disk): the same USB ids and serial number, the
+ *     same INQUIRY model, size, block size and write protection - and the
+ *     same CONTENT: its first IDENT_SECTORS (the MBR, the GPT header and
+ *     entries, which hold random identifiers) read back exactly as this
+ *     driver last wrote or read them, and so does every clean block the
+ *     cache holds of it (block_sample_clean). Only then is the existing
+ *     block device handed the new transport (adopt): its partitions,
+ *     mounts, open files, the volume above it and its kept writes carry
+ *     on, and the writes that waited go to it - never before the check.
+ *   - Anything that does not match, more than one waiting disk that
+ *     matches, a partition table write the loss cut off (ident_unsure):
+ *     refused, with a log line that says why. The new device is then a
+ *     new disk, as before K710, and the old one is lost when its time is
+ *     up - a different stick is never written with another disk's data.
+ *   - Not back within REATTACH_MS: what happened before K710 - the disk
+ *     is unplugged (its reads and writes fail, it is unmounted when its
+ *     files are closed), with a line that says it was lost and what to
+ *     do.
+ * One limit stays (K711): a drive that lost its POWER in the gap may
+ * have lost writes still in its own cache (since the last flush, a few
+ * seconds); the content check catches that only where it compares.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -31,6 +66,12 @@
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "lib/klog.h"
+#include "lib/panic.h"
+#include "lib/list.h"
+#include "sync/mutex.h"
+#include "sync/spinlock.h"
+#include "sched/wait.h"
+#include "drivers/timer.h"
 
 #define SCSI_TEST_UNIT_READY    0x00
 #define SCSI_REQUEST_SENSE      0x03
@@ -52,14 +93,81 @@
 
 #define READY_WAIT_MS           20000   /* a big disk spinning up */
 
+/* WHEN THE DISK GOES AWAY FOR A MOMENT. How long a disk in use waits to
+ * come back (a stick is back ~1 s after a controller reset; a hard disk
+ * may need READY_WAIT_MS to spin up again). Owner to confirm (K710). */
+#define REATTACH_MS             30000
+/* The first sectors, kept as this driver last read or wrote them: the
+ * MBR (0), the GPT header (1) and 128 entries (2-33), rounded up to whole
+ * 4 KiB blocks for disks with 4 KiB sectors. At most 64 (a bit each in
+ * ident_unsure). */
+#define IDENT_SECTORS           40
+/* Clean cached blocks compared when a disk comes back. */
+#define SAMPLE_BLOCKS           16
+/* A transport that failed with -ENODEV is reported gone soon after (the
+ * USB driver sets `gone` at its next turn): waited for at most this long. */
+#define GONE_WAIT_MS            5000
+/* A new device that matches a disk not yet seen as gone (its thread
+ * looks every 200 ms) waits this long for it. */
+#define CANDIDATE_WAIT_MS       3000
+/* One request meets the loss of the transport at most this often (each
+ * time waiting for the disk to come back): a disk that keeps dropping
+ * fails the request instead of holding it for minutes. */
+#define TRANSPORT_LOSSES_MAX    3
+
+enum msc_state {
+    MSC_ATTACHED,                       /* t works (or will be seen gone)  */
+    MSC_GOING,                          /* t is gone; commands on it end   */
+    MSC_WAITING,                        /* no transport: waiting to come back */
+    MSC_LOST,                           /* given up: everything fails      */
+};
+
+_Static_assert((int)MSC_ATTACHED == MSC_TEST_ATTACHED && (int)MSC_GOING == MSC_TEST_GOING &&
+               (int)MSC_WAITING == MSC_TEST_WAITING && (int)MSC_LOST == MSC_TEST_LOST,
+               "the tests' names of the states");
+
 struct msc_disk {
     struct block_device dev;
-    const struct msc_transport *t;
     uint32_t block_size;
     uint64_t blocks;
     bool     no_cache_sync;             /* the bridge refused SYNCHRONIZE
                                            CACHE as unknown (msc_flush)  */
+    bool     write_protected;
+    /* Who it is (same_disk): */
+    uint16_t vendor, product;           /* the USB ids                     */
+    char     serial[MSC_SERIAL_MAX];    /* the USB serial number ("" none) */
+    /* Its first ident_sectors as last read or written (ident_lock); a
+     * set bit: a write of that sector was cut off by the loss - its
+     * content is unknown, so the disk is never taken back. */
+    struct mutex ident_lock;
+    uint8_t *ident;
+    uint32_t ident_sectors;
+    uint64_t ident_unsure;
+    /* The transport and the state (state_lock, interrupts off; waiters on
+     * state_wait). `t` is used only between transport_get and
+     * transport_put (counted in `inflight`), so the thread that owns it
+     * can let it go once inflight is 0 (MSC_GOING). */
+    struct spinlock state_lock;
+    struct wait_queue state_wait;
+    enum msc_state state;
+    const struct msc_transport *t;
+    uint32_t inflight;
+    uint32_t reattached;                /* times it came back              */
+    uint64_t epoch;                     /* +1 each time it came back: the
+                                           thread that waited sees it    */
+    bool     alone;                     /* msc_test_flush's: no thread runs
+                                           its life, nothing waits        */
+    struct list_node node;              /* msc_disks (msc_lock)            */
 };
+
+/* Every USB disk registered, for find_waiting. Taken before a disk's
+ * ident_lock and state_lock, never while holding either; held across the
+ * check of a device that came back, so a waiting disk it looks at is not
+ * freed meanwhile (lose() takes it to leave the list). */
+static struct mutex msc_lock = MUTEX_INIT(msc_lock, "usb disks");
+static struct list_node msc_disks = LIST_INIT(msc_disks);
+static uint32_t reattach_ms = REATTACH_MS;      /* msc_test_set_reattach_ms */
+static uint64_t reattach_refusals;              /* atomic, for the tests    */
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -148,20 +256,15 @@ static int run_retrying(const struct msc_transport *t, const uint8_t *cdb, uint8
     }
 }
 
-/* Read or write sectors (512 bytes) as the disk's blocks. */
-static int transfer(struct block_device *dev, uint64_t lba, size_t count, void *buffer,
-                    bool write)
+/* READ or WRITE `blocks` of the disk's blocks from `block` through `t`:
+ * 0, -ENODEV (the transport is gone) or -EIO. Commands of at most
+ * t->max_transfer bytes. */
+static int rw_blocks(const struct msc_transport *t, uint32_t block_size, uint64_t block,
+                     uint64_t blocks, uint8_t *p, bool write)
 {
-    struct msc_disk *d = dev->driver_data;
-    const struct msc_transport *t = d->t;
-    if (*t->gone)
+    uint32_t per_command = t->max_transfer / block_size;
+    if (per_command == 0)
         return -EIO;
-    uint64_t bytes = (uint64_t)count * SECTOR_SIZE, offset = lba * SECTOR_SIZE;
-    if (offset % d->block_size || bytes % d->block_size)
-        return -EIO;                    /* the block layer only asks whole blocks */
-    uint64_t block = offset / d->block_size, blocks = bytes / d->block_size;
-    uint32_t per_command = t->max_transfer / d->block_size;
-    uint8_t *p = buffer;
     while (blocks > 0) {
         uint32_t n = blocks < per_command ? (uint32_t)blocks : per_command;
         uint8_t cdb[16];
@@ -180,13 +283,174 @@ static int transfer(struct block_device *dev, uint64_t lba, size_t count, void *
             put_be32(cdb + 10, n);
             length = 16;
         }
-        uint32_t size = n * d->block_size, moved;
+        uint32_t size = n * block_size, moved;
         int err = run_retrying(t, cdb, length, !write, p, size, &moved);
+        if (err == -ENODEV || (err != 0 && *t->gone))
+            return -ENODEV;
         if (err == 0 && moved != size)
             err = -EIO;
         if (err < 0)
             return -EIO;
         p += size;
+        block += n;
+        blocks -= n;
+    }
+    return 0;
+}
+
+/* A disk's state_lock, with interrupts off as wait_queue_wait needs.
+ * (The host fuzzer, tools/fuzz/storage/fuzz_usb.c, runs one thread and
+ * may not switch interrupts: there it is nothing.) */
+static inline uint64_t state_lock(struct msc_disk *d)
+{
+#ifdef KOVALEN_HOST_FUZZ
+    (void)d;
+    return 0;
+#else
+    return spin_lock_irqsave(&d->state_lock);
+#endif
+}
+
+static inline void state_unlock(struct msc_disk *d, uint64_t flags)
+{
+#ifdef KOVALEN_HOST_FUZZ
+    (void)d;
+    (void)flags;
+#else
+    spin_unlock_irqrestore(&d->state_lock, flags);
+#endif
+}
+
+/* Wake everyone waiting on the disk's state (state_lock held). */
+static void state_changed_locked(struct msc_disk *d)
+{
+    wait_queue_wake_all(&d->state_wait);
+}
+
+/*
+ * The transport to send a command through, counted in `inflight` until
+ * transport_put; NULL when the disk is lost. While the disk is away
+ * (going, waiting) this WAITS - for its return or its loss, both of
+ * which its own thread decides within REATTACH_MS; the wait is bounded
+ * here too (REATTACH_MS + GONE_WAIT_MS + CANDIDATE_WAIT_MS from now), so
+ * a mistake there could not hold a reader for ever. Without `wait`, NULL
+ * at once unless the transport works now.
+ */
+static const struct msc_transport *transport_get(struct msc_disk *d, bool wait)
+{
+    uint64_t limit = timer_deadline_ms((uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
+                                       GONE_WAIT_MS + CANDIDATE_WAIT_MS);
+    const struct msc_transport *t = NULL;
+    uint64_t flags = state_lock(d);
+    for (;;) {
+        if (d->state == MSC_ATTACHED && !*d->t->gone) {
+            t = d->t;
+            d->inflight++;
+            break;
+        }
+        if (!wait || d->state == MSC_LOST || timer_ticks() >= limit)
+            break;
+        /* Gone but not seen yet, going, or waiting: its thread moves it
+         * on (it looks every 200 ms). The 250 ms wake is a safety net. */
+        uint64_t next = timer_deadline_ms(250);
+        wait_queue_wait(&d->state_wait, &d->state_lock, next < limit ? next : limit);
+    }
+    state_unlock(d, flags);
+    return t;
+}
+
+static void transport_put(struct msc_disk *d)
+{
+    uint64_t flags = state_lock(d);
+    KASSERT(d->inflight > 0);
+    if (--d->inflight == 0)
+        state_changed_locked(d);
+    state_unlock(d, flags);
+}
+
+/* `t` failed with -ENODEV: wait until the disk's thread has seen it gone
+ * (the state moved on, or another transport took its place). False if
+ * that did not happen within GONE_WAIT_MS - then the command fails. */
+static bool wait_off(struct msc_disk *d, const struct msc_transport *t)
+{
+    if (d->alone)
+        return false;
+    uint64_t limit = timer_deadline_ms(GONE_WAIT_MS);
+    uint64_t flags = state_lock(d);
+    while (d->state == MSC_ATTACHED && d->t == t && timer_ticks() < limit) {
+        uint64_t next = timer_deadline_ms(100);
+        wait_queue_wait(&d->state_wait, &d->state_lock, next < limit ? next : limit);
+    }
+    bool moved = d->state != MSC_ATTACHED || d->t != t;
+    state_unlock(d, flags);
+    return moved;
+}
+
+/* The sectors of [lba, lba + count) inside the kept first sectors, as a
+ * bit mask (0: none). */
+static uint64_t ident_mask(const struct msc_disk *d, uint64_t lba, uint64_t count)
+{
+    if (lba >= d->ident_sectors)
+        return 0;
+    uint64_t end = lba + count < d->ident_sectors ? lba + count : d->ident_sectors;
+    uint64_t mask = 0;
+    for (uint64_t s = lba; s < end; s++)
+        mask |= 1ull << s;
+    return mask;
+}
+
+/*
+ * Read or write sectors (512 bytes) as the disk's blocks. Each piece goes
+ * through the transport of the moment: a piece that met the loss of the
+ * transport waits for the disk to come back and is sent again there (a
+ * whole piece: reads and writes of the same data may be repeated), or
+ * fails when the disk is lost. A write of the first sectors keeps the
+ * copy that same_disk compares - updated before the piece's transport is
+ * given back, so a check that comes after sees it; a write the loss cut
+ * off marks its sectors unknown.
+ */
+static int transfer(struct block_device *dev, uint64_t lba, size_t count, void *buffer,
+                    bool write)
+{
+    struct msc_disk *d = dev->driver_data;
+    uint64_t bytes = (uint64_t)count * SECTOR_SIZE, offset = lba * SECTOR_SIZE;
+    if (offset % d->block_size || bytes % d->block_size)
+        return -EIO;                    /* the block layer only asks whole blocks */
+    uint64_t block = offset / d->block_size, blocks = bytes / d->block_size;
+    uint32_t per_sector = d->block_size / SECTOR_SIZE;
+    uint8_t *p = buffer;
+    int losses = 0;
+    while (blocks > 0) {
+        const struct msc_transport *t = transport_get(d, true);
+        if (t == NULL)
+            return -EIO;
+        uint32_t per_command = t->max_transfer / d->block_size;
+        uint64_t n = per_command == 0 ? 0 : blocks < per_command ? blocks : per_command;
+        int err = n == 0 ? -EIO : rw_blocks(t, d->block_size, block, n, p, write);
+        uint64_t mask = write ? ident_mask(d, block * per_sector, n * per_sector) : 0;
+        if (mask != 0) {
+            mutex_lock(&d->ident_lock);
+            if (err == 0) {
+                uint64_t first = block * per_sector;
+                uint64_t end = first + n * per_sector;
+                if (end > d->ident_sectors)
+                    end = d->ident_sectors;
+                memcpy(d->ident + first * SECTOR_SIZE, p, (end - first) * SECTOR_SIZE);
+                d->ident_unsure &= ~mask;
+            } else if (err == -ENODEV) {
+                d->ident_unsure |= mask;
+            }
+            mutex_unlock(&d->ident_lock);
+        }
+        transport_put(d);
+        if (err == -ENODEV) {
+            if (++losses >= TRANSPORT_LOSSES_MAX || !wait_off(d, t))
+                return -EIO;
+            continue;                   /* the next transport, or lost */
+        }
+        if (err < 0)
+            return -EIO;
+        p += n * d->block_size;
         block += n;
         blocks -= n;
     }
@@ -225,20 +489,17 @@ static int msc_write(struct block_device *dev, uint64_t lba, size_t count, const
  * command was not run: it is sent again, up to three times in all, as is
  * one that met a transport reset.
  */
-static int flush_disk(struct msc_disk *d)
+static int flush_on(struct msc_disk *d, const struct msc_transport *t)
 {
-    const struct msc_transport *t = d->t;
-    if (d->no_cache_sync)
-        return 0;
     uint8_t cdb[10] = { SCSI_SYNCHRONIZE_CACHE };
     for (int attempt = 0; attempt < 3; attempt++) {
         if (*t->gone)
-            return -EIO;
+            return -ENODEV;
         int result = run(t, cdb, 10, false, NULL, 0, NULL);
         if (result == 0)
             return 0;
         if (result == -ENODEV)
-            return -EIO;
+            return -ENODEV;
         if (result < 0)
             continue;                   /* the transport was reset: again */
         uint8_t asc = 0;
@@ -259,6 +520,27 @@ static int flush_disk(struct msc_disk *d)
     return -EIO;
 }
 
+/* A flush that met the loss of the transport waits for the disk to come
+ * back and is sent there (K710): the same drive, so its cache holds what
+ * it took before. Lost: -EIO. */
+static int flush_disk(struct msc_disk *d)
+{
+    for (int losses = 0; losses < TRANSPORT_LOSSES_MAX; losses++) {
+        if (d->no_cache_sync)
+            return 0;
+        const struct msc_transport *t = transport_get(d, true);
+        if (t == NULL)
+            return -EIO;
+        int result = flush_on(d, t);
+        transport_put(d);
+        if (result != -ENODEV)
+            return result;
+        if (!wait_off(d, t))
+            return -EIO;
+    }
+    return -EIO;
+}
+
 static int msc_flush(struct block_device *dev)
 {
     return flush_disk(dev->driver_data);
@@ -268,30 +550,50 @@ static int msc_flush(struct block_device *dev)
  * hard disk parks its heads instead of an emergency retract; flash
  * drives finish their housekeeping). Neither writes the media. The
  * drive is stopped even when the flush failed (its own cache is then its
- * last chance), and the first failure is what is returned. */
+ * last chance), and the first failure is what is returned. A disk that
+ * is away at this moment is not waited for. */
 static int msc_shutdown(struct block_device *dev)
 {
     struct msc_disk *d = dev->driver_data;
-    if (*d->t->gone)
+    const struct msc_transport *t = transport_get(d, false);
+    if (t == NULL)
         return -ENODEV;
-    int flushed = flush_disk(d);
+    int flushed = d->no_cache_sync ? 0 : flush_on(d, t);
     uint8_t cdb[6] = { SCSI_START_STOP_UNIT, 0, 0, 0, 0, 0 };  /* START = 0 */
-    int result = run(d->t, cdb, 6, false, NULL, 0, NULL);
+    int result = run(t, cdb, 6, false, NULL, 0, NULL);
     if (result == 1) {
         uint8_t asc;
-        request_sense(d->t, &asc);
+        request_sense(t, &asc);
     }
+    transport_put(d);
+    if (flushed == -ENODEV)
+        flushed = -EIO;
     if (flushed < 0)
         return flushed;
     return result == 0 ? 0 : -EIO;
 }
 
-int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync)
+/* A disk structure with nothing in it yet but its locks. */
+static struct msc_disk *disk_new(void)
 {
     struct msc_disk *d = kzalloc(sizeof *d);
     if (d == NULL)
+        return NULL;
+    mutex_init(&d->ident_lock, "usb disk identity");
+    d->state_lock = (struct spinlock)SPINLOCK_INIT("usb disk state");
+    wait_queue_init(&d->state_wait, "usb disk state");
+    d->state = MSC_ATTACHED;
+    list_init(&d->node);
+    return d;
+}
+
+int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync)
+{
+    struct msc_disk *d = disk_new();
+    if (d == NULL)
         return -ENOMEM;
     d->t = t;
+    d->alone = true;
     d->no_cache_sync = *no_cache_sync;
     strlcpy(d->dev.name, "usbtest", sizeof d->dev.name);
     d->dev.driver_data = d;
@@ -391,8 +693,14 @@ static void size_text(uint64_t bytes, char *out, size_t size)
         ksnprintf(out, size, "%lu MiB", bytes >> 20);
 }
 
-/* Set the disk up as a block device; false if it is not usable. */
-static bool probe(struct msc_disk *d, const char *what)
+/*
+ * Who is this disk: INQUIRY (a disk?), ready, its size, write protection,
+ * and its first sectors - read through `d->t` alone, nothing registered.
+ * False if it is not usable. A disk whose first sectors can't be read
+ * is still usable (`image` reads what it can), but is never taken for a
+ * disk that went away (ident stays NULL).
+ */
+static bool probe_identity(struct msc_disk *d, const char *what)
 {
     const struct msc_transport *t = d->t;
     uint8_t cdb[6] = { SCSI_INQUIRY, 0, 0, 0, 36, 0 };
@@ -432,7 +740,34 @@ static bool probe(struct msc_disk *d, const char *what)
     if (t->max_transfer < d->block_size)
         return false;
     d->dev.sectors = d->blocks * (d->block_size / SECTOR_SIZE);
-    bool protected = write_protected(t);
+    d->write_protected = write_protected(t);
+    d->vendor = t->vendor;
+    d->product = t->product;
+    memcpy(d->serial, t->serial, sizeof d->serial);
+    d->serial[sizeof d->serial - 1] = '\0';
+
+    /* The first sectors, whole blocks of the disk. */
+    uint32_t per_block = d->block_size / SECTOR_SIZE;
+    uint64_t sectors = d->dev.sectors < IDENT_SECTORS ? d->dev.sectors : IDENT_SECTORS;
+    sectors -= sectors % per_block;
+    uint8_t *ident = sectors > 0 ? kmalloc(sectors * SECTOR_SIZE) : NULL;
+    if (ident != NULL &&
+        rw_blocks(t, d->block_size, 0, sectors / per_block, ident, false) == 0) {
+        d->ident = ident;
+        d->ident_sectors = (uint32_t)sectors;
+    } else {
+        kfree(ident);
+        klog_detail("USB disk %s: its first sectors can't be read (it is never taken back "
+                    "after a drop)", what);
+    }
+    return true;
+}
+
+/* Make a new disk of it: "usbN", read-only unless the boot option allows
+ * writing, its partitions read. False if no name was free. */
+static bool register_new(struct msc_disk *d, const char *what)
+{
+    bool protected = d->write_protected;
     d->dev.read_only = protected || !boot_cmdline_has("usbdisk=rw");
     if (protected)
         strlcpy(d->dev.read_only_reason, "the drive is write-protected",
@@ -446,6 +781,7 @@ static bool probe(struct msc_disk *d, const char *what)
     d->dev.bus = BLOCK_BUS_USB;
     d->dev.ops = &msc_ops;
     d->dev.driver_data = d;
+    d->dev.ejected = d->t->no_automount;    /* the tests mount by hand */
     /* usb0, usb1, ...: the first name not in use. */
     for (int n = 0; n < 100; n++) {
         ksnprintf(d->dev.name, sizeof d->dev.name, "usb%d", n);
@@ -454,6 +790,9 @@ static bool probe(struct msc_disk *d, const char *what)
         if (n == 99)
             return false;
     }
+    mutex_lock(&msc_lock);
+    list_push_back(&msc_disks, &d->node);
+    mutex_unlock(&msc_lock);
     char size[24];
     size_text(d->dev.sectors * SECTOR_SIZE, size, sizeof size);
     klog_ok("USB disk %s: %s \"%s\", %s%s", what, d->dev.name, d->dev.model, size,
@@ -467,28 +806,171 @@ static bool probe(struct msc_disk *d, const char *what)
     return true;
 }
 
-void msc_run(const struct msc_transport *t)
+static void disk_free(struct msc_disk *d)
 {
-    char what[16];
-    ksnprintf(what, sizeof what, "%04x:%04x", t->vendor, t->product);
-    struct msc_disk *d = kzalloc(sizeof *d);
-    if (d == NULL)
-        return;
-    d->t = t;
-    if (!probe(d, what)) {
-        kfree(d);
-        driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
-        return;
+    kfree(d->ident);
+    kfree(d);
+}
+
+/* Could `fresh` be the disk `c` was, by what the device says of itself?
+ * (The content is compared after this, same_content.) */
+static bool same_identity(const struct msc_disk *c, const struct msc_disk *fresh)
+{
+    return c->vendor == fresh->vendor && c->product == fresh->product &&
+           strcmp(c->serial, fresh->serial) == 0 &&
+           strcmp(c->dev.model, fresh->dev.model) == 0 &&
+           c->blocks == fresh->blocks && c->block_size == fresh->block_size &&
+           c->write_protected == fresh->write_protected;
+}
+
+/*
+ * Does `fresh` hold what waiting disk `c` held? Its first sectors exactly
+ * as c's driver last read or wrote them (no write of them cut off), and
+ * every clean block c's cache holds (block_sample_clean) - read through
+ * fresh's transport. Writes to c wait meanwhile (it has no transport), so
+ * neither changes under the check. msc_lock held (c is not freed). On
+ * false, `why` (size bytes) says why for the log.
+ */
+static bool same_content(struct msc_disk *c, struct msc_disk *fresh, size_t *compared,
+                         char *why, size_t size)
+{
+    *compared = 0;
+    mutex_lock(&c->ident_lock);
+    bool ok = false;
+    if (c->ident == NULL || fresh->ident == NULL)
+        strlcpy(why, "its first sectors could not be read", size);
+    else if (c->ident_unsure != 0)
+        strlcpy(why, "a write of its partition table was cut off by the drop", size);
+    else if (c->ident_sectors != fresh->ident_sectors ||
+             memcmp(c->ident, fresh->ident, (size_t)c->ident_sectors * SECTOR_SIZE) != 0)
+        strlcpy(why, "its partition table differs", size);
+    else
+        ok = true;
+    mutex_unlock(&c->ident_lock);
+    if (!ok)
+        return false;
+
+    struct block_sample *samples = kmalloc(SAMPLE_BLOCKS * sizeof *samples);
+    uint8_t *buffer = kmalloc(8 * SECTOR_SIZE);
+    if (samples == NULL || buffer == NULL) {
+        kfree(samples);
+        kfree(buffer);
+        strlcpy(why, "there was no memory to compare its content", size);
+        return false;
     }
-    driver_attach(DRIVER_USB_STORAGE, d->dev.name);
-    storage_hotplug();
+    size_t n = block_sample_clean(&c->dev, samples, SAMPLE_BLOCKS);
+    uint32_t per_block = c->block_size / SECTOR_SIZE;
+    for (size_t i = 0; i < n && ok; i++) {
+        /* Cache blocks are 8 sectors from a multiple of 8: whole disk
+         * blocks for every block size here (512 to 4096). */
+        KASSERT(samples[i].lba % per_block == 0 && samples[i].sectors % per_block == 0);
+        int err = rw_blocks(fresh->t, c->block_size, samples[i].lba / per_block,
+                            samples[i].sectors / per_block, buffer, false);
+        if (err != 0) {
+            ksnprintf(why, size, "sector %lu could not be read back", samples[i].lba);
+            ok = false;
+        } else if (memcmp(buffer, samples[i].data, samples[i].sectors * SECTOR_SIZE) != 0) {
+            ksnprintf(why, size, "sector %lu differs from what was there", samples[i].lba);
+            ok = false;
+        }
+    }
+    *compared = n;
+    kfree(samples);
+    kfree(buffer);
+    return ok;
+}
 
-    /* Until it is unplugged. */
-    while (!*t->gone)
-        thread_sleep_ms(200);
+/*
+ * A device that just appeared (`fresh`, probed): is it a disk waiting to
+ * come back? Then that disk is handed fresh's transport and returned; the
+ * caller frees `fresh`. NULL: a new disk (nothing waits that it could
+ * be), or refused (logged: it is not taken for the disk it looks like).
+ */
+static struct msc_disk *reattach(struct msc_disk *fresh, const char *what)
+{
+    uint64_t limit = timer_deadline_ms(CANDIDATE_WAIT_MS);
+    struct msc_disk *match = NULL;
+    size_t matches;
+    bool pending;
+    mutex_lock(&msc_lock);
+    for (;;) {
+        matches = 0;
+        pending = false;
+        list_for_each(node, &msc_disks) {
+            struct msc_disk *c = list_entry(node, struct msc_disk, node);
+            if (!same_identity(c, fresh))
+                continue;
+            uint64_t flags = state_lock(c);
+            enum msc_state state = c->state;
+            bool gone = state == MSC_ATTACHED && *c->t->gone;
+            state_unlock(c, flags);
+            if (state == MSC_WAITING) {
+                match = c;
+                matches++;
+            } else if (state == MSC_GOING || gone) {
+                pending = true;         /* about to wait: give it a moment */
+            }
+        }
+        if (matches > 0 || !pending || timer_ticks() >= limit)
+            break;
+        mutex_unlock(&msc_lock);
+        thread_sleep_ms(100);
+        mutex_lock(&msc_lock);
+    }
+    if (matches == 0) {
+        mutex_unlock(&msc_lock);
+        return NULL;
+    }
+    char why[96];
+    size_t compared = 0;
+    bool same = false;
+    if (matches > 1 || pending)
+        strlcpy(why, "more than one disk that went away looks the same", sizeof why);
+    else
+        same = same_content(match, fresh, &compared, why, sizeof why);
+    bool adopted = false;
+    if (same) {
+        uint64_t flags = state_lock(match);
+        if (match->state == MSC_WAITING) {
+            match->t = fresh->t;
+            match->state = MSC_ATTACHED;
+            match->epoch++;
+            match->reattached++;
+            state_changed_locked(match);
+            adopted = true;
+        }
+        state_unlock(match, flags);
+        if (!adopted)
+            strlcpy(why, "its time to come back ran out", sizeof why);
+    }
+    char name[BLOCK_NAME_MAX];
+    strlcpy(name, match->dev.name, sizeof name);
+    if (adopted) {
+        __atomic_store_n(&match->dev.reattaching, false, __ATOMIC_RELEASE);
+        klog_ok("USB disk %s: %s is back - the same USB ids%s, size and partition table, "
+                "and %lu cached blocks read back unchanged; its volumes and open files "
+                "carry on", what, name, fresh->serial[0] ? ", serial number" : "",
+                (uint64_t)compared);
+    }
+    mutex_unlock(&msc_lock);
+    if (!adopted) {
+        __atomic_add_fetch(&reattach_refusals, 1, __ATOMIC_RELAXED);
+        klog_warn("USB disk %s looks like %s, which went away, but %s: it is NOT taken for "
+                  "%s and nothing of %s's is written to it. It becomes a new disk; %s is "
+                  "lost if it does not come back in time", what, name, why, name, name, name);
+        return NULL;
+    }
+    block_changed();
+    return match;
+}
 
-    /* Unmount and forget it. Programs may still have files open there:
-     * then wait (their reads fail meanwhile) and try again. */
+/*
+ * The disk is lost (unplugged, or not back in time): what happened before
+ * K710. Unmount and forget it. Programs may still have files open there:
+ * then wait (their reads fail meanwhile) and try again.
+ */
+static void lose(struct msc_disk *d)
+{
     klog_info("USB disk %s unplugged", d->dev.name);
     d->dev.detached = true;
     bool told = false;
@@ -500,5 +982,150 @@ void msc_run(const struct msc_transport *t)
         thread_sleep_ms(1000);
     }
     driver_detach(DRIVER_USB_STORAGE, d->dev.name);
-    kfree(d);
+    mutex_lock(&msc_lock);
+    list_remove(&d->node);
+    mutex_unlock(&msc_lock);
+    disk_free(d);
+}
+
+/*
+ * The life of disk `d` while its transport is `t`: until `t` is gone.
+ * Then: let `t` go (the commands on it end: MSC_GOING), and if the disk
+ * is worth waiting for - in use, or holding unwritten data - wait up to
+ * reattach_ms for reattach() to give it another transport (then the
+ * thread of that one owns `d` now: return). Otherwise, or past the time:
+ * lose it.
+ */
+static void life(struct msc_disk *d, const struct msc_transport *t)
+{
+    while (!*t->gone)
+        thread_sleep_ms(200);
+
+    uint64_t flags = state_lock(d);
+    KASSERT(d->state == MSC_ATTACHED && d->t == t);
+    d->state = MSC_GOING;
+    state_changed_locked(d);
+    while (d->inflight > 0)
+        wait_queue_wait(&d->state_wait, &d->state_lock, timer_deadline_ms(100));
+    d->t = NULL;
+    uint64_t epoch = d->epoch;
+    state_unlock(d, flags);
+
+    uint32_t ms = __atomic_load_n(&reattach_ms, __ATOMIC_RELAXED);
+    bool in_use = block_in_use(&d->dev);
+    bool worth = ms > 0 && d->ident != NULL && (in_use || block_has_unwritten(&d->dev));
+    if (worth) {
+        __atomic_store_n(&d->dev.reattaching, true, __ATOMIC_RELEASE);
+        flags = state_lock(d);
+        d->state = MSC_WAITING;
+        state_changed_locked(d);
+        state_unlock(d, flags);
+        block_changed();
+        klog_warn("%s: the disk went away %s; waiting up to %u s for it to come back - its "
+                  "reads and writes wait, nothing is lost yet", d->dev.name,
+                  in_use ? "while in use" : "with data not written to it yet",
+                  (ms + 999) / 1000);
+        uint64_t deadline = timer_deadline_ms(ms);
+        for (;;) {
+            flags = state_lock(d);
+            if (d->epoch != epoch) {
+                /* Back: reattach() gave it a new transport, whose thread
+                 * runs its life now. */
+                state_unlock(d, flags);
+                return;
+            }
+            if (timer_ticks() >= deadline) {
+                d->state = MSC_LOST;
+                state_changed_locked(d);
+                state_unlock(d, flags);
+                break;
+            }
+            state_unlock(d, flags);
+            thread_sleep_ms(100);
+        }
+        __atomic_store_n(&d->dev.reattaching, false, __ATOMIC_RELEASE);
+        klog_fail("%s: the disk did not come back within %u s: it is lost. Its reads and "
+                  "writes fail from now on, and what was not written to it yet is lost when "
+                  "it is unmounted. Copy what you still need from open files, then plug it "
+                  "in again (it comes back as a new disk) - or restart Kovalen if it held "
+                  "the system", d->dev.name, (ms + 999) / 1000);
+    } else {
+        flags = state_lock(d);
+        d->state = MSC_LOST;
+        state_changed_locked(d);
+        state_unlock(d, flags);
+    }
+    lose(d);
+}
+
+void msc_run(const struct msc_transport *t)
+{
+    char what[16];
+    ksnprintf(what, sizeof what, "%04x:%04x", t->vendor, t->product);
+    struct msc_disk *d = disk_new();
+    if (d == NULL)
+        return;
+    d->t = t;
+    if (!probe_identity(d, what)) {
+        disk_free(d);
+        driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
+        return;
+    }
+    struct msc_disk *back = d->ident != NULL ? reattach(d, what) : NULL;
+    if (back != NULL) {
+        disk_free(d);
+        d = back;
+    } else {
+        if (!register_new(d, what)) {
+            disk_free(d);
+            driver_fail(DRIVER_USB_STORAGE, what, "no free disk name");
+            return;
+        }
+        driver_attach(DRIVER_USB_STORAGE, d->dev.name);
+        if (!t->no_automount)
+            storage_hotplug();
+    }
+    life(d, t);
+}
+
+uint32_t msc_test_set_reattach_ms(uint32_t ms)
+{
+    return __atomic_exchange_n(&reattach_ms, ms, __ATOMIC_RELAXED);
+}
+
+uint64_t msc_test_refusals(void)
+{
+    return __atomic_load_n(&reattach_refusals, __ATOMIC_RELAXED);
+}
+
+struct block_device *msc_test_device(const struct msc_transport *t)
+{
+    struct block_device *dev = NULL;
+    mutex_lock(&msc_lock);
+    list_for_each(node, &msc_disks) {
+        struct msc_disk *c = list_entry(node, struct msc_disk, node);
+        uint64_t flags = state_lock(c);
+        bool mine = c->t == t;
+        state_unlock(c, flags);
+        if (mine) {
+            /* Registered (it is on the list): found by its name. */
+            dev = block_get(c->dev.name);
+            if (dev != &c->dev) {
+                block_put(dev);
+                dev = NULL;
+            }
+            break;
+        }
+    }
+    mutex_unlock(&msc_lock);
+    return dev;
+}
+
+int msc_test_state(struct block_device *dev)
+{
+    struct msc_disk *d = dev->driver_data;
+    uint64_t flags = state_lock(d);
+    int state = (int)d->state;
+    state_unlock(d, flags);
+    return state;
 }

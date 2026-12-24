@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define MSC_SERIAL_MAX  64              /* the USB serial number, with its 0 */
+
 /* How to reach the disk: the USB driver's side (bulk-only transport). */
 struct msc_transport {
     /*
@@ -20,6 +22,13 @@ struct msc_transport {
     uint32_t max_transfer;          /* bytes per command */
     volatile bool *gone;            /* set (by the USB driver) when unplugged */
     uint16_t vendor, product;
+    /* The device's USB serial number (its iSerialNumber string, printable
+     * ASCII), "" if it has none: one of the things that must match before
+     * a disk that went away is taken back (msc.c, K710). */
+    char serial[MSC_SERIAL_MAX];
+    /* Tests only: a new disk is not announced to storage (not mounted by
+     * itself; the test mounts it by hand). */
+    bool no_automount;
 };
 
 /*
@@ -27,7 +36,12 @@ struct msc_transport {
  * disk is ready (a hard disk takes seconds to spin up), make it a block
  * device "usbN" (read-only unless the boot option "usbdisk=rw"), mount
  * what is on it - and when it is unplugged, unmount and forget it.
- * Returns when all that is done; the transport may be freed then.
+ * A disk in use that goes away waits a while to come back, and a disk
+ * that appears and is checked to be one of those carries on as it
+ * instead of becoming a new one (msc.c, "WHEN THE DISK GOES AWAY FOR A
+ * MOMENT", K710). Returns when the transport is no longer used by
+ * anything (gone, and the disk lost or taken over by another transport);
+ * it may be freed then.
  */
 void msc_run(const struct msc_transport *t);
 
@@ -41,5 +55,17 @@ int msc_parse_sense(const uint8_t *sense, uint32_t got, uint8_t *asc);
  * in, whether the bridge was known not to have the command; out, whether
  * it is now. Returns what the driver's flush returns. */
 int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync);
+
+/* For the kernel tests of K710 (msc_reattach_test.c): how long a disk in
+ * use waits to come back (returns the old value; 0: it never waits); how
+ * many disks that looked like a waiting one were refused so far; the
+ * disk reached through `t` now, with a reference (block_put it), or
+ * NULL; and a disk's state: */
+enum { MSC_TEST_ATTACHED, MSC_TEST_GOING, MSC_TEST_WAITING, MSC_TEST_LOST };
+uint32_t msc_test_set_reattach_ms(uint32_t ms);
+uint64_t msc_test_refusals(void);
+struct block_device;
+struct block_device *msc_test_device(const struct msc_transport *t);
+int      msc_test_state(struct block_device *dev);
 
 #endif

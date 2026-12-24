@@ -1274,6 +1274,14 @@ int block_sync(struct block_device *dev)
 
     if (disk != NULL) {
         result = write_back_disk(disk);
+        /* Checked here as well as in the flush list below: a disk that
+         * was unplugged while this sync waited for another writeback pass
+         * (K710's test found it) is off the list already, its kept blocks
+         * dropped - and the sync must still say that they never made it. */
+        mutex_lock(&cache_lock);
+        if (disk->lost_writes > 0 || disk->failed_blocks > 0)
+            result = -EIO;
+        mutex_unlock(&cache_lock);
     } else {
         /* Every registered whole disk in turn, each held by a reference
          * while its pass runs (it may be unplugged meanwhile: its writes
@@ -1616,6 +1624,55 @@ size_t block_cache_blocks_of(const struct block_device *disk)
     }
     mutex_unlock(&cache_lock);
     return count;
+}
+
+/* ------------------------------------------ a disk coming back (K710) -- */
+
+/* How many cached blocks block_sample_clean looks at, at most: the walk
+ * holds cache_lock, so it is bounded however big the cache is. */
+#define SAMPLE_WALK_MAX 65536
+
+size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max)
+{
+    sched_assert_may_block();
+    KASSERT(disk->parent == NULL);
+    if (!__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return 0;
+    size_t n = 0, walked = 0;
+    mutex_lock(&cache_lock);
+    list_for_each(node, &lru) {
+        if (n == max || ++walked > SAMPLE_WALK_MAX)
+            break;
+        struct cache_block *b = list_entry(node, struct cache_block, lru_node);
+        if (b->disk != disk || b->dirty || b->failed)
+            continue;
+        /* Its data is read under its own mutex. Block mutexes come before
+         * cache_lock (THE LOCKS), so it is only TRIED here: a block in use
+         * at this moment is simply not sampled. Being on the LRU under
+         * cache_lock, it cannot be freed or change disks meanwhile. */
+        if (!mutex_trylock(&b->lock))
+            continue;
+        if (b->valid && !b->dirty && !b->failed) {
+            out[n].lba = b->index * SECTORS_PER_BLOCK;
+            out[n].sectors = (uint32_t)sectors_in_block(disk, b->index);
+            memcpy(out[n].data, b->data, out[n].sectors * SECTOR_SIZE);
+            n++;
+        }
+        mutex_unlock(&b->lock);
+    }
+    mutex_unlock(&cache_lock);
+    return n;
+}
+
+bool block_has_unwritten(struct block_device *disk)
+{
+    KASSERT(disk->parent == NULL);
+    if (!__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return false;
+    mutex_lock(&cache_lock);
+    bool unwritten = disk->cache_dirty_blocks > 0 || disk->failed_blocks > 0;
+    mutex_unlock(&cache_lock);
+    return unwritten;
 }
 
 /* ------------------------------------------- retrying, discarding (G5) -- */
