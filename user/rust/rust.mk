@@ -96,13 +96,17 @@ rust-sdk: $(RUST_PATCHED) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS)
 # it, and every crate it names is pinned there by SHA-256). `cargo fetch`
 # gets the crates.io dependencies first (nothing when cargo's cache has
 # them); the build itself is --offline. Every file of the crate but its
-# target/ is a dependency; the patched crates and user/rust/lib/ only for
-# a crate whose Cargo.toml names them (a window program), so the test
-# programs of today (rusthello) fetch nothing (K613).
+# target/ is a dependency; user/rust/lib/ only for a crate whose
+# Cargo.toml names it or the patched crates (a window program), and the
+# patched crates - fetched - only for one that names them: the test
+# programs (rusthello, rusttests, and rustwindow, which uses
+# kovalen-window alone) fetch nothing (K613).
 rust_uses_windows = $(shell grep -l -e 'build/rust/crates' -e 'lib/kovalen-window' user/rust/$(1)/Cargo.toml)
+rust_uses_patched = $(shell grep -l -e 'build/rust/crates' user/rust/$(1)/Cargo.toml)
 define rust_crate
 $(RUST_DIR)/bin/$(1): $(shell find user/rust/$(1) -path user/rust/$(1)/target -prune -o -type f -print) \
-                      $(RUST_DEPS) $(if $(call rust_uses_windows,$(1)),$(RUST_LIB_FILES) $(RUST_PATCHED)) \
+                      $(RUST_DEPS) $(if $(call rust_uses_windows,$(1)),$(RUST_LIB_FILES)) \
+                      $(if $(call rust_uses_patched,$(1)),$(RUST_PATCHED)) \
                       $(KOVALEN_MUSL_LIB)
 	@echo "  CARGO $$@"
 	@mkdir -p $$(dir $$@)

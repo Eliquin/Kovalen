@@ -187,7 +187,7 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # Rust programs that ship (glowmoth, wordcraft-cli) are apps in
 # Kovalen-apps, installed as .kapp files (docs/RUST.md section 10): no
 # image of this repository carries them.
-RUST_PROGRAMS := rusthello rusttests
+RUST_PROGRAMS := rusthello rusttests rustwindow
 # C# programs (docs/CSHARP.md, TK10; user/csharp/csharp.mk): compiled ahead
 # of time by .NET NativeAOT on the PC (the pinned SDK, tools/fetch_dotnet.sh)
 # and linked against Kovalen's musl. Test programs, never on kovalen.iso or

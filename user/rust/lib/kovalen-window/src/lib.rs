@@ -38,19 +38,42 @@
 //! when the window is resized (inside the wait), so a slice of it could
 //! dangle. [`present`] copies the program's picture in - only the parts
 //! that changed, when the program says which.
+//!
+//! # Drags, the file chooser, the clipboard, the person's choices
+//!
+//! Events stay small and `Copy`: what they would carry that is not -
+//! a drag's paths, a chosen file - is kept here, taken under the same lock
+//! right after the event arrived, and fetched by number: [`drag_paths`]
+//! for an [`Event::DragEnter`] or [`Event::Drop`], [`chooser::take`] for an
+//! [`Event::Chosen`] (winit's back end turns the first into `DroppedFile`
+//! events; a winit program asks [`chooser::take`] itself). The clipboard
+//! ([`clipboard`]) is the kernel's and needs no lock. [`choices`] gives
+//! every system-wide choice (Settings > Appearance, Accessibility,
+//! Region).
 
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::fmt;
+use std::fs::File;
 use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 mod keys;
 pub use keys::Key;
 
 /// The flat interface's version this crate is written for (wm_flat.h).
-const ABI_VERSION: u32 = 2;
+const ABI_VERSION: u32 = 3;
+
+/// How many windows one program may have open (WM_WINDOWS_PER_PROGRAM in
+/// wm/protocol.h), and how many screens' worth of pixels they may hold
+/// together (WM_PROGRAM_SCREENS).
+pub const WINDOWS_PER_PROGRAM: u32 = 32;
+pub const PROGRAM_SCREENS: u32 = 8;
 
 /// Without a desktop, the longest single wait (other threads get the lock
 /// between slices).
@@ -65,7 +88,7 @@ pub const MAX_SIDE: u32 = 4096;
 // ---------------------------------------------------------------- the C side
 
 mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_void};
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -92,6 +115,33 @@ mod ffi {
         pub reserved: u32,
         pub frame_next_ns: u64,
         pub frame_period_ns: u64,
+        pub drag: u32,
+        pub actions: u32,
+        pub drag_action: u32,
+        pub drag_result: u32,
+        pub count: u32,
+        pub request: u32,
+        pub status: i32,
+        pub mode: u32,
+        pub file: i32,
+        pub reserved3: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct KvwChoices {
+        pub serial: u32,
+        pub dark: u32,
+        pub accent: u32,
+        pub scale: u32,
+        pub text_size: u32,
+        pub high_contrast: u32,
+        pub reduce_motion: u32,
+        pub focus_always: u32,
+        pub week_start: u32,
+        pub date_format: u32,
+        pub temperature: u32,
+        pub reserved: u32,
     }
 
     #[repr(C)]
@@ -151,7 +201,50 @@ mod ffi {
             expected: u64,
         ) -> c_int;
         pub fn kvw_golden_set_output(folder: *const c_char);
+        pub fn kvw_choices(out: *mut KvwChoices, size: usize) -> c_int;
+        pub fn kvw_event_path(index: usize, out: *mut c_char, size: usize, needed: *mut usize) -> c_int;
+        pub fn kvw_drag_answer(window: u32, drag: u32, action: u32) -> c_int;
+        pub fn kvw_drag_start(
+            window: u32,
+            paths: *const *const c_char,
+            count: usize,
+            actions: u32,
+            drag: *mut u32,
+        ) -> c_int;
+        pub fn kvw_drag_cancel(window: u32, drag: u32) -> c_int;
+        pub fn kvw_choose(
+            window: u32,
+            request: u32,
+            mode: u32,
+            start: *const c_char,
+            name: *const c_char,
+            types: *const c_char,
+        ) -> c_int;
+        pub fn kvw_save_finish(request: u32, commit: c_int) -> c_int;
+        pub fn kvw_clipboard_put_text(text: *const c_char, size: usize) -> c_int;
+        pub fn kvw_clipboard_get_text(data: *mut *mut c_char, size: *mut usize) -> c_int;
+        pub fn kvw_clipboard_put_files(paths: *const *const c_char, count: usize, cut: c_int) -> c_int;
+        pub fn kvw_clipboard_get_files(
+            data: *mut *mut c_char,
+            size: *mut usize,
+            count: *mut usize,
+            cut: *mut c_int,
+        ) -> c_int;
+        pub fn kvw_clipboard_put_image(bmp: *const c_void, size: usize) -> c_int;
+        pub fn kvw_clipboard_get_image(data: *mut *mut c_void, size: *mut usize) -> c_int;
+        pub fn kvw_clipboard_has(format: u32) -> c_int;
+        pub fn kvw_clipboard_sequence() -> u64;
+        pub fn kvw_clipboard_clear(sequence: u64) -> c_int;
+        pub fn kvw_free(data: *mut c_void);
     }
+
+    pub const EVENT_DRAG_ENTER: u32 = 10;
+    pub const EVENT_DRAG_OVER: u32 = 11;
+    pub const EVENT_DRAG_LEAVE: u32 = 12;
+    pub const EVENT_DROP: u32 = 13;
+    pub const EVENT_DRAG_DONE: u32 = 14;
+    pub const EVENT_CHOSEN: u32 = 15;
+    pub const EVENT_SAVED: u32 = 16;
 
     pub const KVW_RESIZABLE: u32 = 1;
     pub const TIMEOUT_FOREVER: u64 = u64::MAX;
@@ -169,8 +262,14 @@ pub struct Error {
 
 /// Kovalen's error numbers that callers tell apart (abi/errno.h).
 pub const ENOENT: i32 = 2;
+pub const EBUSY: i32 = 16;
 pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
 pub const EPIPE: i32 = 32;
+pub const ERANGE: i32 = 34;
+pub const ENOSYS: i32 = 38;
+pub const EDQUOT: i32 = 122;
+pub const ECANCELED: i32 = 125;
 
 impl Error {
     fn new(what: &'static str, code: i32) -> Self {
@@ -356,9 +455,19 @@ pub fn open(title: &str, width: u32, height: u32, resizable: bool) -> Result<Win
         let mut number = 0u32;
         let flags = if resizable { ffi::KVW_RESIZABLE } else { 0 };
         // SAFETY: the title is NUL-terminated; kvw_open writes one u32.
-        check("cannot open a window", unsafe {
-            ffi::kvw_open(title.as_ptr(), w, h, flags, &mut number)
-        })?;
+        let r = unsafe { ffi::kvw_open(title.as_ptr(), w, h, flags, &mut number) };
+        // The two limits say which (wm/protocol.h "A PROGRAM'S WINDOWS").
+        check(
+            match -r {
+                EMFILE => "cannot open a window: this program has as many open as Kovalen allows (32)",
+                EDQUOT => {
+                    "cannot open a window: this program's windows would hold more pixels than \
+                     Kovalen allows one program (8 screens); close or shrink one"
+                }
+                _ => "cannot open a window",
+            },
+            r,
+        )?;
         WindowId::from_raw(number).ok_or(Error::new("the window library gave no number", -EINVAL))
     })
 }
@@ -611,8 +720,30 @@ pub enum Event {
     Visible(WindowId, bool),
     /// A frame callback (see [`request_frame`]): draw for `next`.
     Frame { window: WindowId, next_ns: u64, period_ns: u64 },
-    /// The person's choices changed ([`scale_percent`], [`dark`]).
+    /// The person's choices changed ([`choices`], [`scale_percent`], [`dark`]).
     Settings,
+    /// Files are dragged over the window: answer with [`drag_answer`]
+    /// (every `DragEnter` and `DragOver`, or the drop is refused). The
+    /// paths: [`drag_paths`]. `actions`: what the source allows
+    /// ([`DRAG_COPY`], [`DRAG_MOVE`]).
+    DragEnter { window: WindowId, drag: u32, x: i32, y: i32, modifiers: u32, actions: u32, count: u32 },
+    /// They moved, or Ctrl/Shift changed: answer again.
+    DragOver { window: WindowId, drag: u32, x: i32, y: i32, modifiers: u32, actions: u32, count: u32 },
+    /// They went away (or the drag was cancelled).
+    DragLeave { window: WindowId, drag: u32 },
+    /// They were dropped here: copy or move them now (`action`: the last
+    /// answer). The paths: [`drag_paths`]; look again, they may have
+    /// changed since the drag began.
+    Drop { window: WindowId, drag: u32, x: i32, y: i32, modifiers: u32, action: u32, count: u32 },
+    /// A drag this program started ([`drag_start`]) is over: `action` is
+    /// what the target does (0: nothing), `dropped` false if cancelled.
+    DragDone { window: WindowId, drag: u32, action: u32, dropped: bool },
+    /// The file chooser answered request `request` ([`chooser::ask`]):
+    /// the answer with [`chooser::take`].
+    Chosen { request: u32 },
+    /// A Save was put in place or thrown away ([`chooser::finish_save`]):
+    /// the answer with [`chooser::take`].
+    Saved { request: u32 },
     /// The desktop is gone: nothing more will work. Exit.
     Gone,
 }
@@ -633,6 +764,97 @@ fn char_of(value: u32) -> Option<char> {
         None
     } else {
         char::from_u32(value)
+    }
+}
+
+/// A path the C side gave as bytes.
+fn path_of(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+/// The paths of the event kvw_wait gave last, `count` of them (with the
+/// lock held, before the next wait). A path that can't be read ends the
+/// list there: never a made-up one.
+fn event_paths(count: u32) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(count.min(1024) as usize);
+    let mut buffer = vec![0u8; 512];
+    for index in 0..count as usize {
+        let mut needed = 0usize;
+        // SAFETY: the buffer holds buffer.len() bytes; kvw_event_path
+        // writes at most that many, or none and says how many it needs.
+        let mut r = unsafe {
+            ffi::kvw_event_path(index, buffer.as_mut_ptr() as *mut c_char, buffer.len(), &mut needed)
+        };
+        if r == -ERANGE && needed > buffer.len() && needed <= 64 * 1024 {
+            buffer.resize(needed, 0);
+            // SAFETY: as above, with the size it asked for.
+            r = unsafe {
+                ffi::kvw_event_path(index, buffer.as_mut_ptr() as *mut c_char, buffer.len(), &mut needed)
+            };
+        }
+        if r < 0 {
+            break;
+        }
+        paths.push(path_of(&buffer[..r as usize]));
+    }
+    paths
+}
+
+/// The last drags' paths ([`drag_paths`]): a few are kept, as wm.h keeps
+/// two - plenty to handle a drop.
+const DRAGS_KEPT: usize = 4;
+static DRAGS: Mutex<VecDeque<(u32, Arc<[PathBuf]>)>> = Mutex::new(VecDeque::new());
+
+fn keep_drag(drag: u32, paths: Vec<PathBuf>) {
+    let mut drags = DRAGS.lock().unwrap_or_else(|e| e.into_inner());
+    drags.retain(|(d, _)| *d != drag);
+    if drags.len() == DRAGS_KEPT {
+        drags.pop_front();
+    }
+    drags.push_back((drag, paths.into()));
+}
+
+/// The paths dragged in drag `drag` (absolute; checked by the desktop), as
+/// its latest [`Event::DragEnter`], [`Event::DragOver`] or [`Event::Drop`]
+/// gave them. None for a drag too old to be kept, or unknown.
+pub fn drag_paths(drag: u32) -> Option<Arc<[PathBuf]>> {
+    let drags = DRAGS.lock().unwrap_or_else(|e| e.into_inner());
+    drags.iter().rev().find(|(d, _)| *d == drag).map(|(_, p)| Arc::clone(p))
+}
+
+/// What the event carries beyond itself, taken right after kvw_wait gave
+/// it (the lock still held): a drag's paths, a chooser's answer.
+fn take_extras(e: &ffi::KvwEvent) {
+    match e.kind {
+        ffi::EVENT_DRAG_ENTER | ffi::EVENT_DRAG_OVER | ffi::EVENT_DROP => {
+            if e.window != 0 {
+                keep_drag(e.drag, event_paths(e.count));
+            }
+        }
+        ffi::EVENT_CHOSEN => {
+            let answer = if e.status == 0 && e.file >= 0 {
+                let path = event_paths(e.count).into_iter().next();
+                // SAFETY: the C side gave us this descriptor to own
+                // (wm_flat.h `file`): nothing else closes it.
+                let file = unsafe { File::from_raw_fd(e.file) };
+                match (path, chooser::Mode::from_raw(e.mode)) {
+                    (Some(path), Some(mode)) => chooser::Answer::Chosen { mode, path, file },
+                    _ => chooser::Answer::Failed(Error::new("the file chooser's answer was not whole", -EINVAL)),
+                }
+            } else {
+                chooser::Answer::Failed(chooser::refusal(e.status))
+            };
+            chooser::keep(e.request, answer);
+        }
+        ffi::EVENT_SAVED => {
+            let answer = if e.status == 0 {
+                chooser::Answer::Saved
+            } else {
+                chooser::Answer::Failed(chooser::refusal(e.status))
+            };
+            chooser::keep(e.request, answer);
+        }
+        _ => {}
     }
 }
 
@@ -687,6 +909,42 @@ fn decode(e: &ffi::KvwEvent) -> Option<Event> {
         7 => Event::Gone,
         8 => Event::Frame { window: window?, next_ns: e.frame_next_ns, period_ns: e.frame_period_ns },
         9 => Event::Settings,
+        ffi::EVENT_DRAG_ENTER => Event::DragEnter {
+            window: window?,
+            drag: e.drag,
+            x: e.x,
+            y: e.y,
+            modifiers: e.modifiers,
+            actions: e.actions & (DRAG_COPY | DRAG_MOVE),
+            count: e.count,
+        },
+        ffi::EVENT_DRAG_OVER => Event::DragOver {
+            window: window?,
+            drag: e.drag,
+            x: e.x,
+            y: e.y,
+            modifiers: e.modifiers,
+            actions: e.actions & (DRAG_COPY | DRAG_MOVE),
+            count: e.count,
+        },
+        ffi::EVENT_DRAG_LEAVE => Event::DragLeave { window: window?, drag: e.drag },
+        ffi::EVENT_DROP => Event::Drop {
+            window: window?,
+            drag: e.drag,
+            x: e.x,
+            y: e.y,
+            modifiers: e.modifiers,
+            action: e.drag_action & (DRAG_COPY | DRAG_MOVE),
+            count: e.count,
+        },
+        ffi::EVENT_DRAG_DONE => Event::DragDone {
+            window: window?,
+            drag: e.drag,
+            action: e.drag_action & (DRAG_COPY | DRAG_MOVE),
+            dropped: e.drag_result == 1,
+        },
+        ffi::EVENT_CHOSEN => Event::Chosen { request: e.request },
+        ffi::EVENT_SAVED => Event::Saved { request: e.request },
         _ => return None,
     };
     Some(event)
@@ -720,6 +978,9 @@ pub fn wait(timeout: Option<Duration>) -> Result<Wait> {
         let mut raw = ffi::KvwEvent::default();
         // SAFETY: as below; no pipe, no waiting.
         let r = unsafe { ffi::kvw_wait(&mut raw, 0, -1) };
+        if r == 1 {
+            take_extras(&raw);
+        }
         drop(lib);
         if r == 1 {
             if let Some(event) = decode(&raw) {
@@ -748,6 +1009,9 @@ pub fn wait(timeout: Option<Duration>) -> Result<Wait> {
     // `ready`); the pipe's read end is ours.
     let r = unsafe { ffi::kvw_wait(&mut raw, ms, if standalone { -1 } else { lib.wake_read }) };
     WAITING.store(false, SeqCst);
+    if r == 1 {
+        take_extras(&raw);
+    }
     match r {
         1 => match decode(&raw) {
             Some(event) => Ok(Wait::Event(event)),
@@ -768,6 +1032,380 @@ pub fn wait(timeout: Option<Duration>) -> Result<Wait> {
             Ok(Wait::Woken)
         }
         err => Err(Error::new("waiting for the window's events failed", err)),
+    }
+}
+
+// ------------------------------------------------------- drag and drop
+
+/// Drag actions: the target copies the files, or moves them.
+pub const DRAG_COPY: u32 = 1;
+pub const DRAG_MOVE: u32 = 2;
+
+/// Answer an [`Event::DragEnter`] or [`Event::DragOver`]: what a drop here
+/// would do - [`DRAG_COPY`], [`DRAG_MOVE`] (one the source allows) or 0
+/// (no).
+pub fn drag_answer(window: WindowId, drag: u32, action: u32) -> Result<()> {
+    // SAFETY: plain values; the C side checks them.
+    with(|_| check("cannot answer the drag", unsafe { ffi::kvw_drag_answer(window.get(), drag, action) }))
+}
+
+fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::new("a path with a NUL in it", -EINVAL))
+}
+
+/// Start dragging `paths` (absolute and canonical) out of the window,
+/// once the left button went down in it and the pointer moved with it
+/// held. `actions`: what the target may do ([`DRAG_COPY`] | [`DRAG_MOVE`]).
+/// The drag's number; [`Event::DragDone`] tells how it ended.
+pub fn drag_start(window: WindowId, paths: &[&Path], actions: u32) -> Result<u32> {
+    let owned = paths.iter().map(|p| c_path(p)).collect::<Result<Vec<CString>>>()?;
+    let pointers: Vec<*const c_char> = owned.iter().map(|p| p.as_ptr()).collect();
+    with(|lib| {
+        ready(lib)?;
+        let mut drag = 0u32;
+        // SAFETY: `pointers` holds pointers to live NUL-terminated paths.
+        check("cannot start the drag", unsafe {
+            ffi::kvw_drag_start(window.get(), pointers.as_ptr(), pointers.len(), actions, &mut drag)
+        })?;
+        Ok(drag)
+    })
+}
+
+/// Call off a drag this program started.
+pub fn drag_cancel(window: WindowId, drag: u32) -> Result<()> {
+    // SAFETY: plain values.
+    with(|_| check("cannot cancel the drag", unsafe { ffi::kvw_drag_cancel(window.get(), drag) }))
+}
+
+// ------------------------------------------------------------- the chooser
+
+/// The system's file chooser (wm.h "THE SYSTEM FILE CHOOSER"): the person
+/// picks a file to open, a place to save or a folder in a window the
+/// system draws; the program gets the file, opened, and its path - it
+/// never needs a right to the folder.
+pub mod chooser {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// What the chooser asks for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Open,
+        Save,
+        Folder,
+    }
+
+    impl Mode {
+        fn raw(self) -> u32 {
+            match self {
+                Mode::Open => 1,
+                Mode::Save => 2,
+                Mode::Folder => 3,
+            }
+        }
+        pub(crate) fn from_raw(raw: u32) -> Option<Mode> {
+            match raw {
+                1 => Some(Mode::Open),
+                2 => Some(Mode::Save),
+                3 => Some(Mode::Folder),
+                _ => None,
+            }
+        }
+    }
+
+    /// An answer, for [`take`].
+    #[derive(Debug)]
+    pub enum Answer {
+        /// `file` is the program's: Open - the file, to read; Save - the
+        /// empty temporary file to write the whole file into, then
+        /// [`finish_save`]; Folder - the folder. `path`: where it is (a
+        /// Save's: where it will be).
+        Chosen { mode: Mode, path: PathBuf, file: File },
+        /// [`finish_save`] was carried out.
+        Saved,
+        /// The person said no ([`Error::code`] is -ECANCELED: not a
+        /// failure), or it failed.
+        Failed(Error),
+    }
+
+    pub(crate) fn refusal(status: i32) -> Error {
+        match -status {
+            ECANCELED => Error::new("the person closed the file chooser", status),
+            _ => Error::new("the file chooser failed", if status == 0 { -EINVAL } else { status }),
+        }
+    }
+
+    /// Answers not yet taken, by request. The C side answers each request
+    /// once (and at most WM_CHOOSE_OPEN_MAX are open), so this stays small.
+    static ANSWERS: Mutex<Option<HashMap<u32, Answer>>> = Mutex::new(None);
+
+    pub(crate) fn keep(request: u32, answer: Answer) {
+        let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+        // A second answer for the same number replaces an untaken one (its
+        // file is closed when dropped).
+        answers.get_or_insert_with(HashMap::new).insert(request, answer);
+    }
+
+    /// The answer to request `request`, once ([`Event::Chosen`] or
+    /// [`Event::Saved`] said it came). None while none came.
+    pub fn take(request: u32) -> Option<Answer> {
+        let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+        answers.as_mut().and_then(|a| a.remove(&request))
+    }
+
+    fn c_opt(text: Option<&str>) -> Result<Option<CString>> {
+        text.map(|t| CString::new(t).map_err(|_| Error::new("a NUL in the chooser's text", -EINVAL))).transpose()
+    }
+
+    /// Ask the person (`window`: the window the chooser belongs to, or
+    /// None). `request`: the program's own non-zero number for it, which
+    /// the answer carries. `start`: a folder, or a Save's old path (None:
+    /// where this program last chose); `name`: a Save's suggested name;
+    /// `types`: name endings to offer, "txt md" (None: any). -EBUSY: too
+    /// many requests open, or this number is; -ENOSYS: no desktop.
+    pub fn ask(
+        window: Option<WindowId>,
+        request: u32,
+        mode: Mode,
+        start: Option<&Path>,
+        name: Option<&str>,
+        types: Option<&str>,
+    ) -> Result<()> {
+        if request == 0 {
+            return Err(Error::new("a chooser request's number is 0", -EINVAL));
+        }
+        let start = start.map(c_path).transpose()?;
+        let (name, types) = (c_opt(name)?, c_opt(types)?);
+        let ptr = |t: &Option<CString>| t.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+        with(|lib| {
+            ready(lib)?;
+            // SAFETY: NUL-terminated texts or NULL, alive for the call.
+            let r = unsafe {
+                ffi::kvw_choose(
+                    window.map_or(0, |w| w.get()),
+                    request,
+                    mode.raw(),
+                    ptr(&start),
+                    ptr(&name),
+                    ptr(&types),
+                )
+            };
+            check(
+                match -r {
+                    EBUSY => "cannot open the file chooser: it is open already for this program",
+                    ENOSYS => "cannot open the file chooser: there is no desktop",
+                    _ => "cannot open the file chooser",
+                },
+                r,
+            )
+        })
+    }
+
+    /// After a Save's [`Answer::Chosen`] - the whole file written into its
+    /// `file`, and the file closed (dropped) - put it in place (`commit`)
+    /// or throw it away. [`Event::Saved`] answers.
+    pub fn finish_save(request: u32, commit: bool) -> Result<()> {
+        // SAFETY: plain values.
+        with(|_| check("cannot finish the save", unsafe { ffi::kvw_save_finish(request, commit as c_int) }))
+    }
+}
+
+// ------------------------------------------------------------ the clipboard
+
+/// The clipboard (user/include/clipboard.h): one for the whole computer,
+/// kept by the kernel - what one program copies every other can paste,
+/// also after it quit. Any thread may use it at any time (it takes no
+/// lock of this crate's). There is no "it changed" event: compare
+/// [`sequence`] to notice a copy.
+pub mod clipboard {
+    use super::*;
+
+    /// The formats on the clipboard.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Format {
+        Text = 1,
+        Files = 2,
+        /// A picture, as the bytes of a BMP file.
+        Image = 3,
+    }
+
+    /// The most bytes of one format (CLIPBOARD_ITEM_MAX).
+    pub const ITEM_MAX: usize = 4 << 20;
+
+    /// Files on the clipboard.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Files {
+        pub paths: Vec<PathBuf>,
+        /// To be moved (Cut), not copied.
+        pub cut: bool,
+    }
+
+    /// Memory the C side gave, freed when dropped.
+    struct Given(*mut c_void, usize);
+
+    impl Given {
+        fn bytes(&self) -> &[u8] {
+            if self.0.is_null() || self.1 == 0 {
+                &[]
+            } else {
+                // SAFETY: the C side gave `self.1` bytes at `self.0`, ours
+                // until kvw_free.
+                unsafe { std::slice::from_raw_parts(self.0 as *const u8, self.1) }
+            }
+        }
+    }
+
+    impl Drop for Given {
+        fn drop(&mut self) {
+            // SAFETY: memory from a kvw_clipboard_get_*, freed once.
+            unsafe { ffi::kvw_free(self.0) }
+        }
+    }
+
+    /// Ok(None) for "nothing of that format".
+    fn got(what: &'static str, r: c_int) -> Result<bool> {
+        match r {
+            0 => Ok(true),
+            r if r == -ENOENT => Ok(false),
+            r => Err(Error::new(what, r)),
+        }
+    }
+
+    /// Copy text (no NUL in it; at most [`ITEM_MAX`] bytes).
+    pub fn set_text(text: &str) -> Result<()> {
+        // SAFETY: `text.len()` bytes at its pointer; the C side copies them.
+        check("cannot copy the text", unsafe {
+            ffi::kvw_clipboard_put_text(text.as_ptr() as *const c_char, text.len())
+        })
+    }
+
+    /// The clipboard's text (bytes that aren't UTF-8 shown as U+FFFD), or
+    /// None.
+    pub fn text() -> Result<Option<String>> {
+        let (mut data, mut size) = (std::ptr::null_mut::<c_char>(), 0usize);
+        // SAFETY: two values written; the memory is ours to free.
+        let r = unsafe { ffi::kvw_clipboard_get_text(&mut data, &mut size) };
+        let given = Given(data as *mut c_void, size);
+        Ok(got("cannot read the clipboard's text", r)?.then(|| String::from_utf8_lossy(given.bytes()).into_owned()))
+    }
+
+    /// Copy files and folders (absolute paths), to be moved if `cut`.
+    /// They are stored as text too, one per line.
+    pub fn set_files(paths: &[&Path], cut: bool) -> Result<()> {
+        let owned = paths.iter().map(|p| c_path(p)).collect::<Result<Vec<CString>>>()?;
+        let pointers: Vec<*const c_char> = owned.iter().map(|p| p.as_ptr()).collect();
+        // SAFETY: `pointers` holds pointers to live NUL-terminated paths.
+        check("cannot copy the files", unsafe {
+            ffi::kvw_clipboard_put_files(pointers.as_ptr(), pointers.len(), cut as c_int)
+        })
+    }
+
+    /// The clipboard's files, or None.
+    pub fn files() -> Result<Option<Files>> {
+        let (mut data, mut size, mut count, mut cut) = (std::ptr::null_mut::<c_char>(), 0usize, 0usize, 0);
+        // SAFETY: four values written; the memory is ours to free.
+        let r = unsafe { ffi::kvw_clipboard_get_files(&mut data, &mut size, &mut count, &mut cut) };
+        let given = Given(data as *mut c_void, size);
+        if !got("cannot read the clipboard's files", r)? {
+            return Ok(None);
+        }
+        let paths: Vec<PathBuf> = given
+            .bytes()
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .take(count)
+            .map(path_of)
+            .collect();
+        Ok(Some(Files { paths, cut: cut != 0 }))
+    }
+
+    /// Copy a picture: the bytes of a BMP file.
+    pub fn set_image(bmp: &[u8]) -> Result<()> {
+        // SAFETY: `bmp.len()` bytes at its pointer; the C side copies them.
+        check("cannot copy the picture", unsafe {
+            ffi::kvw_clipboard_put_image(bmp.as_ptr() as *const c_void, bmp.len())
+        })
+    }
+
+    /// The clipboard's picture as BMP bytes (decode them as untrusted), or
+    /// None.
+    pub fn image() -> Result<Option<Vec<u8>>> {
+        let (mut data, mut size) = (std::ptr::null_mut::<c_void>(), 0usize);
+        // SAFETY: two values written; the memory is ours to free.
+        let r = unsafe { ffi::kvw_clipboard_get_image(&mut data, &mut size) };
+        let given = Given(data, size);
+        Ok(got("cannot read the clipboard's picture", r)?.then(|| given.bytes().to_vec()))
+    }
+
+    /// Is there something of `format`?
+    pub fn has(format: Format) -> bool {
+        // SAFETY: a plain value.
+        unsafe { ffi::kvw_clipboard_has(format as u32) != 0 }
+    }
+
+    /// Changes whenever the clipboard does.
+    pub fn sequence() -> u64 {
+        // SAFETY: no arguments.
+        unsafe { ffi::kvw_clipboard_sequence() }
+    }
+
+    /// Empty the clipboard if it still holds clip `sequence` (0: always).
+    /// False when something else was copied since.
+    pub fn clear(sequence: u64) -> bool {
+        // SAFETY: a plain value.
+        unsafe { ffi::kvw_clipboard_clear(sequence) == 0 }
+    }
+}
+
+// ------------------------------------------------------- the person's choices
+
+/// The person's system-wide choices (Settings > Appearance,
+/// Accessibility, Region): what the desktop sent last, or as saved
+/// without a desktop. [`Event::Settings`] says they changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    /// Grows by one at each change.
+    pub serial: u32,
+    /// The dark look (Kovalen's default), or the light one.
+    pub dark: bool,
+    /// 0 blue, 1 teal, 2 green, 3 orange, 4 red, 5 pink, 6 purple, 7 graphite.
+    pub accent: u32,
+    /// Per cent, 100..200 in steps of 25.
+    pub scale: u32,
+    /// Per cent: 100, 125 or 150.
+    pub text_size: u32,
+    /// "High contrast black".
+    pub high_contrast: bool,
+    /// No animations.
+    pub reduce_motion: bool,
+    /// Show the keyboard focus ring always, not only after a key.
+    pub focus_always: bool,
+    /// ISO weekday the week starts on: 1 Monday, 6 Saturday, 7 Sunday.
+    pub week_start: u32,
+    /// 0 day-month-year, 1 month-day-year, 2 year-month-day.
+    pub date_format: u32,
+    pub fahrenheit: bool,
+}
+
+pub fn choices() -> Choices {
+    let mut c = ffi::KvwChoices::default();
+    // SAFETY: the struct's own size; the C side fills at most that.
+    let r = with(|_| unsafe { ffi::kvw_choices(&mut c, std::mem::size_of::<ffi::KvwChoices>()) });
+    if r < 0 {
+        c = ffi::KvwChoices { dark: 1, scale: 100, text_size: 100, week_start: 1, ..Default::default() };
+    }
+    Choices {
+        serial: c.serial,
+        dark: c.dark != 0,
+        accent: c.accent.min(7),
+        scale: c.scale.clamp(100, 200),
+        text_size: c.text_size.clamp(100, 150),
+        high_contrast: c.high_contrast != 0,
+        reduce_motion: c.reduce_motion != 0,
+        focus_always: c.focus_always != 0,
+        week_start: c.week_start,
+        date_format: c.date_format.min(2),
+        fahrenheit: c.temperature != 0,
     }
 }
 

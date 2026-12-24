@@ -126,9 +126,13 @@ then copied to `build/user/bin/` where the image rules strip and hash
 every program. `make rust` builds them alone.
 
 The programs are test programs (`RUST_PROGRAMS` in the GNUmakefile):
-`rusthello` (a cargo crate) and `rusttests` (one file). `user/rust/lib/`
-(the kovalen-window crate) and `user/rust/patches/` (section 8) are not
-programs: apps build with them through the SDK (section 10). The test
+`rusthello` (a cargo crate), `rusttests` (one file) and `rustwindow` (a
+crate over kovalen-window alone, section 8.3). `user/rust/lib/` (the
+kovalen-window crate) and `user/rust/patches/` (section 8) are not
+programs: apps build with them through the SDK (section 10). A crate
+that names kovalen-window depends on `user/rust/lib/`; only one that
+names the patched crates (`build/rust/crates`) makes them, which fetches
+(K613) - so the test image fetches nothing. The test
 programs go on the
 **test images only** - every image made from `build/limine-test.conf`, with
 their own list of hashes `build/test/hashes.b2` (make_iso's sixth
@@ -456,9 +460,9 @@ link, section 10.2.)
 
 | Layer | Where | What it does |
 |---|---|---|
-| The flat C interface | `user/wm/wm_flat.h`, `wm_flat.c` (in the musl bridge `libkovalen-musl.a`, and in `libkovalen.a`) | Kovalen's window client (`wm.h`) with nothing but numbers, sizes and plain structs across it, for other languages: windows are named by a number never used twice (a closed window's number is refused with `ENOENT`, never mistaken for a new one); `kvw_present` copies a picture in, clipped to the window, opaque, with up to 32 damage boxes (cut to the window; more become their union); `kvw_wait` gives one flat `struct kvw_event` (keys with their text, the pointer, focus, close, resize, visibility, the frame callback, settings, the desktop gone) or wakes up through a pipe another thread writes (`kvw_wake`). An ABI number and the event's size are checked at start. |
-| `kovalen-window` | `user/rust/lib/kovalen-window` (MIT) | The safe Rust crate over it: `open`, `present`, `wait`, `set_size` ... return `Result`; every size and length is checked before it crosses; the C library is not thread-safe, so one lock guards it, and a thread blocked in `wait` is woken through the pipe when another thread needs the library (it waits at most 10 ms a slice when there is no desktop, and empties the pipe itself then). Neither side can starve the other: a waiter told to let go first looks for an event without waiting, and a thread calling the library nonstop yields (a bounded number of times) to a waiter about to take the lock, as std's Mutex is not fair. With no window open, a wait watches only the pipe and the time: wm.h disconnects when the last window closes, and that is "no windows now", not "the desktop is gone" (a program may close its last window and open another). Its `Key` enum mirrors the kernel's key codes, checked against the C side's count at start. |
-| winit's back end | `user/rust/patches/winit-0.30.13/` (`src/platform_impl/kovalen/`, and `winit-0.30.13.patch`: `build.rs`, `Cargo.toml` and the platform lists) | winit 0.30's whole platform interface: `EventLoop` with `run_app`; `EventLoopProxy` (wakes the loop through the pipe), `ControlFlow::Wait`/`WaitUntil`/`Poll`, windows with title, size (asked sizes are kept between 64 and 4096 and on the screen; the answer comes as `Resized`), full screen, cursor icons, focus, scale factor (Settings' scale) and theme (Settings' look; both followed while running); keys as winit's `PhysicalKey`, `Key` (text with Shift, AltGr and dead keys applied by Kovalen), `location`, `repeat` and modifiers; the pointer (`CursorMoved`, `CursorEntered`/`Left`, buttons, the wheel in lines both ways, `MouseMotion`). `request_redraw` asks the desktop for a frame callback and delivers `RedrawRequested` when it comes (or after 250 ms if none does), so a program that redraws in every `RedrawRequested` runs at the screen's rate and no faster. What Kovalen has not (window position, maximize and minimize asked by the program - the person does them -, icons, IME, transparency, custom cursors, drag-resize from the program) is a no-op or `NotSupported`, as winit allows. |
+| The flat C interface | `user/wm/wm_flat.h`, `wm_flat.c` (in the musl bridge `libkovalen-musl.a`, and in `libkovalen.a`) | Kovalen's window client (`wm.h`) with nothing but numbers, sizes and plain structs across it, for other languages: windows are named by a number never used twice (a closed window's number is refused with `ENOENT`, never mistaken for a new one); `kvw_present` copies a picture in, clipped to the window, opaque, with up to 32 damage boxes (cut to the window; more become their union); `kvw_wait` gives one flat `struct kvw_event` (keys with their text, the pointer, focus, close, resize, visibility, the frame callback, settings, the desktop gone) or wakes up through a pipe another thread writes (`kvw_wake`). An ABI number and the event's size are checked at start. Version 3 (K611) adds: drag and drop (`KVW_EVENT_DRAG_ENTER`/`OVER`/`LEAVE`, `DROP`, `DRAG_DONE`; `kvw_drag_answer`, `kvw_drag_start`, `kvw_drag_cancel`), the system file chooser (`kvw_choose`, `KVW_EVENT_CHOSEN` with the file - in the musl build a file descriptor that owns it - and `kvw_save_finish`, `KVW_EVENT_SAVED`; root work is not offered here), every system-wide choice (`kvw_choices`: look, accent, scale, text size, high contrast, motion, focus ring, week start, date format, temperature), the clipboard (`kvw_clipboard_*`: text, files, a BMP picture; callable from any thread) and `kvw_event_path`, which copies the last event's paths one at a time into the caller's buffer - nothing of the library's own memory crosses. |
+| `kovalen-window` | `user/rust/lib/kovalen-window` (MIT) | The safe Rust crate over it: `open`, `present`, `wait`, `set_size` ... return `Result`; every size and length is checked before it crosses; the C library is not thread-safe, so one lock guards it, and a thread blocked in `wait` is woken through the pipe when another thread needs the library (it waits at most 10 ms a slice when there is no desktop, and empties the pipe itself then). Neither side can starve the other: a waiter told to let go first looks for an event without waiting, and a thread calling the library nonstop yields (a bounded number of times) to a waiter about to take the lock, as std's Mutex is not fair. Events stay `Copy`: a drag's paths and a chooser's answer are taken under the lock right after their event and fetched by number (`drag_paths`, `chooser::take`, which hands over a `std::fs::File`). `clipboard` (no lock: the clipboard is the kernel's), `choices()`, and errors that say which window limit a program met (32 windows; 8 screens of pixels). With no window open, a wait watches only the pipe and the time: wm.h disconnects when the last window closes, and that is "no windows now", not "the desktop is gone" (a program may close its last window and open another). Its `Key` enum mirrors the kernel's key codes, checked against the C side's count at start. |
+| winit's back end | `user/rust/patches/winit-0.30.13/` (`src/platform_impl/kovalen/`, and `winit-0.30.13.patch`: `build.rs`, `Cargo.toml` and the platform lists) | winit 0.30's whole platform interface: `EventLoop` with `run_app`; `EventLoopProxy` (wakes the loop through the pipe), `ControlFlow::Wait`/`WaitUntil`/`Poll`, windows with title, size (asked sizes are kept between 64 and 4096 and on the screen; the answer comes as `Resized`), full screen, cursor icons, focus, scale factor (Settings' scale) and theme (Settings' look; both followed while running); keys as winit's `PhysicalKey`, `Key` (text with Shift, AltGr and dead keys applied by Kovalen), `location`, `repeat` and modifiers; the pointer (`CursorMoved`, `CursorEntered`/`Left`, buttons, the wheel in lines both ways, `MouseMotion`); files dragged onto a window (`HoveredFile` per path, `DroppedFile` per path, `HoveredFileCancelled`: every drag is answered "copy" when the source allows it, since winit can't refuse or ask for a move, so a move-only drag is never accepted). `request_redraw` asks the desktop for a frame callback and delivers `RedrawRequested` when it comes (or after 250 ms if none does), so a program that redraws in every `RedrawRequested` runs at the screen's rate and no faster. What Kovalen has not (window position, maximize and minimize asked by the program - the person does them -, icons, IME, transparency, custom cursors, drag-resize from the program) is a no-op or `NotSupported`, as winit allows. Kovalen has no input method (IME): `Ime` events never come; dead keys and AltGr work through Kovalen's layouts (K701). The file chooser and the clipboard have no winit events: a winit program uses `kovalen_window::chooser` and `kovalen_window::clipboard` itself. |
 | softbuffer's back end | `user/rust/patches/softbuffer-0.4.8/` | A buffer of the window's size in the program (`try_reserve`: a size the program cannot have is an error, not an abort); `present` and `present_with_damage` copy it into the window (damage outside is `DamageOutOfRange`); sizes above 4096 are `SizeOutOfRange`; `buffer.age()` is honest (1 after a present). |
 | raw-window-handle | `user/rust/patches/raw-window-handle-0.6.2/` | A `Kovalen` window handle (the window's number) and display handle, so softbuffer and winit meet. |
 
@@ -581,19 +585,28 @@ images do not carry it.
   processor renderer (egui's shapes into the softbuffer picture) on top
   of this back end, then our clipboard and file dialogs - the way to
   WordCraft (K610).
-- **The clipboard, drag and drop, IME and text input fields** are not in
-  the flat interface yet (winit has no clipboard of its own; egui will
-  need ours; K611).
-- **One window per program in the test**: the back end handles several
-  (up to Kovalen's 8 per program), but only one is tested.
+- **IME**: Kovalen has no input method; text comes as each key's
+  character, with dead keys and AltGr applied (K701). The clipboard,
+  drag and drop, the file chooser and the system-wide choices are in
+  (K611, closed): `rustwindow` tests them on Kovalen's own test image.
+- **The clipboard has no "changed" event** (Kovalen's has none; poll
+  `clipboard::sequence`, K702).
+- **The patched winit's file drop is not run by a test**: glowmoth (built
+  and played against this code, 24 December 2026) drags nothing;
+  `rustwindow` tests the crate's drags underneath, not winit's
+  `DroppedFile` mapping (K703).
 - **The starvation test is weak** (K614): it runs a thread calling the
   library nonstop during play, but the old code passed it too.
 - **Building glowmoth fetches crates** from crates.io when cargo's cache
   lacks them (K613; Kovalen's own test images no longer do: rusthello
   has no dependencies).
-- **Kovalen's own `make test` no longer runs a Rust window program**: the
-  flat interface (`wm_flat.c`), kovalen-window and the patched crates are
-  tested by Kovalen-apps' `make test-glowmoth` (K625).
+- **Kovalen's own Rust window test** (K625, closed): `rustwindow`
+  (`user/rust/rustwindow`, kovalen-window alone, nothing fetched) and the
+  KTEST `rust_window_crate_clipboard_limit_drags_and_chooser_work`: the
+  clipboard, the choices, 32 windows then the refusal, two drags between
+  its own windows (dropped; cancelled with Esc), and Open, Save and
+  Cancel in the system chooser. winit and softbuffer's back ends are
+  still tested by Kovalen-apps' `make test-glowmoth`.
 - **Not on the Legion yet**; frame pacing and the picture's copy cost are
   measured there first (K612).
 
