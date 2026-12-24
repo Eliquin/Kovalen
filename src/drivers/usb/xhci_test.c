@@ -1029,14 +1029,17 @@ KTEST(a_closing_camera_stream_races_the_switch_and_stop_safely)
     racer_rounds = 0;
     struct thread *t = thread_create("camera racer", camera_racer, NULL);
     KCHECK(t != NULL);
-    /* Until 200 streams were closed, at most 10 s: each close stops the
-     * device for at least 1 ms with no reference left, and the racer runs
-     * meanwhile (on one CPU, while the closer sleeps). */
+    /* At least 200 streams closed, and on until an ending has met a stream
+     * being destroyed (the window is a matter of timing: one full run under
+     * the IOMMU closed 200 without a hit), at most 5000 streams or 10 s:
+     * each close stops the device for at least 1 ms with no reference left,
+     * and the racer runs meanwhile (on one CPU, while the closer sleeps). */
     uint32_t opened = 0;
     int bad_open = 0;
     uint64_t raced = camera_test_raced_destroys();
     uint64_t until = timer_uptime_ms() + 10000;
-    while (opened < 200 && timer_uptime_ms() < until && bad_open == 0) {
+    while ((opened < 200 || camera_test_raced_destroys() == raced) &&
+           opened < 5000 && timer_uptime_ms() < until && bad_open == 0) {
         struct kobject *s = NULL;
         int err = camera_open(&who, &want, &s);
         if (err != 0 && err != -EACCES && err != -EBUSY)
