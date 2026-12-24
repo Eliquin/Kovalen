@@ -702,6 +702,13 @@ static struct cache_block *pick_victim_locked(struct block_device *disk,
             n = previous;
             continue;
         }
+        /* Nor a dirty block of a disk that is away for a moment (K710):
+         * its write would wait for the disk to come back, holding up
+         * whoever needs the room - most likely for another disk. */
+        if (c->dirty && block_waiting(c->disk)) {
+            n = previous;
+            continue;
+        }
         if (__atomic_load_n(&c->referenced, __ATOMIC_RELAXED)) {
             __atomic_store_n(&c->referenced, false, __ATOMIC_RELAXED);
             list_remove(&c->lru_node);          /* a second chance */
@@ -1266,7 +1273,35 @@ static int write_back_disk(struct block_device *disk)
     return result;
 }
 
-int block_sync(struct block_device *dev)
+/* Shutting down (block_set_shutting_down): atomic. */
+static bool shutting_down;
+
+void block_set_shutting_down(bool stopping)
+{
+    __atomic_store_n(&shutting_down, stopping, __ATOMIC_RELEASE);
+}
+
+bool block_shutting_down(void)
+{
+    return __atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE);
+}
+
+bool block_waiting(const struct block_device *dev)
+{
+    /* Down the stack: an encrypted volume on a partition of the disk that
+     * is away (a few levels at most; the bound only guards the walk). */
+    for (int depth = 0; dev != NULL && depth < 8; depth++) {
+        const struct block_device *disk = dev->parent ? dev->parent : dev;
+        if (__atomic_load_n(&disk->reattaching, __ATOMIC_ACQUIRE))
+            return true;
+        dev = disk->below;
+    }
+    return false;
+}
+
+/* block_sync, or with `background` (block_sync_background) the same but
+ * passing by the disks that are away (block_waiting). */
+static int sync_disks(struct block_device *dev, bool background)
 {
     sched_assert_may_block();
     struct block_device *disk = dev ? disk_of(dev) : NULL;
@@ -1307,7 +1342,7 @@ int block_sync(struct block_device *dev)
             if (d == NULL)
                 break;
             after = d->plug;
-            if (write_back_disk(d) < 0)
+            if (!(background && block_waiting(d)) && write_back_disk(d) < 0)
                 result = -EIO;
             block_put(d);
         }
@@ -1328,8 +1363,9 @@ int block_sync(struct block_device *dev)
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
-        if (d->parent != NULL || (disk != NULL && d != disk))
-            continue;
+        if (d->parent != NULL || (disk != NULL && d != disk) ||
+            (background && block_waiting(d)))
+            continue;                   /* (away: flushed when it is back) */
         mutex_lock(&cache_lock);
         if (d->lost_writes > 0 || d->failed_blocks > 0)
             result = -EIO;              /* WHEN WRITES FAIL */
@@ -1356,6 +1392,17 @@ int block_sync(struct block_device *dev)
     }
     return result;
 }
+
+int block_sync(struct block_device *dev)
+{
+    return sync_disks(dev, false);
+}
+
+int block_sync_background(void)
+{
+    return sync_disks(NULL, true);
+}
+
 int block_shutdown_all(void)
 {
     sched_assert_may_block();
@@ -1395,7 +1442,7 @@ static int flusher_main(void *argument)
         bool dirty = dirty_count > 0;
         mutex_unlock(&cache_lock);
         if (dirty)
-            block_sync(NULL);
+            block_sync_background();    /* a disk that is away: not waited for */
     }
     __builtin_unreachable();
 }
@@ -2489,6 +2536,7 @@ size_t block_io_snapshot(struct block_io_info *out, size_t max)
         info->bus = d->bus;
         info->read_only = __atomic_load_n(&d->read_only, __ATOMIC_ACQUIRE);
         info->failed_blocks = __atomic_load_n(&d->failed_blocks, __ATOMIC_RELAXED);
+        info->waiting = block_waiting(d);
     }
     mutex_unlock(&devices_lock);
     return count;

@@ -197,8 +197,9 @@ static void paint_header(void *user, struct gfx_surface *s, struct gfx_rect h,
                       INK(TEXT));
     char size[24], line[200];
     format_size(d->sectors * DISK_SECTOR, size, sizeof size);
-    snprintf(line, sizeof line, "%s  -  %s  -  %s  -  %s%s", d->name, size, bus_name(d->bus),
-             table_name(d->table), d->flags & DISK_REMOVABLE ? "  -  removable" : "");
+    snprintf(line, sizeof line, "%s  -  %s  -  %s  -  %s%s%s", d->name, size, bus_name(d->bus),
+             table_name(d->table), d->flags & DISK_REMOVABLE ? "  -  removable" : "",
+             d->flags & DISK_WAITING ? "  -  went away, waiting for it to come back" : "");
     gfx_draw_text_fit(s, FONT(BODY), tx, h.y + PX(32), line, tw, INK(TEXT_2));
     if (d->table == DISK_TABLE_GPT) {
         const uint8_t *g = d->guid;     /* the usual text form (mixed-endian) */

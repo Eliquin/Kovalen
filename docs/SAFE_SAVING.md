@@ -233,9 +233,18 @@ stays open, open files carry on. A different stick, or anything the check
 is unsure of, is refused (it becomes a new disk; nothing is written to
 it). Not back in time: as before, the disk is lost - the save fails, the
 volume is unmounted when its files are closed, and the log says so and
-what to do. The limit (K711): a stick that lost its power in the gap may
-have dropped writes it held in its own cache since the last flush; the
-check catches that only where it compares.
+what to do. Two sticks that look the same in all of that (no serial
+number, written from the same image) are told apart only while one of
+them stays: if the other dropped too, neither is taken back. A stick
+that lost its power in the gap may have dropped writes it held in its
+own cache since the last flush: the driver reads back the newest 32 of
+them before taking it back (one missing refuses it), and if more were
+made than it could check, the first flush after reports a failure once,
+so a save that waited is never told its data is safe when that is not
+known (K711: the owner may choose to refuse such a stick instead).
+While a disk is away, the background flusher and the cache's
+room-making pass it by, so the other disks' saves are not held up, and
+a shutdown does not wait for it.
 
 ## 5. The tests
 

@@ -760,6 +760,9 @@ int storage_forget(struct block_device *disk)
 
 int storage_shutdown(void)
 {
+    /* First: a disk away for a moment (K710) is not waited for any more -
+     * the syncs below would otherwise sit out its time-out. */
+    block_set_shutting_down(true);
     security_logs_close();              /* no more log lines; "stopped cleanly" (K440) */
     random_seed_shutdown();             /* a fresh seed for the next start */
     logkeep_flush();                    /* the log's last lines, then the rest */

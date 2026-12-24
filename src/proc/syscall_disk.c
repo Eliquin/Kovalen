@@ -88,7 +88,8 @@ static int64_t disk_io(uint64_t a, uint64_t b)
                 : info[i].bus == BLOCK_BUS_USB    ? DISK_BUS_USB
                 : info[i].bus == BLOCK_BUS_MEMORY ? DISK_BUS_MEMORY : DISK_BUS_OTHER;
         out.flags = (info[i].read_only ? DISK_READ_ONLY : 0) |
-                    (info[i].bus == BLOCK_BUS_USB ? DISK_REMOVABLE : 0);
+                    (info[i].bus == BLOCK_BUS_USB ? DISK_REMOVABLE : 0) |
+                    (info[i].waiting ? DISK_WAITING : 0);
         if (copy_to_user((struct disk_io *)a + i, &out, sizeof out) < 0) {
             result = -EFAULT;
             break;

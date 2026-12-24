@@ -270,6 +270,8 @@ static void describe_locked(struct block_device *disk, struct disk_layout *l,
     }
     if (block_in_use(disk))
         info->flags |= DISK_IN_USE;
+    if (block_waiting(disk))
+        info->flags |= DISK_WAITING;
 
     if (ptable_read(disk, t) < 0) {
         info->table = DISK_TABLE_UNKNOWN;

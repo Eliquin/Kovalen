@@ -99,6 +99,7 @@ size_t block_sample_clean(struct block_device *disk, struct block_sample *out, s
 }
 bool block_has_unwritten(struct block_device *disk) { (void)disk; return false; }
 bool block_in_use(struct block_device *dev) { (void)dev; return false; }
+bool block_shutting_down(void) { return false; }
 void block_changed(void) {}
 struct block_device *block_get(const char *name) { (void)name; return NULL; }
 void block_put(struct block_device *dev) { (void)dev; }
@@ -246,6 +247,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .command = fake_command, .context = NULL, .max_transfer = MSC_PAGES * PAGE_SIZE,
         .gone = &gone, .vendor = 0x1234, .product = 0x5678,
     };
+    /* The input's start read as a string descriptor too: the serial
+     * number parser (bounded by bLength, what was asked and its first 0
+     * unit) must keep within its buffers whatever it says. */
+    xhci_string_serial(data, size < 255 ? size : 255, &t.serial);
+    if (t.serial.length > MSC_SERIAL_BYTES || t.serial.length % 2 != 0 ||
+        strlen(t.serial.text) >= MSC_SERIAL_MAX)
+        panic("a serial number out of bounds");
     struct msc_disk *disk = disk_new();
     if (disk == NULL)
         return 0;

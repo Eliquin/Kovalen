@@ -20,11 +20,22 @@ uint64_t xhci_controllers_leaked(void);
 struct hwinfo_usb;
 void xhci_describe(struct hwinfo_usb *out);
 
-/* A USB string descriptor (`got` bytes asked) as printable ASCII in
- * out[size]; false if it is not one. For the serial numbers of disks
- * (K710); pure, for the tests. */
+/* A USB string descriptor (`got` bytes asked, into a buffer zeroed
+ * before the request): its UTF-16LE code units start at desc + 2, and
+ * this is how many bytes of them the device sent - up to its length
+ * byte, what was asked, and the first 0 unit (where the device's reply
+ * ended: no string holds one), whole units only. -1 if it is not a
+ * string descriptor. For the serial numbers of disks (K710); pure, for
+ * the tests. */
 #include <stdbool.h>
+int  xhci_string_units(const uint8_t *desc, size_t got);
+/* The same as printable ASCII in out[size] (anything else as '?', cut to
+ * fit, always ended); false if it is not a string descriptor. */
 bool xhci_string_ascii(const uint8_t *desc, size_t got, char *out, size_t size);
+/* The same as a disk's serial number (all its units, and the printable
+ * form); false (and an empty one) if it is not a string descriptor. */
+struct msc_serial;
+bool xhci_string_serial(const uint8_t *desc, size_t got, struct msc_serial *out);
 
 /* For the tests (xhci_test.c): set up a pretend controller whose
  * registers are `size` bytes of RAM at `regs`, with no PCI device (so

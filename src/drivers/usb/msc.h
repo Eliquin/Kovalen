@@ -5,7 +5,16 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define MSC_SERIAL_MAX  64              /* the USB serial number, with its 0 */
+/* A USB serial number: a string descriptor's code units exactly as the
+ * device sent them (at most 126 UTF-16 units: 252 bytes) - what is
+ * compared - and a printable form for the log (non-ASCII as '?'). */
+#define MSC_SERIAL_BYTES 252
+#define MSC_SERIAL_MAX   (MSC_SERIAL_BYTES / 2 + 1)
+struct msc_serial {
+    uint8_t  bytes[MSC_SERIAL_BYTES];   /* UTF-16LE code units            */
+    uint32_t length;                    /* bytes of them (0: none)        */
+    char     text[MSC_SERIAL_MAX];      /* printable, with its 0          */
+};
 
 /* How to reach the disk: the USB driver's side (bulk-only transport). */
 struct msc_transport {
@@ -22,10 +31,10 @@ struct msc_transport {
     uint32_t max_transfer;          /* bytes per command */
     volatile bool *gone;            /* set (by the USB driver) when unplugged */
     uint16_t vendor, product;
-    /* The device's USB serial number (its iSerialNumber string, printable
-     * ASCII), "" if it has none: one of the things that must match before
-     * a disk that went away is taken back (msc.c, K710). */
-    char serial[MSC_SERIAL_MAX];
+    /* The device's USB serial number (its iSerialNumber string), length
+     * 0 if it has none: one of the things that must match - all of it -
+     * before a disk that went away is taken back (msc.c, K710). */
+    struct msc_serial serial;
     /* Tests only: a new disk is not announced to storage (not mounted by
      * itself; the test mounts it by hand). */
     bool no_automount;

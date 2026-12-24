@@ -473,6 +473,11 @@ int  vfs_volume_serial(const char *path, uint32_t *out);
 int  vfs_volume_plug(const char *path, uint64_t *out);
 /* Write all cached data of every filesystem to its disk. */
 int  vfs_sync_all(void);
+/* The same for the background flusher (block_set_sync_hook): the
+ * filesystems on a disk that is away for a moment (block_waiting, K710)
+ * are passed by - their changes stay cached for when it is back - so
+ * they do not hold up the others. */
+int  vfs_sync_background(void);
 /* Write the cached data of the one filesystem `path` is on: 0, or -EIO
  * when it did not all reach the disk (or a disk lost writes earlier -
  * block_sync), or the errors of finding it. What a saver that must know

@@ -203,7 +203,13 @@ struct block_device {
                                          * away and the driver waits for it
                                          * to come back (USB, K710): its
                                          * reads and writes wait meanwhile
-                                         * (atomic)                        */
+                                         * (atomic). The flusher and the
+                                         * room-making writeback pass it by
+                                         * (block_waiting)                 */
+    struct block_device *below;         /* stacked disks: the device its
+                                         * driver writes to (an encrypted
+                                         * volume's `under`; it holds a
+                                         * reference). NULL otherwise      */
     bool     stacked;                   /* whole disks: its driver writes to
                                          * another device THROUGH this cache
                                          * (an encrypted volume). Its dirty
@@ -315,6 +321,8 @@ struct block_io_info {
     bool     read_only;
     uint64_t failed_blocks;             /* unwritten blocks kept (4 KiB
                                          * each: WHEN WRITES FAIL)          */
+    bool     waiting;                   /* gone for a moment, waited for
+                                         * (block_waiting, K710)          */
 };
 size_t block_io_snapshot(struct block_io_info *out, size_t max);
 
@@ -538,6 +546,23 @@ struct block_sample {
 };
 size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max);
 bool   block_has_unwritten(struct block_device *disk);
+/* While such a disk is away, its reads and writes wait (up to the
+ * driver's time-out, ~38 s for USB). block_waiting: is `dev`'s disk, or a
+ * disk it is stacked on (an encrypted volume's), away right now
+ * (`reattaching`)? Such a disk is passed by where waiting for it would
+ * hold up the other disks: the flusher's writeback and flush
+ * (block_sync_background), and the writeback that makes room in the
+ * cache (a dirty block of it is not reused). An explicit block_sync of
+ * it, or of every disk, still waits: whoever asked wants to know. */
+bool   block_waiting(const struct block_device *dev);
+/* block_sync(NULL) for the background flusher (and vfs_sync_background):
+ * the disks that are away are passed by, their data kept for later. */
+int    block_sync_background(void);
+/* Kovalen is shutting down (storage_shutdown sets it first): a driver
+ * waiting for a disk to come back stops waiting - the disk is lost now,
+ * so the last sync does not sit out its time-out. Tests set it back. */
+void   block_set_shutting_down(bool stopping);
+bool   block_shutting_down(void);
 
 /* Ramdisks (ramdisk.c): memory pages are only taken when written. */
 struct block_device *ramdisk_create(const char *name, uint64_t sectors);
