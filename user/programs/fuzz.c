@@ -270,7 +270,7 @@ static void shape_audio(uint64_t *a)
 {
     static struct audio_stream_config config;
     if (below(2) == 0)
-        a[0] = below(AUDIO_OP_COUNT + 1);           /* mostly real operations */
+        a[0] = below(AUDIO_OP_END + 1);           /* mostly real operations */
     switch (a[0]) {
     case AUDIO_SET_VOLUME: case AUDIO_SET_MUTE:
         a[0] = AUDIO_INFO;

@@ -35,6 +35,7 @@
 #include "proc/syscall_wait.h"
 #include "proc/syscall_process.h"
 #include "proc/syscall_audio.h"     /* SYS_AUDIO */
+#include "proc/syscall_camera.h"    /* SYS_CAMERA */
 #include "proc/syscall_volume.h"    /* SYS_VOLUME */
 #include "proc/syscall_disk.h"      /* SYS_DISK */
 #include "proc/syscall_stats.h"     /* SYS_STATS */
@@ -898,6 +899,7 @@ static const syscall_function syscall_table[SYS_COUNT] = {
     [SYS_FILE_PWRITE]     = sys_file_pwrite,     /* proc/syscall_file.c */
     [SYS_ACCOUNT]         = sys_account,         /* session/account_sys.c */
     [SYS_FILE_TIMES]      = sys_file_times,      /* proc/syscall_file.c */
+    [SYS_CAMERA]          = sys_camera,          /* proc/syscall_camera.c */
 };
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */

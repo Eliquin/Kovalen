@@ -574,6 +574,9 @@ KTEST(agent_calls_outside_its_lot_are_refused)
     KCHECK_EQ(agent_syscall_gate(id, SYS_PORT_LOOKUP, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SESSION, 0), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_PROCESS_END, 0), -EACCES);
+    /* The camera: never, not even its INFO (docs/CAMERA.md). */
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CAMERA, CAMERA_INFO), -EACCES);
+    KCHECK_EQ(agent_syscall_gate(id, SYS_CAMERA, CAMERA_OPEN), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, SECURITY_ALLOW), -EACCES);
     KCHECK_EQ(agent_syscall_gate(id, SYS_SECURITY, AGENT_SELF), 0);
     /* The random generator: an agent may read what it is built on, never

@@ -18,6 +18,8 @@
 #              scrolling, scrollback, pictures (drivers/screen.c)
 #   hda_codec  an HD Audio codec's answers: the widget walk, the paths,
 #              set-up, volume, jacks (drivers/audio/hda_codec.c)
+#   uvc        a USB camera's configuration descriptor and its payloads
+#              (drivers/usb/uvc_parse.c)
 #
 #   make fuzz-check-drivers   every target for a few seconds; part of `make test`
 #   make fuzz-drivers         every target for FUZZ_TIME seconds (default 300)
@@ -26,7 +28,7 @@
 #   build/fuzz/fuzz-drv-iwl_rx build/fuzz/crashes/drv-iwl_rx/crash-...
 
 FUZZ_DRV_SRC     := tools/fuzz/drivers
-FUZZ_DRV_TARGETS := iwl_fw iwl_rx mouse scancode screen hda_codec
+FUZZ_DRV_TARGETS := iwl_fw iwl_rx mouse scancode screen hda_codec uvc
 
 FUZZ_DRV_SRCS_iwl_fw    := drivers/net/iwl/iwl_fw.c lib/format.c
 FUZZ_DRV_SRCS_iwl_rx    := drivers/net/iwl/iwl_trans.c drivers/net/iwl/iwl_mvm.c drivers/power/power_activity.c \
@@ -35,6 +37,7 @@ FUZZ_DRV_SRCS_mouse     := drivers/mouse_parser.c
 FUZZ_DRV_SRCS_scancode  := input/scancode.c
 FUZZ_DRV_SRCS_screen    := drivers/screen.c drivers/scrollback.c lib/font.c lib/format.c
 FUZZ_DRV_SRCS_hda_codec := drivers/audio/hda_codec.c lib/format.c
+FUZZ_DRV_SRCS_uvc       := drivers/usb/uvc_parse.c
 # The shim only where its symbols are wanted (the others define their own).
 FUZZ_DRV_SHIM_iwl_rx    := yes
 FUZZ_DRV_SHIM_hda_codec := yes
@@ -44,6 +47,7 @@ FUZZ_DRV_MAXLEN_mouse     := 4096
 FUZZ_DRV_MAXLEN_scancode  := 4096
 FUZZ_DRV_MAXLEN_screen    := 8192
 FUZZ_DRV_MAXLEN_hda_codec := 16384
+FUZZ_DRV_MAXLEN_uvc       := 16384
 
 FUZZ_DRV_DEPS := $(wildcard src/*/*.h src/*/*/*.h src/*/*/*/*.h) $(FUZZ_DRV_SRC)/fuzz.mk
 

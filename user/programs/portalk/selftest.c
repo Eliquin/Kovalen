@@ -23,6 +23,7 @@
 #include "apppackage.h"
 #include "lib/sha256.h"
 #include "golden.h"
+#include "micask.h"
 #include "gfx/system.h"
 
 static int failures;
@@ -419,6 +420,9 @@ static void test_folder_and_cancel(void)
 /* Approved by the owner, 21 December 2026. */
 #define GOLDEN_AGENT       0x4407788bb2428b80ull
 #define GOLDEN_AGENT_LIGHT 0x6804443da2e2b20aull
+#define GOLDEN_MIC         0x91b9f670c12ebe3full
+#define GOLDEN_MIC_LIGHT   0x63aca76e615576b5ull
+#define GOLDEN_CAMERA      0x1152207d1710a8acull
 
 static void picture(const char *name, struct chooser *c, const struct kui_choices *choices,
                     uint64_t expected)
@@ -681,6 +685,183 @@ static void asking_picture(const char *name, const struct kui_choices *choices, 
     }
     struct kui_app_def def = { .size = sizeof def, .state = &a, .view = asking_view,
                                .update = asking_update };
+    kui_app *app = NULL;
+    int r = kui_app_create(&def, &app);
+    if (r == 0 && choices != NULL &&
+        kui_app_follow(app, choices, kui_system_theme(choices->dark)) < 0)
+        r = -EINVAL;
+    if (r == 0)
+        r = kui_app_frame(app, s.width, s.height);
+    if (r == 0)
+        kui_paint(kui_app_ui(app), &s, true);
+    if (app != NULL)
+        kui_app_destroy(app);
+    if (r != 0) {
+        printf("FAIL picture %s: not drawn (%d)\n", name, r);
+        failures++;
+    } else if (golden_check("portalk", name, &s, expected) < 0) {
+        failures++;
+    }
+    gfx_surface_free(&s);
+}
+
+/* ------------------------------------------- a microphone question -- */
+
+static int mic_answer_gives;
+static unsigned mic_answered_how = 99;
+static uint32_t mic_answered_id;
+
+static int fake_mic_answer(uint32_t question, unsigned how)
+{
+    mic_answered_id = question;
+    mic_answered_how = how;
+    return mic_answer_gives;
+}
+
+static void sample_mic_question(struct audio_mic_question *q)
+{
+    memset(q, 0, sizeof *q);
+    q->id = 5;
+    q->uid = 1000;
+    q->pid = 77;
+    strlcpy(q->subject, "app:recorder", sizeof q->subject);
+    strlcpy(q->program, "Recorder", sizeof q->program);
+}
+
+static kui_app *mic_app;
+
+static void mic_send(struct micask *m, uint32_t msg, enum kui_source source, int64_t value)
+{
+    struct kui_msg k = { .size = sizeof k, .msg = msg, .source = source, .value = value };
+    micask_update(mic_app, m, &k, NULL);
+}
+
+static void mic_arm(struct micask *m)
+{
+    mic_send(m, MIC_MSG_SHOWN, KUI_SOURCE_PROGRAM, 1);
+    int id = m->arm_timer;
+    CHECK(id > 0);
+    (void)kui_timer_stop(mic_app, id);
+    mic_send(m, MIC_MSG_ARM, KUI_SOURCE_PROGRAM, id);
+}
+
+static void test_micask(void)
+{
+    static struct micask m;
+    struct audio_mic_question q;
+    struct kui_app_def def = { .size = sizeof def, .state = &m, .view = micask_view,
+                               .update = micask_update };
+    if (kui_app_create(&def, &mic_app) < 0) {
+        printf("portalk selftest: FAILED: no app for the microphone question\n");
+        failures++;
+        return;
+    }
+    m.answer = fake_mic_answer;
+    sample_mic_question(&q);
+    /* Strings from the kernel are ended here, whatever came. */
+    memset(q.program, 'x', sizeof q.program);
+    micask_init(&m, &q);
+    CHECK_EQ(strlen(m.q.program), sizeof q.program - 1);
+    sample_mic_question(&q);
+    micask_init(&m, &q);
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    /* The verified subject, never the name it was started under. */
+    strlcpy(q.program, "Settings", sizeof q.program);
+    micask_init(&m, &q);
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    sample_mic_question(&q);
+    CHECK_STR(m.kind, "The installed app \"recorder\"");
+    strlcpy(q.subject, "path:/home/ana/rec", sizeof q.subject);
+    micask_init(&m, &q);
+    CHECK_STR(m.kind, "The program /home/ana/rec");
+    CHECK_STR(m.who, "\"rec\" wants to use the microphone");
+    sample_mic_question(&q);
+    micask_init(&m, &q);
+    /* Allow is dead until the window has been in front for the delay;
+     * nobody but the person answers. */
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_how, 99);
+    mic_send(&m, MIC_MSG_SHOWN, KUI_SOURCE_AGENT, 1);
+    CHECK_EQ(m.arm_timer, 0);
+    mic_send(&m, MIC_MSG_ARM, KUI_SOURCE_PROGRAM, 1234);
+    CHECK(!m.armed);
+    mic_arm(&m);
+    CHECK(m.armed);
+    mic_send(&m, MIC_MSG_SHOWN, KUI_SOURCE_PROGRAM, 0);      /* away: dead again */
+    CHECK(!m.armed);
+    mic_arm(&m);
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_AGENT, 0);
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PROGRAM, 0);
+    mic_send(&m, MIC_MSG_DENY, KUI_SOURCE_AGENT, 0);
+    mic_send(&m, MIC_MSG_LATER, KUI_SOURCE_AGENT, 0);
+    CHECK_EQ(mic_answered_how, 99);
+    mic_answer_gives = 0;
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_id, 5);
+    CHECK_EQ(mic_answered_how, AUDIO_MIC_ALLOW);
+    CHECK(m.over);
+    mic_answered_how = 99;
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);       /* once */
+    CHECK_EQ(mic_answered_how, 99);
+    /* Don't allow needs no delay; closing is "not now". */
+    micask_init(&m, &q);
+    mic_send(&m, MIC_MSG_DENY, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_how, AUDIO_MIC_DENY);
+    micask_init(&m, &q);
+    mic_send(&m, MIC_MSG_LATER, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_how, AUDIO_MIC_NOT_NOW);
+    /* An answer that comes too late, or a full table, says so. */
+    micask_init(&m, &q);
+    mic_answer_gives = -ENOENT;
+    mic_send(&m, MIC_MSG_DENY, KUI_SOURCE_PERSON, 0);
+    CHECK(m.over);
+    CHECK(strstr(m.info, "ended already") != NULL);
+    micask_init(&m, &q);
+    mic_answer_gives = -ENOSPC;
+    mic_arm(&m);
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
+    CHECK(strstr(m.info, "64 answers") != NULL);
+    CHECK(strstr(m.info, "Privacy > Microphone") != NULL);
+    /* The camera's question: the same window naming the camera, and the
+     * flag survives init (portalk sets it before). */
+    m.camera = true;
+    micask_init(&m, &q);
+    CHECK(m.camera);
+    CHECK_STR(m.who, "\"recorder\" wants to use the camera");
+    mic_answer_gives = -ENOSPC;
+    mic_arm(&m);
+    mic_send(&m, MIC_MSG_ALLOW, KUI_SOURCE_PERSON, 0);
+    CHECK(strstr(m.info, "Privacy > Camera") != NULL);
+    mic_answer_gives = 0;
+    micask_init(&m, &q);
+    mic_send(&m, MIC_MSG_DENY, KUI_SOURCE_PERSON, 0);
+    CHECK_EQ(mic_answered_how, CAMERA_DENY);
+    m.camera = false;
+    kui_app_destroy(mic_app);
+    mic_app = NULL;
+}
+
+static void micask_picture(const char *name, const struct kui_choices *choices, bool armed,
+                           bool camera, uint64_t expected)
+{
+    checks++;
+    static struct micask m;
+    struct audio_mic_question q;
+    sample_mic_question(&q);
+    m.answer = fake_mic_answer;
+    m.camera = camera;
+    micask_init(&m, &q);
+    m.armed = armed;
+    struct gfx_surface s;
+    uint32_t scale = choices != NULL ? choices->scale : 100;
+    if (gfx_surface_alloc(&s, (int32_t)(MICASK_WIDTH * scale / 100),
+                          (int32_t)(MICASK_HEIGHT * scale / 100)) < 0) {
+        printf("FAIL picture %s: no memory\n", name);
+        failures++;
+        return;
+    }
+    struct kui_app_def def = { .size = sizeof def, .state = &m, .view = micask_view,
+                               .update = micask_update };
     kui_app *app = NULL;
     int r = kui_app_create(&def, &app);
     if (r == 0 && choices != NULL &&
@@ -1180,6 +1361,10 @@ int portalk_selftest(void)
     struct kui_choices light = *kui_get_choices(NULL);
     light.dark = 0;
     asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
+    test_micask();
+    micask_picture("mic", NULL, true, false, GOLDEN_MIC);
+    micask_picture("mic-light", &light, false, false, GOLDEN_MIC_LIGHT);
+    micask_picture("camera", NULL, true, true, GOLDEN_CAMERA);
     test_root();
     root_picture("root", NULL, WM_ROOT_UNINSTALL_APP, "paint", 0, GOLDEN_ROOT);
     root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,

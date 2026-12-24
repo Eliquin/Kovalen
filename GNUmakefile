@@ -262,7 +262,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
@@ -968,6 +968,8 @@ include tools/fuzz/kosh/fuzz.mk
 # ... and of the Task Manager's JSON string writer (TK7); adds
 # fuzz-taskmgr-quick to `make test`.
 include tools/fuzz/taskmgr/fuzz.mk
+# ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
+include tools/fuzz/wav/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1036,6 +1038,20 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# The Recorder's WAV reader and writer (user/programs/recorder/wav.c) with
+# the sanitizers: each kind of file, each refusal, the conversions, and
+# random damage.
+build/host/wav_test: tests/host/wav_test.c user/programs/recorder/wav.c \
+                     user/programs/recorder/wav.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/programs/recorder -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/wav_test.c user/programs/recorder/wav.c -o $@
+.PHONY: wav-host-test
+wav-host-test: build/host/wav_test
+	@printf '==> host check: '; build/host/wav_test
+host-tests: wav-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py

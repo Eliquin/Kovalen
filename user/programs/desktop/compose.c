@@ -372,6 +372,7 @@ static void draw_scene(struct gfx_surface *s)
     draw_snap_preview(s);
     bar_draw(s);
     notify_draw(s);
+    micpill_draw(s);                    /* who records: over every window */
     if (popup.kind != POPUP_NONE && popup.draw != NULL)
         popup.draw(s);
     menu_layer_draw(s);                 /* over the pop-up that opened it */

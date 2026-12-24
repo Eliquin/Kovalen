@@ -1394,6 +1394,146 @@ the Legion.
 Open: K621 (size, and now the first start's hash), K625 (Kovalen's own
 `make test` no longer runs a Rust window program).
 
+**The microphone and the Recorder (24 December 2026, wip/mic-recorder;
+owner's decision; docs/AUDIO.md): done in QEMU, not yet on the Legion.**
+Stage 0: `audio report` (root) lists every codec's input pins with their
+configuration, ADCs and the path from each input, which input records,
+the controller, whether a DSP (Intel SST/SOF) is there, ACPI NHLT's
+digital microphone arrays, and a Verdict: whether the built-in
+microphone is reachable through HD Audio or sits on the DSP (then the
+headset jack is the target, K660). Stage 1: HD Audio capture (the first
+input stream, its own ring and BDL, the input path's pin bias, boost,
+amplifiers and selectors, jack presence every 500 ms, a stalled or
+faulting stream restarted once then marked broken, never a wait without
+a time-out), capture streams as kernel objects (48 kHz 16-bit mono or
+stereo, 8 in all and 2 per program, the peak for a meter), and the
+person's control: per program and account the first use asks in the
+system's window (`portalk mic`, armed as K486), the answer kept in the
+security store, Settings > Privacy & Security > Microphone (global
+mute, the apps with Turn off and Forget; person-only), the desktop's
+indicator with Stop, every refusal naming its rule, and agents never
+recording (no SYS_AUDIO in their lot). The `audio` command (state,
+report, mute, apps, deny/forget, stop). SYS_AUDIO ops 15-27 appended
+(`AUDIO_OP_COUNT` stays 15 for the frozen interface; `AUDIO_OP_END`).
+QEMU's microphone is fed a 1 kHz tone through an ALSA file PCM over a
+FIFO (tests/mic-tone.py) and recorded by
+`microphone_records_the_tone_fed_to_qemu`. Stage 2: the Recorder
+(`user/programs/recorder`, Start menu): record, pause, stop with a level
+meter and the time, the recordings in ~/Recordings (safe save), play with
+a position slider, rename, delete (asks), Save as and Open through the
+system chooser; a strict WAV reader with a host test and a fuzzer
+(`make fuzz-wav`); `--selftest` with a fake microphone and speaker and
+five golden pictures; Record, Rename and Delete person-only.
+Bugs the new tests found and fixed: a capture start handed over the
+whole stale input ring at once (LPIB less the FIFO taken round the ring
+before LPIB passed the FIFO; `capture_records_reads_and_stops_the_input_
+when_closed` read 1/3 s in 0 ms), a 0 byte inside the microphone store
+cut a subject short, `path:` subjects need not have been absolute and
+`app:`/`bin:` names could hold '/'. The QEMU test machine now has two
+codecs when the tone is fed (playing on the timer-paced "none" back end,
+recording from ALSA paced by `in.buffer-length`; ALSA's null device took
+sound as fast as it came and broke the playing clock tests).
+Tests (QEMU without KVM, the combined branch): `make test-one REPEAT=2
+KTEST=hda_,capture_,mic_,microphone_,audio_,musl_audio,the_audio_command,
+portalk,the_file_chooser,the_recorder,desktop_shell,the_settings_app`
+124/124 on 1 CPU and 124/124 on 4 CPUs; `make host-tests` (the WAV
+reader 3353 checks under ASan/UBSan); `make fuzz-wav-quick` 1.7 million
+runs, no crash. The launcher's golden pictures changed for the new
+Recorder entry (six hashes in shellscene.c, looked at). Not run: the
+full `make test`, the Legion (K668).
+A fresh agent's security review of 9fae86e/4c12bc4, every point checked
+against the code and fixed with a test that would have caught it:
+un-muting, forgetting and denying another program were open to any
+program of the person's account (the volume rule): now the person's own
+(Settings or portalk of the boot image, the desktop's, as the person;
+`mic_person_program`), every un-mute/forget/deny in the security log
+(new SECURITY_EVENT_MICROPHONE), muting and a program denying itself
+open to all, the microphone ops refusing agents again (-EACCES);
+per-account shares of the answers (16) and the questions (2), denying
+only what was asked about, the store's writes paced to one a second by
+a thread (K669); an ask budget per account (3 unanswered in a row, then
+every subject waits, doubling) so copying a program to new paths gives
+no fresh prompts, quiet times kept per account so cycling subjects
+pushes out nothing; the indicator kept 3 s after a stream ends (kernel
+`recent` list, streams = 0; the pill holds too) so a sub-second
+recording is seen; a program an app started counts as itself, not as
+the app (`net_app_own`); the answer bound to the portalk the desktop
+named for the question (new AUDIO_MIC_SHOW, op 28) and the window's
+headline and the pill naming the verified subject, not argv[0]
+(K670); stopped streams off the limits; a waiting read looks every
+second and breaks the streams when the input is gone or no pump came
+for 3 s; the mute test compares the tone before muting, an open/revoke
+race test on threads, and tests that need a microphone say SKIPPED (and
+fail when a tone was fed). docs/AUDIO.md says root records without a
+question, seen only on the indicator. Tests: the targeted set (split in
+two runs: the kernel keeps 160 characters of `ktest=`) twice on 1 CPU
+160/160 and twice on 4 CPUs 159/160 - the one failure is
+`kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it`, which
+fails 3/3 on 4 CPUs on 4c12bc4 too (K671); `make host-tests`; `make
+fuzz-wav-quick` 1.76 million runs, no crash. The question window's two
+golden pictures changed (the headline; looked at).
+Open: K660-K671.
+
+
+**The camera and the Camera app (24 December 2026, wip/camera, built on
+wip/mic-recorder; owner's request: "an app that can turn on or off my
+laptop camera. No recording for the moment"; docs/CAMERA.md): done in
+QEMU on a made-up webcam, not yet on the Legion.** `camera report`
+(root) lists every USB video device, its units, the privacy shutter,
+streaming interfaces, alternate settings, endpoints, formats, sizes and
+rates, descriptor problems, what Kovalen would show and a Verdict line;
+the owner runs it on the Legion first (K694). xHCI isochronous IN
+(one page per interval, K692; missed service, overruns and transaction
+errors survived; stalls and floods given up; stop = Stop Endpoint,
+SET_INTERFACE 0 so the light goes off, drop). The UVC driver
+(uvc_parse.c, pure and fuzzed; uvc.c): probe/commit, YUY2/NV12 up to
+1280x720 at 15+ fps when the bus has room, else MJPEG; pictures written
+straight into the reader's read-only shared memory, three slots, damaged
+pictures never given. SYS_CAMERA (97): agents refused on every op, the
+person's answer per program (security/device_access.c, the microphone's
+rules made generic and shared), the camera switch (damaged reads as
+off), person-only changes in the security log, root-only report.
+User side: portalk's "Let PROGRAM use the camera?" window, the camera
+pill beside the microphone's with Stop, Settings > Privacy & Security >
+Camera, and the Camera app on kui (one On/Off button, the live picture
+scaled with its aspect kept, a status line with device, size, format and
+measured fps, a plain message for every refusal; turning on is
+person-only, an agent can read the state but never gets the picture).
+The JPEG decoder gained the standard Huffman tables Motion JPEG leaves
+out. No photos or videos (K690). Tests: KTESTs for the parser, the
+probe, the assembler, the whole stream through the pretend controller
+(a_usb_camera_streams_through_the_controller_and_turns_off), the
+privacy store and switch, the agents' lot, the camera command and the
+app's selftest with 7 golden images (off, on, light, high contrast,
+150%, no camera, denied) and portalk's camera question golden.
+`make test-one REPEAT=2`, 1 CPU: the camera, microphone, xHCI, desktop,
+Settings, file chooser and picture sets 112/116 at first (four failures
+in the new tests: two test mistakes, a missing message size, a wrong
+words check; fixed), then 158/158 (camera, camera_, agents, sysmon,
+driver list, every command's selftest). 4 CPUs, REPEAT=2: 111/112, the
+one failure `kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it`
+(the known K671, caught by the `capture_` prefix; not camera code). make host-tests
+passed; the uvc fuzzer ran 43.7 million inputs with no crash. Not run:
+the full make test (with the microphone, before the merge), the Legion.
+A fresh independent review of c4304e0..d2cdd2f (24 December 2026), each
+point checked against the code: (1) true, HIGH: a STOP, the switch or a
+revoke took a reference to a stream whose last handle was being
+destroyed (kobject_get at 0, a panic); fixed with kobject_try_get.
+(2) true: a failed stream kept streaming (light on, not listed) until
+its program called; the camera's own thread now stops it at once and it
+stays listed until then; a broken camera's USB 2 port is turned off.
+(3) true: an unreadable switch left the camera on; now off, said so
+(CAMERA_SWITCH_UNREAD), read again each call. (4) true: the long
+configuration descriptor's one Data TRB could cross 64 KiB; double room,
+xhci_dma_window, and control_into asserts it. (5) true, minor: one
+shutter read at a time. (6) by design, K698. Tests (each but (4)'s pure
+one also run against the unfixed code: the race panicked in kobject_get,
+the shutter read twice, the failed stream never stopped, the switch read
+as on): make test-one REPEAT=2 of xhci_, camera_, uvc_, capture_, mic_,
+agent_calls, Settings, desktop dialogs and shell, file chooser and
+Recorder: 1 CPU 116/116; 4 CPUs 115/116, the one failure the known K671
+kprintf race; make host-tests; the uvc fuzzer 11.3 million more runs.
+Open: K690-K699.
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3547,6 +3687,28 @@ confirming.
 | K652 | The C# test programs (10.7 MB) on the test image left the 256 MiB test machine 177 MiB free after boot instead of 188 (boot files stay in RAM), and in the full plain run Notepad's 50 MB self-test then failed to save (`notepad_editing_core_passes_its_self_test`, selftest.c:1790; twice in a row on 4efc859 + the PMM fix); alone it passed, and the plain run without the C# programs passed it. **The owner's decision (24 December 2026): the C# test programs go on an image of their own**, as wordcraft-cli did; the 256 MiB machine stays for every other test. Done: build/kovalen-csharp.iso and `make test-csharp` (part of `make test`) run the C# tests; the usual images leave them out with `ktest.not=csharp` (src/test/ktest.c, tests/limine-test.conf), checked by src/test/ktest_test.c; `make test-one` and `make bench` pick the C# image when they need it (docs/CSHARP.md section 6) | TK10 | closed: owner's decision, done 24 December 2026 |
 | K653 | `thermal_hwinfo_answers_for_everyone` (src/drivers/acpi/thermal_test.c:248) failed once in three full plain runs on wip/csharp-tk10 (24 December 2026): the backlight flags read 3, without HWINFO_BACKLIGHT_CURRENT. read_backlight_now (src/drivers/acpi/thermal.c) clears that flag after any failed `_BQC` evaluation, not only -EIO, so a passing failure (the interpreter busy or timed out under load) shows as no current level until the next read. 21/21 when rerun 3 times alone. Find the failing return code; if transient, keep the last good value with its age instead of clearing it | TK10 | open |
 | K654 | Memory drawn down over the ~360 kernel tests before Notepad's: its 50 MB self-test passes alone and after the Kondensar tests just before it, but failed in the full plain run when 11 MB less was free at boot (K652). Something earlier keeps memory: the disk block cache, files left in /tmp (the account tests' /tmp/ktacct among them), or a leak. To be measured: free pages after each test in one plain run (a ktest option printing them), then what holds the difference | TK10 | open |
+| K660 | The Legion's built-in microphones are most likely a digital array on the processor's audio DSP (Intel SST / Sound Open Firmware; NHLT lists it), which Kovalen does not drive: only the headset jack (and a codec's analogue mic, where there is one) records. A DSP driver means SOF's firmware (signed by Intel, BSD-licensed), its IPC and topology, and the DMIC pipeline - a project of its own. `sudo audio report` on the Legion decides first | microphone | open |
+| K661 | Agents never record: SYS_AUDIO is not in an agent's lot. A later agent feature that needs to hear (dictation for an assistant) would need a per-agent grant the person gives and the indicator shows - decide with the owner if wanted | microphone | open |
+| K662 | Capture is 48 kHz 16-bit only (mono or stereo); a program wanting another rate or format converts it itself. Add resampling in the kernel's pump only if programs need it | microphone | open |
+| K663 | Without a desktop (a text console session) nobody can answer AUDIO_MIC_ASK: the question runs out after 120 s and the program is refused (root's programs still record). A console question (or `audio allow SUBJECT` for root) if wanted | microphone | open |
+| K664 | Combo headset jacks on Realtek codecs often need vendor verbs (COEF) to switch the jack to headset-mic mode; the driver sets only the standard verbs. Check the Legion's report and a headset recording; add the codec's sequence (learned from its datasheet or read from Linux's patch_realtek.c, never copied) if it records silence | microphone | open |
+| K665 | The Recorder keeps a recording in memory (at most 30 minutes, 165 MiB) and writes it at Stop; stream long recordings to the disk as they are made (a WAV whose sizes are written last, with a safe save at the end) | microphone | open |
+| K666 | The Recorder opens PCM WAV only (8/16/24-bit, 8-48 kHz, mono or stereo); no float, no compressed formats, no 96 kHz files (refused with the reader's words). Music's decoders could be shared later | microphone | open |
+| K667 | QEMU's HD Audio has no jack presence changes, so plugging and pulling a headset (recording moves between inputs) is tested only through the driver's test hooks; check it on the Legion | microphone | open |
+| K668 | The microphone needs the Legion: `sudo audio report` (send it back), recording from a headset in the Recorder, the question window, the indicator's Stop, Settings' mute and Turn off | microphone | open |
+| K669 | The microphone store's writes are paced (at most one a second, by the "microphone store" thread): a change reaches the disk within that second, and a power cut inside it loses that one change (the file is replaced whole, so the table before it stays). Write at once instead if the pacing is ever not needed (a per-account write budget, say) | microphone | open |
+| K670 | The question window and the indicator name an app by its installed name (`app:recorder` -> "recorder"), the identity the kernel checked, not the display name in its app.conf. Pass a verified display name from the app check (security/apps.c) if wanted | microphone | open |
+| K671 | `kprintf_capture_keeps_one_owner_while_every_cpu_races_for_it` fails 3/3 on 4 CPUs in QEMU (TCG) on this host, on 4c12bc4 as on the microphone fixes: the helpers never win, because the main thread holds the capture over a slow serial print while the helpers' 3000 rounds each run out. The test (K443) needs its helpers to race while the main thread is not printing (a start barrier, or rounds bounded by time) | tests | open |
+| K690 | The Camera app shows the picture only: no photos, no videos (owner, 24 December 2026: "No recording for the moment"). Taking a photo (a safe save of a JPEG or PNG into ~/Pictures) and recording video (needs an encoder: a licence-fitting one, PLAN.md section 7) when the owner asks | camera | open |
+| K691 | A camera behind a USB hub is not attached: the xHCI driver reads devices on the root ports only, no external hubs for any device yet (`camera report`'s verdict says "a camera behind a USB hub is not read yet"). Laptop webcams normally sit on a root port; an external camera on a hub needs hub support first, then the hub's transaction translator in the slot context for full speed isochronous transfers | camera | open |
+| K692 | One page (4096 bytes) per isochronous interval at most: a transfer descriptor is one TRB of one page. High speed tops out at 3x1024 = 3072 bytes a microframe, so every USB 2 camera fits; a SuperSpeed camera with more than 4 KiB an interval (bursts) is refused with -ENOSYS (the report says so). Multi-TRB TDs (a TD spanning pages with Normal TRBs chained) lift it. Also SuperSpeed: a broken camera on a USB 3 port keeps its port enabled (PED can't disable a USB 3 port; Linux leaves them too), so its light may stay on until it is unplugged; a USB 2 camera's port is turned off | camera | open |
+| K693 | Cameras that stream on a bulk endpoint (allowed by UVC; a minority of webcams) are reported, not streamed: open says -ENOSYS. A bulk stream needs a ring of bulk IN transfers of dwMaxPayloadTransferSize and the same payload assembler | camera | open |
+| K694 | The camera needs the Legion: `sudo camera report` first (send it back: the webcam's descriptors, formats and bus speed), then the Camera app's picture, the light going off at Turn camera off, the indicator's Stop, Settings' switch, the question window, and what the right-side camera switch (the e-shutter, which removes the camera from the bus) and a privacy shutter report do. Everything so far runs on a made-up camera on a pretend xHCI controller (QEMU has no USB video device) | camera | open |
+| K695 | One camera and one stream at a time: the first usable camera registered is the one opened; a second camera (a laptop's IR face camera on its own video function, an external webcam) is listed in the report but can't be chosen. CAMERA_OPEN could take a device index when a program needs it | camera | open |
+| K696 | No camera controls (brightness, contrast, exposure, white balance, focus: the processing unit and camera terminal controls), no still-image capture method, and the UVC status interrupt endpoint is not read (button presses, control changes, a privacy shutter changing): the shutter is read with GET_CUR when asked, cached 1 s, one read at a time. The payload headers' PTS and SCR are checked and skipped, not used: a picture's time is when its last payload arrived (camera_frame.time_ns); a program syncing pictures to sound would want the camera's clock | camera | open |
+| K697 | Motion JPEG pictures are decoded in the Camera app in full size each frame (user/gfx/jpeg.c, into the picture's own surface); at 1280x720 30 fps on the Legion that is real processor time. Measure it there (System Monitor), and decode at half size (scale_shift) when the window is smaller, or keep YUY2 where the bus allows (the default) | camera | open |
+| K698 | CAMERA_LIST and CAMERA_INFO (and the microphone's AUDIO_CAPTURE_LIST and AUDIO_MIC_INFO) tell any program that is not an agent which program of which account uses the camera or microphone now: its pid, uid and program name. Same as the microphone (by design, for the indicator and `camera`/`audio` on a shared machine); a fresh review (24 December 2026) asked whether another account's users should be hidden from a person's programs (shown as "another account"). The owner decides | camera | open |
+| K699 | Without a desktop (a text console session) nobody can answer CAMERA_ASK, as for the microphone (K663): the question runs out after 120 s and the program is refused; root's programs still get the camera. A console question (or `camera allow SUBJECT` for root) if wanted | camera | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

@@ -578,3 +578,222 @@ KTEST(hda_stream_errors_and_stalls_are_seen)
               HDA_STREAM_DESCRIPTOR_ERROR);
     KCHECK_EQ(hda_stream_check(&w, 0x04, 256, t + 3 * ms), HDA_STREAM_OK);   /* BCIS only */
 }
+
+/* ------------------------------------------------ the input side -- */
+
+/* realtek_like with what records: ADCs 0x08 and 0x09 behind capture
+ * mixers 0x23 and 0x22 (each: line in 0x1a, mic jack 0x19, built-in
+ * digital mic 0x12, the loop-back 0x0b), a fixed analog mic 0x13 that
+ * only ADC 0x09 reaches, the mic jack with a boost amp and plug sense,
+ * and a digital ADC 0x10 that must never be chosen. */
+static struct hda_codec *realtek_with_inputs(void)
+{
+    struct hda_codec *c = realtek_like();
+    if (c == NULL)
+        return NULL;
+    struct hda_widget *w;
+    w = widget(c, 0x08, HDA_WIDGET_INPUT, HDA_WCAP_STEREO | HDA_WCAP_IN_AMP);
+    w->in_amp_caps = 0x3Fu | 0x17u << 8 | 4u << 16 | HDA_AMP_MUTE;  /* 0x17 = 0 dB */
+    connect(w, (const uint8_t[]){ 0x23 }, 1);
+    w = widget(c, 0x09, HDA_WIDGET_INPUT, HDA_WCAP_STEREO);
+    connect(w, (const uint8_t[]){ 0x22 }, 1);
+    w = widget(c, 0x10, HDA_WIDGET_INPUT, HDA_WCAP_STEREO | HDA_WCAP_DIGITAL);
+    connect(w, (const uint8_t[]){ 0x19 }, 1);
+    w = widget(c, 0x23, HDA_WIDGET_MIXER, HDA_WCAP_STEREO | HDA_WCAP_IN_AMP);
+    w->in_amp_caps = HDA_AMP_MUTE;
+    connect(w, (const uint8_t[]){ 0x1a, 0x19, 0x12, 0x0b }, 4);
+    w = widget(c, 0x22, HDA_WIDGET_SELECTOR, HDA_WCAP_STEREO);
+    connect(w, (const uint8_t[]){ 0x1a, 0x19, 0x12, 0x13, 0x0b }, 5);
+    w = pin(c, 0x19, HDA_PORT_JACK, HDA_DEVICE_MIC_IN,
+            HDA_PINCAP_IN | HDA_PINCAP_OUT | HDA_PINCAP_PRESENCE | HDA_VREF_80 << 8 |
+            HDA_VREF_50 << 8);
+    w->caps |= HDA_WCAP_IN_AMP;
+    w->in_amp_caps = 0x03u << 8 | 0x27u << 16;                  /* 0, 10, 20, 30 dB */
+    connect(w, (const uint8_t[]){ 0x0c, 0x0d }, 2);
+    w = pin(c, 0x1a, HDA_PORT_JACK, HDA_DEVICE_LINE_IN, HDA_PINCAP_IN | HDA_PINCAP_PRESENCE);
+    w->config |= HDA_CONFIG_NO_DETECT;          /* the firmware: don't trust its sense */
+    w = pin(c, 0x12, HDA_PORT_FIXED, HDA_DEVICE_MIC_IN, HDA_PINCAP_IN);
+    w->caps |= HDA_WCAP_DIGITAL;
+    pin(c, 0x13, HDA_PORT_FIXED, HDA_DEVICE_MIC_IN, HDA_PINCAP_IN);
+    return c;
+}
+
+KTEST(hda_inputs_put_the_mic_jack_first_then_built_in_then_line_in)
+{
+    struct hda_codec *c = realtek_with_inputs();
+    KCHECK(c != NULL);
+    KCHECK_EQ(hda_find_inputs(c), 4);
+    const struct hda_input *in = &c->inputs[0];
+    KCHECK_EQ(in->kind, HDA_INPUT_MIC_JACK);
+    KCHECK_EQ(in->length, 3);
+    KCHECK_EQ(in->nodes[0], 0x08);              /* the first analog ADC, never 0x10 */
+    KCHECK_EQ(in->nodes[1], 0x23);
+    KCHECK_EQ(in->nodes[2], 0x19);
+    KCHECK_EQ(in->select[1], 1);                /* 0x19 is 0x23's input 1 */
+    KCHECK(in->can_sense);
+    KCHECK(in->stereo);
+    KCHECK(!in->codec_dmic);
+    KCHECK_EQ(in->gain.nid, 0x08);              /* the ADC's own input amp */
+    KCHECK(in->gain.input);
+    KCHECK_EQ(in->boost.nid, 0x19);
+    /* Built in, in NID order: the digital mic on the codec, then the
+     * analog one only ADC 0x09 reaches (through its selector). */
+    KCHECK_EQ(c->inputs[1].kind, HDA_INPUT_INTERNAL_MIC);
+    KCHECK_EQ(c->inputs[1].nodes[2], 0x12);
+    KCHECK(c->inputs[1].codec_dmic);
+    KCHECK(!c->inputs[1].can_sense);
+    KCHECK_EQ(c->inputs[2].kind, HDA_INPUT_INTERNAL_MIC);
+    KCHECK_EQ(c->inputs[2].nodes[0], 0x09);
+    KCHECK_EQ(c->inputs[2].nodes[1], 0x22);
+    KCHECK_EQ(c->inputs[2].select[1], 3);
+    KCHECK_EQ(c->inputs[2].gain.nid, 0);        /* no amp anywhere on it */
+    KCHECK_EQ(c->inputs[3].kind, HDA_INPUT_LINE_IN);
+    KCHECK(!c->inputs[3].can_sense);            /* "no detect" in its config */
+    kfree(c);
+}
+
+KTEST(hda_inputs_skip_unused_digital_and_unreachable_pins)
+{
+    struct hda_codec *c = realtek_with_inputs();
+    KCHECK(c != NULL);
+    c->widgets[0x19].config = (c->widgets[0x19].config & ~(3u << 30)) |
+                              (uint32_t)HDA_PORT_NONE << 30;   /* "not connected" */
+    c->widgets[0x1a].caps |= HDA_WCAP_DIGITAL;                  /* S/PDIF in, really */
+    c->widgets[0x22].connection_count = 0;                      /* 0x13: no route */
+    KCHECK_EQ(hda_find_inputs(c), 1);
+    KCHECK_EQ(c->inputs[0].nodes[2], 0x12);
+    /* No ADC at all: nothing, and no crash on loops through the mixers. */
+    c->widgets[0x08].type = HDA_WIDGET_MIXER;
+    c->widgets[0x09].type = HDA_WIDGET_MIXER;
+    c->widgets[0x23].connections[3] = 0x23;     /* a loop onto itself */
+    KCHECK_EQ(hda_find_inputs(c), 0);
+    KCHECK_EQ(c->input_count, 0);
+    kfree(c);
+}
+
+KTEST(hda_input_boost_and_bias_choices)
+{
+    /* 4 steps of 10 dB (step size 0x27 = 40 quarter-dB), offset 0. */
+    uint32_t boost = 0x03u << 8 | 0x27u << 16;
+    KCHECK_EQ(hda_gain_for_db(boost, 20), 2);
+    KCHECK_EQ(hda_gain_for_db(boost, 0), 0);
+    KCHECK_EQ(hda_gain_for_db(boost, 90), 3);   /* never above the top */
+    KCHECK_EQ(hda_gain_for_db(0, 20), 0);       /* a fixed amp */
+    /* 0.75 dB steps with 0 dB at step 0x17. */
+    uint32_t adc = 0x3Fu | 0x17u << 8 | 2u << 16;
+    KCHECK_EQ(hda_gain_for_db(adc, 0), 0x17);
+    /* The pin control's VRefEn values: 80 % = 4, 100 % = 5, 50 % = 1. */
+    KCHECK_EQ(hda_mic_vref(HDA_VREF_80 << 8 | HDA_VREF_50 << 8), 4);
+    KCHECK_EQ(hda_mic_vref(HDA_VREF_100 << 8 | HDA_VREF_50 << 8), 5);
+    KCHECK_EQ(hda_mic_vref(HDA_VREF_50 << 8), 1);
+    KCHECK_EQ(hda_mic_vref(0), 0);
+    KCHECK_STR_EQ(hda_input_name(HDA_INPUT_MIC_JACK), "Microphone jack");
+    KCHECK_STR_EQ(hda_input_name(HDA_INPUT_INTERNAL_MIC), "Built-in microphone");
+}
+
+KTEST(hda_report_lists_input_pins_adcs_and_paths)
+{
+    struct hda_codec *c = realtek_with_inputs();
+    KCHECK(c != NULL);
+    c->vendor_id = 0x10EC0257;
+    hda_codec_name(c->vendor_id, c->name, sizeof c->name);   /* as discovery does */
+    hda_find_inputs(c);
+    char *text = kzalloc(8192);
+    KCHECK(text != NULL);
+    hda_report_codec(c, text, 8192);
+    KCHECK(strstr(text, "Realtek ALC257") != NULL);
+    KCHECK(strstr(text, "pin 19: Mic in, jack") != NULL);
+    KCHECK(strstr(text, "pin 12: Mic in, built in") != NULL);
+    KCHECK(strstr(text, "pin 1a: Line in, jack") != NULL);
+    KCHECK(strstr(text, "pin 14:") == NULL);    /* outputs aren't listed */
+    KCHECK(strstr(text, "ADC 08: stereo") != NULL);
+    KCHECK(strstr(text, "ADC 10:") != NULL);
+    KCHECK(strstr(text, "input path: Microphone jack, 08<23<19, stereo, senses a plug, "
+                        "mic boost") != NULL);
+    KCHECK(strstr(text, "input path: Built-in microphone (digital, on the codec), 08<23<12")
+           != NULL);
+    /* A buffer too small is cut, never overrun, and stays a string. */
+    memset(text, 'x', 8192);
+    text[0] = '\0';                     /* the report appends to a string */
+    hda_report_codec(c, text, 40);
+    KCHECK_EQ(strnlen(text, 8192), 39);
+    KCHECK_EQ(text[40], 'x');
+    kfree(text);
+    kfree(c);
+}
+
+/* An NHLT: header (36 bytes), count, endpoints. */
+static size_t nhlt_add(uint8_t *t, size_t at, unsigned link, unsigned direction,
+                       const uint8_t *config, uint32_t config_size)
+{
+    uint32_t size = 23 + config_size;
+    memset(t + at, 0, size);
+    memcpy(t + at, &size, 4);
+    t[at + 4] = (uint8_t)link;
+    t[at + 17] = (uint8_t)direction;
+    memcpy(t + at + 19, &config_size, 4);
+    if (config_size > 0)
+        memcpy(t + at + 23, config, config_size);
+    return at + size;
+}
+
+static void nhlt_finish(uint8_t *t, size_t length, unsigned count)
+{
+    memcpy(t, "NHLT", 4);
+    uint32_t l = (uint32_t)length;
+    memcpy(t + 4, &l, 4);
+    t[36] = (uint8_t)count;
+}
+
+KTEST(hda_nhlt_counts_digital_mics_and_refuses_lies)
+{
+    uint8_t t[256];
+    memset(t, 0, sizeof t);
+    const uint8_t four[] = { 0, 1, 0x0C };              /* slot, mic array, 4 mics */
+    const uint8_t vendor[] = { 0, 1, 0x0F, 3 };         /* vendor-defined: 3 mics  */
+    size_t at = 37;
+    at = nhlt_add(t, at, 2, 1, four, sizeof four);
+    at = nhlt_add(t, at, 3, 0, NULL, 0);                /* an SSP speaker amp */
+    at = nhlt_add(t, at, 2, 1, vendor, sizeof vendor);
+    at = nhlt_add(t, at, 0, 1, NULL, 0);
+    nhlt_finish(t, at, 4);
+    struct hda_nhlt_summary s;
+    hda_nhlt_parse(t, (uint32_t)at, &s);
+    KCHECK(s.valid);
+    KCHECK_EQ(s.endpoints, 4);
+    KCHECK_EQ(s.dmic_capture, 2);
+    KCHECK_EQ(s.dmic_mics, 4);
+    KCHECK_EQ(s.ssp, 1);
+    KCHECK_EQ(s.hda, 1);
+    /* The header's length must be the table's. */
+    hda_nhlt_parse(t, (uint32_t)at - 1, &s);
+    KCHECK(!s.valid);
+    /* An endpoint that says it is longer than the table: stop there. */
+    uint32_t lie = 4000;
+    memcpy(t + 37 + 26, &lie, 4);               /* the second endpoint's length */
+    hda_nhlt_parse(t, (uint32_t)at, &s);
+    KCHECK(!s.valid);
+    KCHECK_EQ(s.endpoints, 1);
+    /* An endpoint shorter than its own fields; a count past the end. */
+    uint32_t tiny = 5;
+    memcpy(t + 37 + 26, &tiny, 4);
+    hda_nhlt_parse(t, (uint32_t)at, &s);
+    KCHECK(!s.valid);
+    memset(t, 0, sizeof t);
+    nhlt_finish(t, 37, 9);
+    hda_nhlt_parse(t, 37, &s);
+    KCHECK(!s.valid);
+    KCHECK_EQ(s.endpoints, 0);
+    /* A config size larger than the endpoint: counted, no mics read. */
+    memset(t, 0, sizeof t);
+    at = nhlt_add(t, 37, 2, 1, four, sizeof four);
+    uint32_t big = 200;
+    memcpy(t + 37 + 19, &big, 4);
+    nhlt_finish(t, at, 1);
+    hda_nhlt_parse(t, (uint32_t)at, &s);
+    KCHECK(s.valid);
+    KCHECK_EQ(s.dmic_capture, 1);
+    KCHECK_EQ(s.dmic_mics, 0);
+    hda_nhlt_parse(NULL, 0, &s);
+    KCHECK(!s.valid);
+}

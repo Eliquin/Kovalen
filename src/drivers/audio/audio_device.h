@@ -17,8 +17,40 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+struct audio_device;
+
 #define AUDIO_POSITION_GONE   (-1)
 #define AUDIO_POSITION_ERROR  (-2)
+
+/*
+ * THE INPUT (the microphone; docs/AUDIO.md, capture.c). A device that can
+ * record fills in `input`: a second ring the hardware writes round and
+ * round while it records, always 48 kHz 16-bit, `channels` (1 or 2) per
+ * frame. The audio layer copies what was written out to each program's
+ * capture stream and never writes the ring itself.
+ */
+struct audio_input {
+    uint8_t *ring;
+    size_t   ring_bytes;            /* a multiple of 128 and of the frame    */
+    unsigned channels;              /* of the source recording now (1 or 2)  */
+    char     source[32];            /* "Microphone jack", "Built-in microphone" */
+    /* Record into the ring from its start, from the best source there is
+     * now (a microphone jack with a plug in it first); `channels` and
+     * `source` say which. False: the hardware didn't start. */
+    bool    (*start)(struct audio_device *d);
+    void    (*stop)(struct audio_device *d);
+    /* How far into the ring the hardware has WRITTEN to memory (bytes,
+     * whole frames); AUDIO_POSITION_GONE / _ERROR as for output (`fault`
+     * says why). */
+    int64_t (*position)(struct audio_device *d);
+    const char *fault;
+    /* Is something plugged into a microphone jack? (Only for a jack that
+     * can tell; false otherwise.) */
+    bool    (*jack_plugged)(struct audio_device *d);
+    /* The person's mic mute, on the hardware too where it can (the
+     * samples are zeroed by the audio layer whatever this does). */
+    void    (*set_mute)(struct audio_device *d, bool muted);
+};
 
 struct audio_device {
     char     name[48];              /* "Realtek ALC257"                       */
@@ -50,7 +82,16 @@ struct audio_device {
     /* For tests: the volume amplifier's gain and mute, read back from the
      * hardware. False: there is none, or no answer. */
     bool    (*read_volume_amp)(struct audio_device *d, unsigned *gain, bool *muted);
+    /* Recording (above); NULL: this device can't. */
+    struct audio_input *input;
+    /* The microphone report, appended to out (`audio report`; always
+     * ended): what the driver saw at boot and what it sees now. */
+    void    (*report)(struct audio_device *d, char *out, size_t size);
 };
+
+/* The report of what was found at boot when no device came of it (no
+ * controller, or none usable): appended to out. Never NULL work. */
+void hda_report_boot(char *out, size_t size);
 
 /* hda.c: find the HD Audio controllers and codecs, and set up the best
  * output there is. NULL if there is none (nothing logged as a failure:

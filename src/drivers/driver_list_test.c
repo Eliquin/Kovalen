@@ -123,7 +123,7 @@ KTEST(hwinfo_drivers_tells_what_this_machines_drivers_did)
         KCHECK(all->drivers[i].name[0] != '\0');
         KCHECK(all->drivers[i].what[0] != '\0');
         KCHECK(all->drivers[i].kind >= HWINFO_DRIVER_STORAGE &&
-               all->drivers[i].kind <= HWINFO_DRIVER_FILE_SYSTEM);
+               all->drivers[i].kind <= HWINFO_DRIVER_CAMERA);
     }
     kfree(all);
     /* The system call takes only user memory. */

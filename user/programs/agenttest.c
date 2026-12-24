@@ -132,6 +132,18 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     struct input_config config;
     EXPECT(syscall2(SYS_INPUT_CONFIG, INPUT_CONFIG_GET, &config), -EACCES);
     EXPECT(syscall1(SYS_INPUT_OPEN, 0), -EACCES);
+    /* Nor sound, the microphone above all: every op of SYS_AUDIO, the
+     * microphone's (AUDIO_CAPTURE_OPEN up) included, is refused whatever
+     * the arguments - it never records, asks, answers, un-mutes or
+     * forgets. */
+    for (uint64_t op = 0; op <= AUDIO_OP_END; op++) {
+        long got = syscall5(SYS_AUDIO, op, 0, 0, 0, 0);
+        if (got != -EACCES) {
+            printf("agenttest: FAILED: SYS_AUDIO op %lu = %ld, expected -EACCES\n",
+                   (unsigned long)op, got);
+            failures++;
+        }
+    }
     /* It changes no agent, itself included. */
     EXPECT(agent_create("agenttest-x", AGENT_OWNER_SELF), -EPERM);
     EXPECT(agent_stop(me.id), -EPERM);
