@@ -249,8 +249,19 @@ checks that hash at every start of the program.
 
 An installed app runs by its name: for a bare name, `process.c` looks in
 `/bin` first, then in the installed apps. So Files, Search and drag and
-drop start it just as they start a system program. An app's name must
-not be a program in `/bin`.
+drop start it just as they start a system program, and so do the
+shells (K655): typed in the Terminal (`wordcraft-cli --version`, no
+`run` needed) or in kosh, with exactly `run`'s checks - the spawn's, so
+the hash rule, the file's permissions and the network line decide - and
+Tab completes the installed apps' names. An app's name must not be a
+program in `/bin` nor one kosh keeps for itself (its built-ins `cd`,
+`exit`, `help`, `jobs`, `unset` and its words `install`, `uninstall`,
+`apps`, `search`, `hw`, `boot`: `src/security/shell_names.h`); the
+installer refuses those. For an app installed under such a name
+before that rule, /bin's program or the shell's own command runs and
+the shell says which app it hid and how to start it (its path, or `run
+NAME` in the Terminal); a kosh word whose name is also an app's is
+refused, naming both.
 
 **The network line (G7, docs/AI.md FR-05).** An app says whether it
 uses the network:

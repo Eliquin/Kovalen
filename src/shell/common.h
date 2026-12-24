@@ -56,9 +56,10 @@ struct shell_session *shell_console_session(void);
  */
 bool shell_window_may_act(const char *command);
 
-/* Split `line` in place into words separated by spaces; "double quotes"
- * keep spaces inside one word. Returns the number of words, or -1 if
- * there are more than `max` or a quote isn't closed. */
+/* Split `line` in place into words separated by spaces or tabs; 'single'
+ * and "double quotes" and \ keep spaces inside one word (the rules are
+ * in common.c, kosh's without variables). Returns the number of words,
+ * or -1 if there are more than `max` or a quote isn't closed. */
 int  shell_split(char *line, const char **words, int max);
 
 /* The shell's working directory ("/" at start). */

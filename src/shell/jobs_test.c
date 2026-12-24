@@ -7,6 +7,7 @@
 #include "test/ktest.h"
 #include "shell/jobs.h"
 #include "shell/complete.h"
+#include "shell/common.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -146,4 +147,55 @@ KTEST(shell_kondensar_runs_the_program)
     KCHECK(strncmp(said, "Started kondensar (process ", 27) == 0);
     const char *end = strstr(said, "\nkondensar (process ");
     KCHECK(end != NULL && strstr(end, ") finished\n") != NULL);
+}
+
+/* K655: the kernel shell's words follow kosh's quoting, so a path with
+ * spaces reaches a program as one argument however it is quoted. */
+KTEST(shell_split_keeps_quoted_words_together)
+{
+    const char *w[8];
+    char line[SHELL_LINE_MAX];
+    strlcpy(line, "a \"/disk/My files/x.docx\" 'b c'  d\\ e", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), 4);
+    KCHECK_STR_EQ(w[0], "a");
+    KCHECK_STR_EQ(w[1], "/disk/My files/x.docx");
+    KCHECK_STR_EQ(w[2], "b c");
+    KCHECK_STR_EQ(w[3], "d e");
+    /* Quoted and plain parts together are one word; \" inside "". */
+    strlcpy(line, "--out=\"/a b\"/c 'it''s' \"say \\\"hi\\\"\" \"\"", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), 4);
+    KCHECK_STR_EQ(w[0], "--out=/a b/c");
+    KCHECK_STR_EQ(w[1], "its");
+    KCHECK_STR_EQ(w[2], "say \"hi\"");
+    KCHECK_STR_EQ(w[3], "");                /* "" is an empty word */
+    /* Tabs separate; a lone backslash at the end stays. */
+    strlcpy(line, "x\ty \\", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), 3);
+    KCHECK_STR_EQ(w[1], "y");
+    KCHECK_STR_EQ(w[2], "\\");
+    /* Refused: a quote not closed, too many words. */
+    strlcpy(line, "a \"b c", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), -1);
+    strlcpy(line, "a 'b", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), -1);
+    strlcpy(line, "a b c", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 2), -1);
+    strlcpy(line, "   ", sizeof line);
+    KCHECK_EQ(shell_split(line, w, 8), 0);
+}
+
+/* K655: `run` with a quoted "&" passes it on; a '&' of its own is the
+ * background. A quote not closed is said in words. */
+KTEST(shell_run_tells_a_quoted_ampersand_from_the_background)
+{
+    static char said[512];
+    kprintf_capture(said, sizeof said);
+    cmd_run("hello \"&\"");
+    kprintf_capture(NULL, 0);
+    KCHECK(strncmp(said, "Started hello (process ", 23) == 0);
+    KCHECK(strstr(said, ") finished\n") != NULL);
+    kprintf_capture(said, sizeof said);
+    cmd_run("hello 'not closed");
+    kprintf_capture(NULL, 0);
+    KCHECK_STR_EQ(said, "run: too many arguments, or a quote that is not closed\n");
 }

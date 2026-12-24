@@ -7,8 +7,11 @@
  * runs with the same rules whoever starts it, and is tested on its own.
  */
 #include "kosh.h"
+#include "security/shell_names.h"
 
-const char *const builtin_names[] = { "cd", "exit", "help", "jobs", "unset", NULL };
+/* The list is shared with the installer, which keeps apps off these
+ * names (security/shell_names.h, K655). */
+const char *const builtin_names[] = { KOSH_BUILTIN_NAMES, NULL };
 
 bool builtin_exists(const char *name)
 {
@@ -166,6 +169,22 @@ static int builtin_help(const char *const *argv, size_t argc)
     if (r < 0) {
         kosh_error("help: the list of /bin is incomplete: %s", error_name(-r));
         return 1;
+    }
+    /* The installed apps start by their names too (K655; after /bin). */
+    size_t count = 0;
+    const struct security_app *apps = installed_apps(&count);
+    if (count > 0) {
+        printf("Installed apps (by name, after /bin; 'apps' lists them with versions):\n");
+        column = 0;
+        for (size_t i = 0; i < count; i++) {
+            printf("  %-16s", apps[i].name);
+            if (++column == 4) {
+                printf("\n");
+                column = 0;
+            }
+        }
+        if (column != 0)
+            printf("\n");
     }
     return 0;
 }

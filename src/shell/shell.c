@@ -33,6 +33,7 @@
 #include "arch/x86_64/tlb_stats.h"
 #include "sync/mutex.h"
 #include "shell/jobs.h"
+#include "security/apps.h"
 #include "shell/recover_cmds.h"
 #include "shell/image_cmds.h"
 #include "shell/diag_cmds.h"
@@ -860,8 +861,8 @@ int shell_help_text(char *text, size_t size, bool root, const char *topic)
         return -ENOENT;
     }
     help_add(&o, "Commands by category. 'help CATEGORY' shows one category, "
-                 "'help COMMAND' one command;\nprograms start with 'run NAME' "
-                 "('programs' lists them).\n");
+                 "'help COMMAND' one command;\nprograms and installed apps start by their "
+                 "name, or 'run NAME' ('programs' lists them).\n");
     for (unsigned k = 0; k < CAT_COUNT; k++)
         help_category(&o, k, root, true);
     help_add(&o, "\nCategories:");
@@ -922,8 +923,16 @@ void shell_execute(char *line)
         args++;                     /* ...and the args start after it */
     }
 
+    /* The shell's own commands come first: they are the system's, as
+     * /bin is. An installed app of the same name can't be installed now
+     * (apps_begin refuses the names), but one installed before may
+     * exist: say how to reach it. */
     for (unsigned i = 0; i < COMMAND_COUNT; i++) {
         if (strcmp(line, commands[i].name) == 0) {
+            char app[FILE_PATH_MAX];
+            if (apps_program_path(line, app))
+                kprintf("(this is the shell's '%s'; the installed app '%s' has the same "
+                        "name: start it with 'run %s')\n", line, line, app);
             if ((commands[i].flags & ROOT) && !shell_is_root()) {
                 kprintf("%s: only root may do this. Try 'sudo %s%s%s'.\n", line, line,
                         *args ? " " : "", args);
@@ -933,6 +942,10 @@ void shell_execute(char *line)
             return;
         }
     }
+    /* Any other name: a program's, as `run NAME` would find it - /bin,
+     * then an installed app - with the very same checks (K655). */
+    if (jobs_run_typed(line, args))
+        return;
     kprintf("Unknown command '%s'. Type 'help' for a list.\n", line);
 }
 

@@ -42,6 +42,7 @@
  * (~/AppData/NAME) is the installer's business (kept unless asked).
  */
 #include "security/apps.h"
+#include "security/shell_names.h"
 #include "security/security.h"
 #include "abi/security.h"
 #include "fs/vfs.h"
@@ -1277,6 +1278,8 @@ int apps_begin(const char *name, char *staging_out)
     size_t size;
     if (program_find(name, &image, &size))
         return -EEXIST;                     /* a system program's name     */
+    if (shell_name_reserved(name))
+        return -EEXIST;                     /* one of kosh's own (K655)    */
     uint8_t random[8];
     random_bytes(random, sizeof random);
     char gen[APPS_GEN_DIGITS + 1];

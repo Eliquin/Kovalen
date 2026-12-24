@@ -33,6 +33,10 @@
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "shell/shell.h"
+#include "shell/common.h"
+#include "shell/complete.h"
 
 #define TOP   "/tmp/ktapps"
 #define APPS  TOP "/Kovalen/Apps"
@@ -538,6 +542,13 @@ KTEST(apps_install_update_uninstall_and_power_cuts)
     KCHECK_EQ(apps_abort(staging), 0);
     KCHECK_EQ(apps_begin("Bad Name", staging), -EINVAL);
     KCHECK_EQ(apps_begin("hello", staging), -EEXIST);
+    /* kosh's built-ins and words are taken too (K655): a typed name
+     * means one thing. Other names are not. */
+    KCHECK_EQ(apps_begin("cd", staging), -EEXIST);
+    KCHECK_EQ(apps_begin("exit", staging), -EEXIST);
+    KCHECK_EQ(apps_begin("hw", staging), -EEXIST);
+    KCHECK_EQ(apps_begin("install", staging), -EEXIST);
+    KCHECK_EQ(count_hidden(), 0);
     KCHECK_EQ(vfs_mkdir(TOP "/Kovalen/Home/keep"), 0);
     KCHECK_EQ(apps_commit("kthello", TOP "/Kovalen/Home/keep", "kthello"), -EINVAL);
     KCHECK_EQ(apps_abort(TOP "/Kovalen/Home/keep"), -EINVAL);
@@ -575,6 +586,173 @@ KTEST(apps_install_update_uninstall_and_power_cuts)
     apps_attach(other, APPS);
     KCHECK_EQ(apps_begin("kthello", staging), -ENODEV);
     apps_detach();
+    tear_down(&saved);
+}
+
+/* ------------------------------------ typed by name in a shell (K655) -- */
+
+/* `kosh -c LINE` as an ordinary account, what it and its programs write
+ * to `said` (both outputs, to a file). Its exit code or a spawn error. */
+static int kosh_line(const char *line, char *said, size_t size)
+{
+    said[0] = '\0';
+    struct vfs_file *out, *in;
+    int err = vfs_open("/tmp/ktapps-kosh.out", FILE_READ | FILE_WRITE | FILE_CREATE |
+                       FILE_TRUNCATE, &out);
+    if (err < 0)
+        return err;
+    vfs_chmod("/tmp/ktapps-kosh.out", 0666);
+    err = vfs_open("/tmp/ktapps-kosh.in", FILE_READ | FILE_WRITE | FILE_CREATE | FILE_TRUNCATE,
+                   &in);
+    if (err < 0) {
+        vfs_close(out);
+        return err;
+    }
+    struct spawn_std std = {
+        .object = { &in->object, &out->object, &out->object },
+        .rights = { RIGHT_READ, RIGHT_WRITE, RIGHT_WRITE },
+    };
+    struct cred cred = CRED_USER;
+    const char *argv[] = { "kosh", "-c", line };
+    struct process *p;
+    err = process_spawn_with("kosh", argv, 3, NULL, "/", 0, &cred, &std, &p);
+    vfs_close(in);
+    if (err < 0) {
+        vfs_close(out);
+        return err;
+    }
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(30000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -ETIMEDOUT;
+    }
+    process_release(p);
+    long n = vfs_pread(out, 0, said, size - 1);
+    said[n > 0 ? n : 0] = '\0';
+    vfs_close(out);
+    vfs_unlink("/tmp/ktapps-kosh.out");
+    vfs_unlink("/tmp/ktapps-kosh.in");
+    return code;
+}
+
+/* What the kernel shell says for a typed line (shell_execute). */
+static void shell_says(const char *line, char *said, size_t size)
+{
+    char copy[SHELL_LINE_MAX];
+    strlcpy(copy, line, sizeof copy);
+    kprintf_capture(said, size);
+    shell_execute(copy);
+    kprintf_capture(NULL, 0);
+}
+
+/*
+ * An installed app's command typed by name: in kosh and in the kernel's
+ * shell (the Terminal's today) it starts as `run NAME` would, through the
+ * same spawn and so the same hash rule; a changed app is refused in both,
+ * with the reason. A name that means two things is refused by kosh,
+ * naming both; /bin wins over an app of its name, and both shells say
+ * which app is not run.
+ */
+KTEST(apps_command_typed_by_name_runs_with_the_hash_rule)
+{
+    struct saved saved;
+    struct filesystem *fs = setup(&saved);
+    KCHECK(fs != NULL);
+    if (fs == NULL)
+        return;
+    KCHECK_EQ(install("1.0", NULL, NULL), 0);
+    static char said[4096];
+
+    /* kosh: by name, as an ordinary account, with an argument. */
+    KCHECK_EQ(kosh_line("kthello 'two words'", said, sizeof said), 0);
+    KCHECK(strstr(said, "with 2 argument(s): \"kthello\" \"two words\"") != NULL);
+    KCHECK(strstr(said, "installed app") == NULL);
+    KCHECK_EQ(kosh_line("kt-no-such-app", said, sizeof said), 127);
+    KCHECK(strstr(said, "there is no program 'kt-no-such-app'") != NULL);
+    /* The kernel's shell: quietly, as a command (no "Started" line). */
+    shell_says("kthello", said, sizeof said);
+    KCHECK(strstr(said, "Unknown command") == NULL && strstr(said, "Started") == NULL);
+    shell_says("kt-no-such-app x", said, sizeof said);
+    KCHECK_STR_EQ(said, "Unknown command 'kt-no-such-app'. Type 'help' for a list.\n");
+
+    /* Changed on disk: refused by both, saying why. */
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(PROG, &info), 0);
+    KCHECK_EQ(flip_byte(PROG, info.size - 1), 0);
+    KCHECK_EQ(kosh_line("kthello", said, sizeof said), 126);
+    KCHECK(strstr(said, "the hash rule refused it") != NULL);
+    KCHECK(strstr(said, "apps check kthello") != NULL);
+    shell_says("kthello", said, sizeof said);
+    KCHECK(strncmp(said, "kthello: can't start 'kthello': ", 32) == 0);
+    KCHECK(strstr(said, "install it again") != NULL);
+    KCHECK_EQ(flip_byte(PROG, info.size - 1), 0);
+    KCHECK_EQ(kosh_line("kthello", said, sizeof said), 0);
+    /* Not for an account the file doesn't let run it (the same r/x
+     * check as `run`): the kernel decides, kosh passes it on. */
+    KCHECK_EQ(vfs_chmod(PROG, 0550), 0);
+    KCHECK_EQ(kosh_line("kthello", said, sizeof said), 126);
+    KCHECK(strstr(said, "can't start 'kthello'") != NULL);
+    KCHECK_EQ(vfs_chmod(PROG, 0555), 0);
+    KCHECK_EQ(kosh_line("kthello", said, sizeof said), 0);
+
+    /* Tab in the kernel's shell offers the app's name, as a command and
+     * after `run`. */
+    struct line_completion *c = kzalloc(sizeof *c);
+    KCHECK(c != NULL);
+    if (c != NULL) {
+        static const char *const lines[] = { "kthel", "run kthel", "sudo kthel" };
+        for (int i = 0; i < 3; i++) {
+            size_t length = strlen(lines[i]), start = length;
+            while (start > 0 && lines[i][start - 1] != ' ')
+                start--;
+            memset(c, 0, sizeof *c);
+            c->word_length = length - start;
+            memcpy(c->word, lines[i] + start, c->word_length);
+            shell_complete(c, lines[i], start, NULL);
+            KCHECK_EQ(c->count, 1);
+            KCHECK_STR_EQ(c->common, "kthello");
+        }
+        kfree(c);
+    }
+
+    /*
+     * Names taken twice, as an app installed before the installer kept
+     * them free would be: the list written directly (the hashes don't
+     * matter here: none of these is started as the app).
+     */
+    static struct app_entry e[3];
+    memset(e, 0, sizeof e);
+    static const char *const names[] = { "hw", "hello", "whoami" };
+    for (int i = 0; i < 3; i++) {
+        strlcpy(e[i].name, names[i], sizeof e[i].name);
+        strlcpy(e[i].gen, "0123456789abcdef", sizeof e[i].gen);
+        strlcpy(e[i].program, names[i], sizeof e[i].program);
+        memset(e[i].hash, 0x5a, sizeof e[i].hash);
+    }
+    static char list[2048];
+    size_t n = apps_list_format(list, sizeof list, e, 3);
+    KCHECK(n > 0);
+    KCHECK_EQ(security_store_replace(APPS_LIST_FILE, list, n), 0);
+    apps_load_store();
+    /* kosh's word `hw` and the app hw: refused, both named, nothing run. */
+    KCHECK_EQ(kosh_line("hw cpu", said, sizeof said), 2);
+    KCHECK(strstr(said, "'hw' means two things") != NULL);
+    KCHECK(strstr(said, "sysmon --print") != NULL);
+    KCHECK(strstr(said, "installed app 'hw'") != NULL);
+    KCHECK(strstr(said, APPS "/hw/hw") != NULL);
+    /* /bin/hello and the app hello: /bin's runs, the app is named. */
+    KCHECK_EQ(kosh_line("hello", said, sizeof said), 0);
+    KCHECK(strstr(said, "/bin/hello runs; the installed app 'hello'") != NULL);
+    shell_says("hello", said, sizeof said);
+    KCHECK(strstr(said, "(/bin/hello runs; the installed app 'hello' has the same name") != NULL);
+    /* The kernel shell's own command and the app whoami: the shell's
+     * runs, the app is named. */
+    shell_says("whoami", said, sizeof said);
+    KCHECK(strstr(said, "(this is the shell's 'whoami'; the installed app 'whoami'") != NULL);
+    /* A plain /bin program is untouched by the apps. */
+    KCHECK_EQ(kosh_line("echo plain", said, sizeof said), 0);
+    KCHECK(strstr(said, "installed app") == NULL);
     tear_down(&saved);
 }
 

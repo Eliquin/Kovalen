@@ -140,23 +140,68 @@ int jobs_wait_foreground_watched(struct process *p, bool (*still_ok)(void *), vo
     return code;
 }
 
-void cmd_run(const char *args)
+/* Ends with a '&' of its own (a quoted "&" or \& is an argument). */
+static bool ends_with_ampersand(const char *text)
+{
+    size_t n = strlen(text);
+    while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == '\t'))
+        n--;
+    return n > 0 && text[n - 1] == '&' && (n == 1 || text[n - 2] == ' ' || text[n - 2] == '\t');
+}
+
+/*
+ * A program name with no '/' is /bin's when /bin has it - the spawn looks
+ * there first (proc/process.c) - and an installed app of the same name is
+ * then never started by it. Installing such a name is refused
+ * (apps_begin), so this happens only when a newer Kovalen adds the
+ * program after the app was installed: say so, and how to reach the app.
+ */
+static void note_hidden_app(const char *name)
+{
+    const void *image;
+    size_t size;
+    char path[FILE_PATH_MAX];
+    if (strchr(name, '/') == NULL && program_find(name, &image, &size) &&
+        apps_program_path(name, path))
+        kprintf("(/bin/%s runs; the installed app '%s' has the same name: start it with "
+                "'run %s')\n", name, name, path);
+}
+
+/*
+ * Start a program and wait for it (or not, with '&'): `run`, and a
+ * program's name typed as a command (K655). Both go through the same
+ * spawn, so the same checks decide: the file's r and x for this account,
+ * the trusted places, and for an installed app the hash rule (the
+ * manifest against the list root's security service keeps; apps.h).
+ * `typed` (the name typed, NULL for `run`) only changes the words: no
+ * "Started" line and no "finished" line (a command says what it has to
+ * say), and messages start with the program's name, not "run:". Returns
+ * false only when `typed` and there is no program of that name (the
+ * caller says "Unknown command").
+ */
+static bool run_program(const char *args, const char *typed)
 {
     char line[SHELL_LINE_MAX];
     strlcpy(line, args, sizeof line);
+    bool background = ends_with_ampersand(line);
     const char *words[SPAWN_MAX_ARGS + 1];
     int count = shell_split(line, words, SPAWN_MAX_ARGS + 1);
-    if (count <= 0) {
-        kprintf("Usage: run <program> [arguments...] [&]   ('programs' lists them)\n");
-        return;
+    if (count < 0) {
+        kprintf("%s: too many arguments, or a quote that is not closed\n",
+                typed != NULL ? typed : "run");
+        return true;
     }
-    bool background = strcmp(words[count - 1], "&") == 0;
+    if (count == 0) {
+        kprintf("Usage: run <program> [arguments...] [&]   ('programs' lists them)\n");
+        return true;
+    }
     if (background)
         count--;
     if (count == 0 || count > SPAWN_MAX_ARGS) {
         kprintf("run: %s\n", count == 0 ? "which program?" : "too many arguments");
-        return;
+        return true;
     }
+    const char *who = typed != NULL ? words[0] : "run";
 
     int slot = -1;
     if (background) {
@@ -165,8 +210,8 @@ void cmd_run(const char *args)
             if (jobs[i] == NULL)
                 slot = i;
         if (slot < 0) {
-            kprintf("run: already %d background jobs; wait or kill some\n", MAX_JOBS);
-            return;
+            kprintf("%s: already %d background jobs; wait or kill some\n", who, MAX_JOBS);
+            return true;
         }
     }
 
@@ -177,32 +222,56 @@ void cmd_run(const char *args)
     int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
                                   background || !console ? 0 : SPAWN_FOREGROUND, &p);
     if (err == -ENOENT && strchr(words[0], '/') == NULL) {
+        if (typed != NULL)
+            return false;
         kprintf("run: there is no program '%s' ('programs' lists them)\n", words[0]);
-        return;
+        return true;
     }
     char why[288];
     if (err == -EUNTRUSTED && apps_refusal(words[0], why, sizeof why)) {
-        kprintf("run: can't start '%s': %s\n", words[0], why);
-        return;
+        kprintf("%s: can't start '%s': %s\n", who, words[0], why);
+        return true;
     }
     if (err < 0) {
-        kprintf("run: can't start '%s': %s\n", words[0], error_name(err));
-        return;
+        kprintf("%s: can't start '%s': %s\n", who, words[0], error_name(err));
+        return true;
     }
+    note_hidden_app(words[0]);
     if (background) {
         jobs[slot] = p;
         kprintf("[%ld] %s started in the background (process %ld; 'jobs' lists it)\n",
                 (long)process_pid(p), p->name, (long)process_pid(p));
-        return;
+        return true;
     }
-    /* Say it started, then how it ended: a program that prints nothing
-     * (or opens a window) still tells whether it worked. */
-    kprintf("Started %s (process %ld)\n", p->name, (long)process_pid(p));
+    /* `run` says it started, then how it ended: a program that prints
+     * nothing (or opens a window) still tells whether it worked. A typed
+     * command only reports an end that was not a plain success. */
+    if (typed == NULL)
+        kprintf("Started %s (process %ld)\n", p->name, (long)process_pid(p));
     int code = wait_foreground(p, NULL, NULL);
-    char text[64];
-    describe_exit(code, text, sizeof text);
-    kprintf("%s (process %ld) %s\n", p->name, (long)process_pid(p), text);
+    if (typed == NULL || code != 0) {
+        char text[64];
+        describe_exit(code, text, sizeof text);
+        kprintf("%s (process %ld) %s\n", p->name, (long)process_pid(p), text);
+    }
     process_release(p);
+    return true;
+}
+
+void cmd_run(const char *args)
+{
+    run_program(args, NULL);
+}
+
+bool jobs_run_typed(const char *name, const char *args)
+{
+    char line[SHELL_LINE_MAX];
+    if ((size_t)ksnprintf(line, sizeof line, "%s%s%s", name, args[0] != '\0' ? " " : "", args)
+        >= sizeof line) {
+        kprintf("%s: the line is too long (at most %d characters)\n", name, SHELL_LINE_MAX - 1);
+        return true;
+    }
+    return run_program(line, name);
 }
 
 /*

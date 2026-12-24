@@ -21,6 +21,7 @@
  * program has the keyboard (run.c).
  */
 #include "kosh.h"
+#include "security/shell_names.h"
 #include "lib/line_edit.h"
 
 struct kosh kosh;
@@ -150,6 +151,11 @@ static void complete(struct line_completion *c, const char *line, size_t word_st
         for (size_t b = 0; builtin_names[b] != NULL; b++)
             line_completion_offer(c, builtin_names[b], 0, false);
         offer_folder(c, word, 0, true);
+        /* Installed apps start by their names too (run.c, K655). */
+        size_t count = 0;
+        const struct security_app *apps = installed_apps(&count);
+        for (size_t a = 0; a < count; a++)
+            line_completion_offer(c, apps[a].name, 0, false);
         return;
     }
     offer_folder(c, word, name_from, false);
@@ -246,6 +252,21 @@ static int read_piped_line(char *line, size_t capacity)
 
 /* --------------------------------------------------------- self test -- */
 
+/* Does the file hold `text` (somewhere in its first 4 KiB)? */
+static bool file_says(const char *path, const char *text)
+{
+    static char data[4096];
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return false;
+    long n = file_read(h, data, sizeof data - 1);
+    handle_close(h);
+    if (n < 0)
+        return false;
+    data[n] = '\0';
+    return strstr(data, text) != NULL;
+}
+
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("kosh selftest: line %d: %s\n", __LINE__, #c); \
                                   failures++; } } while (0)
@@ -281,6 +302,20 @@ static int selftest(void)
      * name is Kondensar's usage refusal, not "no program". */
     CHECK(run_line("uninstall > /tmp/kosh-selftest.out") == 2);
     CHECK(run_line("/bin/uninstall") == 127);
+    /* Its names are the installer's list (security/shell_names.h, K655). */
+    CHECK(renamed_match_shared_list());
+    for (size_t i = 0; builtin_names[i] != NULL; i++)
+        CHECK(shell_name_reserved(builtin_names[i]));
+    CHECK(!shell_name_reserved("kosh") && !shell_name_reserved("c") && !shell_name_reserved(""));
+    /* A quoted path with spaces is one argument (K655): `args` exits
+     * with its argc. */
+    CHECK(run_line("args '/tmp/My files/a b.txt' > /tmp/kosh-selftest.out") == 2);
+    CHECK(file_says("/tmp/kosh-selftest.out", "argv[1] = \"/tmp/My files/a b.txt\"\n"));
+    CHECK(run_line("args \"/tmp/My files/a b.txt\" --out=\"/tmp/x y\" c\\ d "
+                   "> /tmp/kosh-selftest.out") == 4);
+    CHECK(file_says("/tmp/kosh-selftest.out", "argv[1] = \"/tmp/My files/a b.txt\"\n"
+                                              "argv[2] = \"--out=/tmp/x y\"\n"
+                                              "argv[3] = \"c d\"\n"));
     /* cd: there and back, a file, nowhere. */
     char start[FILE_PATH_MAX];
     strlcpy(start, kosh.cwd, sizeof start);
