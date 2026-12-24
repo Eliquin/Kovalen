@@ -88,6 +88,10 @@ void mem_snapshot_now(struct mem_snapshot *out)
 
 void mem_drop_caches(void)
 {
+    /* Idle caches whole (5.), not only their pages: a cache a reclaim
+     * emptied goes only at the next page_cache_put, with its heap blocks,
+     * which could fall inside a measurement. */
+    page_cache_drop_idle(NULL, NULL, NULL);
     page_cache_reclaim(SIZE_MAX);
     block_cache_drop_clean();
 }

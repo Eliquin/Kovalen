@@ -551,11 +551,17 @@ KTEST(finished_processes_give_back_all_their_memory)
     /* Record who allocates (kheap_track.h), to name the callers of any
      * block left over. Its table is made before the "before" count. */
     int tracking = kheap_track_start(8192);
+    /* Idle page caches (an earlier test's files, the programs' images)
+     * are dropped before each measurement (leakcheck.h, 5.): emptied by
+     * a reclaim meanwhile (K654: on every shortage now) they went with
+     * their few heap blocks, and a full run once ended 12 objects SHORT. */
+    mem_drop_caches();
     KCHECK(mem_settle(idle.threads, 10000, &before));
     kheap_track_reset();
 
     for (int i = 0; i < 3; i++)
         workload();
+    mem_drop_caches();
 
     KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
