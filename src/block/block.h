@@ -158,6 +158,12 @@ struct block_device {
                                          * relaxed atomic, see transfer)   */
     bool     unflushed;                 /* whole disks: written since the
                                          * last cache flush (cache_lock)   */
+    uint64_t flush_started, flush_done, flush_ok;
+                                        /* whole disks: FLUSH GENERATIONS
+                                         * (block.c sync_disks): flushes
+                                         * decided on, the newest ended,
+                                         * the newest that worked
+                                         * (cache_lock)                    */
     /* Whole disks, the cache's part (block.c; set up at its first use or
      * block_register, whichever comes first - drivers allocate disks
      * zeroed): */
@@ -555,6 +561,14 @@ bool   block_has_unwritten(struct block_device *disk);
  * cache (a dirty block of it is not reused). An explicit block_sync of
  * it, or of every disk, still waits: whoever asked wants to know. */
 bool   block_waiting(const struct block_device *dev);
+/* Data the disk took may be lost, and nobody can say which (K711: a USB
+ * disk back from a drop with writes from before it that could not all
+ * be checked): counted in lost_writes as `blocks` (at least 1), like data
+ * dropped by block_discard_failed (WHEN WRITES FAIL). The disk turns
+ * read-only - still readable - and every block_sync of it, and of a
+ * volume on it, says -EIO until it is plugged in again or Kovalen
+ * restarts. Thread context. */
+void   block_mark_lost(struct block_device *dev, uint64_t blocks);
 /* block_sync(NULL) for the background flusher (and vfs_sync_background):
  * the disks that are away are passed by, their data kept for later. */
 int    block_sync_background(void);

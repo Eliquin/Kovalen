@@ -1357,8 +1357,18 @@ static int sync_disks(struct block_device *dev, bool background)
      * block/crypt.c) flushes by syncing the disk under it, which takes
      * this lock again. Such a STACKED disk is flushed every time: that
      * sync is how its own sync learns that the disk under it holds
-     * unwritten or lost data (WHEN WRITES FAIL) - its data is there. */
+     * unwritten or lost data (WHEN WRITES FAIL) - its data is there.
+     * FLUSH GENERATIONS: `unflushed` is cleared when a flush is decided
+     * on, before it is sent - so a sync that finds it clear while that
+     * flush is still on its way (a USB disk away for a moment holds it
+     * for up to ~38 s, K710) must not return 0 at once: it waits for the
+     * newest flush started (flush_started) to end, and takes its result
+     * (flush_ok: the newest that worked - one started later covers it
+     * too). Writes it relies on were all done before that flush's
+     * decision, or they would have set `unflushed` again. */
     struct block_device *to_flush[FLUSH_BATCH];
+    uint64_t gens[FLUSH_BATCH];
+    bool sends[FLUSH_BATCH];
     size_t flushes = 0;
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
@@ -1369,25 +1379,56 @@ static int sync_disks(struct block_device *dev, bool background)
         mutex_lock(&cache_lock);
         if (d->lost_writes > 0 || d->failed_blocks > 0)
             result = -EIO;              /* WHEN WRITES FAIL */
-        bool needed = d->ops->flush != NULL && flushes < FLUSH_BATCH &&
-                      (d->unflushed || d->stacked);
-        if (needed)
-            d->unflushed = false;       /* writes from now on need another */
-        mutex_unlock(&cache_lock);      /* (a full batch: the next sync) */
+        bool room = d->ops->flush != NULL && flushes < FLUSH_BATCH;
+        bool needed = room && (d->unflushed || d->stacked);
+        bool pending = room && !needed && d->flush_started > d->flush_done;
+        uint64_t gen = 0;
         if (needed) {
+            d->unflushed = false;       /* writes from now on need another */
+            gen = ++d->flush_started;
+        } else if (pending) {
+            gen = d->flush_started;     /* on its way: wait for it */
+        }
+        mutex_unlock(&cache_lock);      /* (a full batch: the next sync) */
+        if (needed || pending) {
             hold_locked(d);
-            to_flush[flushes++] = d;
+            to_flush[flushes] = d;
+            gens[flushes] = gen;
+            sends[flushes] = needed;
+            flushes++;
         }
     }
     mutex_unlock(&devices_lock);
     for (size_t i = 0; i < flushes; i++) {
         struct block_device *d = to_flush[i];
-        if (d->ops->flush(d) < 0) {
-            result = -EIO;
+        uint64_t gen = gens[i];
+        if (sends[i]) {
+            int err = d->ops->flush(d);
             mutex_lock(&cache_lock);
-            d->unflushed = true;        /* try again next time */
+            if (gen > d->flush_done)
+                d->flush_done = gen;
+            if (err < 0)
+                d->unflushed = true;    /* try again next time */
+            else if (gen > d->flush_ok)
+                d->flush_ok = gen;
             mutex_unlock(&cache_lock);
         }
+        /* Ours, or the one on its way: wait until it (or a later one)
+         * ended. Flushes of one disk are few and short; a USB disk that
+         * is away is the long case, bounded by its driver's time-out. */
+        mutex_lock(&cache_lock);
+        while (d->flush_done < gen) {
+            mutex_unlock(&cache_lock);
+            thread_sleep_ms(1);
+            mutex_lock(&cache_lock);
+        }
+        if (d->flush_ok < gen)
+            result = -EIO;
+        /* Looked at again after the flush: data found lost while it was
+         * on its way (block_mark_lost, a USB disk back from a drop). */
+        if (d->lost_writes > 0 || d->failed_blocks > 0)
+            result = -EIO;
+        mutex_unlock(&cache_lock);
         block_put(d);
     }
     return result;
@@ -1396,6 +1437,20 @@ static int sync_disks(struct block_device *dev, bool background)
 int block_sync(struct block_device *dev)
 {
     return sync_disks(dev, false);
+}
+
+void block_mark_lost(struct block_device *dev, uint64_t blocks)
+{
+    struct block_device *disk = disk_of(dev);
+    cache_part(disk);
+    mutex_lock(&cache_lock);
+    __atomic_store_n(&disk->lost_writes, disk->lost_writes + (blocks > 0 ? blocks : 1),
+                     __ATOMIC_RELAXED);
+    hold_read_only_locked(disk, LOST_REASON);
+    if (disk->write_failed_ro && disk->failed_blocks == 0)
+        strlcpy(disk->read_only_reason, LOST_REASON, sizeof disk->read_only_reason);
+    mutex_unlock(&cache_lock);
+    block_changed();
 }
 
 int block_sync_background(void)

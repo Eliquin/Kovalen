@@ -100,6 +100,7 @@ size_t block_sample_clean(struct block_device *disk, struct block_sample *out, s
 bool block_has_unwritten(struct block_device *disk) { (void)disk; return false; }
 bool block_in_use(struct block_device *dev) { (void)dev; return false; }
 bool block_shutting_down(void) { return false; }
+void block_mark_lost(struct block_device *dev, uint64_t blocks) { (void)dev; (void)blocks; }
 void block_changed(void) {}
 struct block_device *block_get(const char *name) { (void)name; return NULL; }
 void block_put(struct block_device *dev) { (void)dev; }

@@ -237,14 +237,20 @@ what to do. Two sticks that look the same in all of that (no serial
 number, written from the same image) are told apart only while one of
 them stays: if the other dropped too, neither is taken back. A stick
 that lost its power in the gap may have dropped writes it held in its
-own cache since the last flush: the driver reads back the newest 32 of
-them before taking it back (one missing refuses it), and if more were
-made than it could check, the first flush after reports a failure once,
-so a save that waited is never told its data is safe when that is not
-known (K711: the owner may choose to refuse such a stick instead).
-While a disk is away, the background flusher and the cache's
+own cache since the last flush: the driver reads back the first and
+last block of the newest 32 of them before taking it back (one missing
+refuses it), and if writes were made that it could not check, the stick
+is taken back with a lasting error, as for any lost write: its data
+stays readable, but it turns read-only and every save, sync and fsync on
+it fails until it is plugged in again - no save is ever told its data is
+safe when that is not known (K711: the owner may choose to refuse such
+a stick instead). A sync that comes while another sync's flush of the
+same disk is still on its way waits for that flush and takes its
+result. While a disk is away, the background flusher and the cache's
 room-making pass it by, so the other disks' saves are not held up, and
-a shutdown does not wait for it.
+a shutdown does not wait for it: a drop during shutdown loses the kept
+data at once. What no check can catch: an exact clone of the stick put
+in while it waits, with nothing unflushed to tell them apart.
 
 ## 5. The tests
 

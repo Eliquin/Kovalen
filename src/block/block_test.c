@@ -1580,3 +1580,87 @@ KTEST(block_direct_io_leaves_no_copy_and_stays_coherent)
     kfree(back);
     drop_flaky(dev);
 }
+
+/* FLUSH GENERATIONS (sync_disks): a sync that finds the disk's `unflushed`
+ * clear while another sync's flush of it is still on its way waits for
+ * that flush and takes its result - it does not say 0 at once (a USB disk
+ * away for a moment holds a flush for up to ~38 s, K710). Two syncs, the
+ * first one's flush held, then failing: both say -EIO. */
+static struct block_ops held_flush_ops;
+static bool flush_held;                 /* __atomic: the flush waits */
+static bool flush_entered;              /* __atomic */
+
+static int held_flush(struct block_device *dev)
+{
+    (void)dev;
+    __atomic_store_n(&flush_entered, true, __ATOMIC_RELEASE);
+    for (int i = 0; i < 20000 && __atomic_load_n(&flush_held, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(1);
+    return -EIO;
+}
+
+struct flush_syncer {
+    struct block_device *dev;
+    volatile int result;
+    volatile bool done;
+};
+
+static int flush_syncer_main(void *argument)
+{
+    struct flush_syncer *s = argument;
+    s->result = block_sync(s->dev);
+    __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static bool wait_done(volatile bool *flag, int ms)
+{
+    for (int i = 0; i < ms && !__atomic_load_n(flag, __ATOMIC_ACQUIRE); i++)
+        thread_sleep_ms(1);
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+KTEST(a_sync_waits_for_the_flush_another_sync_has_on_its_way)
+{
+    struct block_device *dev = ramdisk_create("ktflushgen", 64);
+    KCHECK(dev != NULL);
+    const struct block_ops *own = dev->ops;
+    held_flush_ops = *own;
+    held_flush_ops.flush = held_flush;
+    dev->ops = &held_flush_ops;
+    if (block_register(dev) < 0) {
+        dev->ops = own;
+        ramdisk_destroy(dev);
+        KCHECK(false);
+    }
+    uint8_t buffer[8 * SECTOR_SIZE];
+    fill(buffer, 8, 0x5C);
+    bool ok = block_write(dev, 0, 8, buffer) == 0;
+    __atomic_store_n(&flush_entered, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&flush_held, true, __ATOMIC_RELEASE);
+    static struct flush_syncer a, b;
+    a = (struct flush_syncer){ .dev = dev };
+    b = (struct flush_syncer){ .dev = dev };
+    struct thread *ta = ok ? thread_create("kt-flush-a", flush_syncer_main, &a) : NULL;
+    if (ta != NULL)
+        thread_detach(ta);
+    bool entered = ta != NULL && wait_done(&flush_entered, 5000);
+    /* The first sync's flush is on its way: the second must wait for it. */
+    struct thread *tb = entered ? thread_create("kt-flush-b", flush_syncer_main, &b) : NULL;
+    if (tb != NULL)
+        thread_detach(tb);
+    bool b_early = tb != NULL && wait_done(&b.done, 300);
+    __atomic_store_n(&flush_held, false, __ATOMIC_RELEASE);
+    bool a_done = ta == NULL || wait_done(&a.done, 30000);
+    bool b_done = tb == NULL || wait_done(&b.done, 30000);
+    if (a_done && b_done) {
+        block_unregister(dev);
+        dev->ops = own;
+        ramdisk_destroy(dev);
+    }
+    KCHECK(ok && entered && tb != NULL);
+    KCHECK(!b_early);                   /* it did not say 0 at once */
+    KCHECK(a_done && b_done);
+    KCHECK_EQ(a.result, -EIO);
+    KCHECK_EQ(b.result, -EIO);
+}

@@ -62,18 +62,22 @@
  *     flush may sit in its volatile cache; if it lost its power in the
  *     gap they are gone - and the cache would still hold them as
  *     written. So the driver keeps, for the last RECENT_WRITES write
- *     commands since the last flush, their first block's place and
- *     checksum (recent[]), and reads them back from the device before
- *     taking it: one not there refuses it (it lost writes). If more
- *     writes than that were made since the flush, the older ones can't
- *     be checked: the disk is taken back (the newest are there, so the
- *     drive kept its cache), but the first flush after says -EIO, once,
- *     so a save that waited is not told its data is safe (K711 holds the
- *     owner's choice of refusing such a disk instead).
- *   - Not back within REATTACH_MS: what happened before K710 - the disk
- *     is unplugged (its reads and writes fail, it is unmounted when its
- *     files are closed), with a line that says it was lost and what to
- *     do.
+ *     commands since the last flush, the place and checksum of their
+ *     first and last block (recent[]), and reads them back from the
+ *     device before taking it: one not there refuses it (it lost
+ *     writes). Writes that can no longer be checked (pushed out by newer
+ *     ones, partly overwritten, or met by a failed write) are counted;
+ *     if any are left when the disk is taken back, it gets a LASTING
+ *     error before any request goes on (block_mark_lost, as for data
+ *     lost after failed writes): readable, read-only, every sync of it
+ *     says -EIO until it is plugged in again. K711 holds the owner's
+ *     choice between that and refusing such a disk. A bridge without
+ *     SYNCHRONIZE CACHE treats each sync as its flush point.
+ *     The whole check (content and writes) ends after CHECK_MS: a slow
+ *     device is refused rather than hold msc_lock.
+ *     Inherent: a clone of the disk plugged in while it waits, with no
+ *     unflushed writes to tell them apart and the same sampled content,
+ *     is taken for it.
  * ORDER. Requests that waited through the gap are woken together and go
  * out in any order. That is safe because nothing sends two writes of the
  * same place without waiting for the first: the cache writes a block
@@ -151,6 +155,10 @@
 /* Write commands since the last flush whose first block is read back
  * before a disk is taken back (THE DRIVE'S OWN CACHE). */
 #define RECENT_WRITES           32
+/* The whole content check of a device that came back (same_content,
+ * writes_survived) ends by then: a slow or hostile device can't hold
+ * msc_lock - and every other USB disk's arrival - for longer. */
+#define CHECK_MS                10000
 /* Disks lost lately, kept to tell twins apart (TWINS). */
 #define GONE_KEPT               16
 
@@ -184,18 +192,21 @@ struct msc_disk {
     uint64_t ident_unsure;
     /* THE DRIVE'S OWN CACHE (ident_lock too): the last write commands
      * since the last flush (unordered), numbered from 1 (write_seq: the
-     * last number given). Writes numbered up to flushed_seq were
-     * flushed; unverified_seq is the newest one pushed out of recent[]
-     * by newer ones (0: none). flush_doubt (atomic): the next flush says
-     * -EIO, once - the disk came back with unchecked writes. */
+     * last number given), each with its first and last block as
+     * checkpoints (one block: one). Writes numbered up to flushed_seq
+     * were flushed. unverified_seq is the newest write that can no longer
+     * be checked (pushed out of recent[], partly overwritten, or met by a
+     * failed write), 0: none; unverified_count counts them since the
+     * last flush that covered them. */
     struct recent_write {
-        uint64_t block;                 /* its first block                 */
         uint64_t seq;
-        uint32_t crc;                   /* crc32 of that block's data      */
+        uint64_t first, last;           /* the command's blocks            */
+        uint64_t at[2];                 /* checkpoints: first, last block  */
+        uint32_t crc[2];                /* crc32 of each                   */
+        bool     has[2];                /* still checkable                 */
     } recent[RECENT_WRITES];
     uint32_t recent_count;
-    uint64_t write_seq, flushed_seq, unverified_seq;
-    bool     flush_doubt;
+    uint64_t write_seq, flushed_seq, unverified_seq, unverified_count;
     /* The transport and the state (state_lock, interrupts off; waiters on
      * state_wait). `t` is used only between transport_get and
      * transport_put (counted in `inflight`), so the thread that owns it
@@ -459,18 +470,45 @@ static uint64_t ident_mask(const struct msc_disk *d, uint64_t lba, uint64_t coun
     return mask;
 }
 
+/* Write `seq` can't be checked any more (ident_lock held). */
+static void unverified_locked(struct msc_disk *d, uint64_t seq)
+{
+    if (seq > d->unverified_seq)
+        d->unverified_seq = seq;
+    d->unverified_count++;
+}
+
 /* THE DRIVE'S OWN CACHE: a write of blocks [block, block + n) ended
- * (`err`); `data` holds them. Entries of those blocks go (a later write
- * replaced them, or one cut off left them unknown - the cache writes
- * that again); one that worked is added. ident_lock held. */
+ * (`err`); `data` holds them. Checkpoints of earlier entries inside it
+ * go: a later write that worked replaced them (an entry it covers whole
+ * is simply gone; one it covers in part with no checkpoint left can't be
+ * checked any more), one cut off by the loss is sent again by transfer
+ * (or the disk is lost), and one that failed otherwise left them unknown
+ * (its entries can't be checked any more). One that worked is added.
+ * ident_lock held. */
 static void recent_wrote_locked(struct msc_disk *d, uint64_t block, uint64_t n,
                                 const uint8_t *data, int err)
 {
+    uint64_t end = block + n;           /* (n <= 2^48: no overflow) */
     for (uint32_t i = 0; i < d->recent_count;) {
-        if (d->recent[i].block >= block && d->recent[i].block - block < n)
+        struct recent_write *r = &d->recent[i];
+        bool touched = false;
+        for (int k = 0; k < 2; k++)
+            if (r->has[k] && r->at[k] >= block && r->at[k] < end) {
+                r->has[k] = false;
+                touched = true;
+            }
+        bool whole = r->first >= block && r->last < end;
+        if (touched && err != 0 && err != -ENODEV) {
+            unverified_locked(d, r->seq);   /* its blocks now unknown */
             d->recent[i] = d->recent[--d->recent_count];
-        else
+        } else if (!r->has[0] && !r->has[1]) {
+            if (!whole && err == 0)
+                unverified_locked(d, r->seq);
+            d->recent[i] = d->recent[--d->recent_count];
+        } else {
             i++;
+        }
     }
     if (err != 0)
         return;
@@ -480,12 +518,16 @@ static void recent_wrote_locked(struct msc_disk *d, uint64_t block, uint64_t n,
         for (uint32_t i = 1; i < d->recent_count; i++)
             if (d->recent[i].seq < d->recent[oldest].seq)
                 oldest = i;
-        if (d->recent[oldest].seq > d->unverified_seq)
-            d->unverified_seq = d->recent[oldest].seq;
+        unverified_locked(d, d->recent[oldest].seq);
         d->recent[oldest] = d->recent[--d->recent_count];
     }
+    uint64_t last = end - 1;
     d->recent[d->recent_count++] = (struct recent_write){
-        .block = block, .seq = ++d->write_seq, .crc = crc32(0, data, d->block_size),
+        .seq = ++d->write_seq, .first = block, .last = last,
+        .at = { block, last },
+        .crc = { crc32(0, data, d->block_size),
+                 crc32(0, data + (last - block) * d->block_size, d->block_size) },
+        .has = { true, n > 1 },
     };
 }
 
@@ -510,6 +552,10 @@ static void recent_flushed(struct msc_disk *d, uint64_t upto)
     }
     if (upto > d->flushed_seq)
         d->flushed_seq = upto;
+    if (d->unverified_seq <= upto) {
+        d->unverified_seq = 0;
+        d->unverified_count = 0;
+    }
     mutex_unlock(&d->ident_lock);
 }
 
@@ -641,18 +687,21 @@ static int flush_on(struct msc_disk *d, const struct msc_transport *t)
 /* A flush that met the loss of the transport waits for the disk to come
  * back and is sent there (K710). Whether the drive still holds what it
  * took before the drop is not known from the flush: if it lost its power,
- * its cache is gone. reattach() checked the newest writes since the last
- * flush; if there were more than it could check, the first flush after
- * says -EIO (flush_doubt; THE DRIVE'S OWN CACHE). Lost: -EIO. */
+ * its cache is gone. reattach() checked what it could of the writes since
+ * the last flush, and marked the rest lost (THE DRIVE'S OWN CACHE).
+ * A bridge without the command (no_cache_sync) has nothing to flush: the
+ * sync is its flush point - what it took is as safe as it will get, and
+ * a sync of it says 0, as it did before K710. Lost: -EIO. */
 static int flush_disk(struct msc_disk *d)
 {
     int result = -EIO;
     for (int losses = 0; losses < TRANSPORT_LOSSES_MAX; losses++) {
+        uint64_t upto = recent_mark(d);
         if (d->no_cache_sync) {
+            recent_flushed(d, upto);
             result = 0;
             break;
         }
-        uint64_t upto = recent_mark(d);
         const struct msc_transport *t = transport_get(d, true);
         if (t == NULL)
             break;
@@ -665,14 +714,6 @@ static int flush_disk(struct msc_disk *d)
         result = -EIO;
         if (!wait_off(d, t))
             break;
-    }
-    /* Looked at only once the flush is done: one that waited through the
-     * drop (started before it) is the one that must hear it. */
-    if (result == 0 && __atomic_exchange_n(&d->flush_doubt, false, __ATOMIC_ACQ_REL)) {
-        klog_warn("%s: flushed - but it came back from a drop with writes from before it "
-                  "that could not all be checked; this sync says they may be lost",
-                  d->dev.name);
-        result = -EIO;
     }
     return result;
 }
@@ -967,11 +1008,12 @@ static bool same_identity(const struct msc_disk *c, const struct msc_disk *fresh
  * as c's driver last read or wrote them (no write of them cut off), and
  * every clean block c's cache holds (block_sample_clean) - read through
  * fresh's transport. Writes to c wait meanwhile (it has no transport), so
- * neither changes under the check. msc_lock held (c is not freed). On
+ * neither changes under the check, which ends at `deadline` (refused
+ * then). msc_lock held (c is not freed). On
  * false, `why` (size bytes) says why for the log.
  */
-static bool same_content(struct msc_disk *c, struct msc_disk *fresh, size_t *compared,
-                         char *why, size_t size)
+static bool same_content(struct msc_disk *c, struct msc_disk *fresh, uint64_t deadline,
+                         size_t *compared, char *why, size_t size)
 {
     *compared = 0;
     mutex_lock(&c->ident_lock);
@@ -1003,6 +1045,11 @@ static bool same_content(struct msc_disk *c, struct msc_disk *fresh, size_t *com
         /* Cache blocks are 8 sectors from a multiple of 8: whole disk
          * blocks for every block size here (512 to 4096). */
         KASSERT(samples[i].lba % per_block == 0 && samples[i].sectors % per_block == 0);
+        if (timer_ticks() >= deadline) {
+            strlcpy(why, "it was too slow to be checked", size);
+            ok = false;
+            break;
+        }
         int err = rw_blocks(fresh->t, c->block_size, samples[i].lba / per_block,
                             samples[i].sectors / per_block, buffer, false);
         if (err != 0) {
@@ -1020,9 +1067,12 @@ static bool same_content(struct msc_disk *c, struct msc_disk *fresh, size_t *com
 }
 
 /* THE DRIVE'S OWN CACHE: does `fresh` hold the newest writes made to
- * `c` since its last flush? Each one's first block is read back and its
- * checksum compared. msc_lock held; c has no transport (no writes). */
-static bool writes_survived(struct msc_disk *c, struct msc_disk *fresh, char *why, size_t size)
+ * `c` since its last flush? Each one's checkpoints (its first and last
+ * block) are read back and their checksums compared, until `deadline`
+ * (CHECK_MS for the whole check). msc_lock held; c has no transport (no
+ * writes). */
+static bool writes_survived(struct msc_disk *c, struct msc_disk *fresh, uint64_t deadline,
+                            char *why, size_t size)
 {
     struct recent_write *copy = kmalloc(sizeof c->recent);
     uint8_t *buffer = kmalloc(c->block_size);
@@ -1038,14 +1088,22 @@ static bool writes_survived(struct msc_disk *c, struct msc_disk *fresh, char *wh
     mutex_unlock(&c->ident_lock);
     bool ok = true;
     for (uint32_t i = 0; i < n && ok; i++) {
-        if (rw_blocks(fresh->t, c->block_size, copy[i].block, 1, buffer, false) != 0) {
-            ksnprintf(why, size, "block %lu could not be read back", copy[i].block);
-            ok = false;
-        } else if (crc32(0, buffer, c->block_size) != copy[i].crc) {
-            ksnprintf(why, size, "a write it took just before the drop (block %lu) is not on "
-                      "it - it lost its power, and the writes in its cache with it",
-                      copy[i].block);
-            ok = false;
+        for (int k = 0; k < 2 && ok; k++) {
+            if (!copy[i].has[k])
+                continue;
+            if (timer_ticks() >= deadline) {
+                strlcpy(why, "it was too slow to be checked", size);
+                ok = false;
+            } else if (rw_blocks(fresh->t, c->block_size, copy[i].at[k], 1, buffer,
+                                 false) != 0) {
+                ksnprintf(why, size, "block %lu could not be read back", copy[i].at[k]);
+                ok = false;
+            } else if (crc32(0, buffer, c->block_size) != copy[i].crc[k]) {
+                ksnprintf(why, size, "a write it took just before the drop (block %lu) is "
+                          "not on it - it lost its power, and the writes in its cache "
+                          "with it", copy[i].at[k]);
+                ok = false;
+            }
         }
     }
     kfree(copy);
@@ -1117,6 +1175,7 @@ static bool twin_dropped_locked(struct msc_disk *match, struct msc_disk *fresh)
 static struct msc_disk *reattach(struct msc_disk *fresh, const char *what)
 {
     uint64_t limit = timer_deadline_ms(CANDIDATE_WAIT_MS);
+    uint64_t deadline = 0;              /* the content check's (CHECK_MS) */
     struct msc_disk *match = NULL;
     size_t matches;
     bool pending;
@@ -1149,27 +1208,38 @@ static struct msc_disk *reattach(struct msc_disk *fresh, const char *what)
         mutex_unlock(&msc_lock);
         return NULL;
     }
-    char why[96];
+    char why[160];
     size_t compared = 0;
     bool same = false;
+    deadline = timer_deadline_ms(CHECK_MS);
     if (matches > 1 || pending)
         strlcpy(why, "more than one disk that went away looks the same", sizeof why);
     else if (twin_dropped_locked(match, fresh))
         strlcpy(why, "another disk that looks the same went away too, so which one is back "
                 "can't be told", sizeof why);
     else
-        same = same_content(match, fresh, &compared, why, sizeof why) &&
-               writes_survived(match, fresh, why, sizeof why);
+        same = same_content(match, fresh, deadline, &compared, why, sizeof why) &&
+               writes_survived(match, fresh, deadline, why, sizeof why);
     bool adopted = false;
     if (same) {
-        /* Writes since the last flush that recent[] no longer holds were
-         * not checked: the first flush after says so. */
+        /* Writes since the last flush that could not be checked: maybe
+         * lost, and nobody can say which - a lasting error on the disk
+         * (WHEN WRITES FAIL), raised before any request goes on, so no
+         * sync, not even one waiting through the drop, says 0 for them. */
         mutex_lock(&match->ident_lock);
-        bool doubt = match->unverified_seq > match->flushed_seq;
+        uint64_t unchecked = match->unverified_seq > match->flushed_seq
+                             ? match->unverified_count : 0;
         mutex_unlock(&match->ident_lock);
+        if (unchecked > 0) {
+            klog_fail("%s: back from a drop with %lu write(s) from before it that could not "
+                      "be checked - they may be lost. Its data stays readable, but it is "
+                      "read-only now and every save on it fails until it is plugged in "
+                      "again: copy what you need, then check it (fsck) on its next start",
+                      match->dev.name, unchecked);
+            block_mark_lost(&match->dev, unchecked);
+        }
         uint64_t flags = state_lock(match);
         if (match->state == MSC_WAITING) {
-            __atomic_store_n(&match->flush_doubt, doubt, __ATOMIC_RELEASE);
             match->t = fresh->t;
             match->state = MSC_ATTACHED;
             match->epoch++;

@@ -62,7 +62,15 @@ struct fake {
     volatile bool gone;                 /* ... and the device is forgotten */
     volatile bool done;                 /* msc_run returned               */
     uint64_t writes;                    /* WRITE commands that reached it */
+    bool no_sync;                       /* refuses SYNCHRONIZE CACHE      */
+    uint64_t slow_from;                 /* reads from this sector on ...  */
+    uint32_t slow_ms;                   /* ... take this long (0: none)   */
 };
+
+/* What the next fake_plug'd drive is like (before its thread starts). */
+static bool next_no_sync;
+static uint64_t next_slow_from;
+static uint32_t next_slow_ms;
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -93,10 +101,13 @@ static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, b
     switch (cdb[0]) {
     case 0x00:                          /* TEST UNIT READY */
     case 0x1B:                          /* START STOP UNIT */
-    case 0x35:                          /* SYNCHRONIZE CACHE */
         return 0;
-    case 0x03: {                        /* REQUEST SENSE: nothing to say */
+    case 0x35:                          /* SYNCHRONIZE CACHE */
+        return f->no_sync ? 1 : 0;
+    case 0x03: {                        /* REQUEST SENSE: nothing to say, */
         uint8_t sense[18] = { 0x70, 0, 0, 0, 0, 0, 0, 10 };
+        if (f->no_sync)                 /* or: no such command */
+            sense[2] = 0x5;
         *actual = reply(data, length, sense, sizeof sense);
         return 0;
     }
@@ -129,6 +140,8 @@ static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, b
         if (lba + n > b->sectors || (uint64_t)n * SECTOR_SIZE != length ||
             in != (cdb[0] == 0x28))
             return 1;
+        if (in && f->slow_ms != 0 && lba + n > f->slow_from)
+            thread_sleep_ms(f->slow_ms);
         int err = in ? b->ops->read(b, lba, n, data) : b->ops->write(b, lba, n, data);
         if (err != 0)
             return -EIO;
@@ -182,6 +195,9 @@ static struct fake *fake_plug(struct block_device *backing, const char *serial)
     f->t.vendor = 0x1234;
     f->t.product = 0x5678;
     f->t.no_automount = true;
+    f->no_sync = next_no_sync;
+    f->slow_from = next_slow_from;
+    f->slow_ms = next_slow_ms;
     set_serial(&f->t.serial, serial);
     struct thread *t = thread_create("kt-usb-disk", fake_thread, f);
     if (t == NULL) {
@@ -799,6 +815,7 @@ struct scene5 {
     struct other twin;                  /* B: a copy of A's disk           */
     struct fake *b_back, *a_back;
     struct block_device *b_dev, *a_dev;
+    bool a_used;
 };
 
 static int twins_are_refused(struct scene5 *s)
@@ -808,6 +825,10 @@ static int twins_are_refused(struct scene5 *s)
     CHECK(s->twin.dev != s->a.dev);     /* nothing waited: a new disk */
     block_put(s->twin.dev);
     s->twin.dev = NULL;
+    /* A in use (as mounted): worth waiting for whatever the flusher has
+     * written of it meanwhile. */
+    block_get_user(s->a.dev);
+    s->a_used = true;
     uint64_t refusals = msc_test_refusals();
 
     s->a.f->dead = s->twin.f->dead = true;
@@ -833,9 +854,6 @@ static int twins_are_refused(struct scene5 *s)
     CHECK(__atomic_load_n(&s->a_back->writes, __ATOMIC_RELAXED) == 0);
     /* A's kept write went nowhere; it is lost when its time is up. */
     CHECK(wait_state(s->a.dev, MSC_TEST_LOST, WAIT_MS));
-    uint8_t block[4096];
-    CHECK(s->twin.backing->ops->read(s->twin.backing, 8192, 8, block) == 0);
-    CHECK(memcmp(block, s->a.dirty, sizeof block) != 0);
     return 0;
 }
 
@@ -845,6 +863,8 @@ KTEST(a_twin_usb_stick_that_dropped_too_is_never_taken_for_the_other)
     struct scene5 *s = kzalloc(sizeof *s);
     KCHECK(s != NULL);
     int line = twins_are_refused(s);
+    if (s->a_used)
+        block_put_user(s->a.dev);
     block_put(s->b_dev);
     block_put(s->a_dev);
     other_free(&s->twin);
@@ -918,20 +938,45 @@ KTEST(a_usb_disk_that_lost_writes_in_the_drop_is_not_taken_back)
 }
 
 /* More writes since the last flush than the driver can check: the disk is
- * taken back (the newest are there), but the first flush after says
- * -EIO, once - a save that waited must not hear "safe". */
+ * taken back (the newest are there), but with a LASTING error, as for
+ * any lost write: a sync that waited through the drop, the background
+ * flusher's sync, and every sync and fsync after them say -EIO; the disk
+ * stays readable (read-only). */
+#define UNCHECKED_AT    (44 * MIB_SECTORS)
+#define UNCHECKED_DIR   "/tmp/ktreat_unchk"
+
 struct scene7 {
     struct raw r;
+    struct block_device *p1;
+    struct vfs_file *file;
     struct fake *back;
     struct syncer sync;
+    bool mounted;
 };
 
-static int unchecked_writes_fail_one_flush(struct scene7 *s)
+static int unchecked_writes_are_a_lasting_error(struct scene7 *s)
 {
-    CHECK(raw_disk(&s->r, "ktreatd", "KT-0007") == 0);
+    s->r.backing = ramdisk_create("ktreatd", 48 * MIB_SECTORS);
+    CHECK(s->r.backing != NULL);
+    s->r.f = fake_plug(s->r.backing, "KT-0007");
+    CHECK(s->r.f != NULL);
+    s->r.dev = wait_device(s->r.f, WAIT_MS);
+    CHECK(s->r.dev != NULL);
+    make_writable(s->r.dev);
+    uint64_t start = MIB_SECTORS, size = 40 * MIB_SECTORS;
+    CHECK(make_table(s->r.dev, &start, &size, 1) == 0);
+    char name[BLOCK_NAME_MAX + 4];
+    ksnprintf(name, sizeof name, "%sp1", s->r.dev->name);
+    s->p1 = block_get(name);
+    CHECK(s->p1 != NULL);
+    CHECK(fat_format(s->p1, "KTUNCHK") == 0);
+    CHECK(storage_mount(s->p1, UNCHECKED_DIR, NULL) == 0);
+    s->mounted = true;
+    CHECK(write_file(UNCHECKED_DIR "/u.bin", 'u', 4096) == 0);
+    CHECK(vfs_open(UNCHECKED_DIR "/u.bin", FILE_READ, &s->file) == 0);
     CHECK(block_sync(s->r.dev) == 0);   /* nothing cached left to write: */
     for (uint64_t i = 0; i < 40; i++)   /* the sync below only flushes  */
-        CHECK(write_past_cache(s->r.dev, 12288 + i * 8, 'W') == 0);
+        CHECK(write_past_cache(s->r.dev, UNCHECKED_AT + i * 8, 'W') == 0);
     uint64_t refusals = msc_test_refusals();
     /* A sync on its way when the controller dies: it waits through the
      * drop, and its flush goes to the disk that came back. */
@@ -949,22 +994,230 @@ static int unchecked_writes_fail_one_flush(struct scene7 *s)
     CHECK(msc_test_refusals() == refusals);
     CHECK(wait_flag(&s->sync.done, WAIT_MS));
     CHECK(s->sync.result == -EIO);      /* not told "safe" */
-    CHECK(block_sync(s->r.dev) == 0);   /* once */
-    /* Its writes are all there. */
+    /* The background flusher's sync goes first (its result is not seen
+     * by anyone): every later one still hears it. */
+    block_sync_background();
+    CHECK(block_sync(s->r.dev) == -EIO);
+    CHECK(vfs_file_sync(s->file) == -EIO);
+    CHECK(block_sync(s->r.dev) == -EIO);
+    CHECK(s->r.dev->read_only);
+    /* Still readable: its writes are all there. */
     uint8_t block[4096];
-    CHECK(s->r.backing->ops->read(s->r.backing, 12288 + 39 * 8, 8, block) == 0);
-    CHECK(block[0] == pattern('W', 12288 + 39 * 8));
+    CHECK(block_read(s->r.dev, UNCHECKED_AT + 39 * 8, 8, block) == 0);
+    CHECK(block[0] == pattern('W', UNCHECKED_AT + 39 * 8));
+    CHECK(vfs_pread(s->file, 0, block, 16) == 16 && block[0] == pattern('u', 0));
     return 0;
 }
 
-KTEST(a_usb_disk_back_with_unchecked_writes_fails_one_flush)
+KTEST(a_usb_disk_back_with_unchecked_writes_keeps_a_lasting_error)
 {
     uint32_t old_ms = msc_test_set_reattach_ms(10000);
     struct scene7 *s = kzalloc(sizeof *s);
     KCHECK(s != NULL);
-    int line = unchecked_writes_fail_one_flush(s);
+    int line = unchecked_writes_are_a_lasting_error(s);
     bool done = s->sync.dev == NULL || wait_flag(&s->sync.done, 30000);
+    if (s->file != NULL)
+        vfs_close(s->file);
+    if (s->mounted)
+        storage_unmount(UNCHECKED_DIR);
+    vfs_rmdir(UNCHECKED_DIR);
+    block_put(s->p1);
     done = raw_free(&s->r, s->back) && done;
+    if (done)
+        kfree(s);
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* F4: a write that covers part of an earlier one (its first block, not
+ * its last) leaves the last block to check: lost in the drop, refused. */
+struct scene10 {
+    struct raw r;
+    struct other back;
+};
+
+static int last_block_is_checked(struct scene10 *s)
+{
+    CHECK(raw_disk(&s->r, "ktreatl", "KT-0010") == 0);
+    CHECK(block_sync(s->r.dev) == 0);
+    /* Two blocks in one command, then its first block again. */
+    uint8_t two[8192];
+    for (size_t i = 0; i < sizeof two; i++)
+        two[i] = pattern('T', i);
+    CHECK(block_write_direct(s->r.dev, 12288, 16, two) == 0);
+    CHECK(write_past_cache(s->r.dev, 12288, 'F') == 0);
+    uint64_t refusals = msc_test_refusals();
+    fake_reset(s->r.f, 50);
+    CHECK(wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS));
+    /* The drive lost the second block of the first write only. */
+    uint8_t old[4096];
+    memset(old, 0, sizeof old);
+    CHECK(s->r.backing->ops->write(s->r.backing, 12296, 8, old) == 0);
+    CHECK(plug_copy(&s->back, s->r.backing, "ktreatl2", UINT64_MAX, "KT-0010") == 0);
+    CHECK(s->back.dev != s->r.dev);
+    CHECK(msc_test_refusals() == refusals + 1);
+    CHECK(__atomic_load_n(&s->back.f->writes, __ATOMIC_RELAXED) == 0);
+    CHECK(wait_state(s->r.dev, MSC_TEST_LOST, WAIT_MS));
+    return 0;
+}
+
+KTEST(a_usb_disk_that_lost_the_last_block_of_a_write_is_not_taken_back)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(4000);
+    struct scene10 *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    int line = last_block_is_checked(s);
+    other_free(&s->back);
+    bool done = raw_free(&s->r, NULL);
+    if (done)
+        kfree(s);
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* F4: a write whose first and last block were both written again since,
+ * but not its middle, can't be checked any more: taken back with the
+ * lasting error. */
+struct scene11 {
+    struct raw r;
+    struct fake *back;
+};
+
+static int overwritten_ends_are_unchecked(struct scene11 *s)
+{
+    CHECK(raw_disk(&s->r, "ktreatm", "KT-0011") == 0);
+    CHECK(block_sync(s->r.dev) == 0);
+    uint8_t three[3 * 4096];
+    for (size_t i = 0; i < sizeof three; i++)
+        three[i] = pattern('3', i);
+    CHECK(block_write_direct(s->r.dev, 12288, 24, three) == 0);
+    CHECK(write_past_cache(s->r.dev, 12288, 'a') == 0);         /* its first */
+    CHECK(write_past_cache(s->r.dev, 12288 + 16, 'z') == 0);    /* its last  */
+    fake_reset(s->r.f, 50);
+    CHECK(wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS));
+    s->back = fake_plug(s->r.backing, "KT-0011");
+    CHECK(s->back != NULL);
+    struct block_device *again = wait_device(s->back, WAIT_MS);
+    CHECK(again == s->r.dev);
+    block_put(again);
+    CHECK(block_sync(s->r.dev) == -EIO);
+    return 0;
+}
+
+KTEST(a_usb_disk_back_with_a_write_it_cannot_check_keeps_a_lasting_error)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(10000);
+    struct scene11 *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    int line = overwritten_ends_are_unchecked(s);
+    bool done = raw_free(&s->r, s->back);
+    if (done)
+        kfree(s);
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* F3: a bridge without SYNCHRONIZE CACHE: each sync is its flush point.
+ * Many writes, a sync, a drop: taken back with no error (before, the
+ * writes counted as never flushed, and the disk came back with the
+ * lasting error every time). */
+struct scene12 {
+    struct raw r;
+    struct fake *back;
+};
+
+static int no_cache_sync_bridge_flushes_at_sync(struct scene12 *s)
+{
+    next_no_sync = true;
+    int made = raw_disk(&s->r, "ktreatn", "KT-0012");
+    next_no_sync = false;
+    CHECK(made == 0);
+    CHECK(block_sync(s->r.dev) == 0);
+    for (uint64_t i = 0; i < 40; i++)
+        CHECK(write_past_cache(s->r.dev, 12288 + i * 8, 'N') == 0);
+    CHECK(block_sync(s->r.dev) == 0);
+    block_get_user(s->r.dev);           /* in use: worth waiting for */
+    fake_reset(s->r.f, 50);
+    bool waited = wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS);
+    if (waited) {
+        next_no_sync = true;
+        s->back = fake_plug(s->r.backing, "KT-0012");
+        next_no_sync = false;
+    }
+    struct block_device *again = s->back != NULL ? wait_device(s->back, WAIT_MS) : NULL;
+    block_put_user(s->r.dev);
+    CHECK(waited && again == s->r.dev);
+    block_put(again);
+    CHECK(block_sync(s->r.dev) == 0);
+    CHECK(!s->r.dev->read_only);
+    return 0;
+}
+
+KTEST(a_usb_disk_without_cache_flush_is_flushed_by_each_sync)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(10000);
+    struct scene12 *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    int line = no_cache_sync_bridge_flushes_at_sync(s);
+    bool done = raw_free(&s->r, s->back);
+    if (done)
+        kfree(s);
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* F5: the content check of a device that came back has one deadline
+ * (CHECK_MS, 10 s) for all its reads: a device whose every read of the
+ * written area takes 700 ms (32 checkpoints: over 22 s) is refused
+ * after about 10 s - msc_lock is not held for longer. */
+struct scene13 {
+    struct raw r;
+    struct other back;
+};
+
+static int slow_device_check_ends(struct scene13 *s)
+{
+    CHECK(raw_disk(&s->r, "ktreats", "KT-0013") == 0);
+    CHECK(block_sync(s->r.dev) == 0);
+    for (uint64_t i = 0; i < 40; i++)
+        CHECK(write_past_cache(s->r.dev, 12288 + i * 8, 'S') == 0);
+    uint64_t refusals = msc_test_refusals();
+    fake_reset(s->r.f, 50);
+    CHECK(wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS));
+    s->back.backing = ramdisk_create("ktreats2", s->r.backing->sectors);
+    CHECK(s->back.backing != NULL);
+    CHECK(copy_disk(s->r.backing, s->back.backing) == 0);
+    next_slow_from = 12288;
+    next_slow_ms = 700;
+    s->back.f = fake_plug(s->back.backing, "KT-0013");
+    next_slow_ms = 0;
+    CHECK(s->back.f != NULL);
+    uint64_t start = timer_ticks();
+    for (int i = 0; i < 16000 && msc_test_refusals() == refusals; i++)
+        thread_sleep_ms(1);
+    uint64_t took = timer_ticks_to_ms(timer_ticks() - start);
+    CHECK(msc_test_refusals() == refusals + 1);
+    CHECK(took < 14000);
+    s->back.dev = wait_device(s->back.f, 30000);
+    CHECK(s->back.dev != NULL && s->back.dev != s->r.dev);
+    return 0;
+}
+
+KTEST(a_usb_disk_too_slow_to_check_is_refused_in_time)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(4000);
+    struct scene13 *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    int line = slow_device_check_ends(s);
+    next_slow_ms = 0;
+    if (s->back.f != NULL && s->back.dev == NULL)
+        s->back.dev = wait_device(s->back.f, 60000);
+    other_free(&s->back);
+    bool done = raw_free(&s->r, NULL);
     if (done)
         kfree(s);
     msc_test_set_reattach_ms(old_ms);
