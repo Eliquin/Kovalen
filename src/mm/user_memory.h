@@ -12,7 +12,10 @@
  * COMMITTING
  * So memory that may need RAM later is counted when it is MAPPED: private
  * anonymous memory, the stack, the program image and private writable
- * file mappings. A mapping is refused (-ENOMEM) if
+ * file mappings - or, for one that can't need RAM yet, when it can: a
+ * private file mapping when it is made writable, a private anonymous one
+ * made with no access when it is made usable (K640: a GC's reserved heap
+ * range). A mapping (or that protection change) is refused (-ENOMEM) if
  *
  *     promised but not yet given  +  the new pages
  *         >  free pages  +  clean page-cache pages  -  the kernel's reserve

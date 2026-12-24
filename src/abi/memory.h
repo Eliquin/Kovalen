@@ -79,7 +79,12 @@
  *       (docs/MUSL.md); a program wanting the classic promise leaves it
  *       out.
  *   prot: MEMORY_READ, MEMORY_WRITE (implies read on x86), or
- *       MEMORY_NONE (reserved, any access ends the program).
+ *       MEMORY_NONE (reserved, any access ends the program). A private
+ *       anonymous mapping made MEMORY_NONE is not committed (changed
+ *       December 2026, K640): it can't be touched, so only its address
+ *       space is set aside; MEMORY_PROTECT commits its pages when it
+ *       makes them readable or writable (a runtime reserving its heap's
+ *       range, then committing it in pieces, as .NET's GC does).
  *       MEMORY_EXEC is refused (-EPERM): code may only come from program
  *       files that execution control allowed (debt K92).
  *   Errors: -EINVAL (bad flags, alignment, zero or huge length, not a
@@ -113,7 +118,10 @@
  *   without MEMORY_WRITE ends the program. -EACCES: write asked for a
  *   shared mapping of a file not open for writing, or of shared memory
  *   mapped read-only. -ENOMEM also if making a private file mapping
- *   writable cannot be committed.
+ *   writable, or an uncommitted MEMORY_NONE anonymous mapping (K640)
+ *   readable or writable, cannot be committed: then nothing changes.
+ *   Pages made MEMORY_NONE again stay committed (and keep their
+ *   contents) until unmapped or mapped over.
  *
  * MEMORY_SYNC - write the shared file pages of [address, address + length)
  *   that the program changed to their files, before returning (the range

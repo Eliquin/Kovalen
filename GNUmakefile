@@ -185,6 +185,11 @@ MUSL_SHIPPED  := lua muslbench minigzip sqlite3 muslwindow muslframes fetch kui-
 # installed. The test image needs it (rustup, and `rustup target add
 # x86_64-unknown-linux-musl`); tools/kovalen-rust-env.sh says so if not.
 RUST_PROGRAMS := glowmoth rusthello rusttests
+# C# programs (docs/CSHARP.md, TK10; user/csharp/csharp.mk): compiled ahead
+# of time by .NET NativeAOT on the PC (the pinned SDK, tools/fetch_dotnet.sh)
+# and linked against Kovalen's musl. Test programs, like the Rust ones: on
+# the test images only, so kovalen.iso and the release never need the SDK.
+CSHARP_PROGRAMS := cshello cstests cscounter
 # WordCraft's command line (Rust step 3, user/rust/wordcraft.mk; docs/
 # RUST.md section 9), built from its fetched sources (the first build
 # fetches its crates and takes about 17 minutes). 74 MB as shipped: boot
@@ -249,7 +254,7 @@ LICENSE_NAMES := INDEX acpica font8x8 inter jetbrains-mono limine lua miniz musl
                  $(if $(FIRMWARE),iwlwifi-firmware)
 LICENSES     := $(addprefix build/licenses/,$(addsuffix .txt,$(sort $(LICENSE_NAMES))))
 PROGRAM_ELFS := $(addprefix build/user/bin/,$(PROGRAMS))
-TEST_IMAGE_PROGRAMS := $(PROGRAMS) $(RUST_PROGRAMS)
+TEST_IMAGE_PROGRAMS := $(PROGRAMS) $(RUST_PROGRAMS) $(CSHARP_PROGRAMS)
 # Programs that only the kernel's tests run: they go on the test ISO and
 # stay off kovalen.iso, so the user's stick carries only real programs
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
@@ -549,6 +554,9 @@ endef
 SHIP_KERNEL   := build/ship/kernel.elf
 SHIP_PROGRAMS := $(addprefix build/ship/bin/,$(PROGRAMS))
 SHIP_RUST_PROGRAMS := $(addprefix build/ship/bin/,$(RUST_PROGRAMS))
+SHIP_CSHARP_PROGRAMS := $(addprefix build/ship/bin/,$(CSHARP_PROGRAMS))
+# The programs in other languages that only the test images carry.
+SHIP_LANG_PROGRAMS := $(SHIP_RUST_PROGRAMS) $(SHIP_CSHARP_PROGRAMS)
 SHIP_WORDCRAFT_PROGRAMS := $(addprefix build/ship/bin/,$(WORDCRAFT_PROGRAMS))
 
 $(SHIP_KERNEL): build/kernel.elf
@@ -608,16 +616,16 @@ build/hashes.b2: $(SHIP_KERNEL) build/files.b2
 
 # The test images' list (build/limine-test.conf and the images made from
 # it): every program and the Rust test programs, which only they carry.
-build/test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS)
-	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS))
+build/test/files.b2: $(HASHED_FILES) $(SHIP_LANG_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_LANG_PROGRAMS))
 
 build/test/hashes.b2: $(SHIP_KERNEL) build/test/files.b2
 	$(call make_hashes,$(SHIP_KERNEL),build/test/files.b2)
 
 # WordCraft's image (test-wordcraft): the test image's files and
 # wordcraft-cli.
-build/wordcraft-test/files.b2: $(HASHED_FILES) $(SHIP_RUST_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS)
-	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_RUST_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS))
+build/wordcraft-test/files.b2: $(HASHED_FILES) $(SHIP_LANG_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS)
+	$(call make_files_list,$(SHIP_PROGRAMS) $(SHIP_LANG_PROGRAMS) $(SHIP_WORDCRAFT_PROGRAMS))
 
 build/wordcraft-test/hashes.b2: $(SHIP_KERNEL) build/wordcraft-test/files.b2
 	$(call make_hashes,$(SHIP_KERNEL),build/wordcraft-test/files.b2)
@@ -698,7 +706,7 @@ build/signing.list: FORCE
 # when given, marks a test image: no note about signing. Its fourth and
 # fifth give the release kernel and hash list; only that release stick is
 # signed (signs_iso), unless SIGN_DEVELOPMENT=1. Its sixth, when given,
-# marks an image made from build/limine-test.conf: the Rust test programs
+# marks an image made from build/limine-test.conf: the Rust and C# test programs
 # go on it too, with build/test/hashes.b2 (TEST_ISO_INPUTS); "wordcraft"
 # there adds wordcraft-cli (its list of hashes is the fifth argument).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
@@ -710,7 +718,7 @@ define make_iso
 	@mkdir -p $(call iso_root_of,$(2))/boot/limine $(call iso_root_of,$(2))/boot/bin $(call iso_root_of,$(2))/boot/res
 	@cp $(if $(4),$(4),$(SHIP_KERNEL)) $(call iso_root_of,$(2))/boot/kernel.elf
 	@cp $(if $(3),$(SHIP_PROGRAMS),$(addprefix build/ship/bin/,$(USER_PROGRAMS))) \
-	    $(if $(6),$(SHIP_RUST_PROGRAMS)) $(if $(filter wordcraft,$(6)),$(SHIP_WORDCRAFT_PROGRAMS)) \
+	    $(if $(6),$(SHIP_LANG_PROGRAMS)) $(if $(filter wordcraft,$(6)),$(SHIP_WORDCRAFT_PROGRAMS)) \
 	    $(call iso_root_of,$(2))/boot/bin/
 	$(if $(RESOURCES),@cp $(RESOURCES) $(call iso_root_of,$(2))/boot/res/)
 	$(if $(DEFAULTS),@mkdir -p $(call iso_root_of,$(2))/boot/res/defaults && \
@@ -747,7 +755,7 @@ ISO_INPUTS := $(SHIP_KERNEL) build/hashes.b2 $(SHIP_PROGRAMS) $(RESOURCES) $(DEF
               tools/secureboot/check_required.sh src/boot/boot_policy.c \
               $(KOVALEN_SIGNING_KEY) $(KOVALEN_SIGNING_CERT)
 # The images made from build/limine-test.conf (make_iso's sixth argument).
-TEST_ISO_INPUTS := $(ISO_INPUTS) build/test/hashes.b2 $(SHIP_RUST_PROGRAMS)
+TEST_ISO_INPUTS := $(ISO_INPUTS) build/test/hashes.b2 $(SHIP_LANG_PROGRAMS)
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
@@ -1318,6 +1326,9 @@ include user/musl/musl.mk
 # --- Rust programs on Kovalen's musl (docs/RUST.md) -------------------------
 include user/rust/rust.mk
 test: rust-check-test
+# --- C# programs on Kovalen's musl (docs/CSHARP.md) -------------------------
+include user/csharp/csharp.mk
+test: csharp-check-test
 
 # Kovalen UI's Lua binding (tests/host/kuilua_test.c; TK6): Lua 5.4.7 from
 # the same SHA-256-checked tarball the musl build uses, compiled here for

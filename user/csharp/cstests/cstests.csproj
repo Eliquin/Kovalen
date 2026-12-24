@@ -1,0 +1,18 @@
+<!--
+  cstests.csproj - what of .NET's base library works on Kovalen (TK10 stage 1;
+  docs/CSHARP.md section 5): `cstests PART` for threads, sync, time, random,
+  files, console, exceptions, gc, env and hostile input, and the crash
+  cases; src/proc/csharp_test.c runs each part as a kernel test.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>cstests</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- getrandom straight from Kovalen's musl (TimeRandom.cs, SystemRandom):
+         a direct call, linked statically, no library loaded at run time. -->
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+</Project>

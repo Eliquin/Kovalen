@@ -1,0 +1,67 @@
+#!/bin/sh
+# =============================================================================
+# kovalen-dotnet - the .NET SDK for Kovalen programs (docs/CSHARP.md). Use
+# it like `dotnet`, usually to publish a project:
+#
+#   tools/kovalen-dotnet publish path/to/App.csproj -o OUT
+#   -> OUT/App, one static Kovalen program (NativeAOT, Kovalen's musl)
+#
+# It runs the pinned SDK (tools/fetch_dotnet.sh --unpack; KOVALEN_DOTNET_DIR,
+# default build/csharp/sdk) with:
+#
+#   CustomBeforeDirectoryBuildProps   user/csharp/Kovalen.props: NativeAOT
+#                                      for linux-musl-x64, static, no PIE,
+#                                      linked by tools/kovalen-dotnet-link
+#                                      against KOVALEN's musl, the garbage
+#                                      collector's settings for Kovalen
+#                                      (section 4 of docs/CSHARP.md), and
+#                                      warnings as errors. Given on the
+#                                      command line, so any project, in this
+#                                      repository or not, builds the same.
+#   RestoreSources                     the pinned packages alone (the SDK's
+#                                      feed/ folder), restored OFFLINE: no
+#                                      other source is asked, so only bytes
+#                                      checked by fetch_dotnet.sh are used.
+#   NUGET_PACKAGES, NUGET_HTTP_CACHE_PATH, DOTNET_CLI_HOME
+#                                      inside build/csharp/, never in ~.
+#   no telemetry, no first-run work, no build servers left running.
+#
+# Nothing of the SDK ships: only the program NativeAOT links.
+# =============================================================================
+here=$(cd "$(dirname "$0")/.." && pwd)
+sdk=${KOVALEN_DOTNET_DIR:-$here/build/csharp/sdk}
+state=${KOVALEN_DOTNET_STATE:-$here/build/csharp}
+fail() {
+    echo "kovalen-dotnet: $*" >&2
+    exit 1
+}
+[ -x "$sdk/dotnet" ] && [ -f "$sdk/kovalen-pinned.txt" ] ||
+    fail "no pinned .NET SDK in $sdk - run 'tools/fetch_dotnet.sh --unpack $sdk' (or 'make csharp')"
+[ -d "$sdk/feed" ] || fail "no package feed in $sdk/feed - run tools/fetch_dotnet.sh --unpack again"
+[ -f "$here/build/musl/sysroot/lib/kovalen-musl-gcc.specs" ] ||
+    fail "Kovalen's musl is not built - run 'make musl' first"
+
+export DOTNET_ROOT="$sdk"
+export DOTNET_CLI_HOME="$state/home"
+export NUGET_PACKAGES="$state/packages"
+export NUGET_HTTP_CACHE_PATH="$state/http-cache"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+export DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false
+export DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0
+export MSBUILDDISABLENODEREUSE=1 DOTNET_MULTILEVEL_LOOKUP=0
+# The PC's own .NET settings must not leak in (another SDK, a roll-forward).
+unset DOTNET_HOST_PATH MSBuildSDKsPath MSBuildExtensionsPath DOTNET_ROLL_FORWARD
+mkdir -p "$DOTNET_CLI_HOME" "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH"
+
+case "${1:-}" in
+build | publish | restore | test | pack | msbuild | clean)
+    verb=$1
+    shift
+    exec "$sdk/dotnet" "$verb" \
+        "-p:CustomBeforeDirectoryBuildProps=$here/user/csharp/Kovalen.props" \
+        "-p:KovalenRoot=$here/" \
+        "-p:RestoreSources=$sdk/feed" \
+        --disable-build-servers "$@" ;;
+*)
+    exec "$sdk/dotnet" "$@" ;;
+esac

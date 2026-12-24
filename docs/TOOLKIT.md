@@ -333,18 +333,24 @@ end
 return app
 ```
 
-And, much later, in C#:
+And in C# (TK10; user/csharp/cscounter, docs/CSHARP.md section 7):
 
 ```csharp
-var count = 0;
-Kui.Run("Counter", ui =>
-    ui.Column(pad: 16, gap: 8, () => {
-        ui.Text($"Clicks: {count}");
-        ui.Row(gap: 8, () => {
-            ui.Button("Add one", () => count++);
-            ui.Button("Reset", () => count = 0, disabled: count == 0);
+sealed class Counter : App<CounterState> {
+    protected override CounterState Init() => new();
+    protected override void View(Ui ui, CounterState s) =>
+        ui.Column(new ColumnProps { Key = "counter", Pad = 16, Gap = 8 }, () => {
+            ui.Text(s.Count.ToString(), new TextProps { Key = "count" });
+            ui.Row(new RowProps { Key = "buttons", Gap = 8 }, () => {
+                ui.Button("Add one", new ButtonProps { Key = "add", Msg = "add" });
+                ui.Button("Reset", new ButtonProps { Key = "reset", Msg = "reset", Disabled = s.Count == 0 });
+            });
         });
-    }));
+    protected override void Update(CounterState s, Message m, Control ctl) {
+        if (m.Name == "add") s.Count++;
+        else if (m.Name == "reset") s.Count = 0;
+    }
+}
 ```
 
 Big apps (Files, Notepad, Paint) need controls with their own drawing
@@ -1277,17 +1283,24 @@ shows one file in several previews needs it in any number (K528).
     reason.
 - **Rust** - when the Rust step of the platform lands (ROADMAP "Next:
   the platform", step 3): a thin safe wrapper over the C interface.
-- **C#** - the owner's goal, at a later stage. The way that fits
-  Kovalen is **.NET NativeAOT**: C# compiled ahead of time on a PC into
-  one ordinary program, for `linux-musl-x64`, then linked against
-  Kovalen's musl like any other port, and calling `kui` through
-  `[LibraryImport]`. The usual .NET runtime compiles code while it runs
-  (a JIT), which needs memory that is writable and executable: Kovalen
-  refuses that on purpose (W^X, debt K92). NativeAOT needs no JIT, so
-  it fits the security model unchanged. What it needs from Kovalen -
-  threads, signals for the garbage collector, `mmap`, clocks - musl
-  already provides; TK10 checks it with a real program before anything
-  is promised.
+- **C#** (TK10, docs/CSHARP.md) - **.NET NativeAOT**: C# compiled ahead
+  of time on a PC into one ordinary program, for `linux-musl-x64`, linked
+  against Kovalen's musl like any other port. The usual .NET runtime
+  compiles code while it runs (a JIT), which needs memory that is
+  writable and executable: Kovalen refuses that on purpose (W^X, debt
+  K92). NativeAOT needs no JIT, so it fits the security model unchanged.
+  `Kovalen.Kui` is generated from the catalogue
+  (`tools/kui_cs_binding.c` -> `user/csharp/Kovalen.Kui/Kui.g.cs`, held
+  to it by `make kui-cs-binding-test`): a method and a props struct per
+  element, typed by the catalogue, each calling `kui_element` as the Lua
+  binding does, with kui linked statically and called through
+  DirectPInvoke. Undo, messages by name, the failure page and the
+  self-test follow the Lua binding. The elements a binding can't describe
+  yet (custom, image, editor, calendar, day: K489) are left out, as in
+  Lua. The counter in C# draws exactly the C counter's pixels with the
+  same meaning tree, checked on Kovalen. One kernel change came with it:
+  memory reserved with no access is promised only when made usable
+  (K640), for the GC's address range.
 
 ## 9. Security in the toolkit
 

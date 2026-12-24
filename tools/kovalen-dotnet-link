@@ -1,0 +1,145 @@
+#!/bin/sh
+# =============================================================================
+# kovalen-dotnet-link - the linker NativeAOT is given for a C# program built
+# for Kovalen (docs/CSHARP.md section 3). It is tools/kovalen-musl-gcc
+# (Kovalen's musl: its crt1.o with the Kovalen mark, libc.a with the
+# translation layer, static, -no-pie, 4 KiB pages, W^X, no executable stack)
+# with NativeAOT's command line made to fit it:
+#
+#   --target=x86_64-linux-musl   dropped: NativeAOT adds it because the PC
+#                                (glibc) is not the target (musl), meaning
+#                                "a clang cross linker"; gcc doesn't know
+#                                it. Any other --target is refused: this
+#                                wrapper only links x86-64 musl programs.
+#   -Wl,--discard-all            dropped: it would throw away the local
+#                                symbols, which tools/csharp_check_program.sh
+#                                needs (a system call instruction is
+#                                attributed to the function it lies in) and
+#                                crash reports use to name functions. The
+#                                shipped program is stripped of its debug
+#                                information only, like every program.
+#   -static-pie, -pie, -shared   refused: Kovalen's loader runs fixed-address
+#                                static programs only (Kovalen.props sets
+#                                StaticExecutable and turns PIE off, so
+#                                NativeAOT passes -static).
+#   -fuse-ld=*                   only bfd (GNU ld) is accepted, which the
+#                                musl specs file expects.
+#   libRuntime.*GC.a             the runtime's startup.cpp.o goes in first,
+#                                changed: its stack-guard cookie moved from
+#                                read-only to writable data, and its
+#                                PalVirtualProtect calls sent to
+#                                tools/kovalen_dotnet_cookie.c, because
+#                                Kovalen does not let a program change its
+#                                own image's protection (that file says
+#                                why; docs/CSHARP.md section 3; K648). The
+#                                object is checked first: its .rodata must
+#                                be exactly the 8-byte cookie, or the link
+#                                is refused.
+#   libaotminipal.a              tools/kovalen_dotnet_random.c goes in
+#                                first, in place of the runtime's
+#                                random.c.o, which reads /dev/urandom
+#                                (Kovalen has none) and falls back to the
+#                                time in seconds; ours reads getrandom.
+#                                random.c.o must define exactly the two
+#                                functions replaced, or the link is refused.
+#
+# Everything else goes to kovalen-musl-gcc unchanged.
+# =============================================================================
+here=$(cd "$(dirname "$0")" && pwd)
+work=
+cookie_done=
+random_done=
+cleanup() {
+    if [ -n "$work" ] && [ -d "$work" ]; then
+        rm -f "$work/startup.o" "$work/cookie.o" "$work/random.c.o" "$work/random.o"
+        rmdir "$work"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+workdir() {
+    [ -n "$work" ] || work=$(mktemp -d "${TMPDIR:-/tmp}/kovalen-dotnet-link.XXXXXX")
+}
+
+# The runtime's startup object, with its cookie made writable (see above).
+cookie_objects() {
+    archive=$1
+    workdir || return 1
+    ar p "$archive" startup.cpp.o > "$work/startup.o" || {
+        echo "kovalen-dotnet-link: $archive has no startup.cpp.o" >&2; return 1; }
+    # Its .rodata must hold the cookie alone: 8 bytes, the symbol at 0.
+    size=$(readelf -SW "$work/startup.o" | awk '$2 == ".rodata" { print $6 } $3 == ".rodata" { print $7 }')
+    cookie=$(readelf -sW "$work/startup.o" | awk '$8 == "__security_cookie" { print $2 " " $3 " " $5 }')
+    relocs=$(readelf -SW "$work/startup.o" | grep -c '\.rela\.rodata')
+    if [ "$size" != "000008" ] || [ "$cookie" != "0000000000000000 8 GLOBAL" ] || [ "$relocs" != 0 ]; then
+        echo "kovalen-dotnet-link: the runtime's startup.cpp.o is not the one this wrapper knows" >&2
+        echo "  (.rodata size '$size', __security_cookie '$cookie', .rela.rodata $relocs);" >&2
+        echo "  see tools/kovalen_dotnet_cookie.c before linking this runtime" >&2
+        return 1
+    fi
+    objcopy --rename-section .rodata=.data.kovalen_cookie,alloc,load,data,contents \
+            --redefine-sym _Z17PalVirtualProtectPvmj=kovalen_cookie_protect \
+            "$work/startup.o" || return 1
+    "$here/kovalen-musl-gcc" -O2 -Wall -Wextra -Werror -c "$here/kovalen_dotnet_cookie.c" \
+            -o "$work/cookie.o" || return 1
+}
+
+# Our random bytes in place of minipal's random.c.o (see above).
+random_object() {
+    archive=$1
+    workdir || return 1
+    ar p "$archive" random.c.o > "$work/random.c.o" || {
+        echo "kovalen-dotnet-link: $archive has no random.c.o" >&2; return 1; }
+    defined=$(nm -g --defined-only "$work/random.c.o" | awk '{ print $2 " " $3 }' | sort | tr '\n' ' ')
+    want="T minipal_get_cryptographically_secure_random_bytes T minipal_get_non_cryptographically_secure_random_bytes "
+    if [ "$defined" != "$want" ]; then
+        echo "kovalen-dotnet-link: the runtime's random.c.o is not the one this wrapper knows" >&2
+        echo "  (it defines: $defined);" >&2
+        echo "  see tools/kovalen_dotnet_random.c before linking this runtime" >&2
+        return 1
+    fi
+    "$here/kovalen-musl-gcc" -O2 -Wall -Wextra -Werror -c "$here/kovalen_dotnet_random.c" \
+            -o "$work/random.o" || return 1
+}
+
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+    a=$1
+    shift
+    i=$((i + 1))
+    case $a in
+    --target=x86_64-linux-musl | --target=x86_64-alpine-linux-musl)
+        continue ;;
+    --target=*)
+        echo "kovalen-dotnet-link: refusing $a: Kovalen programs are x86_64-linux-musl" >&2
+        exit 1 ;;
+    -Wl,--discard-all)
+        continue ;;
+    -static-pie | -pie | -Wl,-pie | -shared)
+        echo "kovalen-dotnet-link: refusing $a: Kovalen runs fixed-address static programs only" >&2
+        echo "  (set StaticExecutable=true and PositionIndependentExecutable=false: user/csharp/Kovalen.props)" >&2
+        exit 1 ;;
+    -fuse-ld=bfd)
+        ;;
+    -fuse-ld=*)
+        echo "kovalen-dotnet-link: refusing $a: only GNU ld (bfd) links against Kovalen's musl" >&2
+        exit 1 ;;
+    */libRuntime.WorkstationGC.a | */libRuntime.ServerGC.a)
+        if [ -z "$cookie_done" ]; then
+            cookie_objects "$a" || exit 1
+            cookie_done=1
+            set -- "$@" "$work/startup.o" "$work/cookie.o"
+        fi ;;
+    */libaotminipal.a)
+        if [ -z "$random_done" ]; then
+            random_object "$a" || exit 1
+            random_done=1
+            set -- "$@" "$work/random.o"
+        fi ;;
+    esac
+    set -- "$@" "$a"
+done
+"$here/kovalen-musl-gcc" "$@"
+exit $?
