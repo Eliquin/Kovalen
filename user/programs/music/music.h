@@ -56,6 +56,7 @@
 #define TILE_W          150
 #define TILE_H          196
 #define TILE_GAP        18
+#define LIST_BAR_ROOM   24          /* right of the table and tiles: the scroll bar */
 #define NAV_ITEM_H      34
 #define WINDOW_W_MIN    640
 #define WINDOW_H_MIN    440
@@ -127,7 +128,6 @@ enum msg {
  * row's (dragged to reorder) and a tile's (one click opens it) say which
  * in the message number: the base + the row or tile. */
 #define MSG_ROW_BASE    0x01000000u
-#define MSG_TILE_BASE   0x02000000u
 #define MSG_INDEX_LIMIT 0x00FFFFFFu
 
 
@@ -231,8 +231,10 @@ struct app {
 
     /* Sound. */
     bool      no_device;
-    uint32_t  volume;                   /* 0..100                           */
-    bool      muted;
+    uint32_t  volume;                   /* Music's own (program) volume, 0..100 */
+    bool      muted;                    /* Music's own mute, not the master's */
+    bool      volume_pending;           /* set before Music had a stream: the
+                                           kernel gets it once Music plays */
     uint64_t  audio_checked_ms;
     long      decode_index;             /* queue position the engine decodes */
     uint32_t  resume_ms;                /* stopped: Play starts here        */
@@ -373,7 +375,10 @@ void  cmd_next(void);
 void  cmd_prev(void);
 void  cmd_seek_ms(uint64_t ms);
 void  cmd_seek_by(int64_t delta_ms);
-void  cmd_set_volume(int volume);
+void  cmd_set_volume(int volume);   /* Music's own volume, never the master */
+/* While Music plays with a volume set before it had a stream: hand it to
+ * the kernel (each tick, until it took it). */
+void  music_volume_pump(void);
 void  cmd_toggle_mute(void);
 void  cmd_toggle_shuffle(void);
 void  cmd_cycle_repeat(void);
@@ -474,6 +479,9 @@ int   music_scene(int which, struct gfx_surface *out);
  * (scene_step: time, messages, a frame; painted when s is given), given
  * input (scene_event: a kui_event of `kind` at the clock), and closed. */
 int   scene_open(kui_app **out);
+/* ... with `extra` made-up songs too (two to an album, thirty artists):
+ * the views scroll (the scrolling self-test). */
+int   scene_open_big(kui_app **out, unsigned extra);
 void  scene_step(kui_app *a, uint64_t *clock, struct gfx_surface *s);
 uint32_t scene_event(kui_app *a, uint32_t kind, uint32_t key, uint32_t mods, int32_t x,
                      int32_t y, uint64_t *clock);

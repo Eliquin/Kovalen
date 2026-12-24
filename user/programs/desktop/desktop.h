@@ -936,6 +936,14 @@ bool volume_icon_shown(void);
 void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void volume_wheel(int steps);
 void volume_flyout_toggle(struct gfx_rect anchor);
+/* For the shell's self-test: show `info` and these programs in place of
+ * the kernel's (nothing is read from or sent to the kernel while they
+ * are used); info NULL goes back to the kernel's. */
+void volume_use_fixed(const struct audio_info *info, const struct audio_program *list,
+                      int count);
+/* The open flyout's parts, a line each with its name and state
+ * ("button name=\"Mute Music\" state=sounding focused"); 0 when closed. */
+size_t volume_flyout_describe(char *out, size_t size);
 
 /* The battery on the panel, the low-battery warnings, the power button's
  * question and the lid setting (battery.c). */

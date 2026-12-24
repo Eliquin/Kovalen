@@ -15,12 +15,12 @@
  * (quoted: \" \\ and bytes below 0x20 or 0x7F as \xNN; at most 200
  * bytes, then "..." after the quote); state= (disabled, focused, hot,
  * pressed, checked, comma-separated); actions= (press, focus);
- * scroll=Y/MAX (pixels); at=X,Y,W,H (pixels). Roles: group (row, column,
- * stack, grid), scroll, text, button, checkbox, switch, radio, custom,
- * decoration (a box or mark), image, link, badge, progress, slider,
- * segment, busy. After at=, value=V/MIN-MAX for a progress bar or slider
- * (the action "set" takes a value: kui_act_value). A control's template
- * parts are its look,
+ * scroll=Y/MAX (pixels; a scroll box); at=X,Y,W,H (pixels).
+ * Roles: group (row, column, stack, grid), scroll, text, button,
+ * checkbox, switch, radio, custom, decoration (a box or mark), image,
+ * link, badge, progress, slider, segment, busy. After at=,
+ * value=V/MIN-MAX for a progress bar or slider (the action "set" takes
+ * a value: kui_act_value). A control's template parts are its look,
  * not its meaning: they are not listed. Version 1 only ever gains roles,
  * and fields at the end of a line; a reader skips what it doesn't know.
  * TK3c added, last on a line: tip= (the tooltip, quoted) and shortcut=
@@ -29,7 +29,8 @@
  * first line: contrast=high while the person has high contrast on (the
  * window is then drawn in High contrast black's colours, kui_set_theme);
  * left out otherwise, also when an app draws a high-contrast theme of its
- * own - that is its look, not the person's setting.
+ * own - that is its look, not the person's setting. 24 December 2026
+ * added, last on a list's line: scroll=Y/MAX, as a scroll box's.
  */
 #include "kui/internal.h"
 
@@ -296,6 +297,12 @@ size_t kui_meaning(const kui_ui *ui, char *buffer, size_t size)
         /* TK8a: agents may not act on it (KUI_PERSON_ONLY, here or around) */
         if (kui__person_only(ui, i))
             adds(&o, " for=person");
+        /* 24 December 2026, last: how far a list is scrolled (pixels), as
+         * a scroll box says it - so an agent knows what is in sight */
+        if (n->kind == KUI_LIST) {
+            const struct kui_record *r = &ui->records.slots[n->record];
+            addf(&o, " scroll=%d/%d", (int)r->scroll_y, (int)r->scroll_max);
+        }
         adds(&o, "\n");
     }
     if (size > 0)

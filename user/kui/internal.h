@@ -252,6 +252,15 @@ struct kui_ui {
     uint32_t reveal_index;              /* ... and item                       */
     bool     revealed;                  /* it scrolled at kui_end: describe the
                                            frame again (other items in sight) */
+    /* the scroll bar of kui's own scroll containers (KUI_SCROLL, KUI_LIST;
+     * 24 December 2026): the container whose bar the pointer is near or
+     * drags, and that bar's state (hot part, dragging, grab), as 1.4's
+     * kui_scrollbar keeps it for a custom element */
+    kui_id   bar_node;
+    struct kui_scrollbar bar;
+    bool     list_short;                /* a list described other items than
+                                           its new size shows (lists_short):
+                                           describe the frame again          */
     kui_id   select_id;                 /* 1.1: kui_text_select for a control */
     uint32_t select_from, select_to;    /* not yet drawn: done at kui_end     */
 
@@ -275,6 +284,12 @@ const char *kui__name(const struct kui_ui *ui, const struct kui_node *n, size_t 
 struct kui_record *kui__record(struct kui_ui *ui, const struct kui_node *n);
 bool kui__interactive(const struct kui_node *n);
 bool kui__focusable(const struct kui_node *n);
+
+/* Container n's scroll bar as a kui_scrollbar (pixels; its hot part and
+ * drag from ui->bar when it is ui->bar_node's): false when n doesn't
+ * scroll or everything is in sight (core.c). */
+bool kui__container_bar(const struct kui_ui *ui, const struct kui_node *n,
+                        struct kui_scrollbar *out);
 
 /* Kinds that scroll (their record's scroll_y), and kinds laid out as a
  * row of their children. */
@@ -409,7 +424,7 @@ void kui__edit_scroll(struct kui_ui *ui);
 /* A scroll bar's thumb along a track of `track` pixels: its start (from
  * the track's start) and length, at least min_length; 0, 0 when nothing
  * can be scrolled. Any numbers: clamped, and no product overflows
- * (scrollbar.c; paint.c's scroll containers use it too). */
+ * (scrollbar.c). */
 void kui__scroll_thumb(int32_t track, int32_t min_length, int64_t visible, int64_t total,
                        int64_t position, int64_t range, int32_t *at, int32_t *length);
 void kui__edit_taken(struct kui_ui *ui, kui_id element);
