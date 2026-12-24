@@ -1328,6 +1328,72 @@ it), K621 (the size), K622 (the permissive licences outside section 7's
 list: the owner confirms), K623 (what is not tested), K624 (opening a
 document takes 1.4 s). The full `make test` did NOT run.
 
+**Rust apps moved to Kovalen-apps (24 December 2026, wip/rust-steps;
+owner's decision; docs/RUST.md section 10).** `glowmoth` and
+`wordcraft-cli` are no longer in this repository or on any of its images:
+they are apps of Kovalen-apps (`glowmoth/`, `wordcraft/`), built against
+`make app-sdk` and installed as `.kapp` files like every other app. Kept
+here: the Rust support any program needs (the wrappers, the env, the
+check, the musl patch, K586, `user/wm/wm_flat`, the kovalen-window crate,
+the winit/softbuffer/raw-window-handle patches and their fetch script)
+and the test programs rusthello and rusttests (test images only). Gone:
+`user/rust/glowmoth`, `user/rust/wordcraft.mk`, `tools/fetch_wordcraft.sh`
+(now Kovalen-apps' `wordcraft/fetch_wordcraft.sh`), WORDCRAFT_PROGRAMS,
+the WordCraft test image and `make test-wordcraft` (and its place in
+`make test`). The SDK now names what a Rust app needs
+(`KOVALEN_RUST_LICENCES`, `KOVALEN_MUSL_LIBC`, `KOVALEN_MUSL_BRIDGE_LIB`,
+`KOVALEN_MUSL_BRIDGE`, `KOVALEN_RUST_CRATES`, `KOVALEN_RUST_WINDOW_CRATE`;
+`make rust-sdk` makes the patched crates and the bridge, apart from
+app-sdk so an app without Rust fetches nothing; docs/APPS-SDK.md).
+`tools/rust_licence_check.py` grew what a package needs: `--notices DIR`
+(every linked crate with its licence, authors and the licence texts of
+its source, each text once), `--accept CRATE=LICENCE` (an MPL-2.0 crate
+now fails the build unless the owner accepted that crate; an acceptance
+that no crate needs is refused), and cargo run through kovalen-cargo, so
+`cfg(kovalen)` and `rustix_use_libc` decide the target-specific crates
+(the old list named winit's X11/Wayland crates for glowmoth, none of
+which is linked, and missed `errno` in wordcraft-cli); its own test is in
+`make rust-check-test` (tests/rust/licence_check_test.py). The KTESTs
+moved to the app-package path: `rust_window_game_plays_resizes_and_closes`
+and the seven `wordcraft_cli_*` install the package from the test disk
+(test/app_install.h), run the program by its name and uninstall it; with
+no package (no TEST_KAPPS) they say so and pass, but asked for by name
+(`ktest=wordcraft...`) a missing wordcraft.kapp fails them. glowmoth
+gained `--selftest --unattended` (everything that needs no one at the
+keys) for its app.conf's selftest line; wordcraft-cli's is `info` of a
+Markdown file (the line may hold 64 bytes). `PROGRAM_FILE_MAX` stays 128
+MiB: it holds for installed apps too, and wordcraft-cli is 74 MB.
+Sizes: glowmoth.kapp 502,243 bytes (glowmoth 1,089,080 installed);
+wordcraft.kapp 27,977,940 bytes, 73,595,864 for the program installed
+(the package's licence notices 1.3 MB). Installing wordcraft.kapp (QEMU
+without KVM, 1 CPU) takes 5.7-6.5 s; its first start after the install
+hashes the whole app (the hash rule): `--version` 1.16-1.18 s against
+0.16-0.17 s for the next start, which the verdict cache answers - about
+1.0 s once per install and per boot (K621). Tests: in QEMU without KVM: Kovalen-apps' `make test-glowmoth REPEAT=2`
+(the app runner with the unattended selftest, then the KTEST, which
+installs the package and plays) 4/4 and 2/2 on 1 CPU, 4/4 and 2/2 on 4
+CPUs; `make test-wordcraft REPEAT=2` 4/4 and 14/14 on 1 CPU, 4/4 and
+14/14 on 4 CPUs; here `KTEST=rust_,a_rust,musl,memory_on_touch,
+musl_window,app_packages REPEAT=2` 92/92 on 1 CPU and 92/92 on 4 CPUs
+(the app tests saying there is no package), after one fix: twice in four
+1-CPU runs before it, `memory_on_touch_a_refused_touch_ends_only_that_
+program` found 1-2 kernel heap objects fewer at its end - its two
+out-of-memory reports go to the log keeper, which writes the system
+disk, and the app package tests before it had read the host disk, so a
+disk cache block left; it now compares apart from the block cache, as
+proc_test.c does (K375), and prints the counts if the heap differs (not
+seen again in three 1-CPU runs and one 4-CPU run of the set); `make
+host-tests` and `make rust-check-test` pass; Kovalen-apps' `make video`
+and `make tetris` still build. The release image (unsigned, `make
+release`) has the same 211 files as `Development`'s (99e88b8), none of
+them a Rust program: 50,485,248 bytes against 50,415,616 (+68 KiB: the
+kernel +61,776 bytes - K586's on-touch stacks, the Rust KTESTs and
+benchmarks it carries - and muslwindow and kui-lua +4.2 KB each,
+the musl programs about 120 bytes each). Not run: the full `make test`,
+the Legion.
+Open: K621 (size, and now the first start's hash), K625 (Kovalen's own
+`make test` no longer runs a Rust window program).
+
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3455,14 +3521,15 @@ confirming.
 | K591 | `pmm_survives_running_out_of_memory` returned from a failed check while holding every free page (KCHECK returns): on 4 CPUs a background allocation made its exact count one short, and every later test failed for want of memory, one with a NULL thread in `threads_give_back_all_their_memory` crashing the test kernel (23 December 2026, wip/rust-step1). **Fixed there:** it gives everything back before checking, and allows 8 pages of background activity. Open: `threads_give_back_all_their_memory` and others call thread_join on a thread_create that can fail (a NULL check each) | Rust step 1 tests | open |
 | K610 | egui on Kovalen (Rust step 4's second half): egui with a processor renderer (its shapes and text drawn into the softbuffer picture) over the winit back end, with a demo and a golden test; the way to WordCraft. Not started: the winit/softbuffer back end came first (docs/RUST.md section 8) | Rust step 4 | open (next) |
 | K611 | The flat window interface (`user/wm/wm_flat.h`) and so winit's back end have no clipboard, drag and drop or IME yet (winit has no clipboard of its own; egui and WordCraft need ours): add them over `wm.h`'s clipboard and drag calls, each with a test | Rust step 4 | open |
-| K612 | Rust windows not yet on the Legion: check glowmoth there (a test-image program for now), and measure the frame pacing (frame callbacks against the 250 ms fallback) and `kvw_present`'s copy per frame at the panel's size before changing anything | Rust step 4 | open (owner) |
-| K613 | Building the test images now fetches glowmoth's crates.io dependencies (`kovalen-cargo fetch --locked`; pinned by SHA-256 in its Cargo.lock) and the three patched crates (`tools/fetch_rust_crates.sh`, cached in `external/rust-crates/`) when cargo's cache lacks them: a machine with no network builds them only with a warm cache. Vendor them into `external/` (`cargo vendor`, checked) if offline builds are wanted | Rust step 4 | open |
+| K612 | Rust windows not yet on the Legion: check glowmoth there (an app of Kovalen-apps since 24 December 2026: install glowmoth.kapp), and measure the frame pacing (frame callbacks against the 250 ms fallback) and `kvw_present`'s copy per frame at the panel's size before changing anything | Rust step 4 | open (owner) |
+| K613 | Building glowmoth (Kovalen-apps, since 24 December 2026) fetches its crates.io dependencies (`kovalen-cargo fetch --locked`; pinned by SHA-256 in its Cargo.lock) and `make rust-sdk` the three patched crates (`tools/fetch_rust_crates.sh`, cached in `external/rust-crates/`) when the caches lack them: a machine with no network builds them only with warm caches. Kovalen's own test images no longer fetch anything for Rust (rusthello has no dependencies, and only a crate that names the patched crates depends on them). Vendor them into `external/` (`cargo vendor`, checked) if offline builds are wanted | Rust step 4 | open |
 | K614 | The waiter's starvation fix (kovalen-window: a waiter told to let go polls once first; a thread calling the library nonstop yields to a pending waiter) has a test that runs the case - a thread calling the library nonstop through the whole played part of glowmoth's self-test - but undoing the fix did not make it fail in QEMU on 1 or 4 CPUs (Kovalen's futex hand-off kept the waiter fed). A test that forces the interleaving (a host build of kovalen-window over a fake C library, or a hook that holds `WANT` up) would show it | Rust step 4 | open |
 | K620 | `wordcraft-cli` links `option-ext` 0.2.0, licensed MPL-2.0 (through `dirs` 7, which craft-ai-agents uses for the user's folders; Rust step 3). MPL-2.0 is file-level copyleft: linking the unchanged file into an MIT program is allowed if that file's source stays available (as the MPL-2.0 Mozilla roots are already carried, `/res/certs`). Only on the WordCraft test image today; `tools/rust_licence_check.py` reports it at each build. Options for the owner: accept MPL-2.0 for unchanged crates (with the source named in the notices), or replace the crate with a [patch] of our own (91 lines with its documentation) before anything that ships links it | Rust step 3 | closed: owner accepted it unchanged, 24 December 2026 (the MPL-2.0 file's source stays available, as with the Mozilla roots) |
-| K621 | `wordcraft-cli` is 74 MB as shipped (60.5 MB without symbols: 45.5 MB code): the command line links all of WordCraft's engine - the MCP server, Zotero, the network client for downloadable fonts (`ureq`, `rustls`, `ring`), every picture codec, ICU, 19 fonts. Boot files stay in RAM, so it has a test image of its own. Before it ships: as a `.kapp` on disk (pages from the page cache, not boot RAM), and ask upstream about features to leave the network and MCP parts out of a converter-only build | Rust step 3 | open |
+| K621 | `wordcraft-cli` is 74 MB as shipped (60.5 MB without symbols: 45.5 MB code): the command line links all of WordCraft's engine - the MCP server, Zotero, the network client for downloadable fonts (`ureq`, `rustls`, `ring`), every picture codec, ICU, 19 fonts. Since 24 December 2026 it is a `.kapp` (Kovalen-apps' wordcraft.kapp, 27,977,940 bytes; pages from the page cache, not boot RAM). The size now costs at install and at the first start: installing takes 5.7-6.5 s, and the first start after an install or a boot hashes the whole app (the hash rule) - `--version` 1.16-1.18 s against 0.16-0.17 s when the verdict cache answers (QEMU without KVM, 1 CPU); the Legion is not measured. Ask upstream about features to leave the network and MCP parts out of a converter-only build; measure the first start on the Legion from a USB stick before deciding on more (a kept verdict across boots would need a trusted stamp) | Rust step 3 | open |
 | K622 | Licences in `wordcraft-cli` outside PLAN.md section 7's list (MIT/BSD/ISC/zlib/Apache), all permissive and allowed by `tools/rust_licence_check.py` with the reason for each: Unicode-3.0 (ICU's crates and data; Rust's std has it too), BSL-1.0 (`xxhash-rust`), CC0-1.0 (`notify`), IJG (`jpeg-encoder`, with MIT OR Apache-2.0), CDLA-Permissive-2.0 (`webpki-roots`' CA list, data), Unlicense OR MIT, 0BSD and MIT-0 choices; the fonts are SIL OFL 1.1. The owner confirms the list (or names what to drop) | Rust step 3 | closed: owner accepted these licences, 24 December 2026 |
 | K623 | What of `wordcraft-cli` is not tested on Kovalen: the MCP server, Zotero, `run` scripts, password-protected files, formats other than Markdown/.docx/text/JSON/PDF/PNG, the network (font downloads), system fonts (`fontconfig` is loaded with `dlopen`, which a static program cannot do: WordCraft falls back to its own fonts); hostile input beyond the seven broken files of `wordcraft_cli_refuses_broken_word_files_cleanly` (no ZIP bomb, no fuzzing of the .docx reader on Kovalen) | Rust step 3 | open |
 | K624 | Opening a document in `wordcraft-cli` costs about 1.4 s more than starting it under QEMU without KVM (`--version` 150 ms, `text` of a 6-page .docx 1.6 s; 1 CPU). Not broken down: likely the 19 bundled fonts parsed into the font database and ICU's data at the first use. Measure on the Legion first, then `profile` | Rust step 3 | open |
+| K625 | Since glowmoth moved to Kovalen-apps (24 December 2026), Kovalen's own `make test` runs no Rust window program: the flat interface (`user/wm/wm_flat.c`), the kovalen-window crate and the patched winit/softbuffer back ends are tested only by Kovalen-apps' `make test-glowmoth` (and the C window client by the musl window tests). A change to them must run that test; a small window test program of Kovalen's own on the test image (or a host test of wm_flat) would close it | Rust step 4 | open |
 | K458 | The futex collision counter compares only a bucket's first and last waiter (a lower bound); the semaphore wait counters include event waits, not only contention. Split them by cause if a decision needs it **Done:** futexes exact: each bucket keeps a lead key and how many of its waiters have it (never 0 in a non-empty bucket), so "lands beside another futex's waiter" is two compares, O(1); when the lead's last waiter leaves and others remain, the first one's key leads and is counted (a walk only in a bucket that holds two futexes - the case the counter is for; the bucket still fills one cache line, 56 of 64 bytes). Semaphores named honestly and split: `sem_waits` is now "downs that slept until a permit came" (a semaphore can't tell a held permit from an event not yet signalled, and `cpus locks` says so), and timed downs that run out are counted apart (`sem_timeouts`) without their time, which had swamped the mean and the longest. KTESTs futex_collisions_are_counted_exactly (via `futex_collision_model`, the bucket rule checked against a walk after every step; A,B,A then A: 3, where the old compare said 2) and semaphore_timeouts_are_counted_apart_from_waits_for_a_permit. `bench_ab.sh` 5 boots a side, KBENCH=sched_futex,sched_locks,proc_syscall,sched_switch: 0 better, 0 worse, 24 the same within the noise (futex_wake_200_sleepers 1,270 -> 1,201 ns, semaphore_uncontended 270 -> 285 ns, wake_nobody 209 -> 209 ns) | G2c | done |
 | K459 | The lock counters are not readable by programs (no HWINFO field); add one, as an append the app-interface check accepts, if System Monitor or an agent needs them. **Done (G8d stage 4):** STATS_REPORT_LOCKS hands root's programs the same lock report the console prints (`cpus locks`, `sync_stats_print`); root only and never an agent, since lock timing says much about what runs. A structured HWINFO field waits for a program that needs one | G2c | fixed |
 | K460 | `spinlock_timeout=` has KTESTs for parsing and the report text, but no boot-level test that the option takes effect from the command line | G2c | fixed: every test image boots with `spinlock_timeout=6` (tests/limine-test.conf), and the KTEST spinlock_timeout_given_at_boot_is_the_limit_in_effect checks that the limit in effect is the one on the command line |

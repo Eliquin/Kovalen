@@ -4,8 +4,8 @@
  *
  * wordcraft-cli is WordCraft's (github.com/storytold/wordcraft) document
  * engine behind a command line, built from its own sources, unchanged, for
- * Rust's x86_64-unknown-linux-musl target on Kovalen's musl
- * (user/rust/wordcraft.mk): about 480 crates of real Rust - XML and ZIP
+ * Rust's x86_64-unknown-linux-musl target on Kovalen's musl, as an app of
+ * Kovalen-apps (wordcraft/wordcraft.mk): about 340 crates of real Rust - XML and ZIP
  * reading, text shaping, page layout, a PDF writer, a rasteriser and a PNG
  * encoder. These tests run it as a user would:
  *
@@ -28,18 +28,21 @@
  * (tests/run-tests.sh copies it to build/golden/). Times and the largest
  * memory the program had promised are printed for docs/RUST.md section 9.
  *
- * The program (74 MB) is on an image of its own, build/kovalen-wordcraft.iso
- * (`make test-wordcraft`, GNUmakefile WORDCRAFT_PROGRAMS), which runs
- * only these tests (ktest=wordcraft_cli). On the other test images the
- * tests say the program is not there and pass: they are not that image's.
- * An image whose command line asks for them must carry it - there, its
- * absence (a missing or refused boot file) fails every test.
+ * The program (74 MB) is on no image: it is an installed app. Each test
+ * installs wordcraft.kapp from the host disk (test/app_install.h) the
+ * owner's way - unpacked, made root's, hashed - runs `wordcraft-cli` by
+ * its name as an installed app (the hash rule checks its 74 MB at its
+ * first start: the time is printed, docs/RUST.md section 9.3), and
+ * uninstalls it, so no test leaves it behind for the next. Kovalen-apps'
+ * `make test-wordcraft` puts the package there (TEST_KAPPS, then
+ * KTEST=wordcraft_cli). Without it the tests say so and pass, as every
+ * app's test does - unless the command line asks for them (ktest=
+ * wordcraft...): then a missing package fails every test.
  */
 #include "test/ktest.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "proc/environment.h"
-#include "proc/programs.h"
 #include "boot/boot_info.h"
 #include "fs/vfs.h"
 #include "drivers/timer.h"
@@ -49,8 +52,11 @@
 #include "lib/kprintf.h"
 #include "lib/format.h"
 #include "lib/blake2b.h"
+#include "test/app_install.h"
+#include "security/apps.h"
 
-#define WC          "wordcraft-cli"
+#define WC          "wordcraft-cli"     /* the app's name and program */
+#define WC_KAPP     "wordcraft.kapp"
 #define WC_DIR      "/tmp/wordcraft-test"
 #define WC_MD       WC_DIR "/sample.md"
 #define WC_DOCX     WC_DIR "/sample.docx"
@@ -64,26 +70,68 @@
 /* The long paragraphs that push the sample onto more pages. */
 #define WC_PARAGRAPHS 60
 
-/* Is wordcraft-cli on this image? Not on the usual test images (see the
- * top): a note, and the test has nothing to do. Asked for by the command
- * line (ktest=wordcraft...) and missing: a failure. */
-static bool wc_here(struct ktest_context *ktest_ctx)
+/* The package on the host disk, into path (FILE_PATH_MAX)? Not there (no
+ * TEST_KAPPS): a note, and the test has nothing to do. Asked for by the
+ * command line (ktest=wordcraft...) and missing: a failure. */
+static bool wc_package(struct ktest_context *ktest_ctx, char *path)
 {
-    const void *image;
-    size_t size;
-    if (program_find(WC, &image, &size))
+    if (ktest_app_kapp(WC_KAPP, path))
         return true;
     char only[160] = "";
     ktest_option_value(boot_info()->cmdline, "ktest", only, sizeof only);
-    bool asked = strstr(only, "wordcraft") != NULL;
-    kprintf("%s", asked ? "    wordcraft-cli is missing from the image made for its tests\n"
-                        : "    (wordcraft-cli is not on this image: `make test-wordcraft`) ");
-    if (asked)
-        ktest_fail(ktest_ctx, __FILE__, __LINE__, "wordcraft-cli is not in /bin");
+    if (strstr(only, "wordcraft") != NULL) {
+        kprintf("    the tests were asked for, but " WC_KAPP " is not on the host disk\n");
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, WC_KAPP " is missing (TEST_KAPPS)");
+    }
     return false;
 }
 
-#define NEED_WORDCRAFT() do { if (!wc_here(ktest_ctx)) return; } while (0)
+/* The test's apps folder with wordcraft-cli installed in it: true, or the
+ * failure reported (and nothing left set up). The install time and whether
+ * the first start hashed the program go to the log. */
+static bool wc_install(struct ktest_context *ktest_ctx, struct ktest_app_env *env)
+{
+    char path[FILE_PATH_MAX];
+    if (!wc_package(ktest_ctx, path))
+        return false;
+    int err = ktest_app_setup(env);
+    if (err != 0) {
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "no apps folder for the test: %d", err);
+        return false;
+    }
+    uint64_t start = timer_uptime_ms();
+    int code = ktest_app_install(path);
+    if (code != 0) {
+        ktest_app_teardown(env);
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "install " WC_KAPP ": exit %d", code);
+        return false;
+    }
+    kprintf("    " WC_KAPP " installed in %lu ms\n", (unsigned long)(timer_uptime_ms() - start));
+    return true;
+}
+
+static void wc_uninstall(struct ktest_context *ktest_ctx, struct ktest_app_env *env)
+{
+    int code = ktest_app_uninstall(WC);
+    ktest_app_teardown(env);
+    if (code != 0)
+        ktest_fail(ktest_ctx, __FILE__, __LINE__, "uninstall " WC ": exit %d", code);
+}
+
+/* A WordCraft test: its body runs with the app installed, and the app is
+ * uninstalled after it whatever the body's checks said (a failed KCHECK
+ * returns from the body only). */
+#define WORDCRAFT_TEST(name)                                                  \
+    static void name##_body(struct ktest_context *ktest_ctx);                 \
+    KTEST(name)                                                               \
+    {                                                                         \
+        struct ktest_app_env env;                                             \
+        if (!wc_install(ktest_ctx, &env))                                     \
+            return;                                                           \
+        name##_body(ktest_ctx);                                               \
+        wc_uninstall(ktest_ctx, &env);                                        \
+    }                                                                         \
+    static void name##_body(__attribute__((unused)) struct ktest_context *ktest_ctx)
 
 /* What a run said and how it ended. */
 struct wc_run {
@@ -304,9 +352,8 @@ static bool has_bytes(const void *data, size_t size, const char *what)
     return false;
 }
 
-KTEST(wordcraft_cli_turns_markdown_into_a_word_file)
+WORDCRAFT_TEST(wordcraft_cli_turns_markdown_into_a_word_file)
 {
-    NEED_WORDCRAFT();
     vfs_unlink(WC_DOCX);
     KCHECK(make_docx(ktest_ctx));
     size_t size;
@@ -321,9 +368,8 @@ KTEST(wordcraft_cli_turns_markdown_into_a_word_file)
     kfree(docx);
 }
 
-KTEST(wordcraft_cli_reads_the_text_of_a_word_file)
+WORDCRAFT_TEST(wordcraft_cli_reads_the_text_of_a_word_file)
 {
-    NEED_WORDCRAFT();
     KCHECK(make_docx(ktest_ctx));
     const char *argv[] = { WC, "text", WC_DOCX };
     struct wc_run r = run_wc(argv, 3, 300);
@@ -385,9 +431,8 @@ static long sample_pages(void)
     return pages;
 }
 
-KTEST(wordcraft_cli_says_what_a_word_file_holds)
+WORDCRAFT_TEST(wordcraft_cli_says_what_a_word_file_holds)
 {
-    NEED_WORDCRAFT();
     KCHECK(make_docx(ktest_ctx));
     const char *argv[] = { WC, "info", WC_DOCX };
     struct wc_run r = run_wc(argv, 3, 300);
@@ -456,9 +501,8 @@ static long pdf_startxref(const uint8_t *pdf, size_t size)
     return -1;
 }
 
-KTEST(wordcraft_cli_writes_a_pdf)
+WORDCRAFT_TEST(wordcraft_cli_writes_a_pdf)
 {
-    NEED_WORDCRAFT();
     KCHECK(make_docx(ktest_ctx));
     long pages = sample_pages();
     KCHECK(pages >= 2);
@@ -525,9 +569,8 @@ static bool png_size(const uint8_t *png, size_t size, uint32_t *w, uint32_t *h)
  */
 #define WC_PAGE_BLAKE2B_HEAD "04bf5b8a4e03215b34a4f0adb2c4ec46"
 
-KTEST(wordcraft_cli_renders_a_page_as_png)
+WORDCRAFT_TEST(wordcraft_cli_renders_a_page_as_png)
 {
-    NEED_WORDCRAFT();
     KCHECK(make_docx(ktest_ctx));
     vfs_unlink(WC_PNG);
     const char *argv[] = { WC, "render", WC_DOCX, WC_PNG, "--page", "1", "--scale", "1" };
@@ -598,9 +641,8 @@ static int put(const char *path, const void *data, size_t size)
     return vfs_save_atomic(path, data, size, 0644);
 }
 
-KTEST(wordcraft_cli_refuses_broken_word_files_cleanly)
+WORDCRAFT_TEST(wordcraft_cli_refuses_broken_word_files_cleanly)
 {
-    NEED_WORDCRAFT();
     KCHECK(make_docx(ktest_ctx));
     size_t size;
     uint8_t *docx = read_file(WC_DOCX, &size);
@@ -712,16 +754,29 @@ KTEST(wordcraft_cli_refuses_broken_word_files_cleanly)
 }
 
 /* Usage errors are exit 2 (clap), and --version answers. */
-KTEST(wordcraft_cli_answers_version_and_usage_errors)
+WORDCRAFT_TEST(wordcraft_cli_answers_version_and_usage_errors)
 {
-    NEED_WORDCRAFT();
+    /* Twice: the first start after the install hashes the whole app (the
+     * hash rule, security/apps.c), the second is answered by the verdict
+     * cache. Both times are printed (docs/RUST.md section 9.3). */
     const char *version[] = { WC, "--version" };
+    uint64_t hashes = apps_test_hashes();
     struct wc_run r = run_wc(version, 2, 120);
     if (r.code != 0 || !said(r.out, "wordcraft-cli 0.22.0"))
         show("--version", &r);
     KCHECK_EQ(r.code, 0);
     KCHECK(said(r.out, "wordcraft-cli 0.22.0"));
-    kprintf("    wordcraft-cli --version: %lu ms\n", (unsigned long)r.ms);
+    uint64_t first_ms = r.ms, first_hashes = apps_test_hashes() - hashes;
+    wc_free(&r);
+    hashes = apps_test_hashes();
+    r = run_wc(version, 2, 120);
+    KCHECK_EQ(r.code, 0);
+    uint64_t again_hashes = apps_test_hashes() - hashes;
+    kprintf("    wordcraft-cli --version: %lu ms the first time (%lu hash of the app), "
+            "%lu ms again (%lu)\n", (unsigned long)first_ms, (unsigned long)first_hashes,
+            (unsigned long)r.ms, (unsigned long)again_hashes);
+    KCHECK_EQ(first_hashes, 1);
+    KCHECK_EQ(again_hashes, 0);
     wc_free(&r);
     const char *bad[] = { WC, "convert", "--no-such-option" };
     r = run_wc(bad, 3, 120);

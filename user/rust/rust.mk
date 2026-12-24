@@ -18,6 +18,8 @@
 # are test programs (RUST_PROGRAMS in the GNUmakefile): they go on the
 # test images only, so `make` and `make release` never need Rust; the test
 # image (and so `make test`) does, and says so clearly when it is missing.
+# Rust programs that ship are apps (Kovalen-apps: glowmoth, wordcraft-cli),
+# built against `make app-sdk` (docs/RUST.md section 10).
 #
 # A crate may use Kovalen's windows (docs/RUST.md section 8): the
 # kovalen-window crate (user/rust/lib/), and winit, softbuffer and
@@ -25,9 +27,13 @@
 # by tools/fetch_rust_crates.sh into build/rust/crates/). Such a crate
 # links Kovalen's C window library from the musl bridge
 # (libkovalen-musl.a), so every crate is built after it, and the check is
-# told that its functions are Kovalen's own.
+# told that its functions are Kovalen's own. An app repository gets the
+# same through the SDK: `make rust-sdk` makes the patched crates and the
+# bridge, and build/app-sdk.mk names them (KOVALEN_RUST_CRATES,
+# KOVALEN_RUST_WINDOW_CRATE, KOVALEN_MUSL_BRIDGE).
 #
-#   make rust          build every Rust program (wordcraft-cli: wordcraft.mk)
+#   make rust          build every Rust program of this repository
+#   make rust-sdk      the patched crates and the bridge, for Rust apps
 # =============================================================================
 RUST_DIR      := build/rust
 RUST_TOOLS    := tools/kovalen-rustc tools/kovalen-cargo tools/kovalen-rust-env.sh \
@@ -48,16 +54,10 @@ RUST_CRATE_PROGRAMS  := $(patsubst user/rust/%/Cargo.toml,%,$(wildcard user/rust
 RUST_SINGLE_PROGRAMS := $(filter-out $(RUST_CRATE_PROGRAMS),\
                           $(patsubst user/rust/%/main.rs,%,$(wildcard user/rust/*/main.rs)))
 
-# Programs built from fetched sources, each by a file of its own here:
-# wordcraft-cli (wordcraft.mk, Rust step 3; on an image of its own,
-# WORDCRAFT_PROGRAMS in the GNUmakefile).
-RUST_FETCHED_PROGRAMS := wordcraft-cli
-
-# The GNUmakefile names the programs (RUST_PROGRAMS and WORDCRAFT_PROGRAMS,
-# which it needs before this file is read); the folders and the fetched
-# list must say the same.
-ifneq ($(sort $(RUST_PROGRAMS) $(WORDCRAFT_PROGRAMS)),$(sort $(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS)))
-$(error rust.mk: RUST_PROGRAMS and WORDCRAFT_PROGRAMS ($(RUST_PROGRAMS) $(WORDCRAFT_PROGRAMS)) and the folders of user/rust ($(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)) with $(RUST_FETCHED_PROGRAMS) differ)
+# The GNUmakefile names the programs (RUST_PROGRAMS, which it needs before
+# this file is read); the folders must say the same.
+ifneq ($(sort $(RUST_PROGRAMS)),$(sort $(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)))
+$(error rust.mk: RUST_PROGRAMS ($(RUST_PROGRAMS)) and the folders of user/rust ($(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)) differ)
 endif
 
 # The tool chain (rustc -vV), rewritten only when it changes: a new
@@ -69,7 +69,7 @@ $(RUST_DIR)/toolchain.txt: FORCE
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 .PHONY: rust
-rust: $(addprefix $(RUST_DIR)/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS))
+rust: $(addprefix $(RUST_DIR)/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS))
 
 # One file: rustc alone, edition 2021, optimised, warnings are errors.
 $(addprefix $(RUST_DIR)/bin/,$(RUST_SINGLE_PROGRAMS)): $(RUST_DIR)/bin/%: user/rust/%/main.rs $(RUST_DEPS)
@@ -85,14 +85,25 @@ $(RUST_PATCHED): tools/fetch_rust_crates.sh $(RUST_PATCH_FILES) $(RUST_PATCHED_F
 	@tools/fetch_rust_crates.sh
 	@touch $@
 
+# For an app repository's Rust programs (docs/RUST.md section 10): the
+# patched crates (KOVALEN_RUST_CRATES) and the bridge the kovalen-window
+# crate links (KOVALEN_MUSL_BRIDGE); `make app-sdk` names both. Apart from
+# app-sdk so that an app without Rust never fetches crates.
+.PHONY: rust-sdk
+rust-sdk: $(RUST_PATCHED) $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS)
+
 # A crate: cargo, with its own Cargo.lock (--locked: a build never changes
 # it, and every crate it names is pinned there by SHA-256). `cargo fetch`
 # gets the crates.io dependencies first (nothing when cargo's cache has
 # them); the build itself is --offline. Every file of the crate but its
-# target/ is a dependency.
+# target/ is a dependency; the patched crates and user/rust/lib/ only for
+# a crate whose Cargo.toml names them (a window program), so the test
+# programs of today (rusthello) fetch nothing (K613).
+rust_uses_windows = $(shell grep -l -e 'build/rust/crates' -e 'lib/kovalen-window' user/rust/$(1)/Cargo.toml)
 define rust_crate
 $(RUST_DIR)/bin/$(1): $(shell find user/rust/$(1) -path user/rust/$(1)/target -prune -o -type f -print) \
-                      $(RUST_DEPS) $(RUST_LIB_FILES) $(RUST_PATCHED) $(KOVALEN_MUSL_LIB)
+                      $(RUST_DEPS) $(if $(call rust_uses_windows,$(1)),$(RUST_LIB_FILES) $(RUST_PATCHED)) \
+                      $(KOVALEN_MUSL_LIB)
 	@echo "  CARGO $$@"
 	@mkdir -p $$(dir $$@)
 	+@tools/kovalen-cargo fetch --quiet --locked --manifest-path user/rust/$(1)/Cargo.toml
@@ -105,20 +116,20 @@ $(RUST_DIR)/bin/$(1): $(shell find user/rust/$(1) -path user/rust/$(1)/target -p
 endef
 $(foreach p,$(RUST_CRATE_PROGRAMS),$(eval $(call rust_crate,$(p))))
 
-include user/rust/wordcraft.mk
-
 # Into build/user/bin/, where the shipping rules take programs from.
-$(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS) $(RUST_FETCHED_PROGRAMS)): build/user/bin/%: $(RUST_DIR)/bin/%
+$(addprefix build/user/bin/,$(RUST_CRATE_PROGRAMS) $(RUST_SINGLE_PROGRAMS)): build/user/bin/%: $(RUST_DIR)/bin/%
 	@mkdir -p $(dir $@)
 	@cp $< $@
 
 # The check refuses what it must (docs/RUST.md section 3.3): a program
 # whose own code makes a raw system call (named in the refusal), the same
 # under the name of a window library helper with that library given, and the
-# same program built for Linux by plain rustc (no Kovalen mark). Part of
+# same program built for Linux by plain rustc (no Kovalen mark). Then the
+# licence check (tests/rust/licence_check_test.py). Part of
 # `make test`, which needs Rust anyway (the test images do).
 .PHONY: rust-check-test
 rust-check-test: tests/rust/raw_syscall.rs tests/rust/raw_syscall_named.rs tests/rust/mangle_elf.py \
+                 tests/rust/licence_check_test.py tools/rust_licence_check.py \
                  $(RUST_DIR)/bin/rusthello $(RUST_DEPS) $(KOVALEN_MUSL_LIB)
 	@mkdir -p $(RUST_DIR)/check
 	+@tools/kovalen-rustc --edition 2021 -O -o $(RUST_DIR)/check/raw_syscall $<
@@ -157,4 +168,6 @@ rust-check-test: tests/rust/raw_syscall.rs tests/rust/raw_syscall_named.rs tests
 	    grep -q "$$want" $(RUST_DIR)/check/$$kind.err || \
 	        { cat $(RUST_DIR)/check/$$kind.err; echo "rust-check-test: $$kind: wrong refusal"; exit 1; }; \
 	done
-	@echo "==> rust check: raw system calls (syscall, int 0x80, sysenter; also under a library's name), a Linux program, no Kovalen musl, a PIE, PT_INTERP and W+X are refused"
+	@# The licence check the apps build with (docs/RUST.md section 10).
+	@python3 tests/rust/licence_check_test.py tools user/rust/rusthello/Cargo.toml $(RUST_DIR)/check/licences
+	@echo "==> rust check: raw system calls (syscall, int 0x80, sysenter; also under a library's name), a Linux program, no Kovalen musl, a PIE, PT_INTERP and W+X are refused; the licence check refuses what it must"

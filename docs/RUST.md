@@ -11,7 +11,12 @@ linked against Kovalen's own musl and marked as a Kovalen program. No new
 Rust target, no Linux ABI in the kernel, nothing of Rust in the kernel.
 **Step 3 done** (section 9): WordCraft's command line, `wordcraft-cli`,
 a real program of about 340 crates, built from its own sources unchanged,
-converts .docx to text, PDF and PNG on Kovalen.
+converts .docx to text, PDF and PNG on Kovalen. Since 24 December 2026
+(owner) the Rust programs that ship - `wordcraft-cli` and the game
+`glowmoth` - are **apps** in Kovalen-apps, installed as `.kapp` files like
+any other app; no Kovalen image carries them. This repository keeps what
+any Rust program needs (the wrappers, the check, the window back ends) and
+gives it to app repositories through the SDK (section 10).
 
 ## 1. The idea
 
@@ -121,24 +126,25 @@ then copied to `build/user/bin/` where the image rules strip and hash
 every program. `make rust` builds them alone.
 
 The programs are test programs (`RUST_PROGRAMS` in the GNUmakefile):
-`rusthello` (a cargo crate), `rusttests` (one file) and `glowmoth` (a
-game in a window, section 8). `user/rust/lib/` (crates programs use) and
-`user/rust/patches/` (section 8) are not programs. They go on the
+`rusthello` (a cargo crate) and `rusttests` (one file). `user/rust/lib/`
+(the kovalen-window crate) and `user/rust/patches/` (section 8) are not
+programs: apps build with them through the SDK (section 10). The test
+programs go on the
 **test images only** - every image made from `build/limine-test.conf`, with
 their own list of hashes `build/test/hashes.b2` (make_iso's sixth
 argument) - so `make` (kovalen.iso) and `make release`, whose list of
 hashes names every program in `PROGRAMS`, never need Rust installed. The
 test images, and so `make test`, do: without rustc or the musl target the
 build stops with a message saying what to install (from
-`tools/kovalen-rust-env.sh`). `wordcraft-cli`, built from WordCraft's
-fetched sources, has an image of its own (section 9).
+`tools/kovalen-rust-env.sh`). `glowmoth` (section 8.2) and
+`wordcraft-cli` (section 9) are apps in Kovalen-apps (section 10).
 
 ### 2.4 Apps outside this repository
 
-`make app-sdk` (docs/APPS-SDK.md) names the wrappers for an app
-repository: `KOVALEN_RUSTC`, `KOVALEN_CARGO`, `KOVALEN_RUST_CHECK` and
-`KOVALEN_RUST_NOTICES` (section 6). An app's Rust program is packed into
-its `.kapp` like a C one.
+`make app-sdk` (docs/APPS-SDK.md) names the wrappers, the check, the
+licence check and the window crates for an app repository; section 10
+says how a Rust app builds with them. An app's Rust program is packed
+into its `.kapp` like a C one.
 
 ## 3. The flags, and why
 
@@ -429,10 +435,13 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 softbuffer = { version = "=0.4.8", default-features = false }
 
 [patch.crates-io]   # Kovalen's back ends (tools/fetch_rust_crates.sh)
-winit = { path = "../../../build/rust/crates/winit-0.30.13" }
-softbuffer = { path = "../../../build/rust/crates/softbuffer-0.4.8" }
-raw-window-handle = { path = "../../../build/rust/crates/raw-window-handle-0.6.2" }
+winit = { path = "KOVALEN/build/rust/crates/winit-0.30.13" }
+softbuffer = { path = "KOVALEN/build/rust/crates/softbuffer-0.4.8" }
+raw-window-handle = { path = "KOVALEN/build/rust/crates/raw-window-handle-0.6.2" }
 ```
+
+(KOVALEN: the path to the Kovalen checkout; an app reaches it through a
+link, section 10.2.)
 
 ### 8.1 The layers
 
@@ -480,18 +489,29 @@ functions of the same name AND size (a static name need not be unique);
 anything else that makes one is still refused (`make rust-check-test`
 checks a raw call under a bridge helper's name).
 
-### 8.2 glowmoth, the test program
+### 8.2 glowmoth, the app that tests it
 
-`user/rust/glowmoth`: a small original game (fly a moth to the lanterns
-before they burn out; each one that goes out lets in another shade, and
-three touches end the night). It is a plain winit + softbuffer program -
-the same `main.rs` would build for Linux or Windows - drawing a 640x400
-picture scaled to the window (arrows or WASD, or the pointer; Enter or a
-click starts, Space pauses, Esc quits). It is on the test images only
-(`RUST_PROGRAMS`).
+Kovalen-apps' `glowmoth/` (an installed app since 24 December 2026;
+before, `user/rust/glowmoth` on the test images): a small original game
+(fly a moth to the lanterns before they burn out; each one that goes out
+lets in another shade, and three touches end the night). It is a plain
+winit + softbuffer program - the same `main.rs` would build for Linux or
+Windows - drawing a 640x400 picture scaled to the window (arrows or WASD,
+or the pointer; Enter or a click starts, Space pauses, Esc quits).
 
-`glowmoth --selftest [--golden-out DIR]` (KTEST
-`rust_window_game_plays_resizes_and_closes`, `src/proc/rust_window_test.c`):
+Two tests, both with `glowmoth.kapp` installed (Kovalen-apps' `make
+test-glowmoth`):
+
+* `glowmoth --selftest --unattended`, app.conf's selftest line, run by
+  the app test runner (docs/APPS-SDK.md section 3): steps 1 and 2 below,
+  then 30 frames with the nonstop thread of step 3 running, then the
+  program closes its last window inside the loop itself (where step 3's
+  Alt+F4 comes), opens a new one and ends.
+* `glowmoth --selftest [--golden-out DIR]`, KTEST
+  `rust_window_game_plays_resizes_and_closes` (`src/proc/rust_window_test.c`),
+  which installs the package itself (test/app_install.h), runs the
+  program by its name as an installed app and uninstalls it after; with
+  no package on the test disk it says so and passes:
 
 1. The game alone: its rules (a lantern scores, a pause stops the game,
    keys and the pointer move the moth, a shade costs one life and not
@@ -531,16 +551,20 @@ FILE.ppm` sent to the socket then takes the picture.
 linked with `-g`, 1,088,968 shipped (`strip --strip-debug`) and 887,152
 with `strip --strip-all` - about 380 KB more than `rusthello` stripped
 the same way, for winit, softbuffer, the game, its self-test and the window client.
+`glowmoth.kapp` is about 500 KB (the program, its icon and its licence
+notices, deflated).
 
 **Licences** (`cargo metadata` on the program; nothing GPL, LGPL, AGPL or
 MPL): winit Apache-2.0; softbuffer, bitflags, smol_str MIT OR Apache-2.0;
 raw-window-handle, cursor-icon MIT OR Apache-2.0 OR Zlib; dpi Apache-2.0
 AND MIT; tracing, tracing-core, cfg_aliases MIT; pin-project-lite
 Apache-2.0 OR MIT; kovalen-window and glowmoth MIT. Kovalen's changes to
-the three patched crates are under each crate's own licence. glowmoth is
-a test program, so no stick carries these yet; the first Rust program
-with a window that ships adds their notices (`tools/rust_notices.sh`) and
-`/res/licenses` entries.
+the three patched crates are under each crate's own licence. The
+package carries the notices: `licenses/crates.txt` (every linked crate
+with its licence texts, from `tools/rust_licence_check.py --notices`),
+Rust's std, libunwind and musl (`tools/rust_notices.sh`), and Kovalen's
+licence for kovalen-window. `/res/licenses` needs no entry: Kovalen's
+images do not carry it.
 
 ### 8.3 What is open
 
@@ -555,8 +579,12 @@ with a window that ships adds their notices (`tools/rust_notices.sh`) and
   (up to Kovalen's 8 per program), but only one is tested.
 - **The starvation test is weak** (K614): it runs a thread calling the
   library nonstop during play, but the old code passed it too.
-- **Building the test images fetches crates** from crates.io when
-  cargo's cache lacks them (K613).
+- **Building glowmoth fetches crates** from crates.io when cargo's cache
+  lacks them (K613; Kovalen's own test images no longer do: rusthello
+  has no dependencies).
+- **Kovalen's own `make test` no longer runs a Rust window program**: the
+  flat interface (`wm_flat.c`), kovalen-window and the patched crates are
+  tested by Kovalen-apps' `make test-glowmoth` (K625).
 - **Not on the Legion yet**; frame pacing and the picture's copy cost are
   measured there first (K612).
 
@@ -575,28 +603,35 @@ musl (sections 1-3). Nothing in Kovalen's musl or kernel needed a Rust
 or WordCraft special case; the one kernel change is the size cap on a
 program file (`PROGRAM_FILE_MAX`, 16 to 128 MiB: the pages are mapped on
 first touch from the file's page cache, so a big file costs no memory by
-itself).
+itself). The cap holds for every program, from `/bin` or an installed
+app, so the app needs it.
+
+Since 24 December 2026 it is an app of Kovalen-apps (`wordcraft/`, the
+app `wordcraft-cli` in `wordcraft.kapp`), installed like any other
+(`install wordcraft.kapp`); no Kovalen image carries it.
 
 ### 9.1 How it is built
 
-`user/rust/wordcraft.mk` (included by `rust.mk`; `make
-build/rust/bin/wordcraft-cli`):
+Kovalen-apps' `wordcraft/wordcraft.mk` (`make wordcraft` there), with
+the SDK's tools (section 10):
 
-1. `tools/fetch_wordcraft.sh` downloads GitHub's archive of commit
+1. `wordcraft/fetch_wordcraft.sh` downloads GitHub's archive of commit
    `c2505f8a` (WordCraft 0.22.0) into `external/` and checks its SHA-256
    (compared file by file with a git clone at that commit when the hash
-   was taken). It is unpacked into `build/wordcraft/src-COMMIT/`.
-2. `tools/fetch_wordcraft.sh --crates` runs `cargo fetch --locked` for
+   was taken). It is unpacked into `build/wordcraft-work/src-COMMIT/`.
+2. `wordcraft/fetch_wordcraft.sh --crates` runs `cargo fetch --locked` for
    Kovalen's target and the PC's (build scripts): the crates
    WordCraft's `Cargo.lock` names, every crates.io one checked against
    the SHA-256 in the lock file, the git ones (WordCraft's craft-libs,
    craft-ai-integrations, its egui and winit forks) at the full commit the
-   lock file names. They go into `build/wordcraft/cargo-home` (CARGO_HOME;
+   lock file names. They go into `build/wordcraft-work/cargo-home` (CARGO_HOME;
    about 1.1 GB with the unpacked sources), never into git.
-3. `tools/rust_licence_check.py` lists every crate the program links
-   (`cargo tree`, normal dependencies without procedural macros) with its
-   licence into `build/wordcraft/licences.txt` and stops the build on
-   anything not permissive (section 9.4).
+3. `tools/rust_licence_check.py` (`KOVALEN_RUST_LICENCES`) lists every
+   crate the program links (`cargo tree`, normal dependencies without
+   procedural macros) with its licence into
+   `build/wordcraft-work/licences.txt`, writes the licence texts for the
+   package, and stops the build on anything not permissive and not
+   accepted by the owner (section 9.4).
 4. `tools/kovalen-cargo rustc --release --locked --offline -p
    wordcraft-cli -- -C link-arg=-Wl,-z,stack-size=8388608`: WordCraft's
    own release profile (opt-level 3, thin LTO), nothing fetched, the lock
@@ -615,15 +650,19 @@ build folder); later builds only relink.
 
 ### 9.2 What works, and the tests
 
-The program is on an image of its own, `build/kovalen-wordcraft.iso`
-(`make test-wordcraft`, part of `make test`; `REPEAT=N`, `TEST_SMP=4`):
-74 MB as shipped, and boot files stay in RAM, so on the usual test images
-it would take 74 of the test machine's 256 MiB from every test (it did:
-`rusttests threads` stopped fitting its threads). The image carries
-everything the test image does plus `wordcraft-cli`, and runs only the
-seven KTESTs of `src/proc/wordcraft_test.c` (on the other test images
-they say the program is not there; on an image that asks for them its
-absence fails them):
+Kovalen-apps' `make test-wordcraft` (`REPEAT=N`, `TEST_SMP=4`) puts
+`wordcraft.kapp` on the test disk (TEST_KAPPS) and runs, on the usual
+test image, first the app runner (install, the selftest line `wordcraft-cli
+info .../selftest.md`, uninstall), then the seven KTESTs of
+`src/proc/wordcraft_test.c` (`KTEST=wordcraft_cli`). Each installs the
+package itself (test/app_install.h) into a RAM apps folder, runs
+`wordcraft-cli` by its name as an installed app, and uninstalls it, so
+the 74 MB are in RAM only while a test runs. Without the package they
+say so and pass; asked for by name (`ktest=wordcraft...`), a missing
+package fails them. (Until 24 December 2026 the program was a boot file
+on an image of its own, `make test-wordcraft` in this repository: boot
+files stay in RAM, and 74 of the test machine's 256 MiB on every test
+image had broken `rusttests threads`.)
 
 | KTEST | What it checks |
 |---|---|
@@ -635,11 +674,9 @@ absence fails them):
 | `wordcraft_cli_refuses_broken_word_files_cleanly` | `text` and `convert` to PDF of an empty file, 8 KiB of garbage, the sample cut in half, without its last 100 bytes, a ZIP whose directory lies, without its first third: exit 1 with WordCraft's message ("not a valid zip package: ..."), nothing written, in about 0.3 s; the sample with 1 KiB overwritten: read as far as it goes (exit 0) or refused; afterwards the program still works |
 | `wordcraft_cli_answers_version_and_usage_errors` | `--version`, a usage error (exit 2), a missing file (exit 1) |
 
-Runs (23 December 2026, QEMU without KVM, 256 MiB, `make test-wordcraft
-REPEAT=2`, each test twice in one boot): 1 processor 14/14, 4 processors
-14/14, the page's hash the same in every run. On the usual test image the
-seven say the program is not there, and the Rust tests pass as before
-(`KTEST=rust_,a_rust,answers_version`, 15/15).
+Runs as an installed app (24 December 2026, QEMU without KVM, 256 MiB,
+Kovalen-apps' `make test-wordcraft REPEAT=2`, each test twice in one
+boot): with the app runner first (install, selftest, uninstall) 4/4 + 14/14 on 1 processor and 4/4 + 14/14 on 4 processors, the page's hash the same in every run.
 
 The environment is fixed for the tests (`WORDCRAFT_REGION=en-GB`: A4 paper
 whatever the locale), so the page hash does not depend on the machine's
@@ -676,6 +713,16 @@ ICU (K621).
 Opening a document costs about 1.4 s more than starting the program; not
 broken down (K624).
 
+**As an installed app** (24 December 2026, the same machine, 1
+processor): `wordcraft.kapp` is 27,977,940 bytes (deflated; the program
+73,595,864 bytes installed). Installing it takes 5.7-6.5 s (unpacked,
+made root's, hashed). The first start after the install hashes the whole
+app again (the hash rule, at its start): `--version` takes 1.16-1.18 s
+then, and 0.16-0.17 s at the next start, which the verdict cache
+answers - about 1.0 s for the hash of 74 MB, once per install and per
+boot (the cache is in memory; K621). The times above, measured as a boot
+file, are the cached starts'.
+
 **Memory** (sampled every 10 ms by the test): to PDF at most 15 MiB
 promised and 5.2 MiB of private pages in RAM; to PNG at most 26 MiB
 promised and 14 MiB in RAM. The program's code and constants are shared
@@ -686,7 +733,9 @@ there.
 
 WordCraft is MIT OR Apache-2.0 (Kovalen takes it under MIT).
 `tools/rust_licence_check.py` checks every crate it links at every
-build; `build/wordcraft/licences.txt` is the full list (343 crates). By
+build; the package's `licenses/crates-list.txt` is the full list (344
+crates; 343 before the checker ran cargo with Kovalen's flags, which
+brings in `errno` for rustix on libc). By
 licence (each crate counted once, a choice like "MIT OR Apache-2.0"
 under its first):
 
@@ -704,9 +753,10 @@ under its first):
   `same-file`, `aho-corasick` (Unlicense OR MIT).
 - **MPL-2.0: `option-ext` 0.2.0** (through `dirs` 7, used by
   craft-ai-agents for the user's folders). File-level copyleft: linking
-  the unchanged file is allowed, its source stays available. On the test
-  image only; the owner decides before anything that ships links it
-  (K620).
+  the unchanged file is allowed, its source stays available. The owner
+  accepted it (K620, 24 December 2026): the app's make file passes
+  `--accept option-ext=MPL-2.0` to the checker, and the package carries
+  the crate's whole source (`licenses/option-ext-0.2.0/`).
 - The fonts WordCraft embeds (19 files, 5.6 MB): Source Sans 3 and Source
   Serif 4 (Adobe), Inter and JetBrains Mono, all SIL OFL 1.1 in
   WordCraft's copies (their texts are in its `assets/fonts/`). OFL allows
@@ -716,8 +766,12 @@ Nothing GPL, LGPL or AGPL is linked (`self_cell`, "Apache-2.0 OR
 GPL-2.0-only", is not in the program). `fontconfig` is not linked either:
 the crate that would use it loads it with `dlopen` at run time, which a
 static Kovalen program cannot do, and WordCraft falls back to its bundled
-fonts. wordcraft-cli is on a test image only: no stick carries it, so
-`/res/licenses` has no entry for it yet.
+fonts. The package carries the notices (`licenses/`): WordCraft's
+licences, NOTICE and ATTRIBUTION; `crates.txt` (every linked crate, its
+licence, authors and its source's licence texts); the fonts' OFL texts;
+option-ext's source; Rust's std, libunwind and musl; and `SOURCE.txt`,
+where the exact sources are. No Kovalen image carries it, so
+`/res/licenses` has no entry for it.
 
 ### 9.5 Not done, and open
 
@@ -729,3 +783,72 @@ fonts. wordcraft-cli is on a test image only: no stick carries it, so
   its own parsers upstream) - K623.
 - Size (K621) and the time to open a document (K624).
 - On the Legion: not run yet.
+
+## 10. Rust apps: building against the SDK
+
+A Rust program that ships is an app (docs/APPS-SDK.md): built in its own
+repository against `make app-sdk`, packed into a `.kapp`, installed with
+`install FILE.kapp`, started by its name and checked by the hash rule at
+its start like any app. Kovalen-apps' `glowmoth/` (a crate of its own
+with windows) and `wordcraft/` (a program built from fetched sources,
+unchanged) are the two models; their `.mk` files hold every step.
+
+### 10.1 The steps
+
+1. **Build** with `KOVALEN_CARGO` (or `KOVALEN_RUSTC` for one file):
+   `cargo build --release --locked --offline` after `cargo fetch
+   --locked`, with the crate's committed `Cargo.lock` (every crates.io
+   crate pinned by SHA-256), the target folder under the app
+   repository's `build/`. Pin the tool chain with a
+   `rust-toolchain.toml` in the crate if the app needs one version.
+2. **Check the program** with `KOVALEN_RUST_CHECK PROGRAM
+   KOVALEN_MUSL_LIBC` (and `KOVALEN_MUSL_BRIDGE_LIB` as a third argument
+   for a program with windows): the Kovalen mark, static, W^X, no raw
+   system call outside musl and the bridge (section 3.3). A program that
+   fails it is not packed.
+3. **Check the licences** with `KOVALEN_RUST_LICENCES MANIFEST PACKAGE
+   --list FILE --notices DIR`: every crate linked (cargo tree, run with
+   Kovalen's flags so `cfg(kovalen)` decides which target-specific crates
+   are in), each licence against PLAN.md section 7 and the permissive
+   list in the script; anything else stops the build. A crate under a
+   licence the owner must accept (MPL-2.0) passes only with `--accept
+   CRATE=LICENCE` in the app's make file, next to the PLAN.md row that
+   records the decision (wordcraft: `option-ext=MPL-2.0`, K620). `DIR/
+   crates.txt` holds every crate with its licence, authors and the
+   licence texts of its source, each text once.
+4. **Pack** the program (`strip --strip-debug`, as Kovalen ships every
+   program: the symbol table stays for crash reports), its `app.conf`
+   (with `selftest` and `network`), its icon, and `licenses/`:
+   `crates.txt`, the list, and `KOVALEN_RUST_NOTICES`' `rust-std.txt`,
+   `libunwind.txt` and `musl.txt`; then `KOVALEN_MAKE_KAPP`.
+5. **Test**: the app runner runs the `selftest` line installed; Kovalen
+   may keep deeper KTESTs that install the package themselves
+   (docs/APPS-SDK.md section 3): `make -C KOVALEN test-one KTEST=...
+   TEST_KAPPS=/abs/app.kapp`.
+
+### 10.2 Windows
+
+A program with winit and softbuffer needs Kovalen's patched crates and
+the kovalen-window crate. `make -C $(KOVALEN_ROOT) rust-sdk` makes them
+(`tools/fetch_rust_crates.sh`: crates.io's `.crate` files by SHA-256,
+patched, in `build/rust/crates`) with the bridge they link; `make
+app-sdk` does not, so that an app without Rust never fetches crates. The
+patched crates name kovalen-window by its place in the checkout
+(`../../../../user/rust/lib/kovalen-window`), so the app reaches all four
+through ONE link to the Kovalen checkout - glowmoth.mk makes
+`build/kovalen-sdk -> KOVALEN_ROOT` - and its `Cargo.toml` names them
+under that link:
+
+```toml
+[dependencies]
+kovalen-window = { path = "../build/kovalen-sdk/user/rust/lib/kovalen-window" }
+[patch.crates-io]
+winit = { path = "../build/kovalen-sdk/build/rust/crates/winit-0.30.13" }
+softbuffer = { path = "../build/kovalen-sdk/build/rust/crates/softbuffer-0.4.8" }
+raw-window-handle = { path = "../build/kovalen-sdk/build/rust/crates/raw-window-handle-0.6.2" }
+```
+
+Cargo then sees one kovalen-window (two paths to it would be two crates
+with the same `links`, which cargo refuses). `KOVALEN_MUSL_BRIDGE` must
+be in the environment of the build: kovalen-window's build script links
+`libkovalen-musl.a` from that folder.

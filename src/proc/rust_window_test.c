@@ -2,10 +2,11 @@
  * rust_window_test.c - a Rust program in a Kovalen window (docs/RUST.md
  * section 8, PLAN.md "Rust step 4").
  *
- * glowmoth (user/rust/glowmoth) is an ordinary winit + softbuffer program
- * - a small original game - built with tools/kovalen-cargo, where winit
- * and softbuffer carry Kovalen's back ends (user/rust/patches/) over the
- * kovalen-window crate and the C window library (user/wm/wm_flat.c). Its
+ * glowmoth (Kovalen-apps' glowmoth/, an installed app) is an ordinary
+ * winit + softbuffer program - a small original game - built with
+ * tools/kovalen-cargo against the app SDK, where winit and softbuffer carry
+ * Kovalen's back ends (user/rust/patches/) over the kovalen-window crate
+ * and the C window library (user/wm/wm_flat.c). Its
  * --selftest checks the game alone (its rules and three golden pictures),
  * then in a real window what a careless program may do: a 1x1 and a
  * 100000x100000 window, a buffer too big for softbuffer, a picture for a
@@ -22,7 +23,13 @@
  * its last window inside the loop, opens a new one and ends cleanly.
  * The program's exit code says what it missed (bits, main.rs); 0 is all.
  *
- * The program is on the test images only (GNUmakefile RUST_PROGRAMS).
+ * The program is not on any image: the test installs glowmoth.kapp from
+ * the host disk (test/app_install.h) the owner's way, runs it by its name
+ * as an installed app (the hash rule checks it at its start), and
+ * uninstalls it. Kovalen-apps' `make test-glowmoth` puts the package
+ * there (TEST_KAPPS); without it the test says so and passes, as every
+ * app's test does. The same package's own self-test (`glowmoth --selftest
+ * --unattended`, app.conf) runs under the app test runner.
  */
 #include <stdint.h>
 #include "proc/process.h"
@@ -37,6 +44,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "test/ktest.h"
+#include "test/app_install.h"
 
 #define OUT             "/tmp/rust-window-test.out"
 #define OUT_MAX         (1u << 14)
@@ -240,10 +248,9 @@ static void stop_desktop(struct process *desktop)
 
 /* ---------------------------------------------------------- the test -- */
 
-KTEST(rust_window_game_plays_resizes_and_closes)
+/* The game played, installed (the KTEST below does the installing). */
+static void play_glowmoth(struct ktest_context *ktest_ctx)
 {
-    if (screen_width() == 0)
-        return;                         /* no screen on this machine */
     forget_files();
     struct process *desktop = start_desktop();
     KCHECK(desktop != NULL);
@@ -306,4 +313,24 @@ KTEST(rust_window_game_plays_resizes_and_closes)
     KCHECK(shown);
     KCHECK(on_screen);
     KCHECK_EQ(code, 0);
+}
+
+KTEST(rust_window_game_plays_resizes_and_closes)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    char path[FILE_PATH_MAX];
+    if (!ktest_app_kapp("glowmoth.kapp", path))
+        return;                         /* Kovalen-apps' make test-glowmoth */
+    struct ktest_app_env env;
+    KCHECK_EQ(ktest_app_setup(&env), 0);
+    uint64_t start = timer_uptime_ms();
+    int installed = ktest_app_install(path);
+    kprintf("    glowmoth.kapp installed in %lu ms\n", (unsigned long)(timer_uptime_ms() - start));
+    if (installed == 0)
+        play_glowmoth(ktest_ctx);       /* its checks end only it */
+    int removed = installed == 0 ? ktest_app_uninstall("glowmoth") : 0;
+    ktest_app_teardown(&env);
+    KCHECK_EQ(installed, 0);
+    KCHECK_EQ(removed, 0);
 }
