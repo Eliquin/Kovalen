@@ -136,6 +136,24 @@ long __kv_futex(long address, long op, long value, long timeout, long address2, 
 __attribute__((__visibility__("hidden")))
 long __kv_mmap(long address, long length, long prot, long flags, long fd, long offset);
 
+/* A read (writing 0) or write (1) on descriptor fd did all there was to
+ * do now - EAGAIN, or fewer bytes than asked - or an accept took a
+ * connection: an edge-triggered epoll entry for it may report again, as
+ * Linux reports a new edge when new data or room comes (src/kovalen/
+ * events.c, K645). */
+__attribute__((__visibility__("hidden")))
+void __kv_again(long fd, int writing);
+
+/* After a read or write of `size` bytes on fd that gave r: EAGAIN or a
+ * short transfer re-arms (above). A full one doesn't: there may be more,
+ * and an edge-triggered program reads on until it is short. 0 (the end)
+ * doesn't either: the end is reported once. */
+static __inline void __kv_rearm(long fd, int writing, long r, unsigned long size)
+{
+	if (r == -11 /* EAGAIN */ || (r > 0 && (unsigned long)r < size))
+		__kv_again(fd, writing);
+}
+
 /* read(2) on a file or pipe: one Kovalen call. Everything else (the
  * console, sockets, descriptors 0-2 not looked at yet, bad ones) goes
  * through the slow path. */
@@ -144,8 +162,12 @@ static __inline long __kv_read(long fd, long buffer, long size)
 	if ((unsigned long)fd < KV_FD_MAX) {
 		unsigned long long e = __atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED);
 		unsigned kind = KV_FD_KIND(e);
-		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_WRONLY))
-			return __kv_rw_err(__kv_raw3(KV_SYS_FILE_READ, KV_FD_HANDLE(e), buffer, size));
+		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_WRONLY)) {
+			long r = __kv_rw_err(__kv_raw3(KV_SYS_FILE_READ, KV_FD_HANDLE(e), buffer, size));
+			if (kind == KV_FD_PIPE)     /* (a file is never in an epoll) */
+				__kv_rearm(fd, 0, r, (unsigned long)size);
+			return r;
+		}
 	}
 	return __kv_read_slow(fd, (void *)buffer, size);
 }
@@ -155,8 +177,12 @@ static __inline long __kv_write(long fd, long data, long size)
 	if ((unsigned long)fd < KV_FD_MAX) {
 		unsigned long long e = __atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED);
 		unsigned kind = KV_FD_KIND(e);
-		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_RDONLY))
-			return __kv_rw_err(__kv_raw3(KV_SYS_FILE_WRITE, KV_FD_HANDLE(e), data, size));
+		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_RDONLY)) {
+			long r = __kv_rw_err(__kv_raw3(KV_SYS_FILE_WRITE, KV_FD_HANDLE(e), data, size));
+			if (kind == KV_FD_PIPE)     /* (a file is never in an epoll) */
+				__kv_rearm(fd, 1, r, (unsigned long)size);
+			return r;
+		}
 		if (kind == KV_FD_CONSOLE)
 			return __kv_raw3(KV_SYS_CONSOLE_WRITE, data, size, 0);
 	}

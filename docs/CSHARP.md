@@ -272,8 +272,32 @@ OpenSSL's, which Kovalen hasn't: the first use prints "No usable version
 of libssl was found" and ends the program with SIGABRT's code
 (`cstests crypto-refused` checks it); secure random bytes come from
 musl's `getrandom` (cstests' `SystemRandom`), TLS from kv_tls through a
-binding of the program's own (K644); sockets and `HttpClient` untested (K645);
-`FileSystemWatcher` (K645); the Legion (K646).
+binding of the program's own (K644); an anonymous `MemoryMappedFile`
+(.NET makes a temporary file and removes its name while open, which the
+RAM file system refuses: an `IOException`, K760); named pipes and
+Unix-domain sockets (Kovalen has no AF_UNIX: a `SocketException` or
+`IOException`); named mappings (.NET refuses them on Unix);
+`FileSystemWatcher` (no inotify: turning it on throws, and it raises no
+made-up events); the Legion (K646).
+
+What K645 added and checks (`cstests sockets`, `http`, `mapped`, `pipes`,
+`watcher`): TCP and UDP on 127.0.0.1, blocking and through .NET's async
+socket engine (accept, connect, send, receive, the peer's close, timeouts,
+a refused connection); `HttpClient` GET and POST to a server of the test's
+own (plain HTTP); a file mapped shared, written by one view, seen by
+another and in the file after; a read-only view refusing writes; 256 kB
+through an anonymous pipe; `Console.ReadKey` without a terminal refused.
+The async engine needed fixes in musl's epoll (docs/MUSL.md 5.6): a
+socket added while the engine already waited was not seen (every async
+socket call hung); `EPOLLET` was reported level-triggered (an idle
+connected socket kept the engine busy: 1012 ms of CPU a second, now 2 ms,
+measured by the test); a closed socket stayed in the epoll (the next
+socket given its number failed to register: EEXIST); and an EAGAIN that
+re-arms an edge-triggered entry now wakes the waiting engine. And the
+C# programs now relink when Kovalen's musl changes (`Kovalen.props`):
+before, a fix in musl reached them only with a change of their own.
+Not yet seen: `Console.ReadKey` and the window size
+on a real terminal, and the window mode of Kovalen.Kui apps (K645).
 
 ## 6. Tests
 
@@ -322,6 +346,8 @@ runs the programs on Kovalen:
   ends with the runtime's refusal or runs, never hangs, and leaves
   nothing promised behind.
 - `a_csharp_kui_counter_draws_the_c_counters_pixels`: section 7.
+- `csharp_sockets_and_http_work_on_loopback`,
+  `csharp_mapped_files_pipes_and_refusals_work`: K645, above.
 - `csharp_gc_soak_keeps_its_regions_few`: 150 rounds of allocating and
   dropping 16 MiB with decommitting collections while the program's
   region count is sampled (at most 76 seen in four runs; K651).

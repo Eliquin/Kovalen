@@ -211,8 +211,11 @@ static void row_look(const struct view *v, const struct tab *t, uint64_t line,
                 o->fg = background;
             }
         }
-        if (selection && col >= sel_from && col < sel_to)
+        if (selection && col >= sel_from && col < sel_to) {
             o->bg = 0xFF000000u | sc->selection;
+            if (sc->selection_text != 0)        /* high contrast: black on cyan */
+                o->fg = sc->selection_text;
+        }
         if (cursor_line && col == g->col && !t->ended) {
             if (!v->focused) {
                 o->decoration = DECO_OUTLINE;

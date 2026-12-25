@@ -193,7 +193,7 @@ static struct mutex family_open_mutex = MUTEX_INIT(family_open_mutex, "input fam
 INPUT_SYSCALL(sys_input_open)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    if ((a1 & ~(uint64_t)INPUT_OPEN_SECURE) != 0)
+    if ((a1 & ~(uint64_t)(INPUT_OPEN_SECURE | INPUT_OPEN_MEDIA_KEYS)) != 0)
         return -EINVAL;
     bool on_top = (a1 & INPUT_OPEN_SECURE) != 0;
     struct process *self = process_current();
@@ -209,6 +209,7 @@ INPUT_SYSCALL(sys_input_open)
     input_client_init(&handle->client, handle->name);
     handle->client.owner_pid = process_pid(self);
     handle->client.owner_agent = process_cred(self).agent;
+    handle->client.media_keys = (a1 & INPUT_OPEN_MEDIA_KEYS) != 0;
 
     if (on_top) {
         err = input_grab_secure(&handle->client);

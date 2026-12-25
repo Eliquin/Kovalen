@@ -100,12 +100,14 @@
     <RuntimeHostConfigurationOption Include="Kovalen.Props.Version" Value="1" />
   </ItemGroup>
 
-  <!-- NativeAOT relinks only when its objects or libraries change; the link
-       wrapper and the two files it links in (docs/CSHARP.md section 2.4)
-       count too: when either is newer than the program, the program goes,
-       so LinkNative runs again. -->
+  <!-- NativeAOT relinks only when its objects or its own libraries change;
+       the link wrapper, the two files it links in (docs/CSHARP.md section
+       2.4) and Kovalen's musl (libc.a, crt1.o: a fix there must reach the
+       C# programs too - K645 found them linked with an older one) count
+       too: when any is newer than the program, the program goes, so
+       LinkNative runs again. -->
   <Target Name="KovalenRelinkWhenTheLinkerChanges" BeforeTargets="LinkNative"
-          Inputs="$(KovalenRoot)tools/kovalen-dotnet-link;$(KovalenRoot)tools/kovalen_dotnet_cookie.c;$(KovalenRoot)tools/kovalen_dotnet_random.c"
+          Inputs="$(KovalenRoot)tools/kovalen-dotnet-link;$(KovalenRoot)tools/kovalen_dotnet_cookie.c;$(KovalenRoot)tools/kovalen_dotnet_random.c;$(KovalenRoot)build/musl/sysroot/lib/libc.a;$(KovalenRoot)build/musl/sysroot/lib/crt1.o"
           Outputs="$(NativeBinary)">
     <Delete Files="$(NativeBinary)" />
   </Target>

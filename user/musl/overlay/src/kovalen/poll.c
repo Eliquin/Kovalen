@@ -144,9 +144,15 @@ static long look(struct kv_pollfd *fds, long n, struct kv_wait_build *b, int *co
 	return ready;
 }
 
+/* A wait's place for __kv_poll_wake's handle: when it is ready the poll
+ * returns what it has (maybe 0) instead of looking again. */
+#define SLOT_RETURN (-2)
+
 /* timeout_ms < 0: no timeout. `mask`: ppoll's signal mask for the wait,
- * or 0 to keep the thread's. */
-hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t *mask)
+ * or 0 to keep the thread's. `wake`: a pipe handle (or -1) whose
+ * readability ends the poll early - epoll's "the list changed" (events.c),
+ * so a member added while a thread waits is looked at at once. */
+static long poll_core(void *fds_in, long n, long timeout_ms, const uint64_t *mask, int wake)
 {
 	struct kv_pollfd *fds = fds_in;
 	if (n < 0 || n > KV_FD_MAX)
@@ -159,10 +165,19 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 	/* Each turn looks at everything again (what woke the wait may be
 	 * an object's wake-up only), then waits once. */
 	for (;;) {
-		int console;
+		int console, wake_lost = 0;
 		long ready = look(fds, n, &b, &console);
 		if (ready < 0)
 			return ready;
+		if (wake >= 0 && !ready) {
+			if (b.count < HANDLE_WAIT_MAX) {
+				b.items[b.count] = (struct handle_wait){ wake, HANDLE_READABLE, 0, 0 };
+				b.slot[b.count++] = SLOT_RETURN;
+			} else {
+				b.slices = 1;   /* no room: the caller looks again each slice */
+				wake_lost = 1;
+			}
+		}
 		long wait = timeout_ms;
 		if (ready) {
 			wait = 0;
@@ -176,7 +191,7 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 		if (fruitless >= 2) {
 			int kept = 0;
 			for (int k = 0; k < b.count; k++) {
-				if (b.slot[k] < 0)
+				if (b.slot[k] == -1)
 					continue;
 				b.items[kept] = b.items[k];
 				b.slot[kept++] = b.slot[k];
@@ -207,9 +222,14 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 			              &sigs);
 			if (r < 0)
 				return __kv_err(r);
+			int changed = 0;
 			for (int k = 0; r > 0 && k < b.count; k++) {
 				if (!b.items[k].ready)
 					continue;
+				if (b.slot[k] == SLOT_RETURN) {
+					changed = 1;
+					continue;
+				}
 				if (b.slot[k] < 0) {
 					woke = 1;
 					continue;
@@ -222,6 +242,8 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 				}
 			}
 			woke |= sigs.pending != 0;
+			if (changed)
+				return ready;   /* the caller's list changed: it looks again */
 		}
 		if (console >= 0 && !ready) {
 			int r = __kv_console_ready(slice);
@@ -247,7 +269,21 @@ hidden long __kv_poll_mask(void *fds_in, long n, long timeout_ms, const uint64_t
 		if (timeout_ms > 0 && __kv_monotonic_ns() >= deadline && !woke)
 			return 0;
 		fruitless = woke ? fruitless + 1 : 0;
+		/* In slices with a wake handle that found no room: return, so
+		 * the caller can see a changed list. */
+		if (wake_lost && wait != 0)
+			return 0;
 	}
+}
+
+hidden long __kv_poll_mask(void *fds, long n, long timeout_ms, const uint64_t *mask)
+{
+	return poll_core(fds, n, timeout_ms, mask, -1);
+}
+
+hidden long __kv_poll_wake(void *fds, long n, long timeout_ms, const uint64_t *mask, int wake)
+{
+	return poll_core(fds, n, timeout_ms, mask, wake);
 }
 
 hidden long __kv_poll(void *fds, long n, long timeout_ms)

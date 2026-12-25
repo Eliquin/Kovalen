@@ -740,13 +740,48 @@ and `process/posix_spawn{,p}.c`.
     another epoll is looked at, then its members' own wake-ups (their
     handles, readiness pipes, signal sets, nested epolls) join the outer
     wait, so it wakes at once too (K245). Each turn of a wait looks at
-    everything again, so such a wake-up only needs to be a hint. A member
-    added while someone already waits is seen at that wait's next wake-up.
-    `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
-    correct for programs that read until EAGAIN, as edge-triggered use
-    requires, with more wake-ups; an entry whose fd was closed (or now
-    names something else) is dropped, where Linux watches the open file
-    while any duplicate lives (K245).
+    everything again, so such a wake-up only needs to be a hint. The
+    epoll's own pipe says "the list changed": `epoll_ctl` ADD or MOD puts
+    its byte while a thread waits in `epoll_wait`, which looks at the new
+    list at once (K645: .NET's socket engine waits before it adds its
+    sockets, and hung); with several threads waiting on one epoll one of
+    them sees it at once, the others at their next wake-up, and an epoll
+    inside a poll at that poll's next wake-up. `EPOLLONESHOT` is kept.
+    `EPOLLET` (K645): a reported condition of an edge-triggered entry is
+    neither reported nor waited for again until that side re-arms. Linux
+    reports a new edge when new data or room comes, which the layer can't
+    see, so it re-arms where the program has done all there was: a read
+    or receive that said EAGAIN or gave fewer bytes than asked, or any
+    accept, re-arms the read side; a write or send that said EAGAIN or
+    took fewer bytes, or a connect that said EINPROGRESS, the write side
+    ("fewer" against the program's own total: `sendmsg` and `recvmsg`
+    with several buffers gather at most 64 KiB at once)
+    (`__kv_again`, a count per descriptor and side, bumped by the read,
+    write, socket and accept paths and `__kv_dispatch`); a hang-up or
+    error re-arms with either; `EPOLL_CTL_MOD` re-arms it too. The first
+    re-arm of a side an entry sits out also wakes the waiters of every
+    epoll, which look again (a thread already waiting would otherwise
+    sleep through the data); later ones don't, until the next report, so a
+    busy socket costs one wake-up per report. So "read until EAGAIN"
+    (.NET, mio, libuv) and "stop at a short read or write" (nginx) both
+    work, and an idle connected socket (always writable) isn't reported
+    without end, as it was level-triggered (1012 ms of CPU in a second in
+    .NET's engine; 2 ms now). A re-armed side that is still ready is
+    reported again where Linux would wait for new data: a spare wake-up,
+    which EPOLLET programs take. A closed descriptor (`close`, or replaced
+    by `dup2`) leaves every epoll at once, as on Linux - only its own
+    entries, matched by number and file, so a descriptor another thread
+    opens with the same number meanwhile keeps its entry, and its
+    reported bits are left alone (a stale one costs a spare wake-up); an
+    ADD over an entry left for an earlier file replaces it, and an
+    `epoll_ctl` on a descriptor closed while it ran says EBADF. A report after a wait goes
+    only to the entry that was looked at (an ADD number per entry), and
+    `epoll_ctl` and `epoll_wait` hold the epoll for the call, so a close
+    of it by another thread frees nothing under them (K645 review). An
+    entry whose fd was closed (or now names another file) is dropped,
+    where Linux watches the open file while any duplicate lives (K245);
+    `fcntl`'s flags (`O_NONBLOCK`, `FD_CLOEXEC`) don't make it another
+    file.
 * **memfd_create**: a file in `/dev/shm` with no name
   (`SYS_FILE_OPEN("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE)`,
   K246): made and opened in one step under the file system's lock, so no
@@ -1133,9 +1168,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |
 | `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
-| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
+| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLET edge-triggered by EAGAIN re-arming (section 5.6), EPOLLEXCLUSIVE accepted; ADD and MOD wake a waiting `epoll_wait` |
 | `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set atomically with the wait as `ppoll`'s |
-| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
+| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), plus the epoll's "list changed" pipe |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
 | `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |

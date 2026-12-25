@@ -80,6 +80,12 @@ static const uint8_t set1_e0[0x5E] = {
     [0x4F] = KEY_END, [0x50] = KEY_DOWN, [0x51] = KEY_PAGE_DOWN,
     [0x52] = KEY_INSERT, [0x53] = KEY_DELETE,
     [0x5B] = KEY_LEFT_SUPER, [0x5C] = KEY_RIGHT_SUPER, [0x5D] = KEY_MENU,
+    /* The media keys (K541): what keyboards with them and laptops' Fn keys
+     * send (Microsoft's "Keyboard Scan Code Specification", the consumer
+     * keys' set 1 codes). */
+    [0x10] = KEY_MEDIA_PREVIOUS, [0x19] = KEY_MEDIA_NEXT, [0x20] = KEY_VOLUME_MUTE,
+    [0x22] = KEY_MEDIA_PLAY_PAUSE, [0x24] = KEY_MEDIA_STOP,
+    [0x2E] = KEY_VOLUME_DOWN, [0x30] = KEY_VOLUME_UP,
 };
 
 void scancode_decoder_reset(struct scancode_decoder *decoder)

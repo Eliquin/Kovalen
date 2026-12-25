@@ -1430,7 +1430,16 @@ int terminal_scene(int which, struct gfx_surface *s)
         s->pixels = NULL;
         return r;
     }
-    r = kui_app_frame(a, SCENE_W, SCENE_H);
+    if (which == SCENE_CONTRAST) {
+        /* as Settings > Accessibility would send it (kui_app_follow) */
+        struct kui_choices c = *kui_get_choices(kui_app_ui(a));
+        c.size = sizeof c;
+        c.high_contrast = true;
+        r = kui_set_choices(kui_app_ui(a), &c);
+        which = SCENE_TABS;
+    }
+    if (r == 0)
+        r = kui_app_frame(a, SCENE_W, SCENE_H);
     /* as a person would get there: messages to the update */
     struct kui_msg m = { .size = sizeof m, .source = KUI_SOURCE_PROGRAM };
     switch (which) {

@@ -23,7 +23,9 @@
  *                         -ECANCELED (the person stopped it), 8 on -EIO;
  *                         or is killed meanwhile (the test's point)
  *   mictest tone          records a second and checks it is the 1 kHz tone
- *                         tests/run-tests.sh feeds QEMU's line in
+ *                         tests/run-tests.sh feeds QEMU's line in - at the
+ *                         microphone's 48 kHz, then resampled by the kernel
+ *                         to 16 kHz (mono) and 44.1 kHz (stereo) (K662)
  */
 #include "kovalen.h"
 
@@ -52,13 +54,19 @@ static int failures;
 
 static int16_t samples[48000 * 2];      /* a second of stereo */
 
-static int open_capture(uint32_t channels, uint32_t buffer_ms)
+static int open_capture_at(uint32_t channels, uint32_t buffer_ms, uint32_t rate)
 {
     struct audio_capture_config c;
     memset(&c, 0, sizeof c);
     c.channels = channels;
     c.buffer_ms = buffer_ms;
+    c.rate = rate;
     return audio_capture_open(&c);
+}
+
+static int open_capture(uint32_t channels, uint32_t buffer_ms)
+{
+    return open_capture_at(channels, buffer_ms, 0);
 }
 
 static void test_arguments(void)
@@ -82,7 +90,14 @@ static void test_arguments(void)
     c.flags = 1;
     EXPECT(audio_capture_open(&c), -EINVAL);
     c.flags = 0;
-    c.reserved[4] = 1;
+    c.rate = AUDIO_CAPTURE_RATE_MIN - 1;            /* K662: 8000..48000 */
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.rate = AUDIO_CAPTURE_RATE_MAX + 1;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.rate = 96000;
+    EXPECT(audio_capture_open(&c), -EINVAL);
+    c.rate = 0;
+    c.reserved[3] = 1;
     EXPECT(audio_capture_open(&c), -EINVAL);
     EXPECT(audio_capture_open((void *)KERNEL_ADDRESS), -EFAULT);
     EXPECT(audio_capture_open(NULL), -EFAULT);
@@ -287,15 +302,20 @@ static int hold(void)
     }
 }
 
-/* tests/run-tests.sh feeds a 1 kHz sine, amplitude 8000, to the line in. */
-static int tone(void)
+/* tests/run-tests.sh feeds a 1 kHz sine, amplitude 8000, to the line in.
+ * Recorded at `rate` (0: the microphone's own) with `channels`: a second,
+ * the second half checked (the start may still be the input settling).
+ * A resampled 1 kHz is still 1000 zero crossings in half a second, and
+ * keeps its level (the filter passes it untouched). */
+static int tone_at(uint32_t rate, uint32_t channels)
 {
-    int s = open_capture(1, 0);
+    int s = open_capture_at(channels, 0, rate);
     if (s < 0) {
-        printf("mictest: can't record: %d\n", s);
+        printf("mictest: can't record at %u: %d\n", rate, s);
         return 100;
     }
-    size_t want = 48000 * 2, got = 0;            /* a second, mono */
+    uint32_t frames = rate != 0 ? rate : AUDIO_SAMPLE_RATE;
+    size_t want = (size_t)frames * channels * 2, got = 0;
     while (got < want) {
         long n = audio_capture_read(s, (uint8_t *)samples + got, want - got, AUDIO_READ_WAIT);
         if (n <= 0) {
@@ -304,22 +324,35 @@ static int tone(void)
         }
         got += (size_t)n;
     }
+    struct audio_capture_status st;
+    EXPECT(audio_capture_status(s, &st), 0);
+    EXPECT(st.rate, frames);
+    EXPECT(st.channels, channels);
+    EXPECT(st.buffer_frames, frames);           /* the default second */
     handle_close(s);
-    /* The second half (the start may still be the input settling). */
-    const int16_t *x = samples + 24000;
+    /* The second half, the left channel (stereo repeats a mono line in). */
+    size_t half = frames / 2;
     unsigned crossings = 0;
     int peak = 0;
-    for (size_t i = 1; i < 24000; i++) {
-        if ((x[i - 1] < 0) != (x[i] < 0))
+    for (size_t i = half + 1; i < frames; i++) {
+        int16_t a = samples[(i - 1) * channels], b = samples[i * channels];
+        if ((a < 0) != (b < 0))
             crossings++;
-        int v = x[i] < 0 ? -x[i] : x[i];
+        int v = b < 0 ? -b : b;
         if (v > peak)
             peak = v;
     }
-    printf("mictest: tone: %u zero crossings in 0.5 s (1 kHz: 1000), peak %d\n", crossings,
-           peak);
+    printf("mictest: tone at %u Hz, %u channel(s): %u zero crossings in 0.5 s "
+           "(1 kHz: 1000), peak %d\n", frames, channels, crossings, peak);
     CHECK(crossings >= 900 && crossings <= 1100);
     CHECK(peak >= 2000);
+    return failures;
+}
+
+static int tone(void)
+{
+    if (tone_at(0, 1) == 100 || tone_at(16000, 1) == 100 || tone_at(44100, 2) == 100)
+        return 100;
     return failures;
 }
 
