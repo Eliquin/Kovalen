@@ -224,7 +224,9 @@ static void backlight_firmware(void)
     else
         out("   Levels (_BCL):  not readable\n");
     if (fw->backlight_flags & HWINFO_BACKLIGHT_CURRENT)
-        out("   Now (_BQC):     %u\n", fw->backlight_current);
+        out("   Now (_BQC):     %u%s\n", fw->backlight_current,
+            /* Read every 10 s: older means the last reads failed (K653). */
+            fw->backlight_age_ms > 2 * THERMAL_BQC_EVERY_MS ? " (an older reading)" : "");
     else
         out("   Now (_BQC):     no answer (missing, or it failed)\n");
     static const char *const methods[] = { "_BCM", "_DOS", "_DOD", "_BQC" };

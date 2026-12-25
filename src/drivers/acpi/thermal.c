@@ -81,6 +81,9 @@ static uint64_t pass_count;
 static char backlight_full_path[PATH_MAX_AML];  /* the display; "" none        */
 static bool backlight_has_bqc;
 static uint64_t bqc_read_at, devices_read_at;
+/* When the level in fw.backlight_current was read (_BQC, or a _BCM that
+ * took): its age is HWINFO_FIRMWARE's backlight_age_ms (state_lock). */
+static uint64_t bqc_good_at;
 static struct aml_result scratch;
 static uint64_t levels_scratch[256];
 
@@ -414,10 +417,23 @@ static void read_backlight_now(uint64_t now)
     bool ok = rc == 0 && scratch.value.type == AML_INTEGER;
     if (rc == -EIO)
         backlight_has_bqc = false;      /* it fails: once in the log is enough */
+    /*
+     * K653: ACPICA short of memory for a moment (-ENOMEM: a test, or a
+     * program, holding nearly all of it) says nothing about the firmware's
+     * level. Clearing HWINFO_BACKLIGHT_CURRENT then showed "not reported
+     * by the firmware" for the next 10 s (once in a full test run, after
+     * the page-cache test took every page). Now the last good level stays,
+     * and its age (backlight_age_ms) says how old it is; the next pass
+     * reads again. A real failure (-EIO), a missing method or an answer
+     * that is no number still clears it.
+     */
+    if (rc == -ENOMEM)
+        return;
     uint64_t flags = spin_lock_irqsave(&state_lock);
     if (ok) {
         fw.backlight_flags |= HWINFO_BACKLIGHT_CURRENT;
         fw.backlight_current = (uint32_t)scratch.value.integer;
+        bqc_good_at = now;
     } else {
         fw.backlight_flags &= ~HWINFO_BACKLIGHT_CURRENT;
     }
@@ -508,6 +524,7 @@ static void set_backlight_pending(void)
     uint64_t flags = spin_lock_irqsave(&state_lock);
     fw.backlight_flags |= HWINFO_BACKLIGHT_CURRENT;
     fw.backlight_current = (uint32_t)level;
+    bqc_good_at = timer_uptime_ms();
     spin_unlock_irqrestore(&state_lock, flags);
 }
 
@@ -679,6 +696,11 @@ void thermal_firmware_read(struct hwinfo_firmware *out)
     out->backlight_min = fw.backlight_min;
     out->backlight_max = fw.backlight_max;
     out->backlight_current = fw.backlight_current;
+    out->backlight_age_ms = 0;
+    if (fw.backlight_flags & HWINFO_BACKLIGHT_CURRENT) {
+        uint64_t age = timer_uptime_ms() - bqc_good_at;
+        out->backlight_age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+    }
     memcpy(out->backlight_path, fw.backlight_path, sizeof out->backlight_path);
     memcpy(out->backlight_levels, fw.backlight_levels, sizeof out->backlight_levels);
     spin_unlock_irqrestore(&state_lock, flags);
@@ -702,6 +724,15 @@ void thermal_test_refresh(void)
 {
     if (running)
         pass(true);
+}
+
+void thermal_test_read_backlight(void)
+{
+    if (!running)
+        return;
+    mutex_lock(&read_lock);
+    read_backlight_now(timer_uptime_ms());
+    mutex_unlock(&read_lock);
 }
 
 bool thermal_test_sensor(const char *path, struct hwinfo_thermal_sensor *out)

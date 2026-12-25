@@ -572,6 +572,15 @@ static void copy_element(const ACPI_OBJECT *o, struct aml_element *e)
     }
 }
 
+/* AcpiGetHandle's failure as an errno: it allocates (the path's internal
+ * form), so memory short for a moment is -ENOMEM, not a bad path (K653). */
+static int handle_error(ACPI_STATUS status)
+{
+    if (status == AE_NOT_FOUND)
+        return -ENOENT;
+    return status == AE_NO_MEMORY ? -ENOMEM : -EINVAL;
+}
+
 int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
                       struct aml_result *out)
 {
@@ -582,10 +591,8 @@ int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
         return -EINVAL;
     ACPI_HANDLE handle;
     ACPI_STATUS status = AcpiGetHandle(NULL, (char *)path, &handle);
-    if (status == AE_NOT_FOUND)
-        return -ENOENT;
     if (ACPI_FAILURE(status))
-        return -EINVAL;
+        return handle_error(status);
     ACPI_OBJECT objects[7];
     for (unsigned i = 0; i < count; i++) {
         objects[i].Type = ACPI_TYPE_INTEGER;
@@ -597,7 +604,8 @@ int acpi_aml_evaluate(const char *path, const uint64_t *args, unsigned count,
     if (ACPI_FAILURE(status)) {
         aml_count_error();
         klog_warn("ACPI: %s failed (%s)", path, AcpiFormatException(status));
-        return -EIO;
+        /* Memory short for a moment is not the method failing (K653). */
+        return status == AE_NO_MEMORY ? -ENOMEM : -EIO;
     }
     const ACPI_OBJECT *o = result.Pointer;
     if (o == NULL || result.Length == 0) {
@@ -631,10 +639,8 @@ int acpi_aml_eval_safe(const char *path, struct aml_result *out)
      * guessed at. */
     ACPI_HANDLE handle;
     ACPI_STATUS status = AcpiGetHandle(NULL, (char *)path, &handle);
-    if (status == AE_NOT_FOUND)
-        return -ENOENT;
     if (ACPI_FAILURE(status))
-        return -EINVAL;
+        return handle_error(status);
     ACPI_NAMESPACE_NODE *node = AcpiNsValidateHandle(handle);
     if (node != NULL && node->Type == ACPI_TYPE_METHOD && node->Object != NULL &&
         node->Object->Method.ParamCount > 0)
@@ -651,10 +657,8 @@ int acpi_aml_eval_safe_integers(const char *path, uint64_t *out, size_t max, uin
         return -ENODEV;
     ACPI_HANDLE handle;
     ACPI_STATUS status = AcpiGetHandle(NULL, (char *)path, &handle);
-    if (status == AE_NOT_FOUND)
-        return -ENOENT;
     if (ACPI_FAILURE(status))
-        return -EINVAL;
+        return handle_error(status);
     ACPI_NAMESPACE_NODE *node = AcpiNsValidateHandle(handle);
     if (node != NULL && node->Type == ACPI_TYPE_METHOD && node->Object != NULL &&
         node->Object->Method.ParamCount > 0)
@@ -664,7 +668,8 @@ int acpi_aml_eval_safe_integers(const char *path, uint64_t *out, size_t max, uin
     if (ACPI_FAILURE(status)) {
         aml_count_error();
         klog_warn("ACPI: %s failed (%s)", path, AcpiFormatException(status));
-        return -EIO;
+        /* Memory short for a moment is not the method failing (K653). */
+        return status == AE_NO_MEMORY ? -ENOMEM : -EIO;
     }
     int rc = 0;
     const ACPI_OBJECT *o = result.Pointer;

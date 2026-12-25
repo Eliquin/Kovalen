@@ -82,6 +82,9 @@ bool thermal_name_from_str(const uint8_t *bytes, size_t length, bool is_string, 
 void thermal_test_hold(bool hold);
 /* One pass now, in the calling thread, ignoring the retry delays. */
 void thermal_test_refresh(void);
+/* Read the backlight's level (_BQC) now, in the calling thread, as a pass
+ * does (K653: a test makes that thread's allocations fail first). */
+void thermal_test_read_backlight(void);
 /* The sensor with this path in the kept answer; false if there is none. */
 bool thermal_test_sensor(const char *path, struct hwinfo_thermal_sensor *out);
 

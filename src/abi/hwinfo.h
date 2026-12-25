@@ -1425,7 +1425,11 @@ struct hwinfo_firmware {
     uint32_t backlight_battery;             /* ... second: on battery           */
     uint32_t backlight_min, backlight_max;  /* of the levels                    */
     uint32_t backlight_current;             /* _BQC                             */
-    uint32_t reserved;
+    uint32_t backlight_age_ms;              /* how old backlight_current is, ms
+                                               (UINT32_MAX: older); 0 without
+                                               HWINFO_BACKLIGHT_CURRENT. A read
+                                               that failed for want of memory
+                                               keeps the last level (K653)  */
     char     backlight_path[48];            /* "\_SB.PCI0.GFX0.DD1F"            */
     uint16_t backlight_levels[HWINFO_BACKLIGHT_LEVELS_MAX];    /* as listed     */
 };

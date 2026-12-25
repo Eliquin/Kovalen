@@ -109,8 +109,24 @@ ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *ExistingTable,
 
 /* ---- memory ------------------------------------------------------------- */
 
+/* acpi_os_test_fail_allocations: the thread whose allocations fail, by
+ * id (0: none). One relaxed load per allocation otherwise. */
+static uint64_t alloc_fail_thread;
+
+void acpi_os_test_fail_allocations(bool on)
+{
+    struct thread *self = thread_current();
+    __atomic_store_n(&alloc_fail_thread, on && self != NULL ? self->id : 0, __ATOMIC_RELAXED);
+}
+
 void *AcpiOsAllocate(ACPI_SIZE Size)
 {
+    uint64_t failing = __atomic_load_n(&alloc_fail_thread, __ATOMIC_RELAXED);
+    if (failing != 0 && !in_interrupt()) {
+        struct thread *self = thread_current();
+        if (self != NULL && self->id == failing)
+            return NULL;
+    }
     return kmalloc(Size == 0 ? 1 : Size);
 }
 
