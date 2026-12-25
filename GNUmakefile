@@ -985,6 +985,8 @@ include tools/fuzz/taskmgr/fuzz.mk
 include tools/fuzz/wav/fuzz.mk
 # ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
 include tools/fuzz/notepad/fuzz.mk
+# ... and of a shortcut file's text; adds fuzz-shortcut-quick.
+include tools/fuzz/shortcut/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1053,6 +1055,20 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# A shortcut file's text (user/fileops/shortcut_text.c) with the
+# sanitizers: the format, every refusal of hostile bytes, and writing
+# then reading back.
+build/host/shortcut_test: tests/host/shortcut_test.c user/fileops/shortcut_text.c \
+                          user/fileops/shortcut_text.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user -Wall -Wextra -Werror -DSHORTCUT_HOST \
+	    $(HOST_SANITIZE) tests/host/shortcut_test.c user/fileops/shortcut_text.c -o $@
+.PHONY: shortcut-host-test
+shortcut-host-test: build/host/shortcut_test
+	@printf '==> host check: '; build/host/shortcut_test
+host-tests: shortcut-host-test
 
 # The Virtual Keyboard's pure part (user/programs/vkeyboard/vk_board.c,
 # with the kernel's keyboard layouts) with the sanitizers: the boards and

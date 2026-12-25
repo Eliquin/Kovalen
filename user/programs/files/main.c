@@ -1274,6 +1274,24 @@ void navigate(const char *input, bool remember)
     start_load(l);
 }
 
+void navigate_to_item(const char *path)
+{
+    if (path[0] != '/' || path_is_root(path)) {
+        navigate(path, true);
+        return;
+    }
+    char parent[FILE_PATH_MAX];
+    path_parent(path, parent);
+    if (strcmp(parent, app.list.path) != 0)
+        app.search_text[0] = '\0';
+    struct load *l = load_new(LOAD_GO, parent);
+    if (l == NULL)
+        return;
+    l->remember = true;
+    strlcpy(l->select, path_name(path), sizeof l->select);
+    start_load(l);
+}
+
 /* Read the current folder again, keeping the selection, the focus and
  * the scroll position (by name: entries may have come or gone).
  * `select` (if count > 0) replaces the selection by these names instead.
@@ -1644,6 +1662,11 @@ bool item_runs_itself(long index)
         return false;
     if (it->kind == KIND_PROGRAM)
         return true;
+    if (it->kind == KIND_SHORTCUT) {
+        /* Its target decides (the listing read its kind); a target that
+         * holds a program by its bytes is caught by open_file's gate. */
+        return !app.in_trash && item_shortcut_kind(it) == KIND_PROGRAM;
+    }
     static char known_path[FILE_PATH_MAX];
     static uint64_t known_size;
     static int64_t known_time;
@@ -1688,6 +1711,50 @@ static bool open_file(const char *path, enum item_kind kind)
     return launch_with(program, NULL, path, name);
 }
 
+/* The shortcut whose target is gone, while its question is up. */
+static char broken_shortcut[FILE_PATH_MAX];
+
+static bool broken_shortcut_answer(int button, const char *text)
+{
+    (void)text;
+    if (button == 0 && broken_shortcut[0] != '\0')
+        trash_one(broken_shortcut);
+    broken_shortcut[0] = '\0';
+    return true;
+}
+
+void open_shortcut(const char *path)
+{
+    char target[FILE_PATH_MAX], text[DIALOG_TEXT_MAX];
+    enum item_kind kind = KIND_FILE;
+    target[0] = '\0';
+    int err = shortcut_resolve(path, target, &kind);
+    char shown[FILE_NAME_MAX];
+    shortcut_display_name(path_name(path), shown, sizeof shown);
+    if (err == -ENOENT) {
+        strlcpy(broken_shortcut, path, sizeof broken_shortcut);
+        snprintf(text, sizeof text, "The shortcut \"%.200s\" leads to %.400s, which isn't "
+                 "there any more. It may have been moved, renamed or deleted, or its disk "
+                 "isn't connected.", shown, target);
+        dialog_ask("Shortcut target missing", text, "Delete shortcut", "Close",
+                   broken_shortcut_answer);
+        return;
+    }
+    if (err < 0) {
+        snprintf(text, sizeof text, "\"%.200s\" isn't a shortcut Kovalen can read (%s). "
+                 "It is left as it is.", shown,
+                 err == -EINVAL || err == -EFBIG ? "it isn't in the shortcut format" :
+                 "it can't be read");
+        dialog_message("Can't open shortcut", text);
+        return;
+    }
+    files_activity("opening the shortcut %s to %s", shown, target);
+    if (kind == KIND_FOLDER)
+        navigate(target, true);
+    else
+        open_file(target, kind);        /* the same gates as the target itself */
+}
+
 void open_item(long index)
 {
     if (index < 0 || index >= (long)app.list.count)
@@ -1700,6 +1767,8 @@ void open_item(long index)
     }
     if (it->kind == KIND_FOLDER)
         navigate(path, true);
+    else if (it->kind == KIND_SHORTCUT && !app.in_trash)
+        open_shortcut(path);
     else
         open_file(path, (enum item_kind)it->kind);
 }
@@ -1768,9 +1837,15 @@ static void open_list_run(void)
     app.agent = app.agent || open_list_agent;
     for (size_t i = 0; i < count; i++) {
         const struct open_entry *e = &open_list[i];
-        bool ok = e->kind == KIND_FOLDER
-                      ? launch_with("files", NULL, e->path, path_name(e->path))
-                      : open_file(e->path, (enum item_kind)e->kind);
+        bool ok;
+        if (e->kind == KIND_SHORTCUT && !app.in_trash) {
+            open_shortcut(e->path);     /* its target is gone: it asks */
+            ok = false;
+        } else {
+            ok = e->kind == KIND_FOLDER
+                     ? launch_with("files", NULL, e->path, path_name(e->path))
+                     : open_file(e->path, (enum item_kind)e->kind);
+        }
         opened += ok;
         if (!ok && dialog_open())
             break;                      /* it said why; the rest waits */
@@ -1839,6 +1914,10 @@ bool selection_runs_programs(void)
         const struct item *it = &app.list.items[k];
         if (!it->selected || it->kind == KIND_FOLDER)
             continue;
+        if (it->kind == KIND_SHORTCUT) {
+            runs = !app.in_trash && item_shortcut_kind(it) == KIND_PROGRAM;
+            continue;
+        }
         runs = it->kind == KIND_PROGRAM ||
                (item_path(&app.list, it, path) == 0 && is_program_file(path));
     }
@@ -1904,9 +1983,20 @@ void open_selected(void)
             return;
         }
         e->kind = it->kind;
+        /* A shortcut stands for its target from here on (one whose target
+         * is gone stays a shortcut: open_list_run lets open_shortcut say
+         * so). */
+        if (it->kind == KIND_SHORTCUT && !app.in_trash) {
+            char target[FILE_PATH_MAX];
+            enum item_kind kind;
+            if (shortcut_resolve(e->path, target, &kind) == 0) {
+                strlcpy(e->path, target, sizeof e->path);
+                e->kind = (uint8_t)kind;
+            }
+        }
         /* The gate, read now (not the view's mark): a program by its
          * place, or a file of any name that holds one. */
-        if (it->kind == KIND_PROGRAM || (it->kind != KIND_FOLDER && is_program_file(e->path)))
+        if (e->kind == KIND_PROGRAM || (e->kind != KIND_FOLDER && is_program_file(e->path)))
             programs++;
         open_list_count++;
     }

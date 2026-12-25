@@ -2551,6 +2551,167 @@ static void test_window_files(void)
     CHECK(!exists(at("win")) && !exists(at("win-trash")), "removed the window's folders");
 }
 
+/* Shortcuts (fileops/shortcut.c): made, named, listed with their
+ * target's kind, opened as their target, broken ones said so, hostile
+ * ones refused; then in the window: Create shortcut, Enter on one, its
+ * rename (the extension kept), and a broken one's "Delete shortcut". */
+static void test_shortcuts(void)
+{
+    bool made = dir_create(at("sc")) == 0 && dir_create(at("sc/Projects")) == 0 &&
+                write_file(at("sc/notes.txt"), "n", 1) == 0 && dir_create(at("sc/links")) == 0;
+    CHECK(made, "make the shortcut test's folders");
+    if (!made)
+        return;
+    char path[FILE_PATH_MAX], target[FILE_PATH_MAX];
+    enum item_kind kind;
+    int r = shortcut_create(at("sc/links"), at("sc/Projects"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "Projects.kshortcut") == 0,
+          "a shortcut named as its target: %s %s", error_name(r), path);
+    r = shortcut_create(at("sc/links"), at("sc/Projects"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "Projects (2).kshortcut") == 0,
+          "a second one: Projects (2): %s %s", error_name(r), path);
+    r = shortcut_create(at("sc/links"), at("sc/notes.txt"), path, sizeof path);
+    CHECK(r == 0 && strcmp(path_name(path), "notes.txt.kshortcut") == 0,
+          "a file's keeps its extension inside: %s", path);
+    r = shortcut_resolve(at("sc/links/Projects.kshortcut"), target, &kind);
+    CHECK(r == 0 && kind == KIND_FOLDER && strcmp(target, at("sc/Projects")) == 0,
+          "it leads to the folder: %s %d %s", error_name(r), (int)kind, target);
+    r = shortcut_resolve(at("sc/links/notes.txt.kshortcut"), target, &kind);
+    CHECK(r == 0 && kind == KIND_TEXT, "and the other to a text file: %d", (int)kind);
+    CHECK(shortcut_create(at("sc/links"), "relative/path", NULL, 0) == -EINVAL &&
+          shortcut_create(at("sc/links"), "/tmp/../etc", NULL, 0) == -EINVAL,
+          "no relative or .. target is written");
+
+    /* A shortcut of a shortcut opens as a file: never followed. */
+    r = shortcut_create(at("sc"), at("sc/links/Projects.kshortcut"), path, sizeof path);
+    r = r < 0 ? r : shortcut_resolve(path, target, &kind);
+    CHECK(r == 0 && kind == KIND_FILE, "a shortcut to a shortcut is a file: %s %d",
+          error_name(r), (int)kind);
+    file_delete(path);
+
+    /* Hostile ones, as from a USB stick. */
+    static const char dotdot[] = "Kovalen shortcut 1\ntarget=/tmp/../etc\n";
+    CHECK(write_file(at("sc/links/evil.kshortcut"), dotdot, sizeof dotdot - 1) == 0 &&
+          shortcut_resolve(at("sc/links/evil.kshortcut"), target, &kind) == -EINVAL,
+          "a .. target is refused");
+    static char big[SHORTCUT_MAX_BYTES + 100];
+    memset(big, '\n', sizeof big);
+    memcpy(big, "Kovalen shortcut 1\ntarget=/tmp\n", 31);
+    CHECK(write_file(at("sc/links/big.kshortcut"), big, sizeof big) == 0 &&
+          shortcut_resolve(at("sc/links/big.kshortcut"), target, &kind) == -EFBIG,
+          "a file far too big for a shortcut is refused");
+    file_delete(at("sc/links/big.kshortcut"));
+
+    /* The listing: kind, the target's kind for the picture, "Shortcut". */
+    struct listing l;
+    memset(&l, 0, sizeof l);
+    r = listing_load(&l, at("sc/links"));
+    CHECK(r == 0 && l.count == 4, "the links folder read: %s %u", error_name(r),
+          (unsigned)l.count);
+    for (size_t i = 0; r == 0 && i < l.count; i++) {
+        const struct item *it = &l.items[i];
+        const char *name = item_name(&l, it);
+        char type[64];
+        item_type_text(&l, it, type, sizeof type);
+        CHECK(it->kind == KIND_SHORTCUT && strcmp(type, "Shortcut") == 0,
+              "%s listed as a shortcut: %d %s", name, (int)it->kind, type);
+        enum item_kind want = strncmp(name, "Projects", 8) == 0 ? KIND_FOLDER
+                            : strcmp(name, "notes.txt.kshortcut") == 0 ? KIND_TEXT : KIND_COUNT;
+        CHECK(item_shortcut_kind(it) == want &&
+              item_icon_kind(it) == (want == KIND_COUNT ? KIND_FILE : want),
+              "%s shows its target's picture: %d", name, (int)item_shortcut_kind(it));
+        CHECK((it->attributes & ~(0xFFu << ITEM_SHORTCUT_SHIFT)) < (1u << 8),
+              "%s: the kernel's attributes kept apart", name);
+    }
+    listing_free(&l);
+
+    /* The target goes: the shortcut is broken, and says where it led. */
+    CHECK(file_delete(at("sc/notes.txt")) == 0, "delete the file");
+    r = shortcut_resolve(at("sc/links/notes.txt.kshortcut"), target, &kind);
+    CHECK(r == -ENOENT && strcmp(target, at("sc/notes.txt")) == 0,
+          "a missing target: %s %s", error_name(r), target);
+
+    /* ---- the window ---- */
+    bool trash = (dir_create(at("sc-trash")) == 0 || exists(at("sc-trash"))) &&
+                 trash_prepare(at("sc-trash")) == 0;
+    CHECK(trash, "make the shortcut test's Trash");
+    files_use_trash(at("sc-trash"));
+    kui_app *a = NULL;
+    r = files_headless_open(at("sc"), &a);
+    CHECK(r == 0, "open the window on %s: %s", at("sc"), error_name(r));
+    if (r < 0) {
+        files_use_trash(NULL);
+        return;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    STEP_UNTIL(a, !load_pending() && app.list.count == 2);
+
+    /* An agent: Create shortcut on Projects - made here, selected. */
+    click(a, view_item_id(index_of("Projects")), 0);
+    r = kui_act(ui, view_command_id(CMD_CREATE_SHORTCUT), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !load_pending() && index_of("Projects.kshortcut") >= 0);
+    CHECK(r == 0 && exists(at("sc/Projects.kshortcut")) &&
+          strcmp(focused_name(), "Projects.kshortcut") == 0,
+          "Create shortcut made it, selected: %s %s", error_name(r), focused_name());
+    long i = index_of("Projects.kshortcut");
+    CHECK(i >= 0 && item_icon_kind(&app.list.items[i]) == KIND_FOLDER,
+          "it shows a folder's picture");
+
+    /* Rename: the box shows "Projects", the extension stays on. */
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_F2, 0);
+    CHECK(dialog_open(), "F2 asks the new name");
+    kui_act_text(ui, dialog_field_id(), "Work", 4, KUI_SOURCE_PERSON, 0);
+    step(a);
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("Work.kshortcut") >= 0);
+    CHECK(exists(at("sc/Work.kshortcut")) && !exists(at("sc/Projects.kshortcut")),
+          "renamed to Work, still a shortcut: %s", focused_name());
+
+    /* Enter on it: the folder it leads to is shown. */
+    click(a, view_item_id(index_of("Work.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_ENTER, 0);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("sc/Projects")) == 0);
+    CHECK(strcmp(app.list.path, at("sc/Projects")) == 0, "Enter showed its target: %s",
+          app.list.path);
+
+    /* A broken one: said so, and "Delete shortcut" puts it in the Trash. */
+    navigate(at("sc/links"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("sc/links")) == 0);
+    click(a, view_item_id(index_of("notes.txt.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    step(a);
+    CHECK(dialog_open() && strcmp(dialog_title(), "Shortcut target missing") == 0 &&
+          strstr(dialog_text(), "notes.txt") != NULL && app.scene_log[0] == '\0',
+          "a broken shortcut says so, opening nothing: %s",
+          dialog_open() ? dialog_text() : "(no box)");
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !job_running() && !load_pending() && index_of("notes.txt.kshortcut") < 0);
+    CHECK(!exists(at("sc/links/notes.txt.kshortcut")),
+          "Delete shortcut moved it to the Trash");
+    /* A hostile one: refused with the reason, nothing opened. */
+    click(a, view_item_id(index_of("evil.kshortcut")), 0);
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key_event(a, KUI_KEY_ENTER, 0);
+    step(a);
+    CHECK(dialog_open() && strcmp(dialog_title(), "Can't open shortcut") == 0 &&
+          app.scene_log[0] == '\0', "a bad shortcut is refused: %s",
+          dialog_open() ? dialog_title() : "(no box)");
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !dialog_open());
+    files_scene_close(a);
+    files_use_trash(NULL);
+
+    struct op_report rep;
+    report_init(&rep);
+    delete_tree(at("sc"), &rep, NULL);
+    delete_tree(at("sc-trash"), &rep, NULL);
+    CHECK(!exists(at("sc")) && !exists(at("sc-trash")), "removed the shortcut test's folders");
+}
+
 /* The Properties window, headless on a real file: the person changes
  * a permission and applies; an agent can read but not change them. */
 static void test_properties_window(void)
@@ -2734,6 +2895,7 @@ int files_selftest(void)
         test_jobs();
         test_json();
         test_window_files();
+        test_shortcuts();
         test_properties_window();
     }
     test_window_scene();

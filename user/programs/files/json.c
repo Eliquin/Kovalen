@@ -81,6 +81,7 @@ static const char *kind_word(enum item_kind kind)
     case KIND_TEXT:    return "text";
     case KIND_AUDIO:   return "audio";
     case KIND_VIDEO:   return "video";
+    case KIND_SHORTCUT: return "shortcut";
     case KIND_FILE:
     case KIND_COUNT:   break;
     }
@@ -109,6 +110,21 @@ static void write_item(struct command *c, const struct listing *l, const struct 
     json_bool(c, "read_only", (it->attributes & FILE_ATTR_READ_ONLY) != 0);
     if (path != NULL)
         json_string(c, "path", path);
+    if (it->kind == KIND_SHORTCUT) {
+        /* Where it leads, and what that is now: an agent sees a broken
+         * shortcut as broken ("missing"), not as a file. */
+        char at[FILE_PATH_MAX], target[FILE_PATH_MAX];
+        enum item_kind target_kind = KIND_FILE;
+        target[0] = '\0';
+        int err = item_path(l, it, at) == 0 ? shortcut_resolve(at, target, &target_kind)
+                                            : -ENAMETOOLONG;
+        if (err == 0 || err == -ENOENT)
+            json_string(c, "target", target);
+        else
+            json_null(c, "target");
+        json_string(c, "target_kind", err == 0 ? kind_word(target_kind)
+                                      : err == -ENOENT ? "missing" : "unreadable");
+    }
     if (trash != NULL) {
         if (trash_origin(trash, name, full) == 0)
             json_string(c, "origin", full);

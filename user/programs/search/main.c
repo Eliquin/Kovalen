@@ -321,6 +321,23 @@ static void open_selected(void)
     static const char *const ts[] = { "ts", NULL };
     uint32_t i = selected_entry();
     const char *name = index_name(app.cur, i);
+    char target[FILE_PATH_MAX];
+    if (!entry_is_dir(&app.cur->entries[i]) && name_is_shortcut(name)) {
+        /* A shortcut opens what it leads to (fileops/shortcut.c), as in
+         * Files. A broken or unreadable one is shown in Files, which says
+         * why and offers to delete it. */
+        enum item_kind kind;
+        if (shortcut_resolve(path, target, &kind) < 0 || strlen(target) >= sizeof path) {
+            launch("files", path, NULL);
+            return;
+        }
+        if (kind == KIND_FOLDER) {
+            launch("files", target, NULL);
+            return;
+        }
+        strlcpy(path, target, sizeof path);
+        name = path_name(path);
+    }
     if (entry_is_dir(&app.cur->entries[i]))
         launch("files", path, NULL);
     else if (has_extension(name, images))

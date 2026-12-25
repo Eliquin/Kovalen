@@ -723,6 +723,14 @@ static bool rename_done(int button, const char *typed)
     char text[DIALOG_FIELD_MAX];
     strlcpy(text, typed, sizeof text);
     char *name = trim(text);
+    /* A shortcut is renamed by the name it shows: its extension (hidden
+     * in the box) stays on, so it stays a shortcut. */
+    char with[FILE_NAME_MAX];
+    if (shortcut_rename_name(path_name(pending_path), name, with, sizeof with) < 0) {
+        dialog_set_error("That name is too long.");
+        return false;
+    }
+    name = with;
     if (strcmp(name, path_name(pending_path)) == 0)
         return true;                    /* unchanged */
     const char *problem = name_problem(name);
@@ -787,6 +795,12 @@ static void rename_item(void)
      * replaces just the name. */
     size_t select_to = strlen(name);
     const char *ext = name_extension(name);
+    if (it->kind == KIND_SHORTCUT) {
+        char shown[FILE_NAME_MAX];      /* the name it shows, all of it */
+        shortcut_display_name(name, shown, sizeof shown);
+        dialog_input("Rename", "New name:", shown, strlen(shown), rename_done);
+        return;
+    }
     if (it->kind != KIND_FOLDER && ext[0] != '\0')
         select_to = (size_t)(ext - name) - 1;
     dialog_input("Rename", "New name:", name, select_to, rename_done);
@@ -1115,6 +1129,203 @@ static void trash_selected(void)
     if (delete_paths == NULL)
         return;
     if (!none_is_volume("moved to the Trash") || !can_change_parent_of(delete_paths[0])) {
+        forget_delete();
+        return;
+    }
+    trash_delete_paths();
+}
+
+/* ----------------------------------------------------------- shortcuts -- */
+
+/*
+ * "Create shortcut" (here) and "Add shortcut to desktop", as in Windows'
+ * File Explorer: one shortcut per selected item, named as the item ("Projects",
+ * then "Projects (2)"; fileops/shortcut.c). A shortcut of a shortcut leads
+ * to the same target (no chains). Where this folder can't be changed,
+ * Create shortcut offers the desktop instead, as Windows does. Writing a
+ * small new file loses nothing, so an agent may do it too; it is logged.
+ */
+static char (*shortcut_paths)[FILE_PATH_MAX];  /* waiting for the desktop question */
+static size_t shortcut_count;
+
+static void shortcut_forget(void)
+{
+    free(shortcut_paths);
+    shortcut_paths = NULL;
+    shortcut_count = 0;
+}
+
+static const char *shortcut_error_text(int err)
+{
+    switch (err) {
+    case -EACCES:
+    case -EPERM:        return "you aren't allowed to change that folder";
+    case -EROFS:        return "its disk is read-only";
+    case -ENOSPC:       return "the disk is full";
+    case -ENAMETOOLONG: return "the name or the path is too long";
+    case -EEXIST:       return "no free name was left for it";
+    case -EINVAL:       return "the item can't have a shortcut";
+    default:            return error_name(err);
+    }
+}
+
+/* Make the shortcuts of shortcut_paths in `dir` (they are used up). */
+static void shortcut_make_all(const char *dir, bool desktop)
+{
+    unsigned made = 0;
+    int first_error = 0;
+    char failed[FILE_NAME_MAX] = "", last[FILE_PATH_MAX] = "";
+    /* What was made, for Undo ("Undo new item": to the Trash). */
+    char (*made_paths)[FILE_PATH_MAX] = calloc(shortcut_count, sizeof *made_paths);
+    for (size_t i = 0; i < shortcut_count; i++) {
+        char target[FILE_PATH_MAX];
+        strlcpy(target, shortcut_paths[i], sizeof target);
+        int err = 0;
+        if (name_is_shortcut(path_name(target))) {
+            struct shortcut s;
+            err = shortcut_read(target, &s);
+            if (err == 0)
+                strlcpy(target, s.target, sizeof target);
+        }
+        if (err == 0)
+            err = shortcut_create(dir, target, last, sizeof last);
+        if (err == 0) {
+            if (made_paths != NULL)
+                strlcpy(made_paths[made], last, sizeof made_paths[made]);
+            made++;
+        } else if (first_error == 0) {
+            first_error = err;
+            strlcpy(failed, path_name(shortcut_paths[i]), sizeof failed);
+        }
+    }
+    size_t count = shortcut_count;
+    shortcut_forget();
+    files_activity("made %u of %lu shortcuts in %s", made, (unsigned long)count, dir);
+    if (made > 0 && made_paths != NULL)
+        undo_add(UNDO_NEW, made_paths, NULL, made, NULL);
+    else if (made > 0)
+        files_log("no memory to remember an undo");
+    free(made_paths);
+    if (strcmp(dir, app.list.path) == 0 && made > 0) {
+        const char *names[1] = { path_name(last) };
+        reload(names, made == 1 ? 1 : 0);
+    }
+    char text[DIALOG_TEXT_MAX];
+    if (first_error == 0) {
+        if (count == 1)
+            snprintf(text, sizeof text, desktop ? "Added a shortcut to the desktop."
+                                                : "Created a shortcut.");
+        else
+            snprintf(text, sizeof text, desktop ? "Added %u shortcuts to the desktop."
+                                                : "Created %u shortcuts.", made);
+        set_status(text, false);
+        return;
+    }
+    snprintf(text, sizeof text, "%u of %lu shortcuts were made. The shortcut to \"%.200s\" "
+             "couldn't be: %s.", made, (unsigned long)count, failed,
+             shortcut_error_text(first_error));
+    dialog_message("Create shortcut", text);
+}
+
+static bool shortcut_desktop_answer(int button, const char *text)
+{
+    (void)text;
+    char desktop[FILE_PATH_MAX];
+    if (button != 0) {
+        shortcut_forget();
+        return true;
+    }
+    int err = desktop_folder(desktop, true);
+    if (err < 0) {
+        shortcut_forget();
+        char message[DIALOG_TEXT_MAX];
+        snprintf(message, sizeof message, "There is no desktop folder to put it in (%s).",
+                 shortcut_error_text(err));
+        dialog_message("Create shortcut", message);
+        return true;
+    }
+    shortcut_make_all(desktop, true);
+    return true;
+}
+
+static void create_shortcuts(bool desktop)
+{
+    if (app.selected == 0 || app.in_trash)
+        return;
+    shortcut_forget();
+    shortcut_paths = selected_paths(&shortcut_count);
+    if (shortcut_paths == NULL)
+        return;
+    char dir[FILE_PATH_MAX];
+    if (desktop) {
+        int err = desktop_folder(dir, true);
+        if (err < 0) {
+            shortcut_forget();
+            char message[DIALOG_TEXT_MAX];
+            snprintf(message, sizeof message, "There is no desktop folder to put it in (%s).",
+                     shortcut_error_text(err));
+            dialog_message("Add shortcut to desktop", message);
+            return;
+        }
+        shortcut_make_all(dir, true);
+        return;
+    }
+    if (app.mode != MODE_FOLDER) {
+        shortcut_forget();
+        return;
+    }
+    if (app.read_only || (!app.scene && folder_write_problem(app.list.path) != NULL)) {
+        dialog_ask("Create shortcut", "A shortcut can't be made in this folder. Put it on the "
+                   "desktop instead?", "Put on desktop", "Cancel", shortcut_desktop_answer);
+        return;
+    }
+    shortcut_make_all(app.list.path, false);
+}
+
+/* "Open target location": the folder the target is in, with it chosen. */
+static void show_shortcut_target(const char *path)
+{
+    struct shortcut s;
+    int err = shortcut_read(path, &s);
+    if (err < 0) {
+        dialog_message("Open target location", "That shortcut can't be read, or isn't in the "
+                       "shortcut format.");
+        return;
+    }
+    struct file_info info;
+    if (file_stat(s.target, &info) < 0) {
+        char text[DIALOG_TEXT_MAX];
+        snprintf(text, sizeof text, "The shortcut leads to %.400s, which isn't there any more.",
+                 s.target);
+        dialog_message("Open target location", text);
+        return;
+    }
+    navigate_to_item(s.target);
+}
+
+/* Move one item, by its path, to the Trash: what "Delete shortcut" does
+ * for a shortcut whose target is gone (open_shortcut). The same checks
+ * as Delete on a selection, and the same undo. */
+void trash_one(const char *path)
+{
+    if (agent_refused("moving to the Trash") || count_busy())
+        return;
+    const char *problem = trash_problem();
+    if (problem != NULL) {
+        dialog_message("Move to Trash", problem);
+        return;
+    }
+    if (job_busy("Moving to the Trash"))
+        return;
+    forget_delete();
+    delete_paths = malloc(sizeof *delete_paths);
+    if (delete_paths == NULL) {
+        dialog_message("Move to Trash", "There isn't enough memory to do that now.");
+        return;
+    }
+    strlcpy(delete_paths[0], path, sizeof delete_paths[0]);
+    delete_count = 1;
+    if (!can_change_parent_of(delete_paths[0])) {
         forget_delete();
         return;
     }
@@ -2586,6 +2797,9 @@ bool command_enabled(enum command c)
                                    strcmp(app.list.path, app.trash_files) == 0;
     case CMD_EMPTY_TRASH:   return app.trash[0] != '\0' && app.trash_full;
     case CMD_STAR:          return app.selected > 0 && !app.in_trash;
+    case CMD_CREATE_SHORTCUT: return app.selected > 0 && !app.in_trash && folder_view;
+    case CMD_SHORTCUT_DESKTOP: return app.selected > 0 && !app.in_trash && home_folder(path) == 0;
+    case CMD_SHORTCUT_TARGET: return app.selected == 1 && kind == KIND_SHORTCUT && !app.in_trash;
     case CMD_COPY_PATH:     return app.selected > 0 || folder_view;
     case CMD_SELECT_ALL:
     case CMD_INVERT_SELECTION: return app.list.count > 0;
@@ -2675,6 +2889,12 @@ bool command_run(enum command c)
     case CMD_OPEN_LOCATION:
         if (primary_path(path))
             navigate(path, true);       /* a file: its folder, with it selected */
+        break;
+    case CMD_CREATE_SHORTCUT:   create_shortcuts(false); break;
+    case CMD_SHORTCUT_DESKTOP:  create_shortcuts(true); break;
+    case CMD_SHORTCUT_TARGET:
+        if (primary_path(path))
+            show_shortcut_target(path);
         break;
     case CMD_NEW_FOLDER:    new_item(true); break;
     case CMD_NEW_FILE:      new_item(false); break;
@@ -2897,6 +3117,10 @@ void open_context_menu(int32_t x, int32_t y)
         items[n++] = separator;
         items[n++] = command_item(CMD_CUT, "Ctrl+X");
         items[n++] = command_item(CMD_COPY, "Ctrl+C");
+        items[n++] = command_item(CMD_CREATE_SHORTCUT, NULL);
+        items[n++] = command_item(CMD_SHORTCUT_DESKTOP, NULL);
+        if (kind == KIND_SHORTCUT)
+            items[n++] = command_item(CMD_SHORTCUT_TARGET, NULL);
         items[n++] = separator;
         items[n++] = command_item(CMD_RENAME, "F2");
         items[n] = command_item(CMD_STAR, "Ctrl+D");

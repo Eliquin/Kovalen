@@ -132,6 +132,9 @@ enum item_kind {
     KIND_AUDIO,         /* .mp3, .flac, .wav: Music                     */
     KIND_VIDEO,         /* .mkv, .mp4, .avi, .webm, a .ts that is an MPEG
                            stream (not TypeScript): the Video Player     */
+    KIND_SHORTCUT,      /* a .kshortcut file: opens its target (shortcut.c);
+                           the target's kind is in its attributes'
+                           ITEM_SHORTCUT bits (item_shortcut_kind)       */
     KIND_COUNT
 };
 
@@ -140,7 +143,9 @@ struct item {
     uint16_t name_length;   /* bytes, without the '\0'                    */
     uint8_t  kind;          /* enum item_kind                             */
     bool     selected;
-    uint32_t attributes;    /* FILE_ATTR_*                                */
+    uint32_t attributes;    /* FILE_ATTR_* (bits 0-2), and for a shortcut
+                               its target's kind in bits 24-31 (the
+                               listing's own, never the kernel's)        */
     uint32_t origin;        /* in a filtered view: its index in the full  */
                             /* listing (listing_filter)                   */
     uint64_t size;          /* bytes (0 for folders)                      */
@@ -452,5 +457,48 @@ bool is_program_file(const char *path);
 /* The picture Files shows for an item of this kind, by its name in /res
  * ("folder" for /res/folder.bmp; "image", "app", "file"). */
 const char *kind_icon_name(enum item_kind kind);
+
+/* ============================================================ shortcut.c */
+
+/* Shortcuts (shortcut.c: the files; shortcut_text.h: the text - its
+ * format, name_is_shortcut, shortcut_parse, shortcut_format). */
+#include "fileops/shortcut_text.h"
+_Static_assert(SHORTCUT_TARGET_MAX == FILE_PATH_MAX, "a target is any path");
+#define ITEM_SHORTCUT_SHIFT 24      /* struct item: the target's kind + 1 */
+
+/* Read shortcut file `path` (shortcut_parse): also -EFBIG (over SHORTCUT_MAX_BYTES) and the
+ * file's own errors. */
+int  shortcut_read(const char *path, struct shortcut *out);
+/* Make a shortcut to `target` in folder `dir`, named as the target (a
+ * free name: "Projects (2)"), written whole or not at all
+ * (file_save_atomic). Its path in `made` (may be NULL). 0, or -EINVAL,
+ * -ENAMETOOLONG, -EEXIST, or the write's error (-EACCES, -EROFS...). */
+int  shortcut_create(const char *dir, const char *target, char *made, size_t made_size);
+/* Where shortcut `path` leads: its target in `target` (FILE_PATH_MAX;
+ * set whenever the shortcut could be read) and the target's kind in
+ * `kind` (may be NULL; a shortcut to a shortcut counts as a file - never
+ * followed). 0; -ENOENT: the target is gone; -EIO: the shortcut itself
+ * can't be read; -EINVAL: it isn't a valid shortcut. */
+int  shortcut_resolve(const char *path, char *target, enum item_kind *kind);
+/* For a listing: the ITEM_SHORTCUT bits of shortcut `path` (0: broken). */
+uint32_t shortcut_target_bits(const char *path);
+/* A listed shortcut's target kind; KIND_COUNT when it is broken. */
+enum item_kind item_shortcut_kind(const struct item *it);
+/* The kind whose picture an item shows: a shortcut's target's (a
+ * broken one's: a file's); anything else its own. */
+enum item_kind item_icon_kind(const struct item *it);
+
+/* shortcut_badge.c: the shortcut mark over an icon's bottom left - a
+ * white rounded tile with an accent arrow, `size` pixels square (18 on a
+ * 48-pixel icon, 8 on a 16-pixel one: SHORTCUT_BADGE_PX). The two parts
+ * apart, for a toolkit that tints each; or both at once. */
+struct gfx_surface;
+#define SHORTCUT_BADGE_PX(icon) ((icon) * 3 / 8 > 6 ? (icon) * 3 / 8 : 6)
+void shortcut_badge_tile(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
+                         uint32_t color);
+void shortcut_badge_arrow(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
+                          uint32_t color);
+void shortcut_badge_draw(struct gfx_surface *s, int32_t x, int32_t y, int32_t size,
+                         uint32_t accent);
 
 #endif

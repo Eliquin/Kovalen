@@ -1878,6 +1878,30 @@ desktop's own account, not an agent" (and the keyboard's typing rule
 person's desktop, other accounts and agents stay refused. KTEST
 `desktop_lets_root_snip_on_roots_own_desktop`.
 
+**Shortcuts (25 December 2026, wip/shortcuts; docs/SHORTCUTS.md).** The
+owner found the gap ("I just now wanted to create a shortcut for a
+folder on desktop... or a video") and chose shortcut files (not
+symbolic links, which only ext4 has), the mark "A" (a white rounded
+tile with an accent arrow, bottom left) and the target's own name
+("Projects (2)" when taken). `NAME.kshortcut` holds two lines ("Kovalen
+shortcut 1", `target=` an absolute canonical path), read as hostile
+input (`user/fileops/shortcut_text.c`: 4096 bytes at most, no NUL, one
+target, no "..", no control characters). A shortcut opens its target
+exactly as opening the target would, through the same gates (running a
+program stays the person's); no arguments or command line; a shortcut to
+a shortcut is never followed. Files: Create shortcut (or the desktop
+when the folder can't be changed), Add shortcut to desktop, Open target
+location, Undo, rename without the extension, Properties' Target line,
+a broken one's "Delete shortcut", `files --json` with `target` and
+`target_kind`. The desktop: the mark, opening, rename, Create shortcut.
+The listing keeps the target's kind in the item's spare attribute bits
+(one small read per shortcut). Tests: `make shortcut-host-test` (57
+checks), the fuzzer `fuzz-shortcut` (it found a refused file leaving its
+first target in the result; fixed, with a test), the Files self-test
+(made, named, listed, opened, broken, hostile; the window's Create
+shortcut by an agent, rename, Enter, Delete shortcut) and the desktop's
+(the mark's pixels and bounds). Open: K799, K800.
+
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
 permissions without translation, a journal, files over 4 GB, and Linux's
@@ -4137,6 +4161,8 @@ confirming.
 | K796 | Snip needs the Legion: Super+Shift+S from any app, the three ways with the touchpad and a mouse, a delay with a menu open, the accent outline, Copy into Paint, Save as PNG, and how long a whole-screen PNG takes to write | snip | open (Legion) |
 | K797 | Snip's window way takes the window's rectangle from the frozen picture: whatever covered part of it is in the snip too (Windows does the same for a covered window), and a window that moved during the capture is cut where it was | snip | open |
 | K798 | Snip has no pen, highlighter, crop or free-form shape (the owner chose snip, copy and save only), no snip history and no capture of the lock or login screens (the secure screen, as K794) | snip | open |
+| K799 | A shortcut names a path: a target that is moved or renamed is not followed (Windows tracks link targets by an object id); opening it says it is broken and offers to delete it | shortcuts | open |
+| K800 | No "Add to desktop" for apps in the Applications menu yet, and the file chooser (portalk) lists a shortcut as a file rather than following it | shortcuts | open |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | ~~Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too)~~ **Done (wip/debt-easy-a; the owner chose option A, 25 December 2026):** Settings > Sound's Apps card names each program with the call the flyout uses (`app_catalog_program_name`: "Music", "Calculator"; an unknown program by its own name) and shows the same icon, 16 points before the name (the icon loader moved from the desktop to `user/lib/app_icons.c`; a new `part_row_open_picture`). The startup apps' second copy of the names (user/lib/startup.c) now comes from the same table. Test: the Settings selftest shows fake programs on the Sound page and finds the rows "Music", "Calculator" and "mystery" (never "calc") | shell, Settings | done |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too. **Done (25 December 2026, wip/debt-easy-b):** the row held (`test_scrolling` covered five views; the only playlist test drove a one-tile page by keys). scenes.c `scene_playlists` makes 60 playlists through playlist.c's own calls (Mix 01 the whole library, the others three songs each); the scrolling steps now take the Playlists page and an open playlist (Mix 01) too, at 100% and 150%, by the wheel, the bar's thumb and track, and End; the click steps take Playlists with Artists and Folders (a click chooses, a double-click opens), then in the open Mix 05 a click chooses a row and plays nothing, its menu comes by `kui_act`, Backspace goes back to the tiles. Music's self-test: scrolling 232 checks, `make test-one KTEST=music_core_passes_its_self_test REPEAT=2` 2/2 | Music | done |

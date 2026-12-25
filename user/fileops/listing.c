@@ -115,6 +115,8 @@ enum item_kind kind_for(const char *folder, const char *name, uint32_t type)
 {
     if (type == FILE_TYPE_DIR)
         return KIND_FOLDER;
+    if (type == FILE_TYPE_FILE && name_is_shortcut(name))
+        return KIND_SHORTCUT;
     /* Everything in /bin is a program the kernel can start by name. */
     if (strcmp(folder, "/bin") == 0)
         return KIND_PROGRAM;
@@ -220,7 +222,14 @@ int listing_load_ex(struct listing *out, const char *path, const volatile uint32
         memcpy(out->names + out->names_used, entry.name, n + 1);
         out->names_used += n + 1;
         it->kind = (uint8_t)kind_for(path, entry.name, entry.type);
-        it->attributes = entry.attributes;
+        it->attributes = entry.attributes & ~(0xFFu << ITEM_SHORTCUT_SHIFT);
+        if (it->kind == KIND_SHORTCUT) {
+            /* Its target's kind, for its picture: one small read (and a
+             * stat) per shortcut - none for any other entry. */
+            char full[FILE_PATH_MAX];
+            if (path_join(path, entry.name, full) == 0)
+                it->attributes |= shortcut_target_bits(full);
+        }
         it->modified = entry.modified;
         if (it->kind == KIND_FOLDER) {
             out->folders++;
@@ -341,6 +350,7 @@ void type_text_for(enum item_kind kind, const char *name, char *out, size_t size
     const char *ext = name_extension(name);
     switch (kind) {
     case KIND_FOLDER:  strlcpy(out, "File folder", size); return;
+    case KIND_SHORTCUT: strlcpy(out, "Shortcut", size); return;
     case KIND_PROGRAM: strlcpy(out, "Application", size); return;
     case KIND_IMAGE:
         strlcpy(out, image_type_name(ext) != NULL ? image_type_name(ext) : "Image", size);
@@ -479,7 +489,9 @@ int listing_load_paths(struct listing *out, const char *tag, const char *const *
         memcpy(out->names + out->names_used + n + 1, paths[i], full + 1);
         out->names_used += n + 1 + full + 1;
         it->kind = (uint8_t)kind_for(parent, name, info.type);
-        it->attributes = info.attributes;
+        it->attributes = info.attributes & ~(0xFFu << ITEM_SHORTCUT_SHIFT);
+        if (it->kind == KIND_SHORTCUT)
+            it->attributes |= shortcut_target_bits(paths[i]);
         it->modified = info.modified;
         if (it->kind == KIND_FOLDER) {
             out->folders++;

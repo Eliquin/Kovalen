@@ -160,6 +160,9 @@ const char *command_label(enum command c)
         [CMD_EXTRACT_HERE] = "Extract here", [CMD_EXTRACT_TO] = "Extract to...",
         [CMD_INSTALL_APP] = "Install",
         [CMD_COMPRESS] = "Compress...", [CMD_UNDO] = "Undo", [CMD_REDO] = "Redo",
+        [CMD_CREATE_SHORTCUT] = "Create shortcut",
+        [CMD_SHORTCUT_DESKTOP] = "Add shortcut to desktop",
+        [CMD_SHORTCUT_TARGET] = "Open target location",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";
 }
@@ -748,6 +751,25 @@ static void headings(kui_ui *ui, const int32_t w[COL_COUNT])
     kui_separator(ui);
 }
 
+/* A shortcut's mark over the icon just drawn in a stack of `icon`
+ * pixels: the white tile and the accent arrow at its bottom left
+ * (shortcut_badge.c draws both; the owner's look "A"). */
+void shortcut_badge(kui_ui *ui, int32_t icon)
+{
+    int32_t b = SHORTCUT_BADGE_PX(icon);
+    kui_column(ui, KUI_KEY("badge-place"), .width = KUI_GROW, .height = KUI_GROW,
+               .align_y = KUI_END)
+        kui_stack(ui, KUI_KEY("badge"), .width = KUI_FIXED(b), .height = KUI_FIXED(b),
+                  .name = "Shortcut") {
+            kui_image(ui, KUI_KEY("tile"), .image = glyph_image(GLYPH_SHORTCUT_TILE),
+                      .width = KUI_FIXED(b), .height = KUI_FIXED(b),
+                      .color = KUI_ARGB(0xFFFFFFFFu));
+            kui_image(ui, KUI_KEY("arrow"), .image = glyph_image(GLYPH_SHORTCUT_ARROW),
+                      .width = KUI_FIXED(b), .height = KUI_FIXED(b),
+                      .color = KUI_TOKEN(KUI_C_ACCENT));
+        }
+}
+
 static bool is_hidden(const struct item *it, const char *name)
 {
     return (it->attributes & FILE_ATTR_HIDDEN) != 0 || name[0] == '.';
@@ -757,6 +779,11 @@ static void row(kui_ui *ui, long i, const int32_t w[COL_COUNT])
 {
     const struct item *it = &app.list.items[i];
     const char *name = item_name(&app.list, it);
+    char shown[FILE_NAME_MAX];
+    if (it->kind == KIND_SHORTCUT) {    /* "Projects", not "Projects.kshortcut" */
+        shortcut_display_name(name, shown, sizeof shown);
+        name = shown;
+    }
     char path[FILE_PATH_MAX], buffer[FILE_PATH_MAX];
     bool starred = item_path(&app.list, it, path) == 0 && is_starred(path);
     bool drop = app.drop.kind == TARGET_ITEM && app.drop.index == i;
@@ -766,8 +793,12 @@ static void row(kui_ui *ui, long i, const int32_t w[COL_COUNT])
         kui_row(ui, KUI_KEY("cells"), .width = KUI_GROW, .height = KUI_GROW, .gap = 0,
                 .align_y = KUI_CENTER, .pad = { .left = 10, .right = 12 },
                 .border = drop ? KUI_TOKEN(KUI_C_ACCENT) : (struct kui_color){ 0 }, .radius = drop ? 6 : 0) {
-            kui_image(ui, KUI_KEY("icon"), .image = icon(icon_for_kind((enum item_kind)it->kind)),
-                      .width = KUI_FIXED(16), .height = KUI_FIXED(16));
+            kui_stack(ui, KUI_KEY("picture"), .width = KUI_FIXED(16), .height = KUI_FIXED(16)) {
+                kui_image(ui, KUI_KEY("icon"), .image = icon(icon_for_kind(item_icon_kind(it))),
+                          .width = KUI_FIXED(16), .height = KUI_FIXED(16));
+                if (it->kind == KIND_SHORTCUT)
+                    shortcut_badge(ui, 16);
+            }
             kui_box(ui, .width = KUI_FIXED(10));
             kui_row(ui, KUI_KEY("name"), .width = KUI_GROW, .height = KUI_GROW, .gap = 6,
                     .align_y = KUI_CENTER) {
@@ -808,6 +839,11 @@ static void cell(kui_ui *ui, long i)
 {
     const struct item *it = &app.list.items[i];
     const char *name = item_name(&app.list, it);
+    char shown[FILE_NAME_MAX];
+    if (it->kind == KIND_SHORTCUT) {    /* "Projects", not "Projects.kshortcut" */
+        shortcut_display_name(name, shown, sizeof shown);
+        name = shown;
+    }
     char path[FILE_PATH_MAX];
     bool starred = item_path(&app.list, it, path) == 0 && is_starred(path);
     bool drop = app.drop.kind == TARGET_ITEM && app.drop.index == i;
@@ -818,8 +854,10 @@ static void cell(kui_ui *ui, long i)
                    .border = drop ? KUI_TOKEN(KUI_C_ACCENT) : (struct kui_color){ 0 }, .radius = drop ? 8 : 0) {
             kui_stack(ui, KUI_KEY("picture"), .width = KUI_FIXED(48), .height = KUI_FIXED(48)) {
                 kui_image(ui, KUI_KEY("icon"),
-                          .image = icon_big(icon_for_kind((enum item_kind)it->kind)),
+                          .image = icon_big(icon_for_kind(item_icon_kind(it))),
                           .width = KUI_FIXED(48), .height = KUI_FIXED(48));
+                if (it->kind == KIND_SHORTCUT)
+                    shortcut_badge(ui, 48);
                 if (starred)
                     kui_row(ui, KUI_KEY("star-place"), .width = KUI_GROW, .align_x = KUI_END)
                         kui_image(ui, KUI_KEY("star"), .image = glyph_image(GLYPH_STAR_FILLED),

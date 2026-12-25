@@ -400,7 +400,7 @@ enum glyph {
     GLYPH_FOLDER, GLYPH_COMPUTER, GLYPH_MEMORY, GLYPH_DISK, GLYPH_USB, GLYPH_SYSTEM,
     GLYPH_SEARCH, GLYPH_LIST, GLYPH_GRID, GLYPH_MENU, GLYPH_BACK, GLYPH_FORWARD, GLYPH_UP,
     GLYPH_CLOSE, GLYPH_CHEVRON, GLYPH_CHECK, GLYPH_LOCK, GLYPH_SORT_UP, GLYPH_SORT_DOWN,
-    GLYPH_EJECT, GLYPH_COUNT
+    GLYPH_EJECT, GLYPH_SHORTCUT_TILE, GLYPH_SHORTCUT_ARROW, GLYPH_COUNT
 };
 /* Make the pictures for `scale` (percent; nothing to do when it is the
  * scale they were made for). */
@@ -411,6 +411,9 @@ const struct gfx_surface *icon_big(enum icon_id id);
 /* A symbol, white, 16 points. */
 const struct gfx_surface *glyph_image(enum glyph g);
 enum icon_id icon_for_kind(enum item_kind kind);
+/* A shortcut's mark (view.c), drawn last in a kui_stack of an `icon`-
+ * pixel picture: the white tile and accent arrow at its bottom left. */
+void shortcut_badge(kui_ui *ui, int32_t icon);
 /* The glyph for a volume of this kind. */
 enum glyph volume_glyph(enum volume_kind kind);
 /* Shrink a picture into a smaller surface, averaging (good for icons). */
@@ -580,6 +583,9 @@ enum command {
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
     CMD_UNDO,                                           /* Ctrl+Z       */
     CMD_REDO,                                           /* Ctrl+Y       */
+    CMD_CREATE_SHORTCUT,        /* shortcuts (fileops/shortcut.c): here, */
+    CMD_SHORTCUT_DESKTOP,       /* on the desktop,                       */
+    CMD_SHORTCUT_TARGET,        /* and where a shortcut's target is      */
     CMD_COUNT
 };
 
@@ -809,6 +815,16 @@ bool launch_with(const char *program, const char *option, const char *argument,
 void launch(const char *program, const char *argument, const char *target);
 void show_properties(const char *path);
 void open_item(long index);
+/* Open shortcut `path` (main.c): its target as opening the target itself
+ * would - a folder shown here, a file with its app, a program run (the
+ * person's alone). A target that is gone says so and offers "Delete
+ * shortcut" (to the Trash). */
+void open_shortcut(const char *path);
+/* Show the folder `path` is in, with it selected - for a folder too
+ * (navigate would open that one): "Open target location". */
+void navigate_to_item(const char *path);
+/* Move one item to the Trash, as Delete does (commands.c). */
+void trash_one(const char *path);
 /* Open with the selection: several are each opened (K552, main.c). */
 void open_selected(void);
 void open_selected_pending(void);

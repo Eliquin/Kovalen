@@ -268,6 +268,14 @@ static void rename_open(long index)
     icons.rename_selecting = false;
     icons.rename_index = index;
     strlcpy(icons.rename_from, name_of(index), sizeof icons.rename_from);
+    if (icons.list.items[index].kind == KIND_SHORTCUT) {
+        /* By the name it shows, all of it chosen; rename_commit puts the
+         * hidden extension back on. */
+        char shown[FILE_NAME_MAX];
+        shortcut_display_name(icons.rename_from, shown, sizeof shown);
+        rename_field_start(&icons.box, icons.rename_text, sizeof icons.rename_text, shown, true);
+        return;
+    }
     rename_field_start(&icons.box, icons.rename_text, sizeof icons.rename_text,
                        icons.rename_from, icons.list.items[index].kind == KIND_FOLDER);
 }
@@ -573,6 +581,11 @@ static void draw_label(struct gfx_surface *s, long index, struct gfx_rect cell)
 {
     const struct gfx_font *font = desktop.font;
     const char *name = name_of(index);
+    char shown[FILE_NAME_MAX];
+    if (icons.list.items[index].kind == KIND_SHORTCUT) {
+        shortcut_display_name(name, shown, sizeof shown);  /* without ".kshortcut" */
+        name = shown;
+    }
     size_t length = strlen(name), next = 0;
     int32_t width = CELL_W - 6, y = cell.y + LABEL_TOP;
     for (int line = 0; line < 2 && length > 0; line++) {
@@ -655,9 +668,14 @@ void icons_draw(struct gfx_surface *s)
             gfx_fill_round_rect(s, inner, 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x50));
         if (i == icons.focus && window_active() == NULL && !it->selected)
             gfx_draw_round_rect(s, inner, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x80));
-        const struct app_icon *picture = icon_get(kind_icon_name((enum item_kind)it->kind));
-        gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
-                  gfx_surface_rect(&picture->large), 255);
+        const struct app_icon *picture = icon_get(kind_icon_name(item_icon_kind(it)));
+        int32_t ix = cell.x + (CELL_W - ICON_PX) / 2, iy = cell.y + 4;
+        gfx_blend(s, ix, iy, &picture->large, gfx_surface_rect(&picture->large), 255);
+        if (it->kind == KIND_SHORTCUT) {
+            /* The shortcut mark, as Files shows it (fileops). */
+            int32_t b = SHORTCUT_BADGE_PX(ICON_PX);
+            shortcut_badge_draw(s, ix, iy + ICON_PX - b, b, look.accent);
+        }
         if (!icons.renaming || i != icons.rename_index)
             draw_label(s, i, cell);
     }
@@ -741,14 +759,37 @@ static void open_index(long index)
         return;
     int err;
     const struct item *it = &icons.list.items[index];
-    if (it->kind == KIND_FOLDER) {
+    enum item_kind kind = (enum item_kind)it->kind;
+    if (kind == KIND_SHORTCUT) {
+        /* Its target, opened as the target itself would be. */
+        char target[FILE_PATH_MAX];
+        target[0] = '\0';
+        err = shortcut_resolve(path, target, &kind);
+        if (err < 0) {
+            char shown[FILE_NAME_MAX], text[FILE_NAME_MAX + FILE_PATH_MAX + 200];
+            shortcut_display_name(name_of(index), shown, sizeof shown);
+            if (err == -ENOENT)
+                snprintf(text, sizeof text, "The shortcut \"%s\" leads to %s, which isn't "
+                         "there any more. It may have been moved, renamed or deleted, or its "
+                         "disk isn't connected. To remove the shortcut, select it and press "
+                         "Delete.", shown, target);
+            else
+                snprintf(text, sizeof text, "\"%s\" isn't a shortcut Kovalen can read. It is "
+                         "left as it is.", shown);
+            message_box(err == -ENOENT ? "Shortcut target missing" : "Can't open shortcut",
+                        text, "info");
+            return;
+        }
+        strlcpy(path, target, sizeof path);
+    }
+    if (kind == KIND_FOLDER) {
         const char *argv[] = { "files", path };
         err = program_launch_argv("files", argv, 2);
     } else {
         char program[FILE_PATH_MAX];
-        open_program_for(path, (enum item_kind)it->kind, program);
+        open_program_for(path, kind, program);
         if (strcmp(program, path) == 0) {
-            const char *argv[] = { name_of(index) };
+            const char *argv[] = { path_name(path) };
             err = program_launch_argv(path, argv, 1);
         } else {
             const char *argv[] = { program, path };
@@ -891,6 +932,10 @@ static bool rename_commit(void)
     char typed[FILE_NAME_MAX];
     strlcpy(typed, icons.box.text, sizeof typed);
     char *name = trim(typed);
+    char with[FILE_NAME_MAX];
+    /* A shortcut stays one: its hidden extension goes back on. */
+    if (shortcut_rename_name(icons.rename_from, name, with, sizeof with) == 0)
+        name = with;
     bool changes = name[0] != '\0' && strcmp(name, icons.rename_from) != 0;
     const char *problem = rename_in(icons.folder, icons.rename_from, name);
     if (problem != NULL) {
@@ -1021,10 +1066,49 @@ void icons_paste(void)
     clipboard_files_free(&f);
 }
 
+/* "Create shortcut" on desktop icons: a shortcut to each, on the desktop
+ * beside it ("Projects (2)" when the name is taken; fileops/shortcut.c).
+ * A shortcut's shortcut leads to the same target - no chains. */
+static void shortcuts_of_selected(void)
+{
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    int first_error = 0;
+    char made[FILE_PATH_MAX] = "";
+    for (size_t i = 0; i < count; i++) {
+        char target[FILE_PATH_MAX];
+        strlcpy(target, paths[i], sizeof target);
+        int err = 0;
+        if (name_is_shortcut(path_name(target))) {
+            struct shortcut sc;
+            err = shortcut_read(target, &sc);
+            if (err == 0)
+                strlcpy(target, sc.target, sizeof target);
+        }
+        if (err == 0)
+            err = shortcut_create(icons.folder, target, made, sizeof made);
+        if (err < 0 && first_error == 0)
+            first_error = err;
+    }
+    free(paths);
+    if (made[0] != '\0') {
+        strlcpy(icons.select_after, path_name(made), sizeof icons.select_after);
+        reload();
+    }
+    if (first_error < 0) {
+        char text[200];
+        snprintf(text, sizeof text, "Not every shortcut could be made: %s.",
+                 error_name(first_error));
+        message_box("Create shortcut", text, "info");
+    }
+}
+
 /* ------------------------------------------------------ the icon menu -- */
 
-enum { IM_OPEN, IM_SEP1, IM_CUT, IM_COPY, IM_PASTE, IM_SEP2, IM_RENAME, IM_DELETE, IM_SEP3,
-       IM_PROPERTIES, IM_COUNT };
+enum { IM_OPEN, IM_SEP1, IM_CUT, IM_COPY, IM_PASTE, IM_SEP2, IM_SHORTCUT, IM_RENAME,
+       IM_DELETE, IM_SEP3, IM_PROPERTIES, IM_COUNT };
 
 static void icon_menu_chosen(int index, void *context)
 {
@@ -1034,6 +1118,7 @@ static void icon_menu_chosen(int index, void *context)
     case IM_CUT:        clipboard_set(true); break;
     case IM_COPY:       clipboard_set(false); break;
     case IM_PASTE:      icons_paste(); break;
+    case IM_SHORTCUT:   shortcuts_of_selected(); break;
     case IM_RENAME:     rename_start(icons.focus); break;
     case IM_DELETE:     trash_selected(); break;
     case IM_PROPERTIES: properties_of(icons.focus); break;
@@ -1053,6 +1138,7 @@ static void open_icon_menu(int32_t x, int32_t y)
         [IM_COPY]       = { "Copy", false, false },
         [IM_PASTE]      = { "Paste", !icons_can_paste(), false },
         [IM_SEP2]       = { NULL, false, false },
+        [IM_SHORTCUT]   = { "Create shortcut", !icons.available, false },
         [IM_RENAME]     = { "Rename", !one, false },
         [IM_DELETE]     = { "Delete", false, false },
         [IM_SEP3]       = { NULL, false, false },
@@ -1814,6 +1900,39 @@ static void selftest_look_edit(void)
  * line per failure; the exit code is the number of failed checks (capped
  * at 100).
  */
+/* The shortcut mark as the desktop draws it (fileops/shortcut_badge.c):
+ * a white tile at the icon's bottom left, the accent arrow on it, and
+ * nothing drawn outside it - at 48 pixels and at the smallest size. */
+static void selftest_shortcut_badge(void)
+{
+    static uint32_t px[48 * 48];
+    struct gfx_surface s;
+    gfx_surface_init(&s, px, 48, 48, 48);
+    gfx_clear(&s, gfx_rgb(0, 0, 0));
+    int32_t b = SHORTCUT_BADGE_PX(48);
+    CHECK(b == 18, "18 pixels on a 48-pixel icon: %d", (int)b);
+    shortcut_badge_draw(&s, 0, 48 - b, b, gfx_rgb(0x2D, 0x7D, 0xD2));
+    uint32_t tile = px[45 * 48 + 15], arrow = px[39 * 48 + 7], outside = px[10 * 48 + 30];
+    CHECK((tile & 0xFFFFFF) == 0xFFFFFF, "the tile is white: %08x", tile);
+    CHECK((arrow & 0xFF) > ((arrow >> 16) & 0xFF) + 60, "the arrow is in the accent: %08x",
+          arrow);
+    CHECK((outside & 0xFFFFFF) == 0, "nothing outside the mark: %08x", outside);
+    bool inside = true;
+    for (int y = 0; y < 48; y++)
+        for (int x = 0; x < 48; x++)
+            if ((x >= b || y < 48 - b) && (px[y * 48 + x] & 0xFFFFFF) != 0)
+                inside = false;
+    CHECK(inside, "the mark stays in its %d-pixel square", (int)b);
+    /* The smallest (a 16-pixel list icon), and a corner that is clipped. */
+    static uint32_t small[16 * 16];
+    gfx_surface_init(&s, small, 16, 16, 16);
+    gfx_clear(&s, 0);
+    b = SHORTCUT_BADGE_PX(16);
+    shortcut_badge_draw(&s, 0, 16 - b, b, gfx_rgb(0x2D, 0x7D, 0xD2));
+    shortcut_badge_draw(&s, -4, 12, b, gfx_rgb(0x2D, 0x7D, 0xD2));
+    CHECK(b == 6 && (small[15 * 16 + 1] & 0xFFFFFF) != 0, "a 6-pixel mark on 16 pixels");
+}
+
 int icons_selftest(const char *only)
 {
     char root[FILE_PATH_MAX];
@@ -1831,8 +1950,10 @@ int icons_selftest(const char *only)
         places_selftest(root);
     if (all || strcmp(only, "jobs") == 0)
         jobs_selftest(root);
-    if (all)
+    if (all) {
         micpill_selftest();
+        selftest_shortcut_badge();
+    }
 
     /* Cleaning up, whatever happened. */
     struct op_report r;
