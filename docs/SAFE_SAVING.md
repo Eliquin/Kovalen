@@ -217,6 +217,41 @@ writer on FAT32, exFAT and ext4 and by securityk on ext4: after the volume's own
 line is lost but the oldest copy's, no link is broken, and the next
 start's append continues the chain.
 
+### A disk that drops off its bus for a moment (K710)
+
+A save that is under way when its USB disk vanishes for a moment - its
+controller reset after a host system error, a short bus drop - is not
+failed. The USB disk driver (`drivers/usb/msc.c`, "WHEN THE DISK GOES
+AWAY FOR A MOMENT") holds the reads and writes of a disk in use for up
+to 30 s; when the stick comes back as a new USB device and is checked to
+be the same one (the same USB ids, serial number, size and block size,
+the same first 40 sectors - its partition table with its random
+identifiers - and the same content in every clean block the cache holds
+of it), the waiting writes go to it and the save finishes as if nothing
+happened: no file system turns read-only, the encrypted volume above it
+stays open, open files carry on. A different stick, or anything the check
+is unsure of, is refused (it becomes a new disk; nothing is written to
+it). Not back in time: as before, the disk is lost - the save fails, the
+volume is unmounted when its files are closed, and the log says so and
+what to do. Two sticks that look the same in all of that (no serial
+number, written from the same image) are told apart only while one of
+them stays: if the other dropped too, neither is taken back. A stick
+that lost its power in the gap may have dropped writes it held in its
+own cache since the last flush: the driver reads back the first and
+last block of the newest 32 of them before taking it back (one missing
+refuses it), and if writes were made that it could not check, the stick
+is taken back with a lasting error, as for any lost write: its data
+stays readable, but it turns read-only and every save, sync and fsync on
+it fails until it is plugged in again - no save is ever told its data is
+safe when that is not known (K711: the owner may choose to refuse such
+a stick instead). A sync that comes while another sync's flush of the
+same disk is still on its way waits for that flush and takes its
+result. While a disk is away, the background flusher and the cache's
+room-making pass it by, so the other disks' saves are not held up, and
+a shutdown does not wait for it: a drop during shutdown loses the kept
+data at once. What no check can catch: an exact clone of the stick put
+in while it waits, with nothing unflushed to tell them apart.
+
 ## 5. The tests
 
 `src/proc/safe_save_test.c` runs each saver's real save code - the

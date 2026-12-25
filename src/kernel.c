@@ -630,8 +630,9 @@ static void step_file_system(void)
     signal_init();                      /* polite stops that turn into kills */
     vfs_init();
     /* From now on the disk flusher also syncs the filesystems (FAT keeps
-     * state of its own in memory; see block_set_sync_hook). */
-    block_set_sync_hook(vfs_sync_all);
+     * state of its own in memory; see block_set_sync_hook) - passing by
+     * those on a disk that is away for a moment (K710). */
+    block_set_sync_hook(vfs_sync_background);
     if (block_add_change_hook(disk_service_changed) < 0)
         panic("step_file_system: no room for the disk service's change hook");
     klog_ok("File system: / and /tmp in RAM, programs in /bin");

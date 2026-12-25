@@ -702,6 +702,13 @@ static struct cache_block *pick_victim_locked(struct block_device *disk,
             n = previous;
             continue;
         }
+        /* Nor a dirty block of a disk that is away for a moment (K710):
+         * its write would wait for the disk to come back, holding up
+         * whoever needs the room - most likely for another disk. */
+        if (c->dirty && block_waiting(c->disk)) {
+            n = previous;
+            continue;
+        }
         if (__atomic_load_n(&c->referenced, __ATOMIC_RELAXED)) {
             __atomic_store_n(&c->referenced, false, __ATOMIC_RELAXED);
             list_remove(&c->lru_node);          /* a second chance */
@@ -1266,7 +1273,35 @@ static int write_back_disk(struct block_device *disk)
     return result;
 }
 
-int block_sync(struct block_device *dev)
+/* Shutting down (block_set_shutting_down): atomic. */
+static bool shutting_down;
+
+void block_set_shutting_down(bool stopping)
+{
+    __atomic_store_n(&shutting_down, stopping, __ATOMIC_RELEASE);
+}
+
+bool block_shutting_down(void)
+{
+    return __atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE);
+}
+
+bool block_waiting(const struct block_device *dev)
+{
+    /* Down the stack: an encrypted volume on a partition of the disk that
+     * is away (a few levels at most; the bound only guards the walk). */
+    for (int depth = 0; dev != NULL && depth < 8; depth++) {
+        const struct block_device *disk = dev->parent ? dev->parent : dev;
+        if (__atomic_load_n(&disk->reattaching, __ATOMIC_ACQUIRE))
+            return true;
+        dev = disk->below;
+    }
+    return false;
+}
+
+/* block_sync, or with `background` (block_sync_background) the same but
+ * passing by the disks that are away (block_waiting). */
+static int sync_disks(struct block_device *dev, bool background)
 {
     sched_assert_may_block();
     struct block_device *disk = dev ? disk_of(dev) : NULL;
@@ -1274,6 +1309,14 @@ int block_sync(struct block_device *dev)
 
     if (disk != NULL) {
         result = write_back_disk(disk);
+        /* Checked here as well as in the flush list below: a disk that
+         * was unplugged while this sync waited for another writeback pass
+         * (K710's test found it) is off the list already, its kept blocks
+         * dropped - and the sync must still say that they never made it. */
+        mutex_lock(&cache_lock);
+        if (disk->lost_writes > 0 || disk->failed_blocks > 0)
+            result = -EIO;
+        mutex_unlock(&cache_lock);
     } else {
         /* Every registered whole disk in turn, each held by a reference
          * while its pass runs (it may be unplugged meanwhile: its writes
@@ -1299,7 +1342,7 @@ int block_sync(struct block_device *dev)
             if (d == NULL)
                 break;
             after = d->plug;
-            if (write_back_disk(d) < 0)
+            if (!(background && block_waiting(d)) && write_back_disk(d) < 0)
                 result = -EIO;
             block_put(d);
         }
@@ -1314,40 +1357,107 @@ int block_sync(struct block_device *dev)
      * block/crypt.c) flushes by syncing the disk under it, which takes
      * this lock again. Such a STACKED disk is flushed every time: that
      * sync is how its own sync learns that the disk under it holds
-     * unwritten or lost data (WHEN WRITES FAIL) - its data is there. */
+     * unwritten or lost data (WHEN WRITES FAIL) - its data is there.
+     * FLUSH GENERATIONS: `unflushed` is cleared when a flush is decided
+     * on, before it is sent - so a sync that finds it clear while that
+     * flush is still on its way (a USB disk away for a moment holds it
+     * for up to ~38 s, K710) must not return 0 at once: it waits for the
+     * newest flush started (flush_started) to end, and takes its result
+     * (flush_ok: the newest that worked - one started later covers it
+     * too). Writes it relies on were all done before that flush's
+     * decision, or they would have set `unflushed` again. */
     struct block_device *to_flush[FLUSH_BATCH];
+    uint64_t gens[FLUSH_BATCH];
+    bool sends[FLUSH_BATCH];
     size_t flushes = 0;
     mutex_lock(&devices_lock);
     list_for_each(node, &devices) {
         struct block_device *d = list_entry(node, struct block_device, node);
-        if (d->parent != NULL || (disk != NULL && d != disk))
-            continue;
+        if (d->parent != NULL || (disk != NULL && d != disk) ||
+            (background && block_waiting(d)))
+            continue;                   /* (away: flushed when it is back) */
         mutex_lock(&cache_lock);
         if (d->lost_writes > 0 || d->failed_blocks > 0)
             result = -EIO;              /* WHEN WRITES FAIL */
-        bool needed = d->ops->flush != NULL && flushes < FLUSH_BATCH &&
-                      (d->unflushed || d->stacked);
-        if (needed)
-            d->unflushed = false;       /* writes from now on need another */
-        mutex_unlock(&cache_lock);      /* (a full batch: the next sync) */
+        bool room = d->ops->flush != NULL && flushes < FLUSH_BATCH;
+        bool needed = room && (d->unflushed || d->stacked);
+        bool pending = room && !needed && d->flush_started > d->flush_done;
+        uint64_t gen = 0;
         if (needed) {
+            d->unflushed = false;       /* writes from now on need another */
+            gen = ++d->flush_started;
+        } else if (pending) {
+            gen = d->flush_started;     /* on its way: wait for it */
+        }
+        mutex_unlock(&cache_lock);      /* (a full batch: the next sync) */
+        if (needed || pending) {
             hold_locked(d);
-            to_flush[flushes++] = d;
+            to_flush[flushes] = d;
+            gens[flushes] = gen;
+            sends[flushes] = needed;
+            flushes++;
         }
     }
     mutex_unlock(&devices_lock);
     for (size_t i = 0; i < flushes; i++) {
         struct block_device *d = to_flush[i];
-        if (d->ops->flush(d) < 0) {
-            result = -EIO;
+        uint64_t gen = gens[i];
+        if (sends[i]) {
+            int err = d->ops->flush(d);
             mutex_lock(&cache_lock);
-            d->unflushed = true;        /* try again next time */
+            if (gen > d->flush_done)
+                d->flush_done = gen;
+            if (err < 0)
+                d->unflushed = true;    /* try again next time */
+            else if (gen > d->flush_ok)
+                d->flush_ok = gen;
             mutex_unlock(&cache_lock);
         }
+        /* Ours, or the one on its way: wait until it (or a later one)
+         * ended. Flushes of one disk are few and short; a USB disk that
+         * is away is the long case, bounded by its driver's time-out. */
+        mutex_lock(&cache_lock);
+        while (d->flush_done < gen) {
+            mutex_unlock(&cache_lock);
+            thread_sleep_ms(1);
+            mutex_lock(&cache_lock);
+        }
+        if (d->flush_ok < gen)
+            result = -EIO;
+        /* Looked at again after the flush: data found lost while it was
+         * on its way (block_mark_lost, a USB disk back from a drop). */
+        if (d->lost_writes > 0 || d->failed_blocks > 0)
+            result = -EIO;
+        mutex_unlock(&cache_lock);
         block_put(d);
     }
     return result;
 }
+
+int block_sync(struct block_device *dev)
+{
+    return sync_disks(dev, false);
+}
+
+void block_mark_lost(struct block_device *dev, uint64_t blocks)
+{
+    struct block_device *disk = disk_of(dev);
+    cache_part(disk);
+    mutex_lock(&cache_lock);
+    __atomic_store_n(&disk->lost_writes, disk->lost_writes + (blocks > 0 ? blocks : 1),
+                     __ATOMIC_RELAXED);
+    hold_read_only_locked(disk, LOST_REASON);
+    if (disk->write_failed_ro && disk->failed_blocks == 0)
+        strlcpy(disk->read_only_reason, LOST_REASON, sizeof disk->read_only_reason);
+    mutex_unlock(&cache_lock);
+    block_changed();
+}
+
+int block_sync_background(void)
+{
+    return sync_disks(NULL, true);
+}
+
 int block_shutdown_all(void)
 {
     sched_assert_may_block();
@@ -1387,7 +1497,7 @@ static int flusher_main(void *argument)
         bool dirty = dirty_count > 0;
         mutex_unlock(&cache_lock);
         if (dirty)
-            block_sync(NULL);
+            block_sync_background();    /* a disk that is away: not waited for */
     }
     __builtin_unreachable();
 }
@@ -1616,6 +1726,55 @@ size_t block_cache_blocks_of(const struct block_device *disk)
     }
     mutex_unlock(&cache_lock);
     return count;
+}
+
+/* ------------------------------------------ a disk coming back (K710) -- */
+
+/* How many cached blocks block_sample_clean looks at, at most: the walk
+ * holds cache_lock, so it is bounded however big the cache is. */
+#define SAMPLE_WALK_MAX 65536
+
+size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max)
+{
+    sched_assert_may_block();
+    KASSERT(disk->parent == NULL);
+    if (!__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return 0;
+    size_t n = 0, walked = 0;
+    mutex_lock(&cache_lock);
+    list_for_each(node, &lru) {
+        if (n == max || ++walked > SAMPLE_WALK_MAX)
+            break;
+        struct cache_block *b = list_entry(node, struct cache_block, lru_node);
+        if (b->disk != disk || b->dirty || b->failed)
+            continue;
+        /* Its data is read under its own mutex. Block mutexes come before
+         * cache_lock (THE LOCKS), so it is only TRIED here: a block in use
+         * at this moment is simply not sampled. Being on the LRU under
+         * cache_lock, it cannot be freed or change disks meanwhile. */
+        if (!mutex_trylock(&b->lock))
+            continue;
+        if (b->valid && !b->dirty && !b->failed) {
+            out[n].lba = b->index * SECTORS_PER_BLOCK;
+            out[n].sectors = (uint32_t)sectors_in_block(disk, b->index);
+            memcpy(out[n].data, b->data, out[n].sectors * SECTOR_SIZE);
+            n++;
+        }
+        mutex_unlock(&b->lock);
+    }
+    mutex_unlock(&cache_lock);
+    return n;
+}
+
+bool block_has_unwritten(struct block_device *disk)
+{
+    KASSERT(disk->parent == NULL);
+    if (!__atomic_load_n(&disk->cache_ready, __ATOMIC_ACQUIRE))
+        return false;
+    mutex_lock(&cache_lock);
+    bool unwritten = disk->cache_dirty_blocks > 0 || disk->failed_blocks > 0;
+    mutex_unlock(&cache_lock);
+    return unwritten;
 }
 
 /* ------------------------------------------- retrying, discarding (G5) -- */
@@ -2432,6 +2591,7 @@ size_t block_io_snapshot(struct block_io_info *out, size_t max)
         info->bus = d->bus;
         info->read_only = __atomic_load_n(&d->read_only, __ATOMIC_ACQUIRE);
         info->failed_blocks = __atomic_load_n(&d->failed_blocks, __ATOMIC_RELAXED);
+        info->waiting = block_waiting(d);
     }
     mutex_unlock(&devices_lock);
     return count;

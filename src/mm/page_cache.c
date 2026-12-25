@@ -1046,6 +1046,11 @@ void page_cache_set_sync_all_hook_for_tests(page_cache_sync_hook hook,
 
 int page_cache_sync_all(void)
 {
+    return page_cache_sync_except(NULL);
+}
+
+int page_cache_sync_except(bool (*skip)(const struct filesystem *fs))
+{
     /* Hold a reference to every cache (under the registry lock), then
      * sync each without it: a sync waits for disks and for cache locks,
      * which a fault holding a cache lock may need the registry for. Idle
@@ -1058,7 +1063,7 @@ int page_cache_sync_all(void)
         for (int b = 0; b < REGISTRY_BUCKETS; b++) {
             list_for_each(link, &registry[b]) {
                 struct page_cache *pc = list_entry(link, struct page_cache, registry_node);
-                if (pc->idle)
+                if (pc->idle || (skip != NULL && skip(pc->fs)))
                     continue;
                 /* Kept ones too (K372): every sync tries their changes
                  * again; written, they go at the put. */

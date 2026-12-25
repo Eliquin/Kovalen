@@ -998,7 +998,7 @@ by itself.
 | skipping volumes that were ejected | the ejected mark itself: set by an eject, kept until the stick is plugged in again or mounted by a person - a mount `diskk` asks for is refused while it's set |
 | | **the system disk**: at boot the kernel itself mounts the first writable FAT32 volume at `/disk` and puts the security store, `/home` and `/config` on it, before process 1 starts |
 | | eject, "in use" (`-EBUSY` while files are open), the volume list, mounts by hand (the Files app, the shell's `mount`) |
-| | unplugging: everything on the stick is unmounted at once |
+| | unplugging: everything on the stick is unmounted at once - except a stick in use that only dropped off the bus (a controller reset): it waits up to 30 s to come back and, checked to be the same stick, carries on as it was (K710, drivers/usb/msc.c) |
 
 The system disk stays the kernel's on purpose: the accounts, the
 security store and `/home` must never depend on a service's choice. A

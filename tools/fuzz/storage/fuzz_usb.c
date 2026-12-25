@@ -78,6 +78,32 @@ bool boot_cmdline_has(const char *word)
 {
     return usbdisk_rw && strcmp(word, "usbdisk=rw") == 0;
 }
+/* A disk that goes away and comes back (msc.c, K710): its waits, the
+ * cache's sample and the device list are reached only through the fake
+ * transport's -ENODEV here; the waits pass the time they would sleep. */
+#include "sched/wait.h"
+#include "lib/errno.h"
+void wait_queue_init(struct wait_queue *queue, const char *name) { (void)queue; (void)name; }
+int wait_queue_wait(struct wait_queue *queue, struct spinlock *lock, uint64_t deadline)
+{
+    (void)queue; (void)lock;
+    if (deadline != WAIT_FOREVER && deadline > ticks)
+        ticks = deadline;
+    return -ETIMEDOUT;
+}
+size_t wait_queue_wake_all(struct wait_queue *queue) { (void)queue; return 0; }
+size_t block_sample_clean(struct block_device *disk, struct block_sample *out, size_t max)
+{
+    (void)disk; (void)out; (void)max;
+    return 0;
+}
+bool block_has_unwritten(struct block_device *disk) { (void)disk; return false; }
+bool block_in_use(struct block_device *dev) { (void)dev; return false; }
+bool block_shutting_down(void) { return false; }
+void block_mark_lost(struct block_device *dev, uint64_t blocks) { (void)dev; (void)blocks; }
+void block_changed(void) {}
+struct block_device *block_get(const char *name) { (void)name; return NULL; }
+void block_put(struct block_device *dev) { (void)dev; }
 void storage_hotplug(void) {}
 int storage_forget(struct block_device *disk) { (void)disk; return 0; }
 bool block_exists(const char *name) { (void)name; return false; }
@@ -222,11 +248,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .command = fake_command, .context = NULL, .max_transfer = MSC_PAGES * PAGE_SIZE,
         .gone = &gone, .vendor = 0x1234, .product = 0x5678,
     };
-    struct msc_disk *disk = calloc(1, sizeof *disk);
+    /* The input's start read as a string descriptor too: the serial
+     * number parser (bounded by bLength, what was asked and its first 0
+     * unit) must keep within its buffers whatever it says. */
+    xhci_string_serial(data, size < 255 ? size : 255, &t.serial);
+    if (t.serial.length > MSC_SERIAL_BYTES || t.serial.length % 2 != 0 ||
+        strlen(t.serial.text) >= MSC_SERIAL_MAX)
+        panic("a serial number out of bounds");
+    struct msc_disk *disk = disk_new();
     if (disk == NULL)
         return 0;
     disk->t = &t;
-    if (probe(disk, "fuzz")) {
+    if (probe_identity(disk, "fuzz") && register_new(disk, "fuzz")) {
         struct block_device *dev = &disk->dev;
         if (dev->sectors == 0 || dev->sectors / (disk->block_size / SECTOR_SIZE) != disk->blocks)
             panic("the disk's size overflowed: %lu blocks of %u", (unsigned long)disk->blocks,
@@ -243,7 +276,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 panic("a read-only USB disk accepted a write");
         }
         dev->ops->flush(dev);
+        list_remove(&disk->node);       /* register_new put it on the list */
     }
-    free(disk);
+    disk_free(disk);
     return 0;
 }

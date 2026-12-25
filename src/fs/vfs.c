@@ -2403,11 +2403,18 @@ int vfs_link(const char *existing, const char *path)
     return err;
 }
 
-int vfs_sync_all(void)
+/* A filesystem on a disk that is away for a moment (vfs_sync_background). */
+static bool on_waiting_disk(const struct filesystem *fs)
+{
+    return fs->device != NULL && block_waiting(fs->device);
+}
+
+/* vfs_sync_all, or with `background` vfs_sync_background. */
+static int sync_mounted(bool background)
 {
     /* First what mapped files changed in their page caches: those pages
      * become ordinary file writes, which the loop below then flushes. */
-    int result = page_cache_sync_all();
+    int result = page_cache_sync_except(background ? on_waiting_disk : NULL);
     for (size_t i = 0;; i++) {
         mutex_lock(&mount_lock);
         if (i >= mount_count) {
@@ -2419,6 +2426,10 @@ int vfs_sync_all(void)
             continue;
         }
         struct filesystem *fs = mounts[i].fs;
+        if (background && on_waiting_disk(fs)) {
+            mutex_unlock(&mount_lock);
+            continue;                   /* synced when its disk is back */
+        }
         fs->users++;
         fs->sync_users++;           /* unmount waits for these (see there) */
         mutex_unlock(&mount_lock);
@@ -2432,6 +2443,16 @@ int vfs_sync_all(void)
         release(fs);
     }
     return result;
+}
+
+int vfs_sync_all(void)
+{
+    return sync_mounted(false);
+}
+
+int vfs_sync_background(void)
+{
+    return sync_mounted(true);
 }
 
 static int sync_one(struct filesystem *fs)

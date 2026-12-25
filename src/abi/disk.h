@@ -183,6 +183,9 @@
 #define DISK_EDITABLE    (1u << 5)  /* the table can be edited (state OK)    */
 #define DISK_TABLE_FULL  (1u << 6)  /* no free entry for another partition   */
 #define DISK_UNWRITTEN   (1u << 7)  /* writes failed: unwritten_bytes kept    */
+#define DISK_WAITING     (1u << 8)  /* went away for a moment (a USB reset):
+                                       its reads and writes wait for it to
+                                       come back, or to be lost (K710)    */
 
 /* disk_info.table */
 #define DISK_TABLE_NONE     0u      /* empty: no table, no file system       */
@@ -288,7 +291,8 @@ struct disk_io {
     uint64_t sectors_written;       /* written to it                         */
     uint64_t io_errors;             /* transfers the driver reported failed  */
     uint32_t bus;                   /* DISK_BUS_*                            */
-    uint32_t flags;                 /* DISK_READ_ONLY, DISK_REMOVABLE        */
+    uint32_t flags;                 /* DISK_READ_ONLY, DISK_REMOVABLE,
+                                       DISK_WAITING                         */
     uint64_t reserved[2];           /* 0                                     */
 };
 _Static_assert(sizeof(struct disk_io) == 72, "struct disk_io is ABI");

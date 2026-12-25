@@ -418,6 +418,7 @@ struct usb_device {
     uint8_t    *pages[MSC_PAGES];       /* data, a page per TRB */
     phys_addr_t pages_phys[MSC_PAGES];
     struct usb_storage *storage;
+    struct msc_serial serial;           /* its USB serial number (none: 0) */
     /* A camera (CAMERAS): */
     struct usbv *video;                 /* uvc.c's handle (NULL: none)      */
     struct uvc_camera *camera;
@@ -1746,6 +1747,7 @@ static void start_storage(struct xhci *x, struct usb_device *d)
         .command = storage_command, .context = s, .max_transfer = MSC_PAGES * PAGE_SIZE,
         .gone = &s->gone, .vendor = d->vendor, .product = d->product,
     };
+    s->transport.serial = d->serial;
     d->storage = s;
     struct thread *t = thread_create("usb-disk", storage_thread, s);
     if (t == NULL) {
@@ -2186,6 +2188,77 @@ static void video_gone(struct usb_device *d, bool broken)
     uvc_detach(c, broken);
 }
 
+/* A string descriptor (USB 2.0, 9.6.7: bLength, type 3, UTF-16LE code
+ * units). Its length byte is the device's claim: bounded by what was
+ * asked, and by where its reply really ended - the buffer was zeroed
+ * first, and no string holds a 0 unit, so the first one is the end of
+ * what came (control() does not report the bytes received). */
+int xhci_string_units(const uint8_t *desc, size_t got)
+{
+    if (got < 2 || desc[1] != 3 || desc[0] < 2)
+        return -1;
+    size_t length = desc[0] < got ? desc[0] : got;
+    size_t end = 2;
+    while (end + 1 < length && (desc[end] | desc[end + 1]) != 0)
+        end += 2;
+    return (int)(end - 2);
+}
+
+bool xhci_string_ascii(const uint8_t *desc, size_t got, char *out, size_t size)
+{
+    if (size == 0)
+        return false;
+    out[0] = '\0';
+    int bytes = xhci_string_units(desc, got);
+    if (bytes < 0)
+        return false;
+    size_t n = 0;
+    for (int i = 0; i < bytes && n + 1 < size; i += 2) {
+        uint16_t unit = (uint16_t)(desc[2 + i] | desc[3 + i] << 8);
+        out[n++] = unit >= 0x20 && unit < 0x7F ? (char)unit : '?';
+    }
+    out[n] = '\0';
+    return true;
+}
+
+bool xhci_string_serial(const uint8_t *desc, size_t got, struct msc_serial *out)
+{
+    memset(out, 0, sizeof *out);
+    int bytes = xhci_string_units(desc, got);
+    if (bytes < 0)
+        return false;
+    /* A length byte holds at most 255: 126 whole units, 252 bytes. */
+    out->length = (uint32_t)bytes < MSC_SERIAL_BYTES ? (uint32_t)bytes : MSC_SERIAL_BYTES;
+    memcpy(out->bytes, desc + 2, out->length);
+    xhci_string_ascii(desc, got, out->text, sizeof out->text);
+    return true;
+}
+
+/* A disk's serial number (string `index` of its device descriptor), in
+ * the first language it offers (string 0; US English if it won't say):
+ * one of the things that tell it apart when it comes back after a drop
+ * (msc.c, K710). None if it has none or won't give it. A device that does
+ * not answer string 0 in time is not asked again (a second time-out
+ * would only add a second); one that answers with a STALL may still
+ * have the serial in US English. A time-out does not end the device:
+ * control_into recovers endpoint 0 (only a failed recovery would, as it
+ * would for the next request anyway). */
+static void read_serial(struct xhci *x, struct usb_device *d, uint8_t index)
+{
+    memset(&d->serial, 0, sizeof d->serial);
+    if (index == 0)
+        return;
+    uint16_t language = 0x0409;
+    uint32_t code = get_descriptor(x, d, 3, 0, 0, 4);
+    if (code == CC_SUCCESS && d->buf[0] >= 4 && d->buf[1] == 3)
+        language = (uint16_t)(d->buf[2] | d->buf[3] << 8);
+    if (code == CC_TIMEOUT || d->broken ||
+        get_descriptor(x, d, 3, index, language, 255) != CC_SUCCESS ||
+        !xhci_string_serial(d->buf, 255, &d->serial))
+        klog_detail("USB: port %u: device %04x:%04x gives no serial number", d->port,
+                    d->vendor, d->product);
+}
+
 static bool attach(struct xhci *x, uint32_t port)
 {
     uint8_t *config_copy = NULL;
@@ -2263,6 +2336,7 @@ static bool attach(struct xhci *x, uint32_t port)
     d->device_subclass = d->buf[5];
     d->device_protocol = d->buf[6];
     d->bcd_device = (uint16_t)(d->buf[12] | d->buf[13] << 8);
+    uint8_t serial_index = d->buf[16];
 
     /* The configuration: its 9-byte header says the total length. */
     if (get_descriptor(x, d, 2, 0, 0, 9) != CC_SUCCESS)
@@ -2285,6 +2359,8 @@ static bool attach(struct xhci *x, uint32_t port)
         x->unsupported = true;
         goto fail;
     }
+    if (d->msc)
+        read_serial(x, d, serial_index);    /* reuses d->buf: after its last use */
     if (control(x, d, 0x00, 9, configuration, 0, 0) != CC_SUCCESS)    /* SET_CONFIGURATION */
         goto fail;
 

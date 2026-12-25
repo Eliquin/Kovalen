@@ -170,6 +170,9 @@ void page_cache_truncated_locked(struct page_cache *pc, uint64_t size);
 int  page_cache_sync(struct page_cache *pc);
 /* page_cache_sync for every cache (vfs_sync_all): 0 or -EIO. */
 int  page_cache_sync_all(void);
+/* The same, passing by the caches of the filesystems `skip` says yes to
+ * (NULL: none) - vfs_sync_background's, for disks that are away. */
+int  page_cache_sync_except(bool (*skip)(const struct filesystem *fs));
 
 /* --- for mappings (proc/process_memory.c) ---
  * `r` is a file region of a process (struct vm_region, proc/process.h)
