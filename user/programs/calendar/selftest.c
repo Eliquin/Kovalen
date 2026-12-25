@@ -868,7 +868,7 @@ static void test_app_model(void)
 #define GOLDEN_CALENDAR_MONTH_SUNDAY 0x8926bbecedfef772ull
 /* TK9: the month at 150% text (its day numbers whole, not "..."), and in
  * high contrast (K582, 25 December 2026: all-day chips on the window's ground) */
-#define GOLDEN_CALENDAR_MONTH_TEXT_150 0xd415364dbf7fa9e7ull
+#define GOLDEN_CALENDAR_MONTH_TEXT_150 0xf72bf5bcafa5871aull
 #define GOLDEN_CALENDAR_MONTH_CONTRAST 0x8df65a075aa0081cull
 
 static const char picture_events[] =

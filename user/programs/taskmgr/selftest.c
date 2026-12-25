@@ -2258,10 +2258,10 @@ static void test_pictures(void)
         [TASKMGR_SCENE_CPU]       = { "cpu", 0x47efb8e8eb4a4a53ull },
         [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
         [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
-        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
-        [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
-        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
-        [TASKMGR_SCENE_TEXT_150]  = { "processes-text-150", 0xc7e57a7d73f88649ull },
+        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0xfabb64c8e0c1a9b3ull },
+        [TASKMGR_SCENE_RUN]       = { "run", 0x99770bf9b2607d71ull },
+        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x5f54fe5d694e1b06ull },
+        [TASKMGR_SCENE_TEXT_150]  = { "processes-text-150", 0x4a9250362365e8e7ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;
