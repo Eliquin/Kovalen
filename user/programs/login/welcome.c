@@ -37,10 +37,13 @@
 #include "keyboard_layouts.h"
 #include "login.h"
 
-#define MARGIN      20          /* the row's distance from the corner (at 100 %) */
-#define ITEM_H      40
-#define ITEM_W      40
-#define ITEM_GAP    4
+/* The row (owner, 25 December 2026: the items about 25 % larger than
+ * first drawn - 40 to 50 pixels - and the spacing with them). */
+#define MARGIN      25          /* the row's distance from the corner (at 100 %) */
+#define ITEM_H      50
+#define ITEM_W      50
+#define ITEM_GAP    5
+#define GLYPH_SCALE 1.25f       /* the panel's glyphs, this much larger */
 #define MENU_GAP    8           /* between the row and an open menu */
 #define MENU_PAD    8
 #define MENU_HEAD   30
@@ -329,33 +332,36 @@ bool login_menu_row_checked(const struct login_welcome *v, int row)
 /* ----------------------------------------------------------- drawing -- */
 
 static void draw_glyph(struct gfx_surface *s, const struct login_welcome *v,
-                       const struct login_palette *p, int item, struct gfx_rect r,
-                       const struct login_fonts *f)
+                       const struct login_palette *p, int item, struct gfx_rect r)
 {
     float cx = (float)r.x + (float)r.w / 2.0f, cy = (float)r.y + (float)r.h / 2.0f;
+    float k = GLYPH_SCALE * (float)login_text_size(v->text_size) / 100.0f;
     switch (item) {
     case LOGIN_ITEM_KEYBOARD: {
+        /* Its short name, as Windows 11 shows it: bold, 20 at 100 % (the
+         * 16 of the button's words, 25 % larger, as the glyphs). */
         char name[LOGIN_LAYOUT_MAX];
         layout_short(v, name, sizeof name);
-        gfx_draw_text_in(s, f->bold, r, name, GFX_ALIGN_CENTER, p->text);
+        const struct gfx_font *font = gfx_font_get(GFX_FONT_SANS_BOLD, px(v, 20));
+        gfx_draw_text_in(s, font, r, name, GFX_ALIGN_CENTER, p->text);
         break;
     }
     case LOGIN_ITEM_NETWORK:
         if (v->net.kind == LOGIN_NET_WIFI)
-            glyph_wifi(s, cx + 1.0f, cy + 1.0f, glyph_wifi_lit(v->net.wifi_connected, v->net.quality),
+            glyph_wifi(s, cx + k, cy + k, k, glyph_wifi_lit(v->net.wifi_connected, v->net.quality),
                        v->net.wifi_busy, v->net.wifi_failed, p->text, p->glyph_dim, p->cross);
         else
-            glyph_wired(s, cx, cy + 0.5f,
+            glyph_wired(s, cx, cy + 0.5f * k, k,
                         v->net.kind == LOGIN_NET_ONLINE ? GLYPH_WIRED_ONLINE
                         : v->net.kind == LOGIN_NET_LINK_UP ? GLYPH_WIRED_LINK_UP
                                                            : GLYPH_WIRED_UNPLUGGED,
                         p->text, p->glyph_dim, p->cross);
         break;
     case LOGIN_ITEM_ACCESS:
-        glyph_person(s, cx, cy, p->text);
+        glyph_person(s, cx, cy, k, p->text);
         break;
     case LOGIN_ITEM_POWER:
-        glyph_power(s, cx, cy + 1.0f, p->text);
+        glyph_power(s, cx, cy + k, k, p->text);
         break;
     }
 }
@@ -456,7 +462,7 @@ void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
             gfx_draw_round_rect(s, r, 6, 1, p.edge);
         if (v->ring && v->focus == i && v->menu == LOGIN_MENU_NONE)
             login_draw_ring(s, &p, r);
-        draw_glyph(s, v, &p, i, r, &f);
+        draw_glyph(s, v, &p, i, r);
     }
     draw_menu(s, v, &p, &f);
 }

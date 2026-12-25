@@ -35,10 +35,12 @@
  *
  * THE CORNER'S MENUS, and whose rules they follow:
  *   Keyboard   the layouts the kernel knows; choosing one asks the kernel
- *              (SYS_INPUT_CONFIG's SET_LAYOUT). With nobody logged in only
- *              root may switch, so this screen (`nobody`) is refused and
- *              shows the kernel's own words for the rule (INPUT_CONFIG_
- *              EXPLAIN). Not worked around: PLAN.md has the question.
+ *              (SYS_INPUT_CONFIG's SET_LAYOUT). With nobody logged in the
+ *              kernel lets root and the session's own login screen switch
+ *              it (K770: this program when sessionk started it); a copy
+ *              started otherwise is refused and shows the kernel's words
+ *              (INPUT_EXPLAIN_SET_LAYOUT). Once someone logs in the kernel
+ *              puts the layout back and the desktop sets theirs.
  *   Network    how the network is (NET_STATUS, NET_WIFI_STATUS: anyone may
  *              read them), with the panel's icons. Read-only: joining a
  *              Wi-Fi network needs root or the person logged in.
@@ -840,9 +842,11 @@ static void choose_row(int row)
         return;
     switch (view.menu) {
     case LOGIN_MENU_KEYBOARD: {
-        /* The kernel's rule decides (SYS_INPUT_CONFIG, G8b): with nobody
-         * logged in only root may switch the layout. Its words are shown
-         * when it refuses, never worked around (PLAN.md K-row). */
+        /* The kernel's rule decides (SYS_INPUT_CONFIG, abi/input.h): with
+         * nobody logged in, root and the session's login screen - this
+         * program, when sessionk started it (K770) - may switch the
+         * layout. Its words are shown when it refuses (a copy started by
+         * hand, the secure screen up), never worked around. */
         int err = input_set_layout(keyboard_layouts[row].name);
         if (err == 0) {
             read_layout();
@@ -850,7 +854,7 @@ static void choose_row(int row)
             return;
         }
         struct input_explain why;
-        const char *rule = input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why);
+        const char *rule = input_refusal(INPUT_EXPLAIN_SET_LAYOUT, err, &why);
         char text[LOGIN_MESSAGE_MAX];
         snprintf(text, sizeof text, "Can't switch the layout: %s",
                  rule != NULL ? rule : error_name(err));

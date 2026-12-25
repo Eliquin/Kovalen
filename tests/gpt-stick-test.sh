@@ -277,7 +277,7 @@ shot() {
 
 LOGIN_FIRST='expect Session: login screen started
 sleep 4
-# The login screen's first stage: Enter opens the sign-in.
+# The first stage of the login screen: Enter opens the sign-in.
 key ret
 type root
 type toor

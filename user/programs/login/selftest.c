@@ -320,13 +320,18 @@ static void test_stages(bool root)
     strlcpy(before, v->layout, sizeof before);
     CHECK(login_menu_row_checked(v, v->menu_focus));
     CHECK(meaning_has("    radio name=\"US, English (United States)\""));
-    /* Another layout: root may switch it (then it is put back); nobody
-     * is refused by the kernel's rule, said in the menu, nothing changed. */
+    /* Another layout: root, and the session's own login screen (K770),
+     * may switch it (then it is put back); any other copy - this test
+     * run as `nobody` by hand - is refused by the kernel's rule, said in
+     * the menu, nothing changed. The kernel says which this run is. */
+    struct input_explain rule;
+    bool may_switch = input_explain(INPUT_EXPLAIN_SET_LAYOUT, &rule) == 0 && rule.result == 0;
+    CHECK(!root || may_switch);
     int other = (v->menu_focus + 1) % KEYBOARD_LAYOUT_COUNT;
     press(KEY_DOWN, 0);
     CHECK(v->menu_focus == other);
     press(KEY_ENTER, '\r');
-    if (root) {
+    if (may_switch) {
         CHECK(v->menu == LOGIN_MENU_NONE);
         CHECK(strcmp(v->layout, keyboard_layouts[other].name) == 0);
         CHECK(input_set_layout(before) == 0);

@@ -260,7 +260,13 @@ struct input_owner {
  *
  * Anyone may GET. SET and SET_LAYOUT (G8b) are for root, and for the
  * FOREGROUND program of the person logged in (the one they are looking
- * at, or a program it started); with nobody logged in, for root only. A
+ * at, or a program it started); with nobody logged in, for root only -
+ * and SET_LAYOUT also for the session's login screen (K770, owner, 25
+ * December 2026: the program sessionk started as the login screen,
+ * running as nobody, in the foreground, while nobody is logged in), so a
+ * person can choose the layout their password is typed in. Once someone
+ * logs in, the layout goes back to what it was when the login screen
+ * started, and the desktop then sets the person's own. A
  * background job, or another account's, must not turn the mouse of
  * whoever sits at the computer upside down or change what their keys
  * type. Errors, each one rule:
@@ -343,7 +349,9 @@ _Static_assert(sizeof(struct input_owner) == 104, "struct input_owner is ABI");
 #define INPUT_EXPLAIN_VERSION       1u
 #define INPUT_EXPLAIN_OPEN          1u  /* SYS_INPUT_OPEN(0)                */
 #define INPUT_EXPLAIN_OPEN_SECURE   2u  /* SYS_INPUT_OPEN(INPUT_OPEN_SECURE)*/
-#define INPUT_EXPLAIN_CONFIGURE     3u  /* INPUT_CONFIG_SET / _SET_LAYOUT   */
+#define INPUT_EXPLAIN_CONFIGURE     3u  /* INPUT_CONFIG_SET (and, before
+                                           K770, SET_LAYOUT: the same rule) */
+#define INPUT_EXPLAIN_SET_LAYOUT    4u  /* INPUT_CONFIG_SET_LAYOUT (K770)   */
 
 #define INPUT_REASON_ALLOWED        0u  /* no rule refuses it now           */
 #define INPUT_REASON_NOT_FOREGROUND 1u  /* -EPERM: not the program the person

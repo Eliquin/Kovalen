@@ -29,6 +29,8 @@
 #include "proc/process.h"
 #include "proc/syscall_input.h"
 #include "proc/cred.h"
+#include "proc/accounts.h"
+#include "input/keymap.h"
 #include "session/session.h"
 #include "sched/poll.h"
 #include "sched/thread.h"
@@ -435,6 +437,118 @@ KTEST(input_explain_names_the_rule_that_refuses)
     input_secure_hold(false);
     process_set_foreground(0);              /* the tests own the console again */
     struct process *both[] = { bg, fg };
+    for (int i = 0; i < 2; i++) {
+        if (both[i] == NULL)
+            continue;
+        process_kill(both[i]);
+        process_put(both[i]);
+        int code;
+        process_wait(both[i], &code, false, WAIT_FOREVER);
+        process_release(both[i]);
+    }
+    input_reset_state();
+}
+
+/* ------------------------------ the login screen's layout (K770) -- */
+
+/* The rule itself, without processes: only `nobody`, only the login
+ * screen, only in the foreground, only while nobody is logged in, never
+ * under the secure screen; and only the layout. */
+KTEST(input_layout_rule_lets_only_the_login_screen_switch_before_login)
+{
+    if (session_user(NULL, 0, NULL))
+        return;                         /* skipped: someone is logged in */
+    struct cred nobody = CRED_NOBODY, user = CRED_USER, root = CRED_ROOT;
+    struct cred agent = CRED_NOBODY;
+    agent.agent = 1;
+    uint32_t why;
+    KCHECK_EQ(input_may_set_layout(&nobody, true, true, &why), 0);
+    KCHECK_EQ(why, INPUT_REASON_ALLOWED);
+    /* Not the login screen, not in front, not nobody, an agent: refused
+     * by the old rule, with its reason. */
+    KCHECK_EQ(input_may_set_layout(&nobody, true, false, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_NOBODY_LOGGED_IN);
+    KCHECK_EQ(input_may_set_layout(&nobody, false, true, &why), -EPERM);
+    KCHECK_EQ(input_may_set_layout(&user, true, true, &why), -EPERM);
+    KCHECK_EQ(input_may_set_layout(&agent, true, true, &why), -EPERM);
+    KCHECK_EQ(input_may_set_layout(&root, false, false, &why), 0);
+    /* The pointer and the key repeat stay root's: input_may_configure
+     * knows nothing of the login screen. */
+    KCHECK_EQ(input_may_configure(&nobody, true, &why), -EPERM);
+    /* Never under the secure screen or a lock. */
+    input_secure_hold(true);
+    KCHECK_EQ(input_may_set_layout(&nobody, true, true, &why), -EBUSY);
+    KCHECK_EQ(why, INPUT_REASON_SECURE_OR_LOCKED);
+    input_secure_hold(false);
+}
+
+/* The same through the kernel's own check of a real process (the one
+ * SET_LAYOUT and INPUT_EXPLAIN_SET_LAYOUT share): the session's login
+ * screen may; another `nobody` program in front may not; the login
+ * screen may not once someone is logged in. And a login puts the layout
+ * back as it was when the login screen started. */
+KTEST(only_the_login_screen_may_switch_the_layout_while_nobody_is_logged_in)
+{
+    if (session_user(NULL, 0, NULL))
+        return;                         /* skipped: someone is logged in */
+    struct cred nobody = CRED_NOBODY;
+    const char *argv[] = { "spin", "sleep" };
+    struct process *login = NULL, *other = NULL;
+    uint32_t why;
+    char before[INPUT_LAYOUT_NAME_MAX];
+    strlcpy(before, keymap_name(input_layout()), sizeof before);
+    input_reset_state();
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND | SPAWN_HOLD,
+                               &nobody, &login), 0);
+    if (login == NULL)
+        goto out;
+    session_test_login_pid(process_pid(login));
+    KCHECK(session_is_login_screen(process_pid(login)));
+    KCHECK_EQ(explain(login, INPUT_EXPLAIN_SET_LAYOUT, &why), 0);
+    KCHECK_EQ(why, INPUT_REASON_ALLOWED);
+    /* Only the layout: the pointer's rule still refuses it. */
+    KCHECK_EQ(explain(login, INPUT_EXPLAIN_CONFIGURE, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_NOBODY_LOGGED_IN);
+    /* Not in front: refused. */
+    process_set_foreground(0);
+    KCHECK_EQ(explain(login, INPUT_EXPLAIN_SET_LAYOUT, &why), -EPERM);
+    process_set_foreground(process_pid(login));
+
+    /* Another program of `nobody`, even in front: refused. */
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_FOREGROUND | SPAWN_HOLD,
+                               &nobody, &other), 0);
+    if (other == NULL)
+        goto out;
+    KCHECK(!session_is_login_screen(process_pid(other)));
+    KCHECK_EQ(explain(other, INPUT_EXPLAIN_SET_LAYOUT, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_NOBODY_LOGGED_IN);
+    KCHECK(strstr(input_reason_text(why), "login screen") != NULL);
+    process_set_foreground(process_pid(login));
+
+    /* Someone logs in: the login screen may not any more. */
+    session_test_login("ktuser", CRED_USER);
+    KCHECK(!session_is_login_screen(process_pid(login)));
+    KCHECK_EQ(explain(login, INPUT_EXPLAIN_SET_LAYOUT, &why), -EPERM);
+    KCHECK_EQ(why, INPUT_REASON_OTHER_ACCOUNT);
+    session_test_forget();
+    session_test_login_pid(process_pid(login));
+
+    /* The round: the login screen switched to "de"; a login puts the
+     * layout back as it was when the round began. */
+    session_test_login_round(true);
+    KCHECK_EQ(input_set_layout(strcmp(before, "de") == 0 ? "fr" : "de"), 0);
+    session_test_restore_login_layout();
+    KCHECK_STR_EQ(keymap_name(input_layout()), before);
+    /* Closed: a second login changes nothing. */
+    KCHECK_EQ(input_set_layout(strcmp(before, "de") == 0 ? "fr" : "de"), 0);
+    session_test_restore_login_layout();
+    KCHECK(strcmp(keymap_name(input_layout()), before) != 0);
+out:
+    session_test_login_round(false);
+    session_test_forget();
+    input_set_layout(before);
+    process_set_foreground(0);              /* the tests own the console again */
+    struct process *both[] = { other, login };
     for (int i = 0; i < 2; i++) {
         if (both[i] == NULL)
             continue;

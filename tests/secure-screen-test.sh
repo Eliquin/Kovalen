@@ -40,6 +40,19 @@ cat > "$W/steps" <<STEPS
 expect Session: login screen started
 sleep 4
 screendump $W/0-first.ppm
+# The corner's Keyboard layout (K770): Tab to it, open it, choose the
+# next layout (UK: the same letters and digits as US, so the name and
+# passwords below type the same), and Shift+Tab back to Log in. The
+# kernel lets the session's login screen switch it while nobody is
+# logged in; once root logs in, it puts US back (expected below).
+key tab
+key ret
+sleep 1
+key down
+key ret
+sleep 1
+screendump $W/0-layout.ppm
+key shift-tab
 # The first stage (owner, 25 December 2026): "root" typed here must go
 # nowhere; its Enter opens the sign-in. Had a hidden field kept the
 # letters, the name below would be "rootroot" and the login fail.
@@ -51,6 +64,7 @@ type toor
 sleep 2
 type $PASSWORD
 type $PASSWORD
+expect Session: the keyboard layout is 'us' again, as before the login screen
 expect Session: the desktop is ready
 sleep 3
 screendump $W/1-desktop.ppm

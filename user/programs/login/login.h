@@ -170,9 +170,9 @@ void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t h
  *                      (the lock screen's blur, as secure.c made it).
  * A change to the look changes them: look at the new pictures (`make
  * login-shots`), then write the numbers the tests print here. */
-#define LOGIN_GOLDEN_FIRST      0x71a4aad30ed757e7ull
-#define LOGIN_GOLDEN_FIRST_RING 0x12f21d435c02e1fbull
-#define LOGIN_GOLDEN_FIRST_HC   0x5bd6f18d5b350057ull
+#define LOGIN_GOLDEN_FIRST      0x37baa1544077e9a6ull
+#define LOGIN_GOLDEN_FIRST_RING 0x0956ab79108f9112ull
+#define LOGIN_GOLDEN_FIRST_HC   0xa1d94b1ab9566491ull
 #define LOGIN_GOLDEN_BLUR       0xfbe311347a80be12ull
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`

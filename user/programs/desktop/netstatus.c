@@ -144,7 +144,7 @@ static void draw_wifi_glyph(struct gfx_surface *s, float cx, float cy, uint32_t 
     bool busy = w->state == NET_WIFI_CONNECTING || w->state == NET_WIFI_HANDSHAKE ||
                 w->state == NET_WIFI_STARTING || (connected && !(w->flags & NET_WIFI_FLAG_ONLINE));
     bool failed = w->state == NET_WIFI_UNAVAILABLE || (w->flags & NET_WIFI_FLAG_FAILED);
-    glyph_wifi(s, cx, cy, glyph_wifi_lit(connected, w->quality), busy, failed, color, dim,
+    glyph_wifi(s, cx, cy, 1.0f, glyph_wifi_lit(connected, w->quality), busy, failed, color, dim,
                gfx_rgb(0xFF, 0x5A, 0x4A));
 }
 
@@ -160,7 +160,7 @@ void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
         ns.status.state == NET_STATE_ONLINE ? GLYPH_WIRED_ONLINE
         : ns.status.state == NET_STATE_UNPLUGGED || ns.status.state == NET_STATE_NO_ADAPTER
             ? GLYPH_WIRED_UNPLUGGED : GLYPH_WIRED_LINK_UP;
-    glyph_wired(s, cx, cy, state, color, shell_tint(0x80), gfx_rgb(0xFF, 0x5A, 0x4A));
+    glyph_wired(s, cx, cy, 1.0f, state, color, shell_tint(0x80), gfx_rgb(0xFF, 0x5A, 0x4A));
 }
 
 /* ------------------------------------------------------------- flyout -- */
@@ -495,7 +495,7 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
                 draw_flat_hover(s, r, 6, false);
             }
             float mid = (float)r.y + (float)r.h / 2.0f;
-            glyph_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
+            glyph_wifi_bars(s, (float)r.x + 20.0f, mid, 1.0f, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
                            shell_track(0x40));
             if (b->security != NET_WIFI_SEC_OPEN)
                 draw_lock(s, (float)r.x + 34.0f, mid, FLAT_TEXT_DIM);

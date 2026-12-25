@@ -23,6 +23,7 @@
 #include "drivers/screen.h"
 #include "drivers/timer.h"
 #include "input/input.h"
+#include "input/keymap.h"
 #include "sched/thread.h"
 #include "sched/wait.h"
 #include "lib/kprintf.h"
@@ -67,6 +68,13 @@ static bool        pending;                 /* it logged someone in        */
 static struct cred pending_cred;
 static bool        pending_unsaved;         /* ...after a change not saved */
 static char        pending_name[ACCOUNT_NAME_MAX];
+/* The keyboard layout when the first login screen of this round started
+ * (K770: the login screen may switch it while nobody is logged in). Put
+ * back when someone logs in, so the session starts as it did before the
+ * login screen could switch layouts, and the desktop sets the person's
+ * own. NULL: no round open. Kept across a login screen's restarts, so a
+ * crashed one's choice is not taken for the original. */
+static const struct keymap *login_layout_before;
 static int64_t     desktop_pid;             /* the session's desktop, or 0 */
 static uint64_t    desktop_ready_ms;        /* when it said ready; 0: not yet */
 static bool        desktop_ready_once;      /* a desktop said ready since this
@@ -1265,11 +1273,16 @@ static int64_t spawn_for_manager(struct process *me, const char *program, const 
 
 static int64_t login_screen_op(struct process *me)
 {
+    /* Read before state_lock: the input hub's lock is never taken under
+     * it (input_may_configure takes state_lock through session_user). */
+    const struct keymap *layout_now = input_layout();
     uint64_t flags = spin_lock_irqsave(&state_lock);
     int64_t err = rescue ? -EBUSY : logged_in || busy_locked() ? -EBUSY : 0;
     if (err == 0) {
         pending = pending_unsaved = false;
         __atomic_store_n(&login_shown, false, __ATOMIC_RELEASE);
+        if (login_layout_before == NULL)
+            login_layout_before = layout_now;
     }
     spin_unlock_irqrestore(&state_lock, flags);
     if (err < 0)
@@ -1282,6 +1295,36 @@ static int64_t login_screen_op(struct process *me)
     }
     klog_info("Session: login screen started (process %ld)", login_pid);
     return handle;
+}
+
+/* Someone logged in at the login screen: the layout it may have switched
+ * (K770) goes back to the one before, and the round is closed. */
+static void restore_login_layout(void)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    const struct keymap *before = login_layout_before;
+    login_layout_before = NULL;
+    spin_unlock_irqrestore(&state_lock, flags);
+    if (before == NULL || input_layout() == before)
+        return;
+    int err = input_set_layout(keymap_name(before));
+    if (err < 0)
+        klog_fail("Session: can't put the keyboard layout back to '%s': %s",
+                  keymap_name(before), error_name(err));
+    else
+        klog_info("Session: the keyboard layout is '%s' again, as before the login screen",
+                  keymap_name(before));
+}
+
+bool session_is_login_screen(int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    /* The login screen the session started, while nobody is logged in
+     * and it has not logged anyone in yet (`pending`: from then on it is
+     * only on its way out). */
+    bool is = pid != 0 && login_pid == pid && !logged_in && !pending;
+    spin_unlock_irqrestore(&state_lock, flags);
+    return is;
 }
 
 static int64_t login_result_op(void)
@@ -1317,6 +1360,7 @@ static int64_t login_result_op(void)
     }
     if (!login_commit(name, who))
         return 0;                       /* deleted meanwhile: no login (logged) */
+    restore_login_layout();
     security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name, "logged in at the login screen");
     session_begin();
     return 1;
@@ -1490,6 +1534,26 @@ int64_t session_test_logout(void)
     int64_t err = logout_op();
     mutex_unlock(&session_mutex);
     return err;
+}
+
+void session_test_login_pid(int64_t pid)
+{
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    login_pid = pid;
+    spin_unlock_irqrestore(&state_lock, flags);
+}
+
+void session_test_restore_login_layout(void)
+{
+    restore_login_layout();
+}
+
+void session_test_login_round(bool open)
+{
+    const struct keymap *now = input_layout();
+    uint64_t flags = spin_lock_irqsave(&state_lock);
+    login_layout_before = open ? now : NULL;
+    spin_unlock_irqrestore(&state_lock, flags);
 }
 
 void session_test_desktop_pid(int64_t pid)

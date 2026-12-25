@@ -695,7 +695,7 @@ static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x,
 /* The power symbol (look/glyphs.c: shared with the login screen). */
 void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
-    glyph_power(s, cx, cy, color);
+    glyph_power(s, cx, cy, 1.0f, color);
 }
 
 static void draw_part_background(struct gfx_surface *s, enum part p)
