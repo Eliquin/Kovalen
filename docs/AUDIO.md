@@ -175,9 +175,24 @@ Open (PCM WAV of 8, 16, 24 or 32 bits, IEEE floating-point WAV of 32 or
 64 bits, WAVE_FORMAT_EXTENSIBLE with either, mono or stereo, 8-48 kHz -
 and 88.2, 96, 176.4 or 192 kHz files, played at a half or a quarter of
 their rate, below). Recordings are 48 kHz 16-bit mono WAV, saved with
-a safe save (docs/SAFE_SAVING.md) as "Recording N". At most 30 minutes
-are kept in memory (K665: longer ones streamed to disk). A file is
+a safe save (docs/SAFE_SAVING.md) as "Recording N". A file is
 played from the disk as it plays, a block at a time, never read whole.
+
+- **Long recordings (K665).** A take goes to the disk as it is made, at
+  most 12 hours (what a WAV file's 32-bit sizes can say): into the safe
+  save's temporary file next to "Recording N.wav", its header given the
+  sizes so far and the file synced every 10 seconds. Stop cuts it to
+  whole frames, writes the final sizes, syncs and renames it; a failure
+  there keeps the file (chosen, playable, Save as works) and says so. A
+  full disk stops the take and keeps what was written whole, with a
+  message. A crash or power cut leaves the temporary file playable up
+  to its last sync; the next start finishes such a file - only when its
+  Recorder is no longer running and its header is the Recorder's own -
+  as "Recording N" (or "Recording N (recovered)" if the name was taken)
+  and says so; one shorter than a header is deleted, anything else is
+  left alone. Record with nothing recorded leaves no file. Without a
+  recordings folder the take goes to /tmp and waits for Save as (/tmp
+  is not kept over a restart).
 
 - **Permission.** The first Record asks; the window says "Waiting for
   your answer" until the person answers in the system's window, then

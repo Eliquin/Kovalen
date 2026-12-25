@@ -237,7 +237,7 @@ static void put_le(uint8_t *p, uint64_t v, unsigned bytes)
 static int write_test_wav(const char *path, uint16_t tag, uint16_t channels, uint32_t rate,
                           uint16_t bits, uint32_t frames, bool silent)
 {
-    static uint8_t buffer[96 * 1024];
+    static uint8_t buffer[256 * 1024];          /* 100 ms of 176.4 kHz float stereo */
     bool is_float = tag == 3 || (tag == 0xFFFE && bits == 64);
     uint32_t align = channels * bits / 8u, fmt = tag == 0xFFFE ? 40 : 16;
     size_t data = (size_t)frames * align, size = 12 + 8 + fmt + 8 + data;
@@ -576,6 +576,153 @@ static void test_refusals_and_failures(void)
     clean_dir();
 }
 
+extern long rec_test_disk_room;
+
+static uint64_t size_of(const char *path)
+{
+    struct file_info info;
+    return file_stat(path, &info) == 0 ? info.size : (uint64_t)-1;
+}
+
+/* K665: a take streams into its file as it is recorded - under its
+ * temporary name, its sizes written and synced every 10 s - and Stop
+ * names it; nothing recorded leaves no file; a full disk stops the take
+ * and keeps what was written whole; a crash's leftovers are finished at
+ * the next start, and only those. */
+static void test_streaming(void)
+{
+    static struct recorder r;
+    fake_reset();
+    fake.access = AUDIO_MIC_ACCESS_ALLOWED;
+    int made = dir_create(TEST_DIR);
+    CHECK(made == 0 || made == -EEXIST);
+    clean_dir();
+    CHECK(write_test_wav(TEST_DIR "/Other.wav", 1, 1, 8000, 16, 800, true) == 0);
+    rec_init(&r, &fake_io, TEST_DIR);
+    CHECK(r.count == 1 && r.notice[0] == '\0');
+    uint64_t now = 1000;
+
+    /* 12 s: on the disk as it comes, synced at 10 s. */
+    CHECK(rec_record(&r, now) == 0 && r.state == REC_RECORDING);
+    char temp[FILE_PATH_MAX];
+    strlcpy(temp, r.take.save.temp, sizeof temp);
+    CHECK(has_text(temp, TEST_DIR "/Recording 1.wav.kvsave-"));
+    run_ticks(&r, 60, 2, &now);
+    CHECK(r.take.frames == 12u * RECORDER_RATE && r.take.synced == 10u * RECORDER_RATE);
+    CHECK(size_of(temp) == WAV_HEADER_BYTES + 12ull * RECORDER_RATE * 2);
+    /* A cut now leaves a WAV that plays the first 10 s. */
+    unsigned ch = 0, rate = 0;
+    CHECK(wav_frames_of(temp, &ch, &rate) == 10 * (long)RECORDER_RATE);
+    CHECK(size_of(TEST_DIR "/Recording 1.wav") == (uint64_t)-1 && r.count == 1);
+    /* Its name is taken while it is being made. */
+    CHECK(rec_rename(&r, 0, "Recording 1") == -EEXIST && has_text(r.notice, "being made"));
+    /* Stop: named, whole, the temporary name gone. */
+    CHECK(rec_stop(&r) == 0 && r.state == REC_IDLE);
+    CHECK(wav_frames_of(TEST_DIR "/Recording 1.wav", &ch, &rate) == 12 * (long)RECORDER_RATE);
+    CHECK(size_of(temp) == (uint64_t)-1 && r.count == 2);
+    CHECK_STR(r.sound.name, "Recording 1");
+    CHECK(r.sound.frames == 12u * RECORDER_RATE);
+
+    /* Cancel: Record, Stop with nothing: no file of any name. */
+    CHECK(rec_record(&r, now) == 0);
+    strlcpy(temp, r.take.save.temp, sizeof temp);
+    CHECK(size_of(temp) == WAV_HEADER_BYTES);
+    CHECK(rec_stop(&r) == 0 && size_of(temp) == (uint64_t)-1 && r.count == 2);
+
+    /* A full disk three blocks and a bit in: stopped, the three whole
+     * blocks saved, the bit cut off, the person told. */
+    CHECK(rec_record(&r, now) == 0);
+    strlcpy(temp, r.take.save.temp, sizeof temp);
+    rec_test_disk_room = 3 * RECORDER_READ_FRAMES * 2 + 1000;
+    run_ticks(&r, 5, 1, &now);
+    rec_test_disk_room = -1;
+    CHECK(r.state == REC_IDLE && fake.open == 0);
+    CHECK(r.notice_error && has_text(r.notice, "disk is full"));
+    CHECK(size_of(TEST_DIR "/Recording 2.wav") ==
+          WAV_HEADER_BYTES + 3ull * RECORDER_READ_FRAMES * 2);
+    CHECK(wav_frames_of(TEST_DIR "/Recording 2.wav", &ch, &rate) == 3 * RECORDER_READ_FRAMES);
+    CHECK(size_of(temp) == (uint64_t)-1 && r.count == 3);
+    rec_free(&r);
+
+    /* A crash: a Recorder that is gone (pid 999999) left a take with the
+     * sizes of its last sync and half a frame more, another one with
+     * only part of its header, and a file of its name that is not ours;
+     * a running Recorder (us) has one too. The next start finishes the
+     * first under its name, deletes the second and leaves the rest. */
+    static int16_t sound[3000];
+    for (int i = 0; i < 3000; i++)
+        sound[i] = (int16_t)(i * 7);
+    uint8_t head[WAV_HEADER_BYTES];
+    wav_header(head, 1, RECORDER_RATE, 1000 * 2);           /* synced at 1000 */
+    int h = file_open(TEST_DIR "/Recording 7.wav.kvsave-999999-0",
+                      FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        CHECK(file_write(h, head, sizeof head) == (long)sizeof head);
+        CHECK(file_write(h, sound, sizeof sound) == (long)sizeof sound);
+        CHECK(file_write(h, "x", 1) == 1);
+        handle_close(h);
+    }
+    h = file_open(TEST_DIR "/Recording 8.wav.kvsave-999999-1",
+                  FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h >= 0) {
+        CHECK(file_write(h, head, 20) == 20);
+        handle_close(h);
+    }
+    h = file_open(TEST_DIR "/Notes.wav.kvsave-999999-2", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h >= 0) {
+        CHECK(file_write(h, "not a recording at all, just text here.......", 46) == 46);
+        handle_close(h);
+    }
+    char live[FILE_PATH_MAX];
+    snprintf(live, sizeof live, TEST_DIR "/Recording 9.wav.kvsave-%ld-0", (long)getpid());
+    h = file_open(live, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h >= 0) {
+        CHECK(file_write(h, head, sizeof head) == (long)sizeof head);
+        handle_close(h);
+    }
+    /* "Recording 7" is free: it gets that name. */
+    fake_reset();
+    rec_init(&r, &fake_io, TEST_DIR);
+    CHECK(!r.notice_error && has_text(r.notice, "recovered as \"Recording 7\""));
+    CHECK(size_of(TEST_DIR "/Recording 7.wav") == WAV_HEADER_BYTES + sizeof sound);
+    CHECK(wav_frames_of(TEST_DIR "/Recording 7.wav", &ch, &rate) == 3000);
+    CHECK(ch == 1 && rate == RECORDER_RATE);
+    CHECK(size_of(TEST_DIR "/Recording 7.wav.kvsave-999999-0") == (uint64_t)-1);
+    CHECK(size_of(TEST_DIR "/Recording 8.wav.kvsave-999999-1") == (uint64_t)-1);
+    CHECK(size_of(TEST_DIR "/Notes.wav.kvsave-999999-2") == 46);
+    CHECK(size_of(live) == WAV_HEADER_BYTES);
+    CHECK(r.count == 4);
+    /* Its samples are the ones written. */
+    bool same = r.count > 0;
+    int seven = -1;
+    for (int i = 0; i < r.count; i++)
+        if (strcmp(r.items[i].name, "Recording 7") == 0)
+            seven = i;
+    CHECK(seven >= 0 && rec_choose(&r, seven) == 0 && r.sound.frames == 3000);
+    static int16_t back[3000];
+    CHECK(rec_sound_read(&r.sound, 0, 3000, back) == 3000);
+    for (int i = 0; i < 3000 && same; i++)
+        same = back[i] == sound[i];
+    CHECK(same);
+    rec_free(&r);
+    /* The same name taken: "(recovered)". */
+    h = file_open(TEST_DIR "/Recording 7.wav.kvsave-999999-3",
+                  FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h >= 0) {
+        CHECK(file_write(h, head, sizeof head) == (long)sizeof head);
+        CHECK(file_write(h, sound, 200) == 200);
+        handle_close(h);
+    }
+    rec_init(&r, &fake_io, TEST_DIR);
+    CHECK(has_text(r.notice, "\"Recording 7 (recovered)\""));
+    CHECK(wav_frames_of(TEST_DIR "/Recording 7 (recovered).wav", &ch, &rate) == 100);
+    rec_free(&r);
+    (void)file_delete(live);
+    (void)file_delete(TEST_DIR "/Notes.wav.kvsave-999999-2");
+    clean_dir();
+}
+
 /* Open each kind of WAV the system's reader takes (K666): it plays at
  * the rate the stream takes, its samples read as the 1 kHz sine they
  * hold, and Save as copies the file byte for byte. */
@@ -860,6 +1007,7 @@ int rec_selftest(void)
     test_words();
     test_record_save_play();
     test_refusals_and_failures();
+    test_streaming();
     test_formats();
     test_window();
     test_pictures();

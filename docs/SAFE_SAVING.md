@@ -172,6 +172,7 @@ Every program that saves a file now goes through this path:
 |---|---|
 | Notepad (`notepad/fileio.c`), its recovery file (`recovery.c`) | `file_save_*`; recovery: sync, `file_replace` |
 | Paint (`paint/fileio.c`) | `file_save_*` |
+| The Recorder's takes (`recorder/model.c`, K665) | streamed into `file_save_begin`'s temporary file; sizes written and synced every 10 s; Stop: cut to whole frames, final sizes, sync, rename (a failure keeps the file); the next start finishes a crash's leftover (dead PID, the Recorder's own header) under its name |
 | Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
 | Music's library cache (`music/library.c`) | `file_save_atomic` |
 | Music's playlists and saved queue (`music/playlist.c`) | `file_save_atomic` |
