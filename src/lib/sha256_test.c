@@ -6,6 +6,9 @@
 #include "lib/sha256.h"
 #include "lib/string.h"
 #include "test/ktest.h"
+#include "mm/vmm.h"
+#include "drivers/timer.h"
+#include "lib/kprintf.h"
 
 static void hex(const uint8_t *bytes, size_t n, char *out)
 {
@@ -105,4 +108,55 @@ KTEST(constant_time_equal_compares)
     KCHECK(!constant_time_equal("abcd", "abce", 4));
     KCHECK(!constant_time_equal("xbcd", "abcd", 4));
     KCHECK(constant_time_equal("", "", 0));
+}
+
+/*
+ * secure_zero (K588): every byte of the range and none outside it, for
+ * odd sizes and alignments - and about as fast as memset. It was a
+ * volatile byte loop, one store per byte: some 12 times memset's time
+ * (256 KiB: 1,182 us against 101 us under QEMU), and the page cache wipes
+ * every page of a file whose cache goes (a program's own image, each
+ * time it ends). "Within four times memset" fails the old loop by far and
+ * leaves room for an emulator's noise.
+ */
+KTEST(secure_zero_clears_exactly_its_range_about_as_fast_as_memset)
+{
+    static uint8_t buffer[64 + 32];
+    static const size_t sizes[] = { 0, 1, 7, 8, 15, 16, 33, 63, 64 };
+    for (size_t a = 0; a < 16; a++) {
+        for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+            memset(buffer, 0xA5, sizeof buffer);
+            secure_zero(buffer + 8 + a, sizes[k]);
+            bool right = true;
+            for (size_t i = 0; i < sizeof buffer; i++) {
+                bool inside = i >= 8 + a && i < 8 + a + sizes[k];
+                right &= buffer[i] == (inside ? 0 : 0xA5);
+            }
+            KCHECK(right);
+        }
+    }
+
+    enum { PAGES = 64 };
+    uint8_t *big = vmm_alloc(PAGES, VMM_WRITE);
+    KCHECK(big != NULL);
+    if (big == NULL)
+        return;
+    uint64_t best_memset = UINT64_MAX, best_secure = UINT64_MAX;
+    for (int round = 0; round < 3; round++) {
+        uint64_t t0 = timer_uptime_ns();
+        memset(big, 0x5A, PAGES * PAGE_SIZE);
+        uint64_t t1 = timer_uptime_ns();
+        secure_zero(big, PAGES * PAGE_SIZE);
+        uint64_t t2 = timer_uptime_ns();
+        best_memset = t1 - t0 < best_memset ? t1 - t0 : best_memset;
+        best_secure = t2 - t1 < best_secure ? t2 - t1 : best_secure;
+    }
+    bool zero = true;
+    for (size_t i = 0; i < PAGES * PAGE_SIZE; i++)
+        zero &= big[i] == 0;
+    vmm_free(big, PAGES);
+    kprintf("(256 KiB: memset %lu us, secure_zero %lu us) ", best_memset / 1000,
+            best_secure / 1000);
+    KCHECK(zero);
+    KCHECK(best_secure <= 4 * best_memset + 50000);   /* + 50 us: timer grain */
 }
