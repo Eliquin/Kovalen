@@ -530,9 +530,13 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
  * /bin program, on the root dialog's allow-list, with arguments its rules
  * allow - the same rules the dialog applies (abi/syscall.h), so a self-
  * start like `files FOLDER` passes and `kosh`, `lua` or `files --selftest`
- * do not. A refusal goes to the security log whole: the rule, the program
- * and every argument, in parts, nothing cut (security_log_command).
+ * do not. A refusal goes to the security log with its rule, the program
+ * and its arguments (security_log_command: about 400 bytes of the line,
+ * then its length and SHA-256); a process's first ROOT_TASK_REFUSALS_LOGGED
+ * refusals so, then one count per ROOT_TASK_REFUSALS_EVERY.
  */
+#define ROOT_TASK_REFUSALS_LOGGED 4     /* whole, per process */
+#define ROOT_TASK_REFUSALS_EVERY  16    /* then one count per this many */
 static int root_task_spawn_check(struct process *parent, const struct cred *cred,
                                  const struct vfs_file *image, const char *path,
                                  const char *const *argv, size_t argc)
@@ -550,6 +554,20 @@ static int root_task_spawn_check(struct process *parent, const struct cred *cred
         rule = login_root_arguments_rule(name, args, (unsigned)count);
     if (rule == NULL)
         return 0;
+    /* A loop of refused starts must not push the log's other entries out
+     * of its ring: the first few whole, then a count now and then. Its
+     * own threads may spawn at once, hence atomic. */
+    uint32_t n = parent != NULL
+                     ? __atomic_add_fetch(&parent->root_task_refusals, 1, __ATOMIC_RELAXED)
+                     : 1;
+    if (n > ROOT_TASK_REFUSALS_LOGGED) {
+        if ((n - ROOT_TASK_REFUSALS_LOGGED) % ROOT_TASK_REFUSALS_EVERY == 0)
+            security_event(SECURITY_EVENT_ROOT_DIALOG, parent->cred.uid, process_pid(parent),
+                           parent->name, "refused %u more root-task starts (%u in all); the "
+                           "last: %.40s", (unsigned)ROOT_TASK_REFUSALS_EVERY, (unsigned)n,
+                           path);
+        return -EPERM;
+    }
     char header[96];
     ksnprintf(header, sizeof header, "a root task's start refused (as uid %u), %u argument(s)",
               (unsigned)cred->uid, (unsigned)count);

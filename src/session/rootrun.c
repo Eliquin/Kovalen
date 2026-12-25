@@ -494,6 +494,36 @@ int rootrun_request2_refused(const struct login_root_run2 *r, const char **rule)
     return -EPERM;
 }
 
+int64_t rootrun_refused_job(struct process *me, uint32_t uid, const struct login_root_run2 *r)
+{
+    /* The dialog refused it up front (K539 final review): logged with the
+     * kernel's own rule where it has one; never a password try, never a
+     * start. Its one job is done either way: the naming is used up, so
+     * the same portalk can't report again, nor ask anything after it. */
+    const char *rule = NULL;
+    int64_t result = rootrun_request2_refused(r, &rule);
+    if (result == -EPERM)
+        rootrun_log_refusal(uid, process_pid(me), rule, r);
+    naming_used(me);
+    return result;
+}
+
+void rootrun_test_name(int64_t pid, int64_t desktop)
+{
+    uint64_t flags = spin_lock_irqsave(&named_lock);
+    named_pid = pid;
+    named_desktop = desktop;
+    spin_unlock_irqrestore(&named_lock, flags);
+}
+
+int64_t rootrun_test_named(void)
+{
+    uint64_t flags = spin_lock_irqsave(&named_lock);
+    int64_t pid = named_pid;
+    spin_unlock_irqrestore(&named_lock, flags);
+    return pid;
+}
+
 int rootrun_start_program(const char *path, const char *const *args, size_t count,
                           int64_t *pid_out)
 {
@@ -578,13 +608,7 @@ static int64_t run_v2(struct process *me, const void *user_request)
         goto out;
     }
     if (r->job == LOGIN_ROOT_JOB_REFUSED) {
-        /* The dialog refused it up front (K539 final review): logged
-         * whole, with the kernel's own rule where it has one; never a
-         * password try, never a start. */
-        const char *rule = NULL;
-        result = rootrun_request2_refused(r, &rule);
-        if (result == -EPERM)
-            rootrun_log_refusal(caller.uid, process_pid(me), rule, r);
+        result = rootrun_refused_job(me, caller.uid, r);
         goto out;
     }
     if (r->job == LOGIN_ROOT_JOB_LIST) {

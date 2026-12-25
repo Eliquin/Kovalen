@@ -104,6 +104,17 @@ int64_t rootrun_sys_password(struct process *me, const char *old_password,
  * anything, never checks a password. */
 int rootrun_request2_refused(const struct login_root_run2 *r, const char **rule);
 
+/* The LOGIN_ROOT_JOB_REFUSED job for the checked caller `me` (uid `uid`):
+ * judged and logged (rootrun_request2_refused, rootrun_log_refusal), and
+ * the dialog's naming used up (one job per dialog, K488). -EPERM, or
+ * -EINVAL for a malformed request. */
+int64_t rootrun_refused_job(struct process *me, uint32_t uid, const struct login_root_run2 *r);
+/* For the kernel's tests: name a portalk as the desktop would
+ * (rootrun_sys_dialog without its checks), and read who is named (0:
+ * nobody). */
+void rootrun_test_name(int64_t pid, int64_t desktop);
+int64_t rootrun_test_named(void);
+
 /* A refused version-2 request in the security log, whole: the rule that
  * decided, the program and each argument in parts, nothing cut. */
 void rootrun_log_refusal(uint32_t uid, int64_t caller, const char *rule,

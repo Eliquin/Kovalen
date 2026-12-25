@@ -27,6 +27,11 @@
  *   root_dialog_refusals_are_logged_whole               rule, program,
  *                                                       each argument;
  *                                                       the up-front job
+ *   root_dialog_long_refusal_stays_within_the_log_cap   about 400 bytes,
+ *                                                       then length and
+ *                                                       SHA-256
+ *   root_task_refusal_loop_keeps_the_log                a loop of 50
+ *   root_dialog_refused_job_uses_up_the_naming          one job a dialog
  *
  * The whole way (the desktop starts the dialog, the person types root's
  * password, settings runs as root, a wrong password, the wait) is
@@ -47,6 +52,8 @@
 #include "lib/string.h"
 #include "proc/terminal.h"
 #include "sched/thread.h"
+#include "lib/sha256.h"
+#include "lib/format.h"
 
 KTEST(root_dialog_call_is_only_for_the_desktops_portalk)
 {
@@ -805,4 +812,154 @@ KTEST(root_dialog_refusals_are_logged_whole)
     /* Other jobs' fields stay checked: an unused argument filled. */
     strlcpy(r.args[5], "x", sizeof r.args[5]);
     KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EINVAL);
+}
+
+/* Count the root-dialog events since `before`. */
+static size_t dialog_events(uint64_t before)
+{
+    static struct security_event events[128];
+    size_t n = security_events_copy(events, 128, before), count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_ROOT_DIALOG)
+            count++;
+    return count;
+}
+
+/* logged(), over the whole ring. */
+static bool dialog_seen(uint64_t before, const char *text)
+{
+    static struct security_event events[128];
+    size_t n = security_events_copy(events, 128, before);
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_ROOT_DIALOG && strstr(events[i].detail, text))
+            return true;
+    return false;
+}
+
+/* K539 final review: the longest request the dialog can send is logged
+ * within the cap - its rule whole, about 400 bytes of the line, then the
+ * line's length and SHA-256 - so one refusal can't flood the ring. */
+KTEST(root_dialog_long_refusal_stays_within_the_log_cap)
+{
+    static struct login_root_run2 r;
+    memset(&r, 0, sizeof r);
+    r.version = LOGIN_ROOT_RUN_VERSION2;
+    r.job = LOGIN_ROOT_JOB_REFUSED;
+    for (int k = 0; k < 3; k++)
+        r.std[k] = PIPE_SPAWN_INHERIT;
+    memset(r.program, 'p', sizeof r.program - 1);
+    memcpy(r.program, "/bin/", 5);
+    for (size_t a = 0; a < LOGIN_ROOT2_ARGS_MAX; a++)
+        memset(r.args[a], (char)('a' + a), sizeof r.args[a] - 1);
+    r.argc = LOGIN_ROOT2_ARGS_MAX;
+    const char *args[LOGIN_ROOT2_ARGS_MAX];
+    for (size_t a = 0; a < LOGIN_ROOT2_ARGS_MAX; a++)
+        args[a] = r.args[a];
+    uint8_t digest[32];
+    size_t bytes;
+    security_command_hash(r.program, args, LOGIN_ROOT2_ARGS_MAX, digest, &bytes);
+    char expect[96] = "refused sha256 ";
+    for (size_t i = 0; i < 32; i++)
+        ksnprintf(expect + 15 + i * 2, 3, "%02x", digest[i]);
+    char cut[64];
+    ksnprintf(cut, sizeof cut, "refused cut here: the line is %lu bytes, 8 argument(s)",
+              (unsigned long)bytes);
+    uint64_t before = security_events_last();
+    rootrun_log_refusal(1000, 77, LOGIN_ROOT_RULE_TEST, &r);   /* the rule: 2 parts */
+    size_t n = dialog_events(before);
+    KCHECK(n <= 1 + 2 + SECURITY_LOG_COMMAND_PARTS + 2);
+    KCHECK_EQ(bytes, (size_t)(64 + 8 * 256));
+    KCHECK(logged(before, expect));
+    KCHECK(logged(before, cut));
+    KCHECK(logged(before, "refused rule (part 1 of 2): test switches (--selftest, --golden-out)"));
+    /* A short line is logged whole, with no hash. */
+    memset(r.args, 0, sizeof r.args);
+    strlcpy(r.program, "/bin/kosh", sizeof r.program);
+    r.argc = 0;
+    before = security_events_last();
+    rootrun_log_refusal(1000, 77, "x", &r);
+    KCHECK(logged(before, "refused program: /bin/kosh"));
+    KCHECK(!logged(before, "sha256"));
+    /* A start keeps to the same cap (the long arguments again). */
+    for (size_t a = 0; a < LOGIN_ROOT2_ARGS_MAX; a++)
+        memset(r.args[a], (char)('a' + a), sizeof r.args[a] - 1);
+    before = security_events_last();
+    rootrun_log_start(1000, 77, 4243, "/bin/spin", args,
+                      LOGIN_ROOT2_ARGS_MAX);
+    KCHECK(dialog_events(before) <= 1 + SECURITY_LOG_COMMAND_PARTS + 2);
+    KCHECK(logged(before, "process 4243 sha256 "));
+}
+
+/* A root task looping on refused starts writes its first few whole, then
+ * a count now and then: an earlier start stays in the ring. */
+KTEST(root_task_refusal_loop_keeps_the_log)
+{
+    uint64_t before = security_events_last();
+    const char *sleep_arg[] = { "sleep" };
+    int64_t pid = 0;
+    KCHECK_EQ(rootrun_start_program("/bin/spin", sleep_arg, 1, &pid), 0);
+    struct process *task = started(pid);
+    KCHECK(task != NULL);
+    if (task == NULL)
+        return;
+    /* The start as run_v2 logs it (rootrun_start_program itself doesn't). */
+    rootrun_log_start(1000, 77, pid, "/bin/spin", sleep_arg, 1);
+    static char long_arg[100];
+    memset(long_arg, 'z', sizeof long_arg - 1);
+    const char *argv[33];
+    argv[0] = "kosh";
+    for (size_t i = 1; i < 33; i++)
+        argv[i] = long_arg;
+    struct cred root = CRED_ROOT;
+    int refused = 0;
+    for (int i = 0; i < 50; i++) {
+        struct process *p = NULL;
+        if (process_spawn_as("kosh", argv, 33, task, "/", SPAWN_HOLD, &root, &p) == -EPERM)
+            refused++;
+        if (p != NULL)
+            end_held(p);
+    }
+    KCHECK_EQ(refused, 50);
+    /* The ring still holds the start: the oldest event after `before` is
+     * its header, not a later one (the ring drops the oldest first). */
+    static struct security_event first;
+    char start[80];
+    ksnprintf(start, sizeof start, "started as root, detached (process %ld)", (long)pid);
+    KCHECK_EQ(security_events_copy(&first, 1, before), (size_t)1);
+    KCHECK(first.seq == before + 1);
+    KCHECK(strstr(first.detail, start) != NULL);
+    /* 4 logged whole, then one count per 16: at 20 and at 36. */
+    KCHECK(dialog_seen(before, "refused 16 more root-task starts (20 in all)"));
+    KCHECK(dialog_seen(before, "refused 16 more root-task starts (36 in all)"));
+    KCHECK(!dialog_seen(before, "(52 in all)"));
+    KCHECK(dialog_events(before) < 100);
+    end_it(task);
+}
+
+/* The REFUSED job is the dialog's one job too: the naming is used up,
+ * so a second call from the same portalk fails the caller check. */
+KTEST(root_dialog_refused_job_uses_up_the_naming)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct cred person = { 1000, 1000, 0 };
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &person, &p), 0);
+    if (p == NULL)
+        return;
+    rootrun_test_name(process_pid(p), 40);
+    KCHECK_EQ(rootrun_test_named(), process_pid(p));
+    KCHECK_EQ(rootrun_dialog_named(process_pid(p), rootrun_test_named(), 40, 40), 0);
+    static struct login_root_run2 r;
+    memset(&r, 0, sizeof r);
+    r.version = LOGIN_ROOT_RUN_VERSION2;
+    r.job = LOGIN_ROOT_JOB_REFUSED;
+    for (int k = 0; k < 3; k++)
+        r.std[k] = PIPE_SPAWN_INHERIT;
+    strlcpy(r.program, "/bin/kosh", sizeof r.program);
+    KCHECK_EQ(rootrun_refused_job(p, 1000, &r), -EPERM);
+    KCHECK_EQ(rootrun_test_named(), 0);
+    /* What a second LOGIN_ROOT_RUN from it meets (caller_check): */
+    KCHECK_EQ(rootrun_dialog_named(process_pid(p), rootrun_test_named(), 0, 40), -EPERM);
+    rootrun_test_name(0, 0);
+    end_held(p);
 }

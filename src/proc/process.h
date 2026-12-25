@@ -326,6 +326,10 @@ struct process {
     /* Started by the root dialog, or by a process that was (SPAWN_ROOT_TASK):
      * set at spawn, never cleared, handed to every child. */
     bool               root_task;
+    /* Starts refused to it as a root task (root_task_spawn_check): the
+     * first ROOT_TASK_REFUSALS_LOGGED are logged whole, then only a count
+     * every ROOT_TASK_REFUSALS_EVERY, so a loop can't flood the log. */
+    uint32_t           root_task_refusals;
     /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
      * never changed - an enum net_access, from its installed app's
      * `network` line or its parent's refusal; `net_app` names the app

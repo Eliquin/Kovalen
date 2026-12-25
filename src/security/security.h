@@ -268,10 +268,20 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
 /* SECURITY_EVENTS: events with seq > after, oldest first. */
 size_t security_events_copy(struct security_event *out, size_t max, uint64_t after);
 uint64_t security_events_last(void);
-/* A whole command line in the log (K539): `header` as one event, then
- * the rule that decided (if any), the program and each argument, each in
- * parts of 40 bytes so nothing is cut ("TAG argument A (part P of Q):
- * ..."). For the root dialog's starts and every refusal of a root task. */
+/* A command line in the log (K539): `header` as one event, then the rule
+ * that decided (if any, whole), the program and each argument in parts of
+ * SECURITY_LOG_PART bytes ("TAG argument A (part P of Q): ..."). At most
+ * SECURITY_LOG_COMMAND_PARTS parts of the line (about 400 bytes), so a
+ * long line can't flood the ring; a longer one ends with "TAG cut here:
+ * the line is N bytes" and "TAG sha256 HEX" (security_command_hash). For
+ * the root dialog's starts and refusals and a root task's refusals. At
+ * most 3 + rule parts + SECURITY_LOG_COMMAND_PARTS events. */
+#define SECURITY_LOG_PART           40
+#define SECURITY_LOG_COMMAND_PARTS  10
+/* The SHA-256 of a command line as logged: the program and each argument,
+ * each with its '\0', in order; *bytes their total length. */
+void security_command_hash(const char *program, const char *const *args, size_t count,
+                           uint8_t out[32], size_t *bytes);
 void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
                           const char *header, const char *tag, const char *rule,
                           const char *program, const char *const *args, size_t count);
