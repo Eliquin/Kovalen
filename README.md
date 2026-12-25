@@ -1348,9 +1348,13 @@ clip > copy.txt               write it into a file (>> adds)
 clip clear                    empty it
 ```
 
-**Logging in.** Kovalen starts at a login screen in the lock screen's
-style: one field that asks for the name (Enter or the arrow), then the
-password. A wrong name and a wrong password get the same answer ("Can't
+**Logging in.** Kovalen starts at a login screen that shows the desktop
+picture, a small **Log in** button and, in the bottom-right corner, the
+keyboard layout, the network, accessibility (high contrast and the text
+size, for the login screen) and power (Restart, Shut down). A click on
+Log in, or Enter, opens the sign-in over the picture blurred as the lock
+screen's: one field that asks for the name (Enter or the arrow), then the
+password; Esc in the empty name field, or 30 s without input, goes back. A wrong name and a wrong password get the same answer ("Can't
 log in. Check the user name and password.") and the field shakes; no name
 is filled in, and Caps Lock is pointed out. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging

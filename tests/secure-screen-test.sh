@@ -39,6 +39,12 @@ cat > "$W/steps" <<STEPS
 # Log in: root's built-in password, then a new one twice.
 expect Session: login screen started
 sleep 4
+screendump $W/0-first.ppm
+# The first stage (owner, 25 December 2026): "root" typed here must go
+# nowhere; its Enter opens the sign-in. Had a hidden field kept the
+# letters, the name below would be "rootroot" and the login fail.
+type root
+sleep 1
 screendump $W/0-login.ppm
 type root
 type toor
@@ -121,7 +127,7 @@ if [ -z "$verdict" ]; then
     elif ! grep -q "Kovalen development, kernel [A-Z][a-z]*-[0-9][0-9]*, commit [0-9a-f]\{7\}" <<<"$t"; then
         verdict="FAIL: the boot log does not start by saying which build this is"
     elif ! why=$(python3 tests/host/version_corner_check.py "$W/0-login.ppm" login \
-                 "$W/5-sign-in.ppm" lock 2>&1); then
+                 "$W/5-sign-in.ppm" lock "$W/0-first.ppm" first 2>&1); then
         verdict="FAIL: $why"
     else
         verdict=PASS

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """version_corner_check.py - is the build's version drawn in the corner?
 
-    version_corner_check.py SHOT.ppm login|lock [SHOT.ppm login|lock ...]
+    version_corner_check.py SHOT.ppm login|lock|first [SHOT.ppm ...]
 
 The login and lock screens show which Kovalen this is in their bottom
 right corner (user/programs/login/version.c): three lines of light text,
 above the Restart / Shut down buttons on the login screen, in the corner
 itself on the lock screen. This counts the light pixels where those
-lines go; too few means they are missing. Used by
-tests/secure-screen-test.sh. Exit 0 if every shot has them.
+lines go; too few means they are missing. "first" is the login
+screen's first stage (owner, 25 December 2026): only the Log in button
+and the corner row, so the version must NOT be there (the row sits
+below the area). Used by tests/secure-screen-test.sh. Exit 0 if every
+shot is as it should be.
 """
 import sys
 
@@ -21,6 +24,7 @@ from PIL import Image
 AREAS = {
     "login": (340, 128, 16, 62),
     "lock": (340, 80, 18, 12),
+    "first": (340, 128, 16, 62),    # the login screen's area, to be empty
 }
 MIN_LIGHT = 150     # the three lines have about 450; an empty corner none
 
@@ -41,7 +45,10 @@ def main():
     bad = []
     for path, where in zip(args[::2], args[1::2]):
         n = light_pixels(path, where)
-        if n < MIN_LIGHT:
+        if where == "first":
+            if n >= MIN_LIGHT:
+                bad.append(f"{path}: the first stage shows the version ({n} light pixels)")
+        elif n < MIN_LIGHT:
             bad.append(f"{path}: the version is not in the corner ({n} light pixels)")
     if bad:
         print("; ".join(bad))

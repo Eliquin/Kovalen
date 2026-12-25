@@ -127,17 +127,6 @@ uint64_t net_status_tick(void)
     return POLL_MS;
 }
 
-/* Four bars rising to the right; `lit` of them bright. */
-static void draw_wifi_bars(struct gfx_surface *s, float cx, float cy, int lit, uint32_t color,
-                           uint32_t dim)
-{
-    for (int i = 0; i < 4; i++) {
-        int32_t h = 3 + i * 3;
-        struct gfx_rect r = gfx_rect_make((int32_t)cx - 8 + i * 4, (int32_t)cy + 6 - h, 3, h);
-        gfx_fill_rect(s, r, i < lit ? color : dim);
-    }
-}
-
 /* A small padlock (networks with a password). */
 static void draw_lock(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
@@ -145,23 +134,18 @@ static void draw_lock(struct gfx_surface *s, float cx, float cy, uint32_t color)
     gfx_fill_rect(s, gfx_rect_make((int32_t)cx - 4, (int32_t)cy - 1, 8, 6), color);
 }
 
+/* The glyphs themselves are look/glyphs.c's (shared with the login
+ * screen's corner row); here, which one and in what state. */
 static void draw_wifi_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
     const struct net_wifi_status *w = &ns.wifi;
     uint32_t dim = shell_track(0x40);           /* the bars not lit */
     bool connected = w->state == NET_WIFI_CONNECTED;
-    int lit = !connected ? 0 : w->quality >= 75 ? 4 : w->quality >= 50 ? 3
-                             : w->quality >= 25 ? 2 : 1;
-    draw_wifi_bars(s, cx, cy, lit, color, dim);
-    if (w->state == NET_WIFI_CONNECTING || w->state == NET_WIFI_HANDSHAKE ||
-        w->state == NET_WIFI_STARTING || (connected && !(w->flags & NET_WIFI_FLAG_ONLINE))) {
-        for (int i = 0; i < 3; i++)            /* "..." on the way */
-            gfx_fill_circle(s, cx - 6.0f + (float)i * 3.0f, cy - 6.0f, 1.0f, color);
-    } else if (w->state == NET_WIFI_UNAVAILABLE || (w->flags & NET_WIFI_FLAG_FAILED)) {
-        uint32_t red = gfx_rgb(0xFF, 0x5A, 0x4A);
-        gfx_draw_line_smooth(s, cx - 9.0f, cy - 9.0f, cx - 4.0f, cy - 4.0f, 1.6f, red);
-        gfx_draw_line_smooth(s, cx - 4.0f, cy - 9.0f, cx - 9.0f, cy - 4.0f, 1.6f, red);
-    }
+    bool busy = w->state == NET_WIFI_CONNECTING || w->state == NET_WIFI_HANDSHAKE ||
+                w->state == NET_WIFI_STARTING || (connected && !(w->flags & NET_WIFI_FLAG_ONLINE));
+    bool failed = w->state == NET_WIFI_UNAVAILABLE || (w->flags & NET_WIFI_FLAG_FAILED);
+    glyph_wifi(s, cx, cy, glyph_wifi_lit(connected, w->quality), busy, failed, color, dim,
+               gfx_rgb(0xFF, 0x5A, 0x4A));
 }
 
 /* Three boxes joined: the network. Unplugged: dim, with a cross. With
@@ -172,23 +156,11 @@ void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
         draw_wifi_glyph(s, cx, cy, color);
         return;
     }
-    bool online = ns.status.state == NET_STATE_ONLINE;
-    uint32_t c = online ? color : shell_tint(0x80);
-    gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx - 3, (int32_t)cy - 8, 7, 6), 1, 1, c);
-    gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx - 9, (int32_t)cy + 3, 7, 6), 1, 1, c);
-    gfx_draw_round_rect(s, gfx_rect_make((int32_t)cx + 3, (int32_t)cy + 3, 7, 6), 1, 1, c);
-    gfx_draw_line_smooth(s, cx + 0.5f, cy - 2.0f, cx + 0.5f, cy + 0.5f, 1.4f, c);
-    gfx_draw_line_smooth(s, cx - 5.5f, cy + 0.5f, cx + 6.5f, cy + 0.5f, 1.4f, c);
-    gfx_draw_line_smooth(s, cx - 5.5f, cy + 0.5f, cx - 5.5f, cy + 3.0f, 1.4f, c);
-    gfx_draw_line_smooth(s, cx + 6.5f, cy + 0.5f, cx + 6.5f, cy + 3.0f, 1.4f, c);
-    if (ns.status.state == NET_STATE_UNPLUGGED || ns.status.state == NET_STATE_NO_ADAPTER) {
-        uint32_t red = gfx_rgb(0xFF, 0x5A, 0x4A);
-        gfx_draw_line_smooth(s, cx + 5.0f, cy - 9.0f, cx + 10.0f, cy - 4.0f, 1.6f, red);
-        gfx_draw_line_smooth(s, cx + 10.0f, cy - 9.0f, cx + 5.0f, cy - 4.0f, 1.6f, red);
-    } else if (ns.status.state == NET_STATE_LINK_UP) {
-        for (int i = 0; i < 3; i++)            /* "..." getting an address */
-            gfx_fill_circle(s, cx + 5.0f + (float)i * 3.0f, cy - 6.0f, 1.0f, color);
-    }
+    enum glyph_wired_state state =
+        ns.status.state == NET_STATE_ONLINE ? GLYPH_WIRED_ONLINE
+        : ns.status.state == NET_STATE_UNPLUGGED || ns.status.state == NET_STATE_NO_ADAPTER
+            ? GLYPH_WIRED_UNPLUGGED : GLYPH_WIRED_LINK_UP;
+    glyph_wired(s, cx, cy, state, color, shell_tint(0x80), gfx_rgb(0xFF, 0x5A, 0x4A));
 }
 
 /* ------------------------------------------------------------- flyout -- */
@@ -523,7 +495,7 @@ static void layout_wifi(struct gfx_surface *s, int32_t *y)
                 draw_flat_hover(s, r, 6, false);
             }
             float mid = (float)r.y + (float)r.h / 2.0f;
-            draw_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
+            glyph_wifi_bars(s, (float)r.x + 20.0f, mid, bars_from_dbm(b->signal_dbm), FLAT_TEXT,
                            shell_track(0x40));
             if (b->security != NET_WIFI_SEC_OPEN)
                 draw_lock(s, (float)r.x + 34.0f, mid, FLAT_TEXT_DIM);

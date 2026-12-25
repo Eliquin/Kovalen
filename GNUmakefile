@@ -1195,6 +1195,36 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
 
+# The login and lock screens' shared drawing (tests/host/login_test.c;
+# user/programs/login/backdrop.c): the first stage's golden images (the
+# same numbers `login --selftest` checks in Kovalen) and the lock screen's
+# blur. `make login-shots` also writes the first stage on the real
+# wallpaper as PNGs (build/golden): normal and high contrast, 100 % and
+# 150 % text, each corner menu open.
+LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
+                      user/programs/login/backdrop.c user/programs/login/welcome.c \
+                      user/look/glyphs.c user/kui/theme.c \
+                      user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
+                      user/gfx/font.c user/gfx/fontpack.c user/gfx/bmp.c user/gfx/image.c \
+                      user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
+                      user/gfx/exif.c
+build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
+                       user/include/keyboard_layouts.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DKUI_HOST -Isrc -Iuser/include -Iuser \
+	    $(LOGIN_HOST_SOURCES) -lm -o $@
+.PHONY: login-host-test login-shots
+login-host-test: build/host/login_test $(FONTS)
+	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/wallpaper.png
+login-shots: build/host/login_test $(FONTS)
+	@mkdir -p build/golden
+	@build/host/login_test res/fonts/fonts.kfp res/wallpaper.png --out build/golden
+	@python3 tools/golden_png.py build/golden >/dev/null
+	@echo "login-shots: build/golden/login-*.png"
+host-tests: login-host-test
+
 # Kovalen UI's themes (tests/host/kui_test.c): dark.theme gives exactly the
 # built-in values, light.theme is complete and readable (WCAG AA), and each
 # kind of bad file is refused with its line.

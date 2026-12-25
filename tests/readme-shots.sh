@@ -39,6 +39,8 @@ screendump $W/boot-screen.ppm
 sleep 6
 screendump $W/login.ppm
 # Log in: root's built-in password, then a new one twice.
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2

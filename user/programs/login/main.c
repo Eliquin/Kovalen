@@ -10,13 +10,55 @@
  * that person. The password never leaves this process except into that
  * one system call, and is wiped from memory right after.
  *
- * THE LOOK (owner, December 2026): the lock screen's sign-in (secure.c)
- * on the login wallpaper - a round picture, a line of text and ONE field
- * with an arrow button, no card. The field asks in steps:
+ * TWO STAGES (owner, 25 December 2026):
+ *
+ *   FIRST      the desktop picture, sharp (the lock screen's curtain's
+ *              backdrop, backdrop.c), a small "Log in" button centred low,
+ *              and in the bottom-right corner a row of four items, as on
+ *              Windows 11's sign-in screen: the keyboard layout, the
+ *              network, accessibility and power, each opening a small menu
+ *              (welcome.c draws all of it from `view`). Nothing else: the
+ *              power buttons, the version, the hints and the randomness
+ *              line are the sign-in's. Log in has the keys at first, so
+ *              Enter or Space go to the sign-in; Tab and Shift+Tab (or Left
+ *              and Right) move through Log in and the four items, Enter or
+ *              Space opens an item's menu, Up and Down move in it, Enter
+ *              chooses, Esc closes. Every other key is dropped: no field
+ *              exists yet, so a password typed here blind goes nowhere and
+ *              is never shown. Any key shows the focus ring (a click hides
+ *              it, as kui does).
+ *   SIGN-IN    the same picture blurred exactly as the lock screen's
+ *              sign-in (backdrop.c makes both, once), and the steps below.
+ *              Esc in an empty name field, or LOGIN_IDLE_MS (the lock
+ *              screen's 30 s) without a key, a click or a mouse movement,
+ *              goes back to the first stage, and everything typed is wiped.
+ *
+ * THE CORNER'S MENUS, and whose rules they follow:
+ *   Keyboard   the layouts the kernel knows; choosing one asks the kernel
+ *              (SYS_INPUT_CONFIG's SET_LAYOUT). With nobody logged in only
+ *              root may switch, so this screen (`nobody`) is refused and
+ *              shows the kernel's own words for the rule (INPUT_CONFIG_
+ *              EXPLAIN). Not worked around: PLAN.md has the question.
+ *   Network    how the network is (NET_STATUS, NET_WIFI_STATUS: anyone may
+ *              read them), with the panel's icons. Read-only: joining a
+ *              Wi-Fi network needs root or the person logged in.
+ *   Access.    high contrast (kui's "High contrast black") and the text
+ *              size (100, 125, 150 %) for THIS screen, both stages, until
+ *              someone logs in. Nobody's settings are read or written:
+ *              there is nobody yet, and `nobody` may write no settings.
+ *              Once logged in, the person's own settings apply.
+ *   Power      Restart, Shut down: the same do_power() as the sign-in's
+ *              buttons, through initk's gate (root or the program at the
+ *              screen). Kovalen has no sleep yet, so there is none here.
+ *
+ * THE SIGN-IN'S LOOK (owner, December 2026): the lock screen's sign-in
+ * (secure.c) - a round picture, a line of text and ONE field with an
+ * arrow button, no card. The field asks in steps:
  *
  *   NAME       "User name". Enter or the arrow: the password step. The
  *              name is not checked here: whether it exists is never
- *              shown, before or after the password.
+ *              shown, before or after the password. Esc: clear the
+ *              field, or (empty) back to the first stage.
  *   PASSWORD   the name above the field. Enter or the arrow: the kernel
  *              is asked. Esc: clear the field, or (empty) back to NAME.
  *              Refused: the message, and the field shakes a few pixels
@@ -56,7 +98,10 @@
  *
  * `login --secure` is the secure screen (secure.c): the kernel starts it
  * over the desktop for Ctrl+Alt+Del and while the session is locked.
- * `login --selftest` checks the randomness line's rules and its picture.
+ * `login --selftest` checks the randomness line's rules and its picture,
+ * the first stage's golden images, and drives this screen itself without
+ * a window (login_screen_headless): its two stages, their keys and clicks,
+ * the corner's Tab order, menus and meaning tree, and the time-out.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
@@ -64,32 +109,36 @@
 #include "gfx/system.h"
 #include "wm/wm.h"
 #include "security.h"
+#include "keyboard_layouts.h"
 #include "login.h"
 
 #define FIELD_MAX       128
-#define FIELD_W         300
-#define FIELD_H         36
+/* Lengths at the chosen text size (100 %: as before). */
+#define PX(n)           login_px(view.text_size, (n))
+#define FIELD_W         PX(300)
+#define FIELD_H         PX(36)
 #define AVATAR_R        48.0f
-#define BUTTON_H        34
-#define POWER_W         112
+#define BUTTON_H        PX(LOGIN_BUTTON_H)
+#define POWER_W         PX(LOGIN_BUTTON_W)
 #define DOT_STEP        12      /* a password dot every 12 pixels */
 #define LOGIN_AVATAR    "/res/login-k.png"
 #define SHAKE_FRAME_MS  40      /* one step of the shake (shake_offset) */
 #define RANDOMNESS_POLL_MS 250  /* the randomness line's bar, while shown */
-
-/* The lock screen's colours (secure.c). */
-#define TEXT            gfx_rgb(0xFF, 0xFF, 0xFF)
-#define TEXT_DIM        gfx_rgb(0xC5, 0xC5, 0xC5)
-#define ALARM           gfx_rgb(0xFF, 0x8A, 0x80)
-#define ACCENT          gfx_rgb(0x2D, 0x7D, 0xD2)
+#define NETWORK_POLL_MS 1000    /* the corner's network item (the panel's pace) */
 
 enum step { STEP_NAME, STEP_PASSWORD, STEP_NEW, STEP_AGAIN };
 enum target { T_NONE, T_GO, T_RESTART, T_SHUT_DOWN };
 
 static struct wm_window *window;
-static struct gfx_surface background;   /* wallpaper, darkened: drawn once */
-static bool have_background;
-static const struct gfx_font *font_body, *font_small, *font_large, *font_huge, *font_bold;
+static struct gfx_surface *headless;    /* the self-test's picture: no window */
+static struct login_backdrop backdrop;  /* sharp and blurred: made once     */
+static enum login_stage stage = LOGIN_STAGE_FIRST;
+static struct login_welcome view;       /* FIRST: everything it shows; both
+                                           stages: the text size, contrast */
+static struct login_palette pal;        /* from view.high_contrast          */
+static struct login_fonts fonts;        /* at view.text_size                */
+static uint64_t last_input;             /* SIGN-IN: the last key or click   */
+static uint64_t net_generation, wifi_generation;    /* as last read      */
 static struct gfx_surface k_picture;    /* the K in its circle             */
 static bool have_k_picture;
 static bool caps_lock;                  /* as the last key event said      */
@@ -131,7 +180,7 @@ static int32_t shake_offset(void)
 
 static struct gfx_surface *surface(void)
 {
-    return wm_window_surface(window);
+    return headless != NULL ? headless : wm_window_surface(window);
 }
 
 static int32_t centre_y(void)
@@ -142,7 +191,7 @@ static int32_t centre_y(void)
 /* The same place as the lock screen's field (secure.c). */
 static struct gfx_rect field_rect(void)
 {
-    return gfx_rect_make((surface()->width - FIELD_W) / 2 + shake_offset(), centre_y() + 40,
+    return gfx_rect_make((surface()->width - FIELD_W) / 2 + shake_offset(), centre_y() + PX(40),
                          FIELD_W, FIELD_H);
 }
 
@@ -159,6 +208,7 @@ static struct gfx_rect power_rect(int i)
                          POWER_W, BUTTON_H);
 }
 
+/* The sign-in's targets (the first stage's are welcome.c's items). */
 static enum target target_at(int32_t x, int32_t y)
 {
     if (gfx_rect_contains(go_rect(), x, y)) return T_GO;
@@ -181,53 +231,38 @@ static char *field(void)
 
 /* ---------------------------------------------------------- drawing -- */
 
-/* A wallpaper covering a `width` x `height` picture, darkened by
- * `shade` (alpha). Also used by the secure screen (secure.c). */
-bool login_load_wallpaper(struct gfx_surface *out, const char *path, int32_t width,
-                          int32_t height, uint8_t shade)
+/* The desktop picture from `path` (or DEFAULT_WALLPAPER, or none: the
+ * gradient), covering the screen (backdrop.c). Also the lock screen's
+ * (secure.c). */
+bool login_backdrop_load(struct login_backdrop *b, const char *path, int32_t width,
+                         int32_t height)
 {
-    if (gfx_surface_alloc(out, width, height) < 0)
-        return false;
-    struct gfx_rect all = gfx_surface_rect(out);
-    gfx_fill_gradient(out, all, gfx_rgb(0x1B, 0x5A, 0x9C), gfx_rgb(0x0A, 0x24, 0x48),
-                      GFX_VERTICAL);
     struct gfx_surface image;
-    if (gfx_image_load(path, &image, NULL) == 0 ||
-        gfx_image_load(DEFAULT_WALLPAPER, &image, NULL) == 0) {
-        /* Cover the screen, cropped to its shape. */
-        struct gfx_rect src = gfx_surface_rect(&image);
-        int64_t lhs = (int64_t)image.width * height;
-        int64_t rhs = (int64_t)image.height * width;
-        if (lhs > rhs) {
-            int32_t w = (int32_t)(rhs / height);
-            src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
-        } else if (lhs < rhs) {
-            int32_t h = (int32_t)(lhs / width);
-            src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
-        }
-        if (src.w > 0 && src.h > 0)
-            gfx_blit_scaled(out, all, &image, src, GFX_SCALE_SMOOTH);
+    bool have = gfx_image_load(path, &image, NULL) == 0 ||
+                gfx_image_load(DEFAULT_WALLPAPER, &image, NULL) == 0;
+    bool made = login_backdrop_set(b, have ? &image : NULL, width, height);
+    if (have)
         gfx_surface_free(&image);
-    }
-    if (shade != 0)
-        gfx_fill_rect(out, all, gfx_rgba(0, 0, 0, shade));
-    return true;
+    return made;
 }
 
+/* The sharp backdrop for this screen's size; the blur is made when the
+ * sign-in is first shown (enter_sign_in), or now if it is up. */
 static void paint_background(void)
 {
     struct gfx_surface *s = surface();
-    if (have_background)
-        gfx_surface_free(&background);
-    have_background = login_load_wallpaper(&background, LOGIN_WALLPAPER, s->width, s->height,
-                                           90);
+    if (headless != NULL)
+        login_backdrop_set(&backdrop, NULL, s->width, s->height);
+    else
+        login_backdrop_load(&backdrop, DEFAULT_WALLPAPER, s->width, s->height);
+    if (stage == LOGIN_STAGE_SIGN_IN)
+        login_backdrop_blur(&backdrop);
 }
 
-static void draw_button(struct gfx_surface *s, struct gfx_rect r, const char *text, bool hot)
+static void present(void)
 {
-    gfx_fill_round_rect(s, r, 6, hot ? gfx_rgba(255, 255, 255, 70) : gfx_rgba(255, 255, 255, 40));
-    gfx_draw_round_rect(s, r, 6, 1, gfx_rgba(255, 255, 255, 110));
-    gfx_draw_text_in(s, font_bold, r, text, GFX_ALIGN_CENTER, TEXT);
+    if (window != NULL)
+        wm_window_present(window, NULL, 0);
 }
 
 /* The round picture: the name's first letter, or '?' before a name. */
@@ -238,18 +273,18 @@ static void draw_avatar(struct gfx_surface *s, int32_t cy)
         int32_t d = (int32_t)(2.0f * AVATAR_R);
         gfx_blit_scaled(s, gfx_rect_make((int32_t)cx - d / 2, cy - d / 2, d, d), &k_picture,
                         gfx_surface_rect(&k_picture), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
-        gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, gfx_rgba(255, 255, 255, 0x60));
+        gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, pal.avatar_edge);
         return;
     }
-    gfx_fill_circle(s, cx, (float)cy, AVATAR_R, ACCENT);
-    gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, gfx_rgba(255, 255, 255, 0x60));
+    gfx_fill_circle(s, cx, (float)cy, AVATAR_R, pal.accent);
+    gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, pal.avatar_edge);
     char initial[2] = { step != STEP_NAME && name[0] != '\0' ? name[0] : '?', 0 };
     if (initial[0] >= 'a' && initial[0] <= 'z')
         initial[0] = (char)(initial[0] - 'a' + 'A');
     else if ((unsigned char)initial[0] >= 0x80)
         initial[0] = '?';               /* a name's first byte of UTF-8 */
-    gfx_draw_text_in(s, font_huge, gfx_rect_make((int32_t)cx - 40, cy - 20, 80, 40), initial,
-                     GFX_ALIGN_CENTER, TEXT);
+    gfx_draw_text_in(s, fonts.huge, gfx_rect_make((int32_t)cx - 40, cy - 20, 80, 40), initial,
+                     GFX_ALIGN_CENTER, pal.on_accent);
 }
 
 /* The field: the name as text (its end, if too long), a password as dots -
@@ -257,27 +292,27 @@ static void draw_avatar(struct gfx_surface *s, int32_t cy)
 static void draw_field(struct gfx_surface *s, bool can_go)
 {
     struct gfx_rect f = field_rect();
-    gfx_fill_round_rect(s, f, FIELD_H / 2, gfx_rgba(255, 255, 255, 0x22));
-    gfx_draw_round_rect(s, f, FIELD_H / 2, 1, gfx_rgba(255, 255, 255, 0x50));
+    gfx_fill_round_rect(s, f, FIELD_H / 2, pal.field);
+    gfx_draw_round_rect(s, f, FIELD_H / 2, pal.high_contrast ? 2 : 1, pal.field_edge);
     struct gfx_rect text = gfx_rect_make(f.x + 18, f.y, f.w - 18 - FIELD_H, f.h);
     const char *typed = field();
     size_t length = strlen(typed);
     static const char *const placeholders[] = { "User name", "Password", "New password",
                                                 "The same again" };
     if (busy) {
-        gfx_draw_text_in(s, font_body, text, "Checking...", GFX_ALIGN_LEFT, TEXT_DIM);
+        gfx_draw_text_in(s, fonts.body, text, "Checking...", GFX_ALIGN_LEFT, pal.text_dim);
     } else if (length == 0) {
-        gfx_draw_text_in(s, font_body, text, placeholders[step], GFX_ALIGN_LEFT, TEXT_DIM);
-        gfx_draw_vline(s, text.x, f.y + 10, f.h - 20, TEXT);
+        gfx_draw_text_in(s, fonts.body, text, placeholders[step], GFX_ALIGN_LEFT, pal.text_dim);
+        gfx_draw_vline(s, text.x, f.y + 10, f.h - 20, pal.text);
     } else if (step == STEP_NAME) {
         const char *start = typed;
-        while (*start && gfx_text_width(font_body, start) > text.w - 4)
+        while (*start && gfx_text_width(fonts.body, start) > text.w - 4)
             start++;
         while ((*start & 0xC0) == 0x80)
             start++;
-        int32_t top = f.y + (f.h - font_body->line_height) / 2;
-        int32_t end_x = gfx_draw_text(s, font_body, text.x, top, start, TEXT);
-        gfx_draw_vline(s, end_x + 1, f.y + 10, f.h - 20, TEXT);
+        int32_t top = f.y + (f.h - fonts.body->line_height) / 2;
+        int32_t end_x = gfx_draw_text(s, fonts.body, text.x, top, start, pal.text);
+        gfx_draw_vline(s, end_x + 1, f.y + 10, f.h - 20, pal.text);
     } else {
         size_t n = 0;                   /* characters, not UTF-8 bytes */
         for (size_t i = 0; i < length; i++)
@@ -287,17 +322,17 @@ static void draw_field(struct gfx_surface *s, bool can_go)
             n = max;
         for (size_t i = 0; i < n; i++)
             gfx_fill_circle(s, (float)text.x + 5.0f + (float)i * DOT_STEP,
-                            (float)f.y + (float)f.h / 2.0f, 4.0f, TEXT);
-        gfx_draw_vline(s, text.x + (int32_t)n * DOT_STEP + 2, f.y + 10, f.h - 20, TEXT);
+                            (float)f.y + (float)f.h / 2.0f, 4.0f, pal.text);
+        gfx_draw_vline(s, text.x + (int32_t)n * DOT_STEP + 2, f.y + 10, f.h - 20, pal.text);
     }
     struct gfx_rect g = go_rect();
     float gx = (float)g.x + (float)g.w / 2.0f, gy = (float)g.y + (float)g.h / 2.0f;
-    uint32_t fill = can_go ? (hover == T_GO ? gfx_rgb(0x3A, 0x8C, 0xE0) : ACCENT)
-                           : gfx_rgba(255, 255, 255, 0x20);
+    uint32_t fill = can_go ? (hover == T_GO ? pal.accent_hot : pal.accent) : pal.off;
     gfx_fill_circle(s, gx, gy, 13.0f, fill);
-    gfx_draw_line_smooth(s, gx - 6.0f, gy, gx + 5.0f, gy, 1.9f, TEXT);
-    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy - 4.0f, 1.9f, TEXT);
-    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, TEXT);
+    uint32_t arrow = can_go ? pal.on_accent : pal.high_contrast ? pal.window : pal.text;
+    gfx_draw_line_smooth(s, gx - 6.0f, gy, gx + 5.0f, gy, 1.9f, arrow);
+    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy - 4.0f, 1.9f, arrow);
+    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, arrow);
 }
 
 #define ACCOUNTS_LOCKED (LOGIN_FLAG_ACCOUNTS_DAMAGED | LOGIN_FLAG_ACCOUNTS_UNREADABLE)
@@ -360,21 +395,27 @@ static void draw_hint(struct gfx_surface *s)
     }
     struct gfx_rect f = field_rect();
     struct gfx_rect m = gfx_rect_make((s->width - FIELD_W) / 2 - 120, f.y + f.h + 14,
-                                      FIELD_W + 240, 2 * font_body->line_height);
-    gfx_draw_text_wrapped(s, font_body, m, text, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
+                                      FIELD_W + 240, 2 * fonts.body->line_height);
+    gfx_draw_text_wrapped(s, fonts.body, m, text, GFX_ALIGN_CENTER, alarm ? pal.alarm : pal.text_dim);
     /* Below the hint's two lines: the randomness line, while not ready. */
-    login_draw_randomness(s, s->width / 2, m.y + m.h + 18, FIELD_W, font_small, &randomness);
+    login_draw_randomness(s, s->width / 2, m.y + m.h + 18, FIELD_W, fonts.small, &randomness,
+                          &pal);
 }
 
 static void draw(void)
 {
     struct gfx_surface *s = surface();
-    if (have_background)
-        gfx_blit(s, 0, 0, &background, gfx_surface_rect(&background));
-    else
-        gfx_clear(s, gfx_rgb(0x12, 0x3C, 0x6E));
+    if (stage == LOGIN_STAGE_FIRST) {
+        /* THE FIRST STAGE: all of it is welcome.c's, from `view`. */
+        view.width = s->width;
+        view.height = s->height;
+        login_draw_welcome(s, &backdrop, &view);
+        present();
+        return;
+    }
+    login_draw_ground(s, &backdrop, &pal, true);
 
-    draw_avatar(s, centre_y() - 72);
+    draw_avatar(s, centre_y() - PX(72));
     char title[96];
     if (step == STEP_NAME)
         strlcpy(title, "Log in to Kovalen", sizeof title);
@@ -382,22 +423,23 @@ static void draw(void)
         strlcpy(title, name, sizeof title);
     else
         snprintf(title, sizeof title, "New password for %s", name);
-    gfx_draw_text_in(s, font_large, gfx_rect_make(0, centre_y() - 8, s->width, 28), title,
-                     GFX_ALIGN_CENTER, TEXT);
+    gfx_draw_text_in(s, fonts.large, gfx_rect_make(0, centre_y() - PX(8), s->width, PX(28)), title,
+                     GFX_ALIGN_CENTER, pal.text);
     draw_field(s, !busy && field()[0] != '\0' && (step != STEP_PASSWORD || waiting_ms() == 0));
     draw_hint(s);
 
     if (info.flags & LOGIN_FLAG_IN_MEMORY)
-        gfx_draw_text_in(s, font_small, gfx_rect_make(16, s->height - 16 - BUTTON_H,
+        gfx_draw_text_in(s, fonts.small, gfx_rect_make(16, s->height - 16 - BUTTON_H,
                                                        s->width / 2, BUTTON_H),
                          "No FAT32 disk: accounts and files are kept in memory until shutdown.",
-                         GFX_ALIGN_LEFT, gfx_rgb(235, 240, 248));
+                         GFX_ALIGN_LEFT, pal.text);
 
     /* Which build this is, above the power buttons (version.c). */
     login_draw_version(s, s->width - 16, power_rect(0).y - 12);
-    draw_button(s, power_rect(0), "Restart", hover == T_RESTART);
-    draw_button(s, power_rect(1), "Shut down", hover == T_SHUT_DOWN);
-    wm_window_present(window, NULL, 0);
+    login_draw_button(s, &pal, fonts.bold, power_rect(0), "Restart", hover == T_RESTART, false);
+    login_draw_button(s, &pal, fonts.bold, power_rect(1), "Shut down", hover == T_SHUT_DOWN,
+                      false);
+    present();
 }
 
 /* ------------------------------------------------------------ input -- */
@@ -442,6 +484,50 @@ static void go_to(enum step to)
     if (to == STEP_NAME || to == STEP_PASSWORD)
         wipe_password();
     step = to;
+}
+
+/* Into the sign-in, at its first step, every field empty. The blur is
+ * made here the first time (backdrop.c), never per frame. */
+static void enter_sign_in(void)
+{
+    wipe(name);
+    go_to(STEP_NAME);
+    say("", false);
+    shake_start = 0;
+    wait_until = 0;
+    hover = T_NONE;
+    view.menu = LOGIN_MENU_NONE;
+    login_backdrop_blur(&backdrop);
+    stage = LOGIN_STAGE_SIGN_IN;
+    last_input = uptime_ms();
+}
+
+/* Back to the first stage (Esc, or the time-out): everything typed is
+ * wiped, the name too. */
+static void leave_sign_in(void)
+{
+    wipe(name);
+    go_to(STEP_NAME);
+    say("", false);
+    shake_start = 0;
+    wait_until = 0;
+    hover = T_NONE;
+    view.focus = LOGIN_ITEM_LOG_IN;
+    view.hover = -1;
+    view.ring = false;
+    view.menu = LOGIN_MENU_NONE;
+    view.message[0] = '\0';
+    stage = LOGIN_STAGE_FIRST;
+}
+
+/* LOGIN_IDLE_MS after the last key or click in the sign-in (not while
+ * the kernel checks a password): back to the first stage. True if so. */
+static bool idle_back(uint64_t now)
+{
+    if (stage != LOGIN_STAGE_SIGN_IN || busy || now - last_input < LOGIN_IDLE_MS)
+        return false;
+    leave_sign_in();
+    return true;
 }
 
 /* The one message for a refused name or password: the same words for
@@ -589,7 +675,7 @@ static void back(void)
         return;
     }
     switch (step) {
-    case STEP_NAME:     break;
+    case STEP_NAME:     leave_sign_in(); break;
     case STEP_PASSWORD: go_to(STEP_NAME); break;
     case STEP_NEW:
     case STEP_AGAIN:    go_to(STEP_PASSWORD); learn_wait(); break;
@@ -636,6 +722,263 @@ static void erase_last(char *buffer)
     buffer[length] = '\0';
 }
 
+/* ------------------------------------------------- the first stage -- */
+
+/* The colours and fonts for view.high_contrast and view.text_size. */
+static void apply_look(void)
+{
+    login_palette_get(&pal, view.high_contrast);
+    login_fonts_get(&fonts, view.text_size);
+}
+
+/* The layout in use, as the kernel says (anyone may ask). */
+static void read_layout(void)
+{
+    struct input_state state;
+    if (input_state(&state) < 0) {
+        strlcpy(view.layout, "?", sizeof view.layout);
+        return;
+    }
+    state.layout[INPUT_LAYOUT_NAME_MAX - 1] = '\0';
+    strlcpy(view.layout, state.layout, sizeof view.layout);
+}
+
+/* The network as the panel shows it (desktop/netstatus.c's rule: Wi-Fi
+ * bars when Wi-Fi is the link in use, or the only adapter; else the
+ * wired icon). NET_STATUS and NET_WIFI_STATUS are anyone's to read. True
+ * when anything shown changed. */
+static bool read_network(void)
+{
+    struct net_status ns;
+    struct net_wifi_status ws;
+    memset(&ns, 0, sizeof ns);
+    memset(&ws, 0, sizeof ws);
+    bool have_ns = net_status(&ns) == 0;
+    bool have_ws = wifi_status(&ws) == 0;
+    if (have_ns && have_ws && ns.generation == net_generation &&
+        ws.generation == wifi_generation && net_generation != 0)
+        return false;
+    net_generation = have_ns ? ns.generation : 0;
+    wifi_generation = have_ws ? ws.generation : 0;
+    bool wifi_present = have_ws && ws.state != NET_WIFI_NO_DEVICE;
+    bool wifi_shown = wifi_present &&
+        ((ns.flags & NET_STATUS_WIFI_PRIMARY) ||
+         (ns.state != NET_STATE_ONLINE && ns.state != NET_STATE_LINK_UP && ns.adapters <= 1));
+    memset(&view.net, 0, sizeof view.net);
+    if (wifi_shown) {
+        bool connected = ws.state == NET_WIFI_CONNECTED;
+        view.net.kind = LOGIN_NET_WIFI;
+        view.net.wifi_connected = connected;
+        view.net.wifi_busy = ws.state == NET_WIFI_CONNECTING || ws.state == NET_WIFI_HANDSHAKE ||
+                             ws.state == NET_WIFI_STARTING ||
+                             (connected && !(ws.flags & NET_WIFI_FLAG_ONLINE));
+        view.net.wifi_failed = ws.state == NET_WIFI_UNAVAILABLE ||
+                               (ws.flags & NET_WIFI_FLAG_FAILED);
+        view.net.quality = ws.quality;
+        ws.ssid[sizeof ws.ssid - 1] = '\0';
+        ws.message[sizeof ws.message - 1] = '\0';
+        strlcpy(view.net.ssid, ws.ssid, sizeof view.net.ssid);
+        strlcpy(view.net.wifi_message, ws.message, sizeof view.net.wifi_message);
+    } else if (!have_ns || ns.state == NET_STATE_NO_ADAPTER) {
+        view.net.kind = LOGIN_NET_NONE;
+    } else {
+        view.net.kind = ns.state == NET_STATE_ONLINE ? LOGIN_NET_ONLINE
+                      : ns.state == NET_STATE_LINK_UP ? LOGIN_NET_LINK_UP : LOGIN_NET_UNPLUGGED;
+    }
+    view.net.ipv4 = ns.ipv4;
+    view.net.speed_mbps = ns.speed_mbps;
+    return true;
+}
+
+static int menu_of(int item)
+{
+    switch (item) {
+    case LOGIN_ITEM_KEYBOARD: return LOGIN_MENU_KEYBOARD;
+    case LOGIN_ITEM_NETWORK:  return LOGIN_MENU_NETWORK;
+    case LOGIN_ITEM_ACCESS:   return LOGIN_MENU_ACCESS;
+    case LOGIN_ITEM_POWER:    return LOGIN_MENU_POWER;
+    }
+    return LOGIN_MENU_NONE;
+}
+
+static void close_menu(void)
+{
+    view.menu = LOGIN_MENU_NONE;
+    view.menu_focus = view.menu_hover = -1;
+    view.message[0] = '\0';
+}
+
+/* Open an item's menu, the keys on its chosen row (or the first). */
+static void open_menu(int item)
+{
+    if (item == LOGIN_ITEM_KEYBOARD)
+        read_layout();
+    else if (item == LOGIN_ITEM_NETWORK)
+        read_network();
+    view.menu = menu_of(item);
+    view.menu_hover = -1;
+    view.message[0] = '\0';
+    int rows = login_menu_rows(&view);
+    view.menu_focus = rows > 0 ? 0 : -1;
+    for (int i = 0; i < rows; i++)
+        if (login_menu_row_checked(&view, i)) {
+            view.menu_focus = i;
+            break;
+        }
+}
+
+static void menu_say(const char *text, bool error)
+{
+    strlcpy(view.message, text, sizeof view.message);
+    view.message_is_error = error;
+}
+
+/* A row chosen, by Enter, Space or a click. */
+static void choose_row(int row)
+{
+    if (row < 0 || row >= login_menu_rows(&view))
+        return;
+    switch (view.menu) {
+    case LOGIN_MENU_KEYBOARD: {
+        /* The kernel's rule decides (SYS_INPUT_CONFIG, G8b): with nobody
+         * logged in only root may switch the layout. Its words are shown
+         * when it refuses, never worked around (PLAN.md K-row). */
+        int err = input_set_layout(keyboard_layouts[row].name);
+        if (err == 0) {
+            read_layout();
+            close_menu();
+            return;
+        }
+        struct input_explain why;
+        const char *rule = input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why);
+        char text[LOGIN_MESSAGE_MAX];
+        snprintf(text, sizeof text, "Can't switch the layout: %s",
+                 rule != NULL ? rule : error_name(err));
+        menu_say(text, true);
+        return;
+    }
+    case LOGIN_MENU_ACCESS:
+        /* This login screen's own look, until someone logs in: there is
+         * nobody yet whose settings could be changed or saved. */
+        if (row == LOGIN_ACCESS_HIGH_CONTRAST)
+            view.high_contrast = !view.high_contrast;
+        else
+            view.text_size = row == LOGIN_ACCESS_TEXT_150 ? 150
+                           : row == LOGIN_ACCESS_TEXT_125 ? 125 : 100;
+        apply_look();
+        return;
+    case LOGIN_MENU_POWER:
+        do_power(row == LOGIN_POWER_RESTART ? POWER_RESTART : POWER_OFF);
+        menu_say(message, message_is_error);
+        say("", false);
+        return;
+    }
+}
+
+/* The item under the keys or the pointer used: Log in, or a menu (the
+ * open one closes again). */
+static void activate(int item)
+{
+    view.focus = item;
+    if (item == LOGIN_ITEM_LOG_IN) {
+        enter_sign_in();
+        return;
+    }
+    if (view.menu == menu_of(item))
+        close_menu();
+    else
+        open_menu(item);
+}
+
+static void first_key(const struct input_event *e)
+{
+    bool shift = (e->modifiers & (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT)) != 0;
+    bool press = e->action == KEY_ACTION_PRESS;
+    int rows = login_menu_rows(&view);
+    view.ring = true;                   /* a key: show where the keys go */
+    if (view.menu != LOGIN_MENU_NONE) {
+        switch (e->key) {
+        case KEY_ESCAPE:
+            close_menu();
+            break;
+        case KEY_UP:
+            if (rows > 0)
+                view.menu_focus = (view.menu_focus + rows - 1) % rows;
+            break;
+        case KEY_DOWN:
+            if (rows > 0)
+                view.menu_focus = (view.menu_focus + 1) % rows;
+            break;
+        case KEY_TAB:
+            if (rows > 0)
+                view.menu_focus = (view.menu_focus + (shift ? rows - 1 : 1)) % rows;
+            break;
+        case KEY_ENTER: case KEY_KP_ENTER: case KEY_SPACE:
+            if (!press)
+                break;
+            if (rows > 0 && view.menu_focus >= 0)
+                choose_row(view.menu_focus);
+            else
+                close_menu();
+            break;
+        default:
+            break;
+        }
+    } else {
+        switch (e->key) {
+        case KEY_TAB:
+            view.focus = (view.focus + (shift ? LOGIN_ITEMS - 1 : 1)) % LOGIN_ITEMS;
+            break;
+        case KEY_RIGHT:
+            view.focus = (view.focus + 1) % LOGIN_ITEMS;
+            break;
+        case KEY_LEFT:
+            view.focus = (view.focus + LOGIN_ITEMS - 1) % LOGIN_ITEMS;
+            break;
+        case KEY_ENTER: case KEY_KP_ENTER: case KEY_SPACE:
+            if (press)
+                activate(view.focus);
+            break;
+        default:
+            break;                      /* dropped: no field takes it */
+        }
+    }
+    draw();
+}
+
+static void first_pointer(const struct input_event *e)
+{
+    bool down = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
+    int item = login_item_at(&view, e->x, e->y);
+    int row = login_menu_row_at(&view, e->x, e->y);
+    bool redraw = false;
+    if (item != view.hover) {
+        view.hover = item;
+        redraw = true;
+    }
+    int menu_hover = row >= 0 ? row : -1;
+    if (menu_hover != view.menu_hover) {
+        view.menu_hover = menu_hover;
+        redraw = true;
+    }
+    if (down) {
+        view.ring = false;              /* the ring is for the keys */
+        redraw = true;
+        if (view.menu != LOGIN_MENU_NONE && row != -2) {
+            if (row >= 0) {             /* a row; elsewhere in the menu: nothing */
+                view.menu_focus = row;
+                choose_row(row);
+            }
+        } else if (item >= 0) {
+            activate(item);
+        } else {
+            close_menu();               /* a click on the picture */
+        }
+    }
+    if (redraw)
+        draw();
+}
+
 static void key(const struct input_event *e)
 {
     bool caps = (e->modifiers & MOD_CAPS_LOCK) != 0;
@@ -646,6 +989,11 @@ static void key(const struct input_event *e)
     }
     if (e->action == KEY_ACTION_RELEASE || busy)
         return;
+    if (stage == LOGIN_STAGE_FIRST) {
+        first_key(e);                   /* no field: nothing typed is kept */
+        return;
+    }
+    last_input = uptime_ms();
     switch (e->key) {
     case KEY_ENTER: case KEY_KP_ENTER:
         go();
@@ -673,6 +1021,14 @@ static void key(const struct input_event *e)
 
 static void pointer(const struct input_event *e)
 {
+    if (stage == LOGIN_STAGE_FIRST) {
+        first_pointer(e);
+        return;
+    }
+    /* Any pointer use keeps the sign-in up (unlike the lock screen,
+     * where only keys and clicks do): moving the mouse is what the
+     * randomness line asks for, and must not drop the person back. */
+    last_input = uptime_ms();
     enum target t = target_at(e->x, e->y);
     bool redraw = t != hover;
     hover = t;
@@ -688,6 +1044,88 @@ static void pointer(const struct input_event *e)
     if (redraw)
         draw();
 }
+
+/* What the screen needs before its first frame, window or not. */
+static void prepare(void)
+{
+    memset(&view, 0, sizeof view);
+    view.text_size = 100;
+    view.focus = LOGIN_ITEM_LOG_IN;
+    view.hover = view.menu_focus = view.menu_hover = -1;
+    view.menu = LOGIN_MENU_NONE;
+    net_generation = wifi_generation = 0;
+    apply_look();
+    read_layout();
+    read_network();
+    have_k_picture = gfx_image_load(LOGIN_AVATAR, &k_picture, NULL) == 0;
+    login_randomness_read(&randomness);
+    stage = LOGIN_STAGE_FIRST;
+    paint_background();
+    draw();
+}
+
+/* ------------------------------------------------- the self-test's way -- */
+
+/* login --selftest (selftest.c) drives this screen through the same key,
+ * pointer and time-out code a window would, drawing into `s` and
+ * presenting nothing. Its backdrop is the gradient alone (no picture), so
+ * the first stage's golden image doesn't follow the wallpaper file. */
+void login_screen_headless(struct gfx_surface *s)
+{
+    headless = s;
+    window = NULL;
+    login_info(&info);                  /* (not the login screen: flags 0) */
+    prepare();
+}
+
+void login_screen_key(const struct input_event *e)
+{
+    key(e);
+}
+
+void login_screen_pointer(const struct input_event *e)
+{
+    pointer(e);
+}
+
+void login_screen_idle(uint64_t now)
+{
+    if (idle_back(now))
+        draw();
+}
+
+enum login_stage login_screen_stage(void)
+{
+    return stage;
+}
+
+const struct login_welcome *login_screen_view(void)
+{
+    return &view;
+}
+
+size_t login_screen_typed(void)
+{
+    return strlen(name) + strlen(password) + strlen(old_password) + strlen(again);
+}
+
+uint64_t login_screen_last_input(void)
+{
+    return last_input;
+}
+
+void login_screen_end(void)
+{
+    wipe_password();
+    wipe(name);
+    login_backdrop_free(&backdrop);
+    if (have_k_picture)
+        gfx_surface_free(&k_picture);
+    have_k_picture = false;
+    headless = NULL;
+}
+
+/* -------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv)
 {
@@ -707,27 +1145,33 @@ int main(int argc, char **argv)
         printf("login: can't open the screen: %s\n", error_name(err));
         return 1;
     }
-    font_small = gfx_font_get(GFX_FONT_SANS, 13);
-    font_body = gfx_font_get(GFX_FONT_SANS, 16);
-    font_large = gfx_font_get(GFX_FONT_SANS, 20);
-    font_huge = gfx_font_get(GFX_FONT_SANS, 28);
-    font_bold = gfx_font_get(GFX_FONT_SANS_BOLD, 16);
-    have_k_picture = gfx_image_load(LOGIN_AVATAR, &k_picture, NULL) == 0;
-    login_randomness_read(&randomness);
-    paint_background();
-    draw();
+    prepare();
     uint64_t next_look = uptime_ms() + RANDOMNESS_POLL_MS;
+    uint64_t next_net = uptime_ms() + NETWORK_POLL_MS;
     for (;;) {
         struct wm_event e;
         /* While the field shakes, a frame every step; while a wait runs,
          * wake up to count it down; while the randomness line is shown,
-         * look at the generator again every RANDOMNESS_POLL_MS. */
+         * look at the generator again every RANDOMNESS_POLL_MS; in the
+         * sign-in, wake for its time-out. */
         bool shaking = shake_start != 0, counting = waiting_ms() > 0;
         bool looking = login_randomness_shown(&randomness);
         uint64_t timeout = shaking ? SHAKE_FRAME_MS : counting ? 250 : TIMEOUT_FOREVER;
+        uint64_t now = uptime_ms();
+        if (stage == LOGIN_STAGE_FIRST) {
+            /* The corner's network item follows the link (the panel's pace). */
+            uint64_t until = next_net > now ? next_net - now : 0;
+            if (until < timeout)
+                timeout = until;
+        }
         if (looking) {
-            uint64_t now = uptime_ms();
             uint64_t until = next_look > now ? next_look - now : 0;
+            if (until < timeout)
+                timeout = until;
+        }
+        if (stage == LOGIN_STAGE_SIGN_IN && !busy) {
+            uint64_t idle_at = last_input + LOGIN_IDLE_MS;
+            uint64_t until = idle_at > now ? idle_at - now : 0;
             if (until < timeout)
                 timeout = until;
         }
@@ -738,8 +1182,16 @@ int main(int argc, char **argv)
             struct login_randomness before = randomness;
             login_randomness_read(&randomness);
             next_look = uptime_ms() + RANDOMNESS_POLL_MS;
-            if (before.bits != randomness.bits || before.ready != randomness.ready ||
-                before.known != randomness.known)
+            if (stage == LOGIN_STAGE_SIGN_IN &&
+                (before.bits != randomness.bits || before.ready != randomness.ready ||
+                 before.known != randomness.known))
+                draw();                 /* the line is the sign-in's alone */
+        }
+        if (idle_back(uptime_ms()))
+            draw();
+        if (stage == LOGIN_STAGE_FIRST && uptime_ms() >= next_net) {
+            next_net = uptime_ms() + NETWORK_POLL_MS;
+            if (read_network())
                 draw();
         }
         if (r == 0) {

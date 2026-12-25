@@ -7,18 +7,173 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 
-/* A wallpaper (`path`, or Glass Waves if that can't be read), covering
- * `width` x `height`, darkened by `shade`. */
-bool login_load_wallpaper(struct gfx_surface *out, const char *path, int32_t width,
-                          int32_t height, uint8_t shade);
+/* THE BACKDROP (backdrop.c): the desktop picture behind both screens,
+ * sharp (the lock screen's curtain, the login screen's first stage) and
+ * blurred (both screens' sign-in). The blur is made once per size. */
+struct login_backdrop {
+    struct gfx_surface sharp;           /* the picture, covering the screen  */
+    struct gfx_surface blurred;         /* the same, blurred and darkened    */
+    bool               have_sharp, have_blurred;
+};
+/* The sharp picture from `image` (NULL: the gradient alone), covering
+ * `width` x `height`; forgets any blur. False: no memory. */
+bool login_backdrop_set(struct login_backdrop *b, const struct gfx_surface *image,
+                        int32_t width, int32_t height);
+/* ...read from `path` (or DEFAULT_WALLPAPER, or the gradient; main.c). */
+bool login_backdrop_load(struct login_backdrop *b, const char *path, int32_t width,
+                         int32_t height);
+/* Make the blurred one, if not made yet. False: no memory (the sign-in
+ * then draws the sharp one, darker). */
+bool login_backdrop_blur(struct login_backdrop *b);
+void login_backdrop_free(struct login_backdrop *b);
+/* The whole screen: the blurred backdrop, or the sharp one lightly shaded. */
+void login_draw_backdrop(struct gfx_surface *s, const struct login_backdrop *b, bool blurred);
 
-/* The login screen's own picture: Glass Waves with the Kovalen logo
- * moved up, above the card (tools/make_login_wallpaper.py). */
-#define LOGIN_WALLPAPER "/res/login.png"
+/* The desktop picture both screens show. */
 #define DEFAULT_WALLPAPER "/res/wallpaper.png"
+
+/* Both screens' time-out: this long without a key or a click, the sign-in
+ * goes back (the lock screen: to the curtain; the login screen: to its
+ * first stage), and what was typed is forgotten. */
+#define LOGIN_IDLE_MS 30000
+
+/* THE PALETTE (backdrop.c): the lock screen's colours on the picture, or
+ * kui's "High contrast black" (TK9) when the person turns high contrast on
+ * from the login screen's accessibility menu. */
+struct login_palette {
+    bool     high_contrast;
+    uint32_t window;                    /* the ground with no picture        */
+    uint32_t text, text_dim, alarm;
+    uint32_t accent, accent_hot, on_accent, off;    /* the arrow, the avatar */
+    uint32_t face, face_hot, edge, ring;            /* buttons, focus ring   */
+    uint32_t field, field_edge, avatar_edge;
+    uint32_t pill_hot;                  /* a corner item under the pointer   */
+    uint32_t flyout, flyout_edge, item_hot, item_hot_text;  /* the menus     */
+    uint32_t glyph_dim, track, track_fill, cross;
+};
+void login_palette_get(struct login_palette *p, bool high_contrast);
+
+/* THE FONTS at a text size (100, 125 or 150 per cent; anything else is
+ * 100), as kui scales its own; login_px scales a length with them. */
+struct login_fonts {
+    uint32_t percent;
+    const struct gfx_font *small, *body, *large, *huge, *bold;
+};
+uint32_t login_text_size(uint32_t percent);
+int32_t  login_px(uint32_t percent, int32_t px);
+void     login_fonts_get(struct login_fonts *f, uint32_t percent);
+
+/* THE BUTTON (backdrop.c): the login screen's Log in, Restart and Shut
+ * down - translucent white on the picture. `ring`: the focus ring. */
+#define LOGIN_BUTTON_W    112           /* at 100 %                          */
+#define LOGIN_BUTTON_H    34
+#define LOGIN_RING_GAP    3
+#define LOGIN_BUTTON_TEXT "Log in"
+void login_draw_button(struct gfx_surface *s, const struct login_palette *p,
+                       const struct gfx_font *font, struct gfx_rect r, const char *text, bool hot,
+                       bool ring);
+void login_draw_ring(struct gfx_surface *s, const struct login_palette *p, struct gfx_rect r);
+/* The whole screen's ground: the backdrop, or (high contrast) plain black. */
+void login_draw_ground(struct gfx_surface *s, const struct login_backdrop *b,
+                       const struct login_palette *p, bool blurred);
+
+/* THE FIRST STAGE (welcome.c; owner, 25 December 2026): the sharp picture,
+ * the Log in button centred low, and in the bottom-right corner a row of
+ * four items - keyboard layout, network, accessibility, power - each
+ * opening a small menu. Nothing else. All of it is drawn from this view
+ * of the screen's state, so the host tests draw what the screen draws. */
+enum login_item {
+    LOGIN_ITEM_LOG_IN, LOGIN_ITEM_KEYBOARD, LOGIN_ITEM_NETWORK, LOGIN_ITEM_ACCESS,
+    LOGIN_ITEM_POWER, LOGIN_ITEMS
+};
+enum login_menu {
+    LOGIN_MENU_NONE, LOGIN_MENU_KEYBOARD, LOGIN_MENU_NETWORK, LOGIN_MENU_ACCESS, LOGIN_MENU_POWER
+};
+/* The accessibility menu's rows, and the power menu's. */
+enum { LOGIN_ACCESS_HIGH_CONTRAST, LOGIN_ACCESS_TEXT_100, LOGIN_ACCESS_TEXT_125,
+       LOGIN_ACCESS_TEXT_150, LOGIN_ACCESS_ROWS };
+enum { LOGIN_POWER_RESTART, LOGIN_POWER_SHUT_DOWN, LOGIN_POWER_ROWS };
+/* What the network item shows (the panel's rule, netstatus.c). */
+enum login_net {
+    LOGIN_NET_NONE,                     /* no adapter Kovalen drives        */
+    LOGIN_NET_UNPLUGGED,                /* adapters, no cable               */
+    LOGIN_NET_LINK_UP,                  /* a cable, no address yet          */
+    LOGIN_NET_ONLINE,                   /* wired, with an address           */
+    LOGIN_NET_WIFI,                     /* Wi-Fi is the link shown          */
+};
+#define LOGIN_LAYOUT_MAX 16
+#define LOGIN_MESSAGE_MAX 96
+struct login_welcome {
+    int32_t  width, height;
+    uint32_t text_size;                 /* 100, 125, 150                     */
+    bool     high_contrast;
+    int      focus;                     /* enum login_item: has the keys     */
+    bool     ring;                      /* the focus ring shows (a key came) */
+    int      hover;                     /* enum login_item, or -1            */
+    char     layout[LOGIN_LAYOUT_MAX];  /* "us": the layout in use           */
+    struct {
+        enum login_net kind;
+        bool     wifi_connected, wifi_busy, wifi_failed;
+        uint32_t quality;               /* Wi-Fi: 0..100                     */
+        char     ssid[48];
+        char     wifi_message[80];      /* the kernel's words for its state */
+        uint32_t ipv4;                  /* 0: none                           */
+        uint32_t speed_mbps;
+    } net;
+    int      menu;                      /* enum login_menu                   */
+    int      menu_focus;                /* the row under the keys, -1: none  */
+    int      menu_hover;                /* the row under the pointer, -1     */
+    char     message[LOGIN_MESSAGE_MAX];    /* the open menu's last answer   */
+    bool     message_is_error;
+};
+struct gfx_rect login_welcome_button(int32_t width, int32_t height, uint32_t text_size);
+struct gfx_rect login_item_rect(const struct login_welcome *v, int item);
+int             login_item_at(const struct login_welcome *v, int32_t x, int32_t y);
+/* The item's name, as a screen reader or an agent reads it. */
+void            login_item_name(const struct login_welcome *v, int item, char *out, size_t size);
+/* The open menu: its rows (0 for the network's, which only says), where
+ * it and each row are, which row is at (x, y) (-1: none; -2: outside the
+ * menu), and a row's words and whether it is checked. */
+int             login_menu_rows(const struct login_welcome *v);
+struct gfx_rect login_menu_rect(const struct login_welcome *v);
+struct gfx_rect login_menu_row_rect(const struct login_welcome *v, int row);
+int             login_menu_row_at(const struct login_welcome *v, int32_t x, int32_t y);
+void            login_menu_row_text(const struct login_welcome *v, int row, char *out,
+                                    size_t size);
+bool            login_menu_row_checked(const struct login_welcome *v, int row);
+/* The network menu's lines, in words (also the network item's name). */
+void            login_network_words(const struct login_welcome *v, char *state, size_t state_size,
+                                    char *detail, size_t detail_size);
+void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
+                        const struct login_welcome *v);
+/* THE MEANING TREE: the first stage as kui's meaning text (kui/meaning.c's
+ * format, version 1): one line per element, the controls named, the one
+ * with the keys `state=focused`, a chosen row `state=checked`. Returns
+ * the length it needed (as snprintf). */
+size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t size);
+/* The fixed view the golden images are drawn from: `width` x `height`,
+ * text 100 %, layout "us", wired and online (10.0.2.15, 1000 Mb/s), Log
+ * in with the keys, no ring, nothing open. */
+void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t height);
+
+/* THE GOLDEN IMAGES (25 December 2026), checked by `login --selftest` in
+ * Kovalen and by tests/host/login_test.c on the host - the same pixels:
+ *   FIRST, FIRST_RING  the first stage (login_welcome_golden_view) at
+ *                      800 x 600 on the gradient (no picture), without
+ *                      and with the focus ring on Log in;
+ *   FIRST_HC           the same in high contrast;
+ *   BLUR               the host test's fixed 320 x 200 picture blurred
+ *                      (the lock screen's blur, as secure.c made it).
+ * A change to the look changes them: look at the new pictures (`make
+ * login-shots`), then write the numbers the tests print here. */
+#define LOGIN_GOLDEN_FIRST      0x71a4aad30ed757e7ull
+#define LOGIN_GOLDEN_FIRST_RING 0x12f21d435c02e1fbull
+#define LOGIN_GOLDEN_FIRST_HC   0x5bd6f18d5b350057ull
+#define LOGIN_GOLDEN_BLUR       0xfbe311347a80be12ull
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`
  * and ending at `bottom`; returns the top of the first line. */
@@ -41,8 +196,30 @@ bool    login_randomness_shown(const struct login_randomness *r);
 int32_t login_randomness_fill(uint32_t bits, uint32_t goal, int32_t width);
 /* The line and the bar, centred at `centre_x` from `y` down (nothing if
  * not shown); returns the y below them. */
+struct login_palette;
 int32_t login_draw_randomness(struct gfx_surface *s, int32_t centre_x, int32_t y, int32_t width,
-                              const struct gfx_font *font, const struct login_randomness *r);
+                              const struct gfx_font *font, const struct login_randomness *r,
+                              const struct login_palette *p);
+
+/* The login screen's two stages (main.c). */
+enum login_stage { LOGIN_STAGE_FIRST, LOGIN_STAGE_SIGN_IN };
+
+/* login --selftest drives the real screen (main.c) without a window:
+ * drawing into `s`, which must stay valid until login_screen_end. The
+ * events go through the same code a window's do; login_screen_idle is the
+ * time-out's check at uptime `now`; login_screen_typed counts the bytes
+ * held in every field (name, password, the new one twice). */
+struct input_event;
+void             login_screen_headless(struct gfx_surface *s);
+void             login_screen_key(const struct input_event *e);
+void             login_screen_pointer(const struct input_event *e);
+void             login_screen_idle(uint64_t now);
+enum login_stage login_screen_stage(void);
+/* The first stage as it is now (its menu, focus, text size, contrast). */
+const struct login_welcome *login_screen_view(void);
+size_t           login_screen_typed(void);
+uint64_t         login_screen_last_input(void);
+void             login_screen_end(void);
 
 /* login --selftest (selftest.c): exit 0, or the number of failed checks. */
 int login_selftest(void);

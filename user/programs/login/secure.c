@@ -27,8 +27,11 @@
  * kernel keeps the desktop covered and starts it again (three crashes in
  * a minute end the session instead).
  *
- * After SIGN_IN_IDLE_MS without a key, or Esc in an empty field, the
- * curtain comes down again and what was typed is forgotten. Wrong
+ * After LOGIN_IDLE_MS without a key or a click, or Esc in an empty field,
+ * the curtain comes down again and what was typed is forgotten. The
+ * curtain's sharp wallpaper and the sign-in's blurred one are made in
+ * backdrop.c, which the login screen shares (its first stage and its
+ * sign-in look exactly like the curtain's and the sign-in's backdrops). Wrong
  * passwords make the next try wait, as at the login screen (the kernel
  * says how long: LOGIN_WAIT).
  */
@@ -50,7 +53,6 @@
 #define MENU_W          260
 #define MENU_H          40
 #define MENU_GAP        10
-#define SIGN_IN_IDLE_MS 30000
 #define TICK_MS         1000
 #define SHAKE_FRAME_MS  40      /* the field's shake after a wrong password */
 
@@ -66,9 +68,7 @@ static const char *const item_names[ITEMS] = { "Lock", "Sign out", "Cancel" };
 
 static struct {
     struct wm_window  *window;
-    struct gfx_surface sharp;           /* the wallpaper, as it is          */
-    struct gfx_surface blurred;         /* the same, blurred and darkened   */
-    bool               have_sharp, have_blurred;
+    struct login_backdrop backdrop;     /* sharp and blurred (backdrop.c)   */
     const struct gfx_font *font, *font_hint, *font_large, *font_huge, *font_clock;
     enum stage         stage;
     int                selected;        /* MENU: the item under the keys    */
@@ -134,67 +134,13 @@ static void now(struct date_time *dt)
     time_from_unix(seconds, dt);
 }
 
-/* One pass of a box blur, radius r, along the rows or the columns. */
-static void box_pass(struct gfx_surface *s, int32_t r, bool rows)
-{
-    int32_t lines = rows ? s->height : s->width;
-    int32_t len = rows ? s->width : s->height;
-    int32_t step = rows ? 1 : s->stride;
-    static uint32_t line[512];
-    if (len > 512)
-        return;
-    for (int32_t l = 0; l < lines; l++) {
-        uint32_t *p = rows ? s->pixels + l * s->stride : s->pixels + l;
-        for (int32_t i = 0; i < len; i++)
-            line[i] = p[i * step];
-        uint32_t sum[3] = { 0, 0, 0 };
-        int32_t n = 2 * r + 1;
-        for (int32_t k = -r; k <= r; k++) {
-            uint32_t c = line[k < 0 ? 0 : k >= len ? len - 1 : k];
-            sum[0] += (c >> 16) & 0xFF; sum[1] += (c >> 8) & 0xFF; sum[2] += c & 0xFF;
-        }
-        for (int32_t i = 0; i < len; i++) {
-            p[i * step] = 0xFF000000u | (sum[0] / n) << 16 | (sum[1] / n) << 8 | sum[2] / n;
-            uint32_t out = line[i - r < 0 ? 0 : i - r];
-            uint32_t in = line[i + r + 1 >= len ? len - 1 : i + r + 1];
-            sum[0] += ((in >> 16) & 0xFF) - ((out >> 16) & 0xFF);
-            sum[1] += ((in >> 8) & 0xFF) - ((out >> 8) & 0xFF);
-            sum[2] += (in & 0xFF) - (out & 0xFF);
-        }
-    }
-}
-
-/* The two backgrounds. Without memory: a plain gradient is drawn. */
+/* The two backgrounds, blurred at once: the sign-in comes straight after
+ * Ctrl+Alt+Del. Without memory: a plain gradient is drawn. */
 static void make_backgrounds(void)
 {
     struct gfx_surface *s = surface();
-    if (sc.have_sharp)
-        gfx_surface_free(&sc.sharp);
-    if (sc.have_blurred)
-        gfx_surface_free(&sc.blurred);
-    sc.have_blurred = false;
-    sc.have_sharp = login_load_wallpaper(&sc.sharp, DEFAULT_WALLPAPER, s->width, s->height, 0);
-    if (!sc.have_sharp)
-        return;
-    int32_t tw = (s->width + 15) / 16, th = (s->height + 15) / 16;
-    struct gfx_surface tiny;
-    if (gfx_surface_alloc(&tiny, tw, th) < 0)
-        return;
-    if (gfx_surface_alloc(&sc.blurred, s->width, s->height) < 0) {
-        gfx_surface_free(&tiny);
-        return;
-    }
-    gfx_blit_scaled(&tiny, gfx_surface_rect(&tiny), &sc.sharp, gfx_surface_rect(&sc.sharp),
-                    GFX_SCALE_SMOOTH);
-    for (int i = 0; i < 3; i++) {
-        box_pass(&tiny, 2, true);
-        box_pass(&tiny, 2, false);
-    }
-    gfx_blit_scaled(&sc.blurred, gfx_surface_rect(&sc.blurred), &tiny, gfx_surface_rect(&tiny),
-                    GFX_SCALE_SMOOTH);
-    gfx_fill_rect(&sc.blurred, gfx_surface_rect(&sc.blurred), gfx_rgba(0, 0, 0, 0x70));
-    gfx_surface_free(&tiny);
-    sc.have_blurred = true;
+    if (login_backdrop_load(&sc.backdrop, DEFAULT_WALLPAPER, s->width, s->height))
+        login_backdrop_blur(&sc.backdrop);
 }
 
 /* ------------------------------------------------------------ layout -- */
@@ -235,15 +181,7 @@ static int item_at(int32_t x, int32_t y)
 
 static void draw_background(struct gfx_surface *s, bool blurred)
 {
-    if (blurred && sc.have_blurred) {
-        gfx_blit(s, 0, 0, &sc.blurred, gfx_surface_rect(&sc.blurred));
-    } else if (sc.have_sharp) {
-        gfx_blit(s, 0, 0, &sc.sharp, gfx_surface_rect(&sc.sharp));
-        gfx_fill_rect(s, gfx_surface_rect(s), gfx_rgba(0, 0, 0, blurred ? 0x90 : 0x18));
-    } else {
-        gfx_fill_gradient(s, gfx_surface_rect(s), gfx_rgb(0x1B, 0x5A, 0x9C),
-                          gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
-    }
+    login_draw_backdrop(s, &sc.backdrop, blurred);
 }
 
 static void draw_shadowed(struct gfx_surface *s, const struct gfx_font *f, struct gfx_rect r,
@@ -384,7 +322,7 @@ static void draw_sign_in(struct gfx_surface *s)
     struct login_randomness randomness;
     login_randomness_read(&randomness);
     login_draw_randomness(s, s->width / 2, f.y + f.h + 14 + sc.font_hint->line_height + 18,
-                          FIELD_W, sc.font, &randomness);
+                          FIELD_W, sc.font, &randomness, NULL);
     login_draw_version(s, s->width - 18, s->height - 14);
 }
 
@@ -633,7 +571,7 @@ static void tick(void)
         go_to(CURTAIN);
     }
     if (sc.stage == SIGN_IN && !sc.checking &&
-        uptime_ms() - sc.last_input >= SIGN_IN_IDLE_MS)
+        uptime_ms() - sc.last_input >= LOGIN_IDLE_MS)
         go_to(CURTAIN);
     draw();
 }

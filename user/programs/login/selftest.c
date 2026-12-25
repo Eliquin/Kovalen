@@ -14,6 +14,17 @@
  *     looked at, and the number below made again (the test prints it).
  *     The same picture with a ready generator must be the background
  *     alone: nothing drawn.
+ *   - THE TWO STAGES (owner, 25 December 2026), through the screen's own
+ *     key, pointer and time-out code (main.c, login_screen_headless): it
+ *     starts at the first stage; keys typed there - a password typed
+ *     blind - land in no field, and only show the focus ring; Enter,
+ *     Space, keypad Enter and a click on the button go to the sign-in,
+ *     a click beside it doesn't; Esc in an empty name field and the
+ *     time-out (LOGIN_IDLE_MS after the last key or click, not a moment
+ *     before) go back, with every field wiped. And the first stage's
+ *     golden images, with and without the focus ring, on the gradient
+ *     backdrop at 800 x 600: tests/host/login_test.c draws the same with
+ *     the same code on the host and checks the same numbers.
  *
  * The exit code is the number of failed checks.
  */
@@ -21,6 +32,7 @@
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "gfx/system.h"
+#include "keyboard_layouts.h"
 #include "login.h"
 
 /* The picture of the line at 96/256 bits, 640 x 80, on (0x12, 0x3C, 0x6E),
@@ -91,11 +103,11 @@ static void test_golden(void)
     gfx_clear(&s, gfx_rgb(0x12, 0x3C, 0x6E));
     uint64_t plain = hash_surface(&s);
     struct login_randomness ready = { .known = true, .ready = true, .bits = 300, .goal = 256 };
-    CHECK(login_draw_randomness(&s, 320, 20, 300, font, &ready) == 20);
+    CHECK(login_draw_randomness(&s, 320, 20, 300, font, &ready, NULL) == 20);
     CHECK(hash_surface(&s) == plain);           /* ready: nothing drawn */
 
     struct login_randomness r = { .known = true, .ready = false, .bits = 96, .goal = 256 };
-    int32_t below = login_draw_randomness(&s, 320, 20, 300, font, &r);
+    int32_t below = login_draw_randomness(&s, 320, 20, 300, font, &r, NULL);
     CHECK(below == 20 + font->line_height + 8 + 4);
     uint64_t h = hash_surface(&s);
     if (h != GOLDEN_RANDOMNESS)
@@ -106,11 +118,349 @@ static void test_golden(void)
     gfx_surface_free(&s);
 }
 
+/* ------------------------------------------------------ the two stages -- */
+
+static void press(uint16_t key, uint32_t codepoint)
+{
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = key;
+    e.codepoint = codepoint;
+    e.action = KEY_ACTION_PRESS;
+    login_screen_key(&e);
+    e.action = KEY_ACTION_RELEASE;
+    e.codepoint = 0;
+    login_screen_key(&e);
+}
+
+/* Lower-case letters, as typed. */
+static void type(const char *text)
+{
+    for (; *text != '\0'; text++)
+        press((uint16_t)(KEY_A + (*text - 'a')), (uint32_t)*text);
+}
+
+static void click(int32_t x, int32_t y)
+{
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_POINTER;
+    e.x = x;
+    e.y = y;
+    login_screen_pointer(&e);           /* moved there */
+    e.changed = e.buttons = BUTTON_LEFT;
+    login_screen_pointer(&e);           /* pressed */
+    e.buttons = 0;
+    login_screen_pointer(&e);           /* released */
+    e.changed = 0;
+    e.x = e.y = 0;                      /* away, so nothing stays hot */
+    login_screen_pointer(&e);
+}
+
+static void check_golden(const struct gfx_surface *s, uint64_t golden, const char *what)
+{
+    uint64_t h = hash_surface(s);
+    if (h != golden)
+        printf("login selftest: %s hashes to 0x%016llx (golden 0x%016llx)\n", what,
+               (unsigned long long)h, (unsigned long long)golden);
+    CHECK(h == golden);
+}
+
+static void tab(bool back)
+{
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = KEY_TAB;
+    e.modifiers = back ? MOD_LEFT_SHIFT : 0;
+    e.action = KEY_ACTION_PRESS;
+    login_screen_key(&e);
+    e.action = KEY_ACTION_RELEASE;
+    login_screen_key(&e);
+}
+
+/* The screen's meaning text holds `line` (a whole element's start). */
+static bool meaning_has(const char *text)
+{
+    static char tree[4096];
+    login_welcome_meaning(login_screen_view(), tree, sizeof tree);
+    bool found = strstr(tree, text) != NULL;
+    if (!found)
+        printf("login selftest: the meaning tree lacks [%s]:\n%s", text, tree);
+    return found;
+}
+
+/* THE FIRST STAGE'S GOLDEN IMAGES: welcome.c's drawing of fixed views
+ * (the screen draws its live view with the same function), on the
+ * gradient at 800 x 600 - the numbers tests/host/login_test.c checks. */
+static void test_first_golden(void)
+{
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    if (gfx_surface_alloc(&s, 800, 600) < 0 || !login_backdrop_set(&b, NULL, 800, 600)) {
+        CHECK(!"a picture in memory");
+        return;
+    }
+    struct login_welcome v;
+    login_welcome_golden_view(&v, 800, 600);
+    login_draw_welcome(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_FIRST, "the first stage");
+    v.ring = true;
+    login_draw_welcome(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_FIRST_RING, "the first stage with its focus ring");
+    v.ring = false;
+    v.high_contrast = true;
+    login_draw_welcome(&s, &b, &v);
+    check_golden(&s, LOGIN_GOLDEN_FIRST_HC, "the first stage in high contrast");
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
+/* The two stages, the corner row and its menus, through the screen's own
+ * key, pointer and time-out code. `root`: this test runs as root (the
+ * kernel test runs it both ways): the layout switch is then allowed and
+ * put back; as `nobody` - who the login screen really is - the kernel
+ * refuses it and the power actions, and the screen says so. */
+static void test_stages(bool root)
+{
+    struct gfx_surface s;
+    if (gfx_surface_alloc(&s, 800, 600) < 0) {
+        CHECK(!"a picture in memory");
+        return;
+    }
+    login_screen_headless(&s);
+    const struct login_welcome *v = login_screen_view();
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    CHECK(v->focus == LOGIN_ITEM_LOG_IN && v->menu == LOGIN_MENU_NONE && !v->ring);
+
+    /* Every control named in the meaning tree; Log in has the keys. */
+    CHECK(meaning_has("kui-meaning 1 elements=6 width=800 height=600"));
+    CHECK(meaning_has("  button name=\"Log in\" state=focused actions=press,focus"));
+    CHECK(meaning_has("  button name=\"Keyboard layout: "));
+    CHECK(meaning_has("  button name=\"Network: "));
+    CHECK(meaning_has("  button name=\"Accessibility\" actions=press,focus"));
+    CHECK(meaning_has("  button name=\"Power\" actions=press,focus"));
+
+    /* A password typed blind on the first stage: no field takes it; the
+     * first key shows the focus ring, nothing else changes. */
+    type("secret");
+    press(KEY_BACKSPACE, 0);
+    press(KEY_ESCAPE, 0);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    CHECK(login_screen_typed() == 0);
+    CHECK(v->ring && v->focus == LOGIN_ITEM_LOG_IN && v->menu == LOGIN_MENU_NONE);
+
+    /* Tab reaches every item in order, and comes round; Shift+Tab back. */
+    static const int order[] = { LOGIN_ITEM_KEYBOARD, LOGIN_ITEM_NETWORK, LOGIN_ITEM_ACCESS,
+                                 LOGIN_ITEM_POWER, LOGIN_ITEM_LOG_IN };
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+        tab(false);
+        CHECK(v->focus == order[i]);
+    }
+    tab(true);
+    CHECK(v->focus == LOGIN_ITEM_POWER);
+    CHECK(meaning_has("  button name=\"Power\" state=focused"));
+
+    /* Power's menu by the keys: Restart and Shut down, Esc closes it. */
+    press(KEY_ENTER, '\r');
+    CHECK(v->menu == LOGIN_MENU_POWER && v->menu_focus == LOGIN_POWER_RESTART);
+    CHECK(meaning_has("    command name=\"Restart\" state=focused actions=press,focus"));
+    CHECK(meaning_has("    command name=\"Shut down\" actions=press,focus"));
+    if (!root) {
+        /* As nobody, not the program at the screen: the gate refuses
+         * (initk's rule, or the kernel's without it), and the menu says
+         * so. As root this would switch the test machine off. */
+        press(KEY_ENTER, '\r');
+        CHECK(v->menu == LOGIN_MENU_POWER && v->message_is_error);
+        CHECK(strncmp(v->message, "Can't restart: ", 15) == 0);
+    }
+    press(KEY_ESCAPE, 0);
+    CHECK(v->menu == LOGIN_MENU_NONE && v->focus == LOGIN_ITEM_POWER);
+
+    /* Accessibility: high contrast and the text size take effect at once
+     * - the palette, the meaning tree, the button's size - and the menu
+     * stays open to see them. */
+    tab(true);
+    CHECK(v->focus == LOGIN_ITEM_ACCESS);
+    press(KEY_SPACE, ' ');
+    CHECK(v->menu == LOGIN_MENU_ACCESS && v->menu_focus == LOGIN_ACCESS_TEXT_100);
+    CHECK(meaning_has("    checkbox name=\"High contrast\" actions=press,focus"));
+    CHECK(meaning_has("    radio name=\"Text size 100%\" state=focused,checked"));
+    press(KEY_UP, 0);
+    press(KEY_ENTER, '\r');
+    CHECK(v->high_contrast && v->menu == LOGIN_MENU_ACCESS);
+    CHECK(meaning_has(" contrast=high\n"));
+    CHECK(meaning_has("    checkbox name=\"High contrast\" state=focused,checked"));
+    CHECK(s.pixels[(size_t)10 * (size_t)s.stride + 10] == 0xFF000000u);  /* black ground */
+    press(KEY_DOWN, 0);
+    press(KEY_DOWN, 0);
+    press(KEY_DOWN, 0);
+    press(KEY_SPACE, ' ');
+    CHECK(v->text_size == 150);
+    CHECK(login_item_rect(v, LOGIN_ITEM_LOG_IN).w == LOGIN_BUTTON_W * 3 / 2);
+    press(KEY_ESCAPE, 0);
+    CHECK(v->menu == LOGIN_MENU_NONE);
+
+    /* The network's menu only says (no rows); Enter closes it. */
+    tab(true);
+    CHECK(v->focus == LOGIN_ITEM_NETWORK);
+    press(KEY_ENTER, '\r');
+    CHECK(v->menu == LOGIN_MENU_NETWORK && login_menu_rows(v) == 0);
+    CHECK(meaning_has("  group name=\"Network\""));
+    press(KEY_ENTER, '\r');
+    CHECK(v->menu == LOGIN_MENU_NONE);
+
+    /* The keyboard's menu: every layout, the one in use checked. */
+    tab(true);
+    CHECK(v->focus == LOGIN_ITEM_KEYBOARD);
+    press(KEY_ENTER, '\r');
+    CHECK(v->menu == LOGIN_MENU_KEYBOARD && login_menu_rows(v) == KEYBOARD_LAYOUT_COUNT);
+    char before[LOGIN_LAYOUT_MAX];
+    strlcpy(before, v->layout, sizeof before);
+    CHECK(login_menu_row_checked(v, v->menu_focus));
+    CHECK(meaning_has("    radio name=\"US, English (United States)\""));
+    /* Another layout: root may switch it (then it is put back); nobody
+     * is refused by the kernel's rule, said in the menu, nothing changed. */
+    int other = (v->menu_focus + 1) % KEYBOARD_LAYOUT_COUNT;
+    press(KEY_DOWN, 0);
+    CHECK(v->menu_focus == other);
+    press(KEY_ENTER, '\r');
+    if (root) {
+        CHECK(v->menu == LOGIN_MENU_NONE);
+        CHECK(strcmp(v->layout, keyboard_layouts[other].name) == 0);
+        CHECK(input_set_layout(before) == 0);
+    } else {
+        CHECK(v->menu == LOGIN_MENU_KEYBOARD && v->message_is_error);
+        CHECK(strncmp(v->message, "Can't switch the layout: ", 25) == 0);
+        CHECK(strcmp(v->layout, before) == 0);
+        CHECK(meaning_has("    text name=\"Can't switch the layout: "));
+    }
+    press(KEY_ESCAPE, 0);
+    CHECK(v->menu == LOGIN_MENU_NONE);
+
+    /* Pointer: a click on an item opens its menu, again closes it; a
+     * click on the picture closes an open one. */
+    struct gfx_rect a = login_item_rect(v, LOGIN_ITEM_ACCESS);
+    click(a.x + a.w / 2, a.y + a.h / 2);
+    CHECK(v->menu == LOGIN_MENU_ACCESS && !v->ring);
+    click(a.x + a.w / 2, a.y + a.h / 2);
+    CHECK(v->menu == LOGIN_MENU_NONE);
+    click(a.x + a.w / 2, a.y + a.h / 2);
+    struct gfx_rect hc = login_menu_row_rect(v, LOGIN_ACCESS_HIGH_CONTRAST);
+    click(hc.x + hc.w / 2, hc.y + hc.h / 2);            /* high contrast off */
+    CHECK(!v->high_contrast && v->menu == LOGIN_MENU_ACCESS);
+    struct gfx_rect t100 = login_menu_row_rect(v, LOGIN_ACCESS_TEXT_100);
+    click(t100.x + t100.w / 2, t100.y + t100.h / 2);
+    CHECK(v->text_size == 100);
+    click(5, 5);
+    CHECK(v->menu == LOGIN_MENU_NONE && login_screen_stage() == LOGIN_STAGE_FIRST);
+
+    /* A clicked item keeps the keys (as a clicked kui button does): Tab
+     * from Accessibility goes to Power, then wraps to Log in. */
+    CHECK(v->focus == LOGIN_ITEM_ACCESS);
+    tab(false);
+    CHECK(v->focus == LOGIN_ITEM_POWER);
+    tab(false);
+    /* Enter on Log in: the sign-in, at an empty name; now keys go in. */
+    CHECK(v->focus == LOGIN_ITEM_LOG_IN);
+    press(KEY_ENTER, '\r');
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    CHECK(login_screen_typed() == 0);
+    type("ab");
+    CHECK(login_screen_typed() == 2);
+
+    /* Esc clears the name; Esc again, in the empty field: back, wiped,
+     * Log in with the keys again. */
+    press(KEY_ESCAPE, 0);
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    CHECK(login_screen_typed() == 0);
+    press(KEY_ESCAPE, 0);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    CHECK(v->focus == LOGIN_ITEM_LOG_IN && !v->ring);
+
+    /* From the password step, Esc goes back one step at a time. */
+    press(KEY_SPACE, ' ');
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    type("ab");
+    press(KEY_ENTER, '\r');            /* the password step */
+    type("pw");
+    CHECK(login_screen_typed() == 4);
+    press(KEY_ESCAPE, 0);               /* the password cleared */
+    CHECK(login_screen_typed() == 2);
+    press(KEY_ESCAPE, 0);               /* back to the name, still there */
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    press(KEY_ESCAPE, 0);               /* the name cleared */
+    press(KEY_ESCAPE, 0);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    CHECK(login_screen_typed() == 0);
+
+    /* Keypad Enter too; a release alone does nothing. */
+    struct input_event up;
+    memset(&up, 0, sizeof up);
+    up.type = INPUT_EVENT_KEY;
+    up.key = KEY_ENTER;
+    up.action = KEY_ACTION_RELEASE;
+    login_screen_key(&up);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    press(KEY_KP_ENTER, '\r');
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+
+    /* The time-out: not a moment early; then back, with the name wiped. */
+    type("abc");
+    uint64_t last = login_screen_last_input();
+    login_screen_idle(last + LOGIN_IDLE_MS - 1);
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    CHECK(login_screen_typed() == 3);
+    login_screen_idle(last + LOGIN_IDLE_MS);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    CHECK(login_screen_typed() == 0);
+    /* The first stage has no time-out of its own. */
+    login_screen_idle(last + 10 * LOGIN_IDLE_MS);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    /* In the sign-in a mouse movement alone counts as use (moving the
+     * mouse is what the randomness line asks for): the clock restarts. */
+    press(KEY_ENTER, '\r');
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    uint64_t before_move = login_screen_last_input();
+    struct input_event mv;
+    memset(&mv, 0, sizeof mv);
+    mv.type = INPUT_EVENT_POINTER;
+    mv.x = 5;
+    mv.y = 5;
+    login_screen_pointer(&mv);
+    uint64_t moved = login_screen_last_input();
+    CHECK(moved >= before_move);
+    login_screen_idle(moved + LOGIN_IDLE_MS - 1);
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    press(KEY_ESCAPE, 0);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+
+    /* A click beside the button: nothing; on it: the sign-in. */
+    struct gfx_rect b = login_item_rect(v, LOGIN_ITEM_LOG_IN);
+    click(b.x - 2, b.y + b.h / 2);
+    click(b.x + b.w / 2, b.y + b.h + 2);
+    CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    click(b.x + b.w / 2, b.y + b.h / 2);
+    CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+    CHECK(login_screen_typed() == 0);
+    type("z");
+    CHECK(login_screen_typed() == 1);
+
+    login_screen_end();
+    gfx_surface_free(&s);
+}
+
 int login_selftest(void)
 {
     test_rules();
     test_kernel();
     test_golden();
+    test_first_golden();
+    struct account_entry me;
+    memset(&me, 0, sizeof me);
+    CHECK(identity(&me) == 0);
+    test_stages(me.uid == 0);
     printf("login selftest: %d of %d checks passed\n", checks - failures, checks);
     return failures;
 }

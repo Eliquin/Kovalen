@@ -65,6 +65,7 @@
 #include "gfx/font.h"
 #include "gfx/damage.h"
 #include "gfx/system.h"
+#include "look/glyphs.h"       /* the panel's icons, shared with the login screen */
 #include "wm/protocol.h"
 #include "settings.h"
 #include "system_prefs.h"
