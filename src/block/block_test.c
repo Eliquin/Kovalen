@@ -594,6 +594,7 @@ static const struct block_ops *ram_ops;
 static struct block_ops flaky_ops;
 static bool flaky_fail;                 /* __atomic */
 static uint64_t flaky_attempts;         /* __atomic: write calls */
+static uint64_t flaky_multi;            /* __atomic: those of more than one block */
 static bool gate_closed;                /* __atomic: reads wait while set */
 static uint32_t gate_waiting;           /* __atomic: reads waiting */
 static uint64_t flaky_reads;            /* __atomic: read calls */
@@ -602,6 +603,8 @@ static int flaky_write(struct block_device *dev, uint64_t lba, size_t count,
                        const void *buffer)
 {
     __atomic_add_fetch(&flaky_attempts, 1, __ATOMIC_RELAXED);
+    if (count > 8)                      /* a cluster (write_cluster): blocks of 8 sectors */
+        __atomic_add_fetch(&flaky_multi, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&flaky_fail, __ATOMIC_ACQUIRE))
         return -EIO;
     return ram_ops->write(dev, lba, count, buffer);
@@ -781,6 +784,53 @@ KTEST(block_failed_writes_are_kept_until_retried_or_discarded)
     drop_flaky(dev);
 }
 
+/* The checks of the test below, with the cache at 16 blocks; a failed
+ * KCHECK returns from here and the test puts everything back. */
+static void eviction_body(struct ktest_context *ktest_ctx, struct block_device *dev,
+                          struct block_device *other, uint8_t *buffer, uint64_t live0)
+{
+    struct block_cache_stats st;
+    for (uint64_t b = 0; b < 8; b++) {
+        fill(buffer, 8, (uint8_t)b);
+        KCHECK_EQ(block_write(dev, b * 8, 8, buffer), 0);
+    }
+    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+    uint64_t attempts = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED);
+    uint64_t multi = __atomic_load_n(&flaky_multi, __ATOMIC_RELAXED);
+    /* Far more than the cache's 16 blocks of another disk: every one of
+     * the 8 failing blocks comes up as the victim. */
+    bool read_all = true;
+    for (uint64_t b = 0; b < 400; b++)
+        read_all = read_all && block_read(other, b * 8, 1, buffer) == 0;
+    KCHECK(read_all);
+    /* The flusher may be writing one of them back right now (its users
+     * keep it from being a victim meanwhile): it quarantines it too,
+     * within its three tries. */
+    for (int i = 0; i < 1000 && __atomic_load_n(&dev->failed_blocks, __ATOMIC_RELAXED) < 8; i++)
+        thread_sleep_ms(1);
+    KCHECK_EQ(dev->failed_blocks, 8);
+    /* Each block on its own at most MAX_WRITE_FAILURES (3) times. The
+     * flusher may first try a run of them as one cluster: a failed
+     * cluster counts for none of its blocks (they are then tried one at a
+     * time, which pins the error), and comes at most once before each of
+     * those single tries - bounded too, never a spin. */
+    uint64_t multi_now = __atomic_load_n(&flaky_multi, __ATOMIC_RELAXED) - multi;
+    uint64_t single = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED) - attempts - multi_now;
+    KCHECK(single <= 8 * 3);
+    KCHECK(multi_now <= 8 * 3);
+    /* Blocks were reused, not added: the cache stayed at its size (or
+     * at what it held before, if that was more). */
+    block_cache_stats(&st);
+    KCHECK(st.blocks - st.failed <= (live0 > 16 ? live0 : 16) + 8);
+    /* Still all there, still readable, never evicted. */
+    bool kept = true;
+    for (uint64_t b = 0; b < 8; b++) {
+        memset(buffer, 0, 8 * SECTOR_SIZE);
+        kept = kept && block_read(dev, b * 8, 8, buffer) == 0 && same_as(buffer, 8, (uint8_t)b);
+    }
+    KCHECK(kept);
+}
+
 /*
  * Making room never spins on a block that can't be written: a dirty victim
  * whose writes fail is tried MAX_WRITE_FAILURES times, then quarantined
@@ -805,43 +855,18 @@ KTEST(block_eviction_skips_failed_blocks_and_does_not_spin)
     block_cache_stats(&st);
     uint64_t live0 = st.blocks - st.failed;
     uint64_t old = block_cache_set_limit(16);           /* cap 32 */
-    for (uint64_t b = 0; b < 8; b++) {
-        fill(buffer, 8, (uint8_t)b);
-        KCHECK_EQ(block_write(dev, b * 8, 8, buffer), 0);
-    }
-    __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
-    uint64_t attempts = __atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED);
-    /* Far more than the cache's 16 blocks of another disk: every one of
-     * the 8 failing blocks comes up as the victim. */
-    bool read_all = true;
-    for (uint64_t b = 0; b < 400; b++)
-        read_all = read_all && block_read(other, b * 8, 1, buffer) == 0;
-    KCHECK(read_all);
-    /* The flusher may be writing one of them back right now (its users
-     * keep it from being a victim meanwhile): it quarantines it too,
-     * within its three tries. */
-    for (int i = 0; i < 1000 && __atomic_load_n(&dev->failed_blocks, __ATOMIC_RELAXED) < 8; i++)
-        thread_sleep_ms(1);
-    KCHECK_EQ(dev->failed_blocks, 8);
-    KCHECK(__atomic_load_n(&flaky_attempts, __ATOMIC_RELAXED) - attempts <= 8 * 3);
-    /* Blocks were reused, not added: the cache stayed at its size (or
-     * at what it held before, if that was more). */
-    block_cache_stats(&st);
-    KCHECK(st.blocks - st.failed <= (live0 > 16 ? live0 : 16) + 8);
-    /* Still all there, still readable, never evicted. */
-    bool kept = true;
-    for (uint64_t b = 0; b < 8; b++) {
-        memset(buffer, 0, 8 * SECTOR_SIZE);
-        kept = kept && block_read(dev, b * 8, 8, buffer) == 0 && same_as(buffer, 8, (uint8_t)b);
-    }
-    KCHECK(kept);
+    eviction_body(ktest_ctx, dev, other, buffer, live0);
+    /* Put back before anything else, whatever the body got to: a cache
+     * left at 16 blocks fails the block and crypt tests after this one. */
     block_cache_set_limit(old);
     __atomic_store_n(&flaky_fail, false, __ATOMIC_RELEASE);
-    KCHECK_EQ(block_retry_failed(dev), 0);
-    KCHECK(!dev->read_only);
+    int retried = block_retry_failed(dev);
+    bool writable = !dev->read_only;
     kfree(buffer);
     drop_flaky(dev);
     drop_disk(other);
+    KCHECK_EQ(retried, 0);
+    KCHECK(writable);
 }
 
 /* A disk that goes away with data it could not write: lost, said loudly,
