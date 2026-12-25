@@ -80,7 +80,7 @@ int clipboard_put_files(const char *const *paths, size_t count, bool cut, uint64
         if (n == 0 || paths[i][0] != '/' || n >= FILE_PATH_MAX || memchr(paths[i], '\n', n))
             return -EINVAL;
         total += n + 1;
-        if (total > CLIPBOARD_ITEM_MAX + 1)
+        if (total > CLIPBOARD_ITEM_LIMIT + 1)
             return -EFBIG;
     }
     char *list = malloc(total);

@@ -130,7 +130,10 @@ void snip_answer(struct snip *s, uint32_t result, const uint32_t *pixels, int32_
     s->saved_name[0] = '\0';
     int err = snip_copy(s);
     if (err == -EFBIG)
-        snip_notice(s, false, "Too big for the clipboard (it holds 4 MB): Save keeps it.");
+        snip_notice(s, false, "Too big for the clipboard (it holds %u MB): Save keeps it.",
+                    CLIPBOARD_ITEM_LIMIT >> 20);
+    else if (err == -ENOMEM)
+        snip_notice(s, true, "Not copied: not enough memory free now. Save keeps it.");
     else if (err < 0)
         snip_notice(s, true, "Not copied: %s. Save keeps it.", error_name(err));
     else
@@ -144,7 +147,7 @@ int snip_copy(struct snip *s)
     if (!s->have)
         return -ENOENT;
     size_t size = gfx_bmp_encoded_size(s->picture.width, s->picture.height, false);
-    if (size == 0 || size > CLIPBOARD_ITEM_MAX)
+    if (size == 0 || size > CLIPBOARD_ITEM_LIMIT)
         return -EFBIG;
     void *bmp = malloc(size);
     if (bmp == NULL)

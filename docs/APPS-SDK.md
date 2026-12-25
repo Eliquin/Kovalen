@@ -186,6 +186,14 @@ Additions keep version 1 (old apps never send or expect them):
   request from any program but `/bin/magnifier` it started, run by the
   person (wm/protocol.h "THE MAGNIFIER", docs/MAGNIFIER.md). An app has
   nothing to do for the lens: it magnifies the screen as it is.
+* **A bigger clipboard (December 2026)**: `CLIPBOARD_ITEM_LIMIT` (64 MB
+  per format) and `CLIPBOARD_TOTAL_LIMIT` (128 MB per clip) are the
+  kernel's limits now; v1's `CLIPBOARD_ITEM_MAX` / `_TOTAL_MAX` (4 / 8
+  MB) stay as they were frozen, so apps built before never store more
+  (they read any size). A big clip can also get -ENOMEM when RAM is
+  short (all clips together hold at most a quarter of it). Files of any
+  size go by their paths (`CLIPBOARD_FILES`). The bridge has
+  `KVW_CLIP_ITEM_LIMIT`; Rust's `clipboard::ITEM_MAX` is 64 MB.
 * **Snip (December 2026)**: `WM_SNIP` (37, `wm_snip()`) and the event
   `WM_EV_SNIP` (135, `WM_EVENT_SNIP`) are the system Snip's own: the
   desktop freezes the screen, the person chooses, and only the chosen

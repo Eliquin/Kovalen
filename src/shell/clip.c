@@ -68,7 +68,9 @@ static void put(const char *text, size_t length)
         kprintf("clip: that has NUL bytes - it isn't text\n");
     else if (r == -EFBIG)
         kprintf("clip: too big for the clipboard (at most %u MiB of text)\n",
-                CLIPBOARD_ITEM_MAX >> 20);
+                CLIPBOARD_ITEM_LIMIT >> 20);
+    else if (r == -ENOMEM)
+        kprintf("clip: not enough memory free for that on the clipboard now\n");
     else if (r < 0)
         kprintf("clip: %s\n", error_name((int)r));
     else
@@ -117,10 +119,10 @@ static void from_file(const char *typed)
         kprintf("clip: %s: %s\n", typed, error_name(err));
         return;
     }
-    err = vfs_read_whole(path, CLIPBOARD_ITEM_MAX, &data, &size);
+    err = vfs_read_whole(path, CLIPBOARD_ITEM_LIMIT, &data, &size);
     if (err == -EFBIG)
         kprintf("clip: %s is too big for the clipboard (at most %u MiB of text)\n", path,
-                CLIPBOARD_ITEM_MAX >> 20);
+                CLIPBOARD_ITEM_LIMIT >> 20);
     else if (err < 0)
         shell_fail("clip", "read", path, err);
     if (err < 0)

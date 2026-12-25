@@ -14,6 +14,17 @@
  * The lock only ever covers a few pointer moves: nothing slow, nothing
  * that can fault, nothing that allocates. A program pasting into a
  * buffer that page-faults delays nobody.
+ *
+ * THE MEMORY
+ * A clip may be 128 MB (CLIPBOARD_TOTAL_LIMIT), of kernel memory that
+ * can't be paged out. Every blob alive is counted in `held` - the clip,
+ * old blobs a reader still copies from, new ones a Copy is making - and
+ * all of them together may hold a quarter of RAM (held_cap): so programs
+ * copying at the same moment, or copying in a loop, can't take the
+ * kernel's memory, and on a small machine a big clip is refused with
+ * -ENOMEM before anything is allocated. Room is taken BEFORE kmalloc and
+ * given back when the blob is freed. (On the Legion's 16 GB the cap is
+ * 4 GB: never the limit. On a 256 MB test machine it is 64 MB.)
  */
 #include "proc/clipboard.h"
 #include "abi/file.h"
@@ -24,6 +35,8 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "proc/accounts.h"
+#include "mm/pmm.h"
+#include "mm/memory.h"
 
 struct blob {
     uint32_t references;            /* atomic */
@@ -38,10 +51,55 @@ static uint32_t     clip_flags;
 static int64_t      clip_pid;
 static uint32_t     clip_uid;
 
+static uint64_t held;               /* atomic: bytes of every live blob   */
+static uint64_t held_cap_test;      /* atomic: the cap for a test; 0: RAM */
+
+/* The most bytes all blobs together may hold: a quarter of RAM. */
+static uint64_t held_cap(void)
+{
+    uint64_t test = __atomic_load_n(&held_cap_test, __ATOMIC_RELAXED);
+    if (test != 0)
+        return test;
+    struct pmm_stats stats;
+    pmm_get_stats(&stats);
+    return stats.total_pages * PAGE_SIZE / 4;
+}
+
+/* Take room for `bytes` of a new blob; false: no room (-ENOMEM). */
+static bool held_take(uint64_t bytes)
+{
+    uint64_t cap = held_cap();
+    uint64_t now = __atomic_load_n(&held, __ATOMIC_RELAXED);
+    do {
+        if (bytes > cap || now > cap - bytes)
+            return false;
+    } while (!__atomic_compare_exchange_n(&held, &now, now + bytes, true,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return true;
+}
+
+static void held_give(uint64_t bytes)
+{
+    uint64_t before = __atomic_fetch_sub(&held, bytes, __ATOMIC_ACQ_REL);
+    KASSERT(before >= bytes);
+}
+
 static void blob_put(struct blob *b)
 {
-    if (b != NULL && __atomic_sub_fetch(&b->references, 1, __ATOMIC_ACQ_REL) == 0)
+    if (b != NULL && __atomic_sub_fetch(&b->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        held_give(b->size);
         kfree(b);
+    }
+}
+
+uint64_t clipboard_held(void)
+{
+    return __atomic_load_n(&held, __ATOMIC_ACQUIRE);
+}
+
+void clipboard_test_held_cap(uint64_t cap)
+{
+    __atomic_store_n(&held_cap_test, cap, __ATOMIC_RELEASE);
 }
 
 bool clipboard_may_use(uint32_t uid)
@@ -107,23 +165,36 @@ int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t
     if (count == 0 && flags != 0)
         return -EINVAL;                     /* flags of nothing */
 
-    /* Make the new blobs first, with no lock held. */
-    struct blob *fresh[CLIPBOARD_FORMATS + 1] = { NULL };
+    /* The formats and sizes first: a clip over the limits is refused
+     * before anything is allocated or read. */
+    bool seen[CLIPBOARD_FORMATS + 1] = { false };
     size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t f = parts[i].format;
+        size_t size = parts[i].size;
+        if (f == 0 || f > CLIPBOARD_FORMATS || seen[f])
+            return -EINVAL;
+        seen[f] = true;
+        if (size > 0 && parts[i].data == NULL)
+            return -EINVAL;
+        if (size > CLIPBOARD_ITEM_LIMIT || size > CLIPBOARD_TOTAL_LIMIT - total)
+            return -EFBIG;
+        total += size;
+    }
+
+    /* Make the new blobs, with no lock held. */
+    struct blob *fresh[CLIPBOARD_FORMATS + 1] = { NULL };
     int err = 0;
     for (size_t i = 0; i < count && err == 0; i++) {
         uint32_t f = parts[i].format;
         size_t size = parts[i].size;
-        if (f == 0 || f > CLIPBOARD_FORMATS || fresh[f] != NULL)
-            err = -EINVAL;
-        else if (size > CLIPBOARD_ITEM_MAX || size > CLIPBOARD_TOTAL_MAX - total)
-            err = -EFBIG;
-        else if (size > 0 && parts[i].data == NULL)
-            err = -EINVAL;
+        if (!held_take(size))
+            err = -ENOMEM;                  /* not with this much RAM (THE MEMORY) */
         if (err < 0)
             break;
         struct blob *b = kmalloc(sizeof *b + size + 1);
         if (b == NULL) {
+            held_give(size);
             err = -ENOMEM;
             break;
         }
@@ -140,7 +211,6 @@ int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t
         } else {
             memcpy(b->bytes, parts[i].data, size);
         }
-        total += size;
         if (!format_ok(f, b->bytes, size))
             err = -EINVAL;
     }

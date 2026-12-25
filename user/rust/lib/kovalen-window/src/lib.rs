@@ -1238,8 +1238,9 @@ pub mod clipboard {
         Image = 3,
     }
 
-    /// The most bytes of one format (CLIPBOARD_ITEM_MAX).
-    pub const ITEM_MAX: usize = 4 << 20;
+    /// The most bytes of one format (CLIPBOARD_ITEM_LIMIT, 64 MB; the
+    /// kernel may also refuse a big clip when RAM is short).
+    pub const ITEM_MAX: usize = 64 << 20;
 
     /// Files on the clipboard.
     #[derive(Clone, Debug, PartialEq, Eq)]

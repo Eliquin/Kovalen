@@ -276,7 +276,9 @@ int kvw_save_finish(uint32_t request, int commit);
  *
  * The puts replace the clipboard: 0, or -EINVAL (a NUL in the text, a
  * path that isn't absolute, bytes that aren't a BMP), -EFBIG (over
- * KVW_CLIP_ITEM_MAX), -ENOMEM. Copying files also stores them as text.
+ * KVW_CLIP_ITEM_LIMIT, 64 MB), -ENOMEM (also: the machine hasn't the
+ * memory for it now). KVW_CLIP_ITEM_MAX is version 1's 4 MB, kept for
+ * apps built against it (abi/clipboard.h). Copying files also stores them as text.
  *
  * The gets give memory from the library in *data (free it with kvw_free)
  * and its size: text with a '\0' after `*size` bytes; files as `*count`
@@ -288,6 +290,7 @@ int kvw_save_finish(uint32_t request, int commit);
 #define KVW_CLIP_FILES      2u
 #define KVW_CLIP_IMAGE      3u
 #define KVW_CLIP_ITEM_MAX   (4u << 20)
+#define KVW_CLIP_ITEM_LIMIT (64u << 20)
 
 int kvw_clipboard_put_text(const char *text, size_t size);
 int kvw_clipboard_get_text(char **data, size_t *size);

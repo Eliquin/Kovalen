@@ -1865,7 +1865,7 @@ pictures changed again (Snip in the menu; checked by eye). Then the
 desktop, keyboard, Settings, frames, wmtest, Snip and Magnifier tests
 56/56 and `make host-tests` passed. Not yet: the
 full `make test`, the Legion, a fresh agent's review (the owner asked
-for no other agents). Open: K795-K798.
+for no other agents). Open: K796-K798 (K795, the clipboard limit, fixed the same day: 64 MB per item).
 
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
@@ -4122,7 +4122,7 @@ confirming.
 | K792 | The zoom and the lens's size change only in the Magnifier's window: no keys that work anywhere (Super+Plus / Super+Minus) and no wheel with a modifier. The desktop has the keys; it would need the zoom steps and a way to tell the app what changed (WM_EV_MAGNIFIER does that already) | magnifier | open |
 | K793 | The lens follows only the pointer, not the keyboard focus or the text caret: the desktop doesn't know where a program's caret is. A program could say so (a caret rectangle in the meaning tree, or a small message), which a screen reader (TK9 part 2) needs as well | magnifier, TK9 | open |
 | K794 | No lens on the lock and login screens: they are separate programs on the kernel's secure screen, which the desktop can't draw over (as K781 for the on-screen keyboard). After an unlock the lens is back as it was | magnifier | open |
-| K795 | Snip can't copy a snip bigger than the clipboard holds: CLIPBOARD_ITEM_MAX is 4 MB (abi/clipboard.h, in the v1 interface lock), and a 24-bit BMP of a whole 1920 x 1080 screen is 6.2 MB. Snip says so and Save still keeps it as a PNG. Raising the limit (kernel memory a program may pin) or a compressed clipboard format is the owner's call | snip, clipboard | open (owner) |
+| K795 | ~~Snip can't copy a snip bigger than the clipboard holds (4 MB; a whole 1080p screen is 6.2 MB)~~ Fixed (owner, 25 December 2026: "the clipboard must handle big files also"; 64 MB per item chosen): CLIPBOARD_ITEM_LIMIT 64 MB per format and CLIPBOARD_TOTAL_LIMIT 128 MB per clip, added beside v1's frozen 4/8 MB (apps built before keep working); every blob alive counted, together at most a quarter of RAM, else -ENOMEM before allocating; sizes checked before anything is allocated. Files of any size already went by path. Tests: the kernel clipboard test (64 MB+1 and 128 MB+1 refused unallocated, 5 MB kept whole, the RAM cap refusing and giving room back), Snip's self-test (a whole 1080p screen copied, 192 MB refused) | snip, clipboard | fixed |
 | K796 | Snip needs the Legion: Super+Shift+S from any app, the three ways with the touchpad and a mouse, a delay with a menu open, the accent outline, Copy into Paint, Save as PNG, and how long a whole-screen PNG takes to write | snip | open (Legion) |
 | K797 | Snip's window way takes the window's rectangle from the frozen picture: whatever covered part of it is in the snip too (Windows does the same for a covered window), and a window that moved during the capture is cut where it was | snip | open |
 | K798 | Snip has no pen, highlighter, crop or free-form shape (the owner chose snip, copy and save only), no snip history and no capture of the lock or login screens (the secure screen, as K794) | snip | open |

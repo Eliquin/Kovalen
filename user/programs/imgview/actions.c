@@ -148,10 +148,10 @@ bool action_copy_image(const struct picture *p, struct turn t, char *message, si
     int l = 0;
     while (l + 1 < p->level_count &&
            gfx_bmp_encoded_size(p->level[l].width, p->level[l].height, alpha) >
-               CLIPBOARD_ITEM_MAX)
+               CLIPBOARD_ITEM_LIMIT)
         l++;
     size_t bytes = gfx_bmp_encoded_size(p->level[l].width, p->level[l].height, alpha);
-    if (bytes == 0 || bytes > CLIPBOARD_ITEM_MAX) {
+    if (bytes == 0 || bytes > CLIPBOARD_ITEM_LIMIT) {
         snprintf(message, size, "The picture is too big for the clipboard.");
         return false;
     }

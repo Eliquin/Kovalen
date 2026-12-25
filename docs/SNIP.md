@@ -49,10 +49,9 @@ screen. `user/programs/desktop/snip.c`:
    freed. The app checks the size against the mapping before reading
    (`wm.c`), copies the pixels and lets the mapping go.
 
-Copy puts a 24-bit BMP on the clipboard. The clipboard holds at most
-4 MB (`CLIPBOARD_ITEM_MAX`, part of the v1 interface lock), so a whole
-1080p screen (6.2 MB) can't be copied: Snip says so and Save still
-keeps it (K795). Save writes a PNG with miniz, already in the tree for
+Copy puts a 24-bit BMP on the clipboard, which holds up to 64 MB per
+item (`CLIPBOARD_ITEM_LIMIT`; a 4K screen is 25 MB). If the machine
+hasn't the memory free, Snip says so and Save still keeps it. Save writes a PNG with miniz, already in the tree for
 Kondensar (`png_write_xrgb`, user/lib/kondensar/kz_png.c), written in
 full and synced.
 
@@ -101,8 +100,8 @@ height, text; the picture's shared memory as the message's handle).
 
 - `snip --selftest` (KTEST `snip_passes_its_selftest`, 86 checks): the
   model (ways, delays, settings), the answers and their lines, Copy's
-  BMP decoded back to the same pixels, a 1920 x 1080 snip refused by
-  the clipboard limit, the PNG decoded back to the same pixels, agents
+  BMP decoded back to the same pixels, a whole 1920 x 1080 snip
+  copied, one over 64 MB refused, the PNG decoded back to the same pixels, agents
   refused New, a faked answer ignored, and five golden images (empty,
   a snip, light, high contrast, a refusal). `snip_refuses_unknown_arguments`.
 - KTEST `desktop_lets_the_person_snip_and_refuses_everyone_else`, on the
@@ -115,6 +114,6 @@ height, text; the picture's shared memory as the message's handle).
 
 ## Not done (PLAN.md)
 
-K795 (the clipboard's 4 MB against whole-screen snips), K796 (the
+K795 (fixed: the clipboard's limit raised to 64 MB), K796 (the
 Legion), K797 (a covered window is snipped as seen), K798 (no pen, crop,
 free-form or history; the owner's choice).

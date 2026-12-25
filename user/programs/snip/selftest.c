@@ -7,8 +7,8 @@
  *             once; cancelled (the last snip kept); refused (the reason
  *             in words); nonsense sizes refused; the status line;
  *   copy      a small snip lands on the clipboard as a BMP that decodes
- *             to the same pixels; a whole 1920 x 1080 screen is too big
- *             for it (-EFBIG), said honestly;
+ *             to the same pixels; a whole 1920 x 1080 screen too (6.2
+ *             MB); a picture over 64 MB is refused (-EFBIG) unallocated;
  *   png       the PNG Save writes decodes (gfx/png.c) to the same pixels;
  *             nonsense sizes give NULL;
  *   window    through kui: an agent can't press New (person only), the
@@ -24,6 +24,7 @@
 #include "clipboard.h"
 #include "golden.h"
 #include "png_write.h"
+#include "gfx/bmp.h"
 #include "gfx/image.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
@@ -188,13 +189,24 @@ static void test_copy(void)
         free(bmp);
     }
     snip_free(&s);
-    /* A whole screen: too big for the clipboard, said so; still kept. */
+    /* A whole full-HD screen (6.2 MB as a BMP, over version 1's 4 MB):
+     * copied whole since the limit is 64 MB. */
     static uint32_t screen[1920 * 1080];
     snip_answer(&s, WM_SNIP_OK, screen, 1920, 1080, "");
-    CHECK(s.have && !s.copied);
-    CHECK_HAS(s.notice, "Too big for the clipboard");
-    CHECK(snip_copy(&s) == -EFBIG);
+    CHECK(s.have && s.copied);
+    CHECK_HAS(s.notice, "Copied");
+    struct clipboard_info info;
+    CHECK(clipboard_info(&info) == 0);
+    CHECK(info.size[CLIPBOARD_IMAGE] == (uint64_t)gfx_bmp_encoded_size(1920, 1080, false));
     snip_free(&s);
+    /* Over the limit (8000 x 8000 is 192 MB as a BMP): refused before
+     * anything is allocated - the size is checked first, so a picture
+     * with only its size set is enough here. */
+    struct snip big = s;
+    big.have = true;
+    big.picture.width = 8000;
+    big.picture.height = 8000;
+    CHECK(snip_copy(&big) == -EFBIG);
 }
 
 /* ----------------------------------------------------------------- png -- */

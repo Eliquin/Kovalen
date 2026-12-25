@@ -34,7 +34,7 @@
 #include "kovalen.h"
 
 /* Replace the clipboard with this text (UTF-8, no NUL bytes; `length`
- * bytes). 0, or -EINVAL (a NUL byte), -EFBIG (over CLIPBOARD_ITEM_MAX),
+ * bytes). 0, or -EINVAL (a NUL byte), -EFBIG (over CLIPBOARD_ITEM_LIMIT, 64 MB),
  * -ENOMEM. */
 int   clipboard_put_text(const char *text, size_t length);
 
@@ -65,7 +65,7 @@ void  clipboard_files_free(struct clipboard_files *files);
 
 /* Replace the clipboard with a picture: the bytes of a BMP file (Paint
  * makes them with gfx_bmp_encode). 0, or -EINVAL (not a BMP), -EFBIG
- * (over CLIPBOARD_ITEM_MAX: copy a smaller part), -ENOMEM. */
+ * (over CLIPBOARD_ITEM_LIMIT, 64 MB: copy a smaller part), -ENOMEM. */
 int   clipboard_put_image(const void *bmp, size_t size);
 
 /* The clipboard's picture, as BMP file bytes in memory from malloc() -

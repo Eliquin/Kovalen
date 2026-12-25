@@ -38,7 +38,9 @@
  * it out WITHOUT holding the clipboard's lock, so a slow reader (or one
  * whose buffer faults) never holds up a Copy elsewhere.
  *
- * Limits: CLIPBOARD_ITEM_MAX per format, CLIPBOARD_TOTAL_MAX per clip.
+ * Limits: CLIPBOARD_ITEM_LIMIT (64 MB) per format, CLIPBOARD_TOTAL_LIMIT
+ * (128 MB) per clip, and all clips alive together a quarter of RAM
+ * (clipboard.c, THE MEMORY). Files of any size go by their paths.
  */
 #ifndef PROC_CLIPBOARD_H
 #define PROC_CLIPBOARD_H
@@ -69,7 +71,8 @@ bool clipboard_may_use(uint32_t uid);
  * new sequence number (> 0), or -EINVAL (unknown format or flag, a format
  * twice, text with a NUL byte, file lines that aren't absolute paths, an
  * image that isn't a BMP),
- * -EFBIG (too big), -ENOMEM; -EFAULT if `from_user` (the parts' data are
+ * -EFBIG (over the limits), -ENOMEM (no room: a quarter of RAM held by
+ * clips already, or kmalloc failed); -EFAULT if `from_user` (the parts' data are
  * a program's addresses) and one can't be read.
  */
 int64_t clipboard_set(const struct clipboard_part *parts, size_t count, uint32_t flags,
@@ -98,5 +101,13 @@ void clipboard_info(struct clipboard_info *out);
  * stays). Emptying counts as a change: the sequence grows.
  */
 int clipboard_clear(uint64_t expected);
+
+/* Bytes held by every blob alive now (the clip, old ones still being
+ * read, new ones being made). For tests and `clip`. */
+uint64_t clipboard_held(void);
+
+/* Tests only: cap what all blobs may hold at `cap` bytes (0: a quarter
+ * of RAM again). */
+void clipboard_test_held_cap(uint64_t cap);
 
 #endif
