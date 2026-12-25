@@ -20,7 +20,7 @@
  *     ended with '\0' there, or is refused where it is;
  *   - a request's fields are passed that a second, plainer reading of
  *     the rules (below) refuses, or the other way round - root work's
- *     (WM_CHOOSE_ROOT, TK5c) included.
+ *     (WM_CHOOSE_ROOT, TK5c; Run as root, K539) included.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -59,6 +59,9 @@ static bool plain_root(const struct wm_choose *m)
     if (m->types[0] != '\0' || m->option > 1)
         return false;
     if (m->action == WM_ROOT_INSTALL_APP)
+        return m->name[0] == '\0' && m->option == 0 && m->path_length != 0;
+    /* K539: Run new task as root - the command line is the start path. */
+    if (m->action == WM_ROOT_RUN_PROGRAM)
         return m->name[0] == '\0' && m->option == 0 && m->path_length != 0;
     if (m->path_length != 0)
         return false;
