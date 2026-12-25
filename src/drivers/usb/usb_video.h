@@ -95,6 +95,11 @@ struct usbv_stats {
                                            TRB), UINT32_MAX: not in the ring */
     uint32_t silent_halts;              /* found halted with no event      */
     uint32_t bad_state;                 /* the endpoint's state just then  */
+    uint32_t bad_event[2];              /* the error event's dwords 2 and 3
+                                           (code and length; slot, endpoint) */
+    uint32_t bad_ep_ctx[3];             /* the endpoint's output context,
+                                           dwords 0, 1 and 4 (no addresses) */
+    uint32_t variant;                   /* the Isoch TRB form in use (K715) */
     uint32_t stop_retries;              /* Stop said "context state" while it ran */
     uint32_t alt0_failures;             /* SET_INTERFACE 0 not done        */
     uint32_t alt0_code;                 /* ...its last code                */

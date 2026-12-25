@@ -1205,7 +1205,8 @@ struct wm_ev_drag_done {
  *      (its child: the Applications menu, Run, WM_KEYBOARD_START) - the
  *      way the desktop knows its portalk (portal.c). One started any
  *      other way (from a terminal, by another program) is refused;
- *   2. it runs as the person the desktop runs as (logged in), not as root,
+ *   2. it runs as the person the desktop runs as (logged in) - so never
+ *      root on another account's desktop (on root's own desktop the person is root; owner, 25 December 2026) -
  *      and it is not an agent (docs/AGENTS.md: an agent has no screen and
  *      no keyboard; PROCESS_DETAIL_AGENT says so);
  *   3. `header.window` is its own WM_FLAG_NO_FOCUS window, shown (not
@@ -1256,8 +1257,8 @@ struct wm_ev_drag_done {
  * child, which is what rule 1 needs - or, when it runs, to show it.
  * `how` WM_KEYBOARD_AS_SAVED, _DOCKED or _FLOATING. Needs no hello; not
  * answered. Taken only when the person asked, through that program:
- *   - the sender runs as the person the desktop runs as, not as root,
- *     not as an agent and not as a root task (PROCESS_DETAIL_ROOT_TASK);
+ *   - the sender runs as the person the desktop runs as (never root on
+ *     another account's desktop), not as an agent and not as a root task (PROCESS_DETAIL_ROOT_TASK);
  *   - it owns the window that has the keys, and the person pressed a key
  *     or a button in the last WM_KEYBOARD_ASK_MS (a background program,
  *     or an agent driving a program's controls, can't pop the keyboard
@@ -1306,7 +1307,7 @@ struct wm_keyboard_start {
 enum wm_keys_reason {
     WM_KEYS_ON = 0,                 /* they go to `title`                    */
     WM_KEYS_NOT_KEYBOARD,           /* rule 1: not the system's keyboard     */
-    WM_KEYS_NOT_PERSON,             /* rule 2: root, another account, an agent */
+    WM_KEYS_NOT_PERSON,             /* rule 2: another account, an agent     */
     WM_KEYS_NO_WINDOW,              /* rule 3: not its own shown no-focus window */
     WM_KEYS_NOT_PRESENT,            /* rule 4: the person's pointer isn't on it */
     WM_KEYS_NO_TARGET,              /* rule 5: no window has the keys        */
@@ -1316,8 +1317,8 @@ enum wm_keys_reason {
     WM_KEYS_TOO_FAST,               /* rule 6                                */
     WM_KEYS_BAD_KEY,                /* a key code or action it can't type    */
     WM_KEYS_LOCKED,                 /* the screen is locked                  */
-    WM_KEYS_OTHER_ACCOUNT,          /* rule 5: root's or another account's
-                                       window has them                      */
+    WM_KEYS_OTHER_ACCOUNT,          /* rule 5: another account's window has
+                                       them (root's, on a person's desktop) */
     WM_KEYS_JUST_SHOWN,             /* rule 4: just shown, raised or moved   */
     WM_KEYS_REASON_COUNT
 };
@@ -1345,7 +1346,7 @@ struct wm_ev_key_target {
  * `width` x `height` pixels at `zoom_pct` (100 = 1x .. 3200 = 32x). The
  * desktop takes it only from the system's Magnifier: /bin/magnifier from
  * the boot image, started by this desktop (its child), run as the person
- * the desktop runs as - not root, not an agent (an agent has no screen;
+ * the desktop runs as (root only on root's own desktop), not an agent (an agent has no screen;
  * docs/AGENTS.md) - the same rules 1 and 2 as the on-screen keyboard's.
  * Sizes and zoom out of range are refused, never adjusted silently.
  *
@@ -1377,7 +1378,7 @@ struct wm_magnify {
 enum wm_mag_reason {
     WM_MAG_OK = 0,                  /* as asked                              */
     WM_MAG_NOT_MAGNIFIER,           /* not the system's Magnifier            */
-    WM_MAG_NOT_PERSON,              /* root, another account, an agent       */
+    WM_MAG_NOT_PERSON,              /* another account, an agent             */
     WM_MAG_BAD_SIZE,                /* a size or zoom out of range           */
     WM_MAG_NO_MEMORY,               /* the desktop couldn't keep its copy    */
     WM_MAG_PERSON_OFF,              /* the person took it away (Super+Esc)   */
@@ -1415,7 +1416,8 @@ _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
  * The rules, checked at every request (pids are never reused):
  *   1. it comes from the system's /bin/snip (PROCESS_DETAIL_SYSTEM),
  *      started by this desktop (WM_SNIP_NOT_SNIP otherwise);
- *   2. run as the person - not root, another account or an agent
+ *   2. run as the person the desktop runs as - not another account
+ *      (root, on a person's desktop) or an agent
  *      (WM_SNIP_NOT_PERSON); the app also lets only the person press New;
  *   3. one capture at a time (WM_SNIP_BUSY), never while the screen is
  *      locked or the root dialog is up (WM_SNIP_LOCKED);

@@ -1169,6 +1169,76 @@ static bool stream_unconfigured(struct xhci *x, uint32_t ms)
 /* Per-interval errors lose their interval and go on; a TRB Error (the
  * endpoint in its Error state) is started again by the controller's
  * thread, three times in ten seconds; the fourth ends the stream. */
+/* K715 (the Legion, 25 December 2026): the controller refused the very
+ * first Isoch TRB of every stream. A stream whose FIRST transfer is
+ * refused is started again with the next form (VIDEO FORMS): no BEI,
+ * then no BEI and no ISP; the form that works is kept for the device,
+ * the next stream starts with it, and the report says which. */
+KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
+{
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.variant, 0u);
+    KCHECK(v.oldest_control & (1u << 9));           /* form 0: BEI on the first */
+    KCHECK(v.oldest_control & (1u << 2));           /* ...and ISP */
+
+    /* Refused at once: form 1, no BEI on any transfer. */
+    xhci_test_fake_set_endpoint(x, v.dci, 4);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.variant, 1u);
+    KCHECK(!(v.oldest_control & (1u << 9)) && (v.oldest_control & (1u << 2)));
+    KCHECK(report_has("Isoch TRB form 1 (no BEI)"));
+    KCHECK(report_has("the endpoint's context as the controller holds it"));
+
+    /* Refused again: form 2, no BEI and no ISP. */
+    xhci_test_fake_set_endpoint(x, v.dci, 4);
+    KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+    xhci_test_fake_turn(x);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.variant, 2u);
+    KCHECK(!(v.oldest_control & (1u << 9)) && !(v.oldest_control & (1u << 2)));
+    KCHECK_EQ((v.oldest_control >> 10) & 0x3F, 17u);   /* still an Isoch TRB */
+
+    /* It works now: pictures come, and the form stays. */
+    xhci_test_fake_set_endpoint(x, v.dci, 1);
+    KCHECK(feed_picture(x, 0, 21, UINT32_MAX));
+    KCHECK(feed_picture(x, 1, 22, UINT32_MAX));
+    struct camera_frame fr;
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 22));
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.variant, 2u);
+
+    /* The next stream starts with the form that worked. */
+    kobject_put(s);
+    s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.variant, 2u);
+    KCHECK(!(v.oldest_control & (1u << 9)) && !(v.oldest_control & (1u << 2)));
+    kobject_put(s);
+    fake_xhci_stop(&f, x);
+}
+
 KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
 {
     struct dma_stats before, during, after;
@@ -1217,6 +1287,7 @@ KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
     KCHECK(v.needs_restart && !v.active && v.configured);
     KCHECK_EQ(v.trb_errors, 1u);
     KCHECK_EQ((v.bad_trb_control >> 10) & 0x3F, 17u);   /* the Isoch TRB, kept */
+    KCHECK_EQ(v.variant, 0u);           /* after good transfers: no other form */
     KCHECK_EQ(xhci_test_fake_iso(x, 0, 1, NULL, 0), -ENOENT);
     xhci_test_fake_turn(x);                         /* the controller's thread */
     xhci_test_fake_video(x, &v);

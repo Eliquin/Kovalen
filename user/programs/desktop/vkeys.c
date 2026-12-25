@@ -9,7 +9,8 @@
  *     every rule of protocol.h holds: the sender is the system's own
  *     /bin/vkeyboard, started by this desktop (checked as portal.c checks
  *     its portalk: the boot image's program, our child), running as the
- *     person and not as root or an agent; the key comes through its own
+ *     desktop's own account (root only on root's desktop), not as an
+ *     agent; the key comes through its own
  *     shown no-focus window; the person's real pointer is on that window
  *     (a key exists because someone clicked or hovered there - no program
  *     or agent can move the hardware's pointer), and the keyboard has
@@ -130,7 +131,7 @@ static const char *const reason_words[WM_KEYS_REASON_COUNT] = {
     [WM_KEYS_ON]           = "",
     [WM_KEYS_NOT_KEYBOARD] = "only the system's Virtual Keyboard, started from the desktop, "
                              "may type",
-    [WM_KEYS_NOT_PERSON]   = "it must run as you - not as root, another account or an agent",
+    [WM_KEYS_NOT_PERSON]   = "it must run as you - not as another account (root, on yours) or an agent",
     [WM_KEYS_NO_WINDOW]    = "keys come only through its own window, shown",
     [WM_KEYS_NOT_PRESENT]  = "the pointer is not on the keyboard",
     [WM_KEYS_NO_TARGET]    = "no window has the keys",
@@ -140,7 +141,7 @@ static const char *const reason_words[WM_KEYS_REASON_COUNT] = {
     [WM_KEYS_TOO_FAST]     = "keys came faster than a person types",
     [WM_KEYS_BAD_KEY]      = "that key can't be typed",
     [WM_KEYS_LOCKED]       = "the screen is locked",
-    [WM_KEYS_OTHER_ACCOUNT] = "that window runs as root or another account",
+    [WM_KEYS_OTHER_ACCOUNT] = "that window runs as another account (root, on yours)",
     [WM_KEYS_JUST_SHOWN]   = "the keyboard just appeared or moved - a moment, then click again",
 };
 
@@ -159,8 +160,7 @@ static uint32_t sender_rule(const struct client *c)
     if (!(d.flags & PROCESS_DETAIL_SYSTEM) || d.parent_pid != desktop.pid ||
         strcmp(d.path, WM_KEYBOARD_PROGRAM) != 0)
         return WM_KEYS_NOT_KEYBOARD;
-    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid == 0 || desktop.uid == 0 ||
-        d.uid != desktop.uid)
+    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid != desktop.uid)
         return WM_KEYS_NOT_PERSON;
     return WM_KEYS_ON;
 }
@@ -202,12 +202,14 @@ static uint32_t target_now(struct window **target)
         return WM_KEYS_DESKTOP;
     if (w->system || portal_is_portal(w->client->pid))
         return WM_KEYS_SYSTEM;
-    /* A program of root's (`sudo files`, a root task) or of another
-     * account (`su`) never gets the person's on-screen keys: the person's
-     * keyboard program would type into a more privileged program. Its
-     * account is the kernel's answer when it connected (main.c), and a
-     * process's account never changes. */
-    if (desktop.uid == 0 || w->client->uid != desktop.uid)
+    /* A program of another account - root's on a person's desktop
+     * (`sudo files`, a root task), or anyone's through `su` - never gets
+     * the person's on-screen keys: the person's keyboard program would
+     * type into a more privileged program. On root's own desktop the
+     * person IS root, and root's programs are theirs (owner, 25 December
+     * 2026). Its account is the kernel's answer when it connected
+     * (main.c), and a process's account never changes. */
+    if (w->client->uid != desktop.uid)
         return WM_KEYS_OTHER_ACCOUNT;
     *target = w;
     return WM_KEYS_ON;
@@ -677,10 +679,9 @@ static const char *program_may_start(int64_t pid)
     struct process_details d;
     if (process_details(pid, &d) < 0)
         return "the program can't be looked up";
-    if (d.uid == 0 || desktop.uid == 0 || d.uid != desktop.uid ||
-        (d.flags & (PROCESS_DETAIL_AGENT | PROCESS_DETAIL_ROOT_TASK)))
-        return "only the person's own programs may ask - not root, a root task, another "
-               "account or an agent";
+    if (d.uid != desktop.uid || (d.flags & (PROCESS_DETAIL_AGENT | PROCESS_DETAIL_ROOT_TASK)))
+        return "only the person's own programs may ask - not root on another account's "
+               "desktop, a root task, another account or an agent";
     /* The person just used that program's window: it has the keys, and
      * a key or a button was pressed a moment ago. A program in the
      * background, or an agent working a program's controls, can't. */

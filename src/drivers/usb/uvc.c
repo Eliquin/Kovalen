@@ -640,6 +640,13 @@ static void put_stream_stats(struct text *t, struct uvc_camera *c)
             "%03x, %08x %08x, endpoint state %u\n", st.bad_slot,
             st.bad_slot == 255 ? " (the Link TRB)" : "", st.bad_trb[0], st.bad_trb[2],
             st.bad_trb[3], st.bad_state);
+    if (st.have_bad_trb)
+        put(t, "    its event %08x %08x; the endpoint's context as the controller holds it "
+            "%08x %08x %08x\n", st.bad_event[0], st.bad_event[1], st.bad_ep_ctx[0],
+            st.bad_ep_ctx[1], st.bad_ep_ctx[2]);
+    put(t, "    Isoch TRB form %u (%s)\n", st.variant,
+        st.variant == 0 ? "as Linux: BEI on 7 of 8" : st.variant == 1 ? "no BEI"
+                                                     : "no BEI, no ISP");
     if (st.stop_retries != 0 || st.alt0_failures != 0)
         put(t, "    turning off: Stop Endpoint said \"context state\" while running %u "
             "time%s; alternate setting 0 refused %u time%s (last code %u)\n",

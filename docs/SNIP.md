@@ -61,7 +61,8 @@ The desktop listens to `WM_SNIP` only from:
 
 1. the system's `/bin/snip` (a system program), started by this desktop
    (the Magnifier's and the on-screen keyboard's rule);
-2. run as the person, not root and not an agent (`PROCESS_DETAIL_AGENT`);
+2. run as the desktop's own account (root only on root's own desktop,
+   owner, 25 December 2026), not an agent (`PROCESS_DETAIL_AGENT`);
 3. one capture at a time, never while the screen is locked or locking,
    never while the root dialog is up (it would freeze a password field);
 4. a way and delay in range.

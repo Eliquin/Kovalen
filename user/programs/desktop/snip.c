@@ -59,7 +59,7 @@ static const char *const result_words[WM_SNIP_RESULT_COUNT] = {
     [WM_SNIP_OK]          = "",
     [WM_SNIP_CANCELLED]   = "you cancelled the snip",
     [WM_SNIP_NOT_SNIP]    = "only the system's Snip, started from the desktop, may take snips",
-    [WM_SNIP_NOT_PERSON]  = "it must run as you - not as root, another account or an agent",
+    [WM_SNIP_NOT_PERSON]  = "it must run as you - not as another account (root, on yours) or an agent",
     [WM_SNIP_BUSY]        = "a snip is being taken already",
     [WM_SNIP_LOCKED]      = "the screen was locked, or a system dialog was up",
     [WM_SNIP_BAD_REQUEST] = "that way or delay is out of range",
@@ -75,8 +75,7 @@ static uint32_t sender_rule(const struct client *c)
     if (!(d.flags & PROCESS_DETAIL_SYSTEM) || d.parent_pid != desktop.pid ||
         strcmp(d.path, WM_SNIP_PROGRAM) != 0)
         return WM_SNIP_NOT_SNIP;
-    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid == 0 || desktop.uid == 0 ||
-        d.uid != desktop.uid)
+    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid != desktop.uid)
         return WM_SNIP_NOT_PERSON;
     return WM_SNIP_OK;
 }

@@ -130,6 +130,8 @@ struct xhci_fake_video {
     uint64_t streams;
     uint32_t ep[5];                     /* its endpoint context, as configured */
     uint32_t trb_control;               /* the ring's first TRB               */
+    uint32_t variant;                   /* the Isoch TRB form (VIDEO FORMS)    */
+    uint32_t oldest_control;            /* the oldest queued transfer's TRB    */
     uint32_t ports_off;                 /* broken cameras' ports turned off    */
     uint32_t portsc;                    /* port 1's PORTSC as last written     */
 };

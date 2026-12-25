@@ -65,7 +65,9 @@ on the host with the sanitizers (`tests/host/lens_test.c`).
 The desktop takes `WM_MAGNIFY` only from the system's Magnifier:
 `/bin/magnifier` from the boot image, started by this desktop (its
 child: the Applications menu, Run), run as the person the desktop runs
-as - not root, not another account, not an agent. These are the same
+as - not another account (root, on a person's desktop), not an agent;
+on root's own desktop the person is root (owner, 25 December 2026).
+These are the same
 rules 1 and 2 as the Virtual Keyboard's (docs/VKEYBOARD.md), asked of
 the kernel at every request. Anyone else is answered with the rule, in
 words ("only the system's Magnifier, started from the desktop, may show

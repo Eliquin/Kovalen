@@ -21,7 +21,7 @@
  *
  * Who may turn it on: the same rules 1 and 2 as the on-screen keyboard's
  * (vkeys.c) - the system's /bin/magnifier, this desktop's child, run as
- * the person and not as root or an agent - asked of the kernel at every
+ * the desktop's own account and not as an agent - asked of the kernel at every
  * request (pids are never reused). The lens goes when that program ends,
  * and Super+Esc always takes it away at once (the person in control:
  * docs/AI.md 3.1).
@@ -49,7 +49,7 @@ static const char *const reason_words[WM_MAG_REASON_COUNT] = {
     [WM_MAG_OK]            = "",
     [WM_MAG_NOT_MAGNIFIER] = "only the system's Magnifier, started from the desktop, may show "
                              "the lens",
-    [WM_MAG_NOT_PERSON]    = "it must run as you - not as root, another account or an agent",
+    [WM_MAG_NOT_PERSON]    = "it must run as you - not as another account (root, on yours) or an agent",
     [WM_MAG_BAD_SIZE]      = "that size or zoom is out of range",
     [WM_MAG_NO_MEMORY]     = "the desktop has no memory for a lens that big",
     [WM_MAG_PERSON_OFF]    = "you turned it off with Super+Esc",
@@ -64,8 +64,7 @@ static uint32_t sender_rule(const struct client *c)
     if (!(d.flags & PROCESS_DETAIL_SYSTEM) || d.parent_pid != desktop.pid ||
         strcmp(d.path, WM_MAGNIFIER_PROGRAM) != 0)
         return WM_MAG_NOT_MAGNIFIER;
-    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid == 0 || desktop.uid == 0 ||
-        d.uid != desktop.uid)
+    if ((d.flags & PROCESS_DETAIL_AGENT) || d.uid != desktop.uid)
         return WM_MAG_NOT_PERSON;
     return WM_MAG_OK;
 }

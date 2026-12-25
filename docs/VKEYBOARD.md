@@ -70,7 +70,8 @@ the exact rules; `vkeys.c` implements them):
    Settings' button through `WM_KEYBOARD_START`). Started any other way -
    from a terminal, by another program - it can't even open its window
    (only the genuine keyboard may have a no-focus window, below);
-2. it runs as the logged-in person, not as root and not as an agent;
+2. it runs as the logged-in person's account (on root's own desktop
+   that is root; owner, 25 December 2026), not as an agent;
 3. the key comes through its own shown no-focus window;
 4. the person's real pointer is on that window, or left it less than
    750 ms ago: no program and no agent can move the hardware's pointer,
@@ -81,7 +82,8 @@ the exact rules; `vkeys.c` implements them):
    else;
 5. a window of a program of the person's own account has the keys:
    never a program run as root (`sudo files`) or as another account
-   (`su`), never the desktop's own windows, never a system window (the
+   (`su`) on a person's desktop (on root's own desktop, root's programs
+   are the person's), never the desktop's own windows, never a system window (the
    file chooser, an agent's question), never while the system's root
    dialog is open, never while the screen is locked;
 6. at most 32 keys at once, then 40 a second.

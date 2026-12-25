@@ -21,6 +21,8 @@
  *              taken: the screen comes back and Snip has put exactly
  *              that part (201 x 101 pixels) on the clipboard as a BMP;
  *   its end    a capture goes when the Snip that asked for it ends.
+ * And on root's own desktop, where the person is root (owner, 25
+ * December 2026), Snip takes snips as on any account.
  * The app's own rules (agents can't press New, Copy, the PNG, the
  * settings) are in `snip --selftest` (snip_test.c).
  *
@@ -148,12 +150,11 @@ static void kill_named(const char *name)
     (void)wait_running(name, false, 5000);
 }
 
-static struct process *start_desktop(void)
+static struct process *start_desktop_as(struct cred who)
 {
     static const char *const argv[] = { "desktop" };
     struct process *p = NULL;
     input_reset_state();
-    struct cred who = CRED_USER;
     if (process_spawn_as("desktop", argv, 1, NULL, "/", SPAWN_FOREGROUND, &who, &p) < 0)
         return NULL;
     for (int i = 0; i < 200; i++) {
@@ -241,7 +242,7 @@ KTEST(desktop_lets_the_person_snip_and_refuses_everyone_else)
     vfs_unlink(SNIP_CONF);              /* Snip's defaults: a rectangle, no delay */
     uint32_t agent = 0;
     KCHECK_EQ(agent_create("ktsnip", UID_USER, UID_ROOT, &agent), 0);
-    struct process *desktop = start_desktop();
+    struct process *desktop = start_desktop_as(CRED_USER);
     KCHECK(desktop != NULL);
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     pointer_at(900, 650);
@@ -320,4 +321,39 @@ KTEST(desktop_lets_the_person_snip_and_refuses_everyone_else)
     account_session_set(UID_ROOT);
     session_test_forget();
     homes_session_begin("root", UID_ROOT, home);
+}
+
+/* Root's own desktop: the person logged in is root, so root's Snip is
+ * theirs (the owner found it refused there on the Legion). */
+KTEST(desktop_lets_root_snip_on_roots_own_desktop)
+{
+    if (screen_width() < 1024 || screen_height() < 700) {
+        kprintf("    (skipped: the screen is %lux%lu)\n", (unsigned long)screen_width(),
+                (unsigned long)screen_height());
+        return;
+    }
+    char home[FILE_PATH_MAX];
+    KCHECK_EQ(homes_session_begin("root", UID_ROOT, home), 0);
+    session_test_login("root", CRED_ROOT);
+    account_session_set(UID_ROOT);
+    vfs_unlink(SNIP_CONF);
+    struct process *desktop = start_desktop_as(CRED_ROOT);
+    KCHECK(desktop != NULL);
+    session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
+    pointer_at(900, 650);
+    thread_sleep_ms(300);
+    uint32_t before = pixel_at(PROBE_X, PROBE_Y);
+
+    press_snip_keys();
+    KCHECK(wait_running("snip", true, 10000));
+    KCHECK(wait_bar(true, 5000));
+    KCHECK_EQ(pixel_at(PROBE_X, PROBE_Y), (before >> 1) & 0x7F7F7Fu);
+    tap(KEY_ESCAPE);
+    KCHECK(wait_bar(false, 3000));
+    kill_named("snip");
+
+    stop_desktop(desktop);
+    session_test_desktop_pid(0);
+    vfs_unlink(SNIP_CONF);
+    session_test_forget();
 }

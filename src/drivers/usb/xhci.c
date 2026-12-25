@@ -385,6 +385,8 @@ struct video_stream {
     uint32_t    head;                   /* the oldest in flight             */
     uint32_t    queued;                 /* transfers queued since start     */
     uint32_t    errors, good;           /* in the current second            */
+    bool        ever_good;              /* a transfer completed since start */
+    uint8_t     variant;                /* the Isoch TRB form (VIDEO FORMS) */
     uint64_t    last_event_ms;          /* its last event (or its start)    */
     uint64_t    error_window_ms;
     struct usbv_sink sink;
@@ -421,6 +423,8 @@ struct usb_device {
     struct msc_serial serial;           /* its USB serial number (none: 0) */
     /* A camera (CAMERAS): */
     struct usbv *video;                 /* uvc.c's handle (NULL: none)      */
+    uint8_t     video_variant;          /* the Isoch TRB form that this
+                                           camera's controller takes (K715) */
     struct uvc_camera *camera;
     struct video_stream stream;
     uint8_t     last_dci;               /* the highest context configured   */
@@ -739,6 +743,26 @@ static struct usbv_stats *video_stats(struct usb_device *d)
     return &d->video->stats;
 }
 
+/*
+ * VIDEO FORMS (K715). The Legion's controller refused the very first
+ * Isoch TRB of every stream with a TRB Error (code 5), and nothing in it
+ * breaks a rule we can find: the TRB and the endpoint context are what
+ * xHCI 4.11.2.3, 6.2.3 and 6.4.1.3 ask, and what Linux's xhci-ring.c
+ * sends a high-bandwidth high-speed camera (BEI on all but every 8th TD,
+ * as its AVOID_BEI for Intel hosts; ISP on IN). So the driver tries the
+ * forms that differ in what a host may be picky about, in this order,
+ * moving on only when a stream's FIRST transfer is refused (a refusal
+ * after good transfers is something else), and keeps the form that
+ * works for the device's life:
+ *   0  as Linux: ISP, IOC, BEI on all but every 8th;
+ *   1  no BEI: an interrupt for every transfer (Linux before 2022 on
+ *      Intel hosts: AVOID_BEI meant never);
+ *   2  no BEI and no ISP.
+ * Each move is logged with the evidence (the event, the endpoint's own
+ * context): the owner's photo then says which rule the controller has.
+ */
+#define VIDEO_FORMS 3
+
 /* Queue transfer `i` of a camera's stream (CAMERAS). */
 static void video_queue(struct video_stream *s, uint32_t i)
 {
@@ -751,9 +775,10 @@ static void video_queue(struct video_stream *s, uint32_t i)
         tlbpc = tdpc % per == 0 ? s->burst : tdpc % per - 1;
     }
     s->queued++;
-    uint32_t control = TRB_TYPE(TRB_ISOCH) | TRB_SIA | TRB_IOC | TRB_SHORT_OK |
+    uint32_t control = TRB_TYPE(TRB_ISOCH) | TRB_SIA | TRB_IOC |
+                       (s->variant < 2 ? TRB_SHORT_OK : 0) |
                        (tbc & 3) << 7 | (tlbpc & 15) << 16 |
-                       (s->queued % VIDEO_IRQ_EVERY != 0 ? TRB_BEI : 0);
+                       (s->variant == 0 && s->queued % VIDEO_IRQ_EVERY != 0 ? TRB_BEI : 0);
     s->at[i] = ring_push(&s->ring, s->buf_phys[i], s->td_bytes, control);
 }
 
@@ -814,14 +839,24 @@ static void video_needs_restart(struct xhci *x, struct usb_device *d, uint32_t c
  * or the Link TRB at its end. Its address is kept as its offset in the
  * page only (the low 12 bits): which page is ours to know, and a physical
  * address has no business in a log (review, 24 December 2026). */
-static void video_note_trb_error(struct xhci *x, struct usb_device *d, uint64_t param)
+static void video_note_trb_error(struct xhci *x, struct usb_device *d, const struct trb *ev)
 {
     struct video_stream *s = &d->stream;
     struct usbv_stats *st = video_stats(d);
     st->trb_errors++;
     if (st->have_bad_trb)
         return;
-    phys_addr_t at = (phys_addr_t)param;
+    phys_addr_t at = (phys_addr_t)ev->param;
+    /* The evidence (VIDEO FORMS): the event as the controller wrote it,
+     * and the endpoint context as the controller holds it - dwords 0, 1
+     * and 4 (2 and 3 are the ring's address). */
+    st->bad_event[0] = ev->status;
+    st->bad_event[1] = ev->control;
+    volatile const uint32_t *ep =
+        (volatile const uint32_t *)((const uint8_t *)d->out_ctx + s->dci * x->ctx_size);
+    st->bad_ep_ctx[0] = ep[0];
+    st->bad_ep_ctx[1] = ep[1];
+    st->bad_ep_ctx[2] = ep[4];
     if (at >= s->ring.phys && at < s->ring.phys + PAGE_SIZE && (at & 15) == 0) {
         volatile const struct trb *t = &s->ring.trbs[(at - s->ring.phys) / 16];
         uint64_t param_word = t->param;
@@ -884,7 +919,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
         if (code == CC_TRB_ERROR || state == EP_HALTED || state == EP_ERROR) {
             st->last_error_code = code;
             if (code == CC_TRB_ERROR)
-                video_note_trb_error(x, d, ev->param);
+                video_note_trb_error(x, d, ev);
             else
                 st->other_errors++;
             video_needs_restart(x, d, code);
@@ -912,6 +947,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
         uint32_t got = left <= s->td_bytes ? s->td_bytes - left : 0;
         st->completed++;
         s->good++;
+        s->ever_good = true;
         if (got > 0)
             power_activity_io(HWINFO_ACT_USB_TRANSFERS, HWINFO_ACT_USB_BYTES, got);
         s->sink.payload(s->sink.context, s->buf[i], got);
@@ -938,7 +974,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
     case CC_ISOCH_OVERRUN:     st->isoch_overrun++; break;
     case CC_BANDWIDTH_OVERRUN: st->bandwidth_overrun++; break;
     case CC_TRB_ERROR:
-        video_note_trb_error(x, d, ev->param);
+        video_note_trb_error(x, d, ev);
         break;
     default:                   st->other_errors++; break;
     }
@@ -1842,6 +1878,8 @@ static int video_start(struct xhci *x, struct usbv *v, const struct usbv_stream_
     s->burst = d->speed >= SPEED_SUPER ? p->ss_burst : 0;
     s->head = s->queued = 0;
     s->errors = s->good = 0;
+    s->ever_good = false;
+    s->variant = d->video_variant;
     s->error_window_ms = 0;
     memset(&s->sink, 0, sizeof s->sink);
     if (!stream_pages(x, s))
@@ -1890,6 +1928,7 @@ static int video_start(struct xhci *x, struct usbv *v, const struct usbv_stream_
     uint64_t streams = v->stats.streams;
     memset(&v->stats, 0, sizeof v->stats);
     v->stats.streams = streams + 1;
+    v->stats.variant = s->variant;
     s->configured = true;
     s->sink = *sink;
     video_queue_all(x, d);
@@ -1976,10 +2015,26 @@ static void recover_video(struct xhci *x)
                   s->restart_code == 0 ? "found halted with no event" : cc_words(s->restart_code),
                   state, s->restarts, VIDEO_RESTARTS_MAX,
                   VIDEO_RESTART_WINDOW_MS / 1000);
-        if (s->restart_code == CC_TRB_ERROR && st->have_bad_trb && st->trb_errors == 1)
+        if (s->restart_code == CC_TRB_ERROR && st->have_bad_trb && st->trb_errors == 1) {
             klog_warn("USB camera %04x:%04x: the TRB it refused (ring slot %u; address as "
                       "its page offset): %03x %08x %08x", d->vendor, d->product, st->bad_slot,
                       st->bad_trb[0], st->bad_trb[2], st->bad_trb[3]);
+            klog_warn("USB camera %04x:%04x: the error event %08x %08x; the endpoint's "
+                      "context as the controller holds it %08x %08x %08x", d->vendor,
+                      d->product, st->bad_event[0], st->bad_event[1], st->bad_ep_ctx[0],
+                      st->bad_ep_ctx[1], st->bad_ep_ctx[2]);
+        }
+        /* VIDEO FORMS: refused before any transfer came back - the next
+         * form, kept for the device if it works. */
+        if (s->restart_code == CC_TRB_ERROR && !s->ever_good &&
+            d->video_variant + 1u < VIDEO_FORMS) {
+            d->video_variant++;
+            s->variant = d->video_variant;
+            st->variant = s->variant;
+            klog_warn("USB camera %04x:%04x: its first transfer was refused: trying the "
+                      "Isoch TRB form %u (%s)", d->vendor, d->product, s->variant,
+                      s->variant == 1 ? "no BEI" : "no BEI, no ISP");
+        }
         video_queue_all(x, d);
     }
 }
@@ -3636,8 +3691,13 @@ void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out)
             for (int i = 0; i < 5; i++)
                 out->ep[i] = ep[i];
             /* The first queued transfer's TRB, as the controller reads it. */
-            if (s->configured)
+            if (s->configured) {
                 out->trb_control = s->ring.trbs[0].control;
+                phys_addr_t at = s->at[s->head];
+                if (at >= s->ring.phys && at < s->ring.phys + PAGE_SIZE)
+                    out->oldest_control = s->ring.trbs[(at - s->ring.phys) / 16].control;
+            }
+            out->variant = s->variant;
         }
     }
     mutex_unlock(&x->lock);
