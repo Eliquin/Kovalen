@@ -1802,6 +1802,20 @@ static void test_window_scene(void)
         step(a);
         CHECK(!dialog_open(), "the drop's box closes");
     }
+    /* ...and pastes only root's own clip: never another account's list,
+     * a clip it may not read, or one that changed while it was read. */
+    {
+        struct clipboard_info mine = { .sequence = 9, .owner_uid = 0 };
+        struct clipboard_info person = { .sequence = 9, .owner_uid = 1000 };
+        CHECK(!paste_refused_as_root(0, &mine, 9) && !paste_refused_as_root(0, &mine, 0),
+              "root's own clip pastes");
+        CHECK(paste_refused_as_root(0, &person, 9) && paste_refused_as_root(0, &person, 0),
+              "another account's clip is refused");
+        CHECK(paste_refused_as_root(-EPERM, &mine, 0), "a clip it may not read is refused");
+        CHECK(paste_refused_as_root(0, &mine, 8), "a clip that changed meanwhile is refused");
+        app.as_root = false;
+        CHECK(!paste_refused_as_root(0, &person, 9), "not as root: the kernel's rule alone");
+    }
     app.as_root = false;
     app.status[0] = '\0';
 

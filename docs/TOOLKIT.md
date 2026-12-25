@@ -1520,7 +1520,10 @@ carries this into apps:
   the desktop delivers a drag only to windows of the source's account
   (`wm_drag_may_see`), so a person's program can't hand paths to a
   window run as root, and Files run as root refuses any drop but its
-  own drags.
+  own drags. The clipboard is the person's alone already (the kernel's
+  `clipboard_may_use`); Files run as root also pastes only a clip root
+  itself set (`paste_refused_as_root`). What these root tools may
+  change, rather than start, is a known property (PLAN.md K751).
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

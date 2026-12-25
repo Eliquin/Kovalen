@@ -800,6 +800,10 @@ uint64_t files_last_load(void);
 /* K539: may a root task (app.root_task) start `program` with `argv`? The
  * root dialog's allow-list and argument rules, as the kernel applies them. */
 bool root_task_may_start(const char *program, const char *const *argv, size_t argc);
+/* K539: does Files run as root (app.as_root) refuse to paste this clip?
+ * `err` and `info` are clipboard_info's; `sequence` the clip read (0 if
+ * not read yet). Only root's own clip passes. */
+bool paste_refused_as_root(int err, const struct clipboard_info *info, uint64_t sequence);
 bool launch_with(const char *program, const char *option, const char *argument,
                  const char *target);
 void launch(const char *program, const char *argument, const char *target);

@@ -1343,6 +1343,27 @@ static void copy_path(void)
     free(paths);
 }
 
+/* K539 final review: Files run as root pastes only files root itself put
+ * on the clipboard - never a list another account's program placed there
+ * (a confused deputy, as with a drag: root copying or moving what that
+ * program named). The kernel already keeps the clipboard to the person
+ * logged in (clipboard_may_use: root in a person's session gets -EPERM);
+ * this is the second wall, and says why. `err` is clipboard_info's
+ * answer; `sequence` the clip read (0: not read yet). */
+bool paste_refused_as_root(int err, const struct clipboard_info *info, uint64_t sequence)
+{
+    if (!app.as_root)
+        return false;
+    if (err < 0)
+        return true;                    /* not ours to read at all */
+    if (sequence != 0 && info->sequence != sequence)
+        return true;                    /* changed under us: can't tell whose */
+    return info->owner_uid != 0;
+}
+
+#define PASTE_AS_ROOT_REFUSED "Files run as root pastes only files copied as root, not " \
+                              "files another account put on the clipboard"
+
 /* Read the clipboard's files into `transfer`. false (with a message) if
  * there are none or they can't be read. */
 static bool clipboard_load(void)
@@ -1350,6 +1371,17 @@ static bool clipboard_load(void)
     transfer_forget();
     struct clipboard_files f;
     int err = clipboard_get_files(&f);
+    if (app.as_root && err == 0) {
+        /* Whose clip it is, asked after reading: the same sequence, or
+         * it is refused (it changed in between). */
+        struct clipboard_info info;
+        int ierr = clipboard_info(&info);
+        if (paste_refused_as_root(ierr, &info, f.sequence)) {
+            clipboard_files_free(&f);
+            set_status(PASTE_AS_ROOT_REFUSED ".", true);
+            return false;
+        }
+    }
     if (err == -ENOENT) {
         set_status("The clipboard holds no files: select some and press Ctrl+C first.",
                    false);
@@ -2654,6 +2686,14 @@ bool command_run(enum command c)
     case CMD_PASTE:
         if (foreign_refused())
             break;
+        if (app.as_root && !app.scene) {
+            struct clipboard_info info;
+            int ierr = clipboard_info(&info);
+            if (paste_refused_as_root(ierr, &info, 0)) {
+                dialog_message("Can't paste", PASTE_AS_ROOT_REFUSED ".");
+                break;
+            }
+        }
         if (!clipboard_has(CLIPBOARD_FILES))
             set_status("The clipboard holds no files: select some and press Ctrl+C first.",
                        false);
