@@ -1275,8 +1275,8 @@ static void wl_menu(int i, int32_t x, int32_t y)
     if (w == NULL) {
         /* A pinned app that isn't running: open it, or unpin it. */
         const struct menu_item items[PM_COUNT] = {
-            [PM_OPEN]  = { "Open", false, true },
-            [PM_UNPIN] = { "Unpin from the panel", false, false },
+            [PM_OPEN]  = { .label = "Open", .disabled = false, .bold = true },
+            [PM_UNPIN] = { .label = "Unpin from the panel", .disabled = false, .bold = false },
         };
         menu_open(x, y, false, items, PM_COUNT, pinned_menu_chosen,
                   (void *)(uintptr_t)wl.entries[i].app);
@@ -1284,13 +1284,12 @@ static void wl_menu(int i, int32_t x, int32_t y)
     }
     bool can_new = w->app >= 0 && apps[w->app].internal == NULL;
     const struct menu_item items[WLM_COUNT] = {
-        [WLM_SWITCH]    = { "Switch to", false, true },
-        [WLM_MINIMIZE]  = { "Minimize", w->minimized, false },
-        [WLM_NEW]       = { "New window", !can_new, false },
-        [WLM_PIN]       = { app_pinned(w->app) ? "Unpin from the panel" : "Pin to the panel",
-                            !app_pinnable(w->app), false },
-        [WLM_SEPARATOR] = { NULL, false, false },
-        [WLM_CLOSE]     = { "Close", false, false },
+        [WLM_SWITCH]    = { .label = "Switch to", .disabled = false, .bold = true },
+        [WLM_MINIMIZE]  = { .label = "Minimize", .disabled = w->minimized, .bold = false },
+        [WLM_NEW]       = { .label = "New window", .disabled = !can_new, .bold = false },
+        [WLM_PIN]       = { .label = app_pinned(w->app) ? "Unpin from the panel" : "Pin to the panel", .disabled = !app_pinnable(w->app), .bold = false },
+        [WLM_SEPARATOR] = { .label = NULL, .disabled = false, .bold = false },
+        [WLM_CLOSE]     = { .label = "Close", .disabled = false, .bold = false },
     };
     menu_open(x, y, false, items, WLM_COUNT, window_menu_chosen, (void *)(uintptr_t)w->id);
 }

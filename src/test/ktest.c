@@ -172,7 +172,15 @@ static void check_tmp_left_clean(struct ktest_context *ctx, uint64_t before,
  */
 bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t size)
 {
+    return ktest_option(cmdline, key, out, size) == KTEST_OPTION_FOUND;
+}
+
+enum ktest_option_result ktest_option(const char *cmdline, const char *key, char *out,
+                                      size_t size)
+{
     size_t key_len = strlen(key);
+    if (size > 0)
+        out[0] = '\0';
     for (const char *p = cmdline; *p != '\0';) {
         while (*p == ' ')
             p++;
@@ -182,14 +190,16 @@ bool ktest_option_value(const char *cmdline, const char *key, char *out, size_t 
         size_t len = (size_t)(p - word);
         if (len > key_len && strncmp(word, key, key_len) == 0 && word[key_len] == '=') {
             size_t n = len - key_len - 1;
-            if (n == 0 || n >= size)
-                return false;
+            if (n == 0)
+                return KTEST_OPTION_EMPTY;
+            if (n >= size)
+                return KTEST_OPTION_TOO_LONG;
             memcpy(out, word + key_len + 1, n);
             out[n] = '\0';
-            return true;
+            return KTEST_OPTION_FOUND;
         }
     }
-    return false;
+    return KTEST_OPTION_ABSENT;
 }
 
 /*
@@ -293,6 +303,28 @@ bool ktest_run_all(void)
     char only[160] = "", dirs[160] = "", left_out[64] = "", repeat_text[8];
     char until[64] = "", mem_text[4] = "";
     unsigned repeat = 1;
+    /* K400/K740: a choice of tests that doesn't fit its buffer (or is
+     * empty) must stop the run - never quietly become the full run. */
+    static const struct { const char *key; size_t size; } picks[] = {
+        { "ktest", sizeof only }, { "ktest.dirs", sizeof dirs },
+        { "ktest.not", sizeof left_out }, { "ktest.until", sizeof until },
+    };
+    for (size_t k = 0; k < sizeof picks / sizeof picks[0]; k++) {
+        char scratch[160];
+        enum ktest_option_result r = ktest_option(cmdline, picks[k].key, scratch,
+                                                  picks[k].size);
+        if (r == KTEST_OPTION_TOO_LONG || r == KTEST_OPTION_EMPTY) {
+            screen_set_color(COLOR_RED);
+            kprintf("\nktest: the boot option %s= is %s (at most %zu characters): no tests "
+                    "run, rather than a different set than asked. Split the list.\n",
+                    picks[k].key, r == KTEST_OPTION_EMPTY ? "empty" : "too long",
+                    picks[k].size - 1);
+            kprintf("\n0 of 1 tests passed. SOME TESTS FAILED\n");
+            screen_set_color(COLOR_GRAY);
+            ktest_exit_qemu(false);
+            return false;
+        }
+    }
     ktest_option_value(cmdline, "ktest.until", until, sizeof until);
     bool show_memory = ktest_option_value(cmdline, "ktest.mem", mem_text, sizeof mem_text) &&
                        strcmp(mem_text, "1") == 0;

@@ -428,73 +428,283 @@ static void blit_rounded(struct gfx_surface *s, struct gfx_rect to, const struct
     }
 }
 
-static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
-                 const struct kui_visual *v)
+/* 1.11's line icons, on a 16-point grid centred on (cx, cy): `k` pixels
+ * per point. Drawn with smooth lines only, so they follow any colour
+ * (high contrast too) and any scale. */
+struct pen { struct gfx_surface *s; float cx, cy, k, w; uint32_t c; };
+static void pl(const struct pen *p, float x0, float y0, float x1, float y1)
 {
-    if (v->color == 0 || gfx_rect_empty(n->r))
+    gfx_draw_line_smooth(p->s, p->cx + x0 * p->k, p->cy + y0 * p->k, p->cx + x1 * p->k,
+                         p->cy + y1 * p->k, p->w, p->c);
+}
+static void pbox(const struct pen *p, float x0, float y0, float x1, float y1)
+{
+    pl(p, x0, y0, x1, y0);
+    pl(p, x1, y0, x1, y1);
+    pl(p, x1, y1, x0, y1);
+    pl(p, x0, y1, x0, y0);
+}
+/* An arc of radius r about (x, y), from angle a0 to a1 (radians, 0 to the
+ * right, clockwise on screen), in short straight pieces. */
+static void parc(const struct pen *p, float x, float y, float r, float a0, float a1)
+{
+    enum { PIECES = 16 };
+    float px = x + r * gfx_cos(a0), py = y + r * gfx_sin(a0);
+    for (int i = 1; i <= PIECES; i++) {
+        float a = a0 + (a1 - a0) * (float)i / PIECES;
+        float nx = x + r * gfx_cos(a), ny = y + r * gfx_sin(a);
+        pl(p, px, py, nx, ny);
+        px = nx;
+        py = ny;
+    }
+}
+static void pring(const struct pen *p, float x, float y, float r)
+{
+    gfx_draw_circle(p->s, p->cx + x * p->k, p->cy + y * p->k, r * p->k, p->w, p->c);
+}
+
+static bool line_icon(struct gfx_surface *s, float cx, float cy, uint32_t which, uint32_t scale,
+                      uint32_t color)
+{
+    const float pi = 3.14159265f;
+    float k = (float)scale / 100.0f;
+    struct pen p = { s, cx, cy, k, 1.4f * k, color };
+    switch (which) {
+    case KUI_MARK_CUT:
+        pring(&p, -3.5f, 4.5f, 2.5f);
+        pring(&p, 3.5f, 4.5f, 2.5f);
+        pl(&p, -2.2f, 2.4f, 4.0f, -6.5f);
+        pl(&p, 2.2f, 2.4f, -4.0f, -6.5f);
+        return true;
+    case KUI_MARK_COPY:
+        pbox(&p, -2.5f, -6.5f, 6.0f, 3.5f);
+        pl(&p, -4.5f, -3.5f, -6.0f, -3.5f);
+        pl(&p, -6.0f, -3.5f, -6.0f, 6.5f);
+        pl(&p, -6.0f, 6.5f, 3.0f, 6.5f);
+        pl(&p, 3.0f, 6.5f, 3.0f, 5.5f);
+        return true;
+    case KUI_MARK_PASTE:
+        pbox(&p, -5.5f, -5.0f, 5.5f, 7.0f);
+        pbox(&p, -2.5f, -7.0f, 2.5f, -3.5f);
+        return true;
+    case KUI_MARK_RENAME:
+        pbox(&p, -7.0f, -3.5f, 7.0f, 3.5f);
+        pl(&p, 2.5f, -6.5f, 2.5f, 6.5f);
+        pl(&p, 0.5f, -6.5f, 4.5f, -6.5f);
+        pl(&p, 0.5f, 6.5f, 4.5f, 6.5f);
+        return true;
+    case KUI_MARK_TRASH:
+        pl(&p, -6.5f, -4.5f, 6.5f, -4.5f);
+        pl(&p, -2.0f, -4.5f, -2.0f, -6.5f);
+        pl(&p, -2.0f, -6.5f, 2.0f, -6.5f);
+        pl(&p, 2.0f, -6.5f, 2.0f, -4.5f);
+        pl(&p, -5.0f, -4.5f, -4.0f, 6.5f);
+        pl(&p, -4.0f, 6.5f, 4.0f, 6.5f);
+        pl(&p, 4.0f, 6.5f, 5.0f, -4.5f);
+        pl(&p, -1.2f, -1.5f, -1.2f, 3.5f);
+        pl(&p, 1.2f, -1.5f, 1.2f, 3.5f);
+        return true;
+    case KUI_MARK_OPEN:
+        pbox(&p, -6.5f, -6.5f, 6.5f, 6.5f);
+        pl(&p, -2.0f, 2.0f, 3.0f, -3.0f);
+        pl(&p, -1.0f, -3.0f, 3.0f, -3.0f);
+        pl(&p, 3.0f, -3.0f, 3.0f, 1.0f);
+        return true;
+    case KUI_MARK_LIST:
+        for (int i = -1; i <= 1; i++) {
+            float y = (float)i * 4.5f;
+            pbox(&p, -6.5f, y - 1.2f, -4.0f, y + 1.2f);
+            pl(&p, -1.5f, y, 6.5f, y);
+        }
+        return true;
+    case KUI_MARK_ARCHIVE:
+        pbox(&p, -6.5f, -5.5f, 6.5f, 6.5f);
+        pl(&p, 0.0f, -5.5f, 0.0f, -3.5f);
+        pl(&p, 0.0f, -2.0f, 0.0f, -0.5f);
+        pbox(&p, -1.2f, 1.0f, 1.2f, 4.0f);
+        return true;
+    case KUI_MARK_PATH:
+        pbox(&p, -7.0f, -4.5f, 7.0f, 4.5f);
+        pl(&p, -4.0f, 2.5f, -1.5f, -2.5f);
+        pl(&p, 0.0f, 2.5f, 2.5f, -2.5f);
+        return true;
+    case KUI_MARK_PROPERTIES:
+        pbox(&p, -5.5f, -7.0f, 5.5f, 7.0f);
+        for (int i = 0; i < 3; i++)
+            pl(&p, -2.5f, -3.0f + (float)i * 3.0f, 2.5f, -3.0f + (float)i * 3.0f);
+        return true;
+    case KUI_MARK_SHORTCUT:
+        pbox(&p, -6.5f, -6.5f, 6.5f, 6.5f);
+        pl(&p, -2.5f, 4.0f, -2.5f, 0.5f);
+        parc(&p, 0.5f, 0.5f, 3.0f, pi, 1.5f * pi);
+        pl(&p, 0.5f, -2.5f, 3.5f, -2.5f);
+        pl(&p, 1.5f, -4.5f, 3.5f, -2.5f);
+        pl(&p, 3.5f, -2.5f, 1.5f, -0.5f);
+        return true;
+    case KUI_MARK_DESKTOP:
+        pbox(&p, -7.0f, -6.0f, 7.0f, 3.5f);
+        pl(&p, 0.0f, 3.5f, 0.0f, 6.5f);
+        pl(&p, -3.5f, 6.5f, 3.5f, 6.5f);
+        return true;
+    case KUI_MARK_STAR: {
+        float x0 = 0.0f, y0 = -7.0f;
+        for (int i = 1; i <= 10; i++) {
+            float a = -pi / 2.0f + (float)i * pi / 5.0f, r = i % 2 == 0 ? 7.0f : 3.0f;
+            float x1 = r * gfx_cos(a), y1 = r * gfx_sin(a);
+            pl(&p, x0, y0, x1, y1);
+            x0 = x1;
+            y0 = y1;
+        }
+        return true;
+    }
+    case KUI_MARK_GRID:
+        pbox(&p, -6.5f, -6.5f, -1.0f, -1.0f);
+        pbox(&p, 1.0f, -6.5f, 6.5f, -1.0f);
+        pbox(&p, -6.5f, 1.0f, -1.0f, 6.5f);
+        pbox(&p, 1.0f, 1.0f, 6.5f, 6.5f);
+        return true;
+    case KUI_MARK_SORT:
+        pl(&p, -3.5f, 7.0f, -3.5f, -7.0f);
+        pl(&p, -6.5f, -4.0f, -3.5f, -7.0f);
+        pl(&p, -3.5f, -7.0f, -0.5f, -4.0f);
+        pl(&p, 3.5f, -7.0f, 3.5f, 7.0f);
+        pl(&p, 0.5f, 4.0f, 3.5f, 7.0f);
+        pl(&p, 3.5f, 7.0f, 6.5f, 4.0f);
+        return true;
+    case KUI_MARK_REFRESH:
+        parc(&p, 0.0f, 0.5f, 6.0f, -0.35f * pi, 1.4f * pi);
+        pl(&p, 3.4f, -4.4f, 4.0f, -7.0f);
+        pl(&p, 3.4f, -4.4f, 6.0f, -3.6f);
+        return true;
+    case KUI_MARK_UNDO:
+        parc(&p, 0.5f, 1.5f, 5.0f, -0.5f * pi, 0.6f * pi);
+        pl(&p, 0.5f, -3.5f, -4.5f, -3.5f);
+        pl(&p, -4.5f, -3.5f, -2.0f, -6.0f);
+        pl(&p, -4.5f, -3.5f, -2.0f, -1.0f);
+        return true;
+    case KUI_MARK_NEW:
+        pring(&p, 0.0f, 0.0f, 7.0f);
+        pl(&p, 0.0f, -3.5f, 0.0f, 3.5f);
+        pl(&p, -3.5f, 0.0f, 3.5f, 0.0f);
+        return true;
+    case KUI_MARK_APPS:
+        pring(&p, -3.5f, -3.5f, 2.8f);
+        pring(&p, 3.5f, -3.5f, 2.8f);
+        pring(&p, -3.5f, 3.5f, 2.8f);
+        pring(&p, 3.5f, 3.5f, 2.8f);
+        return true;
+    case KUI_MARK_GEAR:
+        for (int i = 0; i < 8; i++) {
+            float a = (float)i * pi / 4.0f;
+            gfx_draw_line_smooth(s, cx + 5.0f * k * gfx_cos(a), cy + 5.0f * k * gfx_sin(a),
+                                 cx + 7.3f * k * gfx_cos(a), cy + 7.3f * k * gfx_sin(a),
+                                 2.2f * k, color);
+        }
+        pring(&p, 0.0f, 0.0f, 5.0f);
+        pring(&p, 0.0f, 0.0f, 2.0f);
+        return true;
+    case KUI_MARK_TERMINAL:
+        pbox(&p, -7.0f, -5.5f, 7.0f, 5.5f);
+        pl(&p, -4.0f, -2.0f, -1.5f, 0.0f);
+        pl(&p, -1.5f, 0.0f, -4.0f, 2.0f);
+        pl(&p, 0.5f, 3.0f, 4.0f, 3.0f);
+        return true;
+    case KUI_MARK_FOLDER:
+        pl(&p, -7.0f, 5.5f, -7.0f, -5.5f);
+        pl(&p, -7.0f, -5.5f, -2.0f, -5.5f);
+        pl(&p, -2.0f, -5.5f, 0.0f, -3.5f);
+        pl(&p, 0.0f, -3.5f, 7.0f, -3.5f);
+        pl(&p, 7.0f, -3.5f, 7.0f, 5.5f);
+        pl(&p, 7.0f, 5.5f, -7.0f, 5.5f);
+        return true;
+    case KUI_MARK_FILE:
+        pl(&p, -5.0f, -7.0f, 2.0f, -7.0f);
+        pl(&p, 2.0f, -7.0f, 5.0f, -4.0f);
+        pl(&p, 5.0f, -4.0f, 5.0f, 7.0f);
+        pl(&p, 5.0f, 7.0f, -5.0f, 7.0f);
+        pl(&p, -5.0f, 7.0f, -5.0f, -7.0f);
+        pl(&p, 2.0f, -7.0f, 2.0f, -4.0f);
+        pl(&p, 2.0f, -4.0f, 5.0f, -4.0f);
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Draw mark `which` centred in `box` at `scale` percent; `turn` turns the
+ * spinner's arc (thousandths of a turn). kui_mark_draw and the KUI_MARK
+ * element both come here. */
+static void mark_at(struct gfx_surface *s, struct gfx_rect box, uint32_t which, int32_t turn,
+                    uint32_t scale, uint32_t color)
+{
+    if (color == 0 || gfx_rect_empty(box))
         return;
-    float cx = (float)n->r.x + (float)n->r.w / 2.0f, cy = (float)n->r.y + (float)n->r.h / 2.0f;
-    float side = (float)(n->r.w < n->r.h ? n->r.w : n->r.h);
-    float k = side / 20.0f, line = 1.6f * (float)ui->scale / 100.0f;
-    if (side * 100.0f >= 32.0f * (float)ui->scale)
+    if (which >= KUI_MARK_CUT &&
+        line_icon(s, (float)box.x + (float)box.w / 2.0f, (float)box.y + (float)box.h / 2.0f,
+                  which, scale, color))
+        return;
+    float cx = (float)box.x + (float)box.w / 2.0f, cy = (float)box.y + (float)box.h / 2.0f;
+    float side = (float)(box.w < box.h ? box.w : box.h);
+    float k = side / 20.0f, line = 1.6f * (float)scale / 100.0f;
+    if (side * 100.0f >= 32.0f * (float)scale)
         line = 1.6f * k;                /* a big sign (an empty page's) draws thicker */
-    switch (n->p.mark) {
+    switch (which) {
     case KUI_MARK_CHECK:
-        k = (float)ui->scale / 100.0f;      /* the check keeps its size in its box */
+        k = (float)scale / 100.0f;      /* the check keeps its size in its box */
         line = 1.6f * k;
         gfx_draw_line_smooth(s, cx - 4.5f * k, cy + 0.2f * k, cx - 1.5f * k, cy + 3.4f * k,
-                             line, v->color);
+                             line, color);
         gfx_draw_line_smooth(s, cx - 1.5f * k, cy + 3.4f * k, cx + 4.5f * k, cy - 3.6f * k,
-                             line, v->color);
+                             line, color);
         break;
     case KUI_MARK_DOT:
-        gfx_fill_circle(s, cx, cy, side / 2.0f, v->color);
+        gfx_fill_circle(s, cx, cy, side / 2.0f, color);
         break;
     case KUI_MARK_CHEVRON_LEFT:
-        gfx_draw_line_smooth(s, cx + 2.0f * k, cy - 4.0f * k, cx - 2.0f * k, cy, line, v->color);
-        gfx_draw_line_smooth(s, cx - 2.0f * k, cy, cx + 2.0f * k, cy + 4.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx + 2.0f * k, cy - 4.0f * k, cx - 2.0f * k, cy, line, color);
+        gfx_draw_line_smooth(s, cx - 2.0f * k, cy, cx + 2.0f * k, cy + 4.0f * k, line, color);
         break;
     case KUI_MARK_HALO: {
         /* a 2-point ring touching the box's edge */
-        float width = 2.0f * (float)ui->scale / 100.0f;
-        gfx_draw_circle(s, cx, cy, side / 2.0f - width / 2.0f, width, v->color);
+        float width = 2.0f * (float)scale / 100.0f;
+        gfx_draw_circle(s, cx, cy, side / 2.0f - width / 2.0f, width, color);
         break;
     }
     case KUI_MARK_CALENDAR: {
         /* a page: its outline, the band at the top, two rings above it */
         float w = 6.5f * k, top = cy - 4.5f * k, bottom = cy + 6.0f * k;
-        gfx_draw_line_smooth(s, cx - w, top, cx + w, top, line, v->color);
-        gfx_draw_line_smooth(s, cx + w, top, cx + w, bottom, line, v->color);
-        gfx_draw_line_smooth(s, cx + w, bottom, cx - w, bottom, line, v->color);
-        gfx_draw_line_smooth(s, cx - w, bottom, cx - w, top, line, v->color);
-        gfx_draw_line_smooth(s, cx - w, top + 3.5f * k, cx + w, top + 3.5f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx - w, top, cx + w, top, line, color);
+        gfx_draw_line_smooth(s, cx + w, top, cx + w, bottom, line, color);
+        gfx_draw_line_smooth(s, cx + w, bottom, cx - w, bottom, line, color);
+        gfx_draw_line_smooth(s, cx - w, bottom, cx - w, top, line, color);
+        gfx_draw_line_smooth(s, cx - w, top + 3.5f * k, cx + w, top + 3.5f * k, line, color);
         gfx_draw_line_smooth(s, cx - 3.0f * k, top - 2.5f * k, cx - 3.0f * k, top + 1.0f * k,
-                             line, v->color);
+                             line, color);
         gfx_draw_line_smooth(s, cx + 3.0f * k, top - 2.5f * k, cx + 3.0f * k, top + 1.0f * k,
-                             line, v->color);
+                             line, color);
         break;
     }
     case KUI_MARK_GRIP: {
         /* three dots along the longer side, as wide as the shorter */
-        bool across = n->r.w > n->r.h;
-        float length = (float)(across ? n->r.w : n->r.h), r = side * 0.4f;
+        bool across = box.w > box.h;
+        float length = (float)(across ? box.w : box.h), r = side * 0.4f;
         float step = length / 2.0f - side / 2.0f;
         for (int d = -1; d <= 1; d++)
             gfx_fill_circle(s, across ? cx + (float)d * step : cx,
-                            across ? cy : cy + (float)d * step, r, v->color);
+                            across ? cy : cy + (float)d * step, r, color);
         break;
     }
     case KUI_MARK_CHEVRON_DOWN:
-        gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 2.0f * k, cx, cy + 2.0f * k, line, v->color);
-        gfx_draw_line_smooth(s, cx, cy + 2.0f * k, cx + 4.0f * k, cy - 2.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 2.0f * k, cx, cy + 2.0f * k, line, color);
+        gfx_draw_line_smooth(s, cx, cy + 2.0f * k, cx + 4.0f * k, cy - 2.0f * k, line, color);
         break;
     case KUI_MARK_CHEVRON_RIGHT:
-        gfx_draw_line_smooth(s, cx - 2.0f * k, cy - 4.0f * k, cx + 2.0f * k, cy, line, v->color);
-        gfx_draw_line_smooth(s, cx + 2.0f * k, cy, cx - 2.0f * k, cy + 4.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx - 2.0f * k, cy - 4.0f * k, cx + 2.0f * k, cy, line, color);
+        gfx_draw_line_smooth(s, cx + 2.0f * k, cy, cx - 2.0f * k, cy + 4.0f * k, line, color);
         break;
     case KUI_MARK_CHEVRON_UP:
-        gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 2.0f * k, cx, cy - 2.0f * k, line, v->color);
-        gfx_draw_line_smooth(s, cx, cy - 2.0f * k, cx + 4.0f * k, cy + 2.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 2.0f * k, cx, cy - 2.0f * k, line, color);
+        gfx_draw_line_smooth(s, cx, cy - 2.0f * k, cx + 4.0f * k, cy + 2.0f * k, line, color);
         break;
     case KUI_MARK_RING:
     case KUI_MARK_ARC: {
@@ -502,14 +712,10 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         float width = side * 3.0f / 24.0f, radius = side / 2.0f - width / 2.0f;
         if (radius <= 0.0f)
             break;
-        if (n->p.mark == KUI_MARK_RING) {
-            gfx_draw_circle(s, cx, cy, radius, width, v->color);
+        if (which == KUI_MARK_RING) {
+            gfx_draw_circle(s, cx, cy, radius, width, color);
             break;
         }
-        int32_t turn = n->owner != KUI_NONE ? ui->nodes[n->owner].p.value : n->p.value;
-        turn %= 1000;
-        if (n->owner != KUI_NONE)
-            turn += (int32_t)ui->spin_phase;    /* turned by time (kui_tick) */
         turn %= 1000;
         if (turn < 0)
             turn += 1000;
@@ -520,7 +726,7 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         for (int p = 1; p <= PIECES; p++) {
             float a = from + tau / 3.0f * (float)p / PIECES;
             float x1 = cx + radius * gfx_cos(a), y1 = cy + radius * gfx_sin(a);
-            gfx_draw_line_smooth(s, x0, y0, x1, y1, width, v->color);
+            gfx_draw_line_smooth(s, x0, y0, x1, y1, width, color);
             x0 = x1;
             y0 = y1;
         }
@@ -529,9 +735,9 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
     case KUI_MARK_SEARCH: {
         /* a lens and its handle */
         float r = 4.5f * k;
-        gfx_draw_circle(s, cx - 1.5f * k, cy - 1.5f * k, r, line, v->color);
+        gfx_draw_circle(s, cx - 1.5f * k, cy - 1.5f * k, r, line, color);
         gfx_draw_line_smooth(s, cx + 1.8f * k, cy + 1.8f * k, cx + 5.5f * k, cy + 5.5f * k,
-                             line, v->color);
+                             line, color);
         break;
     }
     case KUI_MARK_EYE: {
@@ -542,7 +748,7 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         for (int p = 1; p <= 16; p++) {
             float a = tau / 2.0f * (float)p / 16.0f;
             float x = cx - w * gfx_cos(a), y = cy - h * gfx_sin(a);
-            gfx_draw_line_smooth(s, px, py, x, y, line, v->color);
+            gfx_draw_line_smooth(s, px, py, x, y, line, color);
             px = x;
             py = y;
         }
@@ -551,31 +757,51 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         for (int p = 1; p <= 16; p++) {
             float a = tau / 2.0f * (float)p / 16.0f;
             float x = cx - w * gfx_cos(a), y = cy + h * gfx_sin(a);
-            gfx_draw_line_smooth(s, px, py, x, y, line, v->color);
+            gfx_draw_line_smooth(s, px, py, x, y, line, color);
             px = x;
             py = y;
         }
-        gfx_fill_circle(s, cx, cy, 2.2f * k, v->color);
+        gfx_fill_circle(s, cx, cy, 2.2f * k, color);
         break;
     }
     case KUI_MARK_CROSS:
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy - 4.0f * k, cx + 4.0f * k, cy + 4.0f * k, line,
-                             v->color);
+                             color);
         gfx_draw_line_smooth(s, cx - 4.0f * k, cy + 4.0f * k, cx + 4.0f * k, cy - 4.0f * k, line,
-                             v->color);
+                             color);
         break;
     case KUI_MARK_PLUS:                 /* Terminal's "+": 12 points, 1.6 thick */
-        gfx_draw_line_smooth(s, cx - 6.0f * k, cy, cx + 6.0f * k, cy, 1.6f * k, v->color);
-        gfx_draw_line_smooth(s, cx, cy - 6.0f * k, cx, cy + 6.0f * k, 1.6f * k, v->color);
+        gfx_draw_line_smooth(s, cx - 6.0f * k, cy, cx + 6.0f * k, cy, 1.6f * k, color);
+        gfx_draw_line_smooth(s, cx, cy - 6.0f * k, cx, cy + 6.0f * k, 1.6f * k, color);
         break;
     case KUI_MARK_CLOCK:                /* a ring, hands at ten past twelve-ish */
-        gfx_draw_circle(s, cx, cy, 6.0f * k, line, v->color);
-        gfx_draw_line_smooth(s, cx, cy, cx, cy - 3.8f * k, line, v->color);
-        gfx_draw_line_smooth(s, cx, cy, cx + 2.8f * k, cy + 1.6f * k, line, v->color);
+        gfx_draw_circle(s, cx, cy, 6.0f * k, line, color);
+        gfx_draw_line_smooth(s, cx, cy, cx, cy - 3.8f * k, line, color);
+        gfx_draw_line_smooth(s, cx, cy, cx + 2.8f * k, cy + 1.6f * k, line, color);
         break;
     default:
         break;
     }
+}
+
+static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct kui_node *n,
+                 const struct kui_visual *v)
+{
+    int32_t turn = n->owner != KUI_NONE ? ui->nodes[n->owner].p.value : n->p.value;
+    turn %= 1000;
+    if (n->owner != KUI_NONE)
+        turn += (int32_t)ui->spin_phase;        /* turned by time (kui_tick) */
+    mark_at(s, n->r, n->p.mark, turn, ui->scale, v->color);
+}
+
+void kui_mark_draw(struct gfx_surface *s, struct gfx_rect box, enum kui_mark which,
+                   uint32_t color, uint32_t scale)
+{
+    if (s == NULL || (uint32_t)which >= KUI_MARK_COUNT)
+        return;
+    if (scale < 100 || scale > 400)
+        scale = scale < 100 ? 100 : 400;        /* kui's own range (kui_set_scale) */
+    mark_at(s, box, which, 0, scale, color);
 }
 
 /* The overlay scroll bar (DEFAULT_LOOK batch 2, B): 1.4's kui_scrollbar

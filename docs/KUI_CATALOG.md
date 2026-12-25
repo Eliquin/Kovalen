@@ -31,7 +31,7 @@ A layout file writes each as an attribute; "bindable" ones may be
 | `placeholder` | text | - | yes | content | shown grey while a text box is empty |
 | `max-length` | whole number, 0 to 262144 | 0 |  | behaviour | bytes a text box takes (0: 4096; a text area 65536) |
 | `detail` | text | - | yes | content | a menu item's shortcut, at its right |
-| `mark` | one of: none check dot chevron-down chevron-right cross ring arc chevron-up search eye grip chevron-left calendar halo plus clock | none |  | content | a drawn sign: a mark's, an icon button's, a navigation item's |
+| `mark` | one of: none check dot chevron-down chevron-right cross ring arc chevron-up search eye grip chevron-left calendar halo plus clock cut copy paste rename trash open list archive path properties shortcu | none |  | content | a drawn sign: a mark's, an icon button's, a navigation item's |
 | `status` | one of: accent good warning danger | accent |  | content | an info bar's colour |
 | `name` | text | - | yes | people and agents; left out: its label or text | its name in the meaning tree when its text isn't one (an icon button) |
 | `classes` | text | - | yes | identity | style classes, space-separated; later ones win |

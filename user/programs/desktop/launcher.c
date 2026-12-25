@@ -669,9 +669,9 @@ static void tool_pressed(int k)
         /* a menu, not at once: one more click keeps work from going */
         struct gfx_rect r = tool_rect(TOOL_POWER);
         static const struct menu_item items[PM_COUNT] = {
-            [PM_SHUT_DOWN] = { "Shut down", false, true },
-            [PM_RESTART]   = { "Restart", false, false },
-            [PM_LOG_OFF]   = { "Log off", false, false },
+            [PM_SHUT_DOWN] = { .label = "Shut down", .disabled = false, .bold = true },
+            [PM_RESTART]   = { .label = "Restart", .disabled = false, .bold = false },
+            [PM_LOG_OFF]   = { .label = "Log off", .disabled = false, .bold = false },
         };
         menu_open(r.x + r.w, r.y + r.h, false, items, PM_COUNT, power_chosen, NULL);
         return;
@@ -777,10 +777,10 @@ static void tile_menu(int i, int32_t x, int32_t y)
     const struct tile t = lc.shown[i];
     if (t.app < 0) {
         const struct menu_item items[SM_COUNT] = {
-            [SM_OPEN]   = { "Open", false, true },
-            [SM_RENAME] = { "Rename", false, false },
-            [SM_SEP]    = { NULL, false, false },
-            [SM_DELETE] = { "Remove stack (keeps its apps)", false, false },
+            [SM_OPEN]   = { .label = "Open", .disabled = false, .bold = true },
+            [SM_RENAME] = { .label = "Rename", .disabled = false, .bold = false },
+            [SM_SEP]    = { .label = NULL, .disabled = false, .bold = false },
+            [SM_DELETE] = { .label = "Remove stack (keeps its apps)", .disabled = false, .bold = false },
         };
         menu_open(x, y, false, items, SM_COUNT, stack_menu_chosen, (void *)(uintptr_t)t.stack);
         return;
@@ -788,21 +788,19 @@ static void tile_menu(int i, int32_t x, int32_t y)
     static char add_labels[STACK_MAX][STACK_NAME_MAX + 16];
     struct menu_item items[AM_ADD + STACK_MAX];
     int in = stack_of(t.app);
-    items[AM_OPEN] = (struct menu_item){ "Open", false, true };
+    items[AM_OPEN] = (struct menu_item){ .label = "Open", .disabled = false, .bold = true };
     /* a pin shows in the panel and in the launcher's Pinned list */
-    items[AM_PIN] = (struct menu_item){ app_pinned(t.app) ? "Unpin" : "Pin",
-                                        !app_pinnable(t.app), false };
-    items[AM_SEP] = (struct menu_item){ NULL, false, false };
-    items[AM_NEW_STACK] = (struct menu_item){ "New stack with this app",
-                                              app_stack_count == STACK_MAX, false };
-    items[AM_REMOVE] = (struct menu_item){ "Remove from the stack", in < 0, false };
+    items[AM_PIN] = (struct menu_item){ .label = app_pinned(t.app) ? "Unpin" : "Pin", .disabled = !app_pinnable(t.app), .bold = false };
+    items[AM_SEP] = (struct menu_item){ .label = NULL, .disabled = false, .bold = false };
+    items[AM_NEW_STACK] = (struct menu_item){ .label = "New stack with this app", .disabled = app_stack_count == STACK_MAX, .bold = false };
+    items[AM_REMOVE] = (struct menu_item){ .label = "Remove from the stack", .disabled = in < 0, .bold = false };
     int n = AM_ADD;
     for (int k = 0; k < app_stack_count && n < 12; k++) {
         if (k == in)
             continue;
         snprintf(add_labels[n - AM_ADD], sizeof add_labels[0], "Add to %s", app_stacks[k].name);
         menu_stacks[n - AM_ADD] = k;
-        items[n] = (struct menu_item){ add_labels[n - AM_ADD], false, false };
+        items[n] = (struct menu_item){ .label = add_labels[n - AM_ADD], .disabled = false, .bold = false };
         n++;
     }
     lc.stack = in >= 0 ? in : -1;       /* where to come back to          */
@@ -825,8 +823,8 @@ static void pin_menu_chosen(int index, void *context)
 static void pin_menu(int i, int32_t x, int32_t y)
 {
     static const struct menu_item items[PN_COUNT] = {
-        [PN_OPEN]  = { "Open", false, true },
-        [PN_UNPIN] = { "Unpin", false, false },
+        [PN_OPEN]  = { .label = "Open", .disabled = false, .bold = true },
+        [PN_UNPIN] = { .label = "Unpin", .disabled = false, .bold = false },
     };
     menu_open(x, y, false, items, PN_COUNT, pin_menu_chosen, (void *)(uintptr_t)lc.pins[i]);
 }

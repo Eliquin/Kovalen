@@ -244,6 +244,23 @@ static void test_docked_space_bar(void)
     kui_app_destroy(app);
 }
 
+/* K788: a word from the desktop reads the layout again, so a layout the
+ * desktop has just switched shows on the keys at once (not at the next
+ * look, up to VK_LAYOUT_LOOK_MS later). */
+static void test_layout_told(void)
+{
+    kui_app *app = make(false, false);
+    if (app == NULL)
+        return;
+    CHECK(strcmp(st.layout, "us") == 0, "starts on us: %s", st.layout);
+    st.test_layout = "de";
+    told(app, WM_KEYS_ON, "Notes", "", 0, 0);
+    CHECK(strcmp(st.layout, "de") == 0, "the desktop's word brought the new layout: %s",
+          st.layout);
+    st.test_layout = NULL;
+    kui_app_destroy(app);
+}
+
 static void test_clicks(void)
 {
     kui_app *app = make(false, false);
@@ -681,6 +698,7 @@ int vk_selftest(void)
 {
     test_geometry();
     test_docked_space_bar();
+    test_layout_told();
     test_clicks();
     test_agents();
     test_timing();

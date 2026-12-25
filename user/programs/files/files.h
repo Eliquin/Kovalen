@@ -451,6 +451,7 @@ enum files_msg {
     MSG_SUBMENU,            /* ... a submenu's item opens it              */
     MSG_SUBMENU_CLOSE,
     MSG_SUBMENU_ITEM,       /* ... an item of the submenu                 */
+    MSG_MENU_TOOL,          /* ... a button of its tool row: .value        */
     MSG_DIALOG,             /* the open box: closed (KUI_WHAT_CLOSE)      */
     MSG_DIALOG_BUTTON,      /* ... a button: .value its number            */
     MSG_DIALOG_FIELD,       /* ... its text field                         */
@@ -536,11 +537,25 @@ struct menu_item {
     const struct menu_item *submenu;
     int         submenu_count;
     bool        person_only;    /* KUI_PERSON_ONLY                   */
+    uint8_t     mark;           /* its icon (enum kui_mark), or 0    */
 };
+/* A button of the menu's tool row (Cut, Copy, Paste, Rename, Trash). */
+struct menu_tool {
+    uint8_t     mark;           /* enum kui_mark                     */
+    const char *name;           /* its name and tooltip              */
+    int         action;
+    bool        enabled;
+    bool        person_only;
+};
+#define MENU_TOOLS_MAX 6
 typedef void (*menu_chosen)(int action);
 /* Open it at (x, y), pixels in the window; `name` for the meaning tree. */
 void menu_show(int32_t x, int32_t y, const struct menu_item *items, int count,
                menu_chosen chosen, const char *name);
+/* The same with a tool row of buttons over the items. */
+void menu_show_tools(int32_t x, int32_t y, const struct menu_tool *tools, int tool_count,
+                     const struct menu_item *items, int count, menu_chosen chosen,
+                     const char *name);
 bool menu_is_open(void);
 void menu_close(void);
 void menu_view(kui_ui *ui);
@@ -548,6 +563,8 @@ bool menu_update(const struct kui_msg *m);
 /* Item n of the open menu (or of its submenu), for the self-test. */
 kui_id menu_item_id(int n);
 kui_id submenu_item_id(int n);
+kui_id menu_tool_id(int n);             /* button n of the tool row */
+int    menu_tool_find(int action);      /* its tool, or -1             */
 /* The number of the item with this action in the open menu (-1: none). */
 int  menu_find(int action);
 /* ... and in the submenu of item `parent`. */
@@ -586,6 +603,7 @@ enum command {
     CMD_CREATE_SHORTCUT,        /* shortcuts (fileops/shortcut.c): here, */
     CMD_SHORTCUT_DESKTOP,       /* on the desktop,                       */
     CMD_SHORTCUT_TARGET,        /* and where a shortcut's target is      */
+    CMD_PASTE_INTO,             /* paste into the one selected folder (K803) */
     CMD_COUNT
 };
 

@@ -67,6 +67,19 @@
 #include "wm/protocol.h"
 
 /* One built-in entry. */
+/* Where the desktop's Open > menu lists an app (the owner's choice, 25
+ * December 2026): the same numbers as app.conf's `category` line. */
+enum app_category {
+    APP_CATEGORY_ACCESSORIES = APPCONF_CATEGORY_ACCESSORIES,
+    APP_CATEGORY_SYSTEM      = APPCONF_CATEGORY_SYSTEM,
+    APP_CATEGORY_MEDIA       = APPCONF_CATEGORY_MEDIA,
+    APP_CATEGORY_OFFICE      = APPCONF_CATEGORY_OFFICE,
+    APP_CATEGORY_GAMES       = APPCONF_CATEGORY_GAMES,
+    APP_CATEGORY_COUNT       = APPCONF_CATEGORY_COUNT
+};
+/* The category's name as menus show it ("System", "Media", ...), or NULL. */
+const char *app_category_title(enum app_category c);
+
 struct app_catalog_builtin {
     const char *program;            /* in /bin; NULL for the desktop's own */
     const char *title;              /* shown to the person                 */
@@ -75,6 +88,7 @@ struct app_catalog_builtin {
     bool        pinned;             /* on the taskbar even when closed     */
     const char *own;                /* "run", "about", "vkeyboard": the desktop's own
                                      * window; NULL for a program          */
+    uint8_t     category;           /* enum app_category                   */
 };
 
 /* The built-in table, in the Start menu's order; its length. */
@@ -90,6 +104,7 @@ struct app_catalog_app {
     char description[APPCONF_DESC_MAX + 1];
     char icon_key[WM_ICON_MAX];                 /* "@NAME", "app", "terminal" */
     char icon_path[FILE_PATH_MAX];              /* its picture, or ""       */
+    uint8_t category;                           /* app.conf's: enum app_category */
     char argument[48];                          /* "--app=NAME" for a
                                                  * command-line app (opened
                                                  * in the Terminal), or ""  */

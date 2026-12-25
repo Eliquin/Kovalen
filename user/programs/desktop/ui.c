@@ -9,6 +9,7 @@
  * edge, a darker outline outside it.
  */
 #include "desktop.h"
+#include "kui/kui.h"
 
 /* ------------------------------------------------------------- glass -- */
 
@@ -437,10 +438,16 @@ void popup_resize(struct gfx_rect rect)
 
 /* --------------------------------------------------------- pop-up menus -- */
 
-#define MENU_MAX       12
-#define MENU_ROW       24
-#define MENU_SEPARATOR 7
-#define MENU_PAD       3
+#define MENU_ROW       28               /* kui's menu row (KUI_S_MENU_ROW)  */
+#define MENU_SEPARATOR 9
+#define MENU_PAD       4
+#define MENU_TOOL      36               /* a tool button's square           */
+#define MENU_TOOLBAR   45               /* the tool row, its line included  */
+#define MENU_LEAD      38               /* the label's place after a leading
+                                           column (icons, checks, dots)     */
+#define MENU_PLAIN     14               /* ... and in a menu without one    */
+#define MENU_GAP       2                /* between a menu and its submenu   */
+#define MENU_POOL      (MENU_LEVELS * MENU_MAX + 64)
 
 /*
  * A menu is a layer of its own, over the pop-up that opened it (the
@@ -448,156 +455,142 @@ void popup_resize(struct gfx_rect rect)
  * nothing: the pop-up stays on screen under it. The menu takes the
  * pointer and the keyboard; Esc or a click outside closes only the menu.
  * Choosing an item closes both, then does it.
+ *
+ * The right-click menus' redesign (the owner's, 25 December 2026): each
+ * menu is as wide as its longest line (snug), items may carry a line
+ * icon (a kui mark, so it follows the theme and high contrast) or an
+ * app's picture, a shortcut and a submenu, and a menu may start with a
+ * row of tool buttons (Cut, Copy, ...). Up to MENU_LEVELS open at once:
+ * pointing at a submenu's item opens it beside the menu (flipped to the
+ * left at the screen's edge); Right and Left do the same by keyboard, Up
+ * from the first item reaches the tool row. The items are copied into
+ * menu_pool at open, so a caller may build them on its stack.
  */
+struct menu_level {
+    struct gfx_rect rect;
+    const struct menu_item *items;      /* in menu_pool                    */
+    int     count;
+    int     hover;                      /* the item pointed at or keyed to */
+    int     parent;                     /* the item of the level above that
+                                           opened this one                 */
+    int32_t label_x;                    /* the labels' place in the row    */
+};
 static struct {
-    bool             open;
-    struct gfx_rect  rect;
-    struct menu_item items[MENU_MAX];
-    int              count;
-    int              hover;             /* item under the pointer, or -1   */
-    void           (*chosen)(int index, void *context);
-    void            *context;
+    bool              open;
+    struct menu_level level[MENU_LEVELS];
+    int               depth;            /* levels open: 1 .. MENU_LEVELS   */
+    struct menu_tool  tools[MENU_TOOLS];
+    int               tool_count;
+    int               tool_hover;       /* the tool pointed at, or -1      */
+    bool              on_tools;         /* the keys are on the tool row    */
+    void            (*chosen)(int index, void *context);
+    void             *context;
 } menu;
+static struct menu_item menu_pool[MENU_POOL];
+static int menu_pool_used;
 
-static int32_t menu_item_y(int index)
+static bool menu_classic(void)
 {
-    int32_t y = menu.rect.y + MENU_PAD;
+    return desktop.layout != LAYOUT_PANTHEON;
+}
+
+static int32_t menu_toolbar(int level)
+{
+    return level == 0 && menu.tool_count > 0 ? MENU_TOOLBAR : 0;
+}
+
+static bool menu_usable(const struct menu_item *it)
+{
+    return it->label != NULL && !it->disabled;
+}
+
+/* Copy `n` items (and their submenus, MENU_LEVELS deep at most) into the
+ * pool; NULL when it is full. A submenu too deep, or that doesn't fit,
+ * is dropped and its item disabled: the menu still opens, honestly. */
+static const struct menu_item *menu_copy(const struct menu_item *src, int n, int depth)
+{
+    if (n > MENU_MAX)
+        n = MENU_MAX;
+    if (n <= 0 || menu_pool_used + n > MENU_POOL)
+        return NULL;
+    struct menu_item *dst = &menu_pool[menu_pool_used];
+    menu_pool_used += n;
+    memcpy(dst, src, (size_t)n * sizeof *dst);
+    for (int i = 0; i < n; i++) {
+        if (dst[i].sub == NULL || dst[i].sub_count <= 0)
+            continue;
+        const struct menu_item *sub = depth + 1 < MENU_LEVELS
+                                    ? menu_copy(dst[i].sub, dst[i].sub_count, depth + 1) : NULL;
+        if (sub == NULL) {
+            program_log(LOG_PROBLEM, "desktop: the submenu of \"%s\" doesn't fit (%d levels, %d items at "
+                      "most): left out", dst[i].label ? dst[i].label : "", MENU_LEVELS,
+                      MENU_POOL);
+            dst[i].disabled = true;
+            dst[i].sub_count = 0;
+        } else if (dst[i].sub_count > MENU_MAX) {
+            dst[i].sub_count = MENU_MAX;
+        }
+        dst[i].sub = sub;
+    }
+    return dst;
+}
+
+static int32_t menu_item_y(int level, int index)
+{
+    const struct menu_level *L = &menu.level[level];
+    int32_t y = L->rect.y + MENU_PAD + menu_toolbar(level);
     for (int i = 0; i < index; i++)
-        y += menu.items[i].label == NULL ? MENU_SEPARATOR : MENU_ROW;
+        y += L->items[i].label == NULL ? MENU_SEPARATOR : MENU_ROW;
     return y;
 }
 
-static int menu_item_at(int32_t x, int32_t y)
+static const struct gfx_font *menu_font(const struct menu_item *it)
 {
-    if (!gfx_rect_contains(menu.rect, x, y))
-        return -1;
-    for (int i = 0; i < menu.count; i++) {
-        int32_t top = menu_item_y(i);
-        int32_t h = menu.items[i].label == NULL ? MENU_SEPARATOR : MENU_ROW;
-        if (y >= top && y < top + h)
-            return menu.items[i].label == NULL || menu.items[i].disabled ? -1 : i;
-    }
-    return -1;
+    return it->bold ? desktop.font_bold : desktop.font;
 }
 
-static void menu_draw(struct gfx_surface *s)
+/* Lay out level `level` from its items at (x, y): snug, then kept on the
+ * screen. `beside` is the rectangle it opens from (a submenu: it goes to
+ * its right, or its left if there is no room), or NULL. */
+static void menu_place(int level, int32_t x, int32_t y, bool above, const struct gfx_rect *beside)
 {
-    struct gfx_rect r = menu.rect;
-    if (desktop.layout == LAYOUT_PANTHEON) {
-        /* Flat and dark, like the panel's other flyouts. */
-        draw_popup_shadow(s, r, 8);
-        draw_flyout(s, r, 8);
-        for (int i = 0; i < menu.count; i++) {
-            int32_t y = menu_item_y(i);
-            if (menu.items[i].label == NULL) {
-                gfx_draw_hline(s, r.x + 10, y + 3, r.w - 20, gfx_rgba(0x80, 0x80, 0x80, 0x60));
-                continue;
-            }
-            struct gfx_rect row = gfx_rect_make(r.x + MENU_PAD + 1, y, r.w - 2 * MENU_PAD - 2,
-                                                MENU_ROW);
-            if (i == menu.hover)
-                draw_flat_hover(s, row, 5, false);
-            gfx_draw_text_in(s, menu.items[i].bold ? desktop.font_bold : desktop.font,
-                             gfx_rect_make(r.x + 14, y, r.w - 24, MENU_ROW), menu.items[i].label,
-                             GFX_ALIGN_LEFT,
-                             menu.items[i].disabled && !menu.items[i].bold ? gfx_rgb(0x80, 0x80, 0x80)
-                                                                           : FLAT_TEXT);
-        }
-        return;
-    }
-    draw_popup_shadow(s, r, 0);
-    gfx_fill_rect(s, r, gfx_rgb(0xF0, 0xF0, 0xF0));
-    gfx_draw_rect(s, r, 1, gfx_rgb(0x97, 0x97, 0x97));
-    /* The classic icon column on the left, set off by a line. */
-    gfx_draw_vline(s, r.x + 28, r.y + 2, r.h - 4, gfx_rgb(0xE2, 0xE3, 0xE3));
-    gfx_draw_vline(s, r.x + 29, r.y + 2, r.h - 4, gfx_rgb(0xFF, 0xFF, 0xFF));
-    for (int i = 0; i < menu.count; i++) {
-        int32_t y = menu_item_y(i);
-        if (menu.items[i].label == NULL) {
-            gfx_draw_hline(s, r.x + 30, y + 3, r.w - 33, gfx_rgb(0xE0, 0xE0, 0xE0));
-            gfx_draw_hline(s, r.x + 30, y + 4, r.w - 33, gfx_rgb(0xFF, 0xFF, 0xFF));
+    struct menu_level *L = &menu.level[level];
+    bool lead = false, keys = false, sub = false;
+    int32_t label_w = 0, keys_w = 0, height = 2 * MENU_PAD + menu_toolbar(level);
+    for (int i = 0; i < L->count; i++) {
+        const struct menu_item *it = &L->items[i];
+        if (it->label == NULL) {
+            height += MENU_SEPARATOR;
             continue;
         }
-        struct gfx_rect row = gfx_rect_make(r.x + MENU_PAD, y, r.w - 2 * MENU_PAD, MENU_ROW);
-        if (i == menu.hover)
-            draw_selection(s, row);
-        struct gfx_rect text = gfx_rect_make(r.x + 34, y, r.w - 44, MENU_ROW);
-        gfx_draw_text_in(s, menu.items[i].bold ? desktop.font_bold : desktop.font, text,
-                         menu.items[i].label, GFX_ALIGN_LEFT,
-                         menu.items[i].disabled ? gfx_rgb(0xA0, 0xA0, 0xA0) : TEXT_DARK);
-    }
-}
-
-static void menu_choose(int index)
-{
-    void (*chosen)(int, void *) = menu.chosen;
-    void *context = menu.context;
-    menu_close();
-    popup_close();
-    if (chosen != NULL && index >= 0)
-        chosen(index, context);
-}
-
-static bool menu_pointer(const struct input_event *e)
-{
-    int hit = menu_item_at(e->x, e->y);
-    if (hit != menu.hover) {
-        menu.hover = hit;
-        damage(menu.rect);
-    }
-    if ((e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT) && hit >= 0)
-        menu_choose(hit);
-    return true;
-}
-
-static bool menu_key(const struct input_event *e)
-{
-    if (e->action == KEY_ACTION_RELEASE)
-        return true;
-    int step = e->key == KEY_DOWN ? 1 : e->key == KEY_UP ? -1 : 0;
-    if (step != 0) {
-        int i = menu.hover;
-        for (int tries = 0; tries < menu.count; tries++) {
-            i = i < 0 ? (step > 0 ? 0 : menu.count - 1) : (i + step + menu.count) % menu.count;
-            if (menu.items[i].label != NULL && !menu.items[i].disabled)
-                break;
-        }
-        menu.hover = i;
-        damage(menu.rect);
-    } else if (e->key == KEY_ENTER || e->key == KEY_KP_ENTER) {
-        menu_choose(menu.hover);
-    } else if (e->key == KEY_ESCAPE) {
-        menu_close();
-    }
-    return true;
-}
-
-void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
-               void (*chosen)(int index, void *context), void *context)
-{
-    if (count > MENU_MAX)
-        count = MENU_MAX;
-    memset(&menu, 0, sizeof menu);
-    menu.count = count;
-    menu.hover = -1;
-    menu.chosen = chosen;
-    menu.context = context;
-    int32_t width = 160, height = 2 * MENU_PAD;
-    for (int i = 0; i < count; i++) {
-        menu.items[i] = items[i];
-        if (items[i].label == NULL) {
-            height += MENU_SEPARATOR;
-        } else {
-            height += MENU_ROW;
-            int32_t w = gfx_text_width(items[i].bold ? desktop.font_bold : desktop.font,
-                                       items[i].label) + 34 + 24;
-            if (w > width)
-                width = w;
+        height += MENU_ROW;
+        lead |= it->mark != 0 || it->icon != NULL || it->checked || it->chosen;
+        sub |= it->sub != NULL;
+        int32_t w = gfx_text_width(menu_font(it), it->label);
+        if (w > label_w)
+            label_w = w;
+        if (it->keys != NULL) {
+            keys = true;
+            w = gfx_text_width(desktop.font, it->keys);
+            if (w > keys_w)
+                keys_w = w;
         }
     }
-    if (above)
+    /* The classic look always has its icon column; the flat one only
+     * when something is in it. */
+    L->label_x = menu_classic() ? 34 : lead ? MENU_LEAD : MENU_PLAIN;
+    int32_t width = L->label_x + label_w + (keys ? 28 + keys_w : 0) + (sub ? 22 : 0) + 14;
+    if (level == 0 && menu.tool_count > 0 && width < menu.tool_count * MENU_TOOL + 16)
+        width = menu.tool_count * MENU_TOOL + 16;
+    if (width < 96)
+        width = 96;
+    if (beside != NULL) {
+        x = beside->x + beside->w + MENU_GAP;
+        if (x + width > desktop.width)
+            x = beside->x - width - MENU_GAP;
+    } else if (above) {
         y -= height;
-    /* Keep it on the screen. */
+    }
     if (x + width > desktop.width)
         x = desktop.width - width;
     if (y + height > desktop.height)
@@ -606,9 +599,410 @@ void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, 
         x = 0;
     if (y < 0)
         y = 0;
-    menu.rect = gfx_rect_make(x, y, width, height);
+    L->rect = gfx_rect_make(x, y, width, height);
+}
+
+static void menu_damage(void)
+{
+    for (int l = 0; l < menu.depth; l++) {
+        struct gfx_rect r = menu.level[l].rect;
+        damage(gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28));
+    }
+}
+
+/* The tool row's buttons, across the top of level 0. */
+static struct gfx_rect menu_tool_rect(int i)
+{
+    struct gfx_rect r = menu.level[0].rect;
+    return gfx_rect_make(r.x + 8 + i * MENU_TOOL, r.y + MENU_PAD + 2, MENU_TOOL, MENU_TOOL);
+}
+
+/* The tooltip under a tool: its name, inside the menu's width. */
+static struct gfx_rect menu_tip_rect(int i)
+{
+    struct gfx_rect t = menu_tool_rect(i), m = menu.level[0].rect;
+    int32_t w = gfx_text_width(desktop.font, menu.tools[i].name ? menu.tools[i].name : "") + 16;
+    int32_t x = t.x + t.w / 2 - w / 2;
+    if (x + w > m.x + m.w - 4)
+        x = m.x + m.w - 4 - w;
+    if (x < m.x + 4)
+        x = m.x + 4;
+    return gfx_rect_make(x, t.y + t.h + 6, w, 24);
+}
+
+static void menu_draw_level(struct gfx_surface *s, int level)
+{
+    const struct menu_level *L = &menu.level[level];
+    struct gfx_rect r = L->rect;
+    bool classic = menu_classic();
+    uint32_t text = classic ? TEXT_DARK : FLAT_TEXT;
+    uint32_t dim = classic ? gfx_rgb(0xA0, 0xA0, 0xA0) : look.disabled;
+    uint32_t quiet = classic ? gfx_rgb(0x6D, 0x6D, 0x6D) : FLAT_TEXT_DIM;
+    if (classic) {
+        draw_popup_shadow(s, r, 0);
+        gfx_fill_rect(s, r, gfx_rgb(0xF0, 0xF0, 0xF0));
+        gfx_draw_rect(s, r, 1, gfx_rgb(0x97, 0x97, 0x97));
+        int32_t top = r.y + 2 + menu_toolbar(level);
+        /* The classic icon column on the left, set off by a line. */
+        gfx_draw_vline(s, r.x + 28, top, r.y + r.h - 2 - top, gfx_rgb(0xE2, 0xE3, 0xE3));
+        gfx_draw_vline(s, r.x + 29, top, r.y + r.h - 2 - top, gfx_rgb(0xFF, 0xFF, 0xFF));
+    } else {
+        /* Flat, like the panel's other flyouts, in the person's theme. */
+        draw_popup_shadow(s, r, 8);
+        draw_flyout(s, r, 8);
+    }
+    if (level == 0 && menu.tool_count > 0) {
+        for (int i = 0; i < menu.tool_count; i++) {
+            struct gfx_rect t = menu_tool_rect(i);
+            bool hot = i == menu.tool_hover && !menu.tools[i].disabled;
+            if (hot && classic)
+                draw_selection(s, t);
+            else if (hot)
+                draw_flat_hover(s, t, 6, false);
+            kui_mark_draw(s, t, (enum kui_mark)menu.tools[i].mark,
+                          menu.tools[i].disabled ? dim : text, 100);
+        }
+        int32_t y = r.y + MENU_PAD + MENU_TOOLBAR - 2;
+        gfx_draw_hline(s, r.x + 1, y, r.w - 2,
+                       classic ? gfx_rgb(0xE0, 0xE0, 0xE0) : shell_line(0x40));
+    }
+    for (int i = 0; i < L->count; i++) {
+        const struct menu_item *it = &L->items[i];
+        int32_t y = menu_item_y(level, i);
+        if (it->label == NULL) {
+            if (classic) {
+                gfx_draw_hline(s, r.x + 30, y + 4, r.w - 33, gfx_rgb(0xE0, 0xE0, 0xE0));
+                gfx_draw_hline(s, r.x + 30, y + 5, r.w - 33, gfx_rgb(0xFF, 0xFF, 0xFF));
+            } else {
+                gfx_draw_hline(s, r.x + 10, y + 4, r.w - 20, shell_line(0x40));
+            }
+            continue;
+        }
+        struct gfx_rect row = gfx_rect_make(r.x + MENU_PAD, y, r.w - 2 * MENU_PAD, MENU_ROW);
+        bool open_sub = level + 1 < menu.depth && menu.level[level + 1].parent == i;
+        if ((i == L->hover || open_sub) && menu_usable(it) && !(level == 0 && menu.on_tools)) {
+            if (classic)
+                draw_selection(s, row);
+            else
+                draw_flat_hover(s, row, 5, false);
+        }
+        uint32_t ink = it->disabled && !it->bold ? dim : text;
+        struct gfx_rect lead = gfx_rect_make(r.x + (classic ? 4 : 8), y, 22, MENU_ROW);
+        if (it->checked) {
+            kui_mark_draw(s, lead, KUI_MARK_CHECK, ink, 100);
+        } else if (it->chosen) {
+            gfx_fill_circle(s, (float)lead.x + 11.0f, (float)y + MENU_ROW / 2.0f, 3.0f, ink);
+        } else if (it->icon != NULL) {
+            const struct app_icon *pic = icon_get(it->icon);
+            if (pic != NULL)
+                gfx_blend(s, lead.x + 3, y + (MENU_ROW - 16) / 2, &pic->small,
+                          gfx_surface_rect(&pic->small), it->disabled ? 120 : 255);
+        } else if (it->mark != 0) {
+            kui_mark_draw(s, lead, (enum kui_mark)it->mark, ink, 100);
+        }
+        int32_t right = r.x + r.w - 12 - (it->sub != NULL || L->count == 0 ? 0 : 0);
+        gfx_draw_text_in(s, menu_font(it), gfx_rect_make(r.x + L->label_x, y,
+                                                         right - (r.x + L->label_x), MENU_ROW),
+                         it->label, GFX_ALIGN_LEFT, ink);
+        if (it->keys != NULL)
+            gfx_draw_text_in(s, desktop.font, gfx_rect_make(r.x, y, r.w - 14, MENU_ROW),
+                             it->keys, GFX_ALIGN_RIGHT, it->disabled ? dim : quiet);
+        if (it->sub != NULL)
+            kui_mark_draw(s, gfx_rect_make(r.x + r.w - 24, y + 9, 10, 10),
+                          KUI_MARK_CHEVRON_RIGHT, it->disabled ? dim : quiet, 100);
+    }
+}
+
+static void menu_draw(struct gfx_surface *s)
+{
+    for (int l = 0; l < menu.depth; l++)
+        menu_draw_level(s, l);
+    if (menu.tool_hover >= 0 && menu.tools[menu.tool_hover].name != NULL) {
+        struct gfx_rect t = menu_tip_rect(menu.tool_hover);
+        bool classic = menu_classic();
+        gfx_fill_round_rect(s, t, classic ? 0 : 4,
+                            classic ? gfx_rgb(0xFF, 0xFF, 0xE1) : look.flyout_edge);
+        if (classic)
+            gfx_draw_rect(s, t, 1, gfx_rgb(0x76, 0x76, 0x76));
+        gfx_draw_text_in(s, desktop.font, t, menu.tools[menu.tool_hover].name, GFX_ALIGN_CENTER,
+                         classic ? TEXT_DARK : FLAT_TEXT);
+    }
+}
+
+/* Close the levels below `level` (it stays). */
+static void menu_trim(int level)
+{
+    if (menu.depth > level + 1) {
+        menu_damage();
+        menu.depth = level + 1;
+    }
+}
+
+/* Open item i's submenu of `level` as the next level; `keyed`: the keys
+ * go into it (its first usable item). */
+static void menu_open_sub(int level, int i, bool keyed)
+{
+    const struct menu_item *it = &menu.level[level].items[i];
+    if (!menu_usable(it) || it->sub == NULL || level + 1 >= MENU_LEVELS)
+        return;
+    if (menu.depth > level + 1 && menu.level[level + 1].parent == i) {
+        menu_trim(level + 1);
+    } else {
+        menu_trim(level);
+        struct menu_level *S = &menu.level[level + 1];
+        S->items = it->sub;
+        S->count = it->sub_count;
+        S->parent = i;
+        S->hover = -1;
+        struct gfx_rect from = menu.level[level].rect;
+        from.y = menu_item_y(level, i) - MENU_PAD;
+        menu_place(level + 1, 0, from.y, false, &from);
+        menu.depth = level + 2;
+    }
+    if (keyed) {
+        struct menu_level *S = &menu.level[level + 1];
+        S->hover = -1;
+        for (int k = 0; k < S->count; k++)
+            if (menu_usable(&S->items[k])) {
+                S->hover = k;
+                break;
+            }
+    }
+    menu_damage();
+}
+
+static void menu_choose_value(int value)
+{
+    void (*chosen)(int, void *) = menu.chosen;
+    void *context = menu.context;
+    menu_close();
+    popup_close();
+    if (chosen != NULL && value >= 0)
+        chosen(value, context);
+}
+
+static void menu_choose(int level, int index)
+{
+    if (index < 0 || index >= menu.level[level].count)
+        return;
+    const struct menu_item *it = &menu.level[level].items[index];
+    if (!menu_usable(it))
+        return;
+    if (it->sub != NULL) {
+        menu_open_sub(level, index, true);
+        return;
+    }
+    int value = it->id != 0 ? it->id : level == 0 ? index : -1;
+    if (value < 0) {
+        program_log(LOG_PROBLEM, "desktop: the menu item \"%s\" has no id: nothing done", it->label);
+        menu_close();
+        return;
+    }
+    menu_choose_value(value);
+}
+
+static void menu_choose_tool(int i)
+{
+    if (i < 0 || i >= menu.tool_count || menu.tools[i].disabled)
+        return;
+    menu_choose_value(menu.tools[i].id);
+}
+
+/* The level and item (or tool, as -1 - k) under (x, y); false if none. */
+static bool menu_hit(int32_t x, int32_t y, int *level, int *item)
+{
+    for (int l = menu.depth - 1; l >= 0; l--) {
+        const struct menu_level *L = &menu.level[l];
+        if (!gfx_rect_contains(L->rect, x, y))
+            continue;
+        *level = l;
+        *item = -1;
+        if (l == 0)
+            for (int k = 0; k < menu.tool_count; k++)
+                if (gfx_rect_contains(menu_tool_rect(k), x, y)) {
+                    *item = -1 - k;
+                    return true;
+                }
+        for (int i = 0; i < L->count; i++) {
+            int32_t top = menu_item_y(l, i);
+            int32_t h = L->items[i].label == NULL ? MENU_SEPARATOR : MENU_ROW;
+            if (y >= top && y < top + h) {
+                *item = menu_usable(&L->items[i]) ? i : -1;
+                break;
+            }
+        }
+        if (*item == -1)
+            *item = INT32_MIN;          /* in the menu, on nothing usable */
+        return true;
+    }
+    return false;
+}
+
+static void menu_pointer(int level, int item, const struct input_event *e)
+{
+    int tool = item < 0 && item != INT32_MIN ? -1 - item : -1;
+    if (tool != menu.tool_hover) {
+        menu.tool_hover = tool;
+        menu_damage();
+    }
+    if (tool >= 0) {
+        menu.on_tools = false;
+        if ((e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT))
+            menu_choose_tool(tool);
+        return;
+    }
+    int i = item >= 0 ? item : -1;
+    struct menu_level *L = &menu.level[level];
+    if (i != L->hover || menu.on_tools) {
+        menu.on_tools = false;
+        L->hover = i;
+        if (i >= 0 && L->items[i].sub != NULL)
+            menu_open_sub(level, i, false);     /* pointing at it opens it */
+        else if (i >= 0)
+            menu_trim(level);                   /* another item: its submenu goes */
+        menu_damage();
+    }
+    bool pressed = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
+    bool released = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
+    if (i >= 0 && L->items[i].sub != NULL && pressed)
+        menu_open_sub(level, i, false);
+    else if (i >= 0 && L->items[i].sub == NULL && released)
+        menu_choose(level, i);
+}
+
+/* The next usable item of `level` from `from` in direction `step`; -1
+ * past the end (no wrapping past the tool row: Up from the first item
+ * goes there). */
+static int menu_next(int level, int from, int step)
+{
+    const struct menu_level *L = &menu.level[level];
+    for (int i = from + step; i >= 0 && i < L->count; i += step)
+        if (menu_usable(&L->items[i]))
+            return i;
+    return -1;
+}
+
+static void menu_tool_step(int step)
+{
+    int i = menu.tool_hover;
+    for (int tries = 0; tries < menu.tool_count; tries++) {
+        i = (i + step + menu.tool_count) % menu.tool_count;
+        if (!menu.tools[i].disabled)
+            break;
+    }
+    menu.tool_hover = i;
+}
+
+static bool menu_key(const struct input_event *e)
+{
+    if (e->action == KEY_ACTION_RELEASE)
+        return true;
+    int level = menu.depth - 1;
+    struct menu_level *L = &menu.level[level];
+    if (menu.on_tools) {
+        switch (e->key) {
+        case KEY_LEFT:  menu_tool_step(-1); break;
+        case KEY_RIGHT: menu_tool_step(1); break;
+        case KEY_DOWN:
+        case KEY_TAB:
+            menu.on_tools = false;
+            menu.tool_hover = -1;
+            menu.level[0].hover = menu_next(0, -1, 1);
+            break;
+        case KEY_ENTER: case KEY_KP_ENTER: case KEY_SPACE:
+            menu_choose_tool(menu.tool_hover);
+            return true;
+        case KEY_ESCAPE:
+            menu_close();
+            return true;
+        default:
+            break;
+        }
+        menu_damage();
+        return true;
+    }
+    switch (e->key) {
+    case KEY_DOWN:
+    case KEY_UP: {
+        int step = e->key == KEY_DOWN ? 1 : -1;
+        int next = menu_next(level, L->hover < 0 && step < 0 ? L->count : L->hover, step);
+        if (next >= 0) {
+            L->hover = next;
+            menu_trim(level);
+        } else if (step < 0 && level == 0 && menu.tool_count > 0) {
+            menu.on_tools = true;               /* Up from the top: the tools */
+            menu.tool_hover = -1;
+            menu_tool_step(1);
+            L->hover = -1;
+        } else if (L->hover < 0) {
+            L->hover = menu_next(level, step > 0 ? -1 : L->count, step);
+        }
+        break;
+    }
+    case KEY_HOME:
+        L->hover = menu_next(level, -1, 1);
+        break;
+    case KEY_END:
+        L->hover = menu_next(level, L->count, -1);
+        break;
+    case KEY_RIGHT:
+        if (L->hover >= 0 && L->items[L->hover].sub != NULL)
+            menu_open_sub(level, L->hover, true);
+        break;
+    case KEY_LEFT:
+        if (level > 0)
+            menu_trim(level - 1);
+        break;
+    case KEY_ENTER: case KEY_KP_ENTER: case KEY_SPACE:
+        menu_choose(level, L->hover);
+        return true;
+    case KEY_ESCAPE:
+        if (level > 0)
+            menu_trim(level - 1);               /* one level at a time */
+        else
+            menu_close();
+        return true;
+    default:
+        break;
+    }
+    menu_damage();
+    return true;
+}
+
+void menu_open_tools(int32_t x, int32_t y, bool above, const struct menu_tool *tools,
+                     int tool_count, const struct menu_item *items, int count,
+                     void (*chosen)(int index, void *context), void *context)
+{
+    if (menu.open)
+        menu_close();
+    memset(&menu, 0, sizeof menu);
+    menu_pool_used = 0;
+    if (tools == NULL || tool_count < 0)
+        tool_count = 0;
+    if (tool_count > MENU_TOOLS)
+        tool_count = MENU_TOOLS;
+    memcpy(menu.tools, tools, (size_t)tool_count * sizeof *tools);
+    menu.tool_count = tool_count;
+    menu.tool_hover = -1;
+    menu.chosen = chosen;
+    menu.context = context;
+    const struct menu_item *copy = menu_copy(items, count, 0);
+    if (copy == NULL && tool_count == 0)
+        return;                         /* nothing to show */
+    menu.level[0].items = copy;
+    menu.level[0].count = copy == NULL ? 0 : count > MENU_MAX ? MENU_MAX : count;
+    menu.level[0].hover = -1;
+    menu.level[0].parent = -1;
+    menu.depth = 1;
+    menu_place(0, x, y, above, NULL);
     menu.open = true;
-    damage(gfx_rect_make(x - 14, y - 14, width + 28, height + 28));
+    menu_damage();
+}
+
+void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
+               void (*chosen)(int index, void *context), void *context)
+{
+    menu_open_tools(x, y, above, NULL, 0, items, count, chosen, context);
 }
 
 bool menu_is_open(void)
@@ -620,9 +1014,11 @@ void menu_close(void)
 {
     if (!menu.open)
         return;
+    menu_damage();
+    if (menu.tool_hover >= 0)
+        damage(menu_tip_rect(menu.tool_hover));
     menu.open = false;
-    struct gfx_rect r = menu.rect;
-    damage(gfx_rect_make(r.x - 14, r.y - 14, r.w + 28, r.h + 28));
+    menu.depth = 0;
 }
 
 void menu_layer_draw(struct gfx_surface *s)
@@ -635,13 +1031,24 @@ bool menu_layer_pointer(const struct input_event *e)
 {
     if (!menu.open)
         return false;
-    if (gfx_rect_contains(menu.rect, e->x, e->y)) {
-        menu_pointer(e);
+    int level, item;
+    if (menu_hit(e->x, e->y, &level, &item)) {
+        if (menu.tool_hover >= 0)
+            damage(menu_tip_rect(menu.tool_hover));
+        menu_pointer(level, item, e);
         return true;
     }
-    if (menu.hover >= 0) {
-        menu.hover = -1;
-        damage(menu.rect);
+    if (menu.tool_hover >= 0) {
+        damage(menu_tip_rect(menu.tool_hover));
+        menu.tool_hover = -1;
+        menu_damage();
+    }
+    /* Off every level: the deepest's hover goes (its submenus stay open,
+     * so the pointer can travel to one across a gap). */
+    struct menu_level *L = &menu.level[menu.depth - 1];
+    if (L->hover >= 0 && L->items[L->hover].sub == NULL) {
+        L->hover = -1;
+        menu_damage();
     }
     /* A press outside closes the menu and is used up: the pop-up under it
      * (or the window) doesn't also take it. */
@@ -655,5 +1062,32 @@ bool menu_layer_key(const struct input_event *e)
     if (!menu.open)
         return false;
     menu_key(e);
+    return true;
+}
+
+int menu_levels(struct gfx_rect *rects, int max)
+{
+    if (!menu.open)
+        return -1;
+    for (int l = 0; l < menu.depth && l < max; l++)
+        rects[l] = menu.level[l].rect;
+    return menu.depth;
+}
+
+bool menu_press(int level, int item)
+{
+    if (!menu.open || level < 0 || level >= menu.depth)
+        return false;
+    if (item < 0) {
+        int k = -1 - item;
+        if (level != 0 || k >= menu.tool_count || menu.tools[k].disabled)
+            return false;
+        menu_choose_tool(k);
+        return true;
+    }
+    if (item >= menu.level[level].count || !menu_usable(&menu.level[level].items[item]))
+        return false;
+    menu.level[level].hover = item;
+    menu_choose(level, item);
     return true;
 }

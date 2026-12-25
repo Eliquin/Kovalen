@@ -31,6 +31,9 @@
  *     program can't fill our handle table.
  */
 #include "desktop.h"
+#include "fileops/fileops.h"
+#include "app_catalog.h"
+#include "kui/kui.h"
 #include "golden.h"
 #include "desktop_prefs.h"
 #include "startup.h"
@@ -780,43 +783,132 @@ static void set_cursor(enum wm_cursor cursor, int32_t x, int32_t y)
 }
 
 /* The menu of the empty desktop. Indexes into its items, below. */
-enum { DM_NEW_FOLDER, DM_NEW_TEXT, DM_PASTE, DM_SEPARATOR_ICONS, DM_SORT_NAME, DM_ALIGN,
-       DM_SEPARATOR0, DM_FILES, DM_TERMINAL, DM_TASKMGR, DM_RUN, DM_SEPARATOR1,
-       DM_SHOW_DESKTOP, DM_REFRESH, DM_SEPARATOR2, DM_PROPERTIES, DM_ABOUT, DM_COUNT };
+/* The empty desktop's right-click menu (the owner's design, 25 December
+ * 2026: the reference's order, our look): what `chosen` gets. Apps of the
+ * Open > menu come as DM_APP + their index in apps[]. */
+enum { DM_NONE, DM_ALIGN, DM_SHOW_DESKTOP, DM_SORT_NAME, DM_SORT_DATE, DM_SORT_TYPE,
+       DM_SORT_SIZE, DM_REFRESH, DM_PASTE, DM_NEW_FOLDER, DM_NEW_TEXT, DM_SETTINGS,
+       DM_TERMINAL, DM_ALL_APPS, DM_APP = 1000 };
 
-/* The catalog entry that starts `program`, or -1. */
-static int app_for_program(const char *program)
-{
-    for (int i = 0; i < app_count; i++)
-        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0 &&
-            apps[i].argument == NULL)
-            return i;
-    return -1;
-}
 
-static void desktop_menu_chosen(int index, void *context)
+static void desktop_menu_chosen(int id, void *context)
 {
     (void)context;
-    switch (index) {
+    if (id >= DM_APP && id < DM_APP + app_count) {
+        app_launch(id - DM_APP, NULL);
+        return;
+    }
+    switch (id) {
+    case DM_ALIGN:        icons_align(); break;
+    case DM_SHOW_DESKTOP: windows_show_desktop(); break;
+    case DM_SORT_NAME:    icons_sort(SORT_NAME); break;
+    case DM_SORT_DATE:    icons_sort(SORT_DATE); break;
+    case DM_SORT_TYPE:    icons_sort(SORT_TYPE); break;
+    case DM_SORT_SIZE:    icons_sort(SORT_SIZE); break;
+    case DM_REFRESH:      icons_init(); damage_all(); break;
+    case DM_PASTE:        icons_paste(); break;
     case DM_NEW_FOLDER:   icons_new_item(true); break;
     case DM_NEW_TEXT:     icons_new_item(false); break;
-    case DM_PASTE:        icons_paste(); break;
-    case DM_SORT_NAME:    icons_sort_by_name(); break;
-    case DM_ALIGN:        icons_align(); break;
-    case DM_FILES:        app_launch(app_for_program("files"), NULL); break;
-    case DM_TERMINAL:     app_launch(app_for_program("terminal"), NULL); break;
-    case DM_TASKMGR:      app_launch(app_for_program("taskmgr"), NULL); break;
-    case DM_RUN:          run_dialog_open(); break;
-    case DM_SHOW_DESKTOP: windows_show_desktop(); break;
-    case DM_REFRESH:      icons_init(); damage_all(); break;
-    case DM_PROPERTIES:
-        /* "Computer": every volume, the root's permissions. */
-        if (program_launch("files --properties /") < 0)
-            message_box("Properties", "The Properties window couldn't be opened.", "info");
+    case DM_SETTINGS:     app_launch(app_index_of("settings"), NULL); break;
+    case DM_TERMINAL: {
+        /* The Terminal, in the desktop's folder (its own home without one). */
+        const char *folder = icons_folder();
+        app_launch(app_index_of("terminal"), folder);
         break;
-    case DM_ABOUT:        about_open(); break;
+    }
+    case DM_ALL_APPS:     main_menu_toggle(); break;
     default:              break;
     }
+}
+
+/* The picture beside a category in Open >: one of its own apps' look. */
+static const char *category_icon(enum app_category c)
+{
+    switch (c) {
+    case APP_CATEGORY_SYSTEM:      return "taskmgr";
+    case APP_CATEGORY_MEDIA:       return "music";
+    case APP_CATEGORY_OFFICE:      return "notepad";
+    case APP_CATEGORY_ACCESSORIES: return "snip";
+    default:                       return NULL;     /* games: the apps mark */
+    }
+}
+
+/* Open >: each category that has apps, with its apps in the catalogue's
+ * order, then All apps... (the Start menu or the launcher). Fills `out`
+ * (APP_CATEGORY_COUNT + 2 rows at most) from the static tables below. */
+static int open_menu_items(struct menu_item *out)
+{
+    static struct menu_item per[APP_CATEGORY_COUNT][MENU_MAX];
+    static const enum app_category order[] = { APP_CATEGORY_SYSTEM, APP_CATEGORY_MEDIA,
+                                               APP_CATEGORY_OFFICE, APP_CATEGORY_ACCESSORIES,
+                                               APP_CATEGORY_GAMES };
+    int counts[APP_CATEGORY_COUNT] = { 0 };
+    for (int i = 0; i < app_count; i++) {
+        /* Run... and About Kovalen are the desktop's own, not apps */
+        if (apps[i].program == NULL || apps[i].category >= APP_CATEGORY_COUNT)
+            continue;
+        int c = apps[i].category;
+        if (counts[c] < MENU_MAX)
+            per[c][counts[c]++] = (struct menu_item){ .label = apps[i].name,
+                                                      .icon = apps[i].icon, .id = DM_APP + i };
+    }
+    int n = 0;
+    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++) {
+        enum app_category c = order[k];
+        if (counts[c] == 0)
+            continue;
+        out[n++] = (struct menu_item){ .label = app_category_title(c), .icon = category_icon(c),
+                                       .mark = category_icon(c) == NULL ? KUI_MARK_APPS : 0,
+                                       .sub = per[c], .sub_count = counts[c], .id = DM_NONE };
+    }
+    out[n++] = (struct menu_item){ .label = NULL };
+    out[n++] = (struct menu_item){ .label = "All apps...", .id = DM_ALL_APPS };
+    return n;
+}
+
+void desktop_menu_open(int32_t x, int32_t y)
+{
+    bool icons = icons_available();
+    enum sort_key by = icons_sort_key();
+    const struct menu_item view[] = {
+        { .label = "Align icons to grid", .mark = KUI_MARK_GRID, .disabled = !icons,
+          .id = DM_ALIGN },
+        { .label = "Show desktop", .mark = KUI_MARK_DESKTOP, .keys = "Super+D",
+          .id = DM_SHOW_DESKTOP },
+    };
+    const struct menu_item sort[] = {
+        { .label = "Name", .chosen = by == SORT_NAME, .disabled = !icons, .id = DM_SORT_NAME },
+        { .label = "Date modified", .chosen = by == SORT_DATE, .disabled = !icons,
+          .id = DM_SORT_DATE },
+        { .label = "Type", .chosen = by == SORT_TYPE, .disabled = !icons, .id = DM_SORT_TYPE },
+        { .label = "Size", .chosen = by == SORT_SIZE, .disabled = !icons, .id = DM_SORT_SIZE },
+    };
+    const struct menu_item fresh[] = {
+        { .label = "Folder", .mark = KUI_MARK_FOLDER, .keys = "Ctrl+Shift+N", .disabled = !icons,
+          .id = DM_NEW_FOLDER },
+        { .label = "Text file", .mark = KUI_MARK_FILE, .disabled = !icons, .id = DM_NEW_TEXT },
+    };
+    struct menu_item open[APP_CATEGORY_COUNT + 2];
+    int open_count = open_menu_items(open);
+    const struct menu_item items[] = {
+        { .label = "View", .mark = KUI_MARK_GRID, .sub = view, .sub_count = 2 },
+        { .label = "Sort by", .mark = KUI_MARK_SORT, .sub = sort, .sub_count = 4,
+          .disabled = !icons },
+        { .label = "Refresh", .mark = KUI_MARK_REFRESH, .keys = "F5", .disabled = !icons,
+          .id = DM_REFRESH },
+        { .label = NULL },
+        { .label = "Paste", .mark = KUI_MARK_PASTE, .keys = "Ctrl+V",
+          .disabled = !icons || !icons_can_paste(), .id = DM_PASTE },
+        { .label = "New", .mark = KUI_MARK_NEW, .sub = fresh, .sub_count = 2,
+          .disabled = !icons },
+        { .label = NULL },
+        { .label = "Open", .mark = KUI_MARK_APPS, .sub = open, .sub_count = open_count },
+        { .label = "Settings", .mark = KUI_MARK_GEAR, .id = DM_SETTINGS },
+        { .label = NULL },
+        { .label = "Open in Terminal", .mark = KUI_MARK_TERMINAL, .id = DM_TERMINAL },
+    };
+    menu_open(x, y, false, items, (int)(sizeof items / sizeof items[0]), desktop_menu_chosen,
+              NULL);
 }
 
 /* The pointer's shape at (x, y): arrows on the bar and pop-ups, else
@@ -918,27 +1010,7 @@ static void on_pointer(const struct input_event *e)
         } else if ((e->changed & BUTTON_RIGHT) &&
                    !(e->buttons & BUTTON_RIGHT)) {
             /* Right-click on the empty desktop. */
-            bool icons = icons_available();
-            struct menu_item items[DM_COUNT] = {
-                [DM_NEW_FOLDER]   = { "New folder", !icons, false },
-                [DM_NEW_TEXT]     = { "New text file", !icons, false },
-                [DM_PASTE]        = { "Paste", !icons || !icons_can_paste(), false },
-                [DM_SEPARATOR_ICONS] = { NULL, false, false },
-                [DM_SORT_NAME]    = { "Sort by name", !icons, false },
-                [DM_ALIGN]        = { "Align to grid", !icons, false },
-                [DM_SEPARATOR0]   = { NULL, false, false },
-                [DM_FILES]        = { "Open Files", false, true },
-                [DM_TERMINAL]     = { "Open terminal", false, false },
-                [DM_TASKMGR]      = { "Task Manager", false, false },
-                [DM_RUN]          = { "Run...", false, false },
-                [DM_SEPARATOR1]   = { NULL, false, false },
-                [DM_SHOW_DESKTOP] = { "Show desktop", false, false },
-                [DM_REFRESH]      = { "Refresh", false, false },
-                [DM_SEPARATOR2]   = { NULL, false, false },
-                [DM_PROPERTIES]   = { "Computer properties", false, false },
-                [DM_ABOUT]        = { "About Kovalen", false, false },
-            };
-            menu_open(e->x, e->y, false, items, DM_COUNT, desktop_menu_chosen, NULL);
+            desktop_menu_open(e->x, e->y);
         }
     }
 cursor:
@@ -1136,6 +1208,8 @@ static void prefs_load(void)
         if (err < 0)
             printf("desktop: can't switch to the keyboard layout '%s': %s\n", layout,
                    error_name(err));
+        else
+            vkeys_layout_changed();     /* the on-screen keys follow now (K788) */
     }
 }
 

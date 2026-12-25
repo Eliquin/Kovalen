@@ -1858,12 +1858,15 @@ static void test_window_scene(void)
     r = kui_act(ui, view_item_id(index_of("notes.txt")), KUI_ACT_MENU, KUI_SOURCE_PERSON, 0);
     step(a);
     CHECK(r == 0 && menu_is_open(), "the item's menu opens: %s", error_name(r));
-    int trash_item = menu_find(CMD_TRASH);
-    CHECK(trash_item >= 0, "the menu has Move to Trash");
-    if (trash_item >= 0) {
-        r = kui_act(ui, menu_item_id(trash_item), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    int trash_tool = menu_tool_find(CMD_TRASH);
+    CHECK(trash_tool >= 0, "the menu's tool row has Move to Trash");
+    if (trash_tool >= 0) {
+        r = kui_act(ui, menu_tool_id(trash_tool), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
         CHECK(r == -EACCES, "an agent can't press it: %s", error_name(r));
+        CHECK(menu_is_open(), "and the menu stays open after the refusal");
     }
+    CHECK(menu_find(CMD_COPY_PATH) >= 0 && menu_find(CMD_PROPERTIES) >= 0 &&
+          menu_find(CMD_CREATE_SHORTCUT) >= 0, "Copy path, Properties, Create shortcut");
     key_event(a, KUI_KEY_ESCAPE, 0);
     CHECK(!menu_is_open(), "Esc closes the menu");
 
@@ -2373,6 +2376,23 @@ static void test_window_files(void)
               error_name(r));
     }
 
+    /* K803: Copy m1.txt, select the folder "other", Paste into it (an
+     * agent may: the folder is the person's own). Only offered for one
+     * folder; the view stays where it is. */
+    key_event(a, KUI_KEY_F5, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("other") >= 0 && index_of("m1.txt") >= 0);
+    click(a, view_item_id(index_of("m1.txt")), 0);
+    CHECK(!command_enabled(CMD_PASTE_INTO), "no Paste into for a file");
+    command_run(CMD_COPY);
+    click(a, view_item_id(index_of("other")), 0);
+    CHECK(command_enabled(CMD_PASTE_INTO), "Paste into for the one selected folder");
+    r = kui_act(ui, view_command_id(CMD_PASTE_INTO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    STEP_UNTIL(a, !job_running() && !load_pending() && exists(at("win/other/m1.txt")));
+    CHECK(r == 0 && exists(at("win/other/m1.txt")) && exists(at("win/m1.txt")) &&
+          strcmp(app.list.path, at("win")) == 0, "pasted into the folder, the view stays: %s",
+          error_name(r));
+    CHECK(file_delete(at("win/other/m1.txt")) == 0, "the copy removed again");
+
     /* An agent can't run a program by opening it: not one in /bin, and
      * not an ELF file dressed up as notes.txt (it would run as itself).
      * The person can. (Enter and double-click are the list's ACTIVATE.) */
@@ -2779,7 +2799,7 @@ static void test_pictures(void)
     static const struct { const char *name; uint64_t expected; } scenes[FILES_SCENE_COUNT] = {
         [FILES_SCENE_LIST]       = { "list", 0xf0092f0e2a8ab2baull },
         [FILES_SCENE_ICONS]      = { "icons", 0xe11dda355967a8b6ull },
-        [FILES_SCENE_MENU]       = { "menu", 0xf023b239aeb123c5ull },
+        [FILES_SCENE_MENU]       = { "menu", 0x74b9d88041a4f97eull },
         [FILES_SCENE_COMPUTER]   = { "computer", 0x2996e4d523f3ba32ull },
         [FILES_SCENE_PROPERTIES] = { "properties", 0x5ef180534a839166ull },
     };

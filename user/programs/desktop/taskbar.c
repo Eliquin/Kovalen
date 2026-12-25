@@ -827,10 +827,9 @@ static void open_group_menu(int g)
 {
     struct group *grp = &groups[g];
     struct menu_item items[3] = {
-        { grp->app >= 0 ? apps[grp->app].name : grp->windows[0]->title,
-          grp->app < 0 || apps[grp->app].internal != NULL, true },
-        { NULL, false, false },
-        { grp->count > 1 ? "Close all windows" : "Close window", grp->count == 0, false },
+        { .label = grp->app >= 0 ? apps[grp->app].name : grp->windows[0]->title, .disabled = grp->app < 0 || apps[grp->app].internal != NULL, .bold = true },
+        { .label = NULL, .disabled = false, .bold = false },
+        { .label = grp->count > 1 ? "Close all windows" : "Close window", .disabled = grp->count == 0, .bold = false },
     };
     struct gfx_rect r = group_rect(g);
     menu_open(r.x, desktop.work.h - 2, true, items, grp->count > 0 ? 3 : 1,

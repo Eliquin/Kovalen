@@ -1646,6 +1646,7 @@ static bool pending_paste;
  * and the folder shown may have changed - into another account's, say. */
 static bool pending_paste_agent;
 static char pending_paste_folder[FILE_PATH_MAX];
+static char pending_paste_into[FILE_PATH_MAX];  /* "" or the selected folder (K803) */
 static bool pending_drop;
 /* A drop on the Trash place: delete_paths go to the Trash (run_pending). */
 static bool pending_trash_drop;
@@ -1777,11 +1778,14 @@ static bool foreign_refused(void)
     return app.foreign && agent_refused("putting things into another account's folder");
 }
 
-static void run_paste(void)
+static void run_paste(const char *into)
 {
     if (job_busy("Pasting") || !can_change_here() || foreign_refused() || !clipboard_load())
         return;
-    strlcpy(transfer.dest, app.list.path, sizeof transfer.dest);
+    /* A subfolder of the folder shown (K803) is on the same volume and in
+     * the same home, so the same checks hold; the transfer checks the
+     * folder itself again as it writes. */
+    strlcpy(transfer.dest, into != NULL ? into : app.list.path, sizeof transfer.dest);
     transfer.from_clipboard = true;
     run_transfer();
 }
@@ -2482,7 +2486,7 @@ void run_pending(void)
             set_status("Nothing was pasted: another folder is shown now. Paste again there if "
                        "that is meant.", true);
         else
-            run_paste();
+            run_paste(pending_paste_into[0] != '\0' ? pending_paste_into : NULL);
         app.agent = agent;
     }
     if (pending_drop) {
@@ -2788,6 +2792,9 @@ bool command_enabled(enum command c)
     case CMD_COPY:          return app.selected > 0;
     case CMD_PASTE:         return folder_view && !app.read_only && !app.in_trash &&
                                    (app.scene || clipboard_has(CLIPBOARD_FILES));
+    case CMD_PASTE_INTO:    return folder_view && !app.read_only && !app.in_trash &&
+                                   app.selected == 1 && kind == KIND_FOLDER &&
+                                   (app.scene || clipboard_has(CLIPBOARD_FILES));
     case CMD_RENAME:        return app.selected == 1 && !app.in_trash &&
                                    (!folder_view || !app.read_only);
     case CMD_TRASH:         return app.selected > 0 && !app.in_trash && app.trash[0] != '\0' &&
@@ -2852,6 +2859,7 @@ bool command_person_only(enum command c)
     case CMD_OPEN:
         return selection_has_program();
     case CMD_PASTE:
+    case CMD_PASTE_INTO:
         return app.foreign;
     case CMD_UNDO:
         return undo_trashes(&undos);
@@ -2903,6 +2911,12 @@ bool command_run(enum command c)
             clipboard_set(true);
         break;
     case CMD_COPY:          if (app.selected > 0) clipboard_set(false); break;
+    case CMD_PASTE_INTO:
+        if (!command_enabled(CMD_PASTE_INTO) || !primary_path(path)) {
+            set_status("Select one folder to paste into.", false);
+            break;
+        }
+        __attribute__((fallthrough));   /* the same checks, into that folder */
     case CMD_PASTE:
         if (foreign_refused())
             break;
@@ -2921,6 +2935,8 @@ bool command_run(enum command c)
             pending_paste = true;
             pending_paste_agent = app.agent;
             strlcpy(pending_paste_folder, app.list.path, sizeof pending_paste_folder);
+            strlcpy(pending_paste_into, c == CMD_PASTE_INTO ? path : "",
+                    sizeof pending_paste_into);
         }
         break;
     case CMD_RENAME:        rename_item(); break;
@@ -3030,8 +3046,16 @@ static struct menu_item place_item(const char *label, int action, bool enabled)
     return (struct menu_item){ .label = label, .action = action, .enabled = enabled };
 }
 
+/* A command's item with its icon (enum kui_mark). */
+static struct menu_item marked(enum command c, const char *shortcut, uint8_t mark)
+{
+    struct menu_item it = command_item(c, shortcut);
+    it.mark = mark;
+    return it;
+}
+
 /* Submenus must outlive menu_show(): they live here. */
-static struct menu_item open_with_items[5], sort_items[6], view_items[2];
+static struct menu_item open_with_items[5], sort_items[6], view_items[2], new_items[2];
 
 static int fill_sort_menu(void)
 {
@@ -3060,29 +3084,42 @@ static void fill_view_menu(void)
 void open_context_menu(int32_t x, int32_t y)
 {
     struct menu_item items[24];
-    int n = 0;
+    struct menu_tool tools[MENU_TOOLS_MAX];
+    int n = 0, tool_count = 0;
     if (app.mode == MODE_COMPUTER)
         return;
     long i = primary_item();
     static char name[FILE_NAME_MAX + 16];
     if (app.selected > 0 && app.in_trash) {
-        items[n] = command_item(CMD_RESTORE, NULL);
+        items[n] = marked(CMD_RESTORE, NULL, KUI_MARK_UNDO);
         items[n++].bold = true;
         items[n++] = separator;
-        items[n++] = command_item(CMD_COPY, "Ctrl+C");
-        items[n++] = command_item(CMD_COPY_PATH, NULL);
+        items[n++] = marked(CMD_COPY, "Ctrl+C", KUI_MARK_COPY);
+        items[n++] = marked(CMD_COPY_PATH, NULL, KUI_MARK_PATH);
         items[n++] = separator;
-        items[n] = command_item(CMD_DELETE, "Delete");
+        items[n] = marked(CMD_DELETE, "Delete", KUI_MARK_TRASH);
         items[n++].danger = true;
         items[n++] = separator;
-        items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
+        items[n++] = marked(CMD_PROPERTIES, "Alt+Enter", KUI_MARK_PROPERTIES);
     } else if (app.selected > 0 && i >= 0) {
+        /* The owner's design (25 December 2026): a tool row, then the
+         * items in the reference's order, each with its icon. */
         enum item_kind kind = (enum item_kind)app.list.items[i].kind;
-        items[n] = command_item(CMD_OPEN, "Enter");
+        static const struct { enum command c; uint8_t mark; const char *name; } row[] = {
+            { CMD_CUT, KUI_MARK_CUT, "Cut (Ctrl+X)" }, { CMD_COPY, KUI_MARK_COPY, "Copy (Ctrl+C)" },
+            { CMD_PASTE_INTO, KUI_MARK_PASTE, "Paste into this folder" },
+            { CMD_RENAME, KUI_MARK_RENAME, "Rename (F2)" },
+            { CMD_TRASH, KUI_MARK_TRASH, "Move to Trash (Delete)" },
+        };
+        for (size_t k = 0; k < sizeof row / sizeof row[0]; k++)
+            if (row[k].c != CMD_PASTE_INTO || kind == KIND_FOLDER)
+                tools[tool_count++] = (struct menu_tool){ row[k].mark, row[k].name, (int)row[k].c,
+                                                      command_enabled(row[k].c),
+                                                      command_person_only(row[k].c) };
+        items[n] = marked(CMD_OPEN, "Enter", KUI_MARK_OPEN);
         items[n++].bold = true;
         if (kind == KIND_FOLDER) {
-            items[n++] = command_item(CMD_OPEN_WINDOW, NULL);
-            items[n++] = command_item(CMD_TERMINAL, NULL);
+            items[n++] = marked(CMD_OPEN_WINDOW, NULL, KUI_MARK_LIST);
         } else {
             int k = 0;
             open_with_items[k++] = command_item(CMD_OPEN_NOTEPAD, NULL);
@@ -3094,85 +3131,86 @@ void open_context_menu(int32_t x, int32_t y)
                 open_with_items[k++] = command_item(CMD_OPEN_MUSIC, NULL);
             if (kind == KIND_VIDEO)
                 open_with_items[k++] = command_item(CMD_OPEN_VIDEO, NULL);
-            items[n] = command_item(CMD_OPEN_NOTEPAD, NULL);
+            items[n] = marked(CMD_OPEN_NOTEPAD, NULL, KUI_MARK_LIST);
             items[n].label = "Open with";
             items[n].enabled = app.selected == 1;
             items[n].submenu = open_with_items;
             items[n++].submenu_count = k;
         }
         if (app.list.virtual_view)
-            items[n++] = command_item(CMD_OPEN_LOCATION, NULL);
-        /* Kondensar: extract an archive, compress anything. */
+            items[n++] = marked(CMD_OPEN_LOCATION, NULL, KUI_MARK_FOLDER);
+        if (kind == KIND_SHORTCUT)
+            items[n++] = marked(CMD_SHORTCUT_TARGET, NULL, KUI_MARK_FOLDER);
+        /* Kondensar: extract an archive, install an app, compress anything. */
         unsigned archive = selection_archive_actions();
-        if (archive != 0)
-            items[n++] = separator;
         if (archive & ARCHIVE_EXTRACT) {
-            items[n++] = command_item(CMD_EXTRACT_HERE, NULL);
-            items[n++] = command_item(CMD_EXTRACT_TO, NULL);
+            items[n++] = marked(CMD_EXTRACT_HERE, NULL, KUI_MARK_ARCHIVE);
+            items[n++] = marked(CMD_EXTRACT_TO, NULL, KUI_MARK_ARCHIVE);
         }
         if (archive & ARCHIVE_INSTALL)
-            items[n++] = command_item(CMD_INSTALL_APP, NULL);
+            items[n++] = marked(CMD_INSTALL_APP, NULL, KUI_MARK_ARCHIVE);
         if (archive & ARCHIVE_COMPRESS)
-            items[n++] = command_item(CMD_COMPRESS, NULL);
+            items[n++] = marked(CMD_COMPRESS, NULL, KUI_MARK_ARCHIVE);
+        items[n++] = marked(CMD_COPY_PATH, NULL, KUI_MARK_PATH);
+        items[n++] = marked(CMD_PROPERTIES, "Alt+Enter", KUI_MARK_PROPERTIES);
+        if (kind == KIND_FOLDER) {
+            items[n++] = separator;
+            items[n++] = marked(CMD_TERMINAL, NULL, KUI_MARK_TERMINAL);
+        }
         items[n++] = separator;
-        items[n++] = command_item(CMD_CUT, "Ctrl+X");
-        items[n++] = command_item(CMD_COPY, "Ctrl+C");
-        items[n++] = command_item(CMD_CREATE_SHORTCUT, NULL);
-        items[n++] = command_item(CMD_SHORTCUT_DESKTOP, NULL);
-        if (kind == KIND_SHORTCUT)
-            items[n++] = command_item(CMD_SHORTCUT_TARGET, NULL);
-        items[n++] = separator;
-        items[n++] = command_item(CMD_RENAME, "F2");
-        items[n] = command_item(CMD_STAR, "Ctrl+D");
+        items[n++] = marked(CMD_CREATE_SHORTCUT, NULL, KUI_MARK_SHORTCUT);
+        items[n++] = marked(CMD_SHORTCUT_DESKTOP, NULL, KUI_MARK_DESKTOP);
+        items[n] = marked(CMD_STAR, "Ctrl+D", KUI_MARK_STAR);
         items[n++].label = selection_all_starred() ? "Unstar" : "Star";
-        items[n++] = command_item(CMD_COPY_PATH, NULL);
-        items[n++] = separator;
-        items[n++] = command_item(CMD_TRASH, "Delete");
-        items[n++] = separator;
-        items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
     } else {
-        const char *undo = undo_label(), *redo = redo_label();
-        if (undo != NULL) {
-            items[n] = command_item(CMD_UNDO, "Ctrl+Z");
-            items[n++].label = undo;
-        }
-        if (redo != NULL) {
-            items[n] = command_item(CMD_REDO, "Ctrl+Y");
-            items[n++].label = redo;
-        }
-        if (undo != NULL || redo != NULL)
-            items[n++] = separator;
-        if (!app.list.virtual_view && !app.in_trash) {
-            items[n++] = command_item(CMD_NEW_FOLDER, "Ctrl+Shift+N");
-            items[n++] = command_item(CMD_NEW_FILE, NULL);
-            items[n++] = separator;
-            items[n++] = command_item(CMD_PASTE, "Ctrl+V");
-        }
-        items[n++] = command_item(CMD_SELECT_ALL, "Ctrl+A");
-        items[n++] = command_item(CMD_INVERT_SELECTION, "Ctrl+I");
-        items[n++] = separator;
+        /* The folder's own menu: View, Sort by, Refresh | Paste, Undo,
+         * New | Open in Terminal, Properties. */
+        fill_view_menu();
+        items[n] = marked(CMD_VIEW_ICONS, NULL, KUI_MARK_GRID);
+        items[n].label = "View";
+        items[n].submenu = view_items;
+        items[n++].submenu_count = 2;
         if (app.mode != MODE_RECENT) {
             int k = fill_sort_menu();
-            items[n] = command_item(CMD_SORT_NAME, NULL);
+            items[n] = marked(CMD_SORT_NAME, NULL, KUI_MARK_SORT);
             items[n].label = "Sort by";
             items[n].submenu = sort_items;
             items[n++].submenu_count = k;
         }
-        fill_view_menu();
-        items[n] = command_item(CMD_VIEW_ICONS, NULL);
-        items[n].label = "View as";
-        items[n].submenu = view_items;
-        items[n++].submenu_count = 2;
-        items[n++] = command_item(CMD_REFRESH, "F5");
+        items[n++] = marked(CMD_REFRESH, "F5", KUI_MARK_REFRESH);
+        items[n++] = separator;
+        bool here = !app.list.virtual_view && !app.in_trash;
+        if (here)
+            items[n++] = marked(CMD_PASTE, "Ctrl+V", KUI_MARK_PASTE);
+        const char *undo = undo_label(), *redo = redo_label();
+        if (undo != NULL) {
+            items[n] = marked(CMD_UNDO, "Ctrl+Z", KUI_MARK_UNDO);
+            items[n++].label = undo;
+        }
+        if (redo != NULL) {
+            items[n] = marked(CMD_REDO, "Ctrl+Y", 0);
+            items[n++].label = redo;
+        }
+        if (here) {
+            new_items[0] = marked(CMD_NEW_FOLDER, "Ctrl+Shift+N", KUI_MARK_FOLDER);
+            new_items[0].label = "Folder";
+            new_items[1] = marked(CMD_NEW_FILE, NULL, KUI_MARK_FILE);
+            new_items[1].label = "Text file";
+            items[n] = marked(CMD_NEW_FOLDER, NULL, KUI_MARK_NEW);
+            items[n].label = "New";
+            items[n].enabled = new_items[0].enabled || new_items[1].enabled;
+            items[n].submenu = new_items;
+            items[n++].submenu_count = 2;
+        }
         if (app.in_trash) {
             items[n++] = separator;
             items[n] = command_item(CMD_EMPTY_TRASH, NULL);
+            items[n].mark = KUI_MARK_TRASH;
             items[n++].danger = true;
         } else if (app.mode == MODE_FOLDER) {
             items[n++] = separator;
-            items[n++] = command_item(CMD_TERMINAL, NULL);
-            items[n++] = command_item(CMD_COPY_PATH, NULL);
-            items[n++] = command_item(CMD_PROPERTIES, "Alt+Enter");
+            items[n++] = marked(CMD_TERMINAL, NULL, KUI_MARK_TERMINAL);
+            items[n++] = marked(CMD_PROPERTIES, "Alt+Enter", KUI_MARK_PROPERTIES);
         }
     }
     if (app.selected == 1 && i >= 0)
@@ -3181,7 +3219,7 @@ void open_context_menu(int32_t x, int32_t y)
         snprintf(name, sizeof name, "Menu of %lu items", (unsigned long)app.selected);
     else
         strlcpy(name, "Menu of this folder", sizeof name);
-    menu_show(x, y, items, n, menu_action, name);
+    menu_show_tools(x, y, tools, tool_count, items, n, menu_action, name);
 }
 
 /* A drive's "Eject" / "Unmount" item, if it may be taken away. */

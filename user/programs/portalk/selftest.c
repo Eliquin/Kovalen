@@ -257,6 +257,54 @@ static void test_open(void)
     chooser_free(&c);
 }
 
+/* K800: a shortcut in the chooser stands for its target - a folder's
+ * opens that folder, a file's is the file chosen; a shortcut to a file of
+ * another type, or one that leads nowhere, isn't offered; choosing a
+ * folder takes a shortcut's target folder. */
+static void test_shortcuts(void)
+{
+    static struct chooser c;
+    char to_sub[FILE_PATH_MAX], to_c[FILE_PATH_MAX], to_png[FILE_PATH_MAX];
+    char gone[FILE_PATH_MAX];
+    CHECK_EQ(dir_create(DIR "/links"), 0);
+    CHECK_EQ(make_file(DIR "/links/gone.txt", "soon gone"), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/sub", to_sub, sizeof to_sub), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/sub/c.txt", to_c, sizeof to_c), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/b.png", to_png, sizeof to_png), 0);
+    CHECK_EQ(shortcut_create(DIR "/links", DIR "/links/gone.txt", gone, sizeof gone), 0);
+    CHECK_EQ(file_delete(DIR "/links/gone.txt"), 0);
+    ready(&c, WM_CHOOSE_OPEN, "txt", "", DIR "/links");
+    char names[256];
+    shown_names(&c, names, sizeof names);
+    CHECK(index_of(&c, path_name(to_sub)) >= 0 && index_of(&c, path_name(to_c)) >= 0);
+    CHECK(index_of(&c, path_name(to_png)) < 0 && index_of(&c, path_name(gone)) < 0);
+    kui_app *a = app_for(&c);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        send(a, &c, MSG_PICK, index_of(&c, path_name(to_sub)), KUI_WHAT_ACTIVATE, NULL);
+        CHECK_STR(c.folder, DIR "/sub");
+        chooser_go(&c, DIR "/links");
+        send(a, &c, MSG_PICK, index_of(&c, path_name(to_c)), KUI_WHAT_ACTIVATE, NULL);
+        CHECK_STR(accepted_path, DIR "/sub/c.txt");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+    ready(&c, WM_CHOOSE_FOLDER, "", "", DIR "/links");
+    shown_names(&c, names, sizeof names);
+    CHECK_STR(names, path_name(to_sub));          /* only the folder's shortcut */
+    a = app_for(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_PICK, 0, KUI_WHAT_PRESS, NULL);
+        send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+        CHECK_STR(c.result, DIR "/sub");
+        kui_app_destroy(a);
+    }
+    chooser_free(&c);
+    struct op_report r;
+    memset(&r, 0, sizeof r);
+    CHECK_EQ(delete_tree(DIR "/links", &r, NULL), 0);
+}
+
 /* The sidebar's places, pressed as a click presses them (each went to the
  * second place: kui sends a nav item's value as 1). */
 static void test_places(void)
@@ -791,6 +839,11 @@ static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q
         "Ca\xE2\x80\x8Bmera", "CAMERA\xEF\xBB\xBF", "Task  Manager", "calc",
         "Kernel", "A Program", "kovalen  security", "Administrator", "ROOT", "System",
         "portalk", "Desktop", "VoiceNotes", "brokenapp",
+        /* K730: other scripts' look-alike letters */
+        "\xD0\xA1\xD0\xB0mera",          /* Cyrillic С and а                      */
+        "C\xCE\xB1m\xD0\xB5r\xD0\xB0",   /* Greek α, Cyrillic е and а             */
+        "\xD0\xA1\xD0\x90\xD0\x9C\xD0\x95R\xD0\x90", /* СAМЕRА in capitals     */
+        "Vo\xC4\xB1" "ce Notes",        /* a dotless i                           */
     };
     for (size_t i = 0; i < sizeof lookalikes / sizeof lookalikes[0]; i++) {
         app_catalog_init(catalog);
@@ -813,6 +866,12 @@ static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q
     strlcpy(q->subject, "app:notes", sizeof q->subject);
     micask_init(m, q);
     CHECK_STR(m->who, "\"Caf\xC3\xA9 Notes\" wants to use the microphone");
+    /* A real Cyrillic title that passes for nothing is shown as it is:
+     * only the letters that look Latin are compared as Latin (K730). */
+    app_catalog_init(catalog);
+    CHECK(app_catalog_add_test(catalog, "notes", "\xD0\x97\xD0\xB0\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB8"));
+    micask_init(m, q);
+    CHECK_STR(m->who, "\"\xD0\x97\xD0\xB0\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB8\" wants to use the microphone");
     app_catalog_init(catalog);
 }
 
@@ -1682,6 +1741,7 @@ int portalk_selftest(void)
     test_places();
     test_save();
     test_folder_and_cancel();
+    test_shortcuts();
     test_pictures();
     test_asking();
     asking_picture("agent", NULL, true, GOLDEN_AGENT);

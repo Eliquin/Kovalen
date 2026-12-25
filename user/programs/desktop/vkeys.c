@@ -324,6 +324,15 @@ static void tell_now(void)
     tell(reason, target, 0);
 }
 
+/* K788: the layout changed (the desktop switched it): tell the keyboard
+ * now, even with nothing else new, so its labels follow at once; it reads
+ * the layout again on every message from us. */
+void vkeys_layout_changed(void)
+{
+    kb.told = false;
+    tell_now();
+}
+
 /* A refusal to a sender that is not (or not yet) the registered keyboard:
  * the answer goes to it, about its own window, with nothing of the
  * person's other windows in it. */
@@ -584,6 +593,7 @@ void vkeys_dock(struct client *c, const struct wm_dock *m)
         kb.dock_minimized = false;      /* own_window: it is shown */
         kb.dock_height = h;
         layout_refresh();               /* refits it, and the others above */
+        window_activate(w);             /* above every window (K784); keys stay */
     }
     tell_now();
 }

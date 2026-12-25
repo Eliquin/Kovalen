@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 10            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 11            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -551,8 +551,39 @@ enum kui_mark {
                                            chosen swatch)                     */
     KUI_MARK_PLUS,                      /* 1.1 (TK7): a + (a new tab)         */
     KUI_MARK_CLOCK,                     /* 1.10: a clock face (a recent entry) */
+    /* 1.11: the line icons of menus and tool rows (cut, copy, ...). They
+     * keep their size (14 points) whatever their box, like the check. */
+    KUI_MARK_CUT,                       /* scissors                           */
+    KUI_MARK_COPY,                      /* two pages                          */
+    KUI_MARK_PASTE,                     /* a clipboard                        */
+    KUI_MARK_RENAME,                    /* a text box and its caret           */
+    KUI_MARK_TRASH,                     /* a bin                              */
+    KUI_MARK_OPEN,                      /* a box and an arrow out of it       */
+    KUI_MARK_LIST,                      /* three rows (open with: a choice)   */
+    KUI_MARK_ARCHIVE,                   /* a box with a zip down it           */
+    KUI_MARK_PATH,                      /* a box with slashes (a path)        */
+    KUI_MARK_PROPERTIES,                /* a page of lines                    */
+    KUI_MARK_SHORTCUT,                  /* a tile and its curved arrow        */
+    KUI_MARK_DESKTOP,                   /* a screen on its stand              */
+    KUI_MARK_STAR,                      /* a five-pointed star's outline      */
+    KUI_MARK_GRID,                      /* four squares (a view)              */
+    KUI_MARK_SORT,                      /* an arrow up and an arrow down      */
+    KUI_MARK_REFRESH,                   /* a ring nearly closed, an arrowhead */
+    KUI_MARK_UNDO,                      /* a curve back, an arrowhead         */
+    KUI_MARK_NEW,                       /* a + in a ring                      */
+    KUI_MARK_APPS,                      /* four rings (apps)                  */
+    KUI_MARK_GEAR,                      /* a cog (settings)                   */
+    KUI_MARK_TERMINAL,                  /* a window with a prompt             */
+    KUI_MARK_FOLDER,                    /* a folder's outline                 */
+    KUI_MARK_FILE,                      /* a page with a turned corner        */
     KUI_MARK_COUNT
 };
+
+/* 1.11: draw a mark into any surface (a program's own drawing, the
+ * desktop's menus): centred in `box`, `color` 0xAARRGGBB, at `scale`
+ * percent (100 to 400; others are clamped). Nothing for a bad mark. */
+void kui_mark_draw(struct gfx_surface *s, struct gfx_rect box, enum kui_mark which,
+                   uint32_t color, uint32_t scale);
 
 /* ------------------------------------------------- styles and states -- */
 

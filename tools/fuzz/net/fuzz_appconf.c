@@ -138,6 +138,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
           network == APPS_NETWORK_YES || network == APPS_NETWORK_NO);
     if (r == 0) {
         CHECK(conf.network <= APPCONF_NETWORK_NO);
+        CHECK(conf.category < APPCONF_CATEGORY_COUNT &&
+              appconf_category_word(conf.category) != NULL);
         CHECK(network == (int)conf.network);
     }
     free(text);

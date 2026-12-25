@@ -76,6 +76,7 @@
  * once.
  */
 #include "desktop.h"
+#include "kui/kui.h"
 #include "fileops/fileops.h"
 #include "look/edit.h"
 
@@ -92,6 +93,7 @@
 
 static struct {
     bool            available;          /* there is a Desktop folder       */
+    bool            scene;              /* the shell scene's pretend folder */
     char            folder[FILE_PATH_MAX];
     struct listing  list;               /* sorted, dot-files left out      */
     int64_t         modified;           /* the folder's time when read     */
@@ -475,6 +477,25 @@ void icons_init(void)
     }
     reload();
     icons.next_poll = desktop.now + POLL_MS;
+}
+
+/* The shell scene's pictures of the desktop menus: a Desktop folder with
+ * nothing in it, so the menus show as they do for a person, whatever the
+ * test machine's folders and clipboard hold. Off: back to none. */
+void icons_scene(bool on)
+{
+    listing_free(&icons.list);
+    memset(&icons.list, 0, sizeof icons.list);
+    icons.shown = 0;
+    icons.more = false;
+    icons.scene = on;
+    icons.available = on;
+    strlcpy(icons.folder, on ? "/tmp/desktop-scene" : "", sizeof icons.folder);
+}
+
+const char *icons_folder(void)
+{
+    return icons.available ? icons.folder : NULL;
 }
 
 bool icons_available(void)
@@ -1027,6 +1048,8 @@ static void clipboard_set(bool cut)
 
 bool icons_can_paste(void)
 {
+    if (icons.scene)
+        return true;                    /* the pictures don't hang on the clipboard */
     return icons.available && clipboard_has(CLIPBOARD_FILES);
 }
 
@@ -1107,21 +1130,157 @@ static void shortcuts_of_selected(void)
 
 /* ------------------------------------------------------ the icon menu -- */
 
-enum { IM_OPEN, IM_SEP1, IM_CUT, IM_COPY, IM_PASTE, IM_SEP2, IM_SHORTCUT, IM_RENAME,
-       IM_DELETE, IM_SEP3, IM_PROPERTIES, IM_COUNT };
+/* The right-click menu of the selected icons (the owner's design, 25
+ * December 2026): a tool row (Cut, Copy, Paste into a folder, Rename,
+ * Move to Trash), then Open, Open with, Compress, Copy path, Properties,
+ * and the shortcut and terminal items. What `chosen` gets: */
+enum { IM_NONE, IM_CUT, IM_COPY, IM_PASTE_INTO, IM_RENAME, IM_TRASH, IM_OPEN, IM_OPEN_WINDOW,
+       IM_COMPRESS, IM_COPY_PATH, IM_PROPERTIES, IM_SHORTCUT, IM_TARGET, IM_TERMINAL,
+       IM_WITH = 100 };
 
-static void icon_menu_chosen(int index, void *context)
+/* Open with: the built-in programs that open this kind, as Files offers. */
+static const char *const with_programs[] = { "notepad", "imgview", "paint", "music", "video" };
+#define WITH_COUNT (sizeof with_programs / sizeof with_programs[0])
+static bool with_fits(size_t k, enum item_kind kind)
+{
+    switch (k) {
+    case 0:  return kind != KIND_FOLDER && kind != KIND_SHORTCUT;  /* Notepad: any file */
+    case 1:
+    case 2:  return kind == KIND_IMAGE;
+    case 3:  return kind == KIND_AUDIO;
+    case 4:  return kind == KIND_VIDEO && app_index_of(with_programs[k]) >= 0;
+    default: return false;
+    }
+}
+
+/* The selection's paths as text, one per line (Copy path). */
+static void copy_paths(void)
+{
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    char *text = malloc(count * FILE_PATH_MAX);
+    int err = -ENOMEM;
+    if (text != NULL) {
+        size_t used = 0;
+        for (size_t i = 0; i < count; i++) {
+            size_t n = strlen(paths[i]);
+            if (i > 0)
+                text[used++] = '\n';
+            memcpy(text + used, paths[i], n);
+            used += n;
+        }
+        err = clipboard_put_text(text, used);
+        free(text);
+    }
+    free(paths);
+    if (err < 0)
+        message_box("Copy path", "The paths couldn't be put on the clipboard.", "info");
+}
+
+/* Compress: Kondensar's window, with the selection (as Files starts it). */
+static void compress_selected(void)
+{
+    size_t count;
+    char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
+    if (paths == NULL)
+        return;
+    const char *argv[SPAWN_MAX_ARGS];
+    size_t argc = 0, bytes = 0;
+    argv[argc++] = KONDENSAR_APP;
+    argv[argc++] = "--compress";
+    bool fits = count + argc <= SPAWN_MAX_ARGS;
+    for (size_t k = 0; k < count && fits; k++) {
+        bytes += strlen(paths[k]) + 1;
+        argv[argc++] = paths[k];
+    }
+    if (!fits || bytes + 64 >= SPAWN_MAX_ARG_BYTES)
+        message_box("Compress", "That is more than the desktop can hand to Kondensar at once. "
+                    "Select fewer items, or compress them in Files.", "info");
+    else if (program_launch_argv(KONDENSAR_APP, argv, argc) < 0)
+        message_box("Compress", "Kondensar couldn't be started.", "info");
+    free(paths);
+}
+
+/* Open target location: Files, in the folder the shortcut's target is in. */
+static void open_target_location(long index)
+{
+    char path[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    struct shortcut sc;
+    struct file_info info;
+    if (index < 0 || path_of(index, path) < 0)
+        return;
+    if (shortcut_read(path, &sc) < 0) {
+        message_box("Open target location", "That shortcut can't be read, or isn't in the "
+                    "shortcut format.", "info");
+        return;
+    }
+    if (file_stat(sc.target, &info) < 0) {
+        message_box("Open target location", "The shortcut leads somewhere that isn't there "
+                    "any more.", "info");
+        return;
+    }
+    path_parent(sc.target, folder);
+    const char *argv[] = { "files", folder };
+    if (program_launch_argv("files", argv, 2) < 0)
+        message_box("Open target location", "Files couldn't be started.", "info");
+}
+
+/* Paste into the one selected folder (the tool row's Paste on a folder). */
+static void paste_into_focus(void)
+{
+    char dest[FILE_PATH_MAX];
+    struct clipboard_files f;
+    if (icons.focus < 0 || path_of(icons.focus, dest) < 0 ||
+        clipboard_get_files(&f) < 0)
+        return;
+    if (f.count > 0) {
+        struct desk_job *j = transfer((const char *const *)f.paths, f.count, dest, f.cut,
+                                      "Paste");
+        if (j != NULL && f.cut) {
+            j->clip_clear = true;
+            j->clip_sequence = f.sequence;
+        }
+    }
+    clipboard_files_free(&f);
+}
+
+static void icon_menu_chosen(int id, void *context)
 {
     (void)context;
-    switch (index) {
-    case IM_OPEN:       open_selected(); break;
+    char path[FILE_PATH_MAX];
+    if (id >= IM_WITH && id < IM_WITH + (int)WITH_COUNT) {
+        if (icons.focus >= 0 && path_of(icons.focus, path) == 0) {
+            const char *argv[] = { with_programs[id - IM_WITH], path };
+            if (program_launch_argv(argv[0], argv, 2) < 0)
+                message_box("Open with", "That program couldn't be started.", "info");
+        }
+        return;
+    }
+    switch (id) {
     case IM_CUT:        clipboard_set(true); break;
     case IM_COPY:       clipboard_set(false); break;
-    case IM_PASTE:      icons_paste(); break;
-    case IM_SHORTCUT:   shortcuts_of_selected(); break;
+    case IM_PASTE_INTO: paste_into_focus(); break;
     case IM_RENAME:     rename_start(icons.focus); break;
-    case IM_DELETE:     trash_selected(); break;
+    case IM_TRASH:      trash_selected(); break;
+    case IM_OPEN:       open_selected(); break;
+    case IM_OPEN_WINDOW:
+        if (icons.focus >= 0 && path_of(icons.focus, path) == 0) {
+            const char *argv[] = { "files", path };
+            if (program_launch_argv("files", argv, 2) < 0)
+                message_box("Open", "Files couldn't be started.", "info");
+        }
+        break;
+    case IM_COMPRESS:   compress_selected(); break;
+    case IM_COPY_PATH:  copy_paths(); break;
     case IM_PROPERTIES: properties_of(icons.focus); break;
+    case IM_SHORTCUT:   shortcuts_of_selected(); break;
+    case IM_TARGET:     open_target_location(icons.focus); break;
+    case IM_TERMINAL:
+        if (icons.focus >= 0 && path_of(icons.focus, path) == 0)
+            app_launch(app_index_of("terminal"), path);
+        break;
     default:            break;
     }
 }
@@ -1129,22 +1288,58 @@ static void icon_menu_chosen(int index, void *context)
 static void open_icon_menu(int32_t x, int32_t y)
 {
     bool one = selected_count() == 1;
-    /* Paste into a folder icon would need its own target; the menu pastes
-     * onto the desktop, as the wallpaper's does. */
-    struct menu_item items[IM_COUNT] = {
-        [IM_OPEN]       = { "Open", false, true },
-        [IM_SEP1]       = { NULL, false, false },
-        [IM_CUT]        = { "Cut", false, false },
-        [IM_COPY]       = { "Copy", false, false },
-        [IM_PASTE]      = { "Paste", !icons_can_paste(), false },
-        [IM_SEP2]       = { NULL, false, false },
-        [IM_SHORTCUT]   = { "Create shortcut", !icons.available, false },
-        [IM_RENAME]     = { "Rename", !one, false },
-        [IM_DELETE]     = { "Delete", false, false },
-        [IM_SEP3]       = { NULL, false, false },
-        [IM_PROPERTIES] = { "Properties", !one, false },
-    };
-    menu_open(x, y, false, items, IM_COUNT, icon_menu_chosen, NULL);
+    long f = icons.focus >= 0 && icons.list.items[icons.focus].selected ? icons.focus : -1;
+    enum item_kind kind = f >= 0 ? (enum item_kind)icons.list.items[f].kind : KIND_FILE;
+    bool folder = one && kind == KIND_FOLDER, shortcut = one && kind == KIND_SHORTCUT;
+    struct menu_tool tools[5];
+    int t = 0;
+    tools[t++] = (struct menu_tool){ KUI_MARK_CUT, "Cut", false, IM_CUT };
+    tools[t++] = (struct menu_tool){ KUI_MARK_COPY, "Copy", false, IM_COPY };
+    if (folder)     /* Paste into this folder (the menu's own Paste is the wallpaper's) */
+        tools[t++] = (struct menu_tool){ KUI_MARK_PASTE, "Paste into this folder",
+                                         !clipboard_has(CLIPBOARD_FILES), IM_PASTE_INTO };
+    tools[t++] = (struct menu_tool){ KUI_MARK_RENAME, "Rename", !one || f < 0, IM_RENAME };
+    tools[t++] = (struct menu_tool){ KUI_MARK_TRASH, "Move to Trash", false, IM_TRASH };
+    static struct menu_item with[WITH_COUNT];
+    int w = 0;
+    for (size_t k = 0; k < WITH_COUNT && one; k++)
+        if (with_fits(k, kind)) {
+            int app = app_index_of(with_programs[k]);
+            with[w++] = (struct menu_item){ .label = app >= 0 ? apps[app].name : with_programs[k],
+                                            .icon = app >= 0 ? apps[app].icon : NULL,
+                                            .id = IM_WITH + (int)k };
+        }
+    struct menu_item items[16];
+    int n = 0;
+    items[n++] = (struct menu_item){ .label = "Open", .bold = true, .mark = KUI_MARK_OPEN,
+                                     .keys = "Enter", .id = IM_OPEN };
+    if (folder)
+        items[n++] = (struct menu_item){ .label = "Open in new window", .mark = KUI_MARK_LIST,
+                                         .id = IM_OPEN_WINDOW };
+    else if (shortcut)
+        items[n++] = (struct menu_item){ .label = "Open target location",
+                                         .mark = KUI_MARK_FOLDER, .id = IM_TARGET };
+    else if (w > 0)
+        items[n++] = (struct menu_item){ .label = "Open with", .mark = KUI_MARK_LIST,
+                                         .sub = with, .sub_count = w };
+    if (!shortcut)
+        items[n++] = (struct menu_item){ .label = "Compress...", .mark = KUI_MARK_ARCHIVE,
+                                         .id = IM_COMPRESS };
+    items[n++] = (struct menu_item){ .label = "Copy path", .mark = KUI_MARK_PATH,
+                                     .id = IM_COPY_PATH };
+    items[n++] = (struct menu_item){ .label = "Properties", .mark = KUI_MARK_PROPERTIES,
+                                     .keys = "Alt+Enter", .disabled = !one, .id = IM_PROPERTIES };
+    if (folder) {
+        items[n++] = (struct menu_item){ .label = NULL };
+        items[n++] = (struct menu_item){ .label = "Open in Terminal", .mark = KUI_MARK_TERMINAL,
+                                         .id = IM_TERMINAL };
+    }
+    if (!shortcut) {
+        items[n++] = (struct menu_item){ .label = NULL };
+        items[n++] = (struct menu_item){ .label = "Create shortcut", .mark = KUI_MARK_SHORTCUT,
+                                         .disabled = !icons.available, .id = IM_SHORTCUT };
+    }
+    menu_open_tools(x, y, false, tools, t, items, n, icon_menu_chosen, NULL);
 }
 
 /* ------------------------------------------------------------- input -- */
@@ -1396,6 +1591,11 @@ bool icons_key(const struct input_event *e)
         case KEY_C: clipboard_set(false); return true;
         case KEY_X: clipboard_set(true); return true;
         case KEY_V: icons_paste(); return true;
+        case KEY_N:                     /* Ctrl+Shift+N: a new folder (the menu says so) */
+            if (!shift)
+                return false;
+            icons_new_item(true);
+            return true;
         default:    return false;
         }
     }
@@ -1406,6 +1606,10 @@ bool icons_key(const struct input_event *e)
             properties_of(focus);
         else if (!ctrl)
             open_selected();
+        return true;
+    case KEY_F5:                        /* Refresh (the menu says so) */
+        icons_init();
+        damage_all();
         return true;
     case KEY_F2:
         if (focus >= 0 && icons.list.items[focus].selected && selected_count() == 1)
@@ -1547,12 +1751,40 @@ void icons_drag_done(bool dropped, uint32_t action)
         reload();
 }
 
-void icons_sort_by_name(void)
+/* Sort by (the right-click menu): the icons laid out again in that order,
+ * column by column, and their places saved; the order chosen is kept
+ * ("icon-order" by = name, date, type or size) so the menu's dot is
+ * right after a restart. Name and type go A to Z; date and size newest
+ * and largest first, as people look for what they just saved. */
+#define ICON_ORDER_SECTION "icon-order"
+static const char *const sort_words[] = { "name", "date", "type", "size" };
+
+enum sort_key icons_sort_key(void)
 {
-    if (!icons.available)
+    const char *by = desktop.settings != NULL
+                   ? settings_get_string(desktop.settings, ICON_ORDER_SECTION, "by", NULL) : NULL;
+    for (int k = SORT_NAME; by != NULL && k <= SORT_SIZE; k++)
+        if (strcmp(by, sort_words[k]) == 0)
+            return (enum sort_key)k;
+    return SORT_NAME;
+}
+
+void icons_sort(enum sort_key key)
+{
+    if (!icons.available || (int)key < SORT_NAME || key > SORT_SIZE)
         return;
     places_forget(desktop.settings);
+    listing_sort(&icons.list, key, key == SORT_DATE || key == SORT_SIZE);
     relayout(false);
+    size_t n = icons.list.count;
+    struct icon_cell *cells = icons.cells != NULL ? malloc((n + 1) * sizeof *cells) : NULL;
+    if (cells != NULL) {
+        memcpy(cells, icons.cells, n * sizeof *cells);
+        store_and_relayout(cells);      /* kept: a refresh reads by name */
+        free(cells);
+    }
+    if (settings_set_string(desktop.settings, ICON_ORDER_SECTION, "by", sort_words[key]) == 0)
+        (void)settings_save(desktop.settings);
 }
 
 void icons_align(void)

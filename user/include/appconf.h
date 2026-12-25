@@ -43,6 +43,10 @@
  *                                    SDK.md section 2, G7). The kernel
  *                                    reads this line itself
  *                                    (security/apps.h, THE NETWORK LINE)
+ *   category    = media              (optional) where menus list the app
+ *                                    (the desktop's Open > menu): system,
+ *                                    media, office, accessories or games.
+ *                                    Not given: accessories
  *
  * The look of the settings files (settings.h: `key = value`, a value may
  * be in double quotes with \" and \\), but STRICT, as the list of
@@ -79,6 +83,15 @@
 #define APPCONF_NETWORK_YES        1
 #define APPCONF_NETWORK_NO         2
 
+/* `category`: where the desktop's Open > menu lists the app. The same
+ * numbers as app_catalog.h's enum app_category. */
+#define APPCONF_CATEGORY_ACCESSORIES 0  /* also: not given */
+#define APPCONF_CATEGORY_SYSTEM      1
+#define APPCONF_CATEGORY_MEDIA       2
+#define APPCONF_CATEGORY_OFFICE      3
+#define APPCONF_CATEGORY_GAMES       4
+#define APPCONF_CATEGORY_COUNT       5
+
 struct appconf {
     char name[APPCONF_NAME_MAX + 1];
     char version[APPCONF_VERSION_MAX + 1];
@@ -90,7 +103,11 @@ struct appconf {
     char selftest[APPCONF_SELFTEST_MAX + 1];    /* "" if none */
     unsigned requires;                          /* 1 if not given */
     unsigned network;                           /* APPCONF_NETWORK_* */
+    unsigned category;                          /* APPCONF_CATEGORY_* */
 };
+
+/* The category's word in app.conf ("system", ...), or NULL. */
+const char *appconf_category_word(unsigned category);
 
 /* 0, or -1 with `why` (may be NULL) saying which line and why. */
 int  appconf_parse(const char *text, size_t size, struct appconf *out, char *why,

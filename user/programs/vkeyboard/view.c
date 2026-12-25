@@ -242,8 +242,11 @@ void vk_app_read_layout(struct vk_app *a, const char *layout_name)
  * it) and their key repeat; a self-test keeps what it set. */
 static void look_at_system(struct vk_app *a)
 {
-    if (a->headless)
+    if (a->headless) {
+        if (a->test_layout != NULL)
+            vk_app_read_layout(a, a->test_layout);
         return;
+    }
     struct input_state st;
     if (input_state(&st) == 0) {
         st.layout[sizeof st.layout - 1] = '\0';
@@ -679,8 +682,10 @@ void vk_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         vk_save(a);
         break;
     case MSG_TARGET:
-        if (m->what == KUI_WHAT_KEY_TARGET)
+        if (m->what == KUI_WHAT_KEY_TARGET) {
+            look_at_system(a);          /* the desktop tells us of a new layout (K788) */
             target_message(a, m);
+        }
         break;
     case MSG_DWELL_TICK:
         dwell_tick(a);

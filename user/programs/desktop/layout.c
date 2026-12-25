@@ -149,21 +149,20 @@ void bar_menu_open(int32_t x, int32_t y, bool above)
 {
     bool pantheon = desktop.layout == LAYOUT_PANTHEON;
     const struct menu_item items[BM_COUNT] = {
-        [BM_TITLE]        = { "Layout", true, true },
+        [BM_TITLE]        = { .label = "Layout", .disabled = true, .bold = true },
         /* The one in use is ticked and bold. */
-        [BM_PANTHEON]     = { pantheon ? "Pantheon (panel at the top)  \xE2\x9C\x93"
-                                       : "Pantheon (panel at the top)", false, pantheon },
-        [BM_CLASSIC]      = { pantheon ? "Classic (taskbar at the bottom)"
-                                       : "Classic (taskbar at the bottom)  \xE2\x9C\x93", false,
-                              !pantheon },
-        [BM_SEPARATOR]    = { NULL, false, false },
-        [BM_TASKMGR]      = { "Task Manager", false, false },
-        [BM_SHOW_DESKTOP] = { "Show desktop", false, false },
+        [BM_PANTHEON]     = { .label = pantheon ? "Pantheon (panel at the top)  \xE2\x9C\x93"
+                                       : "Pantheon (panel at the top)", .disabled = false, .bold = pantheon },
+        [BM_CLASSIC]      = { .label = pantheon ? "Classic (taskbar at the bottom)"
+                                       : "Classic (taskbar at the bottom)  \xE2\x9C\x93", .disabled = false, .bold = !pantheon },
+        [BM_SEPARATOR]    = { .label = NULL, .disabled = false, .bold = false },
+        [BM_TASKMGR]      = { .label = "Task Manager", .disabled = false, .bold = false },
+        [BM_SHOW_DESKTOP] = { .label = "Show desktop", .disabled = false, .bold = false },
         /* The panel's own (Pantheon only): locked shows the tick. */
-        [BM_SEPARATOR2]   = { NULL, false, false },
-        [BM_LOCK]         = { panel_shape_now()->locked ? "Lock the panel  \xE2\x9C\x93"
-                                                        : "Lock the panel", false, false },
-        [BM_PANEL_SETTINGS] = { "Panel settings...", false, false },
+        [BM_SEPARATOR2]   = { .label = NULL, .disabled = false, .bold = false },
+        [BM_LOCK]         = { .label = panel_shape_now()->locked ? "Lock the panel  \xE2\x9C\x93"
+                                                        : "Lock the panel", .disabled = false, .bold = false },
+        [BM_PANEL_SETTINGS] = { .label = "Panel settings...", .disabled = false, .bold = false },
     };
     menu_open(x, y, above, items, pantheon ? BM_COUNT : BM_SEPARATOR2, bar_menu_chosen, NULL);
 }

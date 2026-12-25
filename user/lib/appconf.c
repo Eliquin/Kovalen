@@ -188,10 +188,10 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
 {
     static const char *const keys[] = { "name", "version", "program", "title", "icon",
                                          "description", "terminal", "selftest", "requires",
-                                         "network" };
+                                         "network", "category" };
     enum { K_NAME, K_VERSION, K_PROGRAM, K_TITLE, K_ICON, K_DESC, K_TERMINAL, K_SELFTEST,
-           K_REQUIRES, K_NETWORK, K_COUNT };
-    char requires[8] = "", network[8] = "";
+           K_REQUIRES, K_NETWORK, K_CATEGORY, K_COUNT };
+    char requires[8] = "", network[8] = "", category[16] = "";
     memset(out, 0, sizeof *out);
     if (size > APPCONF_MAX)
         return fail(why, why_size, 0, "longer than 4096 bytes");
@@ -237,14 +237,15 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
                     : k == K_PROGRAM ? out->program : k == K_TITLE ? out->title
                     : k == K_ICON ? out->icon : k == K_DESC ? out->description
                     : k == K_TERMINAL ? out->terminal : k == K_SELFTEST ? out->selftest
-                    : k == K_REQUIRES ? requires : network;
+                    : k == K_REQUIRES ? requires : k == K_NETWORK ? network : category;
         size_t field_size = k == K_NAME ? sizeof out->name : k == K_VERSION ? sizeof out->version
                           : k == K_PROGRAM ? sizeof out->program : k == K_TITLE ? sizeof out->title
                           : k == K_ICON ? sizeof out->icon
                           : k == K_DESC ? sizeof out->description
                           : k == K_TERMINAL ? sizeof out->terminal
                           : k == K_SELFTEST ? sizeof out->selftest
-                          : k == K_REQUIRES ? sizeof requires : sizeof network;
+                          : k == K_REQUIRES ? sizeof requires
+                          : k == K_NETWORK ? sizeof network : sizeof category;
         if (!take_value(p, line_end, field, field_size))
             return fail(why, why_size, line_number, "a value too long or badly quoted");
         for (const char *c = field; *c; c++)
@@ -296,7 +297,25 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
         out->network = APPCONF_NETWORK_NO;
     else if (network[0] != '\0')
         return fail(why, why_size, 0, "network must be yes or no");
+    out->category = APPCONF_CATEGORY_ACCESSORIES;
+    if (category[0] != '\0') {
+        unsigned c = 0;
+        while (c < APPCONF_CATEGORY_COUNT && strcmp(category, appconf_category_word(c)) != 0)
+            c++;
+        if (c == APPCONF_CATEGORY_COUNT)
+            return fail(why, why_size, 0,
+                        "category must be system, media, office, accessories or games");
+        out->category = c;
+    }
     if (out->title[0] == '\0')
         snprintf(out->title, sizeof out->title, "%s", out->name);
     return 0;
+}
+
+const char *appconf_category_word(unsigned category)
+{
+    static const char *const words[APPCONF_CATEGORY_COUNT] = {
+        "accessories", "system", "media", "office", "games"
+    };
+    return category < APPCONF_CATEGORY_COUNT ? words[category] : NULL;
 }

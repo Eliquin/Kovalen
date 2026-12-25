@@ -163,6 +163,7 @@ const char *command_label(enum command c)
         [CMD_CREATE_SHORTCUT] = "Create shortcut",
         [CMD_SHORTCUT_DESKTOP] = "Add shortcut to desktop",
         [CMD_SHORTCUT_TARGET] = "Open target location",
+        [CMD_PASTE_INTO] = "Paste into folder",
     };
     return c < CMD_COUNT && labels[c] != NULL ? labels[c] : "";
 }
@@ -1097,7 +1098,7 @@ static void commands(kui_ui *ui)
         CMD_INVERT_SELECTION, CMD_COPY, CMD_CUT, CMD_RENAME, CMD_STAR, CMD_TRASH,
         CMD_DELETE, CMD_RESTORE, CMD_EMPTY_TRASH, CMD_OPEN, CMD_PROPERTIES, CMD_TERMINAL,
         CMD_COPY_PATH, CMD_UNDO, CMD_REDO, CMD_CREATE_SHORTCUT, CMD_SHORTCUT_DESKTOP,
-        CMD_SHORTCUT_TARGET,
+        CMD_SHORTCUT_TARGET, CMD_PASTE_INTO,
     };
     for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
         enum command c = list[i];

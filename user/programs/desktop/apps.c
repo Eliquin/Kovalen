@@ -55,15 +55,17 @@ static void rebuild(void)
     int count = 0;
     for (size_t i = 0; i < builtins && count < APPS_CATALOG_MAX; i++)
         apps[count++] = (struct app){ b[i].program, b[i].title, b[i].description, b[i].icon,
-                                      NULL, b[i].pinned, own_window(b[i].own) };
+                                      NULL, b[i].pinned, own_window(b[i].own),
+                                      b[i].category };
     for (int i = 0; i < apps_installed.count && count < APPS_CATALOG_MAX; i++) {
         const struct app_catalog_app *a = &apps_installed.apps[i];
         apps[count++] = a->argument[0] == '\0'
-            ? (struct app){ a->name, a->title, a->description, a->icon_key, NULL, false, NULL }
+            ? (struct app){ a->name, a->title, a->description, a->icon_key, NULL, false, NULL,
+                            a->category }
             /* A command-line app: no window of its own, so the Terminal
              * opens and types its command (terminal --app=NAME). */
             : (struct app){ "terminal", a->title, a->description, a->icon_key, a->argument,
-                            false, NULL };
+                            false, NULL, a->category };
     }
     app_count = count;
 }
@@ -155,6 +157,15 @@ static int start(const char *program, const char *const *argv, size_t argc, int 
 {
     int64_t pid = start_pid(program, argv, argc, app, name);
     return pid < 0 ? (int)pid : 0;
+}
+
+int app_index_of(const char *program)
+{
+    for (int i = 0; program != NULL && i < app_count; i++)
+        if (apps[i].program != NULL && apps[i].argument == NULL &&
+            strcmp(apps[i].program, program) == 0)
+            return i;
+    return -1;
 }
 
 void app_launch(int index, const char *argument)

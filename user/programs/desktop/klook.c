@@ -414,9 +414,7 @@ static void open_more(const struct look_layout *L)
     struct menu_item items[WM_MENUBAR_MAX];
     int n = 0;
     for (uint32_t i = L->shown; i < L->count; i++, n++)
-        items[n] = (struct menu_item){ L->w->menubar.titles[i].text,
-                                       !(L->w->menubar.titles[i].flags & WM_MENU_ENABLED),
-                                       false };
+        items[n] = (struct menu_item){ .label = L->w->menubar.titles[i].text, .disabled = !(L->w->menubar.titles[i].flags & WM_MENU_ENABLED), .bold = false };
     if (n > 0) {
         if (any_open(L->w))
             send_open(L->w, -1);        /* the app's menu goes; ours opens */

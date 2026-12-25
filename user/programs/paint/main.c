@@ -2409,6 +2409,8 @@ static void on_swatch(const struct kui_msg *m)
     else
         return;
     set_color(m->what == KUI_WHAT_MENU ? 1 : app.active_color, c);
+    if (app.dropdown == DROP_GROUP_COLORS)
+        menus_close();                  /* picked from the folded group's menu (K573) */
 }
 
 void paint_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
@@ -2701,6 +2703,13 @@ static void scene_reset(void)
 
 /* The scenes' window (the narrow one is smaller). */
 static int32_t scene_w = WINDOW_W_DEFAULT, scene_h = WINDOW_H_DEFAULT;
+
+/* The headless window's size from now on (a self-test's narrow window). */
+void paint_scene_size(int32_t width, int32_t height)
+{
+    scene_w = width;
+    scene_h = height;
+}
 
 void paint_scene_step(kui_app *a, uint64_t now)
 {

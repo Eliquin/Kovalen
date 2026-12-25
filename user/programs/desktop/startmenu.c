@@ -454,8 +454,8 @@ static bool start_pointer(const struct input_event *e)
     case T_POWER_MENU: {
         struct gfx_rect b = power_menu_button();
         static const struct menu_item items[] = {
-            { "Restart", false, false },
-            { "Log off", false, false },
+            { .label = "Restart", .disabled = false, .bold = false },
+            { .label = "Log off", .disabled = false, .bold = false },
         };
         menu_open(b.x + b.w, b.y + b.h, true, items, 2, power_chosen, NULL);
         break;

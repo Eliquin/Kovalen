@@ -1553,6 +1553,39 @@ static bool test_window(void)
     return true;
 }
 
+/* K573: in a narrow window the Colours group folds last, into a button
+ * whose drop-down holds the slots, the palette and Edit colours; a swatch
+ * picked there sets the chosen slot's colour and closes the menu. */
+static bool test_colours_fold(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    if (a == NULL)
+        return false;
+    paint_scene_size(560, 480);
+    win_step(a);
+    kui_ui *ui = kui_app_ui(a);
+    struct gfx_rect r;
+    CHECK(!kui_rect_of(ui, ui_swatch_id(3), &r));       /* the palette left the ribbon */
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(app.dropdown == DROP_GROUP_COLORS);
+    CHECK(kui_rect_of(ui, ui_menu_swatch_id(3), &r) && r.x + r.w <= 560);
+    CHECK(win_click(a, ui_menu_swatch_id(3)) && app.color[0] == (palette[3] & 0xFFFFFFu));
+    CHECK(app.dropdown == DROP_NONE);
+    /* Colour 2 chosen in the menu, then a swatch sets it. */
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(win_click(a, ui_dropdown_item_id(DROP_GROUP_COLORS, 1)) && app.active_color == 1);
+    CHECK(win_click(a, ui_dropdown_button_id(DROP_GROUP_COLORS)));
+    CHECK(win_click(a, ui_menu_swatch_id(7)) && app.color[1] == (palette[7] & 0xFFFFFFu));
+    app.active_color = 0;
+    /* Wide again: the palette is back in the ribbon. */
+    paint_scene_size(WINDOW_W_DEFAULT, WINDOW_H_DEFAULT);
+    win_step(a);
+    CHECK(kui_rect_of(ui, ui_swatch_id(3), &r));
+    paint_scene_close(a);
+    return true;
+}
+
 static bool test_recent_label(void)
 {
     char out[RECENT_LABEL_MAX];
@@ -1661,6 +1694,7 @@ int paint_selftest(int argc, char **argv)
         { "out of memory", test_out_of_memory },
         { "recent files and numbers", test_recent_label },
         { "the window", test_window },
+        { "colours folded", test_colours_fold },
         { "high contrast workspace", test_contrast_workspace },
         { "pictures", test_pictures },
     };

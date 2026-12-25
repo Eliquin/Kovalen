@@ -1070,6 +1070,19 @@ shortcut-host-test: build/host/shortcut_test
 	@printf '==> host check: '; build/host/shortcut_test
 host-tests: shortcut-host-test
 
+# app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
+# defaults and refusals, and the `category` line the Open > menu reads.
+build/host/appconf_test: tests/host/appconf_test.c user/lib/appconf.c user/include/appconf.h \
+                         GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -I tools/fuzz/net/shim -I src -I user/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/appconf_test.c user/lib/appconf.c -o $@
+.PHONY: appconf-host-test
+appconf-host-test: build/host/appconf_test
+	@printf '==> host check: '; build/host/appconf_test
+host-tests: appconf-host-test
+
 # The Virtual Keyboard's pure part (user/programs/vkeyboard/vk_board.c,
 # with the kernel's keyboard layouts) with the sanitizers: the boards and
 # their geometry, hit-testing, the labels per layout, and what clicks send.
@@ -1673,6 +1686,7 @@ build/limine-ktest.conf: $(KTEST_BASE_CONF) FORCE
 	@# would run without them - and a ktest= word reaching past character
 	@# 255 is dropped whole, so the run would be every test, for an hour.
 	@# Refuse any line that long instead.
+	@kt='$(KTEST)'; test $${#kt} -le 159 || { echo "make test-one: KTEST is $${#kt} characters; the test runner keeps 159 (K740) and stops rather than run a different set. Split KTEST into shorter runs."; exit 1; }
 	@line="$$(sed -n 's|^ *cmdline: selftest\(.*\)|selftest$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))\1|p' $<)"; \
 	 test $${#line} -le 255 || { echo "make test-one: the test command line is $${#line} characters; the kernel keeps 255 (BOOT_CMDLINE_MAX) and would drop the options at its end (or the ktest= word, running every test). Split KTEST into shorter runs."; exit 1; }
 	@sed 's|^\( *cmdline: selftest\)|\1$(if $(KTEST), ktest=$(KTEST)) ktest.repeat=$(REPEAT)$(if $(KTEST_CMDLINE), $(KTEST_CMDLINE))|' $< > $@.new

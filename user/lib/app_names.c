@@ -9,7 +9,8 @@
  * safe to show. Titles are compared by what they LOOK like (a visible
  * skeleton), not by their bytes: "Camera" with a hidden character after
  * it, or with a no-break space, is still "Camera" to a person (K670
- * review). appconf_parse already refuses such characters in a title;
+ * review), and so is "Саmera" with Cyrillic letters that look Latin
+ * (K730). appconf_parse already refuses invisible characters in a title;
  * this is the second line, for anything that gets past it.
  */
 #include "app_catalog.h"
@@ -52,6 +53,37 @@ static uint32_t fold(uint32_t c)
     return c;
 }
 
+/* K730: letters of another script that look like Latin ones, mapped to
+ * the Latin letter before folding - so "Саmera" (Cyrillic С and а) has
+ * the skeleton of "Camera". A subset of Unicode TR39's confusables for
+ * the Greek and Cyrillic letters the fonts carry, capitals and small
+ * letters each mapped to what they look like (Greek Ν is N, its small ν
+ * is v). Letters that look like nothing Latin are left as they are. */
+static uint32_t confusable(uint32_t c)
+{
+    static const struct { uint16_t from; char to; } map[] = {
+        /* Greek capitals and small letters */
+        { 0x391, 'A' }, { 0x392, 'B' }, { 0x395, 'E' }, { 0x396, 'Z' }, { 0x397, 'H' },
+        { 0x399, 'I' }, { 0x39A, 'K' }, { 0x39C, 'M' }, { 0x39D, 'N' }, { 0x39F, 'O' },
+        { 0x3A1, 'P' }, { 0x3A4, 'T' }, { 0x3A5, 'Y' }, { 0x3A7, 'X' },
+        { 0x3B1, 'a' }, { 0x3B3, 'y' }, { 0x3B9, 'i' }, { 0x3BA, 'k' }, { 0x3BD, 'v' },
+        { 0x3BF, 'o' }, { 0x3C1, 'p' }, { 0x3C4, 't' }, { 0x3C5, 'u' }, { 0x3C7, 'x' },
+        /* Cyrillic */
+        { 0x405, 'S' }, { 0x406, 'I' }, { 0x408, 'J' }, { 0x410, 'A' }, { 0x412, 'B' },
+        { 0x415, 'E' }, { 0x41A, 'K' }, { 0x41C, 'M' }, { 0x41D, 'H' }, { 0x41E, 'O' },
+        { 0x420, 'P' }, { 0x421, 'C' }, { 0x422, 'T' }, { 0x423, 'Y' }, { 0x425, 'X' },
+        { 0x430, 'a' }, { 0x435, 'e' }, { 0x43A, 'k' }, { 0x43E, 'o' }, { 0x440, 'p' },
+        { 0x441, 'c' }, { 0x443, 'y' }, { 0x445, 'x' }, { 0x455, 's' }, { 0x456, 'i' },
+        { 0x458, 'j' }, { 0x4BB, 'h' }, { 0x4CF, 'l' }, { 0x501, 'd' },
+        /* Latin look-alikes of Latin */
+        { 0x131, 'i' },                 /* dotless i */
+    };
+    for (size_t k = 0; k < sizeof map / sizeof map[0]; k++)
+        if (map[k].from == c)
+            return (uint32_t)(unsigned char)map[k].to;
+    return c;
+}
+
 /* Does the desktop draw character c as something you can see, in each
  * font a name is shown in (the pill and the flyout: Sans 11 and 13; the
  * question window's headline: Sans Bold 13 and Sans 20)? A character a
@@ -91,6 +123,7 @@ static void skeleton(const char *text, char *out)
             space = n > 0;
             continue;
         }
+        c = confusable(c);          /* before the font's say: it may lack the script */
         if (!drawn_visibly(c))
             continue;
         char bytes[4];

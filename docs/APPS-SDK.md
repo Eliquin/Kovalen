@@ -282,7 +282,10 @@ An app is a folder:
 
 * `app.conf` (strict; `user/include/appconf.h`): `name`, `version`,
   `program`, `title`, `icon`, `description`, optionally `terminal`,
-  `requires` (section 1), `selftest` (section 3) and `network` (below).
+  `requires` (section 1), `selftest` (section 3), `network` (below) and
+  `category`: `system`, `media`, `office`, `accessories` (the default) or
+  `games` - where the Start menu and the desktop's right-click Open >
+  list the app.
   `title` and `description` must be UTF-8 without invisible characters
   (controls, no-break or odd spaces, zero-width or direction marks, the
   soft hyphen, a byte order mark: `appconf_invisible`). A title that

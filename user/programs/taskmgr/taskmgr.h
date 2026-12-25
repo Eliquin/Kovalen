@@ -973,6 +973,8 @@ const struct proc_row *processes_selected(void);
 void processes_header_totals(char *cpu, size_t cpu_size, char *memory, size_t memory_size);
 /* One cell's text (also used to copy a row). */
 void processes_cell_text(const struct proc_row *row, enum column c, char *out, size_t size);
+/* The width (points) that fits column c's widest cell in the view (K750). */
+int32_t processes_fit_width(enum column c);
 /* `taskmgr --kernel-threads`: the kernel's rows as text (K145). Exit 0/1. */
 int processes_kernel_threads_cli(void);
 

@@ -38,7 +38,8 @@ enum {
 #define VK_DWELL_MAX_MS      3000
 #define VK_DWELL_DEFAULT_MS  1000
 #define VK_DWELL_STEP_MS     50
-/* The layout is looked at this often (a change in Settings shows soon). */
+/* The layout is looked at this often as well: the desktop tells the keyboard
+ * at once of a layout it switches (K788); this catches any other change. */
 #define VK_LAYOUT_LOOK_MS    2000
 /* The floating window: a key's pitch at 100% (points), the room round the
  * keys and the strip above them. */
@@ -76,6 +77,7 @@ struct vk_app {
     kui_app *app;                   /* set in setup                           */
     struct settings *prefs;         /* NULL: nothing is kept                  */
     bool headless;                  /* a self-test: no system calls for the layout */
+    const char *test_layout;        /* a self-test's "the system's layout now"  */
     /* the person's choices (kept in the settings) */
     bool numpad, docked, sticky, dwell_on, repeat_on;
     uint32_t dwell_ms;

@@ -757,6 +757,21 @@ bool window_contains(const struct window *w, int32_t x, int32_t y)
     return !w->minimized && gfx_rect_contains(hit_rect(w), x, y);
 }
 
+/* K784: the docked on-screen keyboard stays above every other window,
+ * as the strip it lives in is the screen's and not a window's to cover.
+ * The slot a raised `w` belongs in: the top for a docked window; for any
+ * other, just under the docked ones above it (they are kept at the top). */
+static int top_slot(const struct window *w)
+{
+    int to = stack_count - 1;
+    if (w->docked)
+        return to;
+    for (int i = stack_count - 1; i >= 0 && (stack[i]->docked || stack[i] == w); i--)
+        if (stack[i] != w)
+            to--;
+    return to < 0 ? 0 : to;
+}
+
 void window_activate(struct window *w)
 {
     /* While the root dialog is up, it is the one window that may be
@@ -773,7 +788,7 @@ void window_activate(struct window *w)
      * click inside the window one is working in): nothing changes, so
      * nothing - the taskbar especially - needs repainting. */
     if (!w->minimized && (focused == w || !takes_keys) && stack_count > 0 &&
-        stack[stack_count - 1] == w)
+        stack[top_slot(w)] == w)
         return;
     bool restored = w->minimized;
     if (w->minimized) {
@@ -788,10 +803,15 @@ void window_activate(struct window *w)
     for (int i = 0; i < stack_count; i++)
         if (stack[i] == w)
             at = i;
-    if (at >= 0 && at != stack_count - 1) {
-        for (int i = at; i + 1 < stack_count; i++)
-            stack[i] = stack[i + 1];
-        stack[stack_count - 1] = w;
+    int to = top_slot(w);
+    if (at >= 0 && at != to) {
+        if (at < to)
+            for (int i = at; i < to; i++)
+                stack[i] = stack[i + 1];
+        else                            /* a new window above the dock */
+            for (int i = at; i > to; i--)
+                stack[i] = stack[i - 1];
+        stack[to] = w;
         window_damage(w);
     }
     if (takes_keys)
@@ -1556,11 +1576,11 @@ static void window_menu_chosen(int index, void *context)
 static void open_window_menu(struct window *w, int32_t x, int32_t y)
 {
     struct menu_item items[] = {
-        { "Restore", !w->maximized || !has_maximize(w), false },
-        { "Minimize", !has_minimize(w), false },
-        { "Maximize", w->maximized || !has_maximize(w), false },
-        { NULL, false, false },
-        { "Close            Alt+F4", false, true },
+        { .label = "Restore", .disabled = !w->maximized || !has_maximize(w) },
+        { .label = "Minimize", .disabled = !has_minimize(w) },
+        { .label = "Maximize", .disabled = w->maximized || !has_maximize(w) },
+        { .label = NULL },
+        { .label = "Close", .bold = true, .keys = "Alt+F4" },
     };
     menu_open(x, y, false, items, 5, window_menu_chosen, (void *)(uintptr_t)w->id);
 }

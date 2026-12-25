@@ -136,6 +136,7 @@ struct app {
     const char *argument;               /* passed to it, or NULL           */
     bool        pinned;                 /* on the taskbar even when closed */
     void      (*internal)(void);        /* desktop's own window, not a program */
+    uint8_t     category;               /* enum app_category: the Open > menu */
 };
 
 /* The catalog: the built-in apps, then the installed ones (/InstalledApps,
@@ -177,6 +178,9 @@ void stack_rename(int stack, const char *name);
 /* Start app `index` (with an extra argument, e.g. a file, or NULL).
  * Shows a message if it can't. */
 void app_launch(int index, const char *argument);
+/* The catalogue entry that starts built-in or installed `program` (not a
+ * command-line app's Terminal), or -1. */
+int  app_index_of(const char *program);
 /* Start any program by name with arguments (the Run box): words apart by
  * blanks, a word in double quotes keeps its blanks. 0 or error: -EINVAL
  * a quote not closed, -ENOENT no program name, -E2BIG more than PROGRAM_WORDS_MAX
@@ -507,7 +511,14 @@ void     icons_drop(const char *const *paths, size_t count, int32_t x, int32_t y
 void     icons_drag_done(bool dropped, uint32_t action);
 /* The wallpaper's menu: "Sort by name" (the saved places are forgotten)
  * and "Align to grid" (the gaps close up, the order stays). */
-void     icons_sort_by_name(void);
+enum sort_key;
+/* Sort the icons by name, date, type or size, and keep that order. */
+void     icons_sort(enum sort_key key);
+/* The order last chosen (SORT_NAME if none). */
+enum sort_key icons_sort_key(void);
+/* The desktop's folder (/home/NAME/Desktop), or NULL without icons. */
+const char *icons_folder(void);
+void icons_scene(bool on);              /* the shell scene's empty Desktop */
 void     icons_align(void);
 /* desktop.conf was changed by someone else: the saved places again. */
 void     icons_settings_changed(void);
@@ -802,6 +813,8 @@ struct gfx_rect bar_clock_rect(void);
 struct gfx_rect bar_flyout_rect(struct gfx_rect anchor, int32_t w, int32_t h);
 /* The Super key: the Start menu, or the Applications launcher. */
 void main_menu_toggle(void);
+/* The empty desktop's right-click menu at (x, y) (main.c). */
+void desktop_menu_open(int32_t x, int32_t y);
 /* Read the layout from the settings (at start, and when they change). */
 void layout_load(void);
 /* Switch to another layout now, and remember it. */
@@ -906,20 +919,56 @@ uint64_t calendar_tick(uint64_t next);
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
 struct menu_item {
-    const char *label;
+    const char *label;                  /* NULL: a separator line            */
     bool        disabled;
     bool        bold;
+    /* The right-click menus' redesign (25 December 2026); all zero: a
+     * plain item, as before. */
+    uint8_t     mark;                   /* enum kui_mark: a line icon in the
+                                           leading column (KUI_MARK_NONE)    */
+    const char *icon;                   /* or an app's picture (icon_get)    */
+    const char *keys;                   /* its shortcut, right-aligned ("F5") */
+    bool        checked;                /* a check mark in the leading column */
+    bool        chosen;                 /* a dot: the chosen one of a group   */
+    const struct menu_item *sub;        /* a submenu (copied at open): a
+                                           chevron; pointing at it or Right
+                                           opens it, beside the item          */
+    int         sub_count;
+    int         id;                     /* what `chosen` gets for it: needed
+                                           (non-zero) in a submenu; at the top
+                                           level 0 means its index            */
 };
+/* A button of the tool row across a menu's top (Cut, Copy, ...): an icon;
+ * its name shows while pointed at. `chosen` gets its id. */
+struct menu_tool {
+    uint8_t     mark;                   /* enum kui_mark                      */
+    const char *name;                   /* "Cut": its tooltip                 */
+    bool        disabled;
+    int         id;
+};
+#define MENU_LEVELS 3                   /* a menu, its submenu, and one more */
+#define MENU_MAX    32                  /* items in one level                 */
+#define MENU_TOOLS  6
 /* Open a menu over whatever pop-up is open (it stays, under the menu).
  * Esc or a click outside closes only the menu; choosing an item closes
- * the pop-up too, then calls `chosen`. */
+ * the pop-up too, then calls `chosen`. Labels and icons must outlive the
+ * menu (string constants, the catalogue); the item arrays are copied. */
 void menu_open(int32_t x, int32_t y, bool above, const struct menu_item *items, int count,
                void (*chosen)(int index, void *context), void *context);
+/* The same with a tool row (`tools` may be NULL). */
+void menu_open_tools(int32_t x, int32_t y, bool above, const struct menu_tool *tools,
+                     int tool_count, const struct menu_item *items, int count,
+                     void (*chosen)(int index, void *context), void *context);
 void menu_close(void);
 bool menu_is_open(void);
 void menu_layer_draw(struct gfx_surface *s);
 bool menu_layer_pointer(const struct input_event *e);  /* true: used */
 bool menu_layer_key(const struct input_event *e);
+/* For the self-tests: the open levels and each one's place; -1 if no menu. */
+int  menu_levels(struct gfx_rect *rects, int max);
+/* For the self-tests: choose what a person would (level, item; item -1 - k
+ * for tool k), as a click would. False if there is no such enabled item. */
+bool menu_press(int level, int item);
 
 /* --------------------------------------------------------- dialogs -- */
 
@@ -1048,6 +1097,8 @@ int vkeys_keyboard_start(int64_t pid, uint32_t how);
 bool vkeys_may_open_no_focus(struct client *c);
 void vkeyboard_open(void);              /* the Applications menu's entry   */
 void vkeys_window_created(struct window *w);
+/* The keyboard layout changed: tell the on-screen keyboard now (K788). */
+void vkeys_layout_changed(void);
 void vkeys_window_gone(struct window *w);
 void vkeys_client_gone(struct client *c);
 void vkeys_pointer(const struct input_event *e);

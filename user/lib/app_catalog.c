@@ -10,47 +10,59 @@
 
 static const struct app_catalog_builtin builtins[] = {
     { "files", "Files", "Browse, copy, move, rename and delete files and folders",
-      "folder", true, NULL },
-    { "notepad", "Notepad", "Write and edit plain text files", "notepad", true, NULL },
+      "folder", true, NULL, APP_CATEGORY_SYSTEM },
+    { "notepad", "Notepad", "Write and edit plain text files", "notepad", true, NULL, APP_CATEGORY_OFFICE },
     { "paint", "Paint", "Draw and edit pictures (opens BMP, PNG, JPEG, GIF)",
-      "paint", false, NULL },
+      "paint", false, NULL, APP_CATEGORY_MEDIA },
     { "music", "Music", "Play MP3, FLAC and WAV songs; your music library by album and artist",
-      "music", false, NULL },
+      "music", false, NULL, APP_CATEGORY_MEDIA },
     { "recorder", "Recorder", "Record from the microphone, play it back, keep and share recordings",
-      "recorder", false, NULL },
+      "recorder", false, NULL, APP_CATEGORY_MEDIA },
     { "cameraapp", "Camera", "Turn the camera on or off and see its picture",
-      "cameraapp", false, NULL },
+      "cameraapp", false, NULL, APP_CATEGORY_MEDIA },
     { "vkeyboard", "Virtual Keyboard", "Type with the mouse or by touch: a keyboard on the "
-      "screen that types into the window you were using", "vkeyboard", false, "vkeyboard" },
+      "screen that types into the window you were using", "vkeyboard", false, "vkeyboard", APP_CATEGORY_ACCESSORIES },
     { "magnifier", "Magnifier", "A lens that follows the pointer and shows what is under it "
-      "larger, up to 32 times", "magnifier", false, NULL },
+      "larger, up to 32 times", "magnifier", false, NULL, APP_CATEGORY_ACCESSORIES },
     { "snip", "Snip", "Take a picture of a part of the screen, then copy it or save it "
-      "(Super+Shift+S)", "snip", false, NULL },
+      "(Super+Shift+S)", "snip", false, NULL, APP_CATEGORY_ACCESSORIES },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
-      "calc", false, NULL },
+      "calc", false, NULL, APP_CATEGORY_OFFICE },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",
-      "terminal", true, NULL },
+      "terminal", true, NULL, APP_CATEGORY_SYSTEM },
     { "calendar", "Calendar", "Your events by month, week or day, with reminders",
-      "calendar", false, NULL },
+      "calendar", false, NULL, APP_CATEGORY_OFFICE },
     { "taskmgr", "Task Manager", "See what is running and how busy each processor is; end a program",
-      "taskmgr", false, NULL },
+      "taskmgr", false, NULL, APP_CATEGORY_SYSTEM },
     { "sysmon", "System Monitor", "Every sensor with min, max and average; hardware, diagnostics, a report",
-      "sysmon", false, NULL },
+      "sysmon", false, NULL, APP_CATEGORY_SYSTEM },
     { "disks", "Disks", "See the disks and their partitions; partition, format, resize, check",
-      "disk", false, NULL },
+      "disk", false, NULL, APP_CATEGORY_SYSTEM },
     { "imgview", "Photos", "Look at photos and pictures: zoom, rotate, slideshow, animated GIFs",
-      "image", true, NULL },
+      "image", true, NULL, APP_CATEGORY_MEDIA },
     { "gfxdemo", "Graphics Demo", "Shapes, text and animation drawn by the gfx library",
-      "shapes", true, NULL },
-    { NULL, "Run...", "Start a program by typing its name", "run", false, "run" },
-    { NULL, "About Kovalen", "Version, memory and screen", "info", false, "about" },
+      "shapes", true, NULL, APP_CATEGORY_ACCESSORIES },
+    { NULL, "Run...", "Start a program by typing its name", "run", false, "run", APP_CATEGORY_SYSTEM },
+    { NULL, "About Kovalen", "Version, memory and screen", "info", false, "about", APP_CATEGORY_SYSTEM },
     { "settings", "Settings", "Appearance, wallpaper, users, date and time, storage and more",
-      "settings", true, NULL },
-    { "search", "Search", "Find any file or folder by name, as you type", "search", false, NULL },
+      "settings", true, NULL, APP_CATEGORY_SYSTEM },
+    { "search", "Search", "Find any file or folder by name, as you type", "search", false, NULL, APP_CATEGORY_SYSTEM },
     { "kondensar-app", "Kondensar", "Open, extract, test and create zip, tar, tar.gz and gz "
-      "archives", "archive", false, NULL },
+      "archives", "archive", false, NULL, APP_CATEGORY_ACCESSORIES },
 };
 #define BUILTIN_COUNT (sizeof builtins / sizeof builtins[0])
+
+const char *app_category_title(enum app_category c)
+{
+    switch (c) {
+    case APP_CATEGORY_SYSTEM:      return "System";
+    case APP_CATEGORY_MEDIA:       return "Media";
+    case APP_CATEGORY_OFFICE:      return "Office";
+    case APP_CATEGORY_ACCESSORIES: return "Accessories";
+    case APP_CATEGORY_GAMES:       return "Games";
+    default:                       return NULL;
+    }
+}
 
 size_t app_catalog_builtins(const struct app_catalog_builtin **out)
 {
@@ -105,6 +117,8 @@ static void fill(struct app_catalog_app *a, const char *name, const char *gen,
     }
     if (conf->terminal[0] != '\0')
         snprintf(a->argument, sizeof a->argument, "--app=%s", name);
+    a->category = conf->category < APP_CATEGORY_COUNT ? (uint8_t)conf->category
+                                                      : APP_CATEGORY_ACCESSORIES;
 }
 
 bool app_catalog_refresh(struct app_catalog *c)

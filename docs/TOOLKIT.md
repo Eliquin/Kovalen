@@ -1249,6 +1249,16 @@ Neither is an element: only the program's own code reaches them.
 **`KUI_MARK_CLOCK`** (16), a clock face, "clock" in the catalogue.
 `kui_version_minor()` is 10.
 
+1.11 (25 December 2026, for the redesigned right-click menus): 23 line
+icons - `KUI_MARK_CUT`, `_COPY`, `_PASTE`, `_RENAME`, `_TRASH`, `_OPEN`,
+`_LIST`, `_ARCHIVE`, `_PATH`, `_PROPERTIES`, `_SHORTCUT`, `_DESKTOP`,
+`_STAR`, `_GRID`, `_SORT`, `_REFRESH`, `_UNDO`, `_NEW`, `_APPS`, `_GEAR`,
+`_TERMINAL`, `_FOLDER`, `_FILE` (named the same in the catalogue), drawn at
+a fixed 14 pt at any size; a menu item's `.mark` shows in its leading
+column (the menu-check slot); **`kui_mark_draw(surface, box, mark, color,
+scale)`** draws one outside kui (the desktop's own menus). Additions only;
+`kui_version_minor()` is 11.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

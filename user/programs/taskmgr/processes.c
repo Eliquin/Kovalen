@@ -352,8 +352,8 @@ static void headings(kui_ui *ui)
                              .min = c == COLUMN_NAME ? NAME_MIN_WIDTH : COLUMN_MIN_WIDTH,
                              .max = COLUMN_MAX_WIDTH, .msg = MSG_EDGE_0 + (uint32_t)c,
                              .name = name,
-                             .tooltip = "Drag to size the column; double-click for its usual "
-                                        "width");
+                             .tooltip = "Drag to size the column; double-click to fit it to its "
+                                        "widest cell");
             }
         }
     }
@@ -695,14 +695,48 @@ static void open_menu_for(size_t i, int32_t x, int32_t y)
         app_open_menu(MENU_COLUMNS, x, y);
 }
 
+/* K750: the width that fits column c's widest cell - its heading (with
+ * room for the sort arrow) and its text in each row of the view, at most
+ * FIT_ROWS of them - as Windows fits a column on a double-click of its
+ * heading's edge. In points (the widths are), kept within the limits. */
+#define FIT_ROWS 512
+int32_t processes_fit_width(enum column c)
+{
+    if ((int)c < 0 || c >= COLUMN_COUNT || app.kui == NULL)
+        return 0;
+    const struct gfx_font *font = kui_theme_font(kui_get_theme(kui_app_ui(app.kui)),
+                                                 KUI_F_BODY, 100);
+    if (font == NULL)
+        return column_info[c].width;
+    int32_t widest = gfx_text_width(font, column_info[c].label) + 2 * CELL_PAD + 16;
+    struct clock_now now;
+    clock_read(&now);
+    char text[PROCESS_DETAIL_TEXT_MAX];
+    size_t seen = 0;
+    for (size_t i = 0; i < app.view_count && seen < FIT_ROWS; i++) {
+        const struct proc_row *row = row_at(i);
+        if (row == NULL)
+            continue;
+        seen++;
+        cell_text(row, c, &now, text, sizeof text);
+        int32_t w = gfx_text_width(font, text) + 2 * CELL_PAD;
+        if (c == COLUMN_NAME)           /* the indent, the icon and its gap */
+            w += 4 + (app.grouped ? NAME_INDENT : 0) + 16 + 10;
+        if (w > widest)
+            widest = w;
+    }
+    return column_width_clamp(c, widest);
+}
+
 bool processes_update(const struct kui_msg *m)
 {
     if (m->msg >= MSG_EDGE_0 && m->msg < MSG_EDGE_0 + COLUMN_COUNT) {
         /* A heading's edge (K538): dragged (or keyed) to a new width for
-         * the column before it; a double-click: its usual width. */
+         * the column before it; a double-click fits it to its widest
+         * cell (K750). Reset columns gives the usual widths back. */
         enum column c = (enum column)(m->msg - MSG_EDGE_0);
         if (m->what == KUI_WHAT_ACTIVATE)
-            app.column_widths[c] = 0;
+            app.column_widths[c] = processes_fit_width(c);
         else
             app.column_widths[c] = column_width_clamp(c, m->value);
         return true;

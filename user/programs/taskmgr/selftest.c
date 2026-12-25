@@ -1965,7 +1965,13 @@ static void test_window(void)
             win_step(a);
         }
         win_step(a);
-        CHECK_EQ(app.column_widths[COLUMN_CPU], 0);
+        /* K750: fitted to its widest cell (the heading "CPU" or a value
+         * like "12.5%"), within the limits */
+        int32_t fit = processes_fit_width(COLUMN_CPU);
+        CHECK(fit >= COLUMN_MIN_WIDTH && fit <= COLUMN_MAX_WIDTH);
+        CHECK_EQ(app.column_widths[COLUMN_CPU], fit);
+        /* Name too, never under its minimum */
+        CHECK(processes_fit_width(COLUMN_NAME) >= NAME_MIN_WIDTH);
         /* Reset columns forgets every width too */
         app.column_widths[COLUMN_MEMORY] = 120;
         app_reset_columns();
