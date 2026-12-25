@@ -89,6 +89,11 @@ static bool root_fields_ok(const struct wm_choose *m)
         return m->path_length == 0 && m->option == 0 && root_name_ok(m->name, true);
     case WM_ROOT_DELETE_ACCOUNT:
         return m->path_length == 0 && root_name_ok(m->name, true);
+    case WM_ROOT_RUN_PROGRAM:
+        /* The command line comes as the start path (its program a full
+         * path, so it starts with '/'); the dialog and the kernel judge
+         * it. */
+        return m->name[0] == '\0' && m->option == 0 && m->path_length > 0;
     default:
         return false;
     }

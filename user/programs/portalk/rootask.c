@@ -35,7 +35,7 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->start = start;
     r->poll = poll;
     r->job = job;
-    if (action < WM_ROOT_INSTALL_APP || action > WM_ROOT_DELETE_ACCOUNT ||
+    if (action < WM_ROOT_INSTALL_APP || action > WM_ROOT_RUN_PROGRAM ||
         option > WM_ROOT_OPTION_DELETE || argument == NULL || argument[0] == '\0' ||
         strlen(argument) >= sizeof r->argument)
         return false;
@@ -58,6 +58,11 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
         snprintf(r->what, sizeof r->what, "Create the account \"%s\"", argument);
         r->ok_label = "Create";
         break;
+    case WM_ROOT_RUN_PROGRAM:
+        if (option != 0)
+            return false;
+        r->ok_label = "Run";
+        break;
     default:
         snprintf(r->what, sizeof r->what, "Delete the account \"%s\"%s", argument,
                  deleting ? ", and its home folder" : " (its home folder is kept)");
@@ -67,16 +72,81 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->phase = ROOTASK_ASKING;
     r->status = -ECANCELED;             /* closing it before the end */
     r->info_color = KUI_C_DANGER;
+    if (action == WM_ROOT_RUN_PROGRAM)
+        rootask_read_command(r);
     return true;
+}
+
+/* The program and its arguments exactly, one per line, so the person sees
+ * what root will start: "Run as root: /bin/spin" then each argument. */
+static void describe_command(struct rootask *r)
+{
+    size_t used = (size_t)snprintf(r->what, sizeof r->what, "Run as root: %s", r->run.program);
+    if (r->run.argument_count == 0 && used < sizeof r->what)
+        used += (size_t)snprintf(r->what + used, sizeof r->what - used, " (no arguments)");
+    for (uint32_t a = 0; a < r->run.argument_count && used < sizeof r->what; a++)
+        used += (size_t)snprintf(r->what + used, sizeof r->what - used, "\nArgument %u: %s",
+                                 (unsigned)a + 1, r->run.arguments[a]);
+}
+
+/* Refused before anything is asked: said, Close only, -EPERM. */
+static void refuse(struct rootask *r, const char *why)
+{
+    char text[sizeof r->info];
+    snprintf(text, sizeof text, "This program can't run as root: %s. Nothing was started.",
+             why);
+    r->phase = ROOTASK_DONE;
+    r->status = -EPERM;
+    say(r, KUI_C_DANGER, text);
+}
+
+void rootask_read_command(struct rootask *r)
+{
+    char why[160];
+    memset(&r->run, 0, sizeof r->run);
+    if (startup_parse_command(r->argument, &r->run, why, sizeof why) < 0) {
+        snprintf(r->what, sizeof r->what, "Run as root: %s", r->argument);
+        refuse(r, why);
+        return;
+    }
+    describe_command(r);
+    if (!login_root_program_ok(r->run.program)) {
+        refuse(r, login_root_program_refused(r->run.program + (strncmp(r->run.program,
+                                                                       "/bin/", 5) == 0
+                                                                   ? 5
+                                                                   : 0))
+                      ? "the session's and the services' own programs never start as a "
+                        "root task (the root dialog's rule)"
+                      : "only the system's own programs, /bin/NAME on the boot image, may "
+                        "run as root (the root dialog's rule)");
+        return;
+    }
+    for (uint32_t a = 0; a < r->run.argument_count; a++)
+        for (const unsigned char *c = (const unsigned char *)r->run.arguments[a]; *c; c++)
+            if (*c < 0x20 || *c == 0x7F) {
+                refuse(r, "an argument holds a control character (the root dialog's rule)");
+                return;
+            }
 }
 
 int32_t rootask_what_height(const struct rootask *r)
 {
-    /* About 56 characters a line in the box; a long one wraps whole. */
+    /* About 56 characters a line in the box; a long one wraps whole, and
+     * a program's arguments each start a line of their own (K539). */
     size_t n = strlen(r->what);
-    if (n <= 56)
+    if (n <= 56 && strchr(r->what, '\n') == NULL)
         return 22;
-    size_t lines = (n + 55) / 56;
+    size_t lines = 0, run = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || r->what[i] == '\n') {
+            lines += run == 0 ? 1 : (run + 55) / 56;
+            run = 0;
+        } else {
+            run++;
+        }
+    }
+    if (strchr(r->what, '\n') != NULL)
+        return (int32_t)(lines > 12 ? 12 : lines) * 20;
     return (int32_t)(lines < 3 ? 3 : lines > 7 ? 7 : lines) * 20;
 }
 
@@ -193,6 +263,16 @@ static void try_it(kui_app *app, struct rootask *r)
     case 0:
         wipe(r->fresh, sizeof r->fresh);    /* written to the job already */
         wipe(r->again, sizeof r->again);
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* Detached (K539): started is all there is to know here. */
+            char text[sizeof r->info];
+            snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its own; "
+                     "end it in Task Manager.", r->run.program, (long)r->started_pid);
+            r->phase = ROOTASK_DONE;
+            r->status = 0;
+            say(r, KUI_C_GOOD, text);
+            return;
+        }
         r->phase = ROOTASK_WORKING;
         r->info[0] = '\0';
         r->poll_timer = kui_timer_start(app, ROOT_MSG_POLL, ROOTASK_POLL_MS, true);
@@ -221,6 +301,13 @@ static void try_it(kui_app *app, struct rootask *r)
             "be checked now. Nothing was done.");
         return;
     case -EPERM:
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* The kernel's rule held where ours passed: the file it opened
+             * is not the boot image's own (K539). Close only. */
+            refuse(r, "the kernel refused it - only a program file of the system's boot "
+                      "image, directly in /bin, starts as root (the root dialog's rule)");
+            return;
+        }
         say(r, KUI_C_DANGER, "Kovalen does not allow this job from here. Nothing was done.");
         return;
     default: {

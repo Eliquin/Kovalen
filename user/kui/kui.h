@@ -1553,6 +1553,9 @@ int kui_act_text(kui_ui *ui, kui_id id, const char *text, size_t length,
  *     drop-down or flyout - the pop-ups on top (above the highest dialog)
  *     only, as the pointer and the keys reach them;
  *   - then the rules every source has (disabled, no such action, ...).
+ * Before all of them (K539): in a program that runs as root, every agent
+ * action is refused (-EACCES, "agents never act in a window of a program
+ * running as root") - whatever the switch says, which can't lower it.
  * A program, the desktop or a self-test sets the switch; agents can't.
  * kui_refusal says which rule refused the last kui_act* call, in words an
  * agent can pass on to the person. */
@@ -1805,7 +1808,9 @@ int kui_save_finish(kui_app *app, uint32_t request, bool commit);
  * wm/protocol.h "ROOT WORK"): one of the system's root jobs - `action`
  * WM_ROOT_INSTALL_APP (`argument` the .kapp's absolute path),
  * WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or _DELETE_ACCOUNT (`argument`
- * the name; `option`: its data or home too). The person types root's
+ * the name; `option`: its data or home too), or (K539) WM_ROOT_RUN_PROGRAM
+ * (`argument` the command line, its program a full /bin path; started
+ * detached, so 0 means started). The person types root's
  * password in the system's window - never in the app. The answer comes
  * to update as `msg` with KUI_WHAT_CHOSEN, .x WM_CHOOSE_ROOT, .last the
  * request and .value the status only: 0 done, -ECANCELED the person said

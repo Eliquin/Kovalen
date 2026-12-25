@@ -211,6 +211,15 @@ static enum trust trusted_file(const struct vfs_file *file)
     return trusted(file->path, file->fs);
 }
 
+bool exec_policy_boot_image(const struct vfs_file *file)
+{
+    if (file == NULL || file->fs == NULL)
+        return false;
+    const char *path = file->path;      /* where it really is: links resolved */
+    return strcmp(file->fs->type, "bootfs") == 0 && file->fs->read_only &&
+           strncmp(path, "/bin/", 5) == 0 && path[5] != '\0' && strchr(path + 5, '/') == NULL;
+}
+
 int exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
                            uint64_t *size_out)
 {

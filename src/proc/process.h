@@ -472,6 +472,12 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * DISK_SVC_*): /bin/diskk from the boot image only. */
 #define SPAWN_DISK_SERVICE (1u << 8)
 #define DISK_SERVICE_PROGRAM "diskk"
+/* SPAWN_BOOT_IMAGE (K539, the root dialog's "run this program as root"):
+ * only a program whose file - the one really opened, links resolved - is
+ * on the read-only boot image, directly in /bin (exec_policy_boot_image):
+ * not an installed app, not a file on a disk, not one in a folder under
+ * /bin. Anything else is refused (-EPERM) before the process exists. */
+#define SPAWN_BOOT_IMAGE (1u << 9)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

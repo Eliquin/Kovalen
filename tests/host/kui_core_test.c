@@ -2590,6 +2590,39 @@ static void test_agents(void)
     CHECK(kui_act(ui, send, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 9) == -EACCES &&
           strcmp(kui_refusal(ui), "agents are off in this window") == 0, "off refused");
     CHECK(kui_set_agents(ui, KUI_AGENTS_ON) == 0, "on again");
+    /* K539: a program running as root - no agent acts in its window,
+     * whatever the switch says; the person still does. */
+    {
+        kui__test_as_root = true;
+        kui_ui *root_ui = NULL;
+        CHECK(kui_create(NULL, &root_ui) == 0, "a root program's ui");
+        if (root_ui != NULL) {
+            /* headless (a self-test, a picture): the program's own, as made */
+            agent_frame(root_ui);
+            CHECK(kui_act(root_ui, send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) != -EACCES ||
+                      strcmp(kui_refusal(root_ui),
+                             "agents never act in a window of a program running as root") != 0,
+                  "headless: not the root rule");
+            kui__on_screen(root_ui);    /* the runner shows it */
+            agent_frame(root_ui);
+            kui_id root_send = send;
+            CHECK(kui_set_agents(root_ui, KUI_AGENTS_ON) == 0, "its switch on");
+            CHECK(kui_act(root_ui, root_send, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 9) == -EACCES &&
+                  strcmp(kui_refusal(root_ui),
+                         "agents never act in a window of a program running as root") == 0,
+                  "an agent in a root program's window: refused (%s)", kui_refusal(root_ui));
+            CHECK(kui_act_text(root_ui, root_send, "x", 1, KUI_SOURCE_AGENT, 9) == -EACCES,
+                  "nor typing");
+            CHECK(kui_act(root_ui, root_send, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0,
+                  "the person presses it");
+            static char root_text[1 << 14];
+            agent_frame(root_ui);
+            kui_meaning(root_ui, root_text, sizeof root_text);
+            CHECK(strstr(root_text, "agents=off\n") != NULL, "its meaning tree says off");
+            kui_destroy(root_ui);
+        }
+        kui__test_as_root = false;
+    }
     agent_frame(ui);
     kui_meaning(ui, text, sizeof text);
     CHECK(strstr(text, "agents=on\n") != NULL, "on");

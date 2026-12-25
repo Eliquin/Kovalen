@@ -389,9 +389,20 @@ struct wm_set_size {
  *                           password too)
  *   WM_ROOT_DELETE_ACCOUNT  name: the account (option WM_ROOT_OPTION_DELETE:
  *                           its home too)
+ *   WM_ROOT_RUN_PROGRAM     (K539) the start path is the command line to
+ *                           run as root, its program already as a full
+ *                           path ("/bin/spin sleep"; words as
+ *                           startup_parse_command reads them); name "".
+ *                           Only a program of the boot image, /bin/NAME,
+ *                           and not the session's or the services' own
+ *                           (abi/syscall.h login_root_program_ok): the
+ *                           dialog says so before asking, the kernel
+ *                           refuses anything else. It starts detached: 0
+ *                           means "started", not "finished".
  * `types` is "". The answer is WM_EV_CHOSEN with no path and no handle:
  * status 0 (done), -ECANCELED (the person said no), -EIO (the job ran and
- * failed; the dialog showed the person why), -EINVAL, -EBUSY or -EPIPE as
+ * failed; the dialog showed the person why), -EPERM (WM_ROOT_RUN_PROGRAM:
+ * refused by a rule, named in the dialog), -EINVAL, -EBUSY or -EPIPE as
  * for a file. The program then looks again at what changed (the apps,
  * the accounts) - it is told nothing else.
  */
@@ -399,6 +410,7 @@ struct wm_set_size {
 #define WM_ROOT_UNINSTALL_APP   2u
 #define WM_ROOT_CREATE_ACCOUNT  3u
 #define WM_ROOT_DELETE_ACCOUNT  4u
+#define WM_ROOT_RUN_PROGRAM     5u    /* K539 */
 #define WM_ROOT_OPTION_DELETE   1u
 
 struct wm_path_piece {

@@ -31,6 +31,18 @@
  * package. A package that can't be read or would be refused is said so,
  * and only Close is left.
  *
+ * A PROGRAM AS ROOT (K539, Task Manager's "Create this task with
+ * administrative privileges"): the argument is the command line, its
+ * program a full path. The dialog reads it as the Task Manager did
+ * (startup_parse_command) and shows the exact program and every
+ * argument before the password; a program that is not the boot image's
+ * own /bin/NAME, or is the session's or a service's own
+ * (login_root_program_ok, the kernel's rule), is refused there and then,
+ * the rule named, Close only (-EPERM to the program). The kernel checks
+ * the text again and the opened file too, and starts it detached: the
+ * dialog says it started (its pid) and closes on the person's word; it
+ * waits for nothing.
+ *
  * Like the other portal windows, the model knows nothing about the
  * kernel call or the window protocol: the job goes through
  * rootask.start/poll, so `portalk --selftest` runs it headless.
@@ -41,6 +53,7 @@
 #include "kovalen.h"
 #include "security.h"
 #include "appconf.h"
+#include "startup.h"
 #include "kui/kui.h"
 #include "wm/protocol.h"
 
@@ -82,6 +95,10 @@ struct rootask {
      * as 64 hex digits; both go into the request. */
     char     app_name[APPCONF_NAME_MAX + 1];
     char     sha256[65];
+    /* A program as root (K539): the command line as read, and the pid it
+     * got (main.c's start sets it). */
+    struct startup_entry run;
+    int64_t  started_pid;
     char     password[ROOTASK_SECRET];  /* root's; wiped after each try     */
     char     fresh[ROOTASK_SECRET];     /* create: the new account's        */
     char     again[ROOTASK_SECRET];
@@ -108,6 +125,9 @@ struct rootask {
 /* Ready the dialog. False for arguments the desktop never sends. */
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,
                   const char *argument);
+/* K539: read r->argument as a command line into r->run and describe it,
+ * or refuse it (rootask_init does this for WM_ROOT_RUN_PROGRAM). */
+void rootask_read_command(struct rootask *r);
 /* The job's line's height in the window (a long one wraps whole; at
  * least the 60 points a long path always had). */
 int32_t rootask_what_height(const struct rootask *r);

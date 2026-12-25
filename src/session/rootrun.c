@@ -22,6 +22,26 @@
  *      standard handles (the dialog reads the program's answer from a
  *      pipe). A security event says who ran what.
  *
+ * VERSION 2 (K539): the request's first word is its version; the kernel
+ * reads that, then the struct of that version (version 1 unchanged). A
+ * version-2 request names its job: LOGIN_ROOT_JOB_LIST is version 1's
+ * list, by the same rules (rootrun_request2_list turns it into a
+ * version-1 request and the same code checks it), and
+ * LOGIN_ROOT_JOB_PROGRAM is Task Manager's "Create this task with
+ * administrative privileges": steps 1 and 3 as above, then
+ *   2'. the program text is "/bin/NAME" and not one of the session's or
+ *       the services' own (login_root_program_ok), its arguments are
+ *       shown-safe text (rootrun_request2_program);
+ *   4'. the program starts as root only if the file the kernel really
+ *       opened (links resolved) is the read-only boot image's, directly
+ *       in /bin (SPAWN_BOOT_IMAGE, decided in process.c on the open file:
+ *       never an installed app, nothing on a disk); detached - its own
+ *       group, released at once, so it is nobody's child and the dialog
+ *       waits for nothing; in "/", with root's default environment
+ *       (env_default: never the caller's), no standard handles
+ *       (rootrun_start_program).
+ * Every start and every refusal is a security event naming the rule.
+ *
  * LOGIN_PASSWORD: the caller's own password, the old one checked by the
  * account service with the same waits (account_change_password).
  */
@@ -30,6 +50,7 @@
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "proc/pipe.h"
+#include "proc/environment.h"
 #include "proc/uaccess.h"
 #include "security/security.h"
 #include "abi/net.h"            /* net_fw_app_name_ok: the apps' name rule */
@@ -221,40 +242,103 @@ int rootrun_request_argv(const struct login_root_run *r, const char *argv[ROOTRU
     return 0;
 }
 
-int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
+/* Who may call, and is it the portalk named for this dialog (K488)? 0,
+ * or the refusal (logged when it is the second). */
+static int caller_check(struct process *me, struct cred *caller)
 {
-    if (me == NULL)
-        return -EPERM;
-    struct cred caller = process_cred(me);
+    *caller = process_cred(me);
     char person[32];
     struct cred person_cred;
     bool logged_in = session_user(person, sizeof person, &person_cred);
     int64_t desktop = session_desktop_pid();
     int err = rootrun_caller_allowed(me->system_program, me->path, process_parent_pid(me),
-                                     desktop, &caller, logged_in, person_cred.uid);
+                                     desktop, caller, logged_in, person_cred.uid);
     if (err < 0)
         return err;
     uint64_t flags = spin_lock_irqsave(&named_lock);
     err = rootrun_dialog_named(process_pid(me), named_pid, named_desktop, desktop);
     spin_unlock_irqrestore(&named_lock, flags);
-    if (err < 0) {
+    if (err < 0)
         /* The desktop's portalk, but not the one it started for the root
          * dialog: a file chooser or a question gone wrong (K488). */
-        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "portalk",
+        security_event(SECURITY_EVENT_ROOT_DIALOG, caller->uid, process_pid(me), "portalk",
                        "refused: this portalk was not started for the root dialog");
-        return err;
-    }
+    return err;
+}
 
+/* One job per dialog (K488): the naming is used up - only if it is still
+ * ours: the desktop may have named another meanwhile. */
+static void naming_used(struct process *me)
+{
+    uint64_t flags = spin_lock_irqsave(&named_lock);
+    if (named_pid == process_pid(me))
+        named_pid = named_desktop = 0;
+    spin_unlock_irqrestore(&named_lock, flags);
+}
+
+/* Root's password, as the login screen checks it; `password` is wiped.
+ * 0, or the error the dialog shows (logged for a wrong one). */
+static int root_password(struct process *me, uint32_t uid, char *password, size_t size,
+                         const char *what, const char *argument)
+{
+    if (account_must_change_password("root")) {
+        secure_zero(password, size);
+        return -ENOKEY;                 /* the built-in one opens nothing */
+    }
+    int err = account_check_password("root", password, NULL);
+    secure_zero(password, size);
+    if (err == -EHOSTDOWN || err == -ETIMEDOUT || err == -EAGAIN)
+        return err;
+    if (err < 0) {
+        /* The account service already counted and logged the wrong try;
+         * this event says where it was typed. */
+        security_event(SECURITY_EVENT_ROOT_DIALOG, uid, process_pid(me), "root",
+                       "wrong root password for: %s %s", what, argument);
+        return -EACCES;
+    }
+    return 0;
+}
+
+static int64_t run_v1(struct process *me, struct login_root_run *r);
+static int64_t run_v2(struct process *me, const void *user_request);
+
+int64_t rootrun_sys_run(struct process *me, const void *user_request)
+{
+    if (me == NULL)
+        return -EPERM;
+    struct cred caller;
+    int err = caller_check(me, &caller);
+    if (err < 0)
+        return err;
+    /* The version first: it says how big the rest is. */
+    uint32_t version;
+    if (copy_from_user(&version, user_request, sizeof version) < 0)
+        return -EFAULT;
+    if (version == LOGIN_ROOT_RUN_VERSION2)
+        return run_v2(me, user_request);
+    if (version != LOGIN_ROOT_RUN_VERSION)
+        return -EINVAL;
     /* One copy, on the heap (it is about 1.2 KiB): what is checked is
      * what is used. */
     struct login_root_run *r = kmalloc(sizeof *r);
     if (r == NULL)
         return -ENOMEM;
     int64_t result;
-    if (copy_from_user(r, user_request, sizeof *r) < 0) {
+    if (copy_from_user(r, user_request, sizeof *r) < 0)
         result = -EFAULT;
-        goto out;
-    }
+    else
+        result = run_v1(me, r);
+    secure_zero(r, sizeof *r);
+    kfree(r);
+    return result;
+}
+
+/* A version-1 request (also a version-2 LOGIN_ROOT_JOB_LIST), copied and
+ * the caller checked: the list, the password, the program. */
+static int64_t run_v1(struct process *me, struct login_root_run *r)
+{
+    struct cred caller = process_cred(me);
+    int64_t result;
     const char *argv[ROOTRUN_ARGV_MAX];
     size_t argc = 0;
     result = rootrun_request_terminated(r) ? rootrun_request_argv(r, argv, &argc) : -EINVAL;
@@ -265,25 +349,9 @@ int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
     if (result < 0)
         goto out;
 
-    /* Root's password, as the login screen checks it. */
-    if (account_must_change_password("root")) {
-        result = -ENOKEY;               /* the built-in one opens nothing */
+    result = root_password(me, caller.uid, r->password, sizeof r->password, argv[1], argv[2]);
+    if (result < 0)
         goto out;
-    }
-    err = account_check_password("root", r->password, NULL);
-    secure_zero(r->password, sizeof r->password);
-    if (err == -EHOSTDOWN || err == -ETIMEDOUT || err == -EAGAIN) {
-        result = err;
-        goto out;
-    }
-    if (err < 0) {
-        /* The account service already counted and logged the wrong try;
-         * this event says where it was typed. */
-        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "root",
-                       "wrong root password for: %s %s", argv[1], argv[2]);
-        result = -EACCES;
-        goto out;
-    }
 
     struct spawn_std std;
     result = pipe_spawn_std_get(r->std, &std);
@@ -302,16 +370,193 @@ int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request)
     }
     result = process_pid(child);
     process_put(child);
-    /* One job per dialog (K488): the naming is used up. Only if it is
-     * still ours: the desktop may have named another meanwhile. */
-    flags = spin_lock_irqsave(&named_lock);
-    if (named_pid == process_pid(me))
-        named_pid = named_desktop = 0;
-    spin_unlock_irqrestore(&named_lock, flags);
+    naming_used(me);
     security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), argv[2],
                    "started as root (process %ld): %s %s%s%s%s%s", (long)result, argv[1],
                    argv[2], argc > 3 ? " " : "", argc > 3 ? argv[3] : "",
                    argc > 4 ? " " : "", argc > 4 ? argv[4] : "");
+out:
+    return result;
+}
+
+/* ------------------------------------------------- version 2 (K539) -- */
+
+int rootrun_request2_list(const struct login_root_run2 *r2, struct login_root_run *r1)
+{
+    if (r2->argc > LOGIN_ROOT_ARGS_MAX)
+        return -EPERM;                  /* the list has no entry that long */
+    for (size_t i = LOGIN_ROOT_ARGS_MAX; i < LOGIN_ROOT2_ARGS_MAX; i++)
+        if (r2->args[i][0] != '\0')
+            return -EINVAL;
+    if (strlen(r2->program) >= sizeof r1->program)
+        return -EPERM;
+    memset(r1, 0, sizeof *r1);
+    r1->version = LOGIN_ROOT_RUN_VERSION;
+    r1->argc = r2->argc;
+    for (int i = 0; i < 3; i++)
+        r1->std[i] = r2->std[i];
+    strlcpy(r1->password, r2->password, sizeof r1->password);
+    strlcpy(r1->program, r2->program, sizeof r1->program);
+    for (size_t i = 0; i < LOGIN_ROOT_ARGS_MAX; i++)
+        strlcpy(r1->args[i], r2->args[i], sizeof r1->args[i]);
+    return 0;
+}
+
+bool rootrun_request2_terminated(const struct login_root_run2 *r)
+{
+    if (!ends_inside(r->password, sizeof r->password) ||
+        !ends_inside(r->program, sizeof r->program))
+        return false;
+    for (size_t i = 0; i < LOGIN_ROOT2_ARGS_MAX; i++)
+        if (!ends_inside(r->args[i], sizeof r->args[i]))
+            return false;
+    return true;
+}
+
+/* An argument the dialog shows as it is: valid UTF-8, nothing invisible
+ * or turning text around (shown_path_ok's rule, without the '/'). */
+static bool shown_text_ok(const char *s)
+{
+    char path[sizeof ((struct login_root_run2 *)0)->args[0] + 1];
+    path[0] = '/';
+    strlcpy(path + 1, s, sizeof path - 1);
+    return strlen(s) < sizeof path - 1 && shown_path_ok(path);
+}
+
+int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
+{
+    *why = NULL;
+    if (r->version != LOGIN_ROOT_RUN_VERSION2 || r->reserved != 0 ||
+        r->job != LOGIN_ROOT_JOB_PROGRAM || r->argc > LOGIN_ROOT2_ARGS_MAX)
+        return -EINVAL;
+    for (size_t i = r->argc; i < LOGIN_ROOT2_ARGS_MAX; i++)
+        if (r->args[i][0] != '\0')
+            return -EINVAL;             /* the ABI's rule: unused means empty */
+    for (int i = 0; i < 3; i++)
+        if (r->std[i] != PIPE_SPAWN_INHERIT)
+            return -EINVAL;             /* a detached program gets no handles */
+    if (strncmp(r->program, "/bin/", 5) != 0 || strchr(r->program + 5, '/') != NULL ||
+        !login_root_program_ok(r->program)) {
+        if (strncmp(r->program, "/bin/", 5) == 0 && strchr(r->program + 5, '/') == NULL &&
+            login_root_program_refused(r->program + 5))
+            *why = "the session's and the services' own programs never start as a root task";
+        else
+            *why = "only a program of the system's boot image, /bin/NAME, may run as root "
+                   "from the root dialog";
+        return -EPERM;
+    }
+    for (size_t i = 0; i < r->argc; i++)
+        if (!shown_text_ok(r->args[i])) {
+            *why = "an argument holds characters the dialog can't show as they are";
+            return -EPERM;
+        }
+    return 0;
+}
+
+int rootrun_start_program(const char *path, const char *const *args, size_t count,
+                          int64_t *pid_out)
+{
+    if (count > LOGIN_ROOT2_ARGS_MAX)
+        return -E2BIG;
+    const char *argv[1 + LOGIN_ROOT2_ARGS_MAX];
+    const char *slash = strrchr(path, '/');
+    argv[0] = slash != NULL ? slash + 1 : path;     /* its name, as a shell gives it */
+    for (size_t i = 0; i < count; i++)
+        argv[1 + i] = args[i];
+    struct cred root = CRED_ROOT;
+    struct spawn_env env = { 0 };
+    int err = env_default(&root, &env);         /* never the caller's */
+    if (err < 0)
+        return err;
+    struct spawn_std none;
+    memset(&none, 0, sizeof none);              /* no standard handles */
+    struct process *child = NULL;
+    /* No parent: nobody's child (the dialog waits for nothing, and no
+     * other thread of the caller can collect it), and nothing inherited
+     * from the caller - not its group, its terminal or its handles. */
+    err = process_spawn_env(path, argv, 1 + count, NULL, "/",
+                            SPAWN_BOOT_IMAGE | SPAWN_NEW_GROUP | SPAWN_HOLD, &root, &none, &env,
+                            &child);
+    env_free(&env);
+    if (err < 0)
+        return err;
+    *pid_out = process_pid(child);
+    /* Its exit code is wanted by no one: the creator's reference (ours)
+     * is given back now, SPAWN_HOLD's last. */
+    process_release(child);
+    process_put(child);
+    return 0;
+}
+
+/* A version-2 request: the caller is checked already. */
+static int64_t run_v2(struct process *me, const void *user_request)
+{
+    struct cred caller = process_cred(me);
+    struct login_root_run2 *r = kmalloc(sizeof *r);   /* about 2.3 KiB */
+    if (r == NULL)
+        return -ENOMEM;
+    int64_t result;
+    if (copy_from_user(r, user_request, sizeof *r) < 0) {
+        result = -EFAULT;
+        goto out;
+    }
+    if (!rootrun_request2_terminated(r) || r->reserved != 0) {
+        result = -EINVAL;
+        goto out;
+    }
+    if (r->job == LOGIN_ROOT_JOB_LIST) {
+        struct login_root_run *r1 = kmalloc(sizeof *r1);
+        if (r1 == NULL) {
+            result = -ENOMEM;
+            goto out;
+        }
+        result = rootrun_request2_list(r, r1);
+        if (result == -EPERM)
+            security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "list",
+                           "refused: %.40s %.40s is not on the root dialog's list",
+                           r->program, r->args[0]);
+        if (result == 0)
+            result = run_v1(me, r1);
+        secure_zero(r1, sizeof *r1);
+        kfree(r1);
+        goto out;
+    }
+    const char *why = NULL;
+    result = rootrun_request2_program(r, &why);
+    if (result == -EPERM) {
+        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "program",
+                       "refused: %.64s: %s", r->program, why);
+        goto out;
+    }
+    if (result < 0)
+        goto out;
+    result = root_password(me, caller.uid, r->password, sizeof r->password, "run",
+                           r->program);
+    if (result < 0)
+        goto out;
+    const char *args[LOGIN_ROOT2_ARGS_MAX];
+    for (size_t i = 0; i < r->argc; i++)
+        args[i] = r->args[i];
+    int64_t pid = 0;
+    int err = rootrun_start_program(r->program, args, r->argc, &pid);
+    if (err < 0) {
+        /* The file opened is not the boot image's own (-EPERM), or it
+         * can't run: said, and logged with the rule. */
+        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "program",
+                       "refused: %.64s: %s", r->program,
+                       err == -EPERM ? "the file is not the system boot image's own /bin "
+                                       "program (SPAWN_BOOT_IMAGE)"
+                                     : error_name(err));
+        result = err;
+        goto out;
+    }
+    naming_used(me);
+    security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), r->program + 5,
+                   "started as root, detached (process %ld): %.64s%s%.60s%s%.60s%s", (long)pid,
+                   r->program, r->argc > 0 ? " " : "", r->argc > 0 ? r->args[0] : "",
+                   r->argc > 1 ? " " : "", r->argc > 1 ? r->args[1] : "",
+                   r->argc > 2 ? " ..." : "");
+    result = pid;
 out:
     secure_zero(r, sizeof *r);
     kfree(r);

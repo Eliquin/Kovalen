@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "abi/clipboard.h"
 #include "abi/audio.h"
 #include "abi/camera.h"
@@ -400,6 +401,100 @@ struct login_root_run {
     char     program[16];
     char     args[LOGIN_ROOT_ARGS_MAX][256];  /* FILE_PATH_MAX each */
 };
+
+/*
+ * LOGIN_ROOT_RUN, version 2 (K539): the request starts with the same
+ * `version` word, so the kernel reads that first and then the struct of
+ * that version (version 1 above keeps working, unchanged). A version-2
+ * request names its job:
+ *
+ *   LOGIN_ROOT_JOB_LIST     one of version 1's list, by the same rules
+ *                           (program "settings", args[0..argc) at most 4;
+ *                           std[] as there; the caller waits for it)
+ *   LOGIN_ROOT_JOB_PROGRAM  "Create this task with administrative
+ *                           privileges" (Task Manager's Run new task):
+ *                           `program` is "/bin/NAME", a program of the
+ *                           boot image itself (NAME: letters, digits, '-',
+ *                           '_' and '.', not starting with '.'; none of
+ *                           the session's or the services' own programs,
+ *                           login_root_program_ok), args[0..argc) its
+ *                           arguments (argv[1..]). The kernel opens the
+ *                           file and starts it only if the file it really
+ *                           opened (links resolved) is on the read-only
+ *                           boot image, directly in /bin (SPAWN_BOOT_IMAGE)
+ *                           - no installed app, nothing on a disk. It runs
+ *                           as root, DETACHED (in a group of its own, not
+ *                           the caller's child: the dialog doesn't wait),
+ *                           in "/", with root's default environment (never
+ *                           the caller's) and no standard handles: std[]
+ *                           must all be PIPE_SPAWN_INHERIT, which here
+ *                           means none.
+ *
+ * Returns the new pid; the errors are version 1's, and -EPERM names a
+ * refused rule in the security log. Every string ends inside its field;
+ * unused args are empty; reserved is 0.
+ */
+#define LOGIN_ROOT_RUN_VERSION2   2u
+#define LOGIN_ROOT_JOB_LIST       1u
+#define LOGIN_ROOT_JOB_PROGRAM    2u
+#define LOGIN_ROOT2_ARGS_MAX      8u
+#define LOGIN_ROOT2_PROGRAM_MAX   64u
+struct login_root_run2 {
+    uint32_t version;                   /* LOGIN_ROOT_RUN_VERSION2: first    */
+    uint32_t job;                       /* LOGIN_ROOT_JOB_*                  */
+    uint32_t argc;                      /* args used                         */
+    int32_t  std[3];
+    uint32_t reserved;
+    char     password[129];             /* ACCOUNT_PASSWORD_MAX + 1 */
+    char     program[LOGIN_ROOT2_PROGRAM_MAX];
+    char     args[LOGIN_ROOT2_ARGS_MAX][256];
+};
+
+/* The programs of the boot image a root job may never start (K539): the
+ * session's and the services' own, which the kernel and initk start
+ * with rights of their own - a second copy as root is no task for a
+ * person to create. */
+static inline bool login_root_program_refused(const char *name)
+{
+    static const char *const never[] = {
+        "initk", "securityk", "sessionk", "accountk", "netk", "diskk", "desktop", "login",
+        "portalk",
+    };
+    for (unsigned i = 0; i < sizeof never / sizeof never[0]; i++) {
+        const char *a = never[i], *b = name;
+        while (*a != '\0' && *a == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
+            return true;
+    }
+    return false;
+}
+
+/* Is `path` a program LOGIN_ROOT_JOB_PROGRAM may name: "/bin/NAME",
+ * NAME 1-63 of letters, digits, '-', '_' and '.', not starting with '.'
+ * (so neither "." nor ".." nor a hidden file), no further '/', and not
+ * login_root_program_refused? The text only: the kernel also checks the
+ * file it opens (SPAWN_BOOT_IMAGE). Shared by the kernel, the dialog and
+ * the Task Manager, so all three say the same. */
+static inline bool login_root_program_ok(const char *path)
+{
+    const char prefix[] = "/bin/";
+    for (unsigned i = 0; i < sizeof prefix - 1; i++)
+        if (path[i] != prefix[i])
+            return false;
+    const char *name = path + sizeof prefix - 1;
+    unsigned n = 0;
+    for (; name[n] != '\0'; n++) {
+        char c = name[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_' || (c == '.' && n > 0);
+        if (!ok || n >= 63)
+            return false;
+    }
+    return n > 0 && !login_root_program_refused(name);
+}
 
 /* Handle rights. */
 #define RIGHT_READ      (1u << 0)   /* shm: map it readable; file: read it    */

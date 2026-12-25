@@ -838,6 +838,9 @@ struct app {
     /* Scenes: what the actions would have asked of the system ("end 109;
      * copy ..."), for the window's self-test (main.c, scene_note). */
     char     scene_log[512];
+    /* K539: the command line sent to the root dialog, until it answers. */
+    char     root_command[STARTUP_COMMAND_MAX];
+    int      root_request;          /* > 0 while one is open                 */
 };
 extern struct app app;
 
@@ -855,6 +858,8 @@ enum {
     MSG_MENU, MSG_SUBMENU, MSG_SUBMENU_CLOSE, MSG_PROC_ACTION, MSG_COLUMN, MSG_GROUPED,
     MSG_RESET_COLUMNS, MSG_SPEED, MSG_REFRESH, MSG_SVC_ACTION, MSG_ST_KNOWN, MSG_ST_OTHER,
     MSG_DLG, MSG_DLG_OK, MSG_DLG_CANCEL, MSG_DLG_COPY, MSG_DLG_FIELD,
+    MSG_DLG_ADMIN,                  /* Run new task's "administrative privileges" */
+    MSG_ROOT_RUN,                   /* the root dialog's answer (K539)       */
     MSG_PAGE_0 = 0x100,             /* + page: the rail                      */
     MSG_SORT_0 = 0x200,             /* + column: a heading                   */
     MSG_SET_SPEED_0 = 0x300,        /* + speed: Settings' radios             */
@@ -912,6 +917,15 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name);
  * new pid (> 0; 0 in a scene), or a negative error with the reason, for
  * the person, in `why`. */
 int64_t app_run_command(const char *command, char *why, size_t size);
+/* K539: "Create this task with administrative privileges" - the same
+ * command line, run as root through the system's root dialog (never by
+ * Task Manager itself): only a program of the boot image, /bin/NAME, and
+ * not the session's or a service's own (login_root_program_ok). Returns
+ * the dialog's request (> 0; the answer comes as MSG_ROOT_RUN), or an
+ * error with the reason in `why`. */
+int  app_run_command_as_root(const char *command, char *why, size_t size);
+/* The root dialog's answer to that request (MSG_ROOT_RUN's status). */
+void app_root_run_answer(int status);
 /* The window's root id, and an id under it (kui_child_id). */
 kui_id app_root_id(void);
 /* The id of the element at `path` (keys from the root down). */

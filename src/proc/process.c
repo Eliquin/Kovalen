@@ -550,7 +550,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     }
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
-                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE)) != 0)
+                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -599,6 +599,12 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * named "accountk" elsewhere is not /bin/accountk, and a link to
      * /bin/hello is /bin/hello. */
     strlcpy(path, image->path, sizeof path);
+    /* K539: the root dialog's program is the boot image's own, judged on
+     * the file just opened - never on the name asked for. */
+    if ((flags_in & SPAWN_BOOT_IMAGE) && !exec_policy_boot_image(image)) {
+        exec_policy_close_image(image);
+        return -EPERM;
+    }
 
     /* The process is called by the last part of the path. */
     const char *name = strrchr(path, '/') + 1;

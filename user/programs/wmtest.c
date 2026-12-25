@@ -2014,11 +2014,13 @@ static bool kill_blocked(void)
  * of the system's root jobs and wait for the person (the kernel test at
  * the keyboard). A second ask while the first is open is -EBUSY at once:
  * one root dialog at a time. After a cancel, asking again at once is
- * -EAGAIN (the desktop's back-off). Exits 0 done, 10 cancelled, 11 the job
- * failed, 12 anything else, 1 a check failed. */
+ * -EAGAIN (the desktop's back-off). Action 5 (K539) is a program to run as
+ * root, ARGUMENT its whole command line. Exits 0 done, 10 cancelled, 11
+ * the job failed, 13 refused by a rule (-EPERM), 12 anything else, 1 a
+ * check failed. */
 static int root_mode(const char *action_text, const char *argument, bool option)
 {
-    if (action_text[0] < '1' || action_text[0] > (char)('0' + WM_ROOT_DELETE_ACCOUNT) ||
+    if (action_text[0] < '1' || action_text[0] > (char)('0' + WM_ROOT_RUN_PROGRAM) ||
         action_text[1] != '\0')
         return 2;
     unsigned action = (unsigned)(action_text[0] - '0');
@@ -2090,7 +2092,8 @@ static int root_mode(const char *action_text, const char *argument, bool option)
     wm_window_close(w);
     if (failures > 0)
         return 1;
-    return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 : 12;
+    return status == 0 ? 0 : status == -ECANCELED ? 10 : status == -EIO ? 11 :
+           status == -EPERM ? 13 : 12;
 }
 
 /* `wmtest choose-gone` (K485): ask for one Save in CHOOSE_GONE_DIR, tell

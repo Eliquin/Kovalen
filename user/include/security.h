@@ -115,6 +115,11 @@ static inline int64_t login_wait(const char *name)
  * kernel's list as root -> its pid (wait_child for its exit code). */
 static inline int64_t login_root_run(struct login_root_run *request)
 { return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
+/* The same with a version-2 request (K539: LOGIN_ROOT_JOB_PROGRAM starts
+ * a boot-image /bin program as root, detached -> its pid, not ours to
+ * wait for). */
+static inline int64_t login_root_run2(struct login_root_run2 *request)
+{ return syscall4(SYS_LOGIN, LOGIN_ROOT_RUN, 0, 0, request); }
 /* The desktop names the portalk it started for a root dialog (K488):
  * only that one may call login_root_run (0: none). */
 static inline int login_root_dialog(int64_t pid)

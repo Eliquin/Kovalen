@@ -83,6 +83,11 @@ struct vfs_file;
 int  exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
                             uint64_t *size_out);
 void exec_policy_close_image(struct vfs_file *file);
+/* K539: is `file` (open) a program of the boot image itself - on the
+ * read-only boot file system, directly in /bin ("/bin/NAME", no folder
+ * under it)? Whatever the execution policy says (an "open" policy trusts
+ * everything; this never does). */
+bool exec_policy_boot_image(const struct vfs_file *file);
 /* Would a program at `path` (absolute) be allowed to run? 0 or
  * -EUNTRUSTED, or why it can't be found. Logs nothing. */
 int  exec_policy_check(const char *path);

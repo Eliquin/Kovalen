@@ -2206,7 +2206,9 @@ int wm_ask_root(struct wm_window *window, uint32_t request, unsigned action,
 {
     if (request == 0 || argument == NULL || (window != NULL && !window->used))
         return -EINVAL;
-    bool install = action == WM_ROOT_INSTALL_APP;
+    /* An install's .kapp and a program's command line (K539) go as the
+     * start path; the other jobs' names in `name`. */
+    bool install = action == WM_ROOT_INSTALL_APP || action == WM_ROOT_RUN_PROGRAM;
     size_t length = install ? strlen(argument) : 0;
     if (length >= FILE_PATH_MAX)
         return -ENAMETOOLONG;

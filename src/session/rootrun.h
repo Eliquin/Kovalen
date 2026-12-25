@@ -62,8 +62,30 @@ int  rootrun_request_argv(const struct login_root_run *r, const char *argv[ROOTR
 /* Does every string of `r` end with '\0' inside its field? */
 bool rootrun_request_terminated(const struct login_root_run *r);
 
-/* The system calls (session_sys_login sends them here). */
-int64_t rootrun_sys_run(struct process *me, struct login_root_run *user_request);
+/* Version 2 (K539; abi/syscall.h struct login_root_run2). */
+/* Does every string of `r` end with '\0' inside its field? */
+bool rootrun_request2_terminated(const struct login_root_run2 *r);
+/* LOGIN_ROOT_JOB_LIST: the same request as version 1's into *r1, which
+ * rootrun_request_argv then judges. 0, -EPERM (longer than any entry of
+ * the list), -EINVAL (an unused argument not empty). */
+int  rootrun_request2_list(const struct login_root_run2 *r2, struct login_root_run *r1);
+/* LOGIN_ROOT_JOB_PROGRAM's text: version, job, reserved, unused args
+ * empty, std[] all PIPE_SPAWN_INHERIT (-EINVAL otherwise); the program
+ * "/bin/NAME" and allowed (login_root_program_ok) and every argument
+ * shown-safe text (-EPERM, *why the rule in words). The file itself is
+ * judged when it is opened (SPAWN_BOOT_IMAGE). */
+int  rootrun_request2_program(const struct login_root_run2 *r, const char **why);
+/* Start `path` (a boot-image program, checked again on the open file:
+ * SPAWN_BOOT_IMAGE) with `args` as root, detached: no parent, its own
+ * group, in "/", root's default environment, no standard handles. 0 and
+ * *pid_out, or the spawn's error (-EPERM: not the boot image's own). */
+int  rootrun_start_program(const char *path, const char *const *args, size_t count,
+                           int64_t *pid_out);
+
+/* The system calls (session_sys_login sends them here). The request is a
+ * user pointer to a struct login_root_run or login_root_run2: its first
+ * word, the version, says which. */
+int64_t rootrun_sys_run(struct process *me, const void *user_request);
 /* LOGIN_ROOT_DIALOG (K488): the session's desktop names the portalk it
  * just started for a root dialog (0: none). 0, -EPERM (not the desktop),
  * -ESRCH (no such process), -EINVAL (not the desktop's /bin/portalk

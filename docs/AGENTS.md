@@ -307,6 +307,20 @@ more that the root dialog's caller is not an agent (-EPERM). Inside the
 dialog only the person's own input counts: kui's agent and program
 actions are ignored.
 
+The same holds for version 2's "run this program as root" (K539, Task
+Manager's "Create this task with administrative privileges"): the same
+call, refused to an agent by both gates (agenttest checks both jobs).
+And an agent never acts in a **window of a program running as root**:
+kui's `agent_gate` (user/kui/core.c), the one door every agent action
+into a window goes through, refuses them all there ("agents never act in
+a window of a program running as root", -EACCES), and the window's
+meaning tree says `agents=off` - every window kui's runner puts on the
+screen (`kui__app_on_screen`). That is the one place it is enforced:
+an agent's program has no connection to the desktop at all (it can't
+look it up), and the desktop's own window controls (`WM_WINDOW_ACTION`)
+are only for the window's own account or root, so the only way an
+agent's action reaches a window is through kui's agent path.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,

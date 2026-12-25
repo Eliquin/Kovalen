@@ -6,6 +6,19 @@
  *   root_dialog_runs_only_the_kernels_list              every entry, and
  *                                                       what is near it
  *   root_dialog_request_strings_must_end_inside
+ *   root_dialog_v2_takes_only_a_boot_image_program_text  (K539) the
+ *                                                       program's text:
+ *                                                       /bin/NAME only,
+ *                                                       no path tricks,
+ *                                                       no installed app
+ *   root_dialog_v2_list_job_is_version_1s_list          (K539) the old
+ *                                                       jobs, through v2
+ *   root_dialog_v2_starts_the_boot_images_program_detached  (K539) as
+ *                                                       root, no parent,
+ *                                                       "/", root's own
+ *                                                       environment
+ *   root_dialog_v2_refuses_a_file_not_on_the_boot_image (K539) judged on
+ *                                                       the file opened
  *
  * The whole way (the desktop starts the dialog, the person types root's
  * password, settings runs as root, a wrong password, the wait) is
@@ -15,6 +28,13 @@
 #include "test/ktest.h"
 #include "session/rootrun.h"
 #include "proc/cred.h"
+#include "proc/process.h"
+#include "proc/environment.h"
+#include "security/security.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "drivers/timer.h"
+#include "abi/pipe.h"
 #include "lib/errno.h"
 #include "lib/string.h"
 
@@ -205,4 +225,251 @@ KTEST(root_dialog_request_strings_must_end_inside)
     r.version = LOGIN_ROOT_RUN_VERSION;
     r.reserved = 1;
     KCHECK_EQ(rootrun_request_argv(&r, argv, &argc), -EINVAL);
+}
+
+/* ------------------------------------------------- version 2 (K539) -- */
+
+static struct login_root_run2 v2;
+
+static void v2_program(const char *program, const char *a0, const char *a1)
+{
+    memset(&v2, 0, sizeof v2);
+    v2.version = LOGIN_ROOT_RUN_VERSION2;
+    v2.job = LOGIN_ROOT_JOB_PROGRAM;
+    for (int i = 0; i < 3; i++)
+        v2.std[i] = PIPE_SPAWN_INHERIT;
+    strlcpy(v2.program, program, sizeof v2.program);
+    if (a0 != NULL) {
+        strlcpy(v2.args[0], a0, sizeof v2.args[0]);
+        v2.argc = 1;
+    }
+    if (a1 != NULL) {
+        strlcpy(v2.args[1], a1, sizeof v2.args[1]);
+        v2.argc = 2;
+    }
+}
+
+static int v2_check(const char *program, const char *a0, const char *a1)
+{
+    const char *why;
+    v2_program(program, a0, a1);
+    int r = rootrun_request2_program(&v2, &why);
+    if ((r == -EPERM) != (why != NULL))
+        return -12345;                  /* a refusal must name its rule */
+    return r;
+}
+
+KTEST(root_dialog_v2_takes_only_a_boot_image_program_text)
+{
+    /* The boot image's programs, with arguments as the person typed them. */
+    KCHECK_EQ(v2_check("/bin/spin", "sleep", NULL), 0);
+    KCHECK_EQ(v2_check("/bin/notepad", "/home/ann/todo list.txt", NULL), 0);
+    KCHECK_EQ(v2_check("/bin/hello", NULL, NULL), 0);
+    KCHECK_EQ(v2_check("/bin/kosh", "-c", "x"), 0);
+    KCHECK(rootrun_request2_terminated(&v2));
+    /* Path tricks: up and out, a folder under /bin, a relative or bare
+     * name (which would fall back to an installed app), an installed
+     * app's own file, doubled slashes, a hidden name, "." and "..". */
+    static const char *const tricks[] = {
+        "/bin/../tmp/x", "/bin/./spin", "/bin//spin", "/bin/sub/x", "bin/spin", "spin",
+        "snake", "/InstalledApps/snake/snake", "/home/ann/spin", "/tmp/spin", "/bin/",
+        "/bin/.hidden", "/bin/.", "/bin/..", "/bin/a b", "/bin/spin\t", "/BIN/spin",
+        "/bin/sp\xC3\xA9n", "",
+    };
+    for (size_t i = 0; i < sizeof tricks / sizeof tricks[0]; i++)
+        KCHECK_EQ(v2_check(tricks[i], NULL, NULL), -EPERM);
+    /* The session's and the services' own programs: never a root task. */
+    static const char *const own[] = { "initk", "securityk", "sessionk", "accountk", "netk",
+                                       "diskk", "desktop", "login", "portalk" };
+    for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) {
+        char path[32];
+        strlcpy(path, "/bin/", sizeof path);
+        strlcpy(path + 5, own[i], sizeof path - 5);
+        KCHECK_EQ(v2_check(path, NULL, NULL), -EPERM);
+    }
+    KCHECK_EQ(v2_check("/bin/desktop2", NULL, NULL), 0);   /* only those names */
+    /* An argument the dialog can't show as it is (a right-to-left mark, a
+     * control character, broken UTF-8). */
+    KCHECK_EQ(v2_check("/bin/spin", "a\xE2\x80\xAE" "b", NULL), -EPERM);
+    KCHECK_EQ(v2_check("/bin/spin", "ok", "a\nb"), -EPERM);
+    KCHECK_EQ(v2_check("/bin/spin", "\xFF", NULL), -EPERM);
+    /* Malformed: standard handles asked for, an unused argument not
+     * empty, too many, another job, version or reserved word. */
+    const char *why;
+    v2_program("/bin/spin", NULL, NULL);
+    v2.std[1] = 3;
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    v2_program("/bin/spin", "a", NULL);
+    strlcpy(v2.args[5], "x", sizeof v2.args[5]);
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    v2_program("/bin/spin", NULL, NULL);
+    v2.argc = LOGIN_ROOT2_ARGS_MAX + 1;
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    v2_program("/bin/spin", NULL, NULL);
+    v2.job = 3;
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    v2_program("/bin/spin", NULL, NULL);
+    v2.version = LOGIN_ROOT_RUN_VERSION;
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    v2_program("/bin/spin", NULL, NULL);
+    v2.reserved = 1;
+    KCHECK_EQ(rootrun_request2_program(&v2, &why), -EINVAL);
+    /* Strings must end inside their fields. */
+    v2_program("/bin/spin", NULL, NULL);
+    memset(v2.args[LOGIN_ROOT2_ARGS_MAX - 1], 'a', sizeof v2.args[0]);
+    KCHECK(!rootrun_request2_terminated(&v2));
+    v2_program("/bin/spin", NULL, NULL);
+    memset(v2.program, 'p', sizeof v2.program);
+    KCHECK(!rootrun_request2_terminated(&v2));
+    /* And the system call from a kernel thread (no process). */
+    v2_program("/bin/spin", NULL, NULL);
+    KCHECK_EQ(rootrun_sys_run(NULL, &v2), -EPERM);
+}
+
+KTEST(root_dialog_v2_list_job_is_version_1s_list)
+{
+    static struct login_root_run r1;
+    const char *argv[ROOTRUN_ARGV_MAX];
+    size_t argc;
+    memset(&v2, 0, sizeof v2);
+    v2.version = LOGIN_ROOT_RUN_VERSION2;
+    v2.job = LOGIN_ROOT_JOB_LIST;
+    v2.argc = 3;
+    for (int i = 0; i < 3; i++)
+        v2.std[i] = PIPE_SPAWN_INHERIT;
+    strlcpy(v2.program, "settings", sizeof v2.program);
+    strlcpy(v2.args[0], "--delete-account", sizeof v2.args[0]);
+    strlcpy(v2.args[1], "bob", sizeof v2.args[1]);
+    strlcpy(v2.args[2], "--delete-home", sizeof v2.args[2]);
+    KCHECK_EQ(rootrun_request2_list(&v2, &r1), 0);
+    KCHECK_EQ(rootrun_request_argv(&r1, argv, &argc), 0);
+    KCHECK(argc == 4 && strcmp(argv[1], "--delete-account") == 0 &&
+           strcmp(argv[3], "--delete-home") == 0);
+    /* The same rules: off the list is off the list. */
+    strlcpy(v2.args[0], "--set-password", sizeof v2.args[0]);
+    KCHECK_EQ(rootrun_request2_list(&v2, &r1), 0);
+    KCHECK_EQ(rootrun_request_argv(&r1, argv, &argc), -EPERM);
+    /* Longer than any entry, or an unused argument not empty. */
+    strlcpy(v2.args[0], "--delete-account", sizeof v2.args[0]);
+    v2.argc = 5;
+    KCHECK_EQ(rootrun_request2_list(&v2, &r1), -EPERM);
+    v2.argc = 3;
+    strlcpy(v2.args[6], "x", sizeof v2.args[6]);
+    KCHECK_EQ(rootrun_request2_list(&v2, &r1), -EINVAL);
+    v2.args[6][0] = '\0';
+    /* A program name longer than version 1's field is no list entry. */
+    strlcpy(v2.program, "settings-but-much-longer", sizeof v2.program);
+    KCHECK_EQ(rootrun_request2_list(&v2, &r1), -EPERM);
+}
+
+/* The program started (by pid), or NULL; with a reference. */
+static struct process *started(int64_t pid)
+{
+    return pid > 0 ? process_find(pid) : NULL;
+}
+
+static void end_it(struct process *p)
+{
+    if (p == NULL)
+        return;
+    process_kill(p);
+    int code;
+    process_wait(p, &code, false, timer_deadline_ms(10000));
+    process_put(p);
+}
+
+KTEST(root_dialog_v2_starts_the_boot_images_program_detached)
+{
+    const char *args[] = { "sleep" };
+    int64_t pid = 0;
+    KCHECK_EQ(rootrun_start_program("/bin/spin", args, 1, &pid), 0);
+    struct process *p = started(pid);
+    KCHECK(p != NULL);
+    if (p != NULL) {
+        struct cred c = process_cred(p);
+        KCHECK_EQ(c.uid, UID_ROOT);
+        KCHECK_EQ(c.agent, 0u);
+        KCHECK_EQ(process_parent_pid(p), 0);        /* nobody's child */
+        KCHECK(p->system_program && strcmp(p->path, "/bin/spin") == 0);
+        char cwd[FILE_PATH_MAX];
+        process_get_cwd(p, cwd);
+        KCHECK(strcmp(cwd, "/") == 0);
+        /* Root's default environment, never a caller's. */
+        const char *path = env_get(&p->environment, "PATH");
+        KCHECK(path != NULL && strcmp(path, "/bin") == 0);
+        KCHECK(env_get(&p->environment, "LD_PRELOAD") == NULL);
+        KCHECK(p->environment.count <= 5u);          /* PATH, LANG, HOME, USER, LOGNAME */
+        KCHECK(strstr(p->command_line, "spin sleep") != NULL);
+        KCHECK_EQ(p->std_redirected, 0u);           /* no standard handles */
+    }
+    end_it(p);
+    /* Too many arguments never reach the spawn. */
+    const char *many[LOGIN_ROOT2_ARGS_MAX + 1];
+    for (size_t i = 0; i < LOGIN_ROOT2_ARGS_MAX + 1; i++)
+        many[i] = "x";
+    KCHECK_EQ(rootrun_start_program("/bin/spin", many, LOGIN_ROOT2_ARGS_MAX + 1, &pid), -E2BIG);
+}
+
+#define V2_DIR  "/tmp/ktrootrun"
+#define V2_COPY V2_DIR "/spin"
+#define V2_LINK V2_DIR "/link"
+
+static int copy_spin(void)
+{
+    void *image;
+    size_t size;
+    int err = vfs_read_whole("/bin/spin", 4u << 20, &image, &size);
+    if (err < 0)
+        return err;
+    struct vfs_file *f;
+    err = vfs_open(V2_COPY, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err == 0) {
+        long n = vfs_write(f, image, size);
+        vfs_close(f);
+        err = n < 0 ? (int)n : (size_t)n == size ? 0 : -EIO;
+    }
+    kfree(image);
+    return err == 0 ? vfs_chmod(V2_COPY, 0755) : err;
+}
+
+KTEST(root_dialog_v2_refuses_a_file_not_on_the_boot_image)
+{
+    /* The same bytes as /bin/spin, in a place an open policy trusts: an
+     * ordinary spawn runs it, the root dialog's never - the rule is the
+     * file's place, not its contents or its name. */
+    exec_policy_test_open(true);
+    vfs_mkdir(V2_DIR);
+    KCHECK_EQ(copy_spin(), 0);
+    const char *args[] = { "sleep" };
+    struct cred root = CRED_ROOT;
+    struct process *plain = NULL;
+    const char *argv[] = { "spin", "sleep" };
+    KCHECK_EQ(process_spawn_as(V2_COPY, argv, 2, NULL, "/", 0, &root, &plain), 0);
+    if (plain != NULL) {
+        process_kill(plain);
+        int code;
+        process_wait(plain, &code, false, WAIT_FOREVER);
+        process_release(plain);
+    }
+    int64_t pid = 0;
+    KCHECK_EQ(rootrun_start_program(V2_COPY, args, 1, &pid), -EPERM);
+    /* A link to it is it (links resolved before the rule). */
+    vfs_unlink(V2_LINK);
+    KCHECK_EQ(vfs_symlink(V2_COPY, V2_LINK), 0);
+    KCHECK_EQ(rootrun_start_program(V2_LINK, args, 1, &pid), -EPERM);
+    /* A link to the boot image's program is that program. */
+    vfs_unlink(V2_LINK);
+    KCHECK_EQ(vfs_symlink("/bin/spin", V2_LINK), 0);
+    pid = 0;
+    KCHECK_EQ(rootrun_start_program(V2_LINK, args, 1, &pid), 0);
+    struct process *p = started(pid);
+    KCHECK(p != NULL && strcmp(p->path, "/bin/spin") == 0);
+    end_it(p);
+    /* /bin itself is no program, nor a name with a folder under /bin. */
+    KCHECK(rootrun_start_program("/bin", args, 1, &pid) < 0);
+    KCHECK(rootrun_start_program("/bin/no-such-program", args, 1, &pid) < 0);
+    vfs_unlink(V2_LINK);
+    vfs_unlink(V2_COPY);
+    vfs_rmdir(V2_DIR);
+    exec_policy_test_open(false);
 }

@@ -1672,6 +1672,30 @@ static void test_live(void)
     CHECK_STR(why, "a quote is not closed");
     CHECK(app_run_command("../bin/x", why, sizeof why) == -EINVAL);
     CHECK(app_run_command("   ", why, sizeof why) == -EINVAL);
+    /* K539: as root - only a boot-image /bin program, never a service's
+     * own; refused before any dialog is asked, the rule named. */
+    CHECK(app_run_command_as_root("/tmp/x", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "only the system's own programs, in /bin") != NULL);
+    CHECK(app_run_command_as_root("/InstalledApps/snake/snake", why, sizeof why) == -EPERM);
+    CHECK(app_run_command_as_root("/bin/sub/x", why, sizeof why) == -EPERM);
+    CHECK(app_run_command_as_root("/bin/../tmp/x", why, sizeof why) == -EINVAL);
+    CHECK(app_run_command_as_root("portalk", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "services' own") != NULL);
+    CHECK(app_run_command_as_root("initk", why, sizeof why) == -EINVAL);
+    CHECK(strstr(why, "part of the system") != NULL);
+    CHECK(app_run_command_as_root("notepad \"x", why, sizeof why) == -EINVAL);
+    /* The answers, each said in words. */
+    static const struct { int status; const char *words; } answers[] = {
+        { -ECANCELED, "password was not given" }, { -EPERM, "only the system's own" },
+        { -EAGAIN, "wait a moment" }, { -EBUSY, "another root dialog" },
+        { -EIO, "Not started as root" },
+    };
+    for (size_t i = 0; i < sizeof answers / sizeof answers[0]; i++) {
+        app.root_request = 3;
+        app_root_run_answer(answers[i].status);
+        CHECK(strstr(app.message, answers[i].words) != NULL);
+        CHECK_EQ(app.root_request, 0);
+    }
     app.scene = was_scene;
 }
 
@@ -1976,6 +2000,61 @@ static void test_window(void)
     CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
     CHECK(log_has("run /bin/notepad"));
     CHECK_STR(app.message, "Started notepad /home/alice/todo.txt.");
+    /* K539: "Create this task with administrative privileges" - the
+     * person's box; the line goes to the system's root dialog (in the
+     * scene: noted), never run here; only the boot image's /bin programs;
+     * the dialog's answer is said */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    generation = 0;
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    field = layer_item("dialog", generation, "command", -1);
+    kui_id admin = layer_item("dialog", generation, "admin", -1);
+    struct gfx_rect admin_rect;
+    CHECK(kui_rect_of(ui, admin, &admin_rect) && admin_rect.w > 0);
+    CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);  /* the person's */
+    CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    static const char as_root[] = "spin sleep";
+    CHECK_EQ(kui_act_text(ui, field, "/tmp/evil", 9, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);            /* refused here, the rule said */
+    CHECK(!log_has("run as root /tmp/evil"));
+    CHECK(kui_rect_of(ui, layer_item("dialog", generation, "problem", -1), &problem_rect));
+    CHECK_EQ(kui_act_text(ui, field, as_root, sizeof as_root - 1, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("run as root /bin/spin sleep"));
+    CHECK(!log_has("run /bin/spin"));                    /* never run by Task Manager */
+    CHECK(strstr(app.message, "root's password") != NULL);
+    CHECK(app.root_request > 0);
+    app_root_run_answer(0);
+    CHECK_STR(app.message, "Started /bin/spin sleep as root.");
+    CHECK_EQ(app.root_request, 0);
+    /* reopened, the box starts unticked: as root is chosen each time, so
+     * the same line now runs as the person */
+    win_key(a, 'n', KUI_MOD_CTRL);
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    field = layer_item("dialog", generation, "command", -1);
+    CHECK_EQ(kui_act_text(ui, field, as_root, sizeof as_root - 1, KUI_SOURCE_PERSON, 0), 0);
+    win_step(a);
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(log_has("run /bin/spin"));
+    CHECK_EQ(app.root_request, 0);
+
     /* the header's button opens it too; Esc closes it */
     CHECK(win_click(a, win_id(header_path, 4, "run", -1), 1));
     CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
@@ -2076,7 +2155,7 @@ static void test_pictures(void)
         [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
         [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
         [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0xfabb64c8e0c1a9b3ull },
-        [TASKMGR_SCENE_RUN]       = { "run", 0x194514f700141260ull },
+        [TASKMGR_SCENE_RUN]       = { "run", 0x99770bf9b2607d71ull },
         [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x5f54fe5d694e1b06ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {

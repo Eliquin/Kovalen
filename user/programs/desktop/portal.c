@@ -407,13 +407,17 @@ void portal_choose(struct client *c, const void *data, size_t size)
     const char *argv[] = { PORTAL_PROGRAM, "choose", ticket_text, mode_text, who, c->program,
                            m->types, m->name, start };
     /* Root work: `portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT`,
-     * the argument the file (install) or the name. */
+     * the argument the file (install), the command line (run, K539) or
+     * the name. */
     char action_text[4], option_text[4];
     snprintf(action_text, sizeof action_text, "%u", (unsigned)m->action);
     snprintf(option_text, sizeof option_text, "%u", (unsigned)m->option);
     const char *root_argv[] = { PORTAL_PROGRAM, "root", ticket_text, action_text, option_text,
                                 who, c->program,
-                                m->action == WM_ROOT_INSTALL_APP ? start : m->name };
+                                m->action == WM_ROOT_INSTALL_APP ||
+                                        m->action == WM_ROOT_RUN_PROGRAM
+                                    ? start
+                                    : m->name };
     int64_t pid = root ? spawn(PORTAL_PROGRAM, root_argv, sizeof root_argv / sizeof root_argv[0])
                        : spawn(PORTAL_PROGRAM, argv, sizeof argv / sizeof argv[0]);
     if (pid < 0) {

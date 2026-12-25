@@ -1435,6 +1435,36 @@ carries this into apps:
   root; a person changes their own password with `SYS_LOGIN
   LOGIN_PASSWORD` (the old one, then the new one), so no password is
   typed into a hidden terminal any more.
+  **Version 2 (K539)**: `struct login_root_run2` (abi/syscall.h; the
+  same call, told apart by its first word, so version 1's requests work
+  as before) has two jobs. `LOGIN_ROOT_JOB_LIST` is version 1's list.
+  `LOGIN_ROOT_JOB_PROGRAM` runs one program as root: Task Manager's Run
+  new task with "Create this task with administrative privileges" asks
+  for it (`WM_ROOT_RUN_PROGRAM`, the command line with the program's full
+  path). The dialog shows the exact program and each argument before the
+  password, and refuses at once, naming the rule, anything but a program
+  of the boot image: `/bin/NAME` (letters, digits, `-`, `_`, `.`, not
+  starting with `.`; no other folder, no `..`, no installed app) and not
+  the session's or the services' own (initk, securityk, sessionk,
+  accountk, netk, diskk, desktop, login, portalk;
+  `login_root_program_ok`). The kernel checks the same text rule
+  (rootrun.c `rootrun_request2_program`), then, as it opens the file,
+  that what it resolved is the boot image's read-only `/bin` itself
+  (`SPAWN_BOOT_IMAGE`, `exec_policy_boot_image`): a link or a mount
+  can't pass a different file off as one. It starts the program as root,
+  detached (nobody's child, its own group, no standard handles, working
+  folder `/`, root's own minimal environment - PATH, LANG, HOME, USER,
+  LOGNAME - never the caller's), and answers at once: 0 means started,
+  not finished; the dialog says the process number and that it is ended
+  in Task Manager. Every start and every refusal is in the security log
+  with the rule (a line the dialog refuses before asking is still sent
+  to the kernel, without a password, so the kernel refuses and logs it
+  itself). Agents can never ask for it (section 2.5 of docs/
+  AGENTS.md), and kui refuses every agent action in a window of a
+  program that runs as root (`agent_gate`; its meaning tree says
+  `agents=off`) - every window the runner puts on the screen
+  (`kui__app_on_screen`); a headless ui, as in a self-test, is the
+  program's own.
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

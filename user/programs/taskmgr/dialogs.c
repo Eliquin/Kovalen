@@ -20,6 +20,12 @@
  *                      button is the person's only: starting programs is
  *                      not something an agent does through this window
  *                      (docs/AGENTS.md: its own grants say what it may run).
+ *                      "Create this task with administrative privileges"
+ *                      (K539, as Windows 11's box) sends it to the
+ *                      system's root dialog instead (app_run_command_as_
+ *                      root): the person types root's password there, never
+ *                      here; only the boot image's own /bin programs. The
+ *                      box is the person's only too.
  *
  * They are kui dialogs: modal, the window behind dimmed, the keyboard in
  * the box (Tab between its controls), Esc cancels. Enter does the obvious
@@ -75,6 +81,9 @@ static struct {
     /* Add a startup app. */
     char     command[STARTUP_COMMAND_MAX];
     char     problem[160];          /* why the last try was refused         */
+    /* Run new task: "Create this task with administrative privileges"
+     * (K539) - through the system's root dialog. */
+    bool     as_root;
 } dlg;
 
 enum dialog_kind dialog_open_kind(void)
@@ -161,6 +170,7 @@ void dialog_run_task(void)
     if (dlg.kind == DIALOG_RUN)
         return;
     dlg.problem[0] = '\0';
+    dlg.as_root = false;                /* as root is chosen each time (K539) */
     opened(DIALOG_RUN);
 }
 
@@ -496,13 +506,19 @@ static void run_box(kui_ui *ui)
     static const char hint[] = "Type the name of a program and its arguments, as in a "
                                "terminal: \"notepad /home/you/todo.txt\". It runs as you; "
                                "only programs in a trusted place can start.";
-    open_box(ui, "Run new task", PROPS_W, 250, "Run new task");
+    open_box(ui, "Run new task", PROPS_W, 282, "Run new task");
     kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
              .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
              .color = KUI_TOKEN(KUI_C_TEXT_2));
     kui_field(ui, dlg.command, KUI_KEY("command"), .msg = MSG_DLG_FIELD,
               .max_length = sizeof dlg.command - 1, .width = KUI_GROW,
               .placeholder = "notepad", .name = "Program to run");
+    /* K539: as root, through the system's root dialog. Ticking it is the
+     * person's alone, as Run is. */
+    kui_checkbox(ui, "Create this task with administrative privileges", KUI_KEY("admin"),
+                 .checked = dlg.as_root, .msg = MSG_DLG_ADMIN, .flags = KUI_PERSON_ONLY,
+                 .tooltip = "Runs it as root. The system asks for root's password; only the "
+                            "system's own programs in /bin can run this way.");
     if (dlg.problem[0] != '\0')
         kui_text(ui, dlg.problem, KUI_KEY("problem"), .width = KUI_GROW, .flags = KUI_WRAP,
                  .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, dlg.problem, PROPS_W - 48)),
@@ -570,6 +586,17 @@ static void primary(void)
             dlg.kind = DIALOG_NONE;
         else
             snprintf(dlg.problem, sizeof dlg.problem, "Can't add it: %s.", why);
+    } else if (dlg.kind == DIALOG_RUN && dlg.as_root) {
+        char why[sizeof dlg.problem - 24];
+        why[0] = '\0';
+        int request = app_run_command_as_root(dlg.command, why, sizeof why);
+        if (request > 0) {
+            dlg.kind = DIALOG_NONE;
+            app_message(false, "The system asks for root's password to run %s.", dlg.command);
+        } else {
+            snprintf(dlg.problem, sizeof dlg.problem, "Can't run it: %s.",
+                     why[0] != '\0' ? why : error_name(request));
+        }
     } else if (dlg.kind == DIALOG_RUN) {
         char why[sizeof dlg.problem - 24];
         why[0] = '\0';
@@ -602,6 +629,14 @@ bool dialog_update(const struct kui_msg *m)
     case MSG_DLG_COPY:
         if (dlg.kind == DIALOG_PROPERTIES)
             copy_properties();
+        return true;
+    case MSG_DLG_ADMIN:
+        /* kui_checkbox sends the new state; the person's only (the box is
+         * KUI_PERSON_ONLY, and checked again here). */
+        if (dlg.kind == DIALOG_RUN && m->source == KUI_SOURCE_PERSON) {
+            dlg.as_root = m->value != 0;
+            dlg.problem[0] = '\0';
+        }
         return true;
     case MSG_DLG_FIELD:
         if (dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN)

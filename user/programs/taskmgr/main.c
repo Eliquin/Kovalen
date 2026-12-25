@@ -554,6 +554,90 @@ int64_t app_run_command(const char *command, char *why, size_t size)
     return pid;
 }
 
+int app_run_command_as_root(const char *command, char *why, size_t size)
+{
+    static struct startup_entry e;      /* 4 KiB of words: not on the stack */
+    memset(&e, 0, sizeof e);
+    char reason[160];
+    if (startup_parse_command(command, &e, reason, sizeof reason) < 0) {
+        snprintf(why, size, "%s", reason);
+        return -EINVAL;
+    }
+    /* The program by its full path: what the dialog shows and the kernel
+     * judges is exactly what was typed, resolved the way Run does it. */
+    char path[STARTUP_PROGRAM_MAX + 8];
+    startup_program_path(e.program, path, sizeof path);
+    if (!login_root_program_ok(path)) {
+        snprintf(why, size, "%s",
+                 strncmp(path, "/bin/", 5) == 0 && login_root_program_refused(path + 5)
+                     ? "the session's and the services' own programs never start as a root "
+                       "task (the root dialog's rule)"
+                     : "only the system's own programs, in /bin, can run with administrative "
+                       "privileges (the root dialog's rule)");
+        return -EPERM;
+    }
+    if (app.root_request > 0) {
+        snprintf(why, size, "the root dialog is already asking for another task");
+        return -EBUSY;
+    }
+    strlcpy(e.program, path, sizeof e.program);
+    char text[STARTUP_COMMAND_MAX];
+    startup_command_text(&e, text, sizeof text);
+    if (strlen(text) >= sizeof text - 1 || strlen(text) >= FILE_PATH_MAX) {
+        snprintf(why, size, "the command line is too long for the root dialog");
+        return -ENAMETOOLONG;
+    }
+    if (app.scene) {
+        scene_note("run as root %s", text);
+        strlcpy(app.root_command, text, sizeof app.root_command);
+        app.root_request = 1;
+        return 1;
+    }
+    int request = kui_ask_root(app.kui, MSG_ROOT_RUN, WM_ROOT_RUN_PROGRAM, text, false);
+    if (request == -ENOSYS) {
+        snprintf(why, size, "the root dialog needs the desktop (Task Manager has the whole "
+                 "screen)");
+        return request;
+    }
+    if (request < 0) {
+        snprintf(why, size, "the root dialog can't be asked: %s", error_name(request));
+        return request;
+    }
+    strlcpy(app.root_command, text, sizeof app.root_command);
+    app.root_request = request;
+    return request;
+}
+
+void app_root_run_answer(int status)
+{
+    const char *what = app.root_command[0] != '\0' ? app.root_command : "the task";
+    app.root_request = 0;
+    switch (status) {
+    case 0:
+        app_message(false, "Started %s as root.", what);
+        app_sample_soon();
+        break;
+    case -ECANCELED:
+        app_message(false, "Not started: the administrator's password was not given.");
+        break;
+    case -EPERM:
+        app_message(true, "Not started as root: only the system's own programs in /bin may "
+                    "run with administrative privileges (the root dialog said why).");
+        break;
+    case -EAGAIN:
+        app_message(true, "Not started: wait a moment before asking for the root dialog "
+                    "again.");
+        break;
+    case -EBUSY:
+        app_message(true, "Not started: another root dialog is open.");
+        break;
+    default:
+        app_message(true, "Not started as root: %s.", error_name(status));
+        break;
+    }
+    app.root_command[0] = '\0';
+}
+
 void app_do_action(enum proc_action action)
 {
     struct action_context c;
@@ -1077,6 +1161,13 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         return;
     case MSG_END_TASK:
         app_do_action(ACT_END_TASK);
+        return;
+    case MSG_ROOT_RUN:
+        /* The root dialog's answer (kui: KUI_WHAT_CHOSEN, .last the
+         * request, .value the status); only ours, from kui itself. */
+        if (m->what == KUI_WHAT_CHOSEN && m->source == KUI_SOURCE_PROGRAM &&
+            app.root_request > 0 && m->last == app.root_request)
+            app_root_run_answer((int)m->value);
         return;
     case MSG_BODY_SIZE:
         if (m->what == KUI_WHAT_SIZE) {
