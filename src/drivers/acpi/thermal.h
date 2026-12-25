@@ -85,6 +85,11 @@ void thermal_test_refresh(void);
 /* Read the backlight's level (_BQC) now, in the calling thread, as a pass
  * does (K653: a test makes that thread's allocations fail first). */
 void thermal_test_read_backlight(void);
+/* Ask for backlight level `level` and run the thread's _BCM step here
+ * (the thread held). Returns the level still pending after it (-1: none)
+ * and clears it; *gave_up: whether the step gave the firmware's way up
+ * (bcm_failed), which is then put back as it was. */
+int32_t thermal_test_bcm_step(int32_t level, bool *gave_up);
 /* The sensor with this path in the kept answer; false if there is none. */
 bool thermal_test_sensor(const char *path, struct hwinfo_thermal_sensor *out);
 

@@ -420,9 +420,10 @@ static void read_backlight_now(uint64_t now)
     /*
      * K653: ACPICA short of memory for a moment (-ENOMEM: a test, or a
      * program, holding nearly all of it) says nothing about the firmware's
-     * level. Clearing HWINFO_BACKLIGHT_CURRENT then showed "not reported
-     * by the firmware" for the next 10 s (once in a full test run, after
-     * the page-cache test took every page). Now the last good level stays,
+     * level. It used to come back as -EIO, which gave _BQC up until the
+     * next boot (backlight_has_bqc false): "not reported by the firmware"
+     * from then on (once in a full test run, after the page-cache test
+     * took every page). Now the last good level stays,
      * and its age (backlight_age_ms) says how old it is; the next pass
      * reads again. A real failure (-EIO), a missing method or an answer
      * that is no number still clears it.
@@ -511,6 +512,16 @@ static void set_backlight_pending(void)
     ksnprintf(full, sizeof full, "%s._BCM", backlight_full_path);
     uint64_t argument = (uint64_t)level;
     int rc = acpi_aml_evaluate(full, &argument, 1, &scratch);
+    if (rc == -ENOMEM) {
+        /* ACPICA short of memory for a moment says nothing about _BCM
+         * (K653 review): no giving up on the firmware's way. The level
+         * goes back to be tried again on the next pass - unless a newer
+         * one was asked for meanwhile, which wins. */
+        int32_t none = -1;
+        __atomic_compare_exchange_n(&bcm_pending, &none, level, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        return;
+    }
     bool took = rc == 0;
     if (took && backlight_has_bqc && eval_child(backlight_full_path, "_BQC", &scratch) == 0 &&
         scratch.value.type == AML_INTEGER && scratch.value.integer != (uint64_t)level)
@@ -724,6 +735,16 @@ void thermal_test_refresh(void)
 {
     if (running)
         pass(true);
+}
+
+int32_t thermal_test_bcm_step(int32_t level, bool *gave_up)
+{
+    bool was = __atomic_load_n(&bcm_failed, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&bcm_pending, level, __ATOMIC_RELEASE);
+    set_backlight_pending();
+    *gave_up = __atomic_load_n(&bcm_failed, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&bcm_failed, was, __ATOMIC_RELEASE);
+    return __atomic_exchange_n(&bcm_pending, -1, __ATOMIC_ACQ_REL);
 }
 
 void thermal_test_read_backlight(void)

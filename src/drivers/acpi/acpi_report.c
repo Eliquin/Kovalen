@@ -122,6 +122,11 @@ static void eval(const char *path)
     case -ENOENT:
         out("acpi: no object %s\n", path);
         break;
+    case -ENOMEM:
+        /* Not always logged (finding the object can run short too, K653
+         * review), and it says nothing about the method. */
+        out("acpi: %s: ACPI is short of memory; try again\n", path);
+        break;
     default:
         out("acpi: %s failed (see 'log problems')\n", path);
         break;

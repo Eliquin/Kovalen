@@ -227,5 +227,8 @@ uint64_t acpi_ec_test_breaker_ms(uint64_t ms);
  * evaluation it makes ends with AE_NO_MEMORY - memory running short, on
  * demand (K653). Off again with false. */
 void acpi_os_test_fail_allocations(bool on);
+/* The KTEST runner, after each test: switches it off; true if a test had
+ * left it on (that test then fails). */
+bool acpi_os_test_fail_allocations_left(void);
 
 #endif
