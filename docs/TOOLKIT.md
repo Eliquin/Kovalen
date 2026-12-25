@@ -1447,7 +1447,24 @@ carries this into apps:
   starting with `.`; no other folder, no `..`, no installed app) and not
   the session's or the services' own (initk, securityk, sessionk,
   accountk, netk, diskk, desktop, login, portalk;
-  `login_root_program_ok`). The kernel checks the same text rule
+  `login_root_program_ok`). The owner decided (25 December 2026, "block
+  interpreters") that no program that runs scripts or code given to it,
+  or starts other programs, runs this way (lua, kui-lua, sqlite3, kosh,
+  sh, terminal, su, sudo: "programs that run scripts or code given to
+  them can't be run as administrator; use sudo in a terminal"), nor one
+  that writes files its arguments name (fetch, cp, mv, rm, ln, chmod,
+  chown, touch, mkdir, rmdir, minigzip, kondensar, kondensar-app,
+  notepad, paint, imgview, recorder), nor any line with a test switch
+  (`--selftest`, `--golden-out`). The rules and their words are one
+  table in abi/syscall.h (`login_root_program_rule`,
+  `login_root_argument_rule`), used by the kernel, portalk and Task
+  Manager alike. The dialog shows each argument in quotes (spaces at
+  its edges can't pass for another argument), checks each with the
+  kernel's own "shown as it is" rule (`login_root_text_shown_ok`: valid
+  UTF-8, no control, bidi or zero-width characters), and refuses a line
+  that would take more than 12 lines in its box (measured with the
+  body font as drawn); with a bigger text size the box scrolls, so the
+  whole command is always there to read. The kernel checks the same text rule
   (rootrun.c `rootrun_request2_program`), then, as it opens the file,
   that what it resolved is the boot image's read-only `/bin` itself
   (`SPAWN_BOOT_IMAGE`, `exec_policy_boot_image`): a link or a mount
@@ -1459,7 +1476,9 @@ carries this into apps:
   in Task Manager. Every start and every refusal is in the security log
   with the rule (a line the dialog refuses before asking is still sent
   to the kernel, without a password, so the kernel refuses and logs it
-  itself). Agents can never ask for it (section 2.5 of docs/
+  itself); a start is logged whole - the program and every argument, in
+  parts of 40 bytes, so nothing is cut. The started program has no
+  terminal (`SPAWN_NO_TERMINAL`), not even the calling thread's. Agents can never ask for it (section 2.5 of docs/
   AGENTS.md), and kui refuses every agent action in a window of a
   program that runs as root (`agent_gate`; its meaning tree says
   `agents=off`) - every window the runner puts on the screen

@@ -2279,6 +2279,26 @@ static void test_window_files(void)
         STEP_UNTIL(a, !dialog_open());
         CHECK(!dialog_open() && app.scene_log[0] == '\0', "Cancel opens nothing: [%s]",
               app.scene_log);
+        /* An agent's 17, one file swapped for a program while the question
+         * is up: the person's yes opens the 16 others, never the program
+         * (checked again as it opens, as the asker). */
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the agent's 17 asks: %s", error_name(r));
+        CHECK(write_file(at("win/many/n03.txt"), elf, sizeof elf) == 0, "swap n03 for a program");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        size_t swapped_opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            swapped_opened++;
+        CHECK(r == 0 && strstr(app.scene_log, "n03.txt;") == NULL && swapped_opened == 16 &&
+              strstr(app.status, "Opened 16 of 17") != NULL,
+              "an agent's list never runs the swapped-in program: %lu [%s] %s",
+              (unsigned long)swapped_opened, app.scene_log, app.status);
+        CHECK(write_file(at("win/many/n03.txt"), "n", 1) == 0, "n03 a note again");
+        app.scene_log[0] = '\0';
         kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
         step(a);
         CHECK(dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,

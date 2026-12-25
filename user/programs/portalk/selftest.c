@@ -1299,9 +1299,9 @@ static void test_root_program(void)
     CHECK(r.phase == ROOTASK_ASKING);
     CHECK(strcmp(r.ok_label, "Run") == 0);
     CHECK(strstr(r.what, "Run as root: /bin/spin") != NULL);
-    CHECK(strstr(r.what, "\nArgument 1: sleep") != NULL);
-    CHECK(strstr(r.what, "\nArgument 2: two words") != NULL);
-    CHECK(rootask_what_height(&r) >= 60);            /* three lines */
+    CHECK(strstr(r.what, "\nArgument 1: \"sleep\"") != NULL);
+    CHECK(strstr(r.what, "\nArgument 2: \"two words\"") != NULL);
+    CHECK(rootask_what_height(&r) >= 48);            /* three lines */
     CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/spin"));
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin sleep");
     start_gives = 0;
@@ -1340,6 +1340,14 @@ static void test_root_program(void)
     CHECK(strstr(r.info, "part of the system") != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/../tmp/x");
     CHECK(strstr(r.info, "not a plain full path") != NULL);
+    /* Owner, 25 December 2026: interpreters, shells and file writers are
+     * refused with the kernel's words, before the password. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_CODE) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/fetch https://example.org -o /bin/x");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_WRITES) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/taskmgr --golden-out /bin");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_TEST) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/tmp/x");
     CHECK(strstr(r.info, "/bin/NAME") != NULL);
     /* The kernel refused where the dialog didn't (the file opened is not
@@ -1350,6 +1358,62 @@ static void test_root_program(void)
     CHECK_EQ(start_calls, 1);
     CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
     CHECK(strstr(r.info, "kernel refused") != NULL);
+    /* An argument of spaces, or with spaces at its edges, is shown in
+     * quotes: it can't pass for another line or argument (review 5c). */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin \"   \" \" x \"");
+    CHECK(r.phase == ROOTASK_ASKING);
+    CHECK(strstr(r.what, "\nArgument 1: \"   \"\nArgument 2: \" x \"") != NULL);
+    /* Bidi and zero-width characters: refused with the kernel's own rule
+     * (review 5b), not as "a control character". */
+    static const char *const unshowable[] = {
+        "/bin/spin a\xE2\x80\xAE" "b",             /* U+202E right-to-left override */
+        "/bin/spin a\xE2\x80\x8B" "b",             /* U+200B zero-width space */
+        "/bin/spin a\xEF\xBB\xBF" "b",             /* U+FEFF */
+        "/bin/spin a\xC0\xAF" "b",                  /* an overlong '/' */
+        "/bin/spin a\xED\xA0\x80" "b",             /* a surrogate */
+    };
+    for (size_t i = 0; i < sizeof unshowable / sizeof unshowable[0]; i++) {
+        root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, unshowable[i]);
+        CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+        CHECK(strstr(r.info, "can't show as they are") != NULL);
+    }
+    CHECK(login_root_text_shown_ok("caf\xC3\xA9 \xF0\x9F\x99\x82"));  /* é and an emoji */
+    /* The longest line the dialog shows whole, and one character more:
+     * refused before the password, the rule named - never shown cut (the
+     * kernel would get it whole). Six arguments of W, grown together. */
+    {
+        static char line[FILE_PATH_MAX];
+        size_t longest = 0, over = 0;
+        for (size_t width = 1; width <= 38 && over == 0; width++) {   /* 9 + 6 * 40 < 256 */
+            for (size_t extra = 0; extra < 6 && over == 0; extra++) {
+                /* arguments 1..extra are one W longer than the rest */
+                size_t used = (size_t)snprintf(line, sizeof line, "/bin/spin");
+                for (size_t a = 0; a < 6; a++) {
+                    line[used++] = ' ';
+                    size_t n = width + (a < extra ? 1 : 0);
+                    for (size_t k = 0; k < n; k++)
+                        line[used++] = 'W';
+                }
+                line[used] = '\0';
+                root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, line);
+                if (r.phase == ROOTASK_ASKING) {
+                    longest = used;
+                    /* every argument whole in what is shown */
+                    const char *at = r.what;
+                    for (size_t a = 0; a < 6 && at != NULL; a++)
+                        at = strstr(at, "\nArgument ");
+                    CHECK(at != NULL);
+                    CHECK(rootask_what_height(&r) <= ROOTASK_WHAT_LINES * 24);
+                } else {
+                    over = used;
+                    CHECK(r.status == -EPERM && strstr(r.info, "too long to show whole") != NULL);
+                    CHECK(strstr(r.what, "W\"") == NULL);  /* no argument shown, cut */
+                    CHECK_EQ(start_calls, 0);
+                }
+            }
+        }
+        CHECK(longest > 0 && over == longest + 1);
+    }
     /* A wrong password: asked again, as for any job. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin");
     start_gives = -EACCES;
@@ -1364,7 +1428,7 @@ static void test_root_program(void)
 #define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
 #define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
 /* K539: a program as root, in the same look. */
-#define GOLDEN_ROOT_RUN          0xa8040e7424d01ce4ull
+#define GOLDEN_ROOT_RUN          0x69c2ae4c8f8735f4ull
 
 static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
                          const char *argument, int how, uint64_t expected)
@@ -1446,7 +1510,8 @@ int portalk_selftest(void)
                  GOLDEN_ROOT_CREATE_LIGHT);
     root_picture("root-done", NULL, WM_ROOT_UNINSTALL_APP, "paint", 2, GOLDEN_ROOT_DONE);
     test_root_program();
-    root_picture("root-run", NULL, WM_ROOT_RUN_PROGRAM, "/bin/notepad /home/ann/todo.txt", 0,
+    root_picture("root-run", NULL, WM_ROOT_RUN_PROGRAM,
+                 "/bin/taskmgr --page \"Startup apps\"", 0,
                  GOLDEN_ROOT_RUN);
     remove_scratch();
     printf("portalk selftest: %d checks, %d failed\n", checks, failures);

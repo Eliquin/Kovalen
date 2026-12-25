@@ -81,6 +81,16 @@ enum {
 #define ROOTASK_FRESH_MAX  71       /* create: what `settings --create-account`
                                        takes (its FIELD_MAX - 1, settingsapp.h) */
 #define ROOTASK_OUTPUT     1024     /* what the job printed, the end kept     */
+/* The job in words. The longest is a program as root (K539): the line is
+ * under FILE_PATH_MAX bytes, and each of its STARTUP_ARGS_MAX arguments
+ * adds at most 15 (`\nArgument N: "..."`), the program 13 + 15 - well
+ * under this; a text that still didn't fit would be refused, never cut. */
+#define ROOTASK_WHAT       (FILE_PATH_MAX * 2)
+/* A program as root shows at most this many lines (wrapped as the dialog
+ * draws them, at the usual text size): a longer one is refused, so the
+ * person always sees the whole command before the password. */
+#define ROOTASK_WHAT_LINES 12
+#define ROOTASK_WHAT_W     448      /* the job's text: 520 - 2 * 24 - 2 * 12  */
 
 enum rootask_phase { ROOTASK_ASKING, ROOTASK_WORKING, ROOTASK_DONE };
 
@@ -89,7 +99,7 @@ struct rootask {
     uint8_t  option;                    /* WM_ROOT_OPTION_DELETE or 0       */
     char     who[160];                  /* who asks ("Settings (settings)") */
     char     argument[FILE_PATH_MAX];   /* the file or the name             */
-    char     what[FILE_PATH_MAX + 64];  /* the job in plain words           */
+    char     what[ROOTASK_WHAT];        /* the job in plain words           */
     const char *ok_label;               /* "Install", "Remove", ...         */
     /* An install (K487): the app read from the package, and its SHA-256
      * as 64 hex digits; both go into the request. */

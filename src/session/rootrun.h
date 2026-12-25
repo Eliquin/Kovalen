@@ -94,4 +94,11 @@ int64_t rootrun_sys_dialog(struct process *me, int64_t pid);
 int64_t rootrun_sys_password(struct process *me, const char *old_password,
                              const char *new_password);
 
+/* K539 review: a start in the security log, the whole command line: one
+ * event "started as root, detached (process N), C argument(s)", then the
+ * program and each argument in parts of 40 bytes ("process N argument A
+ * (part P of Q): ..."), so nothing is cut. */
+void rootrun_log_start(uint32_t uid, int64_t caller, int64_t pid, const char *program,
+                       const char *const *args, size_t count);
+
 #endif

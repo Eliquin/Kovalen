@@ -478,6 +478,10 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * not an installed app, not a file on a disk, not one in a folder under
  * /bin. Anything else is refused (-EPERM) before the process exists. */
 #define SPAWN_BOOT_IMAGE (1u << 9)
+/* SPAWN_NO_TERMINAL (K539 review): no console of the starter's - not its
+ * parent's, not the starting thread's terminal window. The root dialog's
+ * detached start; its output goes nowhere a person's window shows. */
+#define SPAWN_NO_TERMINAL (1u << 10)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

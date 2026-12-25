@@ -550,7 +550,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     }
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
-                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE)) != 0)
+                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE |
+                      SPAWN_NO_TERMINAL)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -642,10 +643,12 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         process_discard(p);             /* closes the image too */
         return err;
     }
-    /* Its console: its parent's, or the starting kernel thread's (a
-     * terminal window's shell). Only the parent itself spawns its
+    /* Its console: none with SPAWN_NO_TERMINAL, else its parent's, or the
+     * starting kernel thread's (a terminal window's shell). Only the parent itself spawns its
      * children, so parent->terminal can't change under us. */
-    p->terminal = parent != NULL ? parent->terminal : thread_current()->terminal;
+    p->terminal = (flags_in & SPAWN_NO_TERMINAL) ? NULL
+                  : parent != NULL                ? parent->terminal
+                                                  : thread_current()->terminal;
     if (p->terminal != NULL)
         terminal_get(p->terminal);
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */

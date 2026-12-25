@@ -450,18 +450,12 @@ struct login_root_run2 {
     char     args[LOGIN_ROOT2_ARGS_MAX][256];
 };
 
-/* The programs of the boot image a root job may never start (K539): the
- * session's and the services' own, which the kernel and initk start
- * with rights of their own - a second copy as root is no task for a
- * person to create. */
-static inline bool login_root_program_refused(const char *name)
+/* Is `name` one of `list` (a NULL-ended table)? No libc here: the kernel
+ * and user space both include this. */
+static inline bool login_root_name_in(const char *name, const char *const *list)
 {
-    static const char *const never[] = {
-        "initk", "securityk", "sessionk", "accountk", "netk", "diskk", "desktop", "login",
-        "portalk",
-    };
-    for (unsigned i = 0; i < sizeof never / sizeof never[0]; i++) {
-        const char *a = never[i], *b = name;
+    for (unsigned i = 0; list[i] != 0; i++) {
+        const char *a = list[i], *b = name;
         while (*a != '\0' && *a == *b) {
             a++;
             b++;
@@ -470,6 +464,72 @@ static inline bool login_root_program_refused(const char *name)
             return true;
     }
     return false;
+}
+
+/* The rules naming programs of the boot image a root job may never start
+ * (K539), each with its words (the kernel logs them, the dialog and Task
+ * Manager say them):
+ *   - the session's and the services' own, which the kernel and initk
+ *     start with rights of their own;
+ *   - (owner, 25 December 2026: "block interpreters") the programs that
+ *     run scripts or code given to them - a script the person can't read
+ *     in the dialog would run as root - and those that start other
+ *     programs (su, sudo, a shell, the terminal);
+ *   - the programs that write, move or delete files their arguments name
+ *     (or fetch them from the network), so a line can't overwrite a
+ *     system file as root.
+ * NULL: no rule names it. */
+#define LOGIN_ROOT_RULE_SERVICE "the session's and the services' own programs never start as a " \
+                                "root task"
+#define LOGIN_ROOT_RULE_CODE    "programs that run scripts or code given to them can't be run " \
+                                "as administrator; use sudo in a terminal"
+#define LOGIN_ROOT_RULE_WRITES  "programs that write files their arguments name can't be run " \
+                                "as administrator; use sudo in a terminal"
+static inline const char *login_root_program_rule(const char *name)
+{
+    static const char *const services[] = {
+        "initk", "securityk", "sessionk", "accountk", "netk", "diskk", "desktop", "login",
+        "portalk", 0,
+    };
+    static const char *const code[] = {
+        "lua", "kui-lua", "sqlite3", "kosh", "sh", "terminal", "su", "sudo", 0,
+    };
+    static const char *const writes[] = {
+        "fetch", "cp", "mv", "rm", "ln", "chmod", "chown", "touch", "mkdir", "rmdir",
+        "minigzip", "kondensar", "kondensar-app", "notepad", "paint", "imgview", "recorder", 0,
+    };
+    if (login_root_name_in(name, services))
+        return LOGIN_ROOT_RULE_SERVICE;
+    if (login_root_name_in(name, code))
+        return LOGIN_ROOT_RULE_CODE;
+    if (login_root_name_in(name, writes))
+        return LOGIN_ROOT_RULE_WRITES;
+    return 0;
+}
+
+static inline bool login_root_program_refused(const char *name)
+{
+    return login_root_program_rule(name) != 0;
+}
+
+/* An argument no root job may carry: the programs' test switches, which
+ * write where they are told (--golden-out DIR) or run test code
+ * (--selftest). NULL if it may. */
+#define LOGIN_ROOT_RULE_TEST "test switches (--selftest, --golden-out) can't be used as " \
+                             "administrator"
+static inline const char *login_root_argument_rule(const char *arg)
+{
+    static const char *const prefixes[] = { "--selftest", "--golden-out", 0 };
+    for (unsigned i = 0; prefixes[i] != 0; i++) {
+        const char *a = prefixes[i], *b = arg;
+        while (*a != '\0' && *a == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0')
+            return LOGIN_ROOT_RULE_TEST;
+    }
+    return 0;
 }
 
 /* Is `path` a program LOGIN_ROOT_JOB_PROGRAM may name: "/bin/NAME",
@@ -494,6 +554,53 @@ static inline bool login_root_program_ok(const char *path)
             return false;
     }
     return n > 0 && !login_root_program_refused(name);
+}
+
+/* K539 review: may this argument be shown to the person exactly as it
+ * is? Valid UTF-8 (no overlong forms, no surrogates, nothing past
+ * U+10FFFF), no control characters (C0, DEL, C1), and nothing invisible
+ * or that turns text around: U+2000-200F (odd and zero-width spaces, the
+ * direction marks), U+2028-202F (separators, embeddings), U+205F-206F
+ * (isolates, invisible operators), U+061C and U+FEFF - the rule the
+ * kernel's root dialog uses for paths too. Shared by the kernel and the
+ * dialog, so the dialog's refusal names the kernel's rule. */
+static inline bool login_root_text_shown_ok(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != 0) {
+        uint32_t c = *p, need, min;
+        if (c < 0x80) {
+            need = 0;
+            min = 0;
+        } else if ((c & 0xE0) == 0xC0) {
+            c &= 0x1F;
+            need = 1;
+            min = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            c &= 0x0F;
+            need = 2;
+            min = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            c &= 0x07;
+            need = 3;
+            min = 0x10000;
+        } else {
+            return false;               /* a continuation byte, or 0xF8 and up */
+        }
+        p++;
+        for (uint32_t i = 0; i < need; i++, p++) {
+            if ((*p & 0xC0) != 0x80)
+                return false;           /* cut short (the NUL included) */
+            c = (c << 6) | (*p & 0x3F);
+        }
+        if (c < min || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+            return false;
+        if (c < 0x20 || (c >= 0x7F && c < 0xA0) || (c >= 0x2000 && c <= 0x200F) ||
+            (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x061C ||
+            c == 0xFEFF)
+            return false;
+    }
+    return true;
 }
 
 /* Handle rights. */

@@ -1671,7 +1671,9 @@ void open_item(long index)
  *     for one program at a time there.
  * The paths are taken when Open is pressed and kept over the question,
  * so the answer opens exactly what was asked about; each is checked
- * again as it opens (open_file).
+ * again as it opens (open_file), as whoever asked: an agent's list never
+ * runs a program, even one swapped in while the person read the question
+ * and said yes (review of K552).
  */
 struct open_entry {
     char    path[FILE_PATH_MAX];
@@ -1680,6 +1682,10 @@ struct open_entry {
 static struct open_entry *open_list;   /* waiting for the question      */
 static size_t open_list_count;
 static bool open_list_confirmed;
+/* Who asked: an agent's list never runs a program, whoever answers the
+ * question - checked again as each item opens (a file swapped for a
+ * program while the question was up is still refused). */
+static bool open_list_agent;
 
 static void open_list_forget(void)
 {
@@ -1687,6 +1693,7 @@ static void open_list_forget(void)
     open_list = NULL;
     open_list_count = 0;
     open_list_confirmed = false;
+    open_list_agent = false;
 }
 
 /* How many more programs Files can start now (headless: no limit). */
@@ -1702,6 +1709,11 @@ static size_t open_room(void)
 static void open_list_run(void)
 {
     size_t opened = 0, count = open_list_count;
+    /* As the asker: open_file's gate refuses programs for an agent's list
+     * even when the person said yes to the question (as a paste is run as
+     * its asker, pending_paste_agent). */
+    bool agent = app.agent;
+    app.agent = app.agent || open_list_agent;
     for (size_t i = 0; i < count; i++) {
         const struct open_entry *e = &open_list[i];
         bool ok = e->kind == KIND_FOLDER
@@ -1711,6 +1723,7 @@ static void open_list_run(void)
         if (!ok && dialog_open())
             break;                      /* it said why; the rest waits */
     }
+    app.agent = agent;
     files_activity("opened %lu of %lu selected items", (unsigned long)opened,
                    (unsigned long)count);
     char message[96];
@@ -1825,6 +1838,7 @@ void open_selected(void)
         set_status("Not enough memory to open those.", true);
         return;
     }
+    open_list_agent = app.agent;
     size_t programs = 0;
     for (size_t k = 0; k < app.list.count && open_list_count < count; k++) {
         const struct item *it = &app.list.items[k];

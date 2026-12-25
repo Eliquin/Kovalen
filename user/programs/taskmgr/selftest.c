@@ -1684,6 +1684,25 @@ static void test_live(void)
     CHECK(app_run_command_as_root("initk", why, sizeof why) == -EINVAL);
     CHECK(strstr(why, "part of the system") != NULL);
     CHECK(app_run_command_as_root("notepad \"x", why, sizeof why) == -EINVAL);
+    /* Owner, 25 December 2026: no interpreter, shell or file writer runs
+     * as root from here - refused before the dialog, the rule named. */
+    static const char *const code[] = { "lua /tmp/x.lua", "kui-lua", "sqlite3 /tmp/db",
+                                        "kosh -c ls", "terminal", "sudo ls", "su" };
+    for (size_t i = 0; i < sizeof code / sizeof code[0]; i++) {
+        CHECK(app_run_command_as_root(code[i], why, sizeof why) == -EPERM);
+        CHECK(strstr(why, "run scripts or code given to them can't be run as administrator; "
+                          "use sudo in a terminal") != NULL);
+    }
+    static const char *const writes[] = { "fetch https://x/ -o /bin/x", "cp /tmp/a /bin/b",
+                                          "rm /etc/x", "notepad /etc/passwd", "minigzip x" };
+    for (size_t i = 0; i < sizeof writes / sizeof writes[0]; i++) {
+        CHECK(app_run_command_as_root(writes[i], why, sizeof why) == -EPERM);
+        CHECK(strstr(why, "write files their arguments name") != NULL);
+    }
+    CHECK(app_run_command_as_root("taskmgr --golden-out /bin", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "test switches") != NULL);
+    CHECK(app_run_command_as_root("spin a\xE2\x80\xAE" "b", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "can't show as they are") != NULL);
     /* The answers, each said in words. */
     static const struct { int status; const char *words; } answers[] = {
         { -ECANCELED, "password was not given" }, { -EPERM, "only the system's own" },

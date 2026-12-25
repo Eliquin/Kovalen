@@ -59,6 +59,7 @@
 #include "lib/errno.h"
 #include "lib/string.h"
 #include "lib/klog.h"
+#include "lib/format.h"
 #include "lib/sha256.h"           /* secure_zero */
 #include "lib/unicode.h"
 #include "sync/spinlock.h"
@@ -417,10 +418,7 @@ bool rootrun_request2_terminated(const struct login_root_run2 *r)
  * or turning text around (shown_path_ok's rule, without the '/'). */
 static bool shown_text_ok(const char *s)
 {
-    char path[sizeof ((struct login_root_run2 *)0)->args[0] + 1];
-    path[0] = '/';
-    strlcpy(path + 1, s, sizeof path - 1);
-    return strlen(s) < sizeof path - 1 && shown_path_ok(path);
+    return login_root_text_shown_ok(s);     /* the dialog runs the same check */
 }
 
 int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
@@ -437,19 +435,26 @@ int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
             return -EINVAL;             /* a detached program gets no handles */
     if (strncmp(r->program, "/bin/", 5) != 0 || strchr(r->program + 5, '/') != NULL ||
         !login_root_program_ok(r->program)) {
-        if (strncmp(r->program, "/bin/", 5) == 0 && strchr(r->program + 5, '/') == NULL &&
-            login_root_program_refused(r->program + 5))
-            *why = "the session's and the services' own programs never start as a root task";
-        else
-            *why = "only a program of the system's boot image, /bin/NAME, may run as root "
-                   "from the root dialog";
+        const char *rule = strncmp(r->program, "/bin/", 5) == 0 &&
+                                   strchr(r->program + 5, '/') == NULL
+                               ? login_root_program_rule(r->program + 5)
+                               : NULL;
+        *why = rule != NULL ? rule
+                            : "only a program of the system's boot image, /bin/NAME, may run "
+                              "as root from the root dialog";
         return -EPERM;
     }
-    for (size_t i = 0; i < r->argc; i++)
+    for (size_t i = 0; i < r->argc; i++) {
         if (!shown_text_ok(r->args[i])) {
             *why = "an argument holds characters the dialog can't show as they are";
             return -EPERM;
         }
+        const char *rule = login_root_argument_rule(r->args[i]);
+        if (rule != NULL) {
+            *why = rule;
+            return -EPERM;
+        }
+    }
     return 0;
 }
 
@@ -473,10 +478,11 @@ int rootrun_start_program(const char *path, const char *const *args, size_t coun
     struct process *child = NULL;
     /* No parent: nobody's child (the dialog waits for nothing, and no
      * other thread of the caller can collect it), and nothing inherited
-     * from the caller - not its group, its terminal or its handles. */
+     * from the caller - not its group, its terminal (SPAWN_NO_TERMINAL:
+     * not even the calling thread's) or its handles. */
     err = process_spawn_env(path, argv, 1 + count, NULL, "/",
-                            SPAWN_BOOT_IMAGE | SPAWN_NEW_GROUP | SPAWN_HOLD, &root, &none, &env,
-                            &child);
+                            SPAWN_BOOT_IMAGE | SPAWN_NO_TERMINAL | SPAWN_NEW_GROUP | SPAWN_HOLD,
+                            &root, &none, &env, &child);
     env_free(&env);
     if (err < 0)
         return err;
@@ -486,6 +492,42 @@ int rootrun_start_program(const char *path, const char *const *args, size_t coun
     process_release(child);
     process_put(child);
     return 0;
+}
+
+/* One piece of a start's command line in the security log, in parts of
+ * ROOTRUN_LOG_PART bytes so nothing is cut: "process N program: ..." or
+ * "process N argument A (part P of Q): ...". An event's detail is 96
+ * bytes; the longest label, with a 19-digit pid, is 55. */
+#define ROOTRUN_LOG_PART 40
+static void log_piece(uint32_t uid, int64_t caller, int64_t pid, const char *label,
+                      const char *text)
+{
+    size_t length = strlen(text);
+    size_t parts = length == 0 ? 1 : (length + ROOTRUN_LOG_PART - 1) / ROOTRUN_LOG_PART;
+    for (size_t part = 0; part < parts; part++) {
+        char tail[24] = "";
+        if (parts > 1)
+            ksnprintf(tail, sizeof tail, " (part %u of %u)", (unsigned)part + 1,
+                     (unsigned)parts);
+        security_event(SECURITY_EVENT_ROOT_DIALOG, uid, caller, "run",
+                       "process %ld %s%s: %.40s", (long)pid, label, tail,
+                       text + part * ROOTRUN_LOG_PART);
+    }
+}
+
+void rootrun_log_start(uint32_t uid, int64_t caller, int64_t pid, const char *program,
+                       const char *const *args, size_t count)
+{
+    const char *slash = strrchr(program, '/');
+    security_event(SECURITY_EVENT_ROOT_DIALOG, uid, caller, slash != NULL ? slash + 1 : program,
+                   "started as root, detached (process %ld), %u argument(s)", (long)pid,
+                   (unsigned)count);
+    log_piece(uid, caller, pid, "program", program);
+    for (size_t i = 0; i < count; i++) {
+        char label[24];
+        ksnprintf(label, sizeof label, "argument %u", (unsigned)i + 1);
+        log_piece(uid, caller, pid, label, args[i]);
+    }
 }
 
 /* A version-2 request: the caller is checked already. */
@@ -551,11 +593,7 @@ static int64_t run_v2(struct process *me, const void *user_request)
         goto out;
     }
     naming_used(me);
-    security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), r->program + 5,
-                   "started as root, detached (process %ld): %.64s%s%.60s%s%.60s%s", (long)pid,
-                   r->program, r->argc > 0 ? " " : "", r->argc > 0 ? r->args[0] : "",
-                   r->argc > 1 ? " " : "", r->argc > 1 ? r->args[1] : "",
-                   r->argc > 2 ? " ..." : "");
+    rootrun_log_start(caller.uid, process_pid(me), pid, r->program, args, r->argc);
     result = pid;
 out:
     secure_zero(r, sizeof *r);

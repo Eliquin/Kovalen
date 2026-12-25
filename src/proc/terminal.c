@@ -451,6 +451,39 @@ static int terminal_thread(void *argument)
     return 0;
 }
 
+/* A new terminal with one reference (ours), counted against `uid`
+ * already (count_take); NULL without memory. */
+static struct terminal *terminal_make(int64_t owner, uint32_t uid)
+{
+    struct terminal *t = kzalloc(sizeof *t);
+    char *output = kmalloc(TERMINAL_OUTPUT_SIZE);
+    if (t == NULL || output == NULL) {
+        kfree(t);
+        kfree(output);
+        return NULL;
+    }
+    kobject_init(&t->object, KOBJECT_TERMINAL, &terminal_ops);   /* our reference */
+    t->lock = (struct spinlock)SPINLOCK_INIT("terminal");
+    t->output = output;
+    wait_queue_init(&t->readers, "terminal input");
+    wait_queue_init(&t->writers, "terminal output");
+    wait_queue_init(&t->foreground_waiters, "terminal foreground");
+    t->owner = owner;
+    t->uid = uid;
+    console_state_init(&t->console, t);
+    return t;
+}
+
+struct terminal *terminal_test_make(void)
+{
+    if (!count_take(0))
+        return NULL;
+    struct terminal *t = terminal_make(0, 0);
+    if (t == NULL)
+        count_give(0);
+    return t;
+}
+
 int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64_t a4,
                           uint64_t a5)
 {
@@ -483,24 +516,12 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
         return -EAGAIN;
     }
 
-    struct terminal *t = kzalloc(sizeof *t);
-    char *output = kmalloc(TERMINAL_OUTPUT_SIZE);
-    if (t == NULL || output == NULL) {
-        kfree(t);
-        kfree(output);
+    struct terminal *t = terminal_make(process_pid(self), uid);
+    if (t == NULL) {
         kfree(start);
         count_give(uid);
         return -ENOMEM;
     }
-    kobject_init(&t->object, KOBJECT_TERMINAL, &terminal_ops);   /* our reference */
-    t->lock = (struct spinlock)SPINLOCK_INIT("terminal");
-    t->output = output;
-    wait_queue_init(&t->readers, "terminal input");
-    wait_queue_init(&t->writers, "terminal output");
-    wait_queue_init(&t->foreground_waiters, "terminal foreground");
-    t->owner = process_pid(self);
-    t->uid = uid;
-    console_state_init(&t->console, t);
 
     int handle = handle_install(&self->handles, &t->object, RIGHT_READ | RIGHT_WRITE);
     if (handle < 0) {

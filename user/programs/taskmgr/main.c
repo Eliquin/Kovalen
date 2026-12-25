@@ -568,13 +568,23 @@ int app_run_command_as_root(const char *command, char *why, size_t size)
     char path[STARTUP_PROGRAM_MAX + 8];
     startup_program_path(e.program, path, sizeof path);
     if (!login_root_program_ok(path)) {
-        snprintf(why, size, "%s",
-                 strncmp(path, "/bin/", 5) == 0 && login_root_program_refused(path + 5)
-                     ? "the session's and the services' own programs never start as a root "
-                       "task (the root dialog's rule)"
-                     : "only the system's own programs, in /bin, can run with administrative "
-                       "privileges (the root dialog's rule)");
+        /* The kernel's rule, in its words (abi/syscall.h). */
+        const char *rule = strncmp(path, "/bin/", 5) == 0 ? login_root_program_rule(path + 5)
+                                                          : NULL;
+        snprintf(why, size, "%s (the root dialog's rule)",
+                 rule != NULL ? rule
+                              : "only the system's own programs, in /bin, can run with "
+                                "administrative privileges");
         return -EPERM;
+    }
+    for (uint32_t a = 0; a < e.argument_count; a++) {
+        const char *rule = !login_root_text_shown_ok(e.arguments[a])
+                               ? "an argument holds characters the dialog can't show as they are"
+                               : login_root_argument_rule(e.arguments[a]);
+        if (rule != NULL) {
+            snprintf(why, size, "%s (the root dialog's rule)", rule);
+            return -EPERM;
+        }
     }
     if (app.root_request > 0) {
         snprintf(why, size, "the root dialog is already asking for another task");

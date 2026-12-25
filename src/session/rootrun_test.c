@@ -37,6 +37,8 @@
 #include "abi/pipe.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "proc/terminal.h"
+#include "sched/thread.h"
 
 KTEST(root_dialog_call_is_only_for_the_desktops_portalk)
 {
@@ -263,9 +265,10 @@ KTEST(root_dialog_v2_takes_only_a_boot_image_program_text)
 {
     /* The boot image's programs, with arguments as the person typed them. */
     KCHECK_EQ(v2_check("/bin/spin", "sleep", NULL), 0);
-    KCHECK_EQ(v2_check("/bin/notepad", "/home/ann/todo list.txt", NULL), 0);
+    KCHECK_EQ(v2_check("/bin/taskmgr", "--page", "processes"), 0);
     KCHECK_EQ(v2_check("/bin/hello", NULL, NULL), 0);
-    KCHECK_EQ(v2_check("/bin/kosh", "-c", "x"), 0);
+    KCHECK_EQ(v2_check("/bin/kosh", "-c", "x"), -EPERM);         /* a shell: owner, 25 Dec 2026 */
+    KCHECK_EQ(v2_check("/bin/notepad", "/home/ann/todo list.txt", NULL), -EPERM);  /* writes */
     KCHECK(rootrun_request2_terminated(&v2));
     /* Path tricks: up and out, a folder under /bin, a relative or bare
      * name (which would fall back to an installed app), an installed
@@ -473,3 +476,128 @@ KTEST(root_dialog_v2_refuses_a_file_not_on_the_boot_image)
     vfs_rmdir(V2_DIR);
     exec_policy_test_open(false);
 }
+
+/* K539 review: a detached start has no terminal - not even the calling
+ * thread's (a terminal window's shell): SPAWN_NO_TERMINAL. */
+KTEST(root_dialog_v2_start_has_no_terminal)
+{
+    struct terminal *t = terminal_test_make();
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    struct thread *self = thread_current();
+    struct terminal *before = self->terminal;
+    self->terminal = t;
+    const char *args[] = { "sleep" };
+    int64_t pid = 0;
+    int err = rootrun_start_program("/bin/spin", args, 1, &pid);
+    self->terminal = before;
+    struct process *p = err == 0 ? started(pid) : NULL;
+    bool none = p != NULL && p->terminal == NULL;
+    end_it(p);
+    terminal_put(t);
+    KCHECK_EQ(err, 0);
+    KCHECK(none);
+}
+
+static void append(char *to, size_t size, const char *piece)
+{
+    size_t used = strlen(to);
+    if (used < size)
+        strlcpy(to + used, piece, size - used);
+}
+
+/* K539 review: the security log has the whole command line of a start -
+ * every argument, each whole however long (in parts), nothing cut. */
+KTEST(root_dialog_v2_start_logs_every_argument)
+{
+    static char long_one[128];
+    for (size_t i = 0; i < 127; i++)
+        long_one[i] = (char)('a' + i % 26);
+    long_one[127] = '\0';
+    const char *args[6] = { "first", "second argument", long_one, "", "fifth", "sixth-last" };
+    uint64_t before = security_events_last();
+    rootrun_log_start(1000, 77, 4242, "/bin/spin", args, 6);
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    static char rebuilt[6][256];
+    memset(rebuilt, 0, sizeof rebuilt);
+    char program[64] = "";
+    bool header = false;
+    for (size_t i = 0; i < n; i++) {
+        const char *d = events[i].detail;
+        if (events[i].kind != SECURITY_EVENT_ROOT_DIALOG)
+            continue;
+        if (strstr(d, "started as root, detached (process 4242), 6 argument(s)") == d)
+            header = true;
+        if (strncmp(d, "process 4242 ", 13) != 0)
+            continue;
+        const char *colon = strstr(d, ": ");
+        if (colon == NULL)
+            continue;
+        if (strncmp(d + 13, "program", 7) == 0) {
+            append(program, sizeof program, colon + 2);
+        } else if (strncmp(d + 13, "argument ", 9) == 0) {
+            unsigned a = (unsigned)(d[22] - '1');
+            if (a < 6)
+                append(rebuilt[a], sizeof rebuilt[a], colon + 2);
+        }
+    }
+    KCHECK(header);
+    KCHECK_EQ(strcmp(program, "/bin/spin"), 0);
+    for (size_t a = 0; a < 6; a++)
+        KCHECK_EQ(strcmp(rebuilt[a], args[a]), 0);
+}
+
+/* Owner, 25 December 2026 ("block interpreters"): every boot-image program
+ * that runs scripts or code, starts other programs, or writes files its
+ * arguments name is refused by the kernel, each with its rule; so are the
+ * test switches. A plain program still passes. */
+KTEST(root_dialog_v2_refuses_interpreters_and_file_writers)
+{
+    static const char *const code[] = { "lua", "kui-lua", "sqlite3", "kosh", "sh",
+                                        "terminal", "su", "sudo" };
+    static const char *const writes[] = { "fetch", "cp", "mv", "rm", "ln", "chmod", "chown",
+                                          "touch", "mkdir", "rmdir", "minigzip", "kondensar",
+                                          "kondensar-app", "notepad", "paint", "imgview",
+                                          "recorder" };
+    static struct login_root_run2 r;
+    const char *why;
+    for (size_t i = 0; i < sizeof code / sizeof code[0] + sizeof writes / sizeof writes[0];
+         i++) {
+        bool is_code = i < sizeof code / sizeof code[0];
+        const char *name = is_code ? code[i] : writes[i - sizeof code / sizeof code[0]];
+        memset(&r, 0, sizeof r);
+        r.version = LOGIN_ROOT_RUN_VERSION2;
+        r.job = LOGIN_ROOT_JOB_PROGRAM;
+        for (int k = 0; k < 3; k++)
+            r.std[k] = PIPE_SPAWN_INHERIT;
+        strlcpy(r.program, "/bin/", sizeof r.program);
+        strlcpy(r.program + 5, name, sizeof r.program - 5);
+        why = NULL;
+        KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
+        KCHECK(why != NULL && strcmp(why, is_code ? LOGIN_ROOT_RULE_CODE
+                                                  : LOGIN_ROOT_RULE_WRITES) == 0);
+        KCHECK(!login_root_program_ok(r.program));
+    }
+    memset(&r, 0, sizeof r);
+    r.version = LOGIN_ROOT_RUN_VERSION2;
+    r.job = LOGIN_ROOT_JOB_PROGRAM;
+    for (int k = 0; k < 3; k++)
+        r.std[k] = PIPE_SPAWN_INHERIT;
+    strlcpy(r.program, "/bin/taskmgr", sizeof r.program);
+    r.argc = 2;
+    strlcpy(r.args[0], "--golden-out", sizeof r.args[0]);
+    strlcpy(r.args[1], "/bin", sizeof r.args[1]);
+    why = NULL;
+    KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_TEST) == 0);
+    strlcpy(r.args[0], "--selftest", sizeof r.args[0]);
+    KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
+    strlcpy(r.args[0], "sleep", sizeof r.args[0]);
+    r.argc = 1;
+    r.args[1][0] = '\0';
+    strlcpy(r.program, "/bin/spin", sizeof r.program);
+    KCHECK_EQ(rootrun_request2_program(&r, &why), 0);
+}
+
