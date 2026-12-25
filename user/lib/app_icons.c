@@ -6,6 +6,7 @@
  */
 #include "app_catalog.h"
 #include "kovalen.h"
+#include "gfx/image.h"
 
 #define MAX_ICONS 32
 
@@ -53,6 +54,12 @@ static bool valid_icon_name(const char *name)
     return n > 0 && n < 32;
 }
 
+/* The biggest icon file read, and the biggest picture decoded: an icon
+ * is shown at 48 points at most, and an installed app's picture comes from
+ * whoever made the package (K670 review: nothing bigger is even decoded). */
+#define ICON_FILE_MAX (1024u * 1024)
+#define ICON_SIDE_MAX 256
+
 /* Load /res/NAME.bmp (or an installed app's picture, "@NAME") into the
  * three sizes. */
 static bool load_icon(const struct app_catalog *c, struct app_icon *icon, const char *name)
@@ -66,11 +73,20 @@ static bool load_icon(const struct app_catalog *c, struct app_icon *icon, const 
     } else {
         snprintf(path, sizeof path, "/res/%s.bmp", name);
     }
-    struct gfx_surface image;
-    if (gfx_image_load(path, &image, NULL) < 0)
+    uint8_t *data;
+    size_t size;
+    if (gfx_file_read_all(path, ICON_FILE_MAX, &data, &size) < 0)
         return false;
-    bool ok = image.width >= 16 && image.height >= 16 && image.width <= 256 &&
-              image.height <= 256 &&
+    struct gfx_decode_options options = { .max_side = ICON_SIDE_MAX,
+                                          .max_pixels = ICON_SIDE_MAX * ICON_SIDE_MAX,
+                                          .strict = true };
+    struct gfx_surface image;
+    int decoded = gfx_image_decode(data, size, &options, &image, NULL);
+    memory_unmap(data);
+    if (decoded < 0)
+        return false;
+    bool ok = image.width >= 16 && image.height >= 16 && image.width <= ICON_SIDE_MAX &&
+              image.height <= ICON_SIDE_MAX &&
               gfx_surface_alloc(&icon->large, 48, 48) == 0 &&
               gfx_surface_alloc(&icon->medium, 32, 32) == 0 &&
               gfx_surface_alloc(&icon->small, 16, 16) == 0;
@@ -88,7 +104,7 @@ static bool load_icon(const struct app_catalog *c, struct app_icon *icon, const 
         gfx_surface_free(&icon->medium);
         gfx_surface_free(&icon->small);
     }
-    gfx_surface_free(&image);
+    gfx_image_free(&image);
     return ok;
 }
 
@@ -108,22 +124,48 @@ static const struct app_icon *fallback_icon(void)
     return &plain;
 }
 
+/* Which install an icon is of: an installed app's generation ("@NAME"),
+ * "" for /res's pictures and for an app that is gone. */
+static const char *generation_of(const struct app_catalog *c, const char *name)
+{
+    if (name[0] != '@')
+        return "";
+    const struct app_catalog_app *a = app_catalog_find(c, name + 1);
+    return a != NULL ? a->gen : "";
+}
+
 const struct app_icon *app_icon_get(const struct app_catalog *c, const char *name)
 {
     if (name == NULL || (!valid_icon_name(name) && !(name[0] == '@' && valid_icon_name(name + 1))))
         name = "app";
+    /* Kept by name AND install: a reinstalled app's new picture is loaded
+     * again (K670 review). The old one stays where it is - a window may
+     * still hold it - but is never found again. */
+    const char *gen = generation_of(c, name);
     for (int i = 0; i < icon_count; i++)
-        if (strcmp(icons[i].name, name) == 0)
+        if (strcmp(icons[i].name, name) == 0 && strcmp(icons[i].gen, gen) == 0)
             return &icons[i];
-    if (icon_count < MAX_ICONS && load_icon(c, &icons[icon_count], name))
+    if (icon_count < MAX_ICONS && load_icon(c, &icons[icon_count], name)) {
+        strlcpy(icons[icon_count].gen, gen, sizeof icons[icon_count].gen);
         return &icons[icon_count++];
+    }
     /* Missing or broken: use the generic one (and remember that, so we
      * don't try to load the file again and again). */
     const struct app_icon *generic = strcmp(name, "app") == 0 ? fallback_icon() : app_icon_get(c, "app");
     if (icon_count < MAX_ICONS) {
         icons[icon_count] = *generic;   /* shares the pictures: never freed */
         strlcpy(icons[icon_count].name, name, sizeof icons[icon_count].name);
+        strlcpy(icons[icon_count].gen, gen, sizeof icons[icon_count].gen);
         return &icons[icon_count++];
     }
     return generic;
+}
+
+/* For the tests: is the icon `name` of the install `gen` loaded? */
+bool app_icon_cached_test(const char *name, const char *gen)
+{
+    for (int i = 0; i < icon_count; i++)
+        if (strcmp(icons[i].name, name) == 0 && strcmp(icons[i].gen, gen) == 0)
+            return true;
+    return false;
 }

@@ -239,6 +239,13 @@ An app is a folder:
 * `app.conf` (strict; `user/include/appconf.h`): `name`, `version`,
   `program`, `title`, `icon`, `description`, optionally `terminal`,
   `requires` (section 1), `selftest` (section 3) and `network` (below).
+  `title` and `description` must be UTF-8 without invisible characters
+  (controls, no-break or odd spaces, zero-width or direction marks, the
+  soft hyphen, a byte order mark: `appconf_invisible`). A title that
+  looks like a system app's, another app's, a system program's or a
+  word like "Kovalen" or "administrator" is not shown in the microphone
+  and camera questions and the indicator: there the app is named by its
+  `name` (docs/AUDIO.md, K670).
 * The program.
 * Anything else it needs, such as its icon, `defaults/` and `licenses/`.
 

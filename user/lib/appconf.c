@@ -96,6 +96,76 @@ static bool take_value(const char *p, const char *end, char *out, size_t size)
     return true;
 }
 
+/*
+ * One UTF-8 character at *p (before `end`), strictly: no overlong form,
+ * no surrogate half, nothing past U+10FFFF, nothing cut off. Moves *p past
+ * it; false for a malformed sequence.
+ */
+static bool utf8_take(const unsigned char **p, const unsigned char *end, uint32_t *out)
+{
+    const unsigned char *s = *p;
+    uint32_t c = s[0];
+    size_t extra;
+    uint32_t minimum;
+    if (c < 0x80) {
+        *out = c;
+        *p = s + 1;
+        return true;
+    }
+    if (c >= 0xC2 && c <= 0xDF) {
+        extra = 1, minimum = 0x80, c &= 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        extra = 2, minimum = 0x800, c &= 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        extra = 3, minimum = 0x10000, c &= 0x07;
+    } else {
+        return false;
+    }
+    if ((size_t)(end - s) <= extra)
+        return false;
+    for (size_t i = 1; i <= extra; i++) {
+        if ((s[i] & 0xC0) != 0x80)
+            return false;
+        c = c << 6 | (s[i] & 0x3F);
+    }
+    if (c < minimum || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF)
+        return false;
+    *out = c;
+    *p = s + 1 + extra;
+    return true;
+}
+
+bool appconf_invisible(uint32_t c)
+{
+    return c < 0x20 || (c >= 0x7F && c <= 0xA0) ||  /* C0, DEL, C1, no-break space */
+           c == 0xAD ||                            /* soft hyphen                  */
+           c == 0x34F ||                           /* combining grapheme joiner    */
+           c == 0x61C ||                           /* Arabic letter mark           */
+           c == 0x115F || c == 0x1160 ||           /* Hangul fillers               */
+           c == 0x17B4 || c == 0x17B5 ||           /* Khmer inherent vowels        */
+           c == 0x180E ||                          /* Mongolian vowel separator    */
+           (c >= 0x2000 && c <= 0x200F) ||         /* odd spaces, zero widths, marks */
+           (c >= 0x2028 && c <= 0x202F) ||         /* separators, embeddings       */
+           (c >= 0x205F && c <= 0x206F) ||         /* word joiner, invisible maths */
+           c == 0x3000 || c == 0x3164 ||           /* ideographic space, filler    */
+           (c >= 0xFE00 && c <= 0xFE0F) ||         /* variation selectors          */
+           c == 0xFEFF || c == 0xFFA0 ||           /* byte order mark, filler      */
+           (c >= 0xFFF0 && c <= 0xFFFB) ||         /* specials, interlinear marks  */
+           (c >= 0x1BCA0 && c <= 0x1BCA3) ||       /* shorthand format controls    */
+           (c >= 0xE0000 && c <= 0xE0FFF);         /* tags, variation selectors    */
+}
+
+bool appconf_text_ok(const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text, *end = p + strlen(text);
+    while (p < end) {
+        uint32_t c;
+        if (!utf8_take(&p, end, &c) || appconf_invisible(c))
+            return false;
+    }
+    return true;
+}
+
 /* `terminal = NAME [ARGS]`: typed into a shell after `run`, so only
  * characters no shell reads specially, and the app's own name first. */
 static bool terminal_ok(const char *line, const char *name)
@@ -182,6 +252,12 @@ int appconf_parse(const char *text, size_t size, struct appconf *out, char *why,
                 return fail(why, why_size, line_number, "a control character");
         if (field[0] == '\0')
             return fail(why, why_size, line_number, "an empty value");
+        /* What a person reads as the app's name: real UTF-8 with nothing
+         * invisible in it, so "Camera" plus a hidden character can't pass
+         * for "Camera" (K670 review). Plain spaces are fine. */
+        if ((k == K_TITLE || k == K_DESC) && !appconf_text_ok(field))
+            return fail(why, why_size, line_number,
+                        "text that is not UTF-8, or has an invisible character");
     }
     if (!seen[K_NAME] || !seen[K_VERSION] || !seen[K_PROGRAM])
         return fail(why, why_size, 0, "name, version and program are required");

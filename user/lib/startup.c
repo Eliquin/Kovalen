@@ -18,19 +18,24 @@ static const char *const known_programs[] = {
 };
 #define KNOWN_COUNT (sizeof known_programs / sizeof known_programs[0])
 
-/* Their names: the Applications list's (app_catalog.h), never a copy. */
+/* Their names: the Applications list's (app_catalog.h), never a copy.
+ * Filled on first use, from the built-in table alone (a NULL catalog):
+ * every program here is in it, so no name is NULL. Two threads may fill
+ * it at once: each element is stored atomically (both store the same
+ * pointer), and [0] last with release ordering, so whoever sees [0] set
+ * (acquire) sees the rest (K670 review). */
 static const char *known_names[KNOWN_COUNT];
 
-/* Filled on first use, from the built-in table alone (a NULL catalog):
- * every program here is in it, so no name is ever NULL. */
 static void fill_known_names(void)
 {
-    if (known_names[0] != NULL)
+    if (__atomic_load_n(&known_names[0], __ATOMIC_ACQUIRE) != NULL)
         return;
-    for (size_t i = 0; i < KNOWN_COUNT; i++) {
-        const char *icon;
-        known_names[i] = app_catalog_program_name(NULL, known_programs[i], &icon);
-    }
+    const char *icon;
+    for (size_t i = KNOWN_COUNT; i-- > 1;)
+        __atomic_store_n(&known_names[i], app_catalog_program_name(NULL, known_programs[i], &icon),
+                         __ATOMIC_RELAXED);
+    __atomic_store_n(&known_names[0], app_catalog_program_name(NULL, known_programs[0], &icon),
+                     __ATOMIC_RELEASE);
 }
 
 size_t startup_known_apps(const char *const **programs, const char *const **names)

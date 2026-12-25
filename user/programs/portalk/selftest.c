@@ -745,6 +745,123 @@ static void mic_arm(struct micask *m)
     mic_send(m, MIC_MSG_ARM, KUI_SOURCE_PROGRAM, id);
 }
 
+
+/* K670 review: a title that only LOOKS like another name is no title.
+ * appconf refuses invisible characters and broken UTF-8 in a title or a
+ * description; a title that gets past it anyway is compared by its look
+ * (app_names.c), against the built-in apps, the other installed apps'
+ * titles and installed names, the system's own programs and words. */
+static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q,
+                                  struct app_catalog *catalog)
+{
+    static const char *const refused[] = {
+        "Camera\xC2\x85",              /* U+0085, a C1 control: drawn as nothing */
+        "Camera\xC2\xA0",              /* a no-break space at the end            */
+        "Cam\xE2\x80\x8D" "era",         /* a zero-width joiner inside             */
+        "\xEF\xBB\xBF" "Camera",         /* a byte order mark first                */
+        "Cam\xE2\x80\xAE" "era",         /* right-to-left override                 */
+        "Cam\xC2\xAD" "era",             /* a soft hyphen                          */
+        "Camera\xE2\x81\xA0",           /* a word joiner                          */
+        "Cam\xC1\x81" "ra",              /* an overlong 'A'                        */
+        "Camera\xFF",                  /* not UTF-8                              */
+        "Camera\xE2\x80",               /* cut off                                */
+        "Cam\xED\xA0\x80" "era",         /* a surrogate half                       */
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        char text[256];
+        snprintf(text, sizeof text, "name = fake\nversion = 1\nprogram = fake\ntitle = %s\n",
+                 refused[i]);
+        struct appconf conf;
+        char why[96];
+        CHECK_EQ(appconf_parse(text, strlen(text), &conf, why, sizeof why), -1);
+        snprintf(text, sizeof text, "name = fake\nversion = 1\nprogram = fake\n"
+                 "description = %s\n", refused[i]);
+        CHECK_EQ(appconf_parse(text, strlen(text), &conf, why, sizeof why), -1);
+    }
+    {
+        static const char good[] = "name = fake\nversion = 1\nprogram = fake\n"
+                                   "title = Caf\xC3\xA9 Notes\ndescription = Notes, with \xE2\x82\xAC\n";
+        struct appconf conf;
+        CHECK_EQ(appconf_parse(good, strlen(good), &conf, NULL, 0), 0);
+        CHECK_STR(conf.title, "Caf\xC3\xA9 Notes");
+    }
+    /* Past appconf (the tests' own catalog): the look decides. */
+    static const char *const lookalikes[] = {
+        "Camera\xC2\x85", "Camera\xC2\xA0", "Cam\xE2\x80\x8D" "era", "\xC2\xA0 camera",
+        "Ca\xE2\x80\x8Bmera", "CAMERA\xEF\xBB\xBF", "Task  Manager", "calc",
+        "Kernel", "A Program", "kovalen  security", "Administrator", "ROOT", "System",
+        "portalk", "Desktop", "VoiceNotes", "brokenapp",
+    };
+    for (size_t i = 0; i < sizeof lookalikes / sizeof lookalikes[0]; i++) {
+        app_catalog_init(catalog);
+        CHECK(app_catalog_add_test(catalog, "voicenotes", "Voice Notes"));
+        CHECK(app_catalog_add_test(catalog, "fakeapp", lookalikes[i]));
+        catalog->seen_count = 1;            /* an app whose app.conf failed */
+        strlcpy(catalog->seen_name[0], "brokenapp", sizeof catalog->seen_name[0]);
+        strlcpy(q->subject, "app:fakeapp", sizeof q->subject);
+        m->catalog = catalog;
+        micask_init(m, q);
+        if (strcmp(m->who, "\"fakeapp\" wants to use the microphone") != 0) {
+            printf("portalk selftest: FAILED: the title %zu passed: %s\n", i, m->who);
+            failures++;
+        }
+        checks++;
+    }
+    /* A title of its own, beyond ASCII, is shown as it is. */
+    app_catalog_init(catalog);
+    CHECK(app_catalog_add_test(catalog, "notes", "Caf\xC3\xA9 Notes"));
+    strlcpy(q->subject, "app:notes", sizeof q->subject);
+    micask_init(m, q);
+    CHECK_STR(m->who, "\"Caf\xC3\xA9 Notes\" wants to use the microphone");
+    app_catalog_init(catalog);
+}
+
+/* K670 review: an icon is kept by name AND install (a reinstalled app
+ * shows its new picture), and a file over 1 MiB is never decoded. */
+static void test_icon_cache(void)
+{
+    static const char path_a[] = "/tmp/portalk-icon-a.bmp", path_b[] = "/tmp/portalk-icon-b.bmp",
+                      path_big[] = "/tmp/portalk-icon-big.bmp";
+    static uint32_t pixels[24 * 24];
+    struct gfx_surface pic;
+    gfx_surface_init(&pic, pixels, 24, 24, 24);
+    gfx_fill_rect(&pic, gfx_surface_rect(&pic), gfx_rgb(200, 30, 30));
+    CHECK_EQ(gfx_image_save(path_a, &pic, gfx_surface_rect(&pic), false), 0);
+    CHECK_EQ(gfx_image_save(path_big, &pic, gfx_surface_rect(&pic), false), 0);
+    gfx_fill_rect(&pic, gfx_surface_rect(&pic), gfx_rgb(30, 30, 200));
+    CHECK_EQ(gfx_image_save(path_b, &pic, gfx_surface_rect(&pic), false), 0);
+    /* The same small picture, then 1.5 MiB of nothing after it. */
+    int h = file_open(path_big, FILE_WRITE | FILE_APPEND);
+    CHECK(h >= 0);
+    if (h >= 0) {
+        static uint8_t zeros[64 * 1024];
+        for (int i = 0; i < 24; i++)
+            CHECK_EQ(file_write(h, zeros, sizeof zeros), (long)sizeof zeros);
+        handle_close(h);
+    }
+    static struct app_catalog c;
+    app_catalog_init(&c);
+    CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", "1111111111111111", path_a));
+    const struct app_icon *first = app_icon_get(&c, "@iconapp");
+    CHECK(app_icon_cached_test("@iconapp", "1111111111111111"));
+    uint32_t red = first->small.pixels[8 * first->small.stride + 8];
+    /* Reinstalled: a new install, a new picture. */
+    app_catalog_init(&c);
+    CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", "2222222222222222", path_b));
+    const struct app_icon *second = app_icon_get(&c, "@iconapp");
+    CHECK(second != first);
+    CHECK(app_icon_cached_test("@iconapp", "2222222222222222"));
+    CHECK(second->small.pixels[8 * second->small.stride + 8] != red);
+    CHECK(first->small.pixels[8 * first->small.stride + 8] == red);   /* still good */
+    /* Too big a file: the generic icon, whatever is in it. */
+    CHECK(app_catalog_add_test_icon(&c, "bigicon", "Big Icon", "3333333333333333", path_big));
+    const struct app_icon *big = app_icon_get(&c, "@bigicon");
+    CHECK(big->small.pixels == app_icon_get(&c, "app")->small.pixels);
+    file_delete(path_a);
+    file_delete(path_b);
+    file_delete(path_big);
+}
+
 static void test_micask(void)
 {
     static struct micask m;
@@ -823,7 +940,17 @@ static void test_micask(void)
     m.camera = true;
     micask_init(&m, &q);
     CHECK_STR(m.who, "\"fakecam\" wants to use the camera");
+    /* The window title names the subject too, never argv[0] (K670 review). */
+    strlcpy(q.program, "Settings", sizeof q.program);
+    micask_init(&m, &q);
+    char window_title[WM_TITLE_MAX];
+    micask_window_title(&m, window_title, sizeof window_title);
+    CHECK_STR(window_title, "Camera - fakecam");
     m.camera = false;
+    micask_init(&m, &q);
+    micask_window_title(&m, window_title, sizeof window_title);
+    CHECK_STR(window_title, "Microphone - fakecam");
+    test_lookalike_titles(&m, &q, &catalog);
     m.catalog = NULL;
     sample_mic_question(&q);
     micask_init(&m, &q);
@@ -1412,6 +1539,7 @@ int portalk_selftest(void)
     light.dark = 0;
     asking_picture("agent-light", &light, false, GOLDEN_AGENT_LIGHT);
     test_micask();
+    test_icon_cache();
     micask_picture("mic", NULL, true, false, GOLDEN_MIC);
     micask_picture("mic-light", &light, false, false, GOLDEN_MIC_LIGHT);
     micask_picture("camera", NULL, true, true, GOLDEN_CAMERA);

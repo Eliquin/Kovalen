@@ -25,9 +25,8 @@ void micask_init(struct micask *m, const struct audio_mic_question *q)
      * name (app_catalog_subject_name; the owner's option B, K670). The
      * verified line below still says which installed app it is. */
     const char *s = m->q.subject;
-    char name[64];
-    app_catalog_subject_name(m->catalog, s, name, sizeof name);
-    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the %s", name,
+    app_catalog_subject_name(m->catalog, s, m->name, sizeof m->name);
+    snprintf(m->who, sizeof m->who, "\"%s\" wants to use the %s", m->name,
              camera ? "camera" : "microphone");
     if (strncmp(s, "app:", 4) == 0)
         snprintf(m->kind, sizeof m->kind, "The installed app \"%s\"", s + 4);
@@ -158,4 +157,11 @@ void micask_view(kui_ui *ui, const void *state, void *user)
             }
         }
     }
+}
+
+void micask_window_title(const struct micask *m, char *out, size_t size)
+{
+    /* The verified subject's name, as the headline's - never q.program
+     * (argv[0], which whoever started the program chose; K670 review). */
+    snprintf(out, size, "%s - %s", m->camera ? "Camera" : "Microphone", m->name);
 }

@@ -28,11 +28,16 @@
  * (app_catalog_subject_name):
  *   bin:NAME   the built-in app's title for program NAME ("Recorder"),
  *              else NAME;
- *   app:NAME   the installed app's title - unless that title, trimmed and
- *              compared without case, is a built-in app's title or
- *              another installed app's title (an app titled "Camera"
- *              must not pass for the system's Camera): then NAME, as
- *              when its app.conf is missing or broken;
+ *   app:NAME   the installed app's title - unless that title LOOKS like
+ *              another name (app_names.c: compared as a visible skeleton -
+ *              characters the fonts draw as nothing dropped, spaces
+ *              collapsed, case folded): a built-in app's title or program,
+ *              another installed app's title or installed name, a program
+ *              of the system's own in /bin ("portalk"), or a word for the
+ *              system ("kernel", "A program", "Kovalen", "system", "root",
+ *              "administrator", "Kovalen Security"...). An app titled
+ *              "Camera" must not pass for the system's Camera. Then NAME,
+ *              as when its app.conf is missing or broken;
  *   path:/a/b  the last part ("b").
  * What decides stays the kernel's subject: the question window keeps its
  * verified line ("The installed app "NAME""), and the answer is stored by
@@ -105,13 +110,17 @@ void app_catalog_init(struct app_catalog *c);
 /* Look at the kernel's list of installed apps again; read the app.conf
  * of each new or reinstalled one. true if anything changed. A failed
  * list call counts as no installed apps (without the apps volume there
- * are none). */
+ * are none). Not reentrant: it uses static buffers (the list, one
+ * app.conf's text), so call it from one thread only. */
 bool app_catalog_refresh(struct app_catalog *c);
 
 /* For the tests: add an installed app as if its app.conf said `title`
  * (NULL: as if it had none that could be read - left out). false when
  * full. */
 bool app_catalog_add_test(struct app_catalog *c, const char *name, const char *title);
+/* The same, with its install and its picture's path (the icon tests). */
+bool app_catalog_add_test_icon(struct app_catalog *c, const char *name, const char *title,
+                               const char *gen, const char *icon_path);
 
 /* The installed app called `name` (its app.conf read), or NULL. */
 const struct app_catalog_app *app_catalog_find(const struct app_catalog *c, const char *name);
@@ -120,6 +129,10 @@ const struct app_catalog_app *app_catalog_find(const struct app_catalog *c, cons
  * name of its icon (for app_icon_get); never NULL. */
 const char *app_catalog_program_name(const struct app_catalog *c, const char *program,
                                      const char **icon);
+
+/* Installed app `name`'s title if it may be named by it (above), else
+ * NULL (no such app, or a title that looks like another name). */
+const char *app_catalog_titled(const struct app_catalog *c, const char *name);
 
 /* The headline name for a kernel subject (above) into out[size]; always
  * ended. "A program" for an empty subject. */
@@ -131,6 +144,7 @@ void app_catalog_subject_name(const struct app_catalog *c, const char *subject, 
 /* An icon in the three sizes the desktop uses. */
 struct app_icon {
     char               name[WM_ICON_MAX];
+    char               gen[24];         /* an installed app's install, or "" */
     struct gfx_surface large;           /* 48: desktop, Start menu user    */
     struct gfx_surface medium;          /* 32: taskbar, Start menu rows    */
     struct gfx_surface small;           /* 16: title bars, lists, flyout   */
@@ -138,9 +152,14 @@ struct app_icon {
 
 /* The icon called `name`: /res/NAME.bmp, or an installed app's own
  * picture ("@NAME", its path from `c`; NULL: none). Loaded once and kept
- * (up to 32; the pictures are never freed). A missing or broken one is
+ * by name and install (up to 32; the pictures are never freed, so a
+ * pointer a window keeps stays good): a reinstalled app's new picture is
+ * loaded anew. Files over 1 MiB and pictures over 256 x 256 are not even
+ * decoded. A missing or broken one is
  * the generic program icon, and without that a plain grey square: never
  * NULL. Not thread-safe (each program calls it from its UI thread). */
 const struct app_icon *app_icon_get(const struct app_catalog *c, const char *name);
+/* For the tests: is the icon `name` of install `gen` ("" for /res) kept? */
+bool app_icon_cached_test(const char *name, const char *gen);
 
 #endif

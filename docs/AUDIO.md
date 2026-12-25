@@ -106,13 +106,21 @@ kernel (`src/drivers/audio/mic_access.c`):
   allows itself, and another portalk can't answer for it. The window's
   headline names the subject the kernel verified, never the name a
   program was started under, the way the Applications list names it
-  (`user/lib/app_catalog.c`; K670, the owner's option B): a system
-  program by its title (`"Recorder" wants to use the microphone`), an
-  installed app by the title in its app.conf - unless that title,
-  trimmed and without case, is a built-in app's or another installed
-  app's, or its app.conf is missing or broken: then by its installed
-  name. The line below always says which it is (`The installed app
-  "recorder"`), and the answer is kept for the subject, never a title.
+  (`user/lib/app_catalog.c`, `app_names.c`; K670, the owner's option
+  B): a system program by its title (`"Recorder" wants to use the
+  microphone`), an installed app by the title in its app.conf - unless
+  that title LOOKS like another name: compared by what the fonts draw
+  (characters drawn as nothing dropped, spaces collapsed, case folded)
+  with the built-in apps' titles and programs, the other installed
+  apps' titles and installed names, the system's own programs in /bin
+  and words like "kernel", "Kovalen" or "administrator". Then, as when
+  its app.conf is missing or broken, by its installed name. app.conf
+  refuses a title that is not UTF-8 or has an invisible character
+  (`appconf_invisible`). The window's title says the same name
+  (`Microphone - Recorder`). The line below always says which it is
+  (`The installed app "recorder"`), and the answer is kept for the
+  subject, never a title. Lookalike letters from other scripts are not
+  caught yet (K730).
 - Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
   an app shows as they are.
 

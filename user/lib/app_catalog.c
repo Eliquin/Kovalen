@@ -1,7 +1,9 @@
 /*
  * app_catalog.c - the Applications list's names: the built-in apps, the
  * installed apps' app.conf, and how a program or a kernel subject is
- * named (app_catalog.h says what and why; K670, K681).
+ * named (app_catalog.h says what and why; K670, K681). Naming a kernel
+ * subject is in app_names.c: it needs the fonts, which a console program
+ * that only wants the table (the `startup` command) shouldn't carry.
  */
 #include "app_catalog.h"
 #include "security.h"
@@ -149,6 +151,18 @@ bool app_catalog_add_test(struct app_catalog *c, const char *name, const char *t
     return true;
 }
 
+bool app_catalog_add_test_icon(struct app_catalog *c, const char *name, const char *title,
+                               const char *gen, const char *icon_path)
+{
+    if (!app_catalog_add_test(c, name, title) || title == NULL)
+        return false;
+    struct app_catalog_app *a = &c->apps[c->count - 1];
+    snprintf(a->gen, sizeof a->gen, "%s", gen);
+    snprintf(a->icon_key, sizeof a->icon_key, "@%s", name);
+    snprintf(a->icon_path, sizeof a->icon_path, "%s", icon_path);
+    return true;
+}
+
 const struct app_catalog_app *app_catalog_find(const struct app_catalog *c, const char *name)
 {
     for (int i = 0; c != NULL && i < c->count; i++)
@@ -174,86 +188,4 @@ const char *app_catalog_program_name(const struct app_catalog *c, const char *pr
     }
     *icon = program;
     return program;
-}
-
-/* `s` without the spaces around it: [*start, *start + *len). */
-static void trimmed(const char *s, const char **start, size_t *len)
-{
-    while (*s == ' ' || *s == '\t')
-        s++;
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t'))
-        n--;
-    *start = s;
-    *len = n;
-}
-
-static char lower(char ch)
-{
-    return ch >= 'A' && ch <= 'Z' ? (char)(ch - 'A' + 'a') : ch;
-}
-
-/* The same title, trimmed and without case (ASCII: titles are what
- * appconf allows, and a lookalike beyond ASCII still shows the verified
- * line below the headline). */
-static bool same_title(const char *a, const char *b)
-{
-    const char *sa, *sb;
-    size_t na, nb;
-    trimmed(a, &sa, &na);
-    trimmed(b, &sb, &nb);
-    if (na != nb)
-        return false;
-    for (size_t i = 0; i < na; i++)
-        if (lower(sa[i]) != lower(sb[i]))
-            return false;
-    return true;
-}
-
-/* May installed app `a` be named by its title? Not when the title is
- * empty, a built-in app's, or another installed app's (option B). */
-static bool title_is_its_own(const struct app_catalog *c, const struct app_catalog_app *a)
-{
-    const char *s;
-    size_t n;
-    trimmed(a->title, &s, &n);
-    if (n == 0)
-        return false;
-    for (size_t i = 0; i < BUILTIN_COUNT; i++)
-        if (same_title(builtins[i].title, a->title))
-            return false;
-    for (int i = 0; i < c->count; i++)
-        if (&c->apps[i] != a && same_title(c->apps[i].title, a->title))
-            return false;
-    return true;
-}
-
-void app_catalog_subject_name(const struct app_catalog *c, const char *subject, char *out,
-                              size_t size)
-{
-    if (size == 0)
-        return;
-    const char *name = subject;
-    if (strncmp(subject, "bin:", 4) == 0) {
-        name = subject + 4;
-        for (size_t i = 0; i < BUILTIN_COUNT; i++)
-            if (builtins[i].program != NULL && strcmp(builtins[i].program, name) == 0) {
-                name = builtins[i].title;
-                break;
-            }
-    } else if (strncmp(subject, "app:", 4) == 0) {
-        name = subject + 4;
-        const struct app_catalog_app *a = app_catalog_find(c, name);
-        if (a != NULL && title_is_its_own(c, a)) {
-            const char *s;
-            size_t n;
-            trimmed(a->title, &s, &n);
-            snprintf(out, size, "%.*s", (int)n, s);
-            return;
-        }
-    } else if (strncmp(subject, "path:", 5) == 0) {
-        const char *slash = strrchr(subject + 5, '/');
-        name = slash != NULL && slash[1] != '\0' ? slash + 1 : subject + 5;
-    }
-    snprintf(out, size, "%s", name[0] != '\0' ? name : "A program");
 }

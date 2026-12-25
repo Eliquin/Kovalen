@@ -420,7 +420,7 @@ static int mic_question(int argc, char **argv)
     m.catalog = &catalog;
     micask_init(&m, q);
     char title[WM_TITLE_MAX];
-    snprintf(title, sizeof title, "Microphone - %s", m.q.program);
+    micask_window_title(&m, title, sizeof title);
     struct kui_app_def def = {
         .size = sizeof def, .title = title, .icon = "info", .width = MICASK_WIDTH,
         .height = MICASK_HEIGHT, .state = &m, .view = micask_view, .update = micask_update,
@@ -474,7 +474,7 @@ static int camera_question(int argc, char **argv)
     m.camera = true;
     micask_init(&m, &same);
     char title[WM_TITLE_MAX];
-    snprintf(title, sizeof title, "Camera - %s", m.q.program);
+    micask_window_title(&m, title, sizeof title);
     struct kui_app_def def = {
         .size = sizeof def, .title = title, .icon = "info", .width = MICASK_WIDTH,
         .height = MICASK_HEIGHT, .state = &m, .view = micask_view, .update = micask_update,
