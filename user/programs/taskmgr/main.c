@@ -629,10 +629,27 @@ void app_root_run_answer(int status)
     const char *what = app.root_command[0] != '\0' ? app.root_command : "the task";
     app.root_request = 0;
     switch (status) {
-    case 0:
-        app_message(false, "Started %s as root.", what);
+    case 0: {
+        /* A command-line tool's output goes nowhere: said plainly. */
+        char name[STARTUP_PROGRAM_MAX];
+        const char *space = strchr(what, ' ');
+        size_t n = space != NULL ? (size_t)(space - what) : strlen(what);
+        const char *first = what;
+        if (strncmp(first, "/bin/", 5) == 0 && n > 5) {
+            first += 5;
+            n -= 5;
+        }
+        if (n >= sizeof name)
+            n = sizeof name - 1;
+        memcpy(name, first, n);
+        name[n] = '\0';
+        if (login_root_program_is_tool(name))
+            app_message(false, "Started %s as root. %s", name, LOGIN_ROOT_TOOL_NOTE);
+        else
+            app_message(false, "Started %s as root.", what);
         app_sample_soon();
         break;
+    }
     case -ECANCELED:
         app_message(false, "Not started: the administrator's password was not given.");
         break;

@@ -1348,6 +1348,17 @@ static void test_root_program(void)
     CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/taskmgr --golden-out /bin");
     CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_TEST) != NULL);
+    /* A command that only prints: refused, its output would go nowhere. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service list");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_PRINTS) != NULL);
+    /* A command-line tool started: the answer says its output isn't shown. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service restart netk");
+    CHECK(r.phase == ROOTASK_ASKING);
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    CHECK(r.phase == ROOTASK_DONE && r.status == 0);
+    CHECK(strstr(r.info, "Started service as root (process 4242). Its output isn't shown "
+                         "here; to see it, use sudo in a terminal.") != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/tmp/x");
     CHECK(strstr(r.info, "/bin/NAME") != NULL);
     /* The kernel refused where the dialog didn't (the file opened is not

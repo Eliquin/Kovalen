@@ -578,12 +578,17 @@ static int v2_rule(const char *program, const char *a, const char *b, const char
 KTEST(root_dialog_v2_runs_only_the_allow_list)
 {
     const char *why;
-    static const char *const allowed[] = { "/bin/taskmgr", "/bin/settings", "/bin/files",
-                                           "/bin/disks", "/bin/sysmon", "/bin/service",
-                                           "/bin/power", "/bin/reboot", "/bin/shutdown" };
+    /* (the service and power tools with a change: alone they only print) */
+    static const char *const allowed[][3] = {
+        { "/bin/taskmgr", NULL, NULL },      { "/bin/settings", NULL, NULL },
+        { "/bin/files", NULL, NULL },        { "/bin/disks", NULL, NULL },
+        { "/bin/sysmon", NULL, NULL },       { "/bin/service", "restart", "netk" },
+        { "/bin/power", "balanced", NULL },  { "/bin/reboot", NULL, NULL },
+        { "/bin/shutdown", NULL, NULL },
+    };
     for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
-        KCHECK_EQ(v2_rule(allowed[i], NULL, NULL, NULL, &why), 0);
-        KCHECK(login_root_program_ok(allowed[i]));
+        KCHECK_EQ(v2_rule(allowed[i][0], allowed[i][1], allowed[i][2], NULL, &why), 0);
+        KCHECK(login_root_program_ok(allowed[i][0]));
     }
     static const char *const refused[] = { "/bin/lua", "/bin/fetch", "/bin/httpd", "/bin/nc",
                                            "/bin/fsck", "/bin/crashme", "/bin/no-such-thing",
@@ -610,8 +615,30 @@ KTEST(root_dialog_v2_runs_only_the_allow_list)
     KCHECK_EQ(v2_rule("/bin/power", "report", "/bin/x", NULL, &why), -EPERM);
     KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_WRITES) == 0);
     KCHECK_EQ(v2_rule("/bin/power", "report", "30", "/etc/x", &why), -EPERM);
-    KCHECK_EQ(v2_rule("/bin/power", "report", "30", NULL, &why), 0);
     KCHECK_EQ(v2_rule("/bin/power", "balanced", NULL, NULL, &why), 0);
-    KCHECK_EQ(v2_rule("/bin/sysmon", "--print", "cpu", NULL, &why), 0);
     KCHECK_EQ(v2_rule("/bin/settings", NULL, NULL, NULL, &why), 0);
+    KCHECK_EQ(v2_rule("/bin/service", "restart", "netk", NULL, &why), 0);
+    KCHECK_EQ(v2_rule("/bin/reboot", NULL, NULL, NULL, &why), 0);
+}
+
+/* A root task has no output: a command that only prints is refused up
+ * front, saying so, instead of being run into nothing. */
+KTEST(root_dialog_v2_refuses_a_print_only_command)
+{
+    const char *why;
+    static const char *const print_only[][3] = {
+        { "/bin/service", NULL, NULL },        { "/bin/service", "list", NULL },
+        { "/bin/service", "status", "netk" },  { "/bin/service", "log", "netk" },
+        { "/bin/power", NULL, NULL },          { "/bin/power", "report", NULL },
+        { "/bin/power", "report", "30" },      { "/bin/reboot", "--preview", NULL },
+        { "/bin/sysmon", "--print", "cpu" },   { "/bin/files", "--json", "/tmp" },
+        { "/bin/taskmgr", "--services", NULL }, { "/bin/settings", "--help", NULL },
+    };
+    for (size_t i = 0; i < sizeof print_only / sizeof print_only[0]; i++) {
+        KCHECK_EQ(v2_rule(print_only[i][0], print_only[i][1], print_only[i][2], NULL, &why),
+                  -EPERM);
+        KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_PRINTS) == 0);
+    }
+    KCHECK(login_root_program_is_tool("service") && login_root_program_is_tool("shutdown"));
+    KCHECK(!login_root_program_is_tool("taskmgr"));
 }

@@ -1706,6 +1706,16 @@ static void test_live(void)
     CHECK(strstr(why, "write a file their argument names") != NULL);
     CHECK(app_run_command_as_root("power report 30 /etc/x", why, sizeof why) == -EPERM);
     CHECK(strstr(why, "write a file their argument names") != NULL);
+    CHECK(app_run_command_as_root("service list", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "only print") != NULL && strstr(why, "output isn't shown") != NULL);
+    CHECK(app_run_command_as_root("sysmon --print cpu", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "only print") != NULL);
+    /* A command-line tool started: its output isn't shown, said plainly. */
+    app.root_request = 3;
+    strlcpy(app.root_command, "/bin/service restart netk", sizeof app.root_command);
+    app_root_run_answer(0);
+    CHECK_STR(app.message, "Started service as root. Its output isn't shown here; to see it, "
+                           "use sudo in a terminal.");
     CHECK(app_run_command_as_root("files a\xE2\x80\xAE" "b", why, sizeof why) == -EPERM);
     CHECK(strstr(why, "can't show as they are") != NULL);
     /* The answers, each said in words. */

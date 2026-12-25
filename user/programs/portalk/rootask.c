@@ -322,8 +322,12 @@ static void try_it(kui_app *app, struct rootask *r)
         if (r->action == WM_ROOT_RUN_PROGRAM) {
             /* Detached (K539): started is all there is to know here. */
             char text[sizeof r->info];
-            snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its own; "
-                     "end it in Task Manager.", r->run.program, (long)r->started_pid);
+            if (login_root_program_is_tool(r->run.program + 5))
+                snprintf(text, sizeof text, "Started %s as root (process %ld). %s",
+                         r->run.program + 5, (long)r->started_pid, LOGIN_ROOT_TOOL_NOTE);
+            else
+                snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its "
+                         "own; end it in Task Manager.", r->run.program, (long)r->started_pid);
             r->phase = ROOTASK_DONE;
             r->status = 0;
             say(r, KUI_C_GOOD, text);

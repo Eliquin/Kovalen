@@ -532,15 +532,20 @@ static inline bool login_root_same(const char *a, const char *b)
  *     dialog's own jobs (version 1's list), with their own checks;
  *   - sysmon --report FILE and `power report [SECONDS] FILE`: they write
  *     the file their argument names.
+ *   - commands that only print (--json, --print, --help, --preview,
+ *     `service list`/status/log, `power` alone or `power report`): a root
+ *     task has no output, so they would print into nothing.
  * (Files' FOLDER only opens a window there and --properties shows one;
  * taskmgr's --service and service's words name services, which initk
- * checks; --json and --print only print.) */
+ * checks.) */
 #define LOGIN_ROOT_RULE_TEST   "test switches (--selftest, --golden-out) can't be used as " \
                                "administrator"
 #define LOGIN_ROOT_RULE_JOBS   "Settings' app and account switches are root dialog jobs of " \
                                "their own, not a program to run as administrator"
 #define LOGIN_ROOT_RULE_WRITES "switches that write a file their argument names can't be used " \
                                "as administrator"
+#define LOGIN_ROOT_RULE_PRINTS "commands that only print can't be run as administrator here: " \
+                               "their output isn't shown; use sudo in a terminal"
 static inline const char *login_root_arguments_rule(const char *name, const char *const *args,
                                                     unsigned count)
 {
@@ -571,8 +576,36 @@ static inline const char *login_root_arguments_rule(const char *name, const char
             if (!digits)
                 return LOGIN_ROOT_RULE_WRITES;
         }
+    /* A root task starts with no standard handles (detached), so a
+     * command that only prints would print into nothing: refused, said
+     * why. The switches that print, whichever program; the service tool
+     * without a change (list, status, log, help); power without one (its
+     * state, a report). */
+    static const char *const printing[] = {
+        "--json", "--print", "--help", "-h", "--preview", "--kernel-threads", "--services", 0,
+    };
+    for (unsigned i = 0; i < count; i++)
+        if (login_root_name_in(args[i], printing))
+            return LOGIN_ROOT_RULE_PRINTS;
+    if (login_root_same(name, "service") &&
+        (count == 0 || !login_root_name_in(args[0], (const char *const[]){
+                           "start", "stop", "restart", "enable", "disable", 0 })))
+        return LOGIN_ROOT_RULE_PRINTS;
+    if (power && (count == 0 || login_root_same(args[0], "report")))
+        return LOGIN_ROOT_RULE_PRINTS;
     return 0;
 }
+
+/* The command-line tools of the allow-list: started detached, their
+ * output goes nowhere a person sees - the dialog and Task Manager say so
+ * when one is started. */
+static inline bool login_root_program_is_tool(const char *name)
+{
+    return login_root_name_in(name, (const char *const[]){
+        "service", "power", "reboot", "shutdown", 0 });
+}
+#define LOGIN_ROOT_TOOL_NOTE "Its output isn't shown here; to see it, use sudo in a terminal."
+
 
 /* Is `path` a program LOGIN_ROOT_JOB_PROGRAM may name: "/bin/NAME",
  * NAME 1-63 of letters, digits, '-', '_' and '.', not starting with '.'

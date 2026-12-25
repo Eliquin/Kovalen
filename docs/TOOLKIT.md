@@ -1459,7 +1459,11 @@ carries this into apps:
   (`--selftest...`, `--golden-out...`), none of Settings' app and
   account switches (those are the dialog's own jobs), and no switch that
   writes a file its argument names (`sysmon --report FILE`, `power
-  report [SECONDS] FILE`). The rules and their words are one table in
+  report [SECONDS] FILE`), and no command that only prints (`--json`,
+  `--print`, `--help`, `--preview`, `service list`/status/log, `power`
+  alone or `power report`): a root task has no output, so it is refused
+  up front, and a started command-line tool's answer says its output
+  isn't shown (use sudo in a terminal). The rules and their words are one table in
   abi/syscall.h (`login_root_program_rule`, `login_root_arguments_rule`),
   used by the kernel, portalk and Task Manager alike. The dialog shows each argument in quotes (spaces at
   its edges can't pass for another argument), checks each with the
