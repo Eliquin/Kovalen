@@ -1,5 +1,14 @@
 /*
- * semaphore.c - see semaphore.h.
+ * semaphore.c - see semaphore.h (FAIRNESS).
+ *
+ * THE WAITERS
+ * Each sleeping thread has a struct sem_waiter on its own stack, in the
+ * semaphore's list in arrival order, with a wait queue of its own to
+ * sleep on (as mutex.c and futex.c do). up() takes the first one out of
+ * the list, marks it `handed` and wakes it, all under s->lock; the waiter
+ * looks at `handed` only under s->lock, so it can't return (and its stack
+ * entry go away) before up() is done with it. A waiter whose time runs
+ * out takes itself out of the list, unless it was handed a permit first.
  */
 #include "sync/semaphore.h"
 #include "sched/thread.h"
@@ -7,11 +16,18 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 
+struct sem_waiter {
+    struct list_node  node;         /* in s->waiters                       */
+    struct wait_queue queue;        /* only this waiter sleeps on it       */
+    bool              handed;       /* up() gave it a permit (FAIRNESS)    */
+};
+
 void semaphore_init(struct semaphore *s, uint64_t initial_count, const char *name)
 {
     s->lock = (struct spinlock)SPINLOCK_INIT(name);
     s->count = initial_count;
-    wait_queue_init(&s->waiters, name);
+    list_init(&s->waiters);
+    s->name = name;
 }
 
 /* A down that slept and then got a permit: counted with its time
@@ -37,32 +53,42 @@ static int down_until(struct semaphore *s, uint64_t deadline, bool idle)
 {
     sched_assert_may_block();
     uint64_t flags = spin_lock_irqsave(&s->lock);
+    if (s->count > 0) {
+        /* The fast path. A permit is counted only while nobody waits. */
+        KASSERT(list_empty(&s->waiters));
+        /* Atomic stores: semaphore_count reads it without the lock. */
+        __atomic_store_n(&s->count, s->count - 1, __ATOMIC_RELAXED);
+        spin_unlock_irqrestore(&s->lock, flags);
+        return 0;
+    }
     /* For the counters (sync_stats.h): contention, so not an idle wait -
      * a worker sleeping until there is work may sleep for hours. */
-    uint64_t wait_start = 0;
-    if (s->count == 0 && !idle)
-        wait_start = timer_uptime_ns();
+    uint64_t wait_start = idle ? 0 : timer_uptime_ns();
+    struct sem_waiter w = { .handed = false };
+    list_node_init(&w.node);
+    wait_queue_init(&w.queue, s->name);
+    list_push_back(&s->waiters, &w.node);
     /*
-     * A loop, because being woken doesn't guarantee a permit: between
-     * semaphore_up() waking us and us actually running, another thread
-     * may have taken the permit. Then we simply wait again - with the
-     * SAME deadline, so the total wait never exceeds the timeout.
+     * A loop only as a safety net: nothing but up() (which hands a permit
+     * first) or the deadline wakes this queue. Always the SAME deadline,
+     * so the total wait never exceeds the timeout.
      */
-    while (s->count == 0) {
-        int result = idle ? wait_queue_wait_idle(&s->waiters, &s->lock, deadline)
-                          : wait_queue_wait(&s->waiters, &s->lock, deadline);
+    while (!w.handed) {
+        int result = idle ? wait_queue_wait_idle(&w.queue, &s->lock, deadline)
+                          : wait_queue_wait(&w.queue, &s->lock, deadline);
         /* Uninterruptible waits end only woken (0) or timed out: anything
          * else would loop here forever unseen (outside review, G2). */
         KASSERT(result == 0 || result == -ETIMEDOUT);
-        if (result == -ETIMEDOUT && s->count == 0) {
+        if (result == -ETIMEDOUT && !w.handed) {
+            list_remove(&w.node);
             if (wait_start != 0)
                 count_timeout();
             spin_unlock_irqrestore(&s->lock, flags);
             return -ETIMEDOUT;
         }
     }
-    /* Atomic stores: semaphore_count reads it without the lock. */
-    __atomic_store_n(&s->count, s->count - 1, __ATOMIC_RELAXED);
+    /* up() took us out of the list and did not count the permit. */
+    KASSERT(!list_node_linked(&w.node));
     if (wait_start != 0)
         count_wait(wait_start);
     spin_unlock_irqrestore(&s->lock, flags);
@@ -97,9 +123,17 @@ bool semaphore_trydown(struct semaphore *s)
 void semaphore_up(struct semaphore *s)
 {
     uint64_t flags = spin_lock_irqsave(&s->lock);
-    KASSERT(s->count != UINT64_MAX);
-    __atomic_store_n(&s->count, s->count + 1, __ATOMIC_RELAXED);
-    wait_queue_wake_one(&s->waiters);
+    if (list_empty(&s->waiters)) {
+        KASSERT(s->count != UINT64_MAX);
+        __atomic_store_n(&s->count, s->count + 1, __ATOMIC_RELAXED);
+    } else {
+        /* Straight to the thread that has waited longest (FAIRNESS). */
+        KASSERT(s->count == 0);
+        struct sem_waiter *first = list_entry(s->waiters.next, struct sem_waiter, node);
+        list_remove(&first->node);
+        first->handed = true;
+        wait_queue_wake_one(&first->queue);
+    }
     spin_unlock_irqrestore(&s->lock, flags);
 }
 
