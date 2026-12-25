@@ -482,6 +482,9 @@ int   scene_open(kui_app **out);
 /* ... with `extra` made-up songs too (two to an album, thirty artists):
  * the views scroll (the scrolling self-test). */
 int   scene_open_big(kui_app **out, unsigned extra);
+/* K682: `lists` made-up playlists in the open scene (the first holds the
+ * whole library, the others three songs each). 0 or the first error. */
+int   scene_playlists(unsigned lists);
 void  scene_step(kui_app *a, uint64_t *clock, struct gfx_surface *s);
 uint32_t scene_event(kui_app *a, uint32_t kind, uint32_t key, uint32_t mods, int32_t x,
                      int32_t y, uint64_t *clock);

@@ -2444,28 +2444,43 @@ static bool test_scrolling(void)
     kui_app *a = NULL;
     uint64_t clock = 1000;
     CHECK(scene_open_big(&a, 160) == 0);
-    static const enum view views[] = { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS,
-                                       VIEW_QUEUE };
+    /* K682: and the Playlists page, its tiles and an open playlist (the
+     * first holds the whole library, so it scrolls as the queue does) */
+    static const struct { enum view view; bool open; const char *name; } views[] = {
+        { VIEW_SONGS, false, "Songs" }, { VIEW_ALBUMS, false, "Albums" },
+        { VIEW_ARTISTS, false, "Artists" }, { VIEW_FOLDERS, false, "Folders" },
+        { VIEW_QUEUE, false, "Queue" }, { VIEW_PLAYLISTS, false, "Playlists" },
+        { VIEW_PLAYLISTS, true, "an open playlist" },
+    };
     uint32_t *ids = calloc(app.lib.count, sizeof *ids);
     CHECK(ids != NULL);
     for (size_t i = 0; i < app.lib.count; i++)
         ids[i] = app.lib.songs[i].id;
     CHECK(queue_set(&app.queue, ids, app.lib.count, 0) == 0);
     free(ids);
+    CHECK(scene_playlists(60) == 0 && app.playlists.count == 60);
     for (uint32_t scale = 100; scale <= 150; scale += 50) {
         struct kui_choices c = *kui_get_choices(NULL);
         c.scale = scale;
         CHECK(kui_app_follow(a, &c, kui_system_theme(c.dark)) >= 0);   /* the scale */
         for (size_t v = 0; v < sizeof views / sizeof views[0]; v++) {
-            const char *name = views[v] == VIEW_SONGS ? "Songs" : views[v] == VIEW_ALBUMS
-                             ? "Albums" : views[v] == VIEW_ARTISTS ? "Artists"
-                             : views[v] == VIEW_FOLDERS ? "Folders" : "Queue";
+            const char *name = views[v].name;
             for (int how = 0; how < 3; how++) {
-                app_set_view(views[v]);
+                app_set_view(views[v].view);
                 app.list_generation++;          /* a fresh list, from the top */
                 scene_changed(a);
                 scene_step(a, &clock, NULL);
                 scene_step(a, &clock, NULL);
+                if (views[v].open) {            /* Mix 01, the first tile */
+                    CHECK(showing_tiles() && app.tile_count == 60);
+                    cmd_open_group(0);
+                    scene_changed(a);
+                    scene_step(a, &clock, NULL);
+                    scene_step(a, &clock, NULL);
+                    CHECK(!showing_tiles() && open_playlist() != NULL &&
+                          strcmp(open_playlist()->name, "Mix 01") == 0 &&
+                          app.row_count == app.lib.count);
+                }
                 CHECK(item_count() > 20);
                 struct gfx_rect lr;
                 CHECK(kui_rect_of(kui_app_ui(a), ui_list_id(), &lr));
@@ -2483,7 +2498,10 @@ static bool test_scrolling(void)
                     scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, lr.y + lr.h + 300, &clock);
                     scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, lr.y + lr.h + 300, &clock);
                     scene_step(a, &clock, NULL);
-                    CHECK(app.group_open < 0);  /* the bar opened nothing */
+                    /* the bar opened nothing (an open playlist stays the one open) */
+                    CHECK(views[v].open ? open_playlist() != NULL &&
+                                          strcmp(open_playlist()->name, "Mix 01") == 0
+                                        : app.group_open < 0);
                 } else {                        /* the keys */
                     win_app = a;
                     win_clock = clock;
@@ -2562,9 +2580,9 @@ static bool test_scrolling(void)
                          7) == 0);
     scene_step(a, &clock, NULL);
     CHECK(app.group_open >= 0);
-    /* the same in Artists and Folders: a click only chooses */
-    static const enum view more[] = { VIEW_ARTISTS, VIEW_FOLDERS };
-    for (size_t v = 0; v < 2; v++) {
+    /* the same in Artists, Folders and Playlists: a click only chooses */
+    static const enum view more[] = { VIEW_ARTISTS, VIEW_FOLDERS, VIEW_PLAYLISTS };
+    for (size_t v = 0; v < sizeof more / sizeof more[0]; v++) {
         app_set_view(more[v]);
         app.list_generation++;
         scene_changed(a);
@@ -2581,6 +2599,30 @@ static bool test_scrolling(void)
         scene_step(a, &clock, NULL);
         CHECK(app.group_open >= 0);
     }
+    /* K682: the double-click opened Mix 05 (tile 4: three songs, from the
+     * library's fifth); in it a click chooses a row and plays nothing,
+     * the row's menu comes by kui_act, Backspace goes back to the tiles */
+    CHECK(app.view == VIEW_PLAYLISTS && open_playlist() != NULL &&
+          strcmp(open_playlist()->name, "Mix 05") == 0 && app.row_count == 3);
+    clock += 1000;
+    kui_id row1 = kui_child_id(ui_list_id(), kui_key_n("row", 1));
+    CHECK(scene_center(a, row1, &x, &y));
+    enum player_state was = app.player.state;
+    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+    scene_step(a, &clock, NULL);
+    CHECK(app.selected == 1 && app.player.state == was && !showing_tiles());
+    CHECK(kui_act(kui_app_ui(a), row1, KUI_ACT_MENU, KUI_SOURCE_AGENT, 7) == 0);
+    scene_step(a, &clock, NULL);
+    CHECK(app.menu_open && !app.menu_tile);
+    win_app = a;
+    win_clock = clock;
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(!app.menu_open);
+    win_focus_list();
+    win_key(KUI_KEY_BACKSPACE, 0);
+    CHECK(showing_tiles() && app.view == VIEW_PLAYLISTS && app.tile_count == 60);
     scene_close(a);
     win_app = NULL;
     return true;
