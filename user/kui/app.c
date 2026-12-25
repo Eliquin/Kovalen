@@ -113,6 +113,16 @@ struct kui_app {
     bool     front;
     uint32_t frames_msg;                /* 1.2: kui_frames                    */
     bool     full_screen;               /* 1.2: kui_full_screen, as asked     */
+    /* 1.8: the on-screen keyboard's calls (kui_keyboard_window ...): keys
+     * waiting for kui_run's next turn (a ring), the dock and a new size
+     * asked for, each with a serial the runner compares. */
+    uint32_t keyboard_msg;
+    struct kui_key_sent keys[KUI_KEYS_QUEUED];
+    uint32_t key_head, key_count;
+    int32_t  dock_points;
+    uint32_t dock_serial;
+    int32_t  size_w, size_h;
+    uint32_t size_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
     struct kui__tray tray[KUI_TRAY_MAX];
@@ -904,6 +914,86 @@ int kui_frames(kui_app *app, uint32_t msg)
 uint32_t kui_app_frames(const kui_app *app)
 {
     return app != NULL ? app->frames_msg : 0;
+}
+
+/* ------------------------------------------- 1.8: the on-screen keyboard -- */
+
+int kui_keyboard_window(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->keyboard_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_keyboard_window(const kui_app *app)
+{
+    return app != NULL ? app->keyboard_msg : 0;
+}
+
+int kui_key_send(kui_app *app, uint32_t key, uint32_t action)
+{
+    if (app == NULL || key == 0 || key > UINT16_MAX || action > 2)
+        return -EINVAL;
+    if (app->keyboard_msg == 0)
+        return -EPERM;                  /* not an on-screen keyboard's app */
+    if (app->key_count == KUI_KEYS_QUEUED)
+        return -EAGAIN;
+    uint32_t at = (app->key_head + app->key_count) % KUI_KEYS_QUEUED;
+    app->keys[at] = (struct kui_key_sent){ .key = key, .action = action };
+    app->key_count++;
+    return 0;
+}
+
+size_t kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max)
+{
+    size_t n = 0;
+    while (app != NULL && out != NULL && n < max && app->key_count > 0) {
+        out[n++] = app->keys[app->key_head];
+        app->key_head = (app->key_head + 1) % KUI_KEYS_QUEUED;
+        app->key_count--;
+    }
+    return n;
+}
+
+int kui_dock(kui_app *app, int32_t height_points)
+{
+    if (app == NULL || height_points < 0 || height_points > KUI_DOCK_MAX_POINTS)
+        return -EINVAL;
+    if (app->keyboard_msg == 0)
+        return -EPERM;
+    if (height_points != app->dock_points) {
+        app->dock_points = height_points;
+        app->dock_serial++;
+    }
+    return 0;
+}
+
+int32_t kui_app_dock(const kui_app *app, uint32_t *serial)
+{
+    if (serial != NULL)
+        *serial = app != NULL ? app->dock_serial : 0;
+    return app != NULL ? app->dock_points : 0;
+}
+
+int kui_resize(kui_app *app, int32_t width_points, int32_t height_points)
+{
+    if (app == NULL || width_points < 1 || height_points < 1 ||
+        width_points > KUI_SIZE_MAX_POINTS || height_points > KUI_SIZE_MAX_POINTS)
+        return -EINVAL;
+    app->size_w = width_points;
+    app->size_h = height_points;
+    app->size_serial++;
+    return 0;
+}
+
+uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points, int32_t *height_points)
+{
+    if (width_points != NULL)
+        *width_points = app != NULL ? app->size_w : 0;
+    if (height_points != NULL)
+        *height_points = app != NULL ? app->size_h : 0;
+    return app != NULL ? app->size_serial : 0;
 }
 
 int kui_full_screen(kui_app *app, bool on)

@@ -29,6 +29,7 @@ int lock_screen(void)
     int r = login_lock();
     if (r == 0) {
         lk.asked = true;
+        vkeys_screen_locked();      /* nothing the on-screen keyboard held stays held */
         return 0;
     }
     if (r == -EPERM)

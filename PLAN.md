@@ -1718,6 +1718,49 @@ KTEST `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt`
 early, nothing noticed the silent halt, the failed start wiped the
 counts - by reading, the old code was not run with it). `make test-one
 KTEST=xhci,camera,uvc REPEAT=2`: plain 52/52, behind the IOMMU 52/52.
+**The Virtual Keyboard (25 December 2026, wip/vkeyboard; docs/
+VKEYBOARD.md).** An on-screen keyboard like Windows', in Kovalen's look:
+the owner chose design A (the full keyboard) with a Dock button. The app
+(`user/programs/vkeyboard`, kui) draws every key with its own painter
+(main block, function keys, the navigation cluster and arrows, the
+number pad behind its toggle), has sticky keys (one click holds a
+modifier for the next key, a double click keeps it), a docked layout
+along the bottom of the screen (picture C, no suggestions), resizing
+with the keys keeping their shape, hover to type with its time, key
+repeat with the person's delay and rate, labels from the active layout
+(the kernel's keymap, now in the user library, with `keymap_level` and
+`keymap_keypad_decimal` added), "Types into WINDOW" or "Keys off:
+REASON", kept settings, the theme, high contrast and text size, and a
+meaning tree with every key's honest state; every key is person-only.
+In the Applications menu (with its icon) and Settings > Accessibility >
+Typing. The desktop (`desktop/vkeys.c`): `WM_FLAG_NO_FOCUS` windows
+(raised, never focused), `WM_KEY_SEND` typed into the active window with
+the desktop's own keymap and marked `WM_INPUT_FROM_KEYBOARD` (the longer
+`wm_ev_input_from`, so app interface version 1 holds), `WM_DOCK` (the
+work area shrinks; given back on close or death), `WM_KEYBOARD_START`,
+`WM_EV_KEY_TARGET`; the gate's six rules (wm/protocol.h): only the
+system's /bin/vkeyboard the desktop started, as the logged-in person,
+not root or an agent (`PROCESS_DETAIL_AGENT`, new), through its own
+shown no-focus window, the person's real pointer on it, a program's
+window as the target (never the desktop's, a system window, the root
+dialog or a locked screen), and a rate limit; held keys let go on every
+refusal and target change. kui 1.8: `kui_keyboard_window`,
+`kui_key_send`, `kui_dock`, `kui_resize` and their headless readers.
+Tests: `vkeyboard --selftest` (205 checks: geometry at 20 sizes, clicks,
+sticky and locked modifiers, Shift and Caps labels, hover and repeat
+timing, dock, number pad, settings, the meaning tree, agents refused,
+7 golden images); `make vkeyboard-host-test` (240592 checks: geometry,
+hit-testing, labels of every layout, the key engine); kui_core_test's
+`test_keyboard_asks`; KTESTs
+`desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else`
+(a click on the docked space bar types into a test window that keeps
+the focus; a stranger and an agent refused; nothing typed while the
+desktop's Run box or the root dialog has the keys; the dock given back
+when the keyboard is killed), `process_details_say_which_processes_run_for_an_agent`,
+`keymap_levels_give_each_keys_printed_characters`; the Applications
+menu's and Settings' pictures changed by the new entry only (looked at;
+hashes updated). Run: `make test-one REPEAT=2` of every desktop_ test, Settings, the keyboard's, the agent flag and keymap tests 62/62, then again after the last fixes (the keyboard's, the shell scene, Settings, the window protocol) 18/18; `make host-tests` passed (the generated C# binding regenerated for kui 1.7). Not run: the full make test (it goes in the combined run); the Legion (K787).
+Open: K780-K789.
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan
 drivers, so they would be rebuilt from source anyway; a Linux system
@@ -3965,6 +4008,16 @@ confirming.
 | K776 | Found by the same review: an Enter or Space held on the login screen's first stage opened the sign-in, and its repeats then typed spaces into the name or said "Type your user name." **Done:** the key that opened the sign-in has its repeats dropped until it is let go (main.c, `held_from_first`); `login --selftest` holds Space and Enter (5 repeats each: nothing typed, nothing said; let go and pressed again, Space types) | login | fixed |
 | K777 | Found by the same review: a Wi-Fi network's name (anyone's to choose) with bidirectional controls, zero-width characters or invalid UTF-8 went into the login screen's network menu and meaning tree as it was. **Done:** `gfx_text_safe` (user/gfx/font.c, shared) replaces invalid UTF-8, controls (C0, DEL, C1), bidi controls (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) and invisible characters (U+200B-200D, U+2060-2064, U+FEFF) with a visible U+FFFD; the login screen runs the network's name and the kernel's Wi-Fi words through it, its lines hold the longest name whole (LOGIN_WORDS_MAX), and the meaning tree never cuts a character in two. Host check: a hostile name (each kind) reaches neither the words nor the tree, the whole tree is valid UTF-8, and `gfx_text_safe`'s edge cases | login | fixed |
 | K778 | Other places show or quote outside text without `gfx_text_safe` (K777): kui's meaning.c quotes bytes below 0x20 but passes bidi and invisible characters and invalid UTF-8 into the meaning tree; the desktop's network flyout and Settings > Network show Wi-Fi names as they come. Move them onto `gfx_text_safe` (meaning.c's output is a stable contract: its tests and the reader's expectations change with it) | kui, desktop | open |
+| K780 | The Virtual Keyboard has no click sound: Kovalen has no simple path for a program's interface sounds: a program plays sound only through an audio stream of its own, too heavy to open for a 30 ms click. A system sound call (named sounds, mixed by the system, following the sound flyout's volume and mute) would serve the keyboard, notifications and dialogs | vkeyboard | open |
+| K781 | No on-screen keyboard on the lock and login screens: they are separate programs on the kernel's secure screen, which the desktop's keyboard can't reach (and must not: the gate refuses while locked). A keyboard drawn by the lock and login programs themselves, inside the secure screen, is the way | vkeyboard | open |
+| K782 | The on-screen Caps, Num and Scroll Lock are the on-screen keyboard's own (XORed with the hardware's): the hardware keyboard and its lights don't follow them, so a person using both sees two states. Changing the kernel's lock state needs a new, narrow call (the desktop only) | vkeyboard | open |
+| K783 | A key typed with the Virtual Keyboard is never a desktop shortcut (the Windows key's menu, Alt+Tab, Super+R, Alt+F4) and never Ctrl+Alt+Del or the agents' stop key: by design, so no program can reach them by sending keys. A person who can't use a physical keyboard has the mouse for those today; whether a few (the Windows key's menu, Alt+Tab) should be allowed from the genuine keyboard is the owner's decision | vkeyboard | open (owner decides) |
+| K784 | The docked keyboard is not kept above other windows: maximized windows fit above it, but a floating window can be dragged over it (it comes back on top when clicked) | vkeyboard | open |
+| K785 | No word suggestions (design C's strip): it needs a word list per language and a way to type a whole word as keys; left out | vkeyboard | open |
+| K786 | The floating keyboard moves only by its title bar (not by its body), and the docked one has no handle to change its height: it is 38% of the screen, between 240 and 420 pixels | vkeyboard | open |
+| K787 | The Virtual Keyboard needs the Legion: typing into Notepad and Files with the touchpad and a mouse, sticky keys, the dock with a maximized window, the number pad, hover to type, high contrast and 150% | vkeyboard | open (Legion) |
+| K788 | The keyboard looks at the layout every two seconds (SYS_INPUT_STATE): a layout change shows on its labels within two seconds, not at once. An event from the desktop (it hears the layout change) would make it immediate | vkeyboard | open |
+| K789 | No typing into system windows: while the file chooser, an agent's question or the root dialog is open the Virtual Keyboard types nothing, so a person who only has it can't type a file name in Open or Save, or a password. The file chooser's name field could accept it (portalk is a system program and could take the keyboard's keys with the same gate); the root dialog's password stays out until the threat (a stranger watching what is clicked) is weighed. The owner decides | vkeyboard | open (owner decides) |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | ~~Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too)~~ **Done (wip/debt-easy-a; the owner chose option A, 25 December 2026):** Settings > Sound's Apps card names each program with the call the flyout uses (`app_catalog_program_name`: "Music", "Calculator"; an unknown program by its own name) and shows the same icon, 16 points before the name (the icon loader moved from the desktop to `user/lib/app_icons.c`; a new `part_row_open_picture`). The startup apps' second copy of the names (user/lib/startup.c) now comes from the same table. Test: the Settings selftest shows fake programs on the Sound page and finds the rows "Music", "Calculator" and "mystery" (never "calc") | shell, Settings | done |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too. **Done (25 December 2026, wip/debt-easy-b):** the row held (`test_scrolling` covered five views; the only playlist test drove a one-tile page by keys). scenes.c `scene_playlists` makes 60 playlists through playlist.c's own calls (Mix 01 the whole library, the others three songs each); the scrolling steps now take the Playlists page and an open playlist (Mix 01) too, at 100% and 150%, by the wheel, the bar's thumb and track, and End; the click steps take Playlists with Artists and Folders (a click chooses, a double-click opens), then in the open Mix 05 a click chooses a row and plays nothing, its menu comes by `kui_act`, Backspace goes back to the tiles. Music's self-test: scrolling 232 checks, `make test-one KTEST=music_core_passes_its_self_test REPEAT=2` 2/2 | Music | done |

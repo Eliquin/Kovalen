@@ -335,6 +335,22 @@ look it up), and the desktop's own window controls (`WM_WINDOW_ACTION`)
 are only for the window's own account or root, so the only way an
 agent's action reaches a window is through kui's agent path.
 
+### 2.6 The on-screen keyboard is a person's (December 2026)
+
+The Virtual Keyboard (docs/VKEYBOARD.md) types into other programs'
+windows, so no agent can drive it. Three gates: every key of it is a
+person-only element (`KUI_PERSON_ONLY`: an agent's `kui_act` on a key is
+refused, -EACCES, and so is the program's own; only the person's pointer
+types); the desktop types a key only while the person's real pointer is
+on the keyboard's window (no program or agent can move the hardware's
+pointer); and the desktop refuses keys from any sender that is not the
+system's `/bin/vkeyboard` it started itself, running as the person and
+not as an agent (`PROCESS_DETAIL_AGENT` in the process details says
+which processes run for an agent). An agent can't reach the desktop to
+open a window anyway (2.5). It can read the keyboard's meaning tree:
+where keys go now ("Types into Notepad" or "Keys off" and why), the
+layout, and which keys are held or locked.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,

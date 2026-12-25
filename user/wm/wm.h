@@ -105,6 +105,19 @@ enum wm_event_type {
                                > 0, menubar.x) or stops (count 0)       */
     WM_EVENT_MENU_OPEN,     /* open menu menubar.index at menubar.x[it]
                                (-1: close our menus)                    */
+    WM_EVENT_KEY_TARGET,    /* the on-screen keyboard only: where its keys
+                               go now, or why not (keys)                */
+};
+
+/* WM_EVENT_KEY_TARGET (protocol.h, THE ON-SCREEN KEYBOARD): checked and
+ * '\0'-ended by the library. */
+struct wm_keys_info {
+    uint32_t reason;                /* enum wm_keys_reason (WM_KEYS_ON: on) */
+    uint32_t modifiers;             /* MOD_* the desktop holds for us       */
+    uint32_t refused_key;           /* a refusal's key, or 0                */
+    int32_t  dock_height;           /* the bottom edge kept for us (0: none) */
+    char     title[WM_TITLE_MAX];   /* WM_KEYS_ON: where keys go            */
+    char     text[WM_KEYS_TEXT_MAX];/* the reason in words                  */
 };
 
 /* WM_EVENT_MENUBAR / WM_EVENT_MENU_OPEN (Kovalen Look, protocol.h). The
@@ -176,6 +189,8 @@ struct wm_event {
     struct wm_drag_info drag;           /* DRAG_*, DROP                      */
     struct wm_choose_info choose;       /* CHOSEN, SAVED                     */
     struct wm_menubar_info menubar;     /* MENUBAR, MENU_OPEN                */
+    uint32_t           input_origin;    /* KEY, POINTER: WM_INPUT_FROM_*     */
+    struct wm_keys_info keys;           /* KEY_TARGET                        */
 };
 
 /*
@@ -361,6 +376,24 @@ int wm_drag_cancel(struct wm_window *window, uint32_t drag_id);
 int wm_drag_answer(struct wm_window *window, uint32_t drag_id, uint32_t action);
 /* wm_drag_path_check / wm_drag_paths_check: in protocol.h (the desktop
  * checks with them too). */
+
+/*
+ * THE ON-SCREEN KEYBOARD (protocol.h has the rules). wm_key_send: type
+ * `key` (enum key_code) - KEY_ACTION_PRESS, _REPEAT or _RELEASE - into
+ * the window that has the keys; `window` is the program's own window
+ * opened with WM_FLAG_NO_FOCUS. Only the system's /bin/vkeyboard started
+ * by the desktop is listened to; a refusal comes back as
+ * WM_EVENT_KEY_TARGET. wm_window_dock: keep the bottom `height` pixels of
+ * the screen for that window (0: float again); the answer is a
+ * WM_EVENT_KEY_TARGET (keys.dock_height) and a WM_EVENT_RESIZE. Both 0
+ * when sent, -EINVAL, -ENOSYS (standalone), -EPIPE.
+ * wm_keyboard_start: ask the desktop to start the on-screen keyboard (or
+ * show it), WM_KEYBOARD_AS_SAVED / _DOCKED / _FLOATING. Needs no window:
+ * 0, -EINVAL, or -ENOENT when there is no desktop.
+ */
+int wm_key_send(struct wm_window *window, uint32_t key, uint32_t action);
+int wm_window_dock(struct wm_window *window, int32_t height);
+int wm_keyboard_start(uint32_t how);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

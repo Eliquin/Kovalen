@@ -43,6 +43,8 @@ static void (*own_window(const char *own))(void)
         return run_dialog_open;
     if (strcmp(own, "about") == 0)
         return about_open;
+    if (strcmp(own, "vkeyboard") == 0)
+        return vkeyboard_open;          /* WM_KEYBOARD_START's way (vkeys.c) */
     return NULL;
 }
 
@@ -237,16 +239,25 @@ int program_launch(const char *command_line)
 
 int program_launch_argv(const char *program, const char *const *argv, size_t argc)
 {
+    int64_t pid = program_launch_argv_pid(program, argv, argc);
+    return pid < 0 ? (int)pid : 0;
+}
+
+int64_t program_launch_argv_pid(const char *program, const char *const *argv, size_t argc)
+{
     /* As program_launch, with the words already apart: a file name with
-     * spaces in it ("My notes.txt" on the desktop) stays one argument. */
+     * spaces in it ("My notes.txt" on the desktop) stays one argument.
+     * The pid: the on-screen keyboard's start is watched (vkeys.c). */
     int app = -1;
+    /* "/bin/vkeyboard" is the catalogue's "vkeyboard". */
+    const char *named = strncmp(program, "/bin/", 5) == 0 ? program + 5 : program;
     for (int i = 0; i < app_count; i++)
-        if (apps[i].program != NULL && strcmp(apps[i].program, program) == 0) {
+        if (apps[i].program != NULL && strcmp(apps[i].program, named) == 0) {
             app = i;
             break;
         }
     const char *slash = strrchr(program, '/');
-    return start(program, argv, argc, app, slash != NULL ? slash + 1 : program);
+    return start_pid(program, argv, argc, app, slash != NULL ? slash + 1 : program);
 }
 
 int app_of_process(int64_t pid)

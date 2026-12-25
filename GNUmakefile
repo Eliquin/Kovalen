@@ -141,6 +141,7 @@ USER_CRT0        := build/user/lib/crt0.asm.o
 USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/lib/*.c)) \
                     build/user/lib/string.o build/user/lib/format.o \
                     build/user/lib/line_edit.o build/user/lib/key_names.o \
+                    build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
@@ -404,6 +405,17 @@ build/user/lib/%.o: user/lib/%.c GNUmakefile
 build/user/lib/kondensar/%.o: USER_CFLAGS += -Iuser/lib/kondensar -Iuser/lib/kondensar/miniz/compat
 
 build/user/lib/%.o: src/lib/%.c GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (user)"
+	@gcc $(USER_CFLAGS) -c $< -o $@
+
+# The kernel's keyboard layouts (src/input/keymap.c), compiled again for
+# programs: the desktop types the on-screen keyboard's keys with the very
+# tables the hardware keyboard's keys go through (wm/protocol.h, THE
+# ON-SCREEN KEYBOARD), and the Virtual Keyboard labels its keys with
+# them. Both come from the same boot image as the kernel, so they never
+# disagree with it.
+build/user/lib/keymap.o: src/input/keymap.c src/input/keymap.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $< (user)"
 	@gcc $(USER_CFLAGS) -c $< -o $@
@@ -1041,6 +1053,22 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# The Virtual Keyboard's pure part (user/programs/vkeyboard/vk_board.c,
+# with the kernel's keyboard layouts) with the sanitizers: the boards and
+# their geometry, hit-testing, the labels per layout, and what clicks send.
+build/host/vkeyboard_test: tests/host/vkeyboard_test.c user/programs/vkeyboard/vk_board.c \
+                           user/programs/vkeyboard/vk_board.h src/input/keymap.c \
+                           src/input/keymap.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -iquote user/programs/vkeyboard -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/vkeyboard_test.c user/programs/vkeyboard/vk_board.c \
+	    src/input/keymap.c -o $@
+.PHONY: vkeyboard-host-test
+vkeyboard-host-test: build/host/vkeyboard_test
+	@printf '==> host check: '; build/host/vkeyboard_test
+host-tests: vkeyboard-host-test
 
 # The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
 # Music's) with the sanitizers: each kind of file, each refusal, the

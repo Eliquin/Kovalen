@@ -775,6 +775,11 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         if (w == NULL || size < (long)sizeof(struct wm_ev_input))
             break;
         e.input = ((const struct wm_ev_input *)data)->event;
+        /* The origin since December 2026: a key the on-screen keyboard
+         * typed (protocol.h); an older desktop's message is the device's. */
+        e.input_origin = size >= (long)sizeof(struct wm_ev_input_from)
+                       ? ((const struct wm_ev_input_from *)data)->origin
+                       : WM_INPUT_FROM_DEVICE;
         if (e.input.type == INPUT_EVENT_KEY)
             e.type = WM_EVENT_KEY;
         else if (e.input.type == INPUT_EVENT_POINTER)
@@ -948,6 +953,22 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
                                             .mode = WM_CHOOSE_SAVE, .handle = -1, .path = "" };
         if (e.choose.status > 0)
             e.choose.status = -EPROTO;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_KEY_TARGET: {
+        /* The on-screen keyboard's answer (protocol.h): where its keys go,
+         * or why not. Only for one of our windows; texts made safe. */
+        const struct wm_ev_key_target *m = (const struct wm_ev_key_target *)data;
+        if (w == NULL || size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_KEY_TARGET;
+        e.keys.reason = m->reason < WM_KEYS_REASON_COUNT ? m->reason : WM_KEYS_NOT_KEYBOARD;
+        e.keys.modifiers = m->modifiers;
+        e.keys.refused_key = m->refused_key < KEY_COUNT ? m->refused_key : 0;
+        e.keys.dock_height = m->dock_height > 0 ? m->dock_height : 0;
+        copy_text(e.keys.title, m->title, sizeof e.keys.title);
+        copy_text(e.keys.text, m->text, sizeof e.keys.text);
         push_event(&e);
         break;
     }
@@ -1557,6 +1578,62 @@ int wm_lock_screen(void)
     if (server < 0)
         return server;
     int err = port_send(server, &h, sizeof h, NO_HANDLE, 0);
+    handle_close(server);
+    return err;
+}
+
+/* ------------------------------------------- the on-screen keyboard -- */
+
+int wm_key_send(struct wm_window *w, uint32_t key, uint32_t action)
+{
+    if (w == NULL || !w->used || key == KEY_NONE || key >= KEY_COUNT ||
+        (action != KEY_ACTION_PRESS && action != KEY_ACTION_REPEAT &&
+         action != KEY_ACTION_RELEASE))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;                 /* the whole screen: no window to type into */
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_key_send m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_KEY_SEND;
+    m.header.window = w->id;
+    m.key = key;
+    m.action = action;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_window_dock(struct wm_window *w, int32_t height)
+{
+    if (w == NULL || !w->used || height < 0 || height > WM_WINDOW_MAX_SIDE ||
+        (height > 0 && height < WM_WINDOW_MIN_SIDE))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_dock m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_DOCK;
+    m.header.window = w->id;
+    m.height = height;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_keyboard_start(uint32_t how)
+{
+    if (how > WM_KEYBOARD_FLOATING)
+        return -EINVAL;
+    struct wm_keyboard_start m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_KEYBOARD_START;
+    m.how = how;
+    if (wm.mode == ON_DESKTOP)
+        return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    int server = port_lookup(WM_PORT_NAME);
+    if (server < 0)
+        return server;
+    int err = port_send(server, &m, sizeof m, NO_HANDLE, 0);
     handle_close(server);
     return err;
 }

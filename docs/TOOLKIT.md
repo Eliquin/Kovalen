@@ -1187,6 +1187,35 @@ kui_layout_test.c (`test_wheel_passes`) and kuilua_test.c. System
 Monitor's self-test sets its amber band through `kui_act_value`.
 `kui_version_minor()` is 7.
 
+**Built in 1.8 (25 December 2026, for the Virtual Keyboard; docs/
+VKEYBOARD.md):** what an on-screen keyboard needs, and nothing an agent
+can reach.
+
+- **`kui_keyboard_window(app, msg)`** (in setup): the main window opens
+  with `WM_FLAG_NO_FOCUS` - a click on it never takes the keys from the
+  window the person types into - and `update` gets `msg` with
+  `KUI_WHAT_KEY_TARGET` (32) each time the desktop says where keys go or
+  why they don't (`.raw` a `struct wm_keys_info`, `.value` its reason).
+- **`kui_key_send(app, key, action)`**: one key (abi/input.h's code,
+  action 1 press, 0 release, 2 repeat), queued (`KUI_KEYS_QUEUED`, 64;
+  -EAGAIN past that) and sent on kui_run's next turn in order; -EPERM
+  without `kui_keyboard_window`. Whether it is typed is the desktop's
+  decision (wm/protocol.h "THE ON-SCREEN KEYBOARD").
+- **`kui_dock(app, points)`**: keep the bottom of the screen for the main
+  window (0: float again); **`kui_resize(app, w, h)`**: ask for a new
+  size of the main window in points (the Virtual Keyboard grows when its
+  number pad is shown).
+- Headless, nothing is sent: `kui_app_keys_take`, `kui_app_dock` and
+  `kui_app_resize_asked` hand a self-test what was asked.
+
+None of these is an element: an agent's action can't reach them, only
+the program's own code; the Virtual Keyboard makes every key
+`KUI_PERSON_ONLY` and sends a key only for the person's own pointer
+(`KUI_SOURCE_PERSON`). Host checks in kui_core_test.c
+(`test_keyboard_asks`: refused without the keyboard window, bad keys,
+the ring full and handed over in order, the dock and a size read back);
+the 1.0 record still holds. `kui_version_minor()` is 8.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

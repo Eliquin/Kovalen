@@ -664,6 +664,26 @@ def wallpaper_aurora(path, w=800, h=450):
     out.convert("RGB").save(path, optimize=True)
 
 
+def virtual_keyboard(path):
+    """Virtual Keyboard: a white keyboard of three key rows and a space bar,
+    on a teal rounded square (the app that types by clicking)."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (64, 176, 196, 255),
+                                                 (28, 104, 136, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    d.rounded_rectangle([s(9), s(14), s(39), s(35)], radius=s(3), fill=white)       # the board
+    key = (28, 104, 136, 255)
+    for row, (y, keys, x0) in enumerate(((16.5, 6, 11.5), (21.5, 6, 12.8), (26.5, 6, 11.5))):
+        for i in range(keys):
+            x = x0 + i * 4.3
+            d.rounded_rectangle([s(x), s(y), s(x + 3.2), s(y + 3.4)], radius=s(0.8), fill=key)
+    d.rounded_rectangle([s(16), s(30.8), s(32), s(33.2)], radius=s(0.8), fill=key)  # space
+    finish(img, path)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -686,6 +706,7 @@ def main():
     music(f"{out}/music.bmp")
     recorder(f"{out}/recorder.bmp")
     camera_app(f"{out}/cameraapp.bmp")
+    virtual_keyboard(f"{out}/vkeyboard.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")

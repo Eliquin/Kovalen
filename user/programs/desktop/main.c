@@ -247,6 +247,7 @@ static void client_remove(struct client *c)
     }
     tray_client_gone(c);
     dnd_client_gone(c);
+    vkeys_client_gone(c);
     portal_client_gone(c->pid);
     handle_close(c->port);
     doomed[c - clients] = false;
@@ -425,7 +426,7 @@ static void on_create(struct client *c, struct wm_create *m)
     terminate(m->icon, sizeof m->icon);
     if (m->width < WM_WINDOW_MIN_SIDE || m->height < WM_WINDOW_MIN_SIDE ||
         m->width > WM_WINDOW_MAX_SIDE || m->height > WM_WINDOW_MAX_SIDE ||
-        (m->flags & ~WM_FLAGS_KNOWN) != 0) {
+        (m->flags & ~WM_FLAGS_ALL) != 0) {
         send_failed(c, m->request, -EINVAL);
         return;
     }
@@ -455,12 +456,25 @@ static void on_create(struct client *c, struct wm_create *m)
         w->system = true;
         portal_place(c->pid, &w->frame);
         w->restore = w->frame;
+    } else if (w->flags & WM_FLAG_NO_FOCUS) {
+        /* A no-focus window (the on-screen keyboard) starts at the bottom
+         * of the work area, in the middle: out of the way of what one
+         * types into. */
+        w->frame.x = (desktop.work.w - w->frame.w) / 2 + desktop.work.x;
+        w->frame.y = desktop.work.y + desktop.work.h - w->frame.h - 12;
+        if (w->frame.x < 0)
+            w->frame.x = 0;
+        if (w->frame.y < desktop.work.y)
+            w->frame.y = desktop.work.y;
+        w->restore = w->frame;
     }
     int err = window_show_new(w, m->request);
     if (err < 0) {
         window_destroy(w);
         send_failed(c, m->request, err);
+        return;
     }
+    vkeys_window_created(w);
 }
 
 /* The window `id`, if it belongs to c. */
@@ -505,6 +519,16 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
             terminate(m->icon, sizeof m->icon);
             notify(m->title, m->body, m->icon);
         }
+        return;
+    }
+    if (h->type == WM_KEYBOARD_START) {
+        /* Settings' "Virtual keyboard", the Accessibility switch: start
+         * the system's on-screen keyboard as our child (only such a one
+         * may type: vkeys.c), or show the one running. Anyone of the
+         * session may ask; starting it types nothing. */
+        const struct wm_keyboard_start *m = data;
+        if (size == sizeof *m && m->reserved == 0)
+            vkeys_keyboard_start(m->how);
         return;
     }
     if (h->type == WM_LOCK) {
@@ -594,6 +618,14 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         window_set_content_size(w, m->width, m->height);
         break;
     }
+    case WM_KEY_SEND:
+        if (size == sizeof(struct wm_key_send))
+            vkeys_key_send(c, data);
+        break;
+    case WM_DOCK:
+        if (size == sizeof(struct wm_dock))
+            vkeys_dock(c, data);
+        break;
     case WM_MENUBAR: {
         /* Kovalen Look: kept per window, shown only while it is in the look */
         const struct wm_menubar *m = data;
@@ -795,6 +827,7 @@ void cursor_refresh(void)
 static void on_pointer(const struct input_event *e)
 {
     desktop.buttons = e->buttons;
+    vkeys_pointer(e);                   /* the person's pointer on the keyboard? */
     bool pressed = (e->changed & e->buttons) != 0;
     desktop.closed_by_press = POPUP_NONE;
 
@@ -1417,6 +1450,10 @@ int main(int argc, char **argv)
         /* The root dialog holds the screen while it is up (K484): each
          * pass, after whatever the last batch of messages changed. */
         portal_root_guard();
+        /* The on-screen keyboard is told where its keys go now (only
+         * when that changed), and keys it held for a window that lost
+         * them are let go (vkeys.c). */
+        vkeys_tick();
         if (next_reap - desktop.now < timeout)
             timeout = next_reap - desktop.now;
         /* Settings changed by `config set desktop ...` (or Notepad) show

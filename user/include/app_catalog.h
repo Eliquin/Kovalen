@@ -12,6 +12,8 @@
  *   Start menu's description, its icon (/res/ICON.bmp) and whether the
  *   taskbar pins it. Two entries are the desktop's own windows (Run...,
  *   About Kovalen): no program, an `own` key the desktop maps to them.
+ *   One has both (the Virtual Keyboard): the desktop starts its program
+ *   its own way (`own` "vkeyboard": WM_KEYBOARD_START's rules, vkeys.c).
  *
  *   THE INSTALLED APPS: the kernel's list of installed apps
  *   (SECURITY_APP_LIST, security/apps.h) says which there are; each one's
@@ -71,7 +73,7 @@ struct app_catalog_builtin {
     const char *description;        /* the Start menu's tooltip            */
     const char *icon;               /* /res/ICON.bmp                       */
     bool        pinned;             /* on the taskbar even when closed     */
-    const char *own;                /* "run" or "about": the desktop's own
+    const char *own;                /* "run", "about", "vkeyboard": the desktop's own
                                      * window; NULL for a program          */
 };
 

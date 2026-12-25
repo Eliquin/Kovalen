@@ -87,9 +87,16 @@ static bool flat(void)
     return desktop.layout == LAYOUT_PANTHEON;
 }
 
+/* No frame at all: a full-screen window, and the docked on-screen
+ * keyboard (vkeys.c), which spans the bottom of the screen. */
+static bool frameless(const struct window *w)
+{
+    return w->fullscreen || w->docked;
+}
+
 static int32_t top_size(const struct window *w)
 {
-    if (w->fullscreen || klook_hides_title(w))
+    if (frameless(w) || klook_hides_title(w))
         return 0;                       /* no title bar (Kovalen Look: the panel's) */
     if (flat())
         return w->maximized ? FLAT_MAX_TITLE_HEIGHT : FLAT_TITLE_HEIGHT;
@@ -98,7 +105,7 @@ static int32_t top_size(const struct window *w)
 
 static int32_t side_size(const struct window *w)
 {
-    return w->maximized || w->fullscreen ? 0 : flat() ? 1 : BORDER;
+    return w->maximized || frameless(w) ? 0 : flat() ? 1 : BORDER;
 }
 
 struct gfx_rect window_content(const struct window *w)
@@ -132,7 +139,7 @@ static bool has_maximize(const struct window *w) { return w->ops == NULL && resi
 
 static struct gfx_rect button_rect(const struct window *w, enum frame_part part)
 {
-    if (w->fullscreen || klook_hides_title(w))
+    if (frameless(w) || klook_hides_title(w))
         return gfx_rect_make(0, 0, 0, 0);       /* no title bar */
     if (flat()) {
         /* All three on the right, as on Windows: minimize, maximize,
@@ -183,7 +190,7 @@ static struct gfx_rect hit_rect(const struct window *w)
     /* gfx_rect_inset GROWS by a positive amount (gfx.h): FLAT_GRAB
      * pixels all round. It was -FLAT_GRAB, which shrank the frame, so
      * only the title bar's top could ever resize a window. */
-    if (flat() && resizable(w) && !w->maximized && !w->fullscreen)
+    if (flat() && resizable(w) && !w->maximized && !frameless(w))
         return gfx_rect_inset(w->frame, FLAT_GRAB);
     return w->frame;
 }
@@ -207,7 +214,7 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     if (gfx_rect_contains(window_content(w), x, y))
         return PART_CONTENT;
 
-    if (resizable(w) && !w->maximized && !w->fullscreen) {
+    if (resizable(w) && !w->maximized && !frameless(w)) {
         const int32_t corner = 16;
         int32_t edge = flat() ? FLAT_GRAB + side_size(w) : BORDER;
         int32_t edge_top = flat() ? FLAT_GRAB + 2 : 5;
@@ -608,7 +615,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
         c->windows++;                   /* window_destroy takes it back */
     /* Two frames only for a program's window (the desktop's own draw
      * into their surfaces directly). */
-    w->flags = flags & (c != NULL ? WM_FLAGS_KNOWN : WM_FLAG_RESIZABLE);
+    w->flags = flags & (c != NULL ? WM_FLAGS_ALL : WM_FLAG_RESIZABLE);
     w->app = c != NULL ? app_of_process(c->pid) : -1;
     copy_title(w->title, title);
     /* The program's icon if it named one; else its catalog icon. */
@@ -681,6 +688,7 @@ void window_destroy(struct window *w)
             stack[i] = stack[i + 1];
         stack_count--;
     }
+    vkeys_window_gone(w);                   /* the dock given back, keys let go */
     if (w->client == NULL) {
         gfx_surface_free(&w->shown);
     } else {
@@ -704,10 +712,11 @@ void window_destroy(struct window *w)
     if (was_focused)
         focused = NULL;
     memset(w, 0, sizeof *w);
-    /* Focus goes to the top window that is still showing. */
+    /* Focus goes to the top window that is still showing (never to a
+     * no-focus one: the on-screen keyboard). */
     if (was_focused)
         for (int i = stack_count - 1; i >= 0; i--)
-            if (!stack[i]->minimized) {
+            if (!stack[i]->minimized && !(stack[i]->flags & WM_FLAG_NO_FOCUS)) {
                 window_activate(stack[i]);
                 break;
             }
@@ -745,10 +754,15 @@ void window_activate(struct window *w)
     struct window *root = portal_root_window();
     if (root != NULL)
         w = root;
+    /* A WM_FLAG_NO_FOCUS window (the on-screen keyboard, vkeys.c) is
+     * raised and shown, but the keys stay where they are: clicking it
+     * types into the window one is working in. */
+    bool takes_keys = !(w->flags & WM_FLAG_NO_FOCUS);
     /* Already the visible, topmost, focused window (the usual case for a
      * click inside the window one is working in): nothing changes, so
      * nothing - the taskbar especially - needs repainting. */
-    if (!w->minimized && focused == w && stack_count > 0 && stack[stack_count - 1] == w)
+    if (!w->minimized && (focused == w || !takes_keys) && stack_count > 0 &&
+        stack[stack_count - 1] == w)
         return;
     bool restored = w->minimized;
     if (w->minimized) {
@@ -769,7 +783,8 @@ void window_activate(struct window *w)
         stack[stack_count - 1] = w;
         window_damage(w);
     }
-    set_focus(w);
+    if (takes_keys)
+        set_focus(w);
     bar_changed();
 }
 
@@ -803,7 +818,7 @@ void window_minimize(struct window *w)
     if (focused == w) {
         struct window *next = NULL;
         for (int i = stack_count - 1; i >= 0 && next == NULL; i--)
-            if (!stack[i]->minimized)
+            if (!stack[i]->minimized && !(stack[i]->flags & WM_FLAG_NO_FOCUS))
                 next = stack[i];
         set_focus(next);
     }
@@ -854,6 +869,8 @@ void windows_refit(const struct gfx_rect *contents)
         struct gfx_rect f;
         if (w->fullscreen) {
             f = gfx_rect_make(0, 0, desktop.width, desktop.height);
+        } else if (w->docked) {
+            f = vkeys_dock_rect(layout_base_work());   /* the strip under the work area */
         } else if (w->maximized) {
             f = area;
         } else if (w->snapped) {
@@ -878,7 +895,7 @@ void windows_refit(const struct gfx_rect *contents)
 
 void window_toggle_maximize(struct window *w)
 {
-    if (!has_maximize(w) || w->fullscreen)
+    if (!has_maximize(w) || w->fullscreen || w->docked)
         return;
     if (w->maximized) {
         w->maximized = false;
@@ -946,8 +963,9 @@ void window_restore(struct window *w)
     send_state(w, WM_EV_VISIBLE, true);
     window_damage(w);
     winlist_changed(w, WM_CHANGE_RESTORED);
-    /* Nothing had the focus (everything was minimized): it takes it. */
-    if (window_active() == NULL)
+    /* Nothing had the focus (everything was minimized): it takes it -
+     * unless it never takes the keys (WM_FLAG_NO_FOCUS). */
+    if (window_active() == NULL && !(w->flags & WM_FLAG_NO_FOCUS))
         set_focus(w);
     bar_changed();
 }
@@ -965,7 +983,7 @@ void window_restore(struct window *w)
  */
 void window_set_fullscreen(struct window *w, bool on)
 {
-    if (w->client == NULL || !resizable(w) || w->fullscreen == on)
+    if (w->client == NULL || !resizable(w) || w->fullscreen == on || w->docked)
         return;
     window_damage(w);
     if (on) {
@@ -984,7 +1002,7 @@ void window_set_fullscreen(struct window *w, bool on)
 
 void window_set_content_size(struct window *w, int32_t width, int32_t height)
 {
-    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
+    if (w->client == NULL || w->maximized || w->snapped || w->fullscreen || w->docked)
         return;
     /* The same bounds as a new window (window_new). */
     contents_bounds(&width, &height);
@@ -1312,7 +1330,7 @@ void window_draw(struct gfx_surface *s, const struct window *w)
         return;
     if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
         return;                         /* nothing of it in this repaint */
-    if (w->fullscreen) {
+    if (frameless(w)) {
         draw_contents(s, w, w->frame);  /* nothing round it */
         return;
     }

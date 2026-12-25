@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 7             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 8             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1344,6 +1344,10 @@ enum kui_drop_phase {
 /* 1.2: a frame is coming (kui_frames): source PROGRAM, .value the
  * monotonic nanoseconds at which the frame drawn now reaches the screen. */
 #define KUI_WHAT_FRAME     31
+/* 1.8: an on-screen keyboard's window (kui_keyboard_window) was told
+ * where its keys go: .raw is the platform's record (Kovalen: struct
+ * wm_keys_info, wm/wm.h), .value its reason (0: keys go to a window). */
+#define KUI_WHAT_KEY_TARGET 32
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1926,6 +1930,42 @@ int      kui_frames(kui_app *app, uint32_t msg);
 uint32_t kui_app_frames(const kui_app *app);
 int      kui_full_screen(kui_app *app, bool on);
 bool     kui_app_full_screen(const kui_app *app);
+
+/* 1.8: AN ON-SCREEN KEYBOARD (December 2026; the Virtual Keyboard,
+ * user/programs/vkeyboard; wm/protocol.h "THE ON-SCREEN KEYBOARD").
+ *
+ * kui_keyboard_window (in setup, before the window opens): the main
+ * window never takes the keys - clicking it leaves them with the window
+ * the person types into - and update gets `msg` (KUI_WHAT_KEY_TARGET)
+ * each time the platform says where keys would go or why they can't.
+ * kui_key_send: one key (a key code of abi/input.h; action as there: 1
+ * press, 0 release, 2 repeat), sent on kui_run's next turn, in order; -EAGAIN
+ * when KUI_KEYS_QUEUED wait, -EPERM without kui_keyboard_window. The
+ * desktop decides whether it is typed (only the system's own keyboard,
+ * the person present; refusals come back as KUI_WHAT_KEY_TARGET).
+ * kui_dock: keep the bottom of the screen, height_points high, for the
+ * main window (0: float again). kui_resize: ask for a new size of the
+ * main window, in points (a hint the desktop holds inside the screen).
+ * Headless (a self-test) nothing is sent: kui_app_keys_take hands the
+ * queued keys to the test, oldest first, and kui_app_dock /
+ * kui_app_resize_asked say what was asked. None is an element: no agent
+ * action reaches them, only the program's own code. */
+#define KUI_KEYS_QUEUED      64
+#define KUI_DOCK_MAX_POINTS  2048
+#define KUI_SIZE_MAX_POINTS  8192
+struct kui_key_sent {
+    uint32_t key;
+    uint32_t action;                    /* 1 press, 0 release, 2 repeat      */
+};
+int      kui_keyboard_window(kui_app *app, uint32_t msg);
+uint32_t kui_app_keyboard_window(const kui_app *app);
+int      kui_key_send(kui_app *app, uint32_t key, uint32_t action);
+size_t   kui_app_keys_take(kui_app *app, struct kui_key_sent *out, size_t max);
+int      kui_dock(kui_app *app, int32_t height_points);
+int32_t  kui_app_dock(const kui_app *app, uint32_t *serial);
+int      kui_resize(kui_app *app, int32_t width_points, int32_t height_points);
+uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points,
+                              int32_t *height_points);
 
 /*
  * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app

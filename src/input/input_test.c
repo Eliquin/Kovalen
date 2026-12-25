@@ -891,3 +891,30 @@ KTEST(every_keyboard_layout_name_is_one_the_kernel_knows)
         KCHECK(strcmp(keymap_description(map), keyboard_layouts[i].description) == 0);
     }
 }
+
+/* The on-screen keyboard's labels (keymap_level, December 2026): what is
+ * printed on a key at each level, dead accents marked, bad keys and
+ * levels answered with 0 - the user library compiles this same file, so
+ * the Virtual Keyboard shows exactly what the hardware keyboard types. */
+KTEST(keymap_levels_give_each_keys_printed_characters)
+{
+    const struct keymap *us = keymap_find("us"), *de = keymap_find("de");
+    KCHECK(us != NULL && de != NULL);
+    bool dead = true;
+    KCHECK_EQ(keymap_level(us, KEY_A, 0, &dead), 'a');
+    KCHECK(!dead);
+    KCHECK_EQ(keymap_level(us, KEY_A, 1, NULL), 'A');
+    KCHECK_EQ(keymap_level(us, KEY_2, 1, NULL), '@');
+    KCHECK_EQ(keymap_level(us, KEY_2, 2, NULL), 0);             /* no AltGr level */
+    KCHECK_EQ(keymap_level(de, KEY_Y, 0, NULL), 'z');
+    KCHECK_EQ(keymap_level(de, KEY_Q, 2, NULL), '@');
+    KCHECK_EQ(keymap_level(de, KEY_GRAVE, 0, &dead), '^');      /* a dead accent */
+    KCHECK(dead);
+    KCHECK_EQ(keymap_level(de, KEY_F1, 0, &dead), 0);
+    KCHECK(!dead);
+    KCHECK_EQ(keymap_level(us, KEY_COUNT, 0, &dead), 0);        /* out of range */
+    KCHECK_EQ(keymap_level(us, KEY_A, 4, &dead), 0);
+    KCHECK_EQ(keymap_level(NULL, KEY_A, 0, &dead), 0);
+    KCHECK_EQ(keymap_keypad_decimal(us), '.');
+    KCHECK_EQ(keymap_keypad_decimal(de), ',');
+}

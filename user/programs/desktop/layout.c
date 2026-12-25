@@ -29,11 +29,25 @@
 
 static bool loaded;
 
-static struct gfx_rect work_for(enum desktop_layout layout)
+static struct gfx_rect base_for(enum desktop_layout layout)
 {
     if (layout == LAYOUT_CLASSIC)
         return gfx_rect_make(0, 0, desktop.width, desktop.height - TASKBAR_HEIGHT);
     return panel_work_area();
+}
+
+/* The work area is the bar's rest less the docked on-screen keyboard's
+ * strip at its bottom (vkeys.c, WM_DOCK): maximized windows fit above. */
+static struct gfx_rect work_for(enum desktop_layout layout)
+{
+    struct gfx_rect r = base_for(layout);
+    r.h -= vkeys_dock_height();
+    return r;
+}
+
+struct gfx_rect layout_base_work(void)
+{
+    return base_for(desktop.layout);
 }
 
 static void layout_apply(enum desktop_layout layout)
@@ -53,12 +67,21 @@ static void layout_apply(enum desktop_layout layout)
 
 void layout_work_changed(void)
 {
-    if (!loaded || desktop.layout != LAYOUT_PANTHEON)
+    if (!loaded)
         return;
-    struct gfx_rect w = work_for(LAYOUT_PANTHEON);
+    struct gfx_rect w = work_for(desktop.layout);
     if (w.x != desktop.work.x || w.y != desktop.work.y || w.w != desktop.work.w ||
         w.h != desktop.work.h)
-        layout_apply(LAYOUT_PANTHEON);
+        layout_apply(desktop.layout);
+}
+
+void layout_refresh(void)
+{
+    if (!loaded) {
+        desktop.work = work_for(desktop.layout);
+        return;
+    }
+    layout_apply(desktop.layout);
 }
 
 void layout_load(void)

@@ -2016,7 +2016,8 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
                       (p->system_program ? PROCESS_DETAIL_SYSTEM : 0) |
                       (p->terminal != NULL ? PROCESS_DETAIL_TERMINAL : 0) |
                       (p->root_task ? PROCESS_DETAIL_ROOT_TASK : 0) |
-                      (p->command_line_cut ? PROCESS_DETAIL_CUT : 0);
+                      (p->command_line_cut ? PROCESS_DETAIL_CUT : 0) |
+                      (p->cred.agent != 0 ? PROCESS_DETAIL_AGENT : 0);
         out->children = p->child_count;
         out->ended_by = p->ended_by;
         result = 0;

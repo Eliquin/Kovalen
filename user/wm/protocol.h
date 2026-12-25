@@ -39,6 +39,11 @@
  *     and draws straight into the one the desktop is not showing, then
  *     flips: no copy in the program, no half-drawn frame. Below, at
  *     WM_FLIP.
+ *   - THE ON-SCREEN KEYBOARD (WM_FLAG_NO_FOCUS, WM_KEY_SEND, WM_DOCK,
+ *     WM_KEYBOARD_START; December 2026): a window that never takes the
+ *     keys, and the one program - the system's /bin/vkeyboard, started
+ *     by the desktop - whose keys the desktop types into the window
+ *     that has them. Below, at "THE ON-SCREEN KEYBOARD".
  *
  * WHO IS WHO
  * Every message carries its sender's process id, filled in by the kernel
@@ -69,8 +74,8 @@
 
 /*
  * MESSAGE NUMBERS are a shared name (PLAN.md section 2): requests count
- * up from 1, events from 101. Taken so far: requests 1-31, events
- * 101-130. Add new ones at the end of each list, never reuse a number.
+ * up from 1, events from 101. Taken so far: requests 1-35, events
+ * 101-133. Add new ones at the end of each list, never reuse a number.
  */
 
 #define WM_TITLE_MAX        64      /* bytes, UTF-8, including the '\0'      */
@@ -119,7 +124,11 @@
 /* Window flags (WM_CREATE). Others are refused (-EINVAL). */
 #define WM_FLAG_RESIZABLE   (1u << 0)   /* the user may resize/maximize it   */
 #define WM_FLAG_FLIP        (1u << 1)   /* two frames per buffer: WM_FLIP    */
-#define WM_FLAGS_KNOWN      (WM_FLAG_RESIZABLE | WM_FLAG_FLIP)
+#define WM_FLAG_NO_FOCUS    (1u << 2)   /* a click never makes it active: the
+                                           keys stay where they are (an
+                                           on-screen keyboard; below)       */
+#define WM_FLAGS_KNOWN      (WM_FLAG_RESIZABLE | WM_FLAG_FLIP)  /* version 1's */
+#define WM_FLAGS_ALL        (WM_FLAGS_KNOWN | WM_FLAG_NO_FOCUS) /* today's   */
 
 /* Every message starts with this. */
 struct wm_header {
@@ -177,6 +186,13 @@ enum wm_request {
     WM_PORTAL_SAVED,    /* 31: a save was finished (struct wm_portal_saved) */
     WM_MENUBAR,         /* 32: our window's menu bar titles (struct wm_menubar):
                            the panel may show them (KOVALEN LOOK, below) */
+    /* The on-screen keyboard (December 2026; "THE ON-SCREEN KEYBOARD"). */
+    WM_KEY_SEND,        /* 33: type a key into the window that has the keys
+                           (struct wm_key_send; /bin/vkeyboard only)       */
+    WM_DOCK,            /* 34: keep the screen's bottom edge for our keyboard
+                           window, or give it back (struct wm_dock)        */
+    WM_KEYBOARD_START,  /* 35: start (or bring up) the system's on-screen
+                           keyboard (struct wm_keyboard_start; no hello)   */
 };
 
 struct wm_hello {
@@ -804,6 +820,9 @@ enum wm_event_kind {
                                (struct wm_ev_menubar)                      */
     WM_EV_MENU_OPEN,        /* 132: open (or close) one of its menus
                                (struct wm_ev_menu_open)                    */
+    WM_EV_KEY_TARGET,       /* 133: where the on-screen keyboard's keys go
+                               now, or why they don't (struct
+                               wm_ev_key_target)                          */
 };
 
 struct wm_ev_welcome {
@@ -878,6 +897,23 @@ struct wm_ev_input {
     struct wm_header header;
     struct input_event event;
 };
+
+/* Since December 2026 (the on-screen keyboard): a WM_EV_INPUT that says
+ * where the event came from. The desktop sends it only for a key the
+ * on-screen keyboard typed; the person's own devices still send the
+ * plain wm_ev_input above, and a message that short means
+ * WM_INPUT_FROM_DEVICE. A program built before reads only the first
+ * part (its library takes messages at least that long), so the app
+ * interface's version 1 is unchanged. */
+struct wm_ev_input_from {
+    struct wm_ev_input input;
+    uint32_t origin;                /* WM_INPUT_FROM_*                       */
+    uint32_t reserved;              /* 0                                     */
+};
+#define WM_INPUT_FROM_DEVICE    0u  /* the person's keyboard or mouse        */
+#define WM_INPUT_FROM_KEYBOARD  1u  /* the system's on-screen keyboard
+                                       (/bin/vkeyboard; WM_KEY_SEND): a key
+                                       the person clicked on the screen     */
 
 struct wm_ev_state {                /* WM_EV_FOCUS and WM_EV_VISIBLE         */
     struct wm_header header;
@@ -1126,6 +1162,137 @@ struct wm_ev_drag_done {
     uint32_t reserved;
 };
 
+/*
+ * THE ON-SCREEN KEYBOARD (December 2026; the Virtual Keyboard app,
+ * user/programs/vkeyboard, docs/VKEYBOARD.md; desktop/vkeys.c)
+ *
+ * WM_FLAG_NO_FOCUS: a window that a click never makes active. It is
+ * raised and gets the pointer as any window does, but the keyboard focus
+ * stays with the window that had it - so a person can click keys on the
+ * screen while the text they type into keeps its caret. Any program may
+ * ask for it (a floating palette has the same need); such a window never
+ * gets keys of its own.
+ *
+ * WM_KEY_SEND: a key of the on-screen keyboard, pressed, repeated or let
+ * go. The desktop types it into the window that has the keys as an
+ * ordinary key event (WM_EV_INPUT, as a struct wm_ev_input_from with
+ * origin WM_INPUT_FROM_KEYBOARD),
+ * working out its character itself with the person's keyboard layout
+ * (the kernel's keymap, the one the hardware keyboard's keys go
+ * through), with the on-screen keyboard's own Shift, Ctrl, Alt, AltGr
+ * and Win held as it pressed them and its own Caps, Num and Scroll Lock.
+ * Nothing goes through the kernel's input: a key sent so is never Ctrl+
+ * Alt+Del, never the agents' stop key, never a desktop shortcut (Super,
+ * Alt+Tab, Alt+F4) - it reaches the active window and nothing else.
+ *
+ * The desktop takes a key only when ALL of these hold, and otherwise
+ * refuses it (docs/AI.md 3.1: the refusal says which rule decided):
+ *   1. the sender is the system's on-screen keyboard: /bin/vkeyboard from
+ *      the boot image (a system program), started by this desktop itself
+ *      (its child: the Applications menu, Run, WM_KEYBOARD_START) - the
+ *      way the desktop knows its portalk (portal.c). One started any
+ *      other way (from a terminal, by another program) is refused;
+ *   2. it runs as the person the desktop runs as (logged in), not as root,
+ *      and it is not an agent (docs/AGENTS.md: an agent has no screen and
+ *      no keyboard; PROCESS_DETAIL_AGENT says so);
+ *   3. `header.window` is its own WM_FLAG_NO_FOCUS window, shown (not
+ *      minimized);
+ *   4. the person's own pointer - the hardware's, which no program and
+ *      no agent can move - is on that window, or left it less than
+ *      WM_KEYS_POINTER_GRACE_MS ago: a key is sent because a person
+ *      clicked or hovered there, never by a program on its own;
+ *   5. a window of a program has the keys: not the desktop's own (Run,
+ *      its dialogs, the panel's pop-ups), not a system window (the file
+ *      chooser, an agent's question); while the root dialog is up every
+ *      key is refused ("Keys off: the system's password dialog is open"),
+ *      and while any other portalk window is up too ("system windows
+ *      take only real keys"); and never while the screen is locked or a
+ *      lock is on its way (WM_KEYS_LOCKED);
+ *   6. at most WM_KEYS_BURST keys at once, then WM_KEYS_PER_SECOND a
+ *      second (a stuck program can't flood a window).
+ * A refused key is answered with WM_EV_KEY_TARGET (below); a taken one
+ * is not answered. Keys the on-screen keyboard holds down are let go
+ * (released to the window that got them) when the keys move to another
+ * window, when a rule stops holding, and when the keyboard goes.
+ *
+ * WM_EV_KEY_TARGET: where the keys go now - the active window's title -
+ * or the rule that stops them, in the person's words. Sent to the
+ * on-screen keyboard when it opens its no-focus window, whenever the
+ * answer changes (another window takes the keys, its title changes, the
+ * root dialog comes up), after each refused key, and as the answer to
+ * WM_DOCK. Its `modifiers` are the on-screen keyboard's modifiers and
+ * locks as the desktop holds them (what its next key types with).
+ *
+ * WM_DOCK: keep the bottom `height` pixels of the work area for the
+ * sender's no-focus window (the same rules 1-3 as a key): the window
+ * becomes as wide as the screen, without a frame, along the bottom, and
+ * maximized windows fit above it (the work area shrinks). height 0 gives
+ * it back: the window gets a frame again, where it was before. At most
+ * half the work area; one dock at a time. The dock goes when the window
+ * closes or its program ends. Answered with WM_EV_KEY_TARGET
+ * (dock_height: what is kept now; a WM_EV_RESIZE follows for the size).
+ *
+ * WM_KEYBOARD_START: any program of the session (Settings > Accessibility,
+ * a launcher) asks the desktop to start the system's on-screen keyboard -
+ * as its own child, which is what rule 1 needs - or, when it runs, to
+ * show it. `how` WM_KEYBOARD_AS_SAVED, _DOCKED or _FLOATING. Needs no
+ * hello; not answered.
+ */
+#define WM_KEYBOARD_PROGRAM       "/bin/vkeyboard"
+#define WM_KEYS_POINTER_GRACE_MS  750u
+#define WM_KEYS_BURST             32u
+#define WM_KEYS_PER_SECOND        40u
+#define WM_KEYS_TEXT_MAX          96u   /* bytes of a reason, with the '\0'  */
+
+struct wm_key_send {
+    struct wm_header header;        /* window = the keyboard's own window    */
+    uint32_t key;                   /* enum key_code (abi/input.h)           */
+    uint32_t action;                /* KEY_ACTION_PRESS, _REPEAT, _RELEASE   */
+};
+
+struct wm_dock {
+    struct wm_header header;        /* window = the keyboard's own window    */
+    int32_t  height;                /* contents' height to keep, pixels; 0:
+                                       give it back                         */
+    uint32_t reserved;              /* 0                                     */
+};
+
+#define WM_KEYBOARD_AS_SAVED  0u
+#define WM_KEYBOARD_DOCKED    1u
+#define WM_KEYBOARD_FLOATING  2u
+struct wm_keyboard_start {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t how;                   /* WM_KEYBOARD_*                         */
+    uint32_t reserved;              /* 0                                     */
+};
+
+/* Why keys are not typed (wm_ev_key_target.reason). */
+enum wm_keys_reason {
+    WM_KEYS_ON = 0,                 /* they go to `title`                    */
+    WM_KEYS_NOT_KEYBOARD,           /* rule 1: not the system's keyboard     */
+    WM_KEYS_NOT_PERSON,             /* rule 2: root, another account, an agent */
+    WM_KEYS_NO_WINDOW,              /* rule 3: not its own shown no-focus window */
+    WM_KEYS_NOT_PRESENT,            /* rule 4: the person's pointer isn't on it */
+    WM_KEYS_NO_TARGET,              /* rule 5: no window has the keys        */
+    WM_KEYS_DESKTOP,                /* rule 5: the desktop's own window has them */
+    WM_KEYS_SYSTEM,                 /* rule 5: a system window has them      */
+    WM_KEYS_PASSWORD,               /* rule 5: the password dialog is up     */
+    WM_KEYS_TOO_FAST,               /* rule 6                                */
+    WM_KEYS_BAD_KEY,                /* a key code or action it can't type    */
+    WM_KEYS_LOCKED,                 /* the screen is locked                  */
+    WM_KEYS_REASON_COUNT
+};
+
+struct wm_ev_key_target {
+    struct wm_header header;        /* window = the keyboard's window        */
+    uint32_t reason;                /* enum wm_keys_reason                   */
+    uint32_t modifiers;             /* MOD_*: the keyboard's, as held now    */
+    uint32_t refused_key;           /* the key a refusal was for, or 0       */
+    int32_t  dock_height;           /* the bottom edge kept for it (0: none) */
+    char     title[WM_TITLE_MAX];   /* WM_KEYS_ON: the window keys go to     */
+    char     text[WM_KEYS_TEXT_MAX];/* the reason in words ("" when on)      */
+};
+
 /* The checks the desktop and the library make (user/wm/drag.c, in libkovalen): one path of
  * `length` bytes (0 or -EINVAL / -ENAMETOOLONG), and a whole list -
  * `count` paths filling `bytes` bytes of `data`, each with its '\0' (0,
@@ -1155,5 +1322,11 @@ _Static_assert(sizeof(struct wm_ev_window) <= PORT_MESSAGE_MAX, "message too big
 _Static_assert(sizeof(struct wm_ev_stats) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_present) <= PORT_MESSAGE_MAX, "message too big");
 _Static_assert(sizeof(struct wm_ev_input) <= PORT_MESSAGE_MAX, "message too big");
+_Static_assert(sizeof(struct wm_ev_input_from) == sizeof(struct wm_ev_input) + 8,
+               "message layout");
+_Static_assert(sizeof(struct wm_key_send) == 16, "message layout");
+_Static_assert(sizeof(struct wm_dock) == 16, "message layout");
+_Static_assert(sizeof(struct wm_keyboard_start) == 16, "message layout");
+_Static_assert(sizeof(struct wm_ev_key_target) == 184, "message layout");
 
 #endif

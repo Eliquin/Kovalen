@@ -1408,13 +1408,13 @@ static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[SETTINGS_SCENE_COUNT] = {
         [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xd1c5fa016a32da6eull },
-        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x85e3bac4a25efc70ull },
+        [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0xee7024fc99a6a641ull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x409aea4d74c5e29bull },
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
-        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x45263c544a1edf28ull },
+        [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x85b61674215f31a8ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {
         struct gfx_surface pic;

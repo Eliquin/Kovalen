@@ -180,6 +180,20 @@ Additions keep version 1 (old apps never send or expect them):
   job failed; the dialog said why), -EBUSY (a root dialog is open
   already), -EINVAL, -EPIPE. Nothing else can be run as root this way;
   wm/protocol.h "ROOT WORK" has the rules.
+* **The on-screen keyboard (December 2026)**: the window flag
+  `WM_FLAG_NO_FOCUS` (bit 2; `WM_FLAGS_ALL` is today's set, while
+  `WM_FLAGS_KNOWN` stays version 1's): a click never makes the window
+  active, so the keys stay where they were (a palette may use it too).
+  `WM_KEYBOARD_START` (35, `wm_keyboard_start()`) asks the desktop to
+  start or show the system's Virtual Keyboard; any app may send it.
+  `WM_KEY_SEND` (33) and `WM_DOCK` (34), with the event
+  `WM_EV_KEY_TARGET` (133), are the keyboard's own: the desktop refuses
+  them from any program but the system's `/bin/vkeyboard` it started
+  itself (wm/protocol.h "THE ON-SCREEN KEYBOARD", docs/VKEYBOARD.md). A
+  key it types reaches an app as an ordinary `WM_EV_INPUT`, sent as the
+  longer `struct wm_ev_input_from` with `origin` WM_INPUT_FROM_KEYBOARD;
+  the library gives it as `wm_event.input_origin` (an app built before
+  reads the first part only, and every key still works).
 
 ## 2. The SDK: `make app-sdk`
 
@@ -387,7 +401,8 @@ scroll bar for a custom element that scrolls itself, drawn and driven
 by `kui_scrollbar_paint` and `kui_scrollbar_pointer`; 1.5: high
 contrast, below; 1.6: scroll bars that work, `KUI_WHEEL_PASSES`; 1.7:
 `kui_act_value` sets a spin box, `wheel-passes` in the catalogue, an
-app's segment template owns its edges).
+app's segment template owns its edges; 1.8: an on-screen keyboard's
+`kui_keyboard_window`, `kui_key_send`, `kui_dock`, `kui_resize`).
 
 **High contrast (1.5, TK9).** A person can turn on Settings >
 Accessibility > High contrast. Every kui app then draws in "High

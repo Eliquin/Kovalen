@@ -189,6 +189,7 @@ int  command_split(char *line, const char **argv, size_t *argc);
 /* The same with the arguments apart (argv[0] is the program's name): file
  * names with spaces. 0 or error. */
 int  program_launch_argv(const char *program, const char *const *argv, size_t argc);
+int64_t program_launch_argv_pid(const char *program, const char *const *argv, size_t argc);
 /* The app a process belongs to (we started it), or -1. */
 int  app_of_process(int64_t pid);
 /* Collect programs that have finished; report crashes. */
@@ -312,6 +313,11 @@ struct window {
     int32_t             look_x[WM_MENUBAR_MAX], look_top;
     bool                scene_program;  /* the shell scene's stand-in app: a
                                            program's window for the look    */
+    /* The on-screen keyboard docked at the bottom (vkeys.c, WM_DOCK): no
+     * frame, the strip under the work area; dock_restore is the frame to
+     * go back to when it floats again. */
+    bool                docked;
+    struct gfx_rect     dock_restore;
 };
 
 /* All windows, bottom to top (minimized ones too). */
@@ -1008,6 +1014,32 @@ void portal_choose(struct client *c, const void *data, size_t size);
 void portal_save_finish(struct client *c, const void *data, size_t size);
 /* A program went: its open requests end (portal stopped, file dropped). */
 void portal_client_gone(int64_t pid);
+/* THE ON-SCREEN KEYBOARD (vkeys.c; wm/protocol.h). WM_KEY_SEND and
+ * WM_DOCK from a client (every rule checked there); WM_KEYBOARD_START
+ * (start /bin/vkeyboard as our child, or show the one running). The
+ * desktop tells it: a window was made or went, a client ended, the real
+ * pointer moved (rule 4), the screen was locked; vkeys_tick after every
+ * batch of events tells the keyboard where its keys go and lets go of
+ * keys held for a window that lost them. The dock: its height (0: none),
+ * whether w is the docked window, and its strip under `base`. */
+void vkeys_key_send(struct client *c, const struct wm_key_send *m);
+void vkeys_dock(struct client *c, const struct wm_dock *m);
+void vkeys_keyboard_start(uint32_t how);
+void vkeyboard_open(void);              /* the Applications menu's entry   */
+void vkeys_window_created(struct window *w);
+void vkeys_window_gone(struct window *w);
+void vkeys_client_gone(struct client *c);
+void vkeys_pointer(const struct input_event *e);
+void vkeys_screen_locked(void);
+void vkeys_tick(void);
+int32_t vkeys_dock_height(void);
+bool vkeys_is_dock(const struct window *w);
+struct gfx_rect vkeys_dock_rect(struct gfx_rect base);
+/* The work area without the dock (what it may take half of), and a
+ * refit of every window to the work area as it is now. */
+struct gfx_rect layout_base_work(void);
+void layout_refresh(void);
+
 /* WM_PORTAL_* from any sender: true if it was one (handle then used or
  * closed here), false if it is some other message. */
 bool portal_message(int64_t pid, const void *data, size_t size, int handle);
