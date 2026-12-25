@@ -707,11 +707,31 @@ and `process/posix_spawn{,p}.c`.
     another epoll is looked at, then its members' own wake-ups (their
     handles, readiness pipes, signal sets, nested epolls) join the outer
     wait, so it wakes at once too (K245). Each turn of a wait looks at
-    everything again, so such a wake-up only needs to be a hint. A member
-    added while someone already waits is seen at that wait's next wake-up.
-    `EPOLLONESHOT` is kept; `EPOLLET` is reported level-triggered -
-    correct for programs that read until EAGAIN, as edge-triggered use
-    requires, with more wake-ups; an entry whose fd was closed (or now
+    everything again, so such a wake-up only needs to be a hint. The
+    epoll's own pipe says "the list changed": `epoll_ctl` ADD or MOD puts
+    its byte while a thread waits in `epoll_wait`, which looks at the new
+    list at once (K645: .NET's socket engine waits before it adds its
+    sockets, and hung); with several threads waiting on one epoll one of
+    them sees it at once, the others at their next wake-up, and an epoll
+    inside a poll at that poll's next wake-up. `EPOLLONESHOT` is kept.
+    `EPOLLET` (K645): a reported condition of an edge-triggered entry is
+    neither reported nor waited for again until the program found nothing
+    to do on that side - a read, receive or accept on the descriptor that
+    said EAGAIN re-arms the read side, a write, send or connect that said
+    EAGAIN or EINPROGRESS the write side (`__kv_again`, a count per
+    descriptor and side, bumped by the read and write paths and
+    `__kv_dispatch`), a hang-up or error either - or `EPOLL_CTL_MOD`
+    re-arms it; such an EAGAIN on a descriptor that an edge-triggered
+    entry reported for also wakes the waiters of every epoll, which look
+    again (a thread already waiting would otherwise sleep through the
+    data). A closed descriptor (`close`, or replaced by `dup2`) leaves
+    every epoll at once, as on Linux - an entry left behind made the next
+    descriptor given the same number fail to be added (EEXIST). That is EPOLLET's contract ("read until EAGAIN, then
+    wait"), the one .NET, mio and libuv keep; reported level-triggered, an
+    idle connected socket (always writable) woke .NET's engine without end
+    (1012 ms of CPU in a second). A program that waits without having seen
+    EAGAIN may wait where Linux would report new data: EPOLLET forbids
+    that use. An entry whose fd was closed (or now
     names something else) is dropped, where Linux watches the open file
     while any duplicate lives (K245).
 * **memfd_create**: a file in `/dev/shm` with no name
@@ -1062,9 +1082,9 @@ dispatcher, so a program calling it directly gets the same answers.
 | `waitid` | **2 (done)** | `SYS_WAIT` for children started by posix_spawn; WNOWAIT EINVAL (K240) |
 | `epoll_create` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
 | `epoll_create1` | **3 (done)** | a layer object: an interest list polled with `HANDLE_WAIT`; ET reported level-triggered, closed fds dropped (events.c, K245) |
-| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLEXCLUSIVE accepted |
+| `epoll_ctl` | **3 (done)** | ADD/MOD/DEL on the layer's interest list (1024 entries); EPOLLONESHOT kept, EPOLLET edge-triggered by EAGAIN re-arming (section 5.6), EPOLLEXCLUSIVE accepted; ADD and MOD wake a waiting `epoll_wait` |
 | `epoll_pwait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), the mask set atomically with the wait as `ppoll`'s |
-| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`) |
+| `epoll_wait` | **3 (done)** | a poll of the interest list (`HANDLE_WAIT`), plus the epoll's "list changed" pipe |
 | `eventfd` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe (events.c) |
 | `eventfd2` | **3 (done)** | a layer object: a 64-bit counter and a readiness pipe; EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC |
 | `memfd_create` | **3 (done)** | a file in `/dev/shm` with no name (`FILE_UNNAMED`): an ordinary fd (read, write, ftruncate, mmap); no seals (K246) |

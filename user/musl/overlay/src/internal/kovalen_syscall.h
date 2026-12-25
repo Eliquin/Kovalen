@@ -136,6 +136,12 @@ long __kv_futex(long address, long op, long value, long timeout, long address2, 
 __attribute__((__visibility__("hidden")))
 long __kv_mmap(long address, long length, long prot, long flags, long fd, long offset);
 
+/* A read (writing 0) or write (1) on descriptor fd found nothing to do
+ * now (EAGAIN): an edge-triggered epoll entry for it may report again
+ * (src/kovalen/events.c, K645). Called only on EAGAIN. */
+__attribute__((__visibility__("hidden")))
+void __kv_again(long fd, int writing);
+
 /* read(2) on a file or pipe: one Kovalen call. Everything else (the
  * console, sockets, descriptors 0-2 not looked at yet, bad ones) goes
  * through the slow path. */
@@ -144,8 +150,12 @@ static __inline long __kv_read(long fd, long buffer, long size)
 	if ((unsigned long)fd < KV_FD_MAX) {
 		unsigned long long e = __atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED);
 		unsigned kind = KV_FD_KIND(e);
-		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_WRONLY))
-			return __kv_rw_err(__kv_raw3(KV_SYS_FILE_READ, KV_FD_HANDLE(e), buffer, size));
+		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_WRONLY)) {
+			long r = __kv_rw_err(__kv_raw3(KV_SYS_FILE_READ, KV_FD_HANDLE(e), buffer, size));
+			if (r == -11 /* EAGAIN */)
+				__kv_again(fd, 0);
+			return r;
+		}
 	}
 	return __kv_read_slow(fd, (void *)buffer, size);
 }
@@ -155,8 +165,12 @@ static __inline long __kv_write(long fd, long data, long size)
 	if ((unsigned long)fd < KV_FD_MAX) {
 		unsigned long long e = __atomic_load_n(&__kv_fds[fd], __ATOMIC_RELAXED);
 		unsigned kind = KV_FD_KIND(e);
-		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_RDONLY))
-			return __kv_rw_err(__kv_raw3(KV_SYS_FILE_WRITE, KV_FD_HANDLE(e), data, size));
+		if ((kind == KV_FD_FILE || kind == KV_FD_PIPE) && !(KV_FD_FLAGS(e) & KV_FDF_RDONLY)) {
+			long r = __kv_rw_err(__kv_raw3(KV_SYS_FILE_WRITE, KV_FD_HANDLE(e), data, size));
+			if (r == -11 /* EAGAIN */)
+				__kv_again(fd, 1);
+			return r;
+		}
 		if (kind == KV_FD_CONSOLE)
 			return __kv_raw3(KV_SYS_CONSOLE_WRITE, data, size, 0);
 	}

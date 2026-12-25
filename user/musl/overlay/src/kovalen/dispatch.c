@@ -248,8 +248,34 @@ hidden long __kv_futex(long address, long op, long value, long timeout, long add
 #define L_ARCH_SET_FS 0x1002
 #define L_ARCH_GET_FS 0x1003
 #define L_AT_FDCWD    (-100)
+#define L_EINPROGRESS 115
 
+static long dispatch(long n, long a, long b, long c, long d, long e, long f);
+
+/* Every out-of-line call. A read, receive or accept that found nothing
+ * (EAGAIN), or a write, send or connect that couldn't go on now (EAGAIN,
+ * EINPROGRESS), lets an edge-triggered epoll entry for that descriptor
+ * report again (events.c, K645) - the "until EAGAIN" that EPOLLET asks
+ * of a program is what re-arms it. */
 hidden long __kv_dispatch(long n, long a, long b, long c, long d, long e, long f)
+{
+	long r = dispatch(n, a, b, c, d, e, f);
+	if (r == -KE_AGAIN || r == -L_EINPROGRESS) {
+		switch (n) {
+		case SYS_read: case SYS_readv: case SYS_recvfrom: case SYS_recvmsg:
+		case SYS_accept: case SYS_accept4:
+			__kv_again(a, 0);
+			break;
+		case SYS_write: case SYS_writev: case SYS_sendto: case SYS_sendmsg:
+		case SYS_connect:
+			__kv_again(a, 1);
+			break;
+		}
+	}
+	return r;
+}
+
+static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
 	/* Descriptors (fd.c). read and write come here from a cancellation

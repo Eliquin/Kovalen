@@ -661,3 +661,33 @@ KTEST(csharp_gc_soak_keeps_its_regions_few)
     KCHECK(most > 0);
     KCHECK(most < PROCESS_MAX_REGIONS / 4);
 }
+
+/*
+ * Sockets, HttpClient, memory-mapped files, pipes, FileSystemWatcher and
+ * the console's keys (K645; user/csharp/cstests/Io.cs): TCP and UDP on
+ * 127.0.0.1 (blocking and .NET's epoll-driven async engine), a GET and a
+ * POST to a server of the test's own, a file mapped shared and read back
+ * from the file, an anonymous mapping, 256 kB through a pipe. What Kovalen
+ * hasn't must be refused with an exception, never faked or hung: IPv6 and
+ * Unix-domain sockets, named pipes (Unix-domain sockets in .NET), named
+ * mappings, FileSystemWatcher (no inotify), ReadKey without a terminal.
+ */
+KTEST(csharp_sockets_and_http_work_on_loopback)
+{
+    NEED_CSHARP_PROGRAMS();
+    const char *sockets[] = { "cstests", "sockets" };
+    run_part(ktest_ctx, sockets, 2, 120);
+    const char *http[] = { "cstests", "http" };
+    run_part(ktest_ctx, http, 2, 120);
+}
+
+KTEST(csharp_mapped_files_pipes_and_refusals_work)
+{
+    NEED_CSHARP_PROGRAMS();
+    const char *mapped[] = { "cstests", "mapped" };
+    run_part(ktest_ctx, mapped, 2, 60);
+    const char *pipes[] = { "cstests", "pipes" };
+    run_part(ktest_ctx, pipes, 2, 60);
+    const char *watcher[] = { "cstests", "watcher" };
+    run_part(ktest_ctx, watcher, 2, 60);
+}
