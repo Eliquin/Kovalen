@@ -141,6 +141,16 @@ static bool test_layout(void)
             CHECK(c.x[i + 1] == c.x[i] + c.w[i] && c.w[i] >= 0);
         if (lw >= 420)
             CHECK(c.x[COL_COUNT] <= lw && c.x[COL_COUNT] >= lw - 2);
+        /* K583: at 150% text the fixed columns grow by half, columns
+         * leave at half as much again; at 100% nothing changes. */
+        struct columns same, big;
+        columns_for_sized(lw, 100, &same);
+        CHECK(memcmp(&same, &c, sizeof c) == 0);
+        columns_for_sized(lw, 150, &big);
+        CHECK(big.w[COL_NUMBER] == 66 && big.w[COL_TIME] == 90);
+        CHECK((big.w[COL_YEAR] > 0) == (lw >= 900) && (big.w[COL_FORMAT] > 0) == (lw >= 1020));
+        if (lw >= 630)
+            CHECK(big.x[COL_COUNT] <= lw && big.x[COL_COUNT] >= lw - 2);
     }
     return true;
 }
@@ -1878,6 +1888,7 @@ static bool test_pictures(void)
         [MUSIC_SCENE_QUEUE_MENU] = { "queue-menu", 0x2a9db59f014cf4b9ull },
         [MUSIC_SCENE_PROPERTIES] = { "properties", 0x043fd7e648c459abull },
         [MUSIC_SCENE_FOLDERS]    = { "folders", 0xb9f75fe3e3be9e23ull },
+        [MUSIC_SCENE_SONGS_TEXT_150] = { "songs-text-150", 0xd0c1f922d533cdf6ull },
     };
     bool ok = true;
     for (int i = 0; i < MUSIC_SCENE_COUNT; i++) {

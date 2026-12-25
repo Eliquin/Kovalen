@@ -828,14 +828,31 @@ static void dialog_view(kui_ui *ui)
 
 /* --------------------------------------------------------- photo view -- */
 
+/* A height of text lines in points, `points` at 100% text, grown with
+ * the person's text size (K583: at 150% the title's two lines no longer
+ * fitted and were cut at the top). */
+static int32_t text_lines_h(kui_ui *ui, int32_t points)
+{
+    uint32_t size = kui_get_choices(ui)->text_size;
+    return size <= 100 ? points : (int32_t)((points * (int64_t)size + 99) / 100);
+}
+
+/* The bars' height: BAR_H at 100% text, taller by what the title's two
+ * lines grow. */
+static int32_t bar_h(kui_ui *ui)
+{
+    return BAR_H + text_lines_h(ui, 18 + 16) - (18 + 16);
+}
+
 static void title_block(kui_ui *ui, const char *title, const char *sub)
 {
-    kui_column(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(BAR_H),
+    kui_column(ui, KUI_KEY("title"), .width = KUI_GROW, .height = KUI_FIXED(bar_h(ui)),
                .pad = { .top = 7 }, .flags = KUI_CLIP) {
-        kui_text(ui, title, KUI_KEY("name"), .width = KUI_GROW, .height = KUI_FIXED(18),
-                 .font = KUI_FONT(KUI_F_STRONG));
-        kui_text(ui, sub, KUI_KEY("where"), .width = KUI_GROW, .height = KUI_FIXED(16),
-                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_text(ui, title, KUI_KEY("name"), .width = KUI_GROW,
+                 .height = KUI_FIXED(text_lines_h(ui, 18)), .font = KUI_FONT(KUI_F_STRONG));
+        kui_text(ui, sub, KUI_KEY("where"), .width = KUI_GROW,
+                 .height = KUI_FIXED(text_lines_h(ui, 16)), .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
     }
 }
 
@@ -844,7 +861,7 @@ static void title_block(kui_ui *ui, const char *title, const char *sub)
 static void photo_bar(kui_ui *ui, int32_t w, uint32_t background)
 {
     bool have = app_picture() != NULL || (app.anim.active && app.anim.index == app.current);
-    kui_row(ui, KUI_KEY("photo-bar"), .width = KUI_GROW, .height = KUI_FIXED(BAR_H),
+    kui_row(ui, KUI_KEY("photo-bar"), .width = KUI_GROW, .height = KUI_FIXED(bar_h(ui)),
             .pad = { .left = 6, .right = 6 }, .gap = 2, .align_y = KUI_CENTER,
             .background = KUI_ARGB(background), .name = "Tool bar") {
         tool(ui, CMD_GRID, GL_GRID, false);
@@ -1232,7 +1249,7 @@ static void photo_page(kui_ui *ui, int32_t w, const struct shades *sh, bool dark
 
 static void grid_bar(kui_ui *ui, int32_t w)
 {
-    kui_row(ui, KUI_KEY("grid-bar"), .width = KUI_GROW, .height = KUI_FIXED(BAR_H - 1),
+    kui_row(ui, KUI_KEY("grid-bar"), .width = KUI_GROW, .height = KUI_FIXED(bar_h(ui) - 1),
             .pad = { .left = 6, .right = 6 }, .gap = 2, .align_y = KUI_CENTER,
             .background = KUI_TOKEN(KUI_C_TOOLBAR), .name = "Tool bar") {
         if (app.current >= 0) {

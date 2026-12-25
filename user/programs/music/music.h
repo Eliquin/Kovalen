@@ -82,6 +82,9 @@ struct columns {
     int32_t w[COL_COUNT];
 };
 void columns_for(int32_t list_w, struct columns *c);
+/* The same at the person's text size (per cent): the fixed columns and
+ * the widths that drop columns grow with the text (K583). */
+void columns_for_sized(int32_t list_w, uint32_t text_size, struct columns *c);
 
 /* ------------------------------------------------------------ messages -- */
 
@@ -218,6 +221,8 @@ struct app {
 
     long      selected;                 /* row (or tile), -1 = none         */
     int32_t   main_w;                   /* the main area, points (MSG_WIDTH) */
+    int32_t   side_w;                   /* the sidebar: SIDE_W, more at a    */
+                                        /* bigger text size (K583); 0 at first */
     int32_t   window_w, window_h;       /* the window, points (for settings) */
     /* Dragging a queue row to reorder it. */
     long      drag_row;                 /* -1: none                         */
@@ -468,7 +473,9 @@ void  dialog_view(kui_ui *ui, struct art_ref *ref, struct kui_painter *painter);
 /* scenes.c */
 enum music_scene {
     MUSIC_SCENE_SONGS, MUSIC_SCENE_ALBUMS, MUSIC_SCENE_QUEUE_MENU,
-    MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS, MUSIC_SCENE_COUNT
+    MUSIC_SCENE_PROPERTIES, MUSIC_SCENE_FOLDERS,
+    MUSIC_SCENE_SONGS_TEXT_150,         /* the songs at 150% text (K583) */
+    MUSIC_SCENE_COUNT
 };
 #define MUSIC_SCENE_W 1040
 #define MUSIC_SCENE_H 680

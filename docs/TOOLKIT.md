@@ -454,7 +454,12 @@ system_choices` when something changed (and once right after
 window is resized by `WM_SET_SIZE`), reduce motion and the focus ring;
 an app that set its own `.theme` or `.scale` keeps them. Apps read the
 rest with `kui_get_choices(ui)` (Calendar's week start and date format,
-System Monitor's temperature unit). An app outside kui calls
+System Monitor's temperature unit). A width an app fixes in points at
+100% text grows with the text size through `kui_text_grown()`
+(`user/include/kui_textgrow.h`, K583): the width plus what its words
+grew, exactly the fixed width at 100% (Task Manager's buttons and
+columns, Music's buttons and sidebar, Calendar's view tabs, Kondensar's
+columns; Photos' bars grow with their two lines). An app outside kui calls
 `wm_system_choices()`, or `system_choices_load()` without a desktop.
 Settings shows only what takes effect today; the rest is reserved in the
 file's schema. Not yet following: the desktop's own panel and menus at

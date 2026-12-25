@@ -1557,14 +1557,14 @@ static bool test_golden(void)
         [PHOTOS_SCENE_PHOTO] = "photo", [PHOTOS_SCENE_INFO] = "info",
         [PHOTOS_SCENE_GRID] = "grid", [PHOTOS_SCENE_MENU] = "menu",
         [PHOTOS_SCENE_DELETE] = "delete", [PHOTOS_SCENE_MENUBAR] = "menubar",
-        [PHOTOS_SCENE_SLIDESHOW] = "slideshow",
+        [PHOTOS_SCENE_SLIDESHOW] = "slideshow", [PHOTOS_SCENE_TEXT_150] = "photo-text-150",
     };
     /* [dark][scene]: the light theme's (row 0), then the dark one's */
     static const uint64_t expected[2][PHOTOS_SCENE_COUNT] = {
         { 0x46d22759f5a842b9, 0x63e03b23537eee77, 0x04c952ceaa72d487, 0xed5e35032be21c94,
-          0xb522aaea918046c4, 0xe2c6431d4b245c3d, 0xff10c64a20ae30d9 },
+          0xb522aaea918046c4, 0xe2c6431d4b245c3d, 0xff10c64a20ae30d9, 0x39508e5b96d416e6 },
         { 0x170c0fbf544eb66a, 0x05bf19402e969722, 0x57064f64d7114360, 0xe7584d631896cfdb,
-          0x26576a611ca9fd0a, 0xe6f82b26b3d27cd5, 0x72997071beaf4d2b },
+          0x26576a611ca9fd0a, 0xe6f82b26b3d27cd5, 0x72997071beaf4d2b, 0x53a111a387d99e7c },
     };
     bool ok = true;
     for (int dark = 1; dark >= 0; dark--)

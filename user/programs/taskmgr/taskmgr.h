@@ -261,6 +261,11 @@ size_t   columns_to_words(uint32_t shown, const char **words, size_t max);
 #define NAME_MIN_WIDTH 150
 #define NAME_MAX_WIDTH 300
 void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT]);
+/* The same at the person's text size (per cent, 100-200): every width
+ * above, and Name's limits, grow with the text (K583). At 100 it is
+ * columns_layout. */
+void columns_layout_sized(uint32_t shown, int32_t available, uint32_t text_size,
+                          int32_t widths[COLUMN_COUNT]);
 
 /* Compare two rows by a column, ascending; 0 if equal in that column. */
 int  row_compare(const struct proc_row *a, const struct proc_row *b, enum column key);
@@ -1052,6 +1057,7 @@ size_t process_summary_text(int64_t pid, char *out, size_t size);
 enum { TASKMGR_SCENE_PROCESSES, TASKMGR_SCENE_MENU, TASKMGR_SCENE_CPU, TASKMGR_SCENE_MEMORY,
        TASKMGR_SCENE_SERVICES, TASKMGR_SCENE_TRAFFIC, TASKMGR_SCENE_RUN,
        TASKMGR_SCENE_CONTRAST,          /* the processes in high contrast (TK9) */
+       TASKMGR_SCENE_TEXT_150,          /* the processes at 150% text (K583)   */
        TASKMGR_SCENE_COUNT };
 int taskmgr_scene(int which, struct gfx_surface *out);
 /* The made-up machine in a headless window (980 x 660), its first frame

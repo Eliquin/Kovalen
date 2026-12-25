@@ -683,6 +683,7 @@ static void test_jobs(void)
 #define GOLDEN_KZ_EMPTY   0xf759119036dd41f8ull
 #define GOLDEN_KZ_ARCHIVE 0xd70ea85ec4595651ull
 #define GOLDEN_KZ_SHEET   0x94a459ddcb674d63ull
+#define GOLDEN_KZ_ARCHIVE_TEXT_150 0x954e140353da8ed1ull      /* K583 */
 
 /* One ustar header (POSIX.1-1988): name, mode, size and mtime in octal,
  * the checksum over the header with its own field as spaces. */
@@ -744,8 +745,9 @@ static void test_pictures(void)
     }
     static const struct { const char *name; uint64_t expected; } scenes[] = {
         { "empty", GOLDEN_KZ_EMPTY }, { "archive", GOLDEN_KZ_ARCHIVE }, { "sheet", GOLDEN_KZ_SHEET },
+        { "archive-text-150", GOLDEN_KZ_ARCHIVE_TEXT_150 },
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         CHECK(kzapp_scene(i, &s, tar) == 0, "scene %s", scenes[i].name);
         CHECK(golden_check("kondensar", scenes[i].name, &s, scenes[i].expected) == 0,
               "the picture %s", scenes[i].name);

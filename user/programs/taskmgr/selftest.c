@@ -483,6 +483,31 @@ static void test_columns(void)
     /* Name is added even when not asked for. */
     columns_layout(COLUMN_BIT(COLUMN_PID), 500, w);
     CHECK(w[COLUMN_NAME] > 0);
+    /* K583: at 150% text every column and Name's limits grow by half;
+     * at 100% it is columns_layout to the point. */
+    int32_t same[COLUMN_COUNT];
+    columns_layout(def, 900, w);
+    columns_layout_sized(def, 900, 100, same);
+    CHECK(memcmp(w, same, sizeof w) == 0);
+    columns_layout_sized(def, 1200, 150, same);     /* the others: 897 */
+    CHECK_EQ(same[COLUMN_PID], 96);
+    CHECK_EQ(same[COLUMN_STATUS], 195);
+    CHECK_EQ(same[COLUMN_NAME], 303);
+    columns_layout_sized(def, 3000, 150, same);
+    CHECK_EQ(same[COLUMN_NAME], 450);               /* its maximum, grown */
+    int32_t total = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        total += same[c];
+    CHECK_EQ(total, 3000);
+    /* narrow: lower priorities leave sooner than at 100% */
+    columns_layout_sized(def, 700, 150, same);
+    columns_layout(def, 700, w);
+    int shown_big = 0, shown_small = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        shown_big += same[c] > 0;
+        shown_small += w[c] > 0;
+    }
+    CHECK(shown_big < shown_small);
 }
 
 /* -------------------------------------------------------- process tree -- */
@@ -1944,6 +1969,35 @@ static void test_window(void)
     CHECK_EQ(app.speed, SPEED_SLOW);
     CHECK_STR(app.message, "Updating every 4 seconds.");
 
+    /* K583: at 150% text the header's buttons and the table's columns
+     * grow with their words (they were cut); back at 100% they are the
+     * reference pictures' widths again. */
+    win_key(a, '1', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+    struct kui_choices big = *kui_get_choices(ui);
+    big.text_size = 150;
+    CHECK(kui_app_follow(a, &big, NULL) >= 0);
+    win_step(a);
+    win_step(a);
+    const struct gfx_font *body = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+    struct gfx_rect run = { 0 }, end = { 0 }, memory = { 0 }, memory_100 = { 0 };
+    CHECK(body != NULL && kui_rect_of(ui, win_id(header_path, 4, "run", -1), &run));
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "end", -1), &end));
+    CHECK(kui_rect_of(ui, win_id(heads_path, 6, "head", COLUMN_MEMORY), &memory));
+    if (body != NULL) {
+        /* the icon (16), its gap (8) and 16 a side round the words */
+        CHECK(run.w >= gfx_text_width(body, "Run new task") + 56);
+        CHECK(end.w >= gfx_text_width(body, "End task") + 56);
+    }
+    big.text_size = 100;
+    CHECK(kui_app_follow(a, &big, NULL) >= 0);
+    win_step(a);
+    win_step(a);
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "run", -1), &run) && run.w == 150);
+    CHECK(kui_rect_of(ui, win_id(header_path, 4, "end", -1), &end) && end.w == 118);
+    CHECK(kui_rect_of(ui, win_id(heads_path, 6, "head", COLUMN_MEMORY), &memory_100));
+    CHECK(memory.w > memory_100.w);
+
     /* the commands: agents find F5 and Ctrl+Q; Ctrl+Q closes */
     app.scene_log[0] = '\0';
     win_key(a, 'q', KUI_MOD_CTRL);
@@ -1966,6 +2020,7 @@ static void test_pictures(void)
         [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
         [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
         [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
+        [TASKMGR_SCENE_TEXT_150]  = { "processes-text-150", 0xc7e57a7d73f88649ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;
