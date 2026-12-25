@@ -715,25 +715,36 @@ and `process/posix_spawn{,p}.c`.
     them sees it at once, the others at their next wake-up, and an epoll
     inside a poll at that poll's next wake-up. `EPOLLONESHOT` is kept.
     `EPOLLET` (K645): a reported condition of an edge-triggered entry is
-    neither reported nor waited for again until the program found nothing
-    to do on that side - a read, receive or accept on the descriptor that
-    said EAGAIN re-arms the read side, a write, send or connect that said
-    EAGAIN or EINPROGRESS the write side (`__kv_again`, a count per
-    descriptor and side, bumped by the read and write paths and
-    `__kv_dispatch`), a hang-up or error either - or `EPOLL_CTL_MOD`
-    re-arms it; such an EAGAIN on a descriptor that an edge-triggered
-    entry reported for also wakes the waiters of every epoll, which look
-    again (a thread already waiting would otherwise sleep through the
-    data). A closed descriptor (`close`, or replaced by `dup2`) leaves
-    every epoll at once, as on Linux - an entry left behind made the next
-    descriptor given the same number fail to be added (EEXIST). That is EPOLLET's contract ("read until EAGAIN, then
-    wait"), the one .NET, mio and libuv keep; reported level-triggered, an
-    idle connected socket (always writable) woke .NET's engine without end
-    (1012 ms of CPU in a second). A program that waits without having seen
-    EAGAIN may wait where Linux would report new data: EPOLLET forbids
-    that use. An entry whose fd was closed (or now
-    names something else) is dropped, where Linux watches the open file
-    while any duplicate lives (K245).
+    neither reported nor waited for again until that side re-arms. Linux
+    reports a new edge when new data or room comes, which the layer can't
+    see, so it re-arms where the program has done all there was: a read
+    or receive that said EAGAIN or gave fewer bytes than asked, or any
+    accept, re-arms the read side; a write or send that said EAGAIN or
+    took fewer bytes, or a connect that said EINPROGRESS, the write side
+    (`__kv_again`, a count per descriptor and side, bumped by the read,
+    write, socket and accept paths and `__kv_dispatch`); a hang-up or
+    error re-arms with either; `EPOLL_CTL_MOD` re-arms it too. The first
+    re-arm of a side an entry sits out also wakes the waiters of every
+    epoll, which look again (a thread already waiting would otherwise
+    sleep through the data); later ones don't, until the next report, so a
+    busy socket costs one wake-up per report. So "read until EAGAIN"
+    (.NET, mio, libuv) and "stop at a short read or write" (nginx) both
+    work, and an idle connected socket (always writable) isn't reported
+    without end, as it was level-triggered (1012 ms of CPU in a second in
+    .NET's engine; 2 ms now). A re-armed side that is still ready is
+    reported again where Linux would wait for new data: a spare wake-up,
+    which EPOLLET programs take. A closed descriptor (`close`, or replaced
+    by `dup2`) leaves every epoll at once, as on Linux - only its own
+    entries, matched by number and file, so a descriptor another thread
+    opens with the same number meanwhile keeps its entry; an ADD over an
+    entry left for an earlier file replaces it. A report after a wait goes
+    only to the entry that was looked at (an ADD number per entry), and
+    `epoll_ctl` and `epoll_wait` hold the epoll for the call, so a close
+    of it by another thread frees nothing under them (K645 review). An
+    entry whose fd was closed (or now names another file) is dropped,
+    where Linux watches the open file while any duplicate lives (K245);
+    `fcntl`'s flags (`O_NONBLOCK`, `FD_CLOEXEC`) don't make it another
+    file.
 * **memfd_create**: a file in `/dev/shm` with no name
   (`SYS_FILE_OPEN("/dev/shm", FILE_UNNAMED | FILE_READ | FILE_WRITE)`,
   K246): made and opened in one step under the file system's lock, so no

@@ -167,6 +167,10 @@ hidden long __kv_accept4(long fd, void *addr, unsigned *lenp, long flags)
 	struct socket_address peer;
 	__kv_std_resolve();
 	long n = KVB3(SYS_SOCKET, SOCKET_ACCEPT, h, &peer);
+	/* Taken or none waiting: an edge-triggered epoll entry for the
+	 * listener re-arms (events.c, K645), so a connection still queued,
+	 * or one that comes later, is reported. */
+	__kv_again(fd, 0);
 	if (n < 0)
 		return __kv_err(n);
 	if (flags & L_SOCK_NONBLOCK)
@@ -253,7 +257,9 @@ hidden long __kv_sendto(long fd, const void *data, long size, long flags, const 
 	r = addr ? KVB5(SYS_SOCKET, SOCKET_SENDTO, h, data, size, &a)
 	         : KVB4(SYS_SOCKET, SOCKET_SEND, h, data, size);
 	dontwait_end(h, dw);
-	return sock_err(r);
+	r = sock_err(r);
+	__kv_rearm(fd, 1, r, (unsigned long)size);      /* EPOLLET (events.c) */
+	return r;
 }
 
 /* One datagram (a UDP socket), by SOCKET_RECV_DATAGRAM, which also says
@@ -291,8 +297,25 @@ hidden long __kv_recvfrom(long fd, void *buffer, long size, long flags, void *ad
 	return recvfrom_flags(fd, buffer, size, flags, addr, alenp, 0);
 }
 
+static long recvfrom_core(long fd, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp, int *truncated);
+
+/* Every receive: EAGAIN or a short one re-arms an edge-triggered epoll
+ * entry (events.c, K645) - a datagram smaller than the buffer too, so
+ * the next one queued is reported. */
+/* (noinline: a function with a system call in it must be one libc.a
+ * names, or rust_check_program.sh refuses the program that links it) */
+__attribute__((__noinline__))
 static long recvfrom_flags(long fd, void *buffer, long size, long flags, void *addr,
                            unsigned *alenp, int *truncated)
+{
+	long r = recvfrom_core(fd, buffer, size, flags, addr, alenp, truncated);
+	__kv_rearm(fd, 0, r, (unsigned long)size);
+	return r;
+}
+
+static long recvfrom_core(long fd, void *buffer, long size, long flags, void *addr,
+                          unsigned *alenp, int *truncated)
 {
 	if (truncated)
 		*truncated = 0;

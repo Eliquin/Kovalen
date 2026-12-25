@@ -181,7 +181,9 @@ hidden long __kv_close(long fd)
 	unsigned long long e = __atomic_exchange_n(&__kv_fds[fd], 0, __ATOMIC_ACQ_REL);
 	if (e == 0)
 		return -KE_BADF;
-	__kv_epoll_forget(fd);              /* no epoll watches it now (K645) */
+	/* No epoll watches it now (K645) - forgotten before the unref, so
+	 * no descriptor opened meanwhile can name the same file. */
+	__kv_epoll_forget(fd, e);
 	entry_unref(e);
 	return 0;
 }
@@ -206,7 +208,7 @@ hidden long __kv_dup3(long old, long new_fd, long flags)
 	entry_ref(n);
 	unsigned long long previous = __atomic_exchange_n(&__kv_fds[new_fd], n, __ATOMIC_ACQ_REL);
 	if (previous != 0) {
-		__kv_epoll_forget(new_fd);  /* what it named is closed (K645) */
+		__kv_epoll_forget(new_fd, previous);    /* what it named is closed (K645) */
 		entry_unref(previous);
 	}
 	return new_fd;
@@ -414,21 +416,19 @@ static long rw_err(long r)
 static long read_slow(int fd, void *buffer, unsigned long size);
 static long write_slow(int fd, const void *data, unsigned long size);
 
-/* read and write's slow paths; EAGAIN re-arms an edge-triggered epoll
- * entry for fd (events.c, K645). */
+/* read and write's slow paths; EAGAIN or a short transfer re-arms an
+ * edge-triggered epoll entry for fd (events.c, K645). */
 hidden long __kv_read_slow(int fd, void *buffer, unsigned long size)
 {
 	long r = read_slow(fd, buffer, size);
-	if (r == -KE_AGAIN)
-		__kv_again(fd, 0);
+	__kv_rearm(fd, 0, r, size);
 	return r;
 }
 
 hidden long __kv_write_slow(int fd, const void *data, unsigned long size)
 {
 	long r = write_slow(fd, data, size);
-	if (r == -KE_AGAIN)
-		__kv_again(fd, 1);
+	__kv_rearm(fd, 1, r, size);
 	return r;
 }
 

@@ -4,7 +4,10 @@
  * pipe and a socket), waits that only a wake-up ends (a signalfd, nested
  * epolls: K245), memfd_create, /dev/null and /dev/zero, and
  * shm_open/shm_unlink shared between two programs (the parent and itself
- * started again as "shm-child"). Exits 0 only if everything holds.
+ * started again as "shm-child"). epoll's K645 checks: members added
+ * while a thread waits, EPOLLET (re-armed by EAGAIN, short transfers and
+ * accepts), closes meeting opens on one number, an epoll closed under a
+ * waiter. Exits 0 only if everything holds.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -583,6 +586,184 @@ static void check_socket_engine(void)
 	close(g.ep);
 }
 
+/* EPOLLET re-arms where Linux would see a new edge (K645 review): after a
+ * short read (an nginx-style program stops there, it doesn't read on to
+ * EAGAIN), a short write, and an accept - a listener that takes one
+ * connection and waits is told of the next one queued. A full read does
+ * not re-arm: there may be more, and the program reads on. */
+static void check_edges_like_linux(void)
+{
+	int ep = epoll_create1(0), p[2], q[2];
+	CHECK(ep >= 0 && pipe2(p, O_NONBLOCK) == 0 && pipe2(q, O_NONBLOCK) == 0);
+	struct epoll_event e = { .events = EPOLLIN | EPOLLET, .data.u64 = 1 }, out[4];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	char buf[4096];
+	CHECK(write(p[1], "abc", 3) == 3);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 1);
+	CHECK(read(p[0], buf, 100) == 3);               /* short: all there was */
+	CHECK(write(p[1], "d", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 1);  /* the new data */
+	CHECK(write(p[1], "ef", 2) == 2);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* reported, not read since */
+	CHECK(read(p[0], buf, 1) == 1);                 /* full: may be more */
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);
+	CHECK(read(p[0], buf, 100) == 2);               /* short */
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* re-armed, but empty */
+	CHECK(write(p[1], "g", 1) == 1);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 1);
+
+	/* A short write: the pipe is full there; room made later is news. */
+	e.events = EPOLLOUT | EPOLLET;
+	e.data.u64 = 2;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q[1], &e) == 0);
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2);
+	ssize_t w = 0;
+	long total = 0;
+	static char big[5000];          /* past PIPE_ATOMIC_MAX: may go in in part */
+	memset(big, 'x', sizeof big);
+	do {                            /* 5000 doesn't divide the pipe's size */
+		w = write(q[1], big, sizeof big);
+		total += w > 0 ? w : 0;
+	} while (w == (ssize_t)sizeof big && total < (64L << 20));
+	CHECK(w > 0 && w < (ssize_t)sizeof big);       /* stopped at a short write, no EAGAIN */
+	CHECK(read(q[0], buf, sizeof buf) == (ssize_t)sizeof buf);      /* room */
+	CHECK(epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 2 && (out[0].events & EPOLLOUT));
+
+	/* A listener: one accept, then the next connection queued is told. */
+	int lst = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+	socklen_t len = sizeof a;
+	CHECK(lst >= 0 && bind(lst, (struct sockaddr *)&a, sizeof a) == 0 && listen(lst, 4) == 0);
+	CHECK(getsockname(lst, (struct sockaddr *)&a, &len) == 0);
+	e.events = EPOLLIN | EPOLLET;
+	e.data.u64 = 3;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, lst, &e) == 0);
+	int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(c1 >= 0 && connect(c1, (struct sockaddr *)&a, sizeof a) == 0);
+	CHECK(c2 >= 0 && connect(c2, (struct sockaddr *)&a, sizeof a) == 0);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 3);
+	int s1 = accept(lst, 0, 0);
+	CHECK(s1 >= 0);
+	CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 3);   /* the second */
+	int s2 = accept(lst, 0, 0);
+	CHECK(s2 >= 0);
+	CHECK(epoll_wait(ep, out, 4, 0) == 0);          /* none left */
+	CHECK(accept(lst, 0, 0) == -1 && errno == EAGAIN);
+	close(s1);
+	close(s2);
+	close(c1);
+	close(c2);
+	close(lst);
+	close(p[0]);
+	close(p[1]);
+	close(q[0]);
+	close(q[1]);
+	close(ep);
+}
+
+/* fcntl's flags don't make a descriptor another file (K645 review): an
+ * entry added before O_NONBLOCK or FD_CLOEXEC was set still reports. */
+static void check_flags_keep_the_entry(void)
+{
+	int ep = epoll_create1(0), p[2];
+	CHECK(ep >= 0 && pipe(p) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 31 }, out[2];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(p[0], F_SETFD, FD_CLOEXEC) == 0);
+	CHECK(write(p[1], "k", 1) == 1);
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 31);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p[0], 0) == 0);  /* and it is still there */
+	close(p[0]);
+	close(p[1]);
+	close(ep);
+}
+
+/* Two threads open, add, remove and close descriptors on one epoll, so
+ * one's close and the other's open meet on the same number (K645
+ * review): a close takes only its own file's entry - never an entry the
+ * other thread just added (its DEL said ENOENT), and an entry left for
+ * the closed file never makes the new one's ADD fail (EEXIST). */
+struct churn {
+	int ep;
+	int bad;
+};
+
+static void *churn_loop(void *arg)
+{
+	struct churn *c = arg;
+	for (int i = 0; i < 20000; i++) {
+		int f[2];
+		if (pipe(f) != 0) {
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+			break;
+		}
+		struct epoll_event e = { .events = EPOLLIN, .data.u64 = (uint64_t)f[0] };
+		if (epoll_ctl(c->ep, EPOLL_CTL_ADD, f[0], &e) != 0)
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+		else if (epoll_ctl(c->ep, EPOLL_CTL_DEL, f[0], 0) != 0)
+			__atomic_add_fetch(&c->bad, 1, __ATOMIC_RELAXED);
+		close(f[0]);
+		close(f[1]);
+	}
+	return 0;
+}
+
+static void check_close_meets_open(void)
+{
+	struct churn c = { epoll_create1(0), 0 };
+	CHECK(c.ep >= 0);
+	pthread_t t[3];
+	for (int i = 0; i < 3; i++)
+		CHECK(pthread_create(&t[i], 0, churn_loop, &c) == 0);
+	for (int i = 0; i < 3; i++)
+		pthread_join(t[i], 0);
+	CHECK(c.bad == 0);
+	if (c.bad)
+		fprintf(stderr, "muslevents: %d adds or removes failed\n", c.bad);
+	close(c.ep);
+}
+
+/* An epoll closed by another thread while one waits on it (K645 review):
+ * the wait holds it, so nothing is freed under it, and it ends with the
+ * event that came, as on Linux. Before, the close unmapped the interest
+ * list the waiter then read. */
+struct closed_wait {
+	int ep;
+	int n;
+	uint64_t data;
+};
+
+static void *wait_on_closed(void *arg)
+{
+	struct closed_wait *w = arg;
+	struct epoll_event out[2];
+	w->n = epoll_wait(w->ep, out, 2, 5000);
+	if (w->n == 1)
+		w->data = out[0].data.u64;
+	return 0;
+}
+
+static void check_epoll_closed_while_waiting(void)
+{
+	int p[2];
+	struct closed_wait w = { epoll_create1(0), -2, 0 };
+	CHECK(w.ep >= 0 && pipe(p) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.u64 = 42 };
+	CHECK(epoll_ctl(w.ep, EPOLL_CTL_ADD, p[0], &e) == 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, 0, wait_on_closed, &w) == 0);
+	struct timespec ts = { 0, 50 * 1000000L };
+	nanosleep(&ts, 0);                              /* it waits */
+	CHECK(close(w.ep) == 0);
+	CHECK(epoll_ctl(w.ep, EPOLL_CTL_ADD, p[0], &e) == -1 && errno == EBADF);
+	CHECK(write(p[1], "c", 1) == 1);
+	pthread_join(t, 0);
+	CHECK(w.n == 1 && w.data == 42);
+	close(p[0]);
+	close(p[1]);
+}
+
 static void check_wakeups(void)
 {
 	sigset_t set;
@@ -655,6 +836,10 @@ static void check_wakeups(void)
 	check_added_while_waiting();
 	check_edge_triggered();
 	check_socket_engine();
+	check_edges_like_linux();
+	check_flags_keep_the_entry();
+	check_close_meets_open();
+	check_epoll_closed_while_waiting();
 }
 
 /* ------------------------------------------------------------ memfd -- */
