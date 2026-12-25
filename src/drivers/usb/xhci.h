@@ -100,8 +100,17 @@ void xhci_test_fake_stop(struct xhci *x);
  */
 struct xhci_fake_video {
     bool     camera, configured, active, broken;
+    bool     pages;                     /* its ring and buffers allocated  */
+    bool     needs_restart;             /* halted, for the thread's turn   */
     uint32_t pending, td_bytes, dci;
-    uint64_t completed, missed, overruns;
+    uint32_t endpoint_state;            /* its output context's state      */
+    uint64_t completed, missed, overruns, transaction, trb_errors;
+    uint32_t restarts, stop_retries, alt0_failures;
+    uint32_t bad_trb_control;           /* the refused TRB's last dword    */
+    uint32_t bad_trb_low, bad_trb_high; /* ...its address words, as kept   */
+    uint32_t bad_slot;                  /* ...its ring slot                */
+    uint32_t silent_halts;
+    uint64_t streams;
     uint32_t ep[5];                     /* its endpoint context, as configured */
     uint32_t trb_control;               /* the ring's first TRB               */
     uint32_t ports_off;                 /* broken cameras' ports turned off    */
@@ -115,6 +124,9 @@ int  xhci_test_fake_camera(struct xhci *x, const uint8_t *config, size_t length,
 int  xhci_test_fake_iso(struct xhci *x, uint32_t skip, uint32_t code, const void *data,
                         uint32_t bytes);
 void xhci_test_fake_video(struct xhci *x, struct xhci_fake_video *out);
+/* An event with `code` naming the stream ring's Link TRB (or, with
+ * `no_pointer`, no TRB at all), as a controller may report a TRB Error. */
+int  xhci_test_fake_iso_link(struct xhci *x, uint32_t code, bool no_pointer);
 void xhci_test_fake_unplug(struct xhci *x);
 /* The camera's device breaks (its control endpoint can't be recovered)
  * and the controller's thread retires it, as recover_endpoint's failure

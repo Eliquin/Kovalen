@@ -44,6 +44,14 @@ Kovalen would show ("Kovalen would show: YUY2 640x480 at 30 fps, setting
 - `Verdict: the camera can be used: <mode>[; privacy shutter CLOSED]
   [; switch off].`
 
+Under each camera, what its last stream met ("last stream: ... intervals
+delivered, ... missed, ... without an event, ... ring overruns", then
+every error count by completion code, how often the endpoint was started
+again, the first TRB the controller refused word for word with the
+endpoint's state, Stop retries and refused SET_INTERFACE 0 at the turn
+off, and why it ended on its own). After a failed or choppy picture on
+the Legion, send this part back: it says what the controller did (K715).
+
 A camera behind a USB hub is not read yet (K691): the report says so.
 
 ## 2. Streaming over xHCI
@@ -65,27 +73,54 @@ xhci-ring.c does the same). Only every 8th asks for an interrupt
 second costs 1000 interrupts.
 
 Each completion gives its payload to the UVC driver and is queued again
-at once. Errors (each counted, none fatal by itself):
+at once. Errors are counted (`camera report` shows every count) and none
+is fatal by itself; after any error the endpoint context's state is read
+back, as Linux's xhci-ring.c does:
 
 | Completion | What happens |
 |---|---|
 | Success, Short Packet | the payload goes up |
 | Missed Service (23) | that interval is lost (a named TD, or, with no TRB pointer, nothing to retire) |
-| an event naming a later TD | the earlier ones were lost (xHCI reports only the IOC ones) |
+| an event naming a later TD | the earlier ones were lost (counted "without an event") |
 | Ring Overrun / Underrun (15/14) | the doorbell is rung again |
-| Transaction, Babble, Data Buffer, Isoch/Bandwidth Overrun | the interval is lost; more than 1000 a second: given up |
-| Stall or anything else | given up: the camera layer tells the reader `-EIO` |
+| Transaction (4), Babble (3), Data Buffer (2), Isoch/Bandwidth Overrun (31/18) | the interval is lost, the stream goes on; given up only after more than 1000 bad intervals in a second that are also more than the good ones |
+| TRB Error (5) - also one naming the Link TRB or no TRB - or any error that left the endpoint Halted or in its Error state | the controller's thread starts the endpoint again (`recover_video`: Reset Endpoint if halted, Set TR Dequeue Pointer past every transfer, all 64 queued afresh); at most 3 times in 10 s, the 4th gives it up. The first refused TRB is kept word for word for the report |
+| Stall (6) | given up: the camera layer tells the reader `-EIO` |
+| no event for 200 ms and the endpoint reads Halted or Error | started again as above (a controller may write the state back after the event; counted "found halted with no event") |
 
-Stopping (`video_stop`): Stop Endpoint, SET_INTERFACE 0 (which turns the
-camera's light off), Configure Endpoint to drop it, and the pages freed.
-A controller that doesn't answer marks the device broken, and the pages
-stay with it (the controller may still write them) until the device is
-freed. An unplug (or a controller restart) marks the stream gone; the
-reader then gets `-EIO`.
+The refused TRB is kept with its ring slot (255 is the Link TRB) and its
+address as the offset in its page only: no physical address goes into
+the log or the report. A start that fails keeps the last stream's counts;
+they start again only once the endpoint is configured.
 
-When the stream is given up (a stall, an error flood), the controller's
+Stopping (`video_stop`; the order after the owner's Legion report of 24
+December 2026, where a stop freed the ring while the controller could
+still read it):
+
+1. The endpoint must be seen not running: Stop Endpoint, and its
+   context's state read back. A Context State Error is believed only if
+   the state says Stopped, Halted or Error; one that still says Running
+   (a host may answer so when the stop meets the endpoint starting;
+   Linux's xhci_handle_cmd_stop_ep stops it again too) is stopped
+   again, up to 4 times.
+2. Configure Endpoint drops it; it must succeed.
+3. Then SET_INTERFACE 0, which turns the camera's light off (Linux's
+   `usb_set_interface` also drops the endpoints first). Unanswered or
+   refused, it is tried once more, then logged and counted (K716):
+   nothing on the controller depends on it any more.
+
+If 1 or 2 fails, the device is broken (below): its pages are kept for
+good. **The stream's pages** (its ring and 64 buffers) are allocated at
+the camera's first start and then belong to the device: the next start
+reuses them, and they are freed only when its slot is disabled (Disable
+Slot stops every endpoint), or kept for good when that fails. No page a
+camera endpoint ever had goes back while the slot lives. An unplug (or a
+controller restart) marks the stream gone; the reader then gets `-EIO`.
+
+When the stream is given up (a stall, an error flood, an endpoint that
+keeps failing), the controller's
 thread can't call the driver back, so the camera layer's own thread
-(`camera-end`) stops it at once - SET_INTERFACE 0, the light off -
+(`camera-end`) stops it at once - as above, the light off -
 without waiting for the program to call; until then it stays listed as
 in use, with Stop. A camera whose device breaks (its control endpoint
 can't be recovered) has its slot disabled and its USB 2 port turned off
@@ -232,6 +267,20 @@ QEMU has no USB video device, so the camera is tested on fakes:
   (400 last-handle closes with a slow stop against a thread switching
   off, stopping and revoking), `xhci_dma_window_never_crosses_64_kib`,
   and `camera_switch_that_cant_be_read_keeps_the_camera_off`.
+- **KTESTs from the Legion report** (24 December 2026):
+  `a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error`
+  (1500 transaction errors among good intervals don't end it; a TRB
+  Error and a halt are started again, pictures come after; the 4th in
+  10 s ends it, the ender drops it, no page given back) and
+  `a_usb_camera_stop_never_frees_what_the_controller_can_reach` (a
+  Context State Error with the endpoint still running is stopped again;
+  the drop comes before SET_INTERFACE 0; an unanswered SET_INTERFACE 0
+  is tried again, then reported; the next start reuses the pages; an
+  endpoint that never stops breaks the device and every page is kept),
+  and from the review after them
+  `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt` (a TRB
+  Error naming the Link TRB or no TRB, a halt with no event, no physical
+  address kept, a failed start keeping the counts).
 - **KTESTs in `uvc_parse_test.c`**: descriptors (good and lying), probe
   round trips in all three UVC versions, and the payload assembler.
 - **Fuzzer `uvc`** (`make fuzz-drivers-uvc`; in `fuzz-check-drivers`):

@@ -610,6 +610,45 @@ static void put_fps(struct text *t, uint32_t interval)
         put(t, "%u.%02u", fps100 / 100, fps100 % 100);
 }
 
+/* What the last stream met (usb_video.h, struct usbv_stats): the counts
+ * the owner's report on real hardware sends back. */
+static void put_stream_stats(struct text *t, struct uvc_camera *c)
+{
+    struct usbv_stats st;
+    usbv_stream_stats(c->v, &st);
+    if (st.streams == 0) {
+        put(t, "  no stream since it came\n");
+        return;
+    }
+    put(t, "  last stream (%lu since it came): %lu intervals delivered, %lu missed, "
+        "%lu without an event, %lu ring overruns\n", (unsigned long)st.streams,
+        (unsigned long)st.completed, (unsigned long)st.missed, (unsigned long)st.unreported,
+        (unsigned long)st.ring_overruns);
+    put(t, "    errors: %lu transaction, %lu babble, %lu data buffer, %lu isoch overrun, "
+        "%lu bandwidth overrun, %lu TRB Error, %lu other (last code %u); "
+        "endpoint started again %u time%s (%u found halted with no event)\n",
+        (unsigned long)st.transaction,
+        (unsigned long)st.babble, (unsigned long)st.data_buffer,
+        (unsigned long)st.isoch_overrun, (unsigned long)st.bandwidth_overrun,
+        (unsigned long)st.trb_errors, (unsigned long)st.other_errors, st.last_error_code,
+        st.restarts, st.restarts == 1 ? "" : "s", st.silent_halts);
+    if (st.have_bad_trb && st.bad_slot == UINT32_MAX)
+        put(t, "    the first TRB Error named no TRB of the ring; endpoint state %u\n",
+            st.bad_state);
+    else if (st.have_bad_trb)
+        put(t, "    the first TRB the controller refused: ring slot %u%s, address offset "
+            "%03x, %08x %08x, endpoint state %u\n", st.bad_slot,
+            st.bad_slot == 255 ? " (the Link TRB)" : "", st.bad_trb[0], st.bad_trb[2],
+            st.bad_trb[3], st.bad_state);
+    if (st.stop_retries != 0 || st.alt0_failures != 0)
+        put(t, "    turning off: Stop Endpoint said \"context state\" while running %u "
+            "time%s; alternate setting 0 refused %u time%s (last code %u)\n",
+            st.stop_retries, st.stop_retries == 1 ? "" : "s", st.alt0_failures,
+            st.alt0_failures == 1 ? "" : "s", st.alt0_code);
+    if (st.ended[0] != '\0')
+        put(t, "    it ended on its own: %s\n", st.ended);
+}
+
 static void report(struct camera_device *dev, char *out, size_t size)
 {
     struct uvc_camera *c = camera_of(dev);
@@ -702,6 +741,7 @@ static void report(struct camera_device *dev, char *out, size_t size)
             (fn->problems & UVC_PROBLEM_ORPHAN) ? " a size without its format;" : "",
             (fn->problems & UVC_PROBLEM_NO_HEADER) ? " a streaming interface without a header;" : "");
     }
+    put_stream_stats(&t, c);
     if (c->dev.usable)
         put(&t, "  Kovalen would show: %s\n", c->dev.mode);
     else

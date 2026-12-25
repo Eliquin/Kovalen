@@ -48,7 +48,8 @@ struct usbv_sink {
     void *context;
     /* One payload (an isochronous service interval's bytes, possibly 0). */
     void (*payload)(void *context, const uint8_t *data, uint32_t length);
-    /* Packets were lost (a missed service interval, a transaction error). */
+    /* Packets were lost (a missed service interval, a transaction error,
+     * the endpoint started again after a halt). */
     void (*lost)(void *context);
     /* The stream can't go on (too many errors, the endpoint could not be
      * recovered): no more payloads come. */
@@ -65,6 +66,41 @@ struct usbv_stream_params {
     uint32_t bytes_per_interval;        /* uvc_alt_bytes                    */
 };
 
+/*
+ * What a stream met, for `camera report` (the owner's next test on the
+ * hardware tells us what the controller and camera really do). Counters
+ * start again at each usbv_stream_start and are kept after the stream
+ * ends, until the next start. The xHCI completion codes are named as in
+ * xHCI 1.2 table 6-90.
+ */
+struct usbv_stats {
+    uint64_t streams;                   /* started since the camera came   */
+    uint64_t completed;                 /* service intervals delivered     */
+    uint64_t missed;                    /* Missed Service (23)             */
+    uint64_t transaction;               /* USB Transaction Error (4)       */
+    uint64_t babble;                    /* Babble Detected (3)             */
+    uint64_t data_buffer;               /* Data Buffer Error (2)           */
+    uint64_t isoch_overrun;             /* Isoch Buffer Overrun (31)       */
+    uint64_t bandwidth_overrun;         /* Bandwidth Overrun (18)          */
+    uint64_t ring_overruns;             /* Ring Overrun/Underrun (15, 14)  */
+    uint64_t unreported;                /* transfers that got no event     */
+    uint64_t trb_errors;                /* TRB Error (5): a TRB refused    */
+    uint64_t other_errors;              /* any other code                  */
+    uint32_t last_error_code;           /* the last code that was no success */
+    uint32_t restarts;                  /* the endpoint halted, started again */
+    bool     have_bad_trb;              /* the first TRB the controller refused: */
+    uint32_t bad_trb[4];                /* its four dwords; the address in
+                                           dwords 0-1 as its page offset only */
+    uint32_t bad_slot;                  /* its slot in the ring (255: the Link
+                                           TRB), UINT32_MAX: not in the ring */
+    uint32_t silent_halts;              /* found halted with no event      */
+    uint32_t bad_state;                 /* the endpoint's state just then  */
+    uint32_t stop_retries;              /* Stop said "context state" while it ran */
+    uint32_t alt0_failures;             /* SET_INTERFACE 0 not done        */
+    uint32_t alt0_code;                 /* ...its last code                */
+    char     ended[72];                 /* why it ended on its own, or ""  */
+};
+
 /* 0, or -ENODEV (unplugged, broken), -EPIPE (the device refused: a
  * STALL), -EIO (another error or no answer), -EINVAL. `data` holds
  * `length` bytes (at most 4096). An IN answer shorter than asked reads
@@ -77,10 +113,14 @@ int  usbv_control(struct usbv *v, uint8_t type, uint8_t request, uint16_t value,
  * PLAN.md K692). */
 int  usbv_stream_start(struct usbv *v, const struct usbv_stream_params *p,
                        const struct usbv_sink *sink);
-/* Stop the endpoint, drop it, SET_INTERFACE(0) (the camera's light goes
- * off). The sink is never called again once this returns. Safe twice and
- * after the device is gone. */
+/* Make sure the endpoint is stopped, drop it, then SET_INTERFACE(0) (the
+ * camera's light goes off). The sink is never called again once this
+ * returns. The stream's ring and buffers are never freed here: they stay
+ * with the device until its slot is disabled (xhci.c, STREAM PAGES).
+ * Safe twice and after the device is gone. */
 void usbv_stream_stop(struct usbv *v);
+/* A copy of the stream's counters (zeros if no stream ever ran). */
+void usbv_stream_stats(struct usbv *v, struct usbv_stats *out);
 /* The speed the device runs at, and whether it is still there. */
 uint8_t usbv_speed(const struct usbv *v);
 /* uvc.c's last reference: frees the structure (the device must be gone
