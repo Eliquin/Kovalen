@@ -499,8 +499,43 @@ uint64_t client_window_pixels(const struct client *c)
     return sum;
 }
 
-bool window_budget_allows(const struct client *c, const struct window *replacing,
-                          int32_t width, int32_t height, uint32_t flags, bool full_screen)
+/*
+ * AN ACCOUNT'S BUDGET (wm/protocol.h, WM_ACCOUNT_SCREENS; owner, 25
+ * December 2026, K704). The program's budget alone lets one account run
+ * many programs (the desktop takes MAX_CLIENTS) and hold all their
+ * budgets at once. So every program of one uid also shares a second,
+ * larger budget. The uid is the kernel's (process_details at hello,
+ * main.c), never the program's word, and it is counted live from the
+ * window table like the program's, so a closed window or an ended
+ * program gives its pixels back at once and nothing can be left over.
+ * The system's own windows - the desktop's and the portal's (the file
+ * chooser, the root dialog) - are not counted and never refused by it,
+ * as with the kept slots.
+ */
+static bool system_client(const struct client *c)
+{
+    return c == NULL || portal_is_portal(c->pid);
+}
+
+uint64_t account_budget_pixels(void)
+{
+    return (uint64_t)WM_ACCOUNT_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t account_window_pixels(uint32_t uid)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const struct window *w = &windows[i];
+        if (w->used && !system_client(w->client) && w->client->uid == uid)
+            sum += window_pixels(w);
+    }
+    return sum;
+}
+
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
+                                        int32_t width, int32_t height, uint32_t flags,
+                                        bool full_screen)
 {
     if (full_screen) {
         width = desktop.width;
@@ -510,7 +545,8 @@ bool window_budget_allows(const struct client *c, const struct window *replacing
     }
     uint64_t frames = (flags & WM_FLAG_FLIP) ? 2 : 1;
     uint64_t wanted = (uint64_t)width * (uint64_t)height * frames;
-    uint64_t used = client_window_pixels(c);
+    /* What the window gives up, and what it keeps beside the new buffer. */
+    uint64_t mine = 0, kept = 0;
     if (replacing != NULL && replacing->client != NULL) {
         /*
          * The new buffer is made while the shown one is still mapped (it
@@ -523,15 +559,24 @@ bool window_budget_allows(const struct client *c, const struct window *replacing
             ? (uint64_t)replacing->shown.width * (uint64_t)replacing->shown.height * frames : 0;
         uint64_t next = replacing->next_memory != NULL
             ? (uint64_t)replacing->next.width * (uint64_t)replacing->next.height * frames : 0;
-        /* No bigger than it is: always allowed, even over the budget (the
+        /* No bigger than it is: always allowed, even over a budget (the
          * person maximized it); what it holds only goes down after. */
         if (wanted <= shown)
-            return true;
-        uint64_t mine = window_pixels(replacing);
-        used = used > mine ? used - mine : 0;
-        used += shown > next ? shown : next;
+            return BUDGET_FITS;
+        mine = window_pixels(replacing);
+        kept = shown > next ? shown : next;
     }
-    return used + wanted <= window_budget_pixels();
+    uint64_t used = client_window_pixels(c);
+    used = (used > mine ? used - mine : 0) + kept;
+    if (used + wanted > window_budget_pixels())
+        return BUDGET_PROGRAM;
+    if (system_client(c))
+        return BUDGET_FITS;
+    uint64_t account = account_window_pixels(c->uid);
+    account = (account > mine ? account - mine : 0) + kept;
+    if (account + wanted > account_budget_pixels())
+        return BUDGET_ACCOUNT;
+    return BUDGET_FITS;
 }
 
 bool window_slot_free(const struct client *c)
@@ -539,8 +584,7 @@ bool window_slot_free(const struct client *c)
     int used = 0;
     for (int i = 0; i < MAX_WINDOWS; i++)
         used += windows[i].used;
-    bool system = c == NULL || portal_is_portal(c->pid);
-    return used < (system ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
+    return used < (system_client(c) ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
 }
 
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,

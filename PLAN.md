@@ -1424,8 +1424,20 @@ the root dialog and the desktop's dialogs from opening. Now 8 of the
 portal's windows; a program's window past the rest is -ENFILE (KTEST
 `desktop_keeps_window_slots_for_the_file_chooser`: four `wmtest fill`
 programs get 120 between them, then the chooser opens and is cancelled).
-The budget is still per program, not per account, so many programs
-together can still hold 24 x 8 screens (K704: the owner's choice).
+The owner chose (25 December 2026, K704 option a) a second budget per
+account: every program of one uid shares `WM_ACCOUNT_SCREENS` (12)
+screens beside each program's own 8 - one program at its full 8 and
+room for the account's other apps, instead of 24 x 8 for one account.
+The uid is the kernel's (`process_details` when the program says hello),
+counted live from the window table like the program's budget; the
+desktop's and the portal's windows count against no account. A refusal
+is -EDQUOT, logged once per account. KTEST
+`desktop_window_budget_is_shared_by_an_account`: two programs of one
+ordinary account (`wmtest fill-big`), the second refused at the
+account's budget sooner than its own; a root program still gets as
+many as the first. The owner also confirmed (25 December 2026) that
+`WM_WINDOWS_PER_PROGRAM` may grow from 8 to 32 in the frozen app
+interface (`tools/app_interface.py` GROWS).
 (3) true - a resize's new buffer is made while the shown one stays
 mapped, but the budget counted only the new one; now it counts the
 larger of the shown and a pending buffer beside the new one, and a
@@ -1482,7 +1494,7 @@ Open, Save and Cancel in the chooser with this test's keys. No new
 parser of outside data, so no new fuzzer: a drag's paths are checked by
 the desktop and wm.c (`wm_drag_paths_check`), the clipboard's contents
 read by clipboard.c, and the flat layer only copies what they give.
-Open: K701-K704.
+Open: K701-K703.
 
 **The microphone and the Recorder (24 December 2026, wip/mic-recorder;
 owner's decision; docs/AUDIO.md): done in QEMU, not yet on the Legion.**
@@ -3804,7 +3816,7 @@ confirming.
 | K701 | Kovalen has no input method (IME): text comes as each key's character, with dead keys and AltGr applied by Kovalen's layouts, so languages that need composition (Chinese, Japanese, Korean) can't be typed in any app, and winit's `Ime` events never come. An IME belongs in the input layer and the desktop (a candidate window the system draws), then wm.h and the flat interface | Rust groundwork | open |
 | K702 | The clipboard has no "it changed" notification: a program that shows whether Paste is possible polls `clipboard_sequence` (kovalen-window: `clipboard::sequence`). A WM_EV_CLIPBOARD from the desktop (or a kernel wait on the sequence) if apps need it | Rust groundwork | open |
 | K703 | winit's file-drop mapping (`HoveredFile`, `DroppedFile`, `HoveredFileCancelled`) and the patched crates as a whole are run only by Kovalen-apps' glowmoth test, which drags nothing: `rustwindow` tests the kovalen-window drags under it. A winit test program on Kovalen's test image would need the patched crates there (K613: fetched) | Rust groundwork | open |
-| K704 | A program's window budget (32 windows, 8 screens of pixels) is per program, and the desktop takes 24 programs: one account running many programs can still make the desktop hold up to 24 x 8 screens of buffers (about 1.6 GB at 1920 x 1080; the system's own windows keep 8 slots of their own since the review, so the chooser and the root dialog still open). Options for the owner: (a) one budget per account (uid) across its programs; (b) one budget for all programs together, with the person's own windows first; (c) per app (catalog identity), so one app's many processes share one. (a) is the simplest and closes the gap for an ordinary account | Rust groundwork review | open |
+| K704 | A program's window budget (32 windows, 8 screens of pixels) is per program, and the desktop takes 24 programs: one account running many programs can still make the desktop hold up to 24 x 8 screens of buffers (about 1.6 GB at 1920 x 1080; the system's own windows keep 8 slots of their own since the review, so the chooser and the root dialog still open). Options for the owner: (a) one budget per account (uid) across its programs; (b) one budget for all programs together, with the person's own windows first; (c) per app (catalog identity), so one app's many processes share one. (a) is the simplest and closes the gap for an ordinary account  Closed (25 December 2026, wip/rust-ground; the owner chose (a)): `WM_ACCOUNT_SCREENS` 12 screens per uid beside the program's 8; KTEST `desktop_window_budget_is_shared_by_an_account` | Rust groundwork review | closed |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too) | shell, Settings | open |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too | Music | open |

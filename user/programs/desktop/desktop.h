@@ -361,10 +361,20 @@ void window_set_content_size(struct window *w, int32_t width, int32_t height);
  * (its buffers given back), or as a new one (NULL). */
 uint64_t window_budget_pixels(void);
 uint64_t client_window_pixels(const struct client *c);
+/* And an account's (WM_ACCOUNT_SCREENS), across every program of that
+ * uid: the most, and what they hold now. The desktop's own windows and
+ * the portal's are not counted (nor checked). */
+uint64_t account_budget_pixels(void);
+uint64_t account_window_pixels(uint32_t uid);
+enum window_budget {
+    BUDGET_FITS,                        /* within both                     */
+    BUDGET_PROGRAM,                     /* past the program's own          */
+    BUDGET_ACCOUNT,                     /* past its account's              */
+};
 /* May c (NULL: the desktop) have one more window now? An ordinary
  * program not when only the reserved slots are left (WINDOWS_RESERVED). */
 bool window_slot_free(const struct client *c);
-bool window_budget_allows(const struct client *c, const struct window *replacing,
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
                           int32_t width, int32_t height, uint32_t flags, bool full_screen);
 /* The topmost shown window is full screen: no panel or taskbar now. */
 bool windows_bar_hidden(void);

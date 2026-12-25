@@ -199,7 +199,8 @@ def newest_abi():
 # limits the system gives a program, which may only be raised: a program
 # built for a lower one stays inside it (wm.c's window table of the old
 # size refuses the window past it itself, -EMFILE) and never relies on
-# being refused at it (docs/APPS-SDK.md section 1).
+# being refused at it (docs/APPS-SDK.md section 1). WM_WINDOWS_PER_PROGRAM
+# went from 8 to 32 by the owner's decision (25 December 2026).
 GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM"}
 
 

@@ -42,6 +42,8 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "test/ktest.h"
+#include "proc/cred.h"
+#include "lib/errno.h"
 
 #define STEP_FILE "/tmp/wmtest-choose.step"
 
@@ -530,8 +532,9 @@ KTEST(paint_saves_and_opens_through_the_file_chooser)
  * own windows; this desktop has none open of its own at the start. */
 #define PROGRAM_WINDOWS 120
 
-/* The windows filler `n` got, or -1 (it wrote "COUNT ERROR"). */
-static int filled(int n, uint64_t ms)
+/* The windows filler `n` got, or -1 (it wrote "COUNT ERROR"); its last
+ * refusal in *error if asked. */
+static int filled_why(int n, uint64_t ms, int *error)
 {
     char path[48];
     ksnprintf(path, sizeof path, FILL_FILE "%d", n);
@@ -546,11 +549,23 @@ static int filled(int n, uint64_t ms)
     if (got <= 0)
         return -1;
     text[got] = '\0';
-    int count = 0;
-    for (int i = 0; text[i] >= '0' && text[i] <= '9'; i++)
+    int count = 0, i = 0;
+    for (; text[i] >= '0' && text[i] <= '9'; i++)
         count = count * 10 + (text[i] - '0');
+    if (error != NULL) {
+        int value = 0;
+        bool negative = text[i] == ' ' && text[i + 1] == '-';
+        for (i += negative ? 2 : 1; text[i] >= '0' && text[i] <= '9'; i++)
+            value = value * 10 + (text[i] - '0');
+        *error = negative ? -value : value;
+    }
     kprintf("chooser test: filler %d says \"%s\"\n", n, text);
     return count;
+}
+
+static int filled(int n, uint64_t ms)
+{
+    return filled_why(n, ms, NULL);
 }
 
 static void forget_fill(void)
@@ -599,5 +614,60 @@ KTEST(desktop_keeps_window_slots_for_the_file_chooser)
         KCHECK_EQ(finish(fillers[i], 30000), 0);
     stop_desktop(desktop);
     forget_steps();
+    forget_fill();
+}
+
+/* ------------------------------------- an account's budget (K704) -- */
+
+/* wmtest fill-big N as `cred`'s account; NULL if it can't start. */
+static struct process *start_big_filler(int n, struct cred cred)
+{
+    char number[4] = { (char)('0' + n), '\0' };
+    const char *argv[] = { "wmtest", "fill-big", number };
+    struct spawn_std std = { 0 };
+    struct process *p = NULL;
+    if (process_spawn_with("wmtest", argv, 3, NULL, "/", 0, &cred, &std, &p) < 0)
+        return NULL;
+    return p;
+}
+
+/* Every program of one account shares a budget of WM_ACCOUNT_SCREENS
+ * (12) screens, beside each program's own 8 (owner, 25 December 2026).
+ * Two programs of one ordinary account open the biggest flip windows
+ * the screen allows until refused: the first stops at its own budget,
+ * the second sooner, at the account's (-EDQUOT), although its own
+ * would have room. A program of another account (root) still gets as
+ * many as the first. */
+KTEST(desktop_window_budget_is_shared_by_an_account)
+{
+    if (screen_width() == 0)
+        return;
+    forget_fill();
+    struct process *desktop = start_desktop();
+    KCHECK(desktop != NULL);
+    struct process *fillers[3];
+    int count[3], error[3];
+    const struct cred creds[3] = { CRED_USER, CRED_USER, CRED_ROOT };
+    for (int i = 0; i < 3; i++) {
+        /* One at a time: each has its windows before the next starts. */
+        fillers[i] = start_big_filler(i, creds[i]);
+        KCHECK(fillers[i] != NULL);
+        error[i] = 0;
+        count[i] = filled_why(i, 60000, &error[i]);
+    }
+    /* The first: its own budget (a big flip window is more than one
+     * screen, so fewer than 8 of them). */
+    KCHECK(count[0] >= 2 && count[0] < 8);
+    KCHECK_EQ(error[0], -EDQUOT);
+    /* The second: refused sooner, by the account's. */
+    KCHECK(count[1] >= 1 && count[1] < count[0]);
+    KCHECK_EQ(error[1], -EDQUOT);
+    /* Another account: as many as the first. */
+    KCHECK_EQ(count[2], count[0]);
+    KCHECK_EQ(error[2], -EDQUOT);
+    KCHECK(put_file(FILL_DONE, ""));
+    for (int i = 0; i < 3; i++)
+        KCHECK_EQ(finish(fillers[i], 30000), 0);
+    stop_desktop(desktop);
     forget_fill();
 }

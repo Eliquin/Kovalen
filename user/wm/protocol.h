@@ -99,6 +99,22 @@
  */
 #define WM_WINDOWS_PER_PROGRAM 32
 #define WM_PROGRAM_SCREENS  8
+/*
+ * AN ACCOUNT'S WINDOWS (owner, 25 December 2026). Every program of one
+ * account (the uid the kernel gives the desktop, never the program's
+ * word) shares a second budget: their buffers together at most
+ * WM_ACCOUNT_SCREENS screens' worth, counted the same way. A WM_CREATE
+ * past it is -EDQUOT too, and a WM_SET_SIZE or WM_FULLSCREEN past it is
+ * not carried out (the desktop's log says so once per account). Without
+ * it one account could hold a program's budget once per program it runs
+ * (the desktop takes 24). 12 screens: one program at its full 8 and room
+ * for the account's other apps beside it - four screens of ordinary
+ * windows is far more than a session uses (a full-screen 1920 x 1080
+ * window is 8 MB; 12 screens at that size, 95 MB). The system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog)
+ * count against no account.
+ */
+#define WM_ACCOUNT_SCREENS  12
 
 /* Window flags (WM_CREATE). Others are refused (-EINVAL). */
 #define WM_FLAG_RESIZABLE   (1u << 0)   /* the user may resize/maximize it   */
@@ -835,7 +851,8 @@ struct wm_ev_created {
 struct wm_ev_failed {
     struct wm_header header;
     uint32_t request;
-    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT,
+    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT
+                                       (the program's or its account's),
                                        -ENFILE (the desktop's table is
                                        full but for the system's own)...  */
 };

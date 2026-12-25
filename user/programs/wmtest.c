@@ -38,6 +38,8 @@
  *   wmtest fill N   opens small windows until refused, writes how many
  *                   and the refusal to /tmp/wmtest-fill.N, and keeps them
  *                   until /tmp/wmtest-fill.done exists
+ *   wmtest fill-big N   the same with flip windows as big as the screen
+ *                   allows (an account's budget: proc_test.c)
  *   wmtest choose-full   with the desktop's table filled by programs: an
  *                   Open, which the kernel test cancels (Esc) - the
  *                   chooser's window must still open in the slots kept
@@ -2243,12 +2245,15 @@ static bool kill_blocked(void)
 #define FILL_FILE  "/tmp/wmtest-fill."
 #define FILL_DONE  "/tmp/wmtest-fill.done"
 
-static int fill_mode(const char *n)
+static int fill_mode(const char *n, bool big)
 {
     static struct wm_window *open[WM_WINDOWS_PER_PROGRAM];
     int count = 0, err = 0;
     while (count < WM_WINDOWS_PER_PROGRAM) {
-        struct wm_window *w = wm_window_open("wmtest fill", 64, 64, 0, "app", &err);
+        struct wm_window *w = big
+            ? wm_window_open("wmtest fill", WM_WINDOW_MAX_SIDE, WM_WINDOW_MAX_SIDE,
+                             WM_FLAG_FLIP | WM_FLAG_RESIZABLE, "app", &err)
+            : wm_window_open("wmtest fill", 64, 64, 0, "app", &err);
         if (w == NULL)
             break;
         open[count++] = w;
@@ -2550,7 +2555,9 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "choose-full") == 0)
         r = choose_full_mode();
     else if (argc == 3 && strcmp(argv[1], "fill") == 0)
-        return fill_mode(argv[2]);
+        return fill_mode(argv[2], false);
+    else if (argc == 3 && strcmp(argv[1], "fill-big") == 0)
+        return fill_mode(argv[2], true);
     else if ((argc == 4 || (argc == 5 && strcmp(argv[4], "delete") == 0)) &&
              strcmp(argv[1], "root") == 0)
         return root_mode(argv[2], argv[3], argc == 5);
@@ -2560,7 +2567,7 @@ int main(int argc, char **argv)
         printf("usage: wmtest [raw | gone | frames | stall | list | victim | list-flood |\n"
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
-               "              choose-gone | choose-full | fill N]\n"
+               "              choose-gone | choose-full | fill N | fill-big N]\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;

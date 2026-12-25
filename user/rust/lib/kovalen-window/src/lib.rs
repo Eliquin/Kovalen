@@ -74,6 +74,9 @@ const ABI_VERSION: u32 = 3;
 /// together (WM_PROGRAM_SCREENS).
 pub const WINDOWS_PER_PROGRAM: u32 = 32;
 pub const PROGRAM_SCREENS: u32 = 8;
+/// How many screens' worth of pixels all the windows of one account's
+/// programs may hold together (WM_ACCOUNT_SCREENS).
+pub const ACCOUNT_SCREENS: u32 = 12;
 
 /// Without a desktop, the longest single wait (other threads get the lock
 /// between slices).
@@ -462,8 +465,9 @@ pub fn open(title: &str, width: u32, height: u32, resizable: bool) -> Result<Win
             match -r {
                 EMFILE => "cannot open a window: this program has as many open as Kovalen allows (32)",
                 EDQUOT => {
-                    "cannot open a window: this program's windows would hold more pixels than \
-                     Kovalen allows one program (8 screens); close or shrink one"
+                    "cannot open a window: the windows would hold more pixels than Kovalen \
+                     allows one program (8 screens) or all of one account's programs (12 \
+                     screens); close or shrink one"
                 }
                 ENFILE => {
                     "cannot open a window: the desktop has as many open as it allows; \
