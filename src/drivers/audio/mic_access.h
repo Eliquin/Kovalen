@@ -86,8 +86,10 @@ size_t mic_apps(uint32_t viewer, struct audio_mic_app *out, size_t max,
  * asked about is refused anyway, and spends no row), -ENOSPC (deny: the
  * table or the account's share is full). The caller checked who may
  * (proc/syscall_audio.c) and ends the subject's streams
- * (capture_stop_subject). */
-int  mic_set(uint32_t uid, const char *subject, bool deny);
+ * (capture_stop_subject). `by_person`: the person's change, on disk when
+ * this returns; false: the program denying itself, written paced (K669,
+ * security/device_access.c "WHEN IT IS WRITTEN"). */
+int  mic_set(uint32_t uid, const char *subject, bool deny, bool by_person);
 
 /* The store's text (pure; tested): mic_format writes the table, mic_parse
  * reads one - every line checked, the whole refused (-EINVAL) if any line

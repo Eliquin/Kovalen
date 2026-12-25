@@ -157,8 +157,9 @@ a revoke, the ender) takes it with `kobject_try_get`, leaving it alone at
 ## 5. Who may use the camera
 
 The microphone's rules (docs/AUDIO.md section 3), with answers of their
-own in the security store's `camera` file (safe saves, at most one
-write a second):
+own in the security store's `camera` file (safe saves; the person's
+answers and changes written at once, a program denying itself at most
+once a second, K669):
 
 - A program is allowed only by the person, by its subject ("app:NAME",
   "bin:NAME", "path:/its/path"). The first time it asks (CAMERA_ASK);

@@ -297,7 +297,7 @@ static int64_t set_call(uint64_t subject_user, uint64_t deny, uint64_t uid)
         if (uid != me.uid && !cred_is_root(&me))
             return -EPERM;              /* the person's own account only */
     }
-    int err = cam_set((uint32_t)uid, subject, deny == 1);
+    int err = cam_set((uint32_t)uid, subject, deny == 1, !own);    /* own: paced (K669) */
     if (err < 0)
         return err;
     if (!own)

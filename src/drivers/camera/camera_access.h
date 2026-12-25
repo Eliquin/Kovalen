@@ -35,7 +35,7 @@ int  cam_answer(uint32_t id, unsigned answer, uint32_t answerer,
                 const struct devaccess_window *window);
 size_t cam_apps(uint32_t viewer, struct camera_app *out, size_t max,
                 bool (*in_use)(uint32_t uid, const char *subject));
-int  cam_set(uint32_t uid, const char *subject, bool deny);
+int  cam_set(uint32_t uid, const char *subject, bool deny, bool by_person);  /* as mic_set */
 /* The store's text, for the tests. */
 size_t cam_format(const struct devaccess_entry *entries, size_t count, char *out, size_t size);
 int    cam_parse(const char *text, size_t length, struct devaccess_entry *out, size_t max,
@@ -43,5 +43,6 @@ int    cam_parse(const char *text, size_t length, struct devaccess_entry *out, s
 
 void     cam_test_reset(bool persist);
 uint64_t cam_test_writes(void);
+bool     cam_test_save_pending(void);       /* a paced write waiting */
 
 #endif

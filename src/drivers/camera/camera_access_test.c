@@ -18,6 +18,8 @@
 #include "security/security.h"
 #include "lib/kprintf.h"
 #include "abi/file.h"
+#include "mm/kheap.h"
+#include "sched/thread.h"
 
 static uint32_t camera_question_for(uint32_t uid, const char *subject)
 {
@@ -53,17 +55,76 @@ KTEST(camera_rules_follow_the_persons_answers_apart_from_the_microphones)
     struct audio_mic_question mq[AUDIO_MIC_QUESTIONS_MAX];
     KCHECK_EQ(mic_questions(0, mq, AUDIO_MIC_QUESTIONS_MAX), 0);
     /* Settings: deny (with the camera's words), then forget. */
-    KCHECK_EQ(cam_set(1000, "app:cameraapp", true), 0);
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", true, true), 0);
     KCHECK_EQ(cam_access(1000, "app:cameraapp", &quiet, rule, sizeof rule),
               CAMERA_ACCESS_DENIED);
     KCHECK(strstr(rule, "Camera") != NULL);
-    KCHECK_EQ(cam_set(1000, "app:cameraapp", false), 0);
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", false, true), 0);
     KCHECK_EQ(cam_access(1000, "app:cameraapp", &quiet, rule, sizeof rule),
               CAMERA_ACCESS_NOT_ASKED);
     struct camera_app apps[4];
     KCHECK_EQ(cam_apps(1000, apps, 4, NULL), 0);
     cam_test_reset(false);
     mic_test_reset(false);
+}
+
+/* The camera's file as it is now: its rows into out, how many in *count. */
+static bool camera_file_rows(struct devaccess_entry *out, size_t max, size_t *count)
+{
+    void *data = NULL;
+    size_t size = 0;
+    *count = 0;
+    if (security_store_read(CAMERA_STORE_NAME, DEVACCESS_STORE_MAX, &data, &size) != 0)
+        return false;
+    bool ok = cam_parse(data, size, out, max, count) == 0;
+    kfree(data);
+    return ok;
+}
+
+/* K669 for the camera's store (the same code as the microphone's): the
+ * person's answer and Settings changes are in the file when the call
+ * returns, a program denying itself is paced, a no-op writes nothing. */
+KTEST(camera_store_writes_the_persons_changes_at_once)
+{
+    cam_test_reset(true);
+    char path[FILE_PATH_MAX];
+    if (!security_store_path(path)) {
+        kprintf("  SKIPPED: no security store in this run\n");
+        cam_test_reset(false);
+        return;
+    }
+    struct devaccess_entry read[4];
+    size_t count = 0;
+    KCHECK_EQ(cam_ask(1000, "app:cameraapp", 42, "cameraapp"), 0);
+    uint64_t before = cam_test_writes();
+    KCHECK_EQ(cam_answer(camera_question_for(1000, "app:cameraapp"), CAMERA_ALLOW, 1000, NULL), 0);
+    KCHECK_EQ(cam_test_writes() - before, 1);
+    KCHECK(!cam_test_save_pending());
+    KCHECK(camera_file_rows(read, 4, &count));
+    KCHECK(count == 1 && read[0].allowed);
+    /* The program denies itself: paced - waiting, not written yet (the
+     * answer's write was just now). */
+    before = cam_test_writes();
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", true, false), 0);
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", true, false), 0);       /* no-op */
+    KCHECK(cam_test_writes() - before <= 1);
+    for (int i = 0; i < 250 && cam_test_save_pending(); i++)
+        thread_sleep_ms(20);
+    KCHECK(!cam_test_save_pending());
+    KCHECK_EQ(cam_test_writes() - before, 1);
+    KCHECK(camera_file_rows(read, 4, &count));
+    KCHECK(count == 1 && !read[0].allowed);
+    /* Denied already, by the person: nothing written. */
+    before = cam_test_writes();
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", true, true), 0);
+    KCHECK_EQ(cam_test_writes() - before, 0);
+    KCHECK(!cam_test_save_pending());
+    /* Forgotten in Settings: at once; the file is left empty. */
+    KCHECK_EQ(cam_set(1000, "app:cameraapp", false, true), 0);
+    KCHECK_EQ(cam_test_writes() - before, 1);
+    KCHECK(camera_file_rows(read, 4, &count));
+    KCHECK_EQ(count, 0);
+    cam_test_reset(false);
 }
 
 KTEST(camera_store_has_its_own_header_and_refuses_the_microphones)
