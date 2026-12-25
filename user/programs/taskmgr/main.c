@@ -332,6 +332,7 @@ void app_toggle_column(enum column c)
 void app_reset_columns(void)
 {
     app.columns = columns_default();
+    memset(app.column_widths, 0, sizeof app.column_widths);     /* K538 */
 }
 
 void app_set_grouped(bool grouped)
@@ -707,6 +708,8 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name)
  *   view.navigation    the left rail with labels (true) or icons only
  *   view.speed         fast | normal | slow | paused
  *   processes.columns  the columns shown: [name, pid, status, ...]
+ *   processes.widths   the columns the person sized by dragging their
+ *                      headings' edges: [cpu:90, name:240] (K538)
  *   processes.sort     a column's word
  *   processes.descending
  *   processes.grouped  in groups (yours / Kovalen processes / others')
@@ -762,6 +765,9 @@ static void load_settings(struct settings *s)
         column_keys[c] = column_info[c].key;
     app.sort_key = (enum column)setting_choice(s, "processes", "sort", column_keys,
                                                COLUMN_COUNT, COLUMN_NAME);
+    const char *width_words[COLUMN_COUNT];
+    size_t widths = settings_get_list(s, "processes", "widths", width_words, COLUMN_COUNT);
+    columns_widths_from_words(width_words, widths, app.column_widths);
     app.sort_descending = settings_get_bool(s, "processes", "descending", false);
     app.grouped = settings_get_bool(s, "processes", "grouped", true);
     app.collapsed = folded_groups(s);
@@ -830,6 +836,22 @@ static void save_settings(struct settings *s)
         const char *words[COLUMN_COUNT];
         size_t n = columns_to_words(app.columns, words, COLUMN_COUNT);
         settings_set_list(s, "processes", "columns", words, n);
+    }
+    /* The dragged widths (K538): written only when they changed. */
+    const char *width_words[COLUMN_COUNT];
+    size_t width_n = settings_get_list(s, "processes", "widths", width_words, COLUMN_COUNT);
+    int32_t saved_widths[COLUMN_COUNT];
+    columns_widths_from_words(width_words, width_n, saved_widths);
+    if (memcmp(saved_widths, app.column_widths, sizeof saved_widths) != 0) {
+        char texts[COLUMN_COUNT][24];
+        const char *items[COLUMN_COUNT];
+        size_t n = columns_widths_to_words(app.column_widths, texts, COLUMN_COUNT);
+        for (size_t i = 0; i < n; i++)
+            items[i] = texts[i];
+        if (n == 0)
+            settings_remove(s, "processes", "widths");
+        else
+            settings_set_list(s, "processes", "widths", items, n);
     }
     if (window_w != settings_get_int(s, "window", "width", WINDOW_W_DEFAULT))
         settings_set_int(s, "window", "width", window_w);

@@ -443,7 +443,7 @@ static void test_columns(void)
 
     /* Layout: wide enough for all chosen ones -> they add up exactly. */
     int32_t w[COLUMN_COUNT];
-    columns_layout(def, 900, w);
+    columns_layout(def, NULL, 900, w);
     int32_t sum = 0;
     bool chosen_shown = true;
     for (int c = 0; c < COLUMN_COUNT; c++) {
@@ -455,7 +455,7 @@ static void test_columns(void)
     CHECK_EQ(sum, 900);
     CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH && w[COLUMN_NAME] <= NAME_MAX_WIDTH);
     /* Very wide: Name stops at its maximum, the rest share the extra. */
-    columns_layout(def, 3000, w);
+    columns_layout(def, NULL, 3000, w);
     CHECK_EQ(w[COLUMN_NAME], NAME_MAX_WIDTH);
     sum = 0;
     for (int c = 0; c < COLUMN_COUNT; c++)
@@ -464,7 +464,7 @@ static void test_columns(void)
     CHECK(w[COLUMN_PID] > column_info[COLUMN_PID].width);
     /* Narrow: the lowest priority columns go first; CPU and Memory stay,
      * Name keeps its minimum. */
-    columns_layout(COLUMNS_ALL, 420, w);
+    columns_layout(COLUMNS_ALL, NULL, 420, w);
     CHECK(w[COLUMN_NAME] >= NAME_MIN_WIDTH);
     CHECK(w[COLUMN_CPU] > 0);
     CHECK(w[COLUMN_MEMORY] > 0);
@@ -475,14 +475,67 @@ static void test_columns(void)
         sum += w[c];
     CHECK_EQ(sum, 420);
     /* Hopelessly narrow: only Name, never negative. */
-    columns_layout(COLUMNS_ALL, 40, w);
+    columns_layout(COLUMNS_ALL, NULL, 40, w);
     CHECK_EQ(w[COLUMN_NAME], 40);
     CHECK_EQ(w[COLUMN_CPU], 0);
-    columns_layout(COLUMNS_ALL, -5, w);
+    columns_layout(COLUMNS_ALL, NULL, -5, w);
     CHECK(w[COLUMN_NAME] >= 0);
     /* Name is added even when not asked for. */
-    columns_layout(COLUMN_BIT(COLUMN_PID), 500, w);
+    columns_layout(COLUMN_BIT(COLUMN_PID), NULL, 500, w);
     CHECK(w[COLUMN_NAME] > 0);
+    /* The person's widths (K538): a sized column keeps its width, Name
+     * still takes what is left, the table still ends at the right edge. */
+    int32_t person[COLUMN_COUNT] = { 0 };
+    person[COLUMN_CPU] = 160;
+    columns_layout(def, person, 900, w);
+    sum = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        sum += w[c];
+    CHECK_EQ(w[COLUMN_CPU], 160);
+    CHECK_EQ(sum, 900);
+    /* Wide: the extra goes to the columns the person didn't size. */
+    columns_layout(def, person, 3000, w);
+    CHECK_EQ(w[COLUMN_CPU], 160);
+    CHECK(w[COLUMN_MEMORY] > column_info[COLUMN_MEMORY].width);
+    /* Name sized too, and every other column: the leftovers to the last. */
+    int32_t all[COLUMN_COUNT];
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        all[c] = c == COLUMN_NAME ? 200 : 70;
+    columns_layout(def, all, 2000, w);
+    sum = 0;
+    int last = 0;
+    for (int c = 0; c < COLUMN_COUNT; c++) {
+        sum += w[c];
+        if (w[c] > 0)
+            last = c;
+    }
+    CHECK_EQ(w[COLUMN_NAME], 200);
+    CHECK_EQ(w[COLUMN_PID], 70);
+    CHECK_EQ(sum, 2000);
+    CHECK(w[last] > 70);
+    /* Narrow: a sized column still drops by priority. */
+    person[COLUMN_PRIORITY] = 400;
+    columns_layout(def, person, 500, w);
+    CHECK_EQ(w[COLUMN_PRIORITY], 0);
+    /* Bounds and the settings words. */
+    CHECK_EQ(column_width_clamp(COLUMN_CPU, 3), COLUMN_MIN_WIDTH);
+    CHECK_EQ(column_width_clamp(COLUMN_NAME, 3), NAME_MIN_WIDTH);
+    CHECK_EQ(column_width_clamp(COLUMN_CPU, 1 << 30), COLUMN_MAX_WIDTH);
+    char texts[COLUMN_COUNT][24];
+    int32_t back[COLUMN_COUNT];
+    person[COLUMN_PRIORITY] = 0;
+    person[COLUMN_NAME] = 240;
+    size_t wn = columns_widths_to_words(person, texts, COLUMN_COUNT);
+    CHECK_EQ(wn, 2);
+    CHECK_STR(texts[0], "name:240");
+    CHECK_STR(texts[1], "cpu:160");
+    const char *word_list[6] = { texts[0], texts[1], "cpu:x", "memory:5", "nosuch:90",
+                                 "threads:99999999" };
+    columns_widths_from_words(word_list, 6, back);
+    CHECK_EQ(back[COLUMN_NAME], 240);
+    CHECK_EQ(back[COLUMN_CPU], 160);
+    CHECK_EQ(back[COLUMN_MEMORY], 0);           /* under its minimum: ignored */
+    CHECK_EQ(back[COLUMN_THREADS], 0);          /* too big: ignored */
 }
 
 /* -------------------------------------------------------- process tree -- */
@@ -1763,6 +1816,65 @@ static void test_window(void)
     CHECK(!app.sort_descending);
     CHECK_EQ(app.selected_pid, 109);    /* the selection is a pid: it follows */
 
+    /* a heading's edge (K538): the person drags it, the column and the
+     * cells under it follow; an agent sets a width by value; a
+     * double-click gives the usual width back */
+    {
+        kui_id edge = win_id(heads_path, 6, "edge", COLUMN_CPU);
+        struct gfx_rect er = { 0 }, cell_before = { 0 }, cell_after = { 0 };
+        CHECK(kui_rect_of(ui, edge, &er) && er.w > 0);
+        kui_id cell = kui_child_id(kui_child_id(list, kui_key_n("pid", 109)),
+                                   kui_key_n("c", COLUMN_MEMORY));
+        CHECK(kui_rect_of(ui, cell, &cell_before));
+        int32_t x = er.x + er.w / 2, y = er.y + er.h / 2;
+        struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_MOVE, .x = x, .y = y,
+                               .button = 1 };
+        static const uint32_t steps[] = { KUI_EV_POINTER_MOVE, KUI_EV_POINTER_DOWN,
+                                          KUI_EV_POINTER_MOVE, KUI_EV_POINTER_UP };
+        for (size_t i = 0; i < 4; i++) {
+            win_time += 400;
+            e.kind = steps[i];
+            e.x = i >= 2 ? x + 30 : x;
+            e.time_ms = win_time;
+            kui_app_event(a, &e);
+            win_step(a);
+        }
+        win_step(a);
+        CHECK(app.column_widths[COLUMN_CPU] > column_info[COLUMN_CPU].width);
+        CHECK(kui_rect_of(ui, cell, &cell_after));
+        CHECK(cell_after.x > cell_before.x);    /* Memory moved right with the edge */
+        CHECK_EQ(kui_act_value(ui, edge, 130, KUI_SOURCE_AGENT, 7), 0);
+        win_step(a);
+        win_step(a);
+        CHECK_EQ(app.column_widths[COLUMN_CPU], 130);
+        struct gfx_rect cpu_cell = { 0 };
+        CHECK(kui_rect_of(ui, kui_child_id(kui_child_id(list, kui_key_n("pid", 109)),
+                                           kui_key_n("c", COLUMN_CPU)), &cpu_cell));
+        CHECK_EQ(cpu_cell.w, 130 * (int32_t)(kui_scale(ui) ? kui_scale(ui) : 100) / 100);
+        CHECK_EQ(kui_act_value(ui, edge, 5, KUI_SOURCE_AGENT, 7), 0);
+        win_step(a);
+        CHECK(app.column_widths[COLUMN_CPU] >= COLUMN_MIN_WIDTH);
+        /* a double-click: two presses close together */
+        CHECK(kui_rect_of(ui, edge, &er));
+        for (int k = 0; k < 2; k++) {
+            win_time += 100;
+            struct kui_event down = { .size = sizeof down, .kind = KUI_EV_POINTER_DOWN,
+                                      .x = er.x + er.w / 2, .y = er.y + er.h / 2, .button = 1,
+                                      .time_ms = win_time };
+            struct kui_event up = down;
+            up.kind = KUI_EV_POINTER_UP;
+            kui_app_event(a, &down);
+            kui_app_event(a, &up);
+            win_step(a);
+        }
+        win_step(a);
+        CHECK_EQ(app.column_widths[COLUMN_CPU], 0);
+        /* Reset columns forgets every width too */
+        app.column_widths[COLUMN_MEMORY] = 120;
+        app_reset_columns();
+        CHECK_EQ(app.column_widths[COLUMN_MEMORY], 0);
+    }
+
     /* a right-click on a heading: the column menu; PID hidden, then shown */
     CHECK(win_click(a, win_id(heads_path, 6, "head", COLUMN_NAME), 3));
     CHECK_EQ(app.menu, MENU_COLUMNS);
@@ -1958,14 +2070,14 @@ static void test_window(void)
 static void test_pictures(void)
 {
     static const struct { const char *name; uint64_t expected; } scenes[TASKMGR_SCENE_COUNT] = {
-        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x9f0320ad37c1d02cull },
-        [TASKMGR_SCENE_MENU]      = { "menu", 0xc2208c6be573e120ull },
+        [TASKMGR_SCENE_PROCESSES] = { "processes", 0x824a34cbc1cb122full },
+        [TASKMGR_SCENE_MENU]      = { "menu", 0x9d5805969534d07bull },
         [TASKMGR_SCENE_CPU]       = { "cpu", 0x47efb8e8eb4a4a53ull },
         [TASKMGR_SCENE_MEMORY]    = { "memory", 0xa8b831bcfef50bbaull },
         [TASKMGR_SCENE_SERVICES]  = { "services", 0x5d9d8f09e4a12f90ull },
-        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0x86a2547665ef87a3ull },
-        [TASKMGR_SCENE_RUN]       = { "run", 0xd1728fa21f930fceull },
-        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x080548541eb56b40ull },
+        [TASKMGR_SCENE_TRAFFIC]   = { "traffic", 0xfabb64c8e0c1a9b3ull },
+        [TASKMGR_SCENE_RUN]       = { "run", 0x194514f700141260ull },
+        [TASKMGR_SCENE_CONTRAST]  = { "processes-contrast", 0x5f54fe5d694e1b06ull },
     };
     for (int i = 0; i < TASKMGR_SCENE_COUNT; i++) {
         struct gfx_surface s;

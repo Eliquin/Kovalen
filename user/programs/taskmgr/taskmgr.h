@@ -251,16 +251,29 @@ uint32_t columns_from_words(const char *const *words, size_t count);
 size_t   columns_to_words(uint32_t shown, const char **words, size_t max);
 /*
  * The widths of the columns for a table `available` pixels wide: each
- * chosen column at its width; Name takes what is left, between
- * NAME_MIN_WIDTH and NAME_MAX_WIDTH; the rest of any extra space is
- * shared by the others in proportion; columns of the lowest priority are
- * left out (width 0) while Name would get less than NAME_MIN_WIDTH. The
- * widths add up to exactly `available` (when it is at least Name's
- * minimum).
+ * chosen column at the width the person gave it by dragging its
+ * heading's edge (`person[c]` > 0; K538), else at its usual width; Name
+ * takes what is left, between NAME_MIN_WIDTH and NAME_MAX_WIDTH (or the
+ * person's width for it); the rest of any extra space is shared in
+ * proportion by the columns the person has not sized (Name if they all
+ * are, the last column if Name is sized too); columns of the lowest
+ * priority are left out (width 0) while Name would get less than
+ * NAME_MIN_WIDTH. The widths add up to exactly `available` (when it is
+ * at least Name's minimum). `person` may be NULL: the usual widths.
  */
 #define NAME_MIN_WIDTH 150
 #define NAME_MAX_WIDTH 300
-void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT]);
+#define COLUMN_MIN_WIDTH 40         /* a column dragged narrower stops here  */
+#define COLUMN_MAX_WIDTH 1200       /* ... wider                             */
+void columns_layout(uint32_t shown, const int32_t person[COLUMN_COUNT], int32_t available,
+                    int32_t widths[COLUMN_COUNT]);
+/* A width the person dragged column c to, kept in its bounds. */
+int32_t column_width_clamp(enum column c, int64_t width);
+/* The person's widths as settings words ("cpu:90") and back (unknown or
+ * out-of-bounds words ignored). */
+size_t columns_widths_to_words(const int32_t person[COLUMN_COUNT], char words[][24], size_t max);
+void   columns_widths_from_words(const char *const *words, size_t count,
+                                 int32_t person[COLUMN_COUNT]);
 
 /* Compare two rows by a column, ascending; 0 if equal in that column. */
 int  row_compare(const struct proc_row *a, const struct proc_row *b, enum column key);
@@ -772,6 +785,8 @@ struct app {
 
     /* Processes page. */
     uint32_t columns;               /* COLUMN_BIT()s chosen                  */
+    int32_t  column_widths[COLUMN_COUNT];   /* dragged by the person (K538); */
+                                            /* 0: the usual width            */
     enum column sort_key;
     bool     sort_descending;
     uint16_t view[VIEW_MAX];        /* what is shown, in order: rows (indexes),
@@ -844,6 +859,7 @@ enum {
     MSG_SORT_0 = 0x200,             /* + column: a heading                   */
     MSG_SET_SPEED_0 = 0x300,        /* + speed: Settings' radios             */
     MSG_SET_COLUMN_0 = 0x400,       /* + column: Settings' check boxes       */
+    MSG_EDGE_0 = 0x480,             /* + column: its heading's right edge    */
     MSG_SVC_BUTTON_0 = 0x500,       /* + toolbar button                      */
     MSG_ST_SWITCH_0 = 0x600,        /* + row: a startup app's switch         */
 };
