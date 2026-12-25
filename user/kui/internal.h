@@ -496,6 +496,8 @@ enum {
     /* 1.5 (TK9): past 1.0's 64-bit mask (kui_cat_element.props); kui's own
      * sets are two words (kui__props) */
     KUI__P_CONTENT_COLORS,
+    /* 1.7 (K683): KUI_WHEEL_PASSES, on elements that take track */
+    KUI__P_WHEEL_PASSES,
     KUI__P_TOTAL
 };
 /* A bit of the first 64 properties' mask (1.0's kui_cat_element.props). */

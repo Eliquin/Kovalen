@@ -1117,9 +1117,15 @@ element that lets the wheel pass.
   wheel turn over it, so a tracked element covering a list's row or tile
   (Music's drag grip on a queue row) stopped the list scrolling there.
   With the flag the wheel goes on to the scroll container around it; the
-  element still gets its presses, drags and keys. `wheel-passes="true"`
-  is not offered in layout files yet: only C programs have tracked
-  elements. `KUI_FLAGS_KNOWN` grew to bit 15.
+  element still gets its presses, drags and keys. `KUI_FLAGS_KNOWN` grew
+  to bit 15. K683 (25 December 2026) put it in the catalogue as
+  `wheel-passes`, the 66th property, on every element that takes `track`
+  (today the custom element): the inspector (`kui_inspect`) and a
+  designer's catalogue show it, and the day a layout file or a Lua script
+  can make a tracked element it reads and writes `wheel-passes="true"`
+  (`wheel_passes = true` in Lua) with nothing more to add. Until then a
+  file or a script is refused it by name, as it is refused `track`
+  (`<box> has no property "wheel-passes"`).
 - **A list described again when it falls short.** `kui_list_open`
   works out the rows in sight from the last frame's size; after a
   resize, a scale change or wider tiles (more columns) the rows described

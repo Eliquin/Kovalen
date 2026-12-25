@@ -1296,9 +1296,71 @@ static void test_content_colors(void)
     const struct kui_cat_element *box = kui_catalog_find("box");
     uint32_t pc = 0;
     const struct kui_cat_prop *props = kui_catalog_props(&pc);
-    CHECK(pc == 65 && strcmp(props[64].name, "content-colors") == 0 &&
+    CHECK(pc >= 65 && strcmp(props[64].name, "content-colors") == 0 &&
           kui_catalog_has(box, 64) && !kui_catalog_has(kui_catalog_find("separator"), 64),
           "the catalogue lists it, past the 64-bit mask");
+}
+
+/* K683: wheel-passes (KUI_WHEEL_PASSES, kui 1.6) in the catalogue, the
+ * 66th property: on every element that takes track (a custom element; no
+ * file or script can make one yet, so it is refused there as track is) and
+ * nowhere else; the inspector reports it for a C program's tracked element
+ * as a layout file would write it. */
+static void test_wheel_passes(void)
+{
+    uint32_t pc = 0, ec = 0;
+    const struct kui_cat_prop *props = kui_catalog_props(&pc);
+    const struct kui_cat_element *els = kui_catalog(&ec);
+    CHECK(pc == 66 && strcmp(props[65].name, "wheel-passes") == 0 &&
+          props[65].type == KUI_CAT_BOOL && strcmp(props[65].fallback, "false") == 0,
+          "the catalogue lists wheel-passes as the 66th property (%u)", pc);
+    for (uint32_t i = 0; i < ec; i++)
+        CHECK(kui_catalog_has(&els[i], 65) == kui_catalog_has(&els[i], KUI__P_TRACK),
+              "%s: wheel-passes with track", els[i].name);
+    CHECK(kui_catalog_has(kui_catalog_find("custom"), 65) &&
+          !kui_catalog_has(kui_catalog_find("box"), 65), "custom has it, box doesn't");
+    uint32_t hc = 0;
+    const struct kui_cat_hint *hints = kui_catalog_hints(&hc);
+    CHECK(hc == pc && hints[65].group == KUI_CAT_G_BEHAVIOUR &&
+          hints[65].editor == KUI_CAT_ED_TOGGLE, "a behaviour toggle for a designer");
+
+    /* the inspector, on a C program's grip with and without the flag */
+    for (int passes = 0; passes <= 1; passes++) {
+        static const struct kui_painter none = { 0 };
+        kui_ui *ui = new_ui();
+        kui_set_inspect(ui, true);
+        kui_begin(ui, 200, 100);
+        kui_custom(ui, KUI_KEY("grip"), .width = KUI_FIXED(40), .height = KUI_FIXED(20),
+                   .painter = &none, .msg = 7,
+                   .flags = KUI_TRACK | (passes ? KUI_WHEEL_PASSES : 0));
+        CHECK(kui_end(ui) == 0, "grip frame");
+        char *text = NULL;
+        size_t length = 0;
+        CHECK(kui_inspect(ui, kui_child_id(kui_child_id(0, kui_key("kui-root")),
+                                           kui_key("grip")), &text, &length) == 0 &&
+              text != NULL, "inspect the grip");
+        if (text != NULL) {
+            CHECK(strstr(text, "\ntrack = true\n") != NULL &&
+                  strstr(text, passes ? "\nwheel-passes = true\n"
+                                      : "\nwheel-passes = false\n") != NULL,
+                  "the inspector says wheel-passes %d:\n%s", passes, text);
+            free(text);
+        }
+        kui_destroy(ui);
+    }
+
+    /* where there is no track there is no wheel-passes: a file, kui_element */
+    REFUSED(HEAD "<box wheel-passes=\"true\"/></kui-layout>", 2, "no property");
+    REFUSED(HEAD "<button msg=\"m\" wheel-passes=\"true\">B</button></kui-layout>", 2,
+            "no property");
+    kui_ui *ui = new_ui();
+    char why[160];
+    kui_begin(ui, 60, 20);
+    struct kui_attr no[] = { { "wheel-passes", "true" } };
+    CHECK(kui_element(ui, "box", no, 1, 0, NULL, why, sizeof why) == -EINVAL &&
+          strstr(why, "no property") != NULL, "kui_element: a box has no wheel: %s", why);
+    kui_end(ui);
+    kui_destroy(ui);
 }
 
 /* K532: an element's pointer shape in a file (the 64th property, after
@@ -1769,6 +1831,7 @@ int main(int argc, char **argv)
     test_install_many();
     test_person_only();
     test_content_colors();
+    test_wheel_passes();
     test_cursor_in_files();
     test_messages_listed();
     if (failures != 0) {

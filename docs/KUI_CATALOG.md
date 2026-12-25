@@ -78,6 +78,7 @@ A layout file writes each as an attribute; "bindable" ones may be
 | `show` (template parts) | any of: mark image | - |  | parts | shows the control's mark or image |
 | `cursor` | one of: arrow text resize-lr resize-ud | arrow |  | look | the pointer's shape over it while it takes the pointer (a control, a list's item, a custom element with a msg); arrow: the toolkit's own |
 | `content-colors` | true or false | false |  | look | its colours are its content (a colour sample, a chart's series): high contrast keeps them |
+| `wheel-passes` | true or false | false |  | behaviour | a tracked element leaves the wheel to the list or scroll box around it (its presses and drags stay its own); only with track |
 
 Lengths: `auto` (as big as the content), `*` or `N*` (a share of the room
 left), points, or a size token. Edges: `N`, `X,Y` or `L,T,R,B` points.
@@ -177,7 +178,7 @@ Drawn by the program (a painter): put a slot in a file.
   - `WHEEL`: track: the wheel over it; .value lines, + down; .x, .y the pointer, in it
   - `MENU`: track: a right-click, the Menu key, Shift+F10; .value 0; .x, .y where to put the menu, in the window
 - States: hot pressed focused
-- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`, `track`, `person-only`, `cursor`, `content-colors`
+- Properties: `key`, `disabled`, `msg`, `name`, `classes`, `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`, `background`, `border`, `radius`, `focusable`, `tooltip`, `track`, `person-only`, `cursor`, `content-colors`, `wheel-passes`
 
 ### box
 
