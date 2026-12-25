@@ -23,7 +23,7 @@
 #include "mm/vmm.h"
 #include "mm/dma.h"
 #include "mm/memory.h"
-#include "net/firewall.h"
+#include "mm/leakcheck.h"
 #include "sched/thread.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -213,8 +213,10 @@ static void read_counts(struct mm_counts *c)
     struct vmm_stats v;
     kheap_trim();               /* empty slabs back: exact page counts   */
     vmm_kva_purge();            /* deferred kernel frees done: the same  */
-    pmm_get_stats(&p);
-    vmm_kva_table_census(&c->tables, &c->empty_tables);
+    /* One hold of the kernel area's lock for both (vmm.h, K450): read
+     * apart, a block freed in between by another thread took its page
+     * table out of both counts - "tables 7/6, free pages equal". */
+    vmm_kva_table_census(&c->tables, &c->empty_tables, &p);
     kheap_get_stats(&h);
     vmm_get_stats(&v);
     c->free_pages = p.free_pages;
@@ -237,8 +239,9 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
      * never rests, the last reading is used and the check below says). */
     /* Background work the tests before left behind first: the firewall
      * writes a rule a test added in its own thread, after the test (two
-     * full runs saw its buffers in these counts, 16 December 2026). */
-    firewall_test_settle(5000);
+     * full runs saw its buffers in these counts, 16 December 2026), and
+     * an earlier test's program may still be giving its memory back. */
+    mem_wait_for_ended_work();          /* and programs being taken apart (K450) */
     read_counts(&before);
     for (int tries = 0; tries < 100; tries++) {
         thread_sleep_ms(20);
@@ -268,6 +271,7 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     /* Back at rest, and where it was: up to 2 s for the others to finish
      * what they were doing (see the top). */
     uint64_t waited_ms = 0;
+    mem_wait_for_ended_work();
     for (;;) {
         read_counts(&after);
         if (same_counts(&after, &before) || waited_ms >= 2000)

@@ -1580,6 +1580,20 @@ size_t process_count(void)
     return count;
 }
 
+size_t process_ending_count(void)
+{
+    size_t count = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &all_processes) {
+        const struct process *p = list_entry(node, struct process, all_node);
+        if (p->state == PROCESS_ALIVE &&
+            (p->exiting || __atomic_load_n(&p->kill_exit_code, __ATOMIC_RELAXED) != 0))
+            count++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return count;
+}
+
 size_t process_snapshot(struct process_info *out, size_t max)
 {
     size_t count = 0;

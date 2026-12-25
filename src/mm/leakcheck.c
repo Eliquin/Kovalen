@@ -12,12 +12,15 @@
 #include "drivers/timer.h"
 #include "net/firewall.h"
 #include "drivers/audio/audio.h"
+#include "proc/process.h"
 
 /* How long a snapshot waits for ended threads to be cleaned up. */
 #define DEAD_THREADS_WAIT_MS 3000
 #define STEADY_MS            100
+/* How long it waits for programs being taken apart (K450). */
+#define ENDING_WAIT_MS       3000
 
-void mem_snapshot_now(struct mem_snapshot *out)
+void mem_wait_for_ended_work(void)
 {
     /* Background work an earlier test started and that allocates on its
      * own time: the firewall writes a saved rule in its thread after the
@@ -29,6 +32,14 @@ void mem_snapshot_now(struct mem_snapshot *out)
      * AUDIO_PLAY stream, 2 heap objects, went during the next test's
      * count now and then (K510). */
     audio_test_settle(2000);
+    /* Programs still being taken apart (K450, K590): an earlier test's
+     * crashed or killed program gives its memory back on its own time -
+     * a count taken meanwhile can never be matched again. At most
+     * ENDING_WAIT_MS (a program killed while suspended may take longer;
+     * the count then says so). */
+    uint64_t ending_deadline = timer_deadline_ms(ENDING_WAIT_MS);
+    while (process_ending_count() != 0 && timer_ticks() < ending_deadline)
+        thread_sleep_ms(2);
     /* Ended threads still being cleaned up hold their stacks, FPU areas
      * and descriptors, and their programs' memory: a count taken then
      * includes memory that is about to come back, and a later count can
@@ -47,6 +58,11 @@ void mem_snapshot_now(struct mem_snapshot *out)
             steady_since = timer_uptime_ms();
         }
     }
+}
+
+void mem_snapshot_now(struct mem_snapshot *out)
+{
+    mem_wait_for_ended_work();
     /* The thread count first: a thread that ends between the two reads
      * then shows up as "one thread more than its memory says", which a
      * later mem_settle on this count waits out, never the other way. */
@@ -66,11 +82,13 @@ void mem_snapshot_now(struct mem_snapshot *out)
     struct pmm_stats pages;
     struct kheap_stats heap;
     struct block_cache_stats blocks, blocks_again;
-    uint64_t cached;
+    uint64_t cached, tables, empty_tables;
     for (int attempt = 0;; attempt++) {
         cached = page_cache_pages();
         block_cache_stats(&blocks);
-        pmm_get_stats(&pages);
+        /* The free pages with the kernel tables, in one hold of the
+         * kernel area's lock (vmm.h, K450). */
+        vmm_kva_table_census(&tables, &empty_tables, &pages);
         kheap_get_stats(&heap);
         block_cache_stats(&blocks_again);
         if ((page_cache_pages() == cached && blocks_again.blocks == blocks.blocks) ||
@@ -80,7 +98,8 @@ void mem_snapshot_now(struct mem_snapshot *out)
     out->disk_cache_blocks = blocks.blocks;
     out->free_pages = pages.free_pages;
     out->cache_pages = cached;
-    vmm_kva_table_census(&out->kernel_tables, &out->empty_kernel_tables);
+    out->kernel_tables = tables;
+    out->empty_kernel_tables = empty_tables;
     out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages +
                             heap.slab_pages + cached;
     out->heap_allocations = heap.live_allocations - cached;
