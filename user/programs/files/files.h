@@ -207,6 +207,9 @@ struct file_job {
     char   (*names)[FILE_NAME_MAX];     /* a transfer (an undo): each path's */
                                         /* name to have in dest; NULL: its   */
                                         /* own (the job frees it)            */
+    char   (*dests)[FILE_PATH_MAX];     /* a transfer (an undo): each path's */
+                                        /* own folder instead of dest; NULL: */
+                                        /* dest for all (the job frees it)   */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
@@ -221,6 +224,8 @@ struct file_job {
     uint64_t need, room;
     bool     cancelled_counting;        /* cancelled before anything was done */
     char     restored_to[FILE_PATH_MAX];/* a restore: where the last one went */
+    char   (*restored)[FILE_PATH_MAX];  /* a restore: per path, once done,   */
+                                        /* where it went (for Undo)          */
 
     /* Shared while it runs. */
     mutex_t  lock;                      /* guards `progress`                 */
@@ -574,6 +579,7 @@ enum command {
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
     CMD_UNDO,                                           /* Ctrl+Z       */
+    CMD_REDO,                                           /* Ctrl+Y       */
     CMD_COUNT
 };
 
@@ -684,6 +690,7 @@ bool command_enabled(enum command c);
 /* Only the person may run it (an agent's press is refused). */
 /* What Ctrl+Z would undo ("Undo rename"), or NULL (commands.c, UNDO). */
 const char *undo_label(void);
+const char *redo_label(void);
 bool command_person_only(enum command c);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);

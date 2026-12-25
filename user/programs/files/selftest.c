@@ -2030,6 +2030,10 @@ static void test_window_files(void)
     STEP_UNTIL(a, !load_pending() && index_of("b.txt") >= 0);
     CHECK(r == 0 && exists(at("win/b.txt")) && !exists(at("win/c.txt")),
           "an agent's Undo renamed c.txt back to b.txt: %s", error_name(r));
+    /* Redo (Ctrl+Y) would do it again (K550). */
+    CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo rename") == 0 &&
+          command_enabled(CMD_REDO) && !command_person_only(CMD_REDO),
+          "then Redo offers: %s", redo_label() != NULL ? redo_label() : "(nothing)");
     /* Next, the agent's new folder: undoing it moves it to the Trash - the
      * person's, as Move to Trash is. */
     CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo new item") == 0,
@@ -2048,6 +2052,9 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("made-by-agent") < 0);
         CHECK(!exists(at("win/made-by-agent")) && undo_label() == NULL,
               "the person's Ctrl+Z moved the new folder to the Trash; nothing more to undo");
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo new item") == 0,
+              "Redo would restore the new folder: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
         /* Delete (to the Trash), then the agent's Undo restores it. */
         click(a, view_item_id(index_of("b.txt")), 0);
         kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
@@ -2055,9 +2062,32 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
         CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
               strcmp(undo_label(), "Undo move to Trash") == 0, "Delete moved b.txt to the Trash");
+        CHECK(redo_label() == NULL && !command_enabled(CMD_REDO),
+              "a new change empties Redo: %s", redo_label() != NULL ? redo_label() : "");
         r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
         CHECK(r == 0 && exists(at("win/b.txt")), "an agent's Undo restored b.txt: %s",
+              error_name(r));
+        /* Redo moves it to the Trash again: the person's, as Delete is. */
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move to Trash") == 0 &&
+              command_person_only(CMD_REDO), "Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && exists(at("win/b.txt")),
+              "an agent can't redo a move to the Trash: %s", error_name(r));
+        click(a, view_item_id(index_of("b.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, 'y', KUI_MOD_CTRL);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
+        CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move to Trash") == 0 && redo_label() == NULL,
+              "the person's Ctrl+Y moved b.txt to the Trash again: %s / %s",
+              undo_label() != NULL ? undo_label() : "-", redo_label() != NULL ? redo_label()
+                                                                              : "-");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
+        CHECK(r == 0 && exists(at("win/b.txt")), "and Undo restored it once more: %s",
               error_name(r));
     }
 
@@ -2100,6 +2130,44 @@ static void test_window_files(void)
     STEP_UNTIL(a, !dialog_open() && !load_pending());
     CHECK(undo_label() == NULL || strcmp(undo_label(), "Undo copy") != 0,
           "the stale record is dropped");
+
+    /* A move whose items came from two folders (as from Recent or
+     * Starred) is offered for Undo too: each goes back into its own
+     * folder; Redo moves them again (K550). */
+    {
+        char m1[FILE_PATH_MAX], m2[FILE_PATH_MAX], other[FILE_PATH_MAX];
+        strlcpy(m1, at("win/m1.txt"), sizeof m1);
+        strlcpy(other, at("win/other"), sizeof other);
+        strlcpy(m2, at("win/other/m2.txt"), sizeof m2);
+        CHECK(dir_create(other) == 0 && write_file(m1, "one", 3) == 0 &&
+              write_file(m2, "two", 3) == 0, "make m1.txt and other/m2.txt");
+        const char *two[2] = { m1, m2 };
+        files_transfer_paths(two, 2, sub, true);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              undo_label() != NULL && strcmp(undo_label(), "Undo move") == 0,
+              "a move from two folders can be undone: %s",
+              undo_label() != NULL ? undo_label() : "(no undo)");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2) && !exists(at("win/sub/m1.txt")) &&
+              !exists(at("win/sub/m2.txt")), "Undo put each back into its own folder: %s",
+              error_name(r));
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move") == 0 &&
+              !command_person_only(CMD_REDO), "then Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(r == 0 && exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              redo_label() == NULL && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move") == 0,
+              "an agent's Redo moved both again: %s", error_name(r));
+        /* And undone again: each still finds its own folder. */
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2), "the redone move undone again: %s",
+              error_name(r));
+    }
 
     /* An agent can't run a program by opening it: not one in /bin, and
      * not an ELF file dressed up as notes.txt (it would run as itself).
