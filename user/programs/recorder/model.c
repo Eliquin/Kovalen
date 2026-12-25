@@ -11,6 +11,10 @@
 #define PLAY_AHEAD       (RECORDER_RATE / 4)         /* frames queued ahead (250 ms)  */
 #define ASK_LOOK_MS      1000
 
+/* The frames of the last block read for the speaker (pump_playing), kept
+ * while the stream is full; forgotten when the sound is let go. */
+static size_t staged_first, staged_count;
+
 void rec_notice(struct recorder *r, bool error, const char *format, ...)
 {
     va_list args;
@@ -51,10 +55,23 @@ bool rec_name_ok(const char *name)
     return true;
 }
 
+static void take_free(struct rec_take *t)
+{
+    free(t->samples);
+    memset(t, 0, sizeof *t);
+}
+
+/* Let the chosen sound go: its file closed (and deleted, if it was our
+ * own in /tmp). */
 static void sound_free(struct rec_sound *s)
 {
-    free(s->samples);
+    staged_count = 0;
+    if (s->handle >= 0)
+        handle_close(s->handle);
+    if (s->temporary && s->path[0] != '\0')
+        (void)file_delete(s->path);
     memset(s, 0, sizeof *s);
+    s->handle = -1;
 }
 
 void rec_init(struct recorder *r, const struct rec_io *io, const char *folder)
@@ -64,6 +81,7 @@ void rec_init(struct recorder *r, const struct rec_io *io, const char *folder)
     r->capture = -1;
     r->play = -1;
     r->chosen = -1;
+    r->sound.handle = -1;
     if (folder != NULL)
         strlcpy(r->folder, folder, sizeof r->folder);
     if (r->folder[0] != '\0') {
@@ -102,7 +120,7 @@ void rec_free(struct recorder *r)
 {
     stop_playing(r);
     close_capture(r);
-    sound_free(&r->take);
+    take_free(&r->take);
     sound_free(&r->sound);
 }
 
@@ -138,15 +156,18 @@ int rec_record(struct recorder *r, uint64_t now_ms)
 {
     if (r->state == REC_RECORDING || r->state == REC_ASKING)
         return 0;
-    if (r->state == REC_PAUSED) {
+    if (r->state == REC_PAUSED && r->capture >= 0) {
         r->state = REC_RECORDING;       /* the stream stayed open */
         return 0;
     }
+    if (r->state == REC_PAUSED) {
+        /* A take that couldn't be saved (rec_stop): it is saved first. */
+        rec_notice(r, true, "The recording isn't saved yet: press Stop to save it first.");
+        return -EBUSY;
+    }
     stop_playing(r);
     r->notice[0] = '\0';
-    sound_free(&r->take);
-    r->take.channels = 1;
-    r->take.rate = RECORDER_RATE;
+    take_free(&r->take);
     int err = open_capture(r, now_ms);
     if (err < 0) {
         if (err == -EACCES)
@@ -192,40 +213,17 @@ static void next_name(const struct recorder *r, char *out, size_t size)
     snprintf(out, size, "Recording %u", high + 1);
 }
 
-int rec_write_wav(const struct rec_sound *s, int handle)
+/* Write the take to `path` with a safe save (a cut leaves no file or
+ * the whole one). */
+static int save_take(struct recorder *r, const char *path)
 {
-    uint64_t bytes = (uint64_t)s->frames * s->channels * 2;
-    if (bytes > WAV_DATA_MAX)
-        return -EFBIG;
-    uint8_t header[WAV_HEADER_BYTES];
-    wav_header(header, (uint16_t)s->channels, s->rate, (uint32_t)bytes);
-    long n = file_write(handle, header, sizeof header);
-    if (n != (long)sizeof header)
-        return n < 0 ? (int)n : -EIO;
-    const uint8_t *p = (const uint8_t *)s->samples;   /* little-endian, as WAV */
-    while (bytes > 0) {
-        size_t chunk = bytes < (1u << 20) ? (size_t)bytes : (1u << 20);
-        n = file_write(handle, p, chunk);
-        if (n <= 0)
-            return n < 0 ? (int)n : -EIO;
-        p += n;
-        bytes -= (uint64_t)n;
-    }
-    return 0;
-}
-
-static int save_take(struct recorder *r, const char *name)
-{
-    char path[FILE_PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/%s.wav", r->folder, name) >= sizeof path)
-        return -ENAMETOOLONG;
     struct file_save fs;
     int err = file_save_begin(&fs, path);
     if (err < 0)
         return err;
     uint8_t header[WAV_HEADER_BYTES];
     uint64_t bytes = (uint64_t)r->take.frames * 2;
-    wav_header(header, 1, r->take.rate, (uint32_t)bytes);
+    wav_header(header, 1, RECORDER_RATE, (uint32_t)bytes);
     err = file_save_write(&fs, header, sizeof header);
     if (err == 0 && bytes > 0)
         err = file_save_write(&fs, r->take.samples, (size_t)bytes);
@@ -233,11 +231,22 @@ static int save_take(struct recorder *r, const char *name)
         err = file_save_commit(&fs);
     else
         file_save_abort(&fs);
-    if (err == 0) {
-        strlcpy(r->take.path, path, sizeof r->take.path);
-        strlcpy(r->take.name, name, sizeof r->take.name);
-    }
     return err;
+}
+
+/* Open the file just written and choose it for playing. */
+static int choose_written(struct recorder *r, const char *path, bool temporary)
+{
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return h;
+    int err = rec_load_file(r, h, path);
+    if (err < 0) {
+        handle_close(h);
+        return err;
+    }
+    r->sound.temporary = temporary;
+    return 0;
 }
 
 int rec_stop(struct recorder *r)
@@ -252,32 +261,56 @@ int rec_stop(struct recorder *r)
     close_capture(r);
     r->state = REC_IDLE;
     if (!had || r->take.frames == 0) {
-        sound_free(&r->take);
+        take_free(&r->take);
         return 0;
     }
-    /* The take becomes the chosen sound; saved into the folder if there
-     * is one (else it waits for Save as). */
-    char name[RECORDER_NAME_MAX];
+    /* The take is written into the folder if there is one, else (or
+     * when that fails) into a file of our own in /tmp that waits for
+     * Save as; then it is the chosen sound. */
+    char name[RECORDER_NAME_MAX], path[FILE_PATH_MAX];
     next_name(r, name, sizeof name);
-    int err = r->folder[0] != '\0' ? save_take(r, name) : 0;
-    sound_free(&r->sound);
-    r->sound = r->take;
-    memset(&r->take, 0, sizeof r->take);
-    if (r->sound.name[0] == '\0')
-        strlcpy(r->sound.name, name, sizeof r->sound.name);
+    int err = -ENOENT, folder_err = 0;
+    bool temporary = false;
+    if (r->folder[0] != '\0') {
+        err = snprintf(path, sizeof path, "%s/%s.wav", r->folder, name) >= sizeof path
+                  ? -ENAMETOOLONG : save_take(r, path);
+        folder_err = err;
+    }
+    if (err < 0) {
+        temporary = true;
+        snprintf(path, sizeof path, "/tmp/recorder-%ld-take.wav", (long)getpid());
+        err = save_take(r, path);
+    }
+    if (err == 0) {
+        stop_playing(r);
+        sound_free(&r->sound);
+        err = choose_written(r, path, temporary);
+        if (err < 0 && temporary)
+            (void)file_delete(path);
+    }
+    if (err < 0) {
+        /* Nowhere to write it: the take stays in memory, and Stop tries
+         * again (the microphone is let go meanwhile). */
+        r->state = REC_PAUSED;
+        rec_notice(r, true, "The recording couldn't be saved: %s. It is kept: press Stop to "
+                   "try again.", error_name(err));
+        return err;
+    }
+    take_free(&r->take);
+    strlcpy(r->sound.name, name, sizeof r->sound.name);
     r->position = 0;
     rec_refresh_list(r);
     r->chosen = -1;
-    for (int i = 0; i < r->count; i++)
-        if (strcmp(r->items[i].name, r->sound.name) == 0 && r->sound.path[0] != '\0')
+    for (int i = 0; i < r->count && !temporary; i++)
+        if (strcmp(r->items[i].name, r->sound.name) == 0)
             r->chosen = i;
-    if (err < 0)
+    if (folder_err < 0)
         rec_notice(r, true, "The recording couldn't be saved in %s: %s. It is still here: use "
-                   "Save as.", r->folder, error_name(err));
-    else if (r->folder[0] == '\0')
+                   "Save as.", r->folder, error_name(folder_err));
+    else if (temporary)
         rec_notice(r, false, "Not saved yet (%s). Use Save as to keep it.",
                    r->folder_problem[0] != '\0' ? "no recordings folder" : "no folder");
-    return err;
+    return folder_err;
 }
 
 /* Room for `more` frames in the take (grown 10 s at a time). */
@@ -333,6 +366,95 @@ static void pump_capture(struct recorder *r)
 
 /* ------------------------------------------------------------ playing -- */
 
+/* Reading the chosen file as it plays: a block of frames at a time,
+ * converted to 16 bits and, for a 96 kHz-like file, halved or quartered
+ * in rate (wav_decimate, with the input frames its filter reaches on
+ * each side). One window, one thread: the buffers are static. */
+#define SOUND_BLOCK  RECORDER_READ_FRAMES
+#define RAW_FRAMES   (SOUND_BLOCK * 4 + 2 * WAV_DECIMATE_REACH + 1)
+static uint8_t raw[RAW_FRAMES * 2 * 8];             /* stereo, 64-bit float */
+static int16_t wide[RAW_FRAMES * 2];
+static int16_t staged[SOUND_BLOCK * 2];
+
+/* Read `bytes` at `offset` of the file whole; a file that got shorter
+ * meanwhile is an error, not silence. */
+static int read_at(int handle, uint64_t offset, uint8_t *out, size_t bytes)
+{
+    int64_t at = file_seek(handle, (int64_t)offset, SEEK_SET);
+    if (at < 0)
+        return (int)at;
+    size_t got = 0;
+    while (got < bytes) {
+        long n = file_read(handle, out + got, bytes - got);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return -EIO;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+long rec_sound_read(struct rec_sound *s, size_t first, size_t count, int16_t *out)
+{
+    if (s->handle < 0)
+        return -EBADF;
+    if (first >= s->frames)
+        return 0;
+    if (count > s->frames - first)
+        count = s->frames - first;
+    if (count > SOUND_BLOCK)
+        count = SOUND_BLOCK;
+    if (count == 0)
+        return 0;
+    uint64_t factor = s->wav.factor, from = first, to = first + count;   /* file frames */
+    if (factor > 1) {
+        from = (uint64_t)first * factor > WAV_DECIMATE_REACH
+                   ? (uint64_t)first * factor - WAV_DECIMATE_REACH : 0;
+        to = (uint64_t)(first + count - 1) * factor + WAV_DECIMATE_REACH + 1;
+        if (to > s->wav.frames)
+            to = s->wav.frames;
+    }
+    size_t n = (size_t)(to - from);
+    int err = read_at(s->handle, s->wav.data_offset + from * s->wav.block_align, raw,
+                      n * s->wav.block_align);
+    if (err < 0)
+        return err;
+    if (factor == 1) {
+        wav_to_s16(&s->wav, raw, n, out);
+    } else {
+        wav_to_s16(&s->wav, raw, n, wide);
+        wav_decimate(wide, from, n, s->channels, (unsigned)factor, first, count, out);
+    }
+    return (long)count;
+}
+
+int rec_copy_sound(const struct rec_sound *s, int handle)
+{
+    if (s->handle < 0)
+        return -EBADF;
+    int64_t at = file_seek(s->handle, 0, SEEK_SET);
+    if (at < 0)
+        return (int)at;
+    for (;;) {
+        long n = file_read(s->handle, raw, sizeof raw);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return 0;
+        const uint8_t *p = raw;
+        while (n > 0) {
+            long w = file_write(handle, p, (size_t)n);
+            if (w < 0)
+                return (int)w;
+            if (w == 0)
+                return -EIO;
+            p += w;
+            n -= w;
+        }
+    }
+}
+
 static void pump_playing(struct recorder *r)
 {
     uint64_t heard = 0;
@@ -342,9 +464,21 @@ static void pump_playing(struct recorder *r)
     }
     size_t next = r->play_from + r->play_written;
     while (next < r->sound.frames && r->play_written - (r->position - r->play_from) < PLAY_AHEAD) {
-        size_t n = r->sound.frames - next < 4800 ? r->sound.frames - next : 4800;
+        if (next < staged_first || next >= staged_first + staged_count) {
+            long got = rec_sound_read(&r->sound, next, SOUND_BLOCK, staged);
+            if (got <= 0) {
+                staged_count = 0;
+                stop_playing(r);
+                rec_notice(r, true, "%s can't be read: %s.", r->sound.name,
+                           error_name(got < 0 ? (int)got : -EIO));
+                return;
+            }
+            staged_first = next;
+            staged_count = (size_t)got;
+        }
+        size_t skip = next - staged_first;
         long took = r->io.play_write(r->io.user, r->play,
-                                     r->sound.samples + next * r->sound.channels, n,
+                                     staged + skip * r->sound.channels, staged_count - skip,
                                      r->sound.channels);
         if (took < 0) {
             stop_playing(r);
@@ -499,51 +633,37 @@ void rec_refresh_list(struct recorder *r)
     }
 }
 
-/* Read a whole WAV file from `handle` into r->sound (strictly). */
+/* Choose the WAV file open as `handle`: its head read strictly
+ * (wav_parse), the samples left in the file until they play. */
 int rec_load_file(struct recorder *r, int handle, const char *path)
 {
     struct file_info info;
     int err = file_fstat(handle, &info);
     if (err < 0)
         return err;
-    if (info.size > (uint64_t)WAV_DATA_MAX + 4096)
-        return -EFBIG;
-    size_t size = (size_t)info.size;
-    uint8_t *file = malloc(size > 0 ? size : 1);
-    if (file == NULL)
+    size_t head = info.size < WAV_HEAD_MAX ? (size_t)info.size : WAV_HEAD_MAX;
+    uint8_t *bytes = malloc(head > 0 ? head : 1);
+    if (bytes == NULL)
         return -ENOMEM;
-    size_t got = 0;
-    while (got < size) {
-        long n = file_read(handle, file + got, size - got);
-        if (n < 0) {
-            free(file);
-            return (int)n;
-        }
-        if (n == 0)
-            break;                      /* shorter than it said: what is there */
-        got += (size_t)n;
+    err = read_at(handle, 0, bytes, head);
+    if (err < 0) {
+        free(bytes);
+        return err;
     }
     struct wav_info w;
-    enum wav_error e = wav_parse(file, got, &w);
+    enum wav_error e = wav_parse(bytes, head, info.size, &w);
+    free(bytes);
     if (e != WAV_OK) {
-        free(file);
         rec_notice(r, true, "%s can't be played: %s.", base_name(path), wav_error_text(e));
         return -EINVAL;
     }
-    int16_t *samples = malloc(w.frames * w.channels * sizeof *samples + 1);
-    if (samples == NULL) {
-        free(file);
-        return -ENOMEM;
-    }
-    wav_to_s16(&w, file, 0, w.frames, samples);
-    free(file);
     stop_playing(r);
     sound_free(&r->sound);
-    r->sound.samples = samples;
-    r->sound.frames = w.frames;
-    r->sound.capacity = w.frames;
+    r->sound.handle = handle;
+    r->sound.wav = w;
+    r->sound.frames = (size_t)(w.frames / w.factor);
     r->sound.channels = w.channels;
-    r->sound.rate = w.rate;
+    r->sound.rate = w.rate / w.factor;
     strlcpy(r->sound.path, path, sizeof r->sound.path);
     const char *base = base_name(path);
     size_t n = strlen(base);
@@ -572,7 +692,8 @@ int rec_choose(struct recorder *r, int index)
         return h;
     }
     int err = rec_load_file(r, h, path);
-    handle_close(h);
+    if (err < 0)
+        handle_close(h);                /* on success the sound keeps it */
     if (err == 0)
         r->chosen = index;
     else if (err != -EINVAL)

@@ -1039,15 +1039,14 @@ kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
 
-# The Recorder's WAV reader and writer (user/programs/recorder/wav.c) with
-# the sanitizers: each kind of file, each refusal, the conversions, and
-# random damage.
-build/host/wav_test: tests/host/wav_test.c user/programs/recorder/wav.c \
-                     user/programs/recorder/wav.h GNUmakefile
+# The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
+# Music's) with the sanitizers: each kind of file, each refusal, the
+# conversions, the rate halving's filter, and random damage.
+build/host/wav_test: tests/host/wav_test.c user/lib/wav.c user/include/wav.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/programs/recorder -Wall -Wextra -Werror \
-	    $(HOST_SANITIZE) tests/host/wav_test.c user/programs/recorder/wav.c -o $@
+	@gcc -std=gnu11 -O1 -g -DWAV_HOST -Iuser/include -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/wav_test.c user/lib/wav.c -lm -o $@
 .PHONY: wav-host-test
 wav-host-test: build/host/wav_test
 	@printf '==> host check: '; build/host/wav_test
