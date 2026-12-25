@@ -181,8 +181,13 @@ bool mem_settle_like_apart_from_disk_cache(const struct mem_snapshot *before,
  * back on its own time: the firewall saving a rule, an ended program's
  * sound, programs being taken apart (K450), ended threads not yet
  * cleaned up. mem_snapshot_now does it first; tests that count memory
- * their own way (mm_stress) call it before each count. */
+ * their own way (mm_stress) call it before each count. mem_settle_like
+ * runs it once (in mem_settle), not at each of its retries. If programs
+ * are still being taken apart when its wait runs out, it says so. */
 void mem_wait_for_ended_work(void);
+
+/* Tests: how many times mem_wait_for_ended_work has run. */
+uint64_t mem_test_ended_work_waits(void);
 
 /* The snapshot as it is now, after the waits above and trimming the
  * caches: the starting point, before the work. Free pages and kernel

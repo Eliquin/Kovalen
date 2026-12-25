@@ -13,6 +13,7 @@
 #include "net/firewall.h"
 #include "drivers/audio/audio.h"
 #include "proc/process.h"
+#include "lib/kprintf.h"
 
 /* How long a snapshot waits for ended threads to be cleaned up. */
 #define DEAD_THREADS_WAIT_MS 3000
@@ -20,8 +21,17 @@
 /* How long it waits for programs being taken apart (K450). */
 #define ENDING_WAIT_MS       3000
 
+/* How many times the waits below ran (tests: mem_test_ended_work_waits). */
+static uint64_t ended_work_waits;
+
+uint64_t mem_test_ended_work_waits(void)
+{
+    return __atomic_load_n(&ended_work_waits, __ATOMIC_RELAXED);
+}
+
 void mem_wait_for_ended_work(void)
 {
+    __atomic_add_fetch(&ended_work_waits, 1, __ATOMIC_RELAXED);
     /* Background work an earlier test started and that allocates on its
      * own time: the firewall writes a saved rule in its thread after the
      * test that added it has returned (G7b; it moved the system-wide
@@ -35,11 +45,15 @@ void mem_wait_for_ended_work(void)
     /* Programs still being taken apart (K450, K590): an earlier test's
      * crashed or killed program gives its memory back on its own time -
      * a count taken meanwhile can never be matched again. At most
-     * ENDING_WAIT_MS (a program killed while suspended may take longer;
-     * the count then says so). */
+     * ENDING_WAIT_MS (a program killed while suspended may take longer:
+     * the line below says so, and the count may then include its memory). */
     uint64_t ending_deadline = timer_deadline_ms(ENDING_WAIT_MS);
-    while (process_ending_count() != 0 && timer_ticks() < ending_deadline)
+    size_t ending;
+    while ((ending = process_ending_count()) != 0 && timer_ticks() < ending_deadline)
         thread_sleep_ms(2);
+    if (ending != 0)
+        kprintf("    (%zu program(s) still being taken apart after %u ms: the memory count "
+                "may include theirs)\n", ending, (unsigned)ENDING_WAIT_MS);
     /* Ended threads still being cleaned up hold their stacks, FPU areas
      * and descriptors, and their programs' memory: a count taken then
      * includes memory that is about to come back, and a later count can
@@ -60,9 +74,11 @@ void mem_wait_for_ended_work(void)
     }
 }
 
-void mem_snapshot_now(struct mem_snapshot *out)
+/* The counts alone, without the waits: mem_snapshot_now after them, and
+ * settle_like's retries (the waits once per settle, not once per 20 ms
+ * retry: each can take seconds, and a settle must keep to its time-out). */
+static void snapshot_counts(struct mem_snapshot *out)
 {
-    mem_wait_for_ended_work();
     /* The thread count first: a thread that ends between the two reads
      * then shows up as "one thread more than its memory says", which a
      * later mem_settle on this count waits out, never the other way. */
@@ -103,6 +119,12 @@ void mem_snapshot_now(struct mem_snapshot *out)
     out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages +
                             heap.slab_pages + cached;
     out->heap_allocations = heap.live_allocations - cached;
+}
+
+void mem_snapshot_now(struct mem_snapshot *out)
+{
+    mem_wait_for_ended_work();
+    snapshot_counts(out);
 }
 
 void mem_drop_caches(void)
@@ -146,7 +168,7 @@ static bool settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
     while (settled && timer_ticks() < deadline &&
            !alike(out, before, apart_from_disk_cache)) {
         thread_sleep_ms(20);
-        mem_snapshot_now(out);
+        snapshot_counts(out);
     }
     return settled;
 }
