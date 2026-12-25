@@ -1045,6 +1045,27 @@ void vkeys_tick(void);
 int32_t vkeys_dock_height(void);
 bool vkeys_is_dock(const struct window *w);
 struct gfx_rect vkeys_dock_rect(struct gfx_rect base);
+/* THE MAGNIFIER (magnify.c, lens.c; wm/protocol.h). WM_MAGNIFY from a
+ * client (rules checked there); its program ending takes the lens away;
+ * Super+Esc takes it away (true if it was on). Each frame:
+ * magnify_frame_start before the damaged rectangles are drawn (damages
+ * what the lens needs), draw_scene leaves the pointer out while
+ * magnify_drawing, and magnify_frame_draw puts the lens and the pointer
+ * on the new frame. magnify_state: what is shown, for the self-test. */
+struct magnify_state {
+    bool     on;
+    int32_t  width, height;
+    uint32_t zoom_pct;
+    struct gfx_rect frame;              /* on the screen now (empty: none)  */
+};
+void magnify_request(struct client *c, const struct wm_magnify *m);
+void magnify_client_gone(struct client *c);
+bool magnify_person_off(void);
+bool magnify_active(void);
+bool magnify_drawing(void);
+void magnify_frame_start(struct gfx_damage *d);
+void magnify_frame_draw(struct gfx_surface *s, const struct gfx_damage *d);
+void magnify_state(struct magnify_state *out);
 /* The work area without the dock (what it may take half of), and a
  * refit of every window to the work area as it is now. */
 struct gfx_rect layout_base_work(void);

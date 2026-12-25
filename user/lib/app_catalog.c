@@ -22,6 +22,8 @@ static const struct app_catalog_builtin builtins[] = {
       "cameraapp", false, NULL },
     { "vkeyboard", "Virtual Keyboard", "Type with the mouse or by touch: a keyboard on the "
       "screen that types into the window you were using", "vkeyboard", false, "vkeyboard" },
+    { "magnifier", "Magnifier", "A lens that follows the pointer and shows what is under it "
+      "larger, up to 32 times", "magnifier", false, NULL },
     { "calc", "Calculator", "Add, subtract, multiply and divide, with memory and history",
       "calc", false, NULL },
     { "terminal", "Terminal", "The command line in a window: the shell, its commands and programs",

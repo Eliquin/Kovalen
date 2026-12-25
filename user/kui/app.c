@@ -123,6 +123,11 @@ struct kui_app {
     uint32_t dock_serial;
     int32_t  size_w, size_h;
     uint32_t size_serial;
+    /* 1.9: the Magnifier's lens, as last asked, with its serial */
+    uint32_t magnifier_msg;
+    bool     mag_on;
+    int32_t  mag_w, mag_h;
+    uint32_t mag_zoom, mag_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
     struct kui__tray tray[KUI_TRAY_MAX];
@@ -994,6 +999,54 @@ uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points, int32_t
     if (height_points != NULL)
         *height_points = app != NULL ? app->size_h : 0;
     return app != NULL ? app->size_serial : 0;
+}
+
+/* ------------------------------------------ 1.9: the Magnifier's lens -- */
+
+int kui_magnifier(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->magnifier_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_magnifier(const kui_app *app)
+{
+    return app != NULL ? app->magnifier_msg : 0;
+}
+
+int kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (app == NULL || width < KUI_MAG_WIDTH_MIN || width > KUI_MAG_WIDTH_MAX ||
+        height < KUI_MAG_HEIGHT_MIN || height > KUI_MAG_HEIGHT_MAX ||
+        zoom_pct < KUI_MAG_ZOOM_MIN || zoom_pct > KUI_MAG_ZOOM_MAX)
+        return -EINVAL;
+    if (app->magnifier_msg == 0)
+        return -EPERM;
+    if (app->mag_serial != 0 && on == app->mag_on && width == app->mag_w &&
+        height == app->mag_h && zoom_pct == app->mag_zoom)
+        return 0;                       /* as asked already */
+    app->mag_on = on;
+    app->mag_w = width;
+    app->mag_h = height;
+    app->mag_zoom = zoom_pct;
+    app->mag_serial++;
+    return 0;
+}
+
+uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
+                               uint32_t *zoom_pct)
+{
+    if (on != NULL)
+        *on = app != NULL && app->mag_on;
+    if (width != NULL)
+        *width = app != NULL ? app->mag_w : 0;
+    if (height != NULL)
+        *height = app != NULL ? app->mag_h : 0;
+    if (zoom_pct != NULL)
+        *zoom_pct = app != NULL ? app->mag_zoom : 0;
+    return app != NULL ? app->mag_serial : 0;
 }
 
 int kui_full_screen(kui_app *app, bool on)

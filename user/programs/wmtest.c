@@ -59,6 +59,10 @@
  *                   as it may be, which says its height (the dock's room)
  *   wmtest keys-show minimize|restore   the keyboard's window, as the
  *                   taskbar would (the dock's strip follows it)
+ *   wmtest mag-stranger   a program that is not the Magnifier asks for the
+ *                   lens (src/proc/desktop_magnifier_test.c): refused
+ *                   "not the Magnifier", the lens not shown (exit 3: not
+ *                   even connected, as an agent)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -2688,6 +2692,38 @@ static int keys_stranger_mode(void)
     return failures > 0;
 }
 
+/* The Magnifier's lens asked for by a program that isn't the system's
+ * Magnifier: the desktop answers with the rule, and shows nothing. */
+static int mag_stranger_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest mag stranger", 200, 120, 0, "app", &err);
+    if (w == NULL) {
+        printf("wmtest mag-stranger: no window: %s\n", error_name(err));
+        return 3;                       /* not even connected (an agent) */
+    }
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x30, 0x90));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    CHECK(wm_magnify(1, 400, 250, 400) == 0);
+    CHECK(wm_magnify(1, 99, 250, 400) == -EINVAL);  /* the library holds the range too */
+    int answers = 0;
+    uint64_t deadline = uptime_ms() + 6000;
+    while (uptime_ms() < deadline && answers == 0) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_MAGNIFIER)
+            continue;
+        answers++;
+        printf("wmtest mag-stranger: on %u, reason %u: %s\n", (unsigned)e.magnifier.on,
+               (unsigned)e.magnifier.reason, e.magnifier.text);
+        CHECK(e.magnifier.on == 0);
+        CHECK(e.magnifier.reason == WM_MAG_NOT_MAGNIFIER);
+        CHECK(strstr(e.magnifier.text, "Magnifier") != NULL);
+    }
+    CHECK(answers == 1);
+    wm_window_close(w);
+    return failures > 0;
+}
+
 /* The on-screen keyboard's window minimized or restored, as the
  * person's taskbar would (WM_WINDOW_ACTION; the same account may). */
 static int keys_show_mode(const char *how)
@@ -2777,6 +2813,8 @@ int main(int argc, char **argv)
         r = keys_start_mode(true);
     else if (argc == 2 && strcmp(argv[1], "keys-stranger") == 0)
         r = keys_stranger_mode();
+    else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
+        r = mag_stranger_mode();
     else if (argc == 3 && strcmp(argv[1], "keys-fit") == 0)
         return keys_fit_mode(argv[2]);
     else if (argc == 3 && strcmp(argv[1], "keys-show") == 0)
@@ -2788,7 +2826,7 @@ int main(int argc, char **argv)
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
-               "              keys-target [NAME] | keys-start [now] | keys-stranger]\n"
+               "              keys-target [NAME] | keys-start [now] | keys-stranger | mag-stranger]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");

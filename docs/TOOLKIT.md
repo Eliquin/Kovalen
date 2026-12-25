@@ -1216,6 +1216,23 @@ the program's own code; the Virtual Keyboard makes every key
 the ring full and handed over in order, the dock and a size read back);
 the 1.0 record still holds. `kui_version_minor()` is 8.
 
+**Built in 1.9 (25 December 2026, for the Magnifier; docs/MAGNIFIER.md):**
+
+- **`kui_magnifier(app, msg)`** (in setup): `update` gets `msg` with
+  `KUI_WHAT_MAGNIFIER` (33) each time the desktop says what the lens
+  shows or why not (`.raw` a `struct wm_magnifier_info`, `.value` its
+  reason) - the answer to each ask, and Super+Esc taking it away.
+- **`kui_magnify(app, on, width, height, zoom_pct)`**: the lens on or
+  off with a view of width x height pixels (100-1200 x 60-900) at
+  100-3200 percent; sent on kui_run's next turn, only when it changed;
+  -EINVAL out of range, -EPERM without `kui_magnifier`. The desktop
+  draws the lens and listens only to the system's Magnifier.
+- Headless, nothing is sent: `kui_app_magnify_asked` hands a self-test
+  what was asked and its serial.
+
+Not an element either: only the program's own code reaches it.
+`kui_version_minor()` is 9.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

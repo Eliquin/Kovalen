@@ -972,6 +972,24 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_MAGNIFIER: {
+        /* The Magnifier's answer (protocol.h): the lens as shown, or why
+         * not. Not about a window; texts made safe, values held. */
+        const struct wm_ev_magnifier *m = (const struct wm_ev_magnifier *)data;
+        if (size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_MAGNIFIER;
+        e.window = NULL;
+        e.magnifier.on = m->on != 0;
+        e.magnifier.reason = m->reason < WM_MAG_REASON_COUNT ? m->reason
+                                                             : WM_MAG_NOT_MAGNIFIER;
+        e.magnifier.width = m->width;
+        e.magnifier.height = m->height;
+        e.magnifier.zoom_pct = m->zoom_pct;
+        copy_text(e.magnifier.text, m->text, sizeof e.magnifier.text);
+        push_event(&e);
+        break;
+    }
     case WM_EV_WINDOW_LIST_OVERFLOW:
         /* The desktop lost change events for us: the program lists the
          * windows again (take_event hands it WM_CHANGE_LIST_AGAIN). */
@@ -1636,6 +1654,28 @@ int wm_keyboard_start(uint32_t how)
     int err = port_send(server, &m, sizeof m, NO_HANDLE, 0);
     handle_close(server);
     return err;
+}
+
+/* ------------------------------------------------------ the Magnifier -- */
+
+int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct)
+{
+    if (on > 1 || (on == 1 && (width < WM_MAG_WIDTH_MIN || width > WM_MAG_WIDTH_MAX ||
+                               height < WM_MAG_HEIGHT_MIN || height > WM_MAG_HEIGHT_MAX ||
+                               zoom_pct < WM_MAG_ZOOM_MIN || zoom_pct > WM_MAG_ZOOM_MAX)))
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_magnify m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_MAGNIFY;
+    m.on = on;
+    m.width = width;
+    m.height = height;
+    m.zoom_pct = zoom_pct;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
 }
 
 /* A pure pointer MOVE: no button changed, no wheel. */

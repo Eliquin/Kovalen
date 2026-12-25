@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 8             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 9             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1348,6 +1348,10 @@ enum kui_drop_phase {
  * where its keys go: .raw is the platform's record (Kovalen: struct
  * wm_keys_info, wm/wm.h), .value its reason (0: keys go to a window). */
 #define KUI_WHAT_KEY_TARGET 32
+/* 1.9: the Magnifier's lens (kui_magnifier) as the platform shows it:
+ * .raw is its record (Kovalen: struct wm_magnifier_info, wm/wm.h),
+ * .value its reason (0: as asked). */
+#define KUI_WHAT_MAGNIFIER  33
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1970,6 +1974,31 @@ int32_t  kui_app_dock(const kui_app *app, uint32_t *serial);
 int      kui_resize(kui_app *app, int32_t width_points, int32_t height_points);
 uint32_t kui_app_resize_asked(const kui_app *app, int32_t *width_points,
                               int32_t *height_points);
+
+/* 1.9: THE MAGNIFIER'S LENS (December 2026; the Magnifier app,
+ * user/programs/magnifier; wm/protocol.h "THE MAGNIFIER").
+ *
+ * kui_magnifier (in setup): update gets `msg` (KUI_WHAT_MAGNIFIER) each
+ * time the platform says what the lens shows or why not - the answer to
+ * each ask and any change the person made (Super+Esc). kui_magnify: ask
+ * for the lens on or off with a view of width x height pixels at
+ * zoom_pct (100 = 1x .. 3200 = 32x); sent on kui_run's next turn, only
+ * when it changed; -EINVAL out of range, -EPERM without kui_magnifier.
+ * The desktop draws the lens; only the system's own Magnifier is
+ * listened to. Headless (a self-test) nothing is sent:
+ * kui_app_magnify_asked says what was asked and its serial. Not an
+ * element: no agent action reaches it, only the program's own code. */
+#define KUI_MAG_ZOOM_MIN     100u
+#define KUI_MAG_ZOOM_MAX     3200u
+#define KUI_MAG_WIDTH_MIN    100
+#define KUI_MAG_WIDTH_MAX    1200
+#define KUI_MAG_HEIGHT_MIN   60
+#define KUI_MAG_HEIGHT_MAX   900
+int      kui_magnifier(kui_app *app, uint32_t msg);
+uint32_t kui_app_magnifier(const kui_app *app);
+int      kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t zoom_pct);
+uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
+                               uint32_t *zoom_pct);
 
 /*
  * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app

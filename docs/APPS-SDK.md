@@ -180,6 +180,12 @@ Additions keep version 1 (old apps never send or expect them):
   job failed; the dialog said why), -EBUSY (a root dialog is open
   already), -EINVAL, -EPIPE. Nothing else can be run as root this way;
   wm/protocol.h "ROOT WORK" has the rules.
+* **The Magnifier (December 2026)**: `WM_MAGNIFY` (36, `wm_magnify()`)
+  and the event `WM_EV_MAGNIFIER` (134, `WM_EVENT_MAGNIFIER`) are the
+  system Magnifier's own: the desktop draws the lens and refuses the
+  request from any program but `/bin/magnifier` it started, run by the
+  person (wm/protocol.h "THE MAGNIFIER", docs/MAGNIFIER.md). An app has
+  nothing to do for the lens: it magnifies the screen as it is.
 * **The on-screen keyboard (December 2026)**: the window flag
   `WM_FLAG_NO_FOCUS` (bit 2; `WM_FLAGS_ALL` is today's set, while
   `WM_FLAGS_KNOWN` stays version 1's): a click never makes the window
@@ -402,7 +408,8 @@ by `kui_scrollbar_paint` and `kui_scrollbar_pointer`; 1.5: high
 contrast, below; 1.6: scroll bars that work, `KUI_WHEEL_PASSES`; 1.7:
 `kui_act_value` sets a spin box, `wheel-passes` in the catalogue, an
 app's segment template owns its edges; 1.8: an on-screen keyboard's
-`kui_keyboard_window`, `kui_key_send`, `kui_dock`, `kui_resize`).
+`kui_keyboard_window`, `kui_key_send`, `kui_dock`, `kui_resize`; 1.9:
+the Magnifier's `kui_magnifier`, `kui_magnify`).
 
 **High contrast (1.5, TK9).** A person can turn on Settings >
 Accessibility > High contrast. Every kui app then draws in "High

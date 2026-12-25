@@ -1805,6 +1805,35 @@ call layer is open-ended work and would bend the kernel and its
 security model toward Linux. That stays a separate goal (existing
 command-line software) for later, if ever wanted.
 
+**The Magnifier (25 December 2026, wip/magnifier; docs/MAGNIFIER.md).**
+The owner asked for a simple magnifier: a lens around the pointer with
+its width, height and zoom (1x-32x) as settings, an on/off switch, and a
+thin outline in the system's accent colour; of the pictures they chose
+the 2 px outline with the zoom label. The desktop draws the lens itself
+from the frame it composes (`user/programs/desktop/magnify.c`, the pure
+part `lens.c`), so no program reads the screen: the app
+(`user/programs/magnifier`, kui) sends only on/off, size and zoom
+(`WM_MAGNIFY` 36 / `WM_EV_MAGNIFIER` 134, `wm_magnify()`, kui 1.9
+`kui_magnifier` / `kui_magnify`). Only the system's /bin/magnifier the
+desktop started, run by the person (not root, not an agent), is
+listened to - the Virtual Keyboard's rules 1 and 2; the lens goes when
+that program ends, and Super+Esc takes it away at once. The lens is
+redrawn only when the pointer moves or something under it changes; the
+pointer goes over it. In the app, turning the lens on is person-only;
+off and the sizes are open to agents, every control is named with its
+value. Tests: `magnifier --selftest` with six golden images, the host
+check `lens-host-test` (sanitizers), and the KTEST
+`desktop_shows_the_magnifiers_lens_and_refuses_everyone_else`, which
+reads the real framebuffer. The shell scene's six launcher pictures
+changed (the Applications menu lists the Magnifier; checked by eye).
+Tests on 4d57c5b+: the magnifier KTESTs 6/6 (twice), the desktop,
+keyboard, Settings and frames tests 35/36 with the launcher hashes the
+only failure, then the shell scene 2/2 with the new hashes;
+`make host-tests` passed. Not yet: the full `make test`, the Legion,
+and a fresh agent's review (the owner asked for this one to be done
+without other agents; the gate is the keyboard's, already reviewed).
+Open: K790-K794.
+
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
 permissions without translation, a journal, files over 4 GB, and Linux's
@@ -4055,6 +4084,11 @@ confirming.
 | K787 | The Virtual Keyboard needs the Legion: typing into Notepad and Files with the touchpad and a mouse, sticky keys, the dock with a maximized window, the number pad, hover to type, high contrast and 150% | vkeyboard | open (Legion) |
 | K788 | The keyboard looks at the layout every two seconds (SYS_INPUT_STATE): a layout change shows on its labels within two seconds, not at once. An event from the desktop (it hears the layout change) would make it immediate | vkeyboard | open |
 | K789 | No typing into system windows: while the file chooser, an agent's question or the root dialog is open the Virtual Keyboard types nothing, so a person who only has it can't type a file name in Open or Save, or a password. The file chooser's name field could accept it (portalk is a system program and could take the keyboard's keys with the same gate); the root dialog's password stays out until the threat (a stranger watching what is clicked) is weighed. The owner decides | vkeyboard | open (owner decides) |
+| K790 | The Magnifier needs the Legion: the lens following the touchpad and a mouse at 1x-32x, its accent outline with each accent, Super+Esc, a lens at the screen's edges, and its cost while moving (the desktop's frame statistics, Super+F) | magnifier | open (Legion) |
+| K791 | The Magnifier has only the lens: no full-screen magnifier (the whole screen zoomed, panning with the pointer) and no docked one (a strip at the top showing the area around the pointer), and no smoothing or colour inversion inside the lens. Each is the desktop's work on the frame it composes, as the lens is | magnifier | open |
+| K792 | The zoom and the lens's size change only in the Magnifier's window: no keys that work anywhere (Super+Plus / Super+Minus) and no wheel with a modifier. The desktop has the keys; it would need the zoom steps and a way to tell the app what changed (WM_EV_MAGNIFIER does that already) | magnifier | open |
+| K793 | The lens follows only the pointer, not the keyboard focus or the text caret: the desktop doesn't know where a program's caret is. A program could say so (a caret rectangle in the meaning tree, or a small message), which a screen reader (TK9 part 2) needs as well | magnifier, TK9 | open |
+| K794 | No lens on the lock and login screens: they are separate programs on the kernel's secure screen, which the desktop can't draw over (as K781 for the on-screen keyboard). After an unlock the lens is back as it was | magnifier | open |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | ~~Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too)~~ **Done (wip/debt-easy-a; the owner chose option A, 25 December 2026):** Settings > Sound's Apps card names each program with the call the flyout uses (`app_catalog_program_name`: "Music", "Calculator"; an unknown program by its own name) and shows the same icon, 16 points before the name (the icon loader moved from the desktop to `user/lib/app_icons.c`; a new `part_row_open_picture`). The startup apps' second copy of the names (user/lib/startup.c) now comes from the same table. Test: the Settings selftest shows fake programs on the Sound page and finds the rows "Music", "Calculator" and "mystery" (never "calc") | shell, Settings | done |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too. **Done (25 December 2026, wip/debt-easy-b):** the row held (`test_scrolling` covered five views; the only playlist test drove a one-tile page by keys). scenes.c `scene_playlists` makes 60 playlists through playlist.c's own calls (Mix 01 the whole library, the others three songs each); the scrolling steps now take the Playlists page and an open playlist (Mix 01) too, at 100% and 150%, by the wheel, the bar's thumb and track, and End; the click steps take Playlists with Artists and Folders (a click chooses, a double-click opens), then in the open Mix 05 a click chooses a row and plays nothing, its menu comes by `kui_act`, Backspace goes back to the tiles. Music's self-test: scrolling 232 checks, `make test-one KTEST=music_core_passes_its_self_test REPEAT=2` 2/2 | Music | done |

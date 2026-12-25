@@ -684,6 +684,23 @@ def virtual_keyboard(path):
     finish(img, path)
 
 
+def magnifier(path):
+    """Magnifier: a white magnifying glass - a ring with a handle - on an
+    indigo rounded square, a lighter disc inside the ring."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (104, 112, 232, 255),
+                                                 (60, 64, 168, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    d.line([s(27.5), s(27.5), s(37), s(37)], fill=white, width=s(5))              # the handle
+    d.ellipse([s(10), s(10), s(31), s(31)], fill=white)                           # the ring
+    d.ellipse([s(13.5), s(13.5), s(27.5), s(27.5)], fill=(168, 196, 255, 255))    # the glass
+    d.ellipse([s(16), s(16), s(20), s(20)], fill=(226, 236, 255, 255))            # its shine
+    finish(img, path)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -707,6 +724,7 @@ def main():
     recorder(f"{out}/recorder.bmp")
     camera_app(f"{out}/cameraapp.bmp")
     virtual_keyboard(f"{out}/vkeyboard.bmp")
+    magnifier(f"{out}/magnifier.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")

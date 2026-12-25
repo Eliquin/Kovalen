@@ -107,6 +107,18 @@ enum wm_event_type {
                                (-1: close our menus)                    */
     WM_EVENT_KEY_TARGET,    /* the on-screen keyboard only: where its keys
                                go now, or why not (keys)                */
+    WM_EVENT_MAGNIFIER,     /* the Magnifier only: the lens as shown, or
+                               why not (magnifier; window 0)            */
+};
+
+/* WM_EVENT_MAGNIFIER (protocol.h, THE MAGNIFIER): checked and '\0'-ended
+ * by the library. */
+struct wm_magnifier_info {
+    uint32_t on;                    /* the lens is shown                    */
+    uint32_t reason;                /* enum wm_mag_reason (WM_MAG_OK)       */
+    int32_t  width, height;         /* the view                             */
+    uint32_t zoom_pct;              /* 100 .. 3200                          */
+    char     text[WM_MAG_TEXT_MAX]; /* the reason in words                  */
 };
 
 /* WM_EVENT_KEY_TARGET (protocol.h, THE ON-SCREEN KEYBOARD): checked and
@@ -191,6 +203,7 @@ struct wm_event {
     struct wm_menubar_info menubar;     /* MENUBAR, MENU_OPEN                */
     uint32_t           input_origin;    /* KEY, POINTER: WM_INPUT_FROM_*     */
     struct wm_keys_info keys;           /* KEY_TARGET                        */
+    struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
 };
 
 /*
@@ -394,6 +407,16 @@ int wm_drag_answer(struct wm_window *window, uint32_t drag_id, uint32_t action);
 int wm_key_send(struct wm_window *window, uint32_t key, uint32_t action);
 int wm_window_dock(struct wm_window *window, int32_t height);
 int wm_keyboard_start(uint32_t how);
+
+/*
+ * THE MAGNIFIER (protocol.h has the rules). wm_magnify: the lens on (1)
+ * or off (0), its view width x height pixels and zoom_pct (100 = 1x ..
+ * 3200 = 32x). Only the system's /bin/magnifier started by the desktop
+ * is listened to; the answer (and any later change, as Super+Esc) comes
+ * as WM_EVENT_MAGNIFIER. 0 when sent, -EINVAL (out of range), -ENOSYS
+ * (standalone: no desktop to draw a lens), -EPIPE.
+ */
+int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

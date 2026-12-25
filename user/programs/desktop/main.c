@@ -248,6 +248,7 @@ static void client_remove(struct client *c)
     tray_client_gone(c);
     dnd_client_gone(c);
     vkeys_client_gone(c);
+    magnify_client_gone(c);         /* the lens goes with its program */
     portal_client_gone(c->pid);
     handle_close(c->port);
     doomed[c - clients] = false;
@@ -634,6 +635,10 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         if (size == sizeof(struct wm_dock))
             vkeys_dock(c, data);
         break;
+    case WM_MAGNIFY:
+        if (size == sizeof(struct wm_magnify))
+            magnify_request(c, data);
+        break;
     case WM_MENUBAR: {
         /* Kovalen Look: kept per window, shown only while it is in the look */
         const struct wm_menubar *m = data;
@@ -1006,6 +1011,12 @@ static void on_key(const struct input_event *e)
         case KEY_F:
             stats_overlay_toggle();     /* frame times in the corner */
             return;
+        case KEY_ESCAPE:
+            /* The Magnifier's lens away at once, whatever has the keys
+             * (protocol.h, THE MAGNIFIER); otherwise Esc as always. */
+            if (magnify_person_off())
+                return;
+            break;
         case KEY_UP:
             if (w != NULL && !w->maximized && (w->flags & WM_FLAG_RESIZABLE))
                 window_toggle_maximize(w);

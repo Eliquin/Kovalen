@@ -1070,6 +1070,21 @@ vkeyboard-host-test: build/host/vkeyboard_test
 	@printf '==> host check: '; build/host/vkeyboard_test
 host-tests: vkeyboard-host-test
 
+# The Magnifier's lens (user/programs/desktop/lens.c: where it goes, the
+# magnified picture, its outline and label) with the sanitizers.
+build/host/lens_test: tests/host/lens_test.c user/programs/desktop/lens.c \
+                      user/programs/desktop/lens.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -Iuser -Iuser/include -iquote user/programs/desktop \
+	    -Wall -Wextra -Werror $(HOST_SANITIZE) tests/host/lens_test.c \
+	    user/programs/desktop/lens.c user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c \
+	    user/gfx/font.c user/gfx/fontpack.c -lm -o $@
+.PHONY: lens-host-test
+lens-host-test: build/host/lens_test
+	@printf '==> host check: '; build/host/lens_test
+host-tests: lens-host-test
+
 # The system's WAV reader and writer (user/lib/wav.c: the Recorder's and
 # Music's) with the sanitizers: each kind of file, each refusal, the
 # conversions, the rate halving's filter, and random damage.

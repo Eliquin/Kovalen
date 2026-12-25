@@ -65,6 +65,8 @@ struct runner {
     bool animating, full_screen;
     /* 1.8: the on-screen keyboard's dock and size, as last told */
     uint32_t dock_serial, size_serial;
+    /* 1.9: the Magnifier's lens, as last told */
+    uint32_t mag_serial;
     /* 1.1: what the app asked for, carried out (asks()). */
     uint32_t title_serial;
     uint32_t tray_serial[KUI_TRAY_MAX];
@@ -667,9 +669,31 @@ static void keyboard_asks(struct runner *r)
     }
 }
 
+/* 1.9: the Magnifier's lens, carried out. Sent again on the next turn
+ * when the desktop's queue was full. */
+_Static_assert(KUI_MAG_ZOOM_MIN == WM_MAG_ZOOM_MIN && KUI_MAG_ZOOM_MAX == WM_MAG_ZOOM_MAX &&
+               KUI_MAG_WIDTH_MIN == WM_MAG_WIDTH_MIN && KUI_MAG_WIDTH_MAX == WM_MAG_WIDTH_MAX &&
+               KUI_MAG_HEIGHT_MIN == WM_MAG_HEIGHT_MIN &&
+               KUI_MAG_HEIGHT_MAX == WM_MAG_HEIGHT_MAX, "kui's lens limits are the desktop's");
+static void magnifier_asks(struct runner *r)
+{
+    if (kui_app_magnifier(r->app) == 0)
+        return;
+    bool on;
+    int32_t w, h;
+    uint32_t zoom;
+    uint32_t serial = kui_app_magnify_asked(r->app, &on, &w, &h, &zoom);
+    if (serial == r->mag_serial)
+        return;
+    int err = wm_magnify(on ? 1u : 0u, w, h, zoom);
+    if (err != -EAGAIN)
+        r->mag_serial = serial;         /* sent, or never will be (-ENOSYS) */
+}
+
 static void asks(struct runner *r)
 {
     keyboard_asks(r);
+    magnifier_asks(r);
     uint32_t serial = kui__app_title_serial(r->app);
     if (serial != r->title_serial && r->window != NULL) {
         (void)wm_window_set_title(r->window, kui_app_title(r->app));
@@ -1125,6 +1149,16 @@ int kui_run_app(const struct kui_app_def *def)
             break;
         case WM_EVENT_TRAY_MENU:
             (void)kui__app_tray_event(r.app, ev.tray_id, KUI_WHAT_TRAY_MENU, ev.item);
+            break;
+        case WM_EVENT_MAGNIFIER:
+            if (kui_app_magnifier(r.app) != 0) {
+                /* 1.9: the lens as the desktop shows it, or why not */
+                struct kui_msg m = { .size = sizeof m, .msg = kui_app_magnifier(r.app),
+                                     .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_MAGNIFIER,
+                                     .value = ev.magnifier.reason, .raw = &ev.magnifier,
+                                     .raw_size = sizeof ev.magnifier };
+                (void)kui_app_deliver(r.app, &m);
+            }
             break;
         case WM_EVENT_SUMMON:
             if (!kui__app_summon(r.app) && r.window != NULL)

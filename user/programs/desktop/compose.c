@@ -8,6 +8,9 @@
  *     wallpaper -> windows (bottom to top) ->
  *     snap preview -> taskbar -> pop-up -> statistics -> mouse pointer
  *
+ * and, while the Magnifier is on, its lens over all of it with the
+ * pointer on top (magnify.c, which says how it keeps that cheap)
+ *
  * with the drawing clipped to that rectangle (every gfx function
  * respects the clip), then presents just those rectangles. The damage
  * list (gfx/damage.h) merges overlapping and nearby rectangles, so a
@@ -383,7 +386,10 @@ static void draw_scene(struct gfx_surface *s)
         gfx_fill_rect(s, s->clip, gfx_rgba(0, 0, 0, desktop.dim));
     draw_overlay(s);
     dnd_draw(s);                        /* files being dragged */
-    wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
+    /* The pointer goes over the Magnifier's lens when a frame draws one
+     * (magnify_frame_draw). */
+    if (!magnify_drawing())
+        wm_cursor_draw(s, desktop.cursor, desktop.pointer_x, desktop.pointer_y);
 }
 
 /* The whole scene into `s` (its clip), as a frame draws it: for the shell
@@ -435,6 +441,7 @@ void compose_frame(void)
     struct gfx_surface *s = &desktop.display.frame;
     struct gfx_damage *d = &desktop.display.damage;
     uint64_t pixels = 0, copy = 0, presented_at = start;
+    magnify_frame_start(d);             /* damages what the lens needs */
     if (!gfx_damage_empty(d)) {
         sort_damage(d);
         for (uint32_t i = 0; i < d->count; i++) {
@@ -442,6 +449,7 @@ void compose_frame(void)
             draw_scene(s);
         }
         gfx_reset_clip(s);
+        magnify_frame_draw(s, d);       /* the lens, then the pointer */
         pixels = gfx_damage_area(d);
         uint64_t before = uptime_ns();
         if (gfx_display_present(&desktop.display) == -EPIPE)

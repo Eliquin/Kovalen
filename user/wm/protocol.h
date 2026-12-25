@@ -193,6 +193,9 @@ enum wm_request {
                            window, or give it back (struct wm_dock)        */
     WM_KEYBOARD_START,  /* 35: start (or bring up) the system's on-screen
                            keyboard (struct wm_keyboard_start; no hello)   */
+    /* The Magnifier (December 2026; "THE MAGNIFIER", below). */
+    WM_MAGNIFY,         /* 36: the lens on or off, its size and zoom
+                           (struct wm_magnify; /bin/magnifier only)        */
 };
 
 struct wm_hello {
@@ -823,6 +826,8 @@ enum wm_event_kind {
     WM_EV_KEY_TARGET,       /* 133: where the on-screen keyboard's keys go
                                now, or why they don't (struct
                                wm_ev_key_target)                          */
+    WM_EV_MAGNIFIER,        /* 134: the lens as the desktop shows it, or why
+                               not (struct wm_ev_magnifier)               */
 };
 
 struct wm_ev_welcome {
@@ -1320,6 +1325,71 @@ struct wm_ev_key_target {
     char     title[WM_TITLE_MAX];   /* WM_KEYS_ON: the window keys go to     */
     char     text[WM_KEYS_TEXT_MAX];/* the reason in words ("" when on)      */
 };
+
+/*
+ * THE MAGNIFIER (December 2026; docs/MAGNIFIER.md). A lens that follows
+ * the person's pointer and shows what is under it larger, drawn by the
+ * desktop itself as the last thing of every frame (under the pointer
+ * only): the picture it magnifies is the desktop's own, so no program
+ * ever reads the screen - the Magnifier app only says on or off, the
+ * lens's size and its zoom. Its outline is 2 px in the person's accent
+ * colour, with the zoom ("4x") at its bottom right.
+ *
+ * WM_MAGNIFY: `on` 1 shows the lens (0 takes it away) with a view of
+ * `width` x `height` pixels at `zoom_pct` (100 = 1x .. 3200 = 32x). The
+ * desktop takes it only from the system's Magnifier: /bin/magnifier from
+ * the boot image, started by this desktop (its child), run as the person
+ * the desktop runs as - not root, not an agent (an agent has no screen;
+ * docs/AGENTS.md) - the same rules 1 and 2 as the on-screen keyboard's.
+ * Sizes and zoom out of range are refused, never adjusted silently.
+ *
+ * WM_EV_MAGNIFIER: the answer to every WM_MAGNIFY, and sent by itself
+ * whenever the lens goes away without being asked: the person pressed
+ * Super+Esc (always the way to take it away at once). While the screen is
+ * locked the secure screen covers the desktop, lens and all; it is back
+ * after the unlock. `on` and the sizes are what is shown now; `reason` is
+ * WM_MAG_OK or the rule that refused, with `text` in the person's words.
+ * The lens also goes when the program that turned it on ends.
+ */
+#define WM_MAGNIFIER_PROGRAM   "/bin/magnifier"
+#define WM_MAG_ZOOM_MIN        100u
+#define WM_MAG_ZOOM_MAX        3200u
+#define WM_MAG_WIDTH_MIN       100
+#define WM_MAG_WIDTH_MAX       1200
+#define WM_MAG_HEIGHT_MIN      60
+#define WM_MAG_HEIGHT_MAX      900
+#define WM_MAG_TEXT_MAX        96u   /* bytes of a reason, with the '\0'     */
+
+struct wm_magnify {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t on;                    /* 1 show, 0 take away                   */
+    int32_t  width, height;         /* the view, pixels (outline outside)    */
+    uint32_t zoom_pct;              /* 100 .. 3200                           */
+};
+
+/* Why the lens isn't as asked (wm_ev_magnifier.reason). */
+enum wm_mag_reason {
+    WM_MAG_OK = 0,                  /* as asked                              */
+    WM_MAG_NOT_MAGNIFIER,           /* not the system's Magnifier            */
+    WM_MAG_NOT_PERSON,              /* root, another account, an agent       */
+    WM_MAG_BAD_SIZE,                /* a size or zoom out of range           */
+    WM_MAG_NO_MEMORY,               /* the desktop couldn't keep its copy    */
+    WM_MAG_PERSON_OFF,              /* the person took it away (Super+Esc)   */
+    WM_MAG_REASON_COUNT
+};
+
+struct wm_ev_magnifier {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t on;                    /* the lens is shown now                 */
+    uint32_t reason;                /* enum wm_mag_reason                    */
+    int32_t  width, height;         /* the view as shown (or last asked)     */
+    uint32_t zoom_pct;
+    uint32_t reserved;              /* 0                                     */
+    char     text[WM_MAG_TEXT_MAX]; /* the reason in words ("" when OK)      */
+};
+
+_Static_assert(sizeof(struct wm_magnify) == 24, "message layout");
+_Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
 
 /* The checks the desktop and the library make (user/wm/drag.c, in libkovalen): one path of
  * `length` bytes (0 or -EINVAL / -ENAMETOOLONG), and a whole list -
