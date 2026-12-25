@@ -63,6 +63,11 @@
  * less against a laptop's). Each re-anchor's move against the old
  * anchor's prediction is kept (rtc_align_report) and a move over
  * ALIGN_REPORT_MS is logged, so the drift can be read on real hardware.
+ * The gap is measured from the start of the last look that saw the old
+ * second to the end of the read that saw the new one: rtc_read itself
+ * can wait ~2 ms for the chip's update flag, or be preempted, so a gap
+ * measured between two look starts could pass while the anchor, taken
+ * after the read, was late (fresh review, 25 December 2026).
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -364,31 +369,42 @@ static uint64_t align_test_delay_ms;    /* tests: one look this late         */
 static int watch_for_boundary(int polls)
 {
     struct date_time dt;
+    /* Each look is bracketed: look_ns before the chip is read, after_ns
+     * once the read is done. rtc_read can wait ~2 ms for the chip's
+     * update flag, or the thread can be preempted inside it, so neither
+     * time alone says when the value was seen. The old second was seen
+     * at some point after `last_old_ns` (a look's start: its read may
+     * have been the last moment of it); the new one before `after_ns`.
+     * The boundary is between them, and the anchor is after_ns. */
+    uint64_t last_old_ns = timer_uptime_ns();
     if (rtc_read(&dt) != 0)
         return -1;
     int64_t first = time_to_unix(&dt);
-    uint64_t last_old_ns = timer_uptime_ns();   /* the last look at `first` */
     for (int i = 0; i < polls; i++) {
-        uint64_t delay = __atomic_exchange_n(&align_test_delay_ms, 0, __ATOMIC_RELAXED);
-        thread_sleep_ms(delay != 0 ? delay : 1);
+        thread_sleep_ms(1);
         align_polls_last++;
         uint64_t look_ns = timer_uptime_ns();
         if (rtc_read(&dt) != 0)
             return -1;
+        /* Tests: a read that took this long (preempted inside it). */
+        uint64_t delay = __atomic_exchange_n(&align_test_delay_ms, 0, __ATOMIC_RELAXED);
+        if (delay != 0)
+            thread_sleep_ms(delay);
+        uint64_t after_ns = timer_uptime_ns();
         int64_t now = time_to_unix(&dt);
         if (now == first) {
-            last_old_ns = timer_uptime_ns();
+            last_old_ns = look_ns;
             continue;
         }
-        if (look_ns - last_old_ns > ALIGN_MAX_GAP_NS) {
+        if (after_ns - last_old_ns > ALIGN_MAX_GAP_NS) {
             /* The boundary is somewhere in a long gap: not used. Watch
              * for the next one from here. */
             align_late_looks++;
             first = now;
-            last_old_ns = timer_uptime_ns();
+            last_old_ns = look_ns;
             continue;
         }
-        uint64_t ticks = timer_ticks();
+        uint64_t ticks = after_ns / (1000 * 1000);  /* timer_ticks()'s unit: ms */
         uint64_t flags = spin_lock_irqsave(&clock_lock);
         bool was_aligned = clock_aligned;
         int64_t move = 0;

@@ -12,11 +12,14 @@
  *       boundary and finds it within its window: tens of 1 ms looks, not
  *       up to 1,200.
  *   rtc_alignment_does_not_anchor_at_a_late_look
- *       K589: a look that comes 500 ms late (a busy machine) sees the
- *       chip's second change somewhere in that gap; anchoring there put
- *       the wall clock half a second late, and the next good look stepped
- *       it forward. The change is not used: the anchor moves by no more
- *       than the timer's drift and a normal look's lateness.
+ *       K589: a look that takes 500 ms (a busy machine, or a thread
+ *       preempted inside rtc_read after it read the chip) lets the chip's
+ *       second change somewhere in that gap; anchoring after it put the
+ *       wall clock half a second late, and the next good look stepped it
+ *       forward. The change is not used: the anchor moves by no more than
+ *       the timer's drift and a normal look's lateness. The delay comes
+ *       after the read, so a gap measured between the looks' starts
+ *       alone would miss it.
  */
 #include "test/ktest.h"
 #include "drivers/rtc.h"
@@ -74,7 +77,8 @@ KTEST(rtc_alignment_does_not_anchor_at_a_late_look)
     struct rtc_align_report before, after;
     rtc_align_report(&before);
     /* The pass sleeps to 30 ms before the predicted boundary; its first
-     * look then sleeps 500 ms, across the boundary. */
+     * look reads the old second, then takes 500 ms more before it notes
+     * the time - across the boundary. */
     rtc_test_delay_next_look(500);
     KCHECK(rtc_test_align_once(&polls));
     rtc_test_delay_next_look(0);

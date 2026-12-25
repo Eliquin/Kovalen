@@ -45,8 +45,9 @@ struct rtc_align_report {
 };
 void rtc_align_report(struct rtc_align_report *out);
 
-/* Tests: the next 1 ms look of an alignment pass sleeps `ms` instead (a
- * busy machine's late wake-up). */
+/* Tests: the next look of an alignment pass takes `ms` longer, between
+ * reading the chip and noting the time (a thread preempted inside
+ * rtc_read, or a busy machine's late wake-up). */
 void rtc_test_delay_next_look(uint64_t ms);
 
 #endif
