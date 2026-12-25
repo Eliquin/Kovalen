@@ -24,6 +24,7 @@
  *                Also the inventory (read once, on demand).
  *   diagnose.c   the diagnostics and the verdict, from a sample.
  *   report.c     the text report (Save, Copy, `sysmon --report PATH`).
+ *   sensorlog.c  logging chosen sensors to a CSV file over time (K567).
  *   ui.c         drawing pieces: icons, status dots, sparklines, graphs.
  *   main.c       the window, the navigation rail, the top bar, settings,
  *                and the event loop of the UI THREAD, which only draws.
@@ -586,6 +587,39 @@ size_t sampler_log_copy(char *out, size_t size);
 struct snapshot *snapshot_begin_write(void);
 void snapshot_publish(struct snapshot *s);
 
+/* --------------------------------------------------------- sensorlog.c -- */
+
+/* Logging chosen sensors to a CSV file over time (sensorlog.c, K567). */
+#define LOG_SENSORS_MAX 16                  /* sensors in one log              */
+#define LOG_KEY_MAX     32                  /* = sizeof sensor.key             */
+#define LOG_MAX_BYTES   (2u * 1024 * 1024)  /* the file's limit: then it stops */
+#define CSV_LINE_MAX    (LOG_SENSORS_MAX * 168 + 64)
+#define LOG_SAVE_MS     15000               /* saved this often while logging  */
+struct sensor_log {
+    bool     active;                /* rows are being added                 */
+    bool     full;                  /* stopped at LOG_MAX_BYTES             */
+    char     path[256];
+    uint32_t count;
+    char     keys[LOG_SENSORS_MAX][LOG_KEY_MAX];
+    char    *text;                  /* the whole file (LOG_MAX_BYTES)       */
+    size_t   length;
+    uint64_t rows, last_seq;
+};
+/* A sensor key as it may be kept (printable, no space or comma). */
+bool sensorlog_key_ok(const char *key);
+/* Start a log of `keys` (1 to LOG_SENSORS_MAX) into `path`: its first
+ * row names the columns from `snap`. 0, -EINVAL or -ENOMEM. */
+int  sensorlog_start(struct sensor_log *log, const char (*keys)[LOG_KEY_MAX], uint32_t count,
+                     const struct snapshot *snap, const char *path);
+/* A row for `snap`: 0, 1 (this sample is in already), -ENOSPC (the next
+ * row would pass LOG_MAX_BYTES: the log stops, full), -EINVAL. */
+int  sensorlog_add(struct sensor_log *log, const struct snapshot *snap);
+void sensorlog_free(struct sensor_log *log);
+/* Save `text` to `path` safely (file_save_atomic), making its folder. */
+int  sensorlog_save(const char *path, const char *text, size_t length);
+/* ~/Documents/sysmon-log-YYYYMMDD-HHMMSS.csv */
+int  sensorlog_default_path(char *out, size_t size, int64_t unix_time);
+
 /* ---------------------------------------------------------- diagnose.c -- */
 
 /*
@@ -762,6 +796,10 @@ enum msg {
     MSG_DEVICE_SEARCH, MSG_DEVICE_ROWS,
     MSG_SERVICE_ROWS,
     MSG_FOCUS_LATER,                /* give a field the keyboard, next frame */
+    MSG_LOG,                        /* start or stop the sensor log         */
+    MSG_LOG_SENSOR,                 /* "Log this sensor": .value on or off  */
+    MSG_LOG_SAVE,                   /* the log's save timer                  */
+    MSG_LOG_SAVED,                  /* its save task returned                */
     MSG_PAGE_0 = 64,                /* + page                               */
     MSG_RATE_0 = 80,                /* + index into rate_ms (a segment)     */
     MSG_GROUP_0 = 96,               /* + group: its chevron, value: open    */
@@ -794,9 +832,21 @@ struct app {
     int      device_selected;       /* row in the filtered list, -1          */
     /* Services page. */
     char     service_selected[INIT_SERVICE_NAME_SIZE];  /* "" none            */
+    /* The sensor log (K567): the sensors chosen for it (kept in the
+     * settings as log.sensors), and the log while it runs. */
+    uint32_t log_count;
+    char     log_keys[LOG_SENSORS_MAX][LOG_KEY_MAX];
+    struct sensor_log log;
+    int      log_timer, log_task;   /* the save timer; a save running (id) */
+    char    *log_saving;            /* the bytes that save writes (its own) */
 };
 extern struct app app;
 void app_message(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
+/* The sensor log (main.c): is `key` chosen for it; choose it or not;
+ * start or stop logging. */
+bool app_log_chosen(const char *key);
+void app_log_choose(const char *key, bool on);
+void app_log_toggle(void);
 void app_set_page(enum page p);
 /* The report of what is shown now (the Copy and Save buttons, --report). */
 size_t app_report(char *out, size_t size);

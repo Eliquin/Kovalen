@@ -1698,6 +1698,122 @@ static void test_window(void)
     scene_close(a);
 }
 
+/* The sensor log (sensorlog.c, K567): its columns, its rows, CSV's
+ * quoting, the limit, a safe save read back; and the window's controls. */
+static void test_sensor_log(void)
+{
+    struct snapshot *snap = calloc(1, sizeof *snap);
+    CHECK(snap != NULL, "memory for a snapshot");
+    if (snap == NULL)
+        return;
+    snap->seq = 1;
+    snap->uptime_ms = 812250;
+    snap->unix_time = 1798207381;               /* 2026-12-25 14:03:01 UTC */
+    snap->group_count = 2;
+    strlcpy(snap->groups[0].name, "Processor", sizeof snap->groups[0].name);
+    strlcpy(snap->groups[1].name, "=EVIL(), \"zone\"", sizeof snap->groups[1].name);
+    snap->sensor_count = 3;
+    struct sensor *t = &snap->sensors[0], *w = &snap->sensors[1], *z = &snap->sensors[2];
+    strlcpy(t->key, "cpu.pkg.temp", sizeof t->key);
+    strlcpy(t->name, "Package temperature", sizeof t->name);
+    t->unit = UNIT_CELSIUS;
+    t->valid = true;
+    t->value = 61000;
+    strlcpy(w->key, "cpu.pkg.power", sizeof w->key);
+    strlcpy(w->name, "Package power", sizeof w->name);
+    w->unit = UNIT_WATT;
+    w->valid = true;
+    w->value = -500;
+    strlcpy(z->key, "acpi.temp.0", sizeof z->key);
+    strlcpy(z->name, "TZ00", sizeof z->name);
+    z->group = 1;
+    z->unit = UNIT_CELSIUS;
+    z->valid = false;
+
+    CHECK(sensorlog_key_ok("cpu.pkg.temp") && !sensorlog_key_ok("a b") &&
+          !sensorlog_key_ok("a,b") && !sensorlog_key_ok(""),
+          "keys: printable, no space or comma");
+    struct sensor_log log;
+    memset(&log, 0, sizeof log);
+    static const char keys[3][LOG_KEY_MAX] = { "cpu.pkg.temp", "cpu.pkg.power", "acpi.temp.0" };
+    CHECK(sensorlog_start(&log, keys, 0, snap, "/tmp/x.csv") == -EINVAL,
+          "a log of no sensors is refused");
+    int r = sensorlog_start(&log, keys, 3, snap, "/tmp/sysmon-log-test.csv");
+    CHECK(r == 0 && log.active, "a log of three starts: %s", error_name(r));
+    if (r < 0) {
+        free(snap);
+        return;
+    }
+    const char *head = "Time,Uptime (s),Processor: Package temperature (\xC2\xB0" "C),"
+                       "Processor: Package power (W),\"'=EVIL(), \"\"zone\"\": TZ00 "
+                       "(\xC2\xB0" "C)\"\n";
+    CHECK(log.length == strlen(head) && memcmp(log.text, head, log.length) == 0,
+          "the columns, quoted and never a formula: %.*s", (int)log.length, log.text);
+    CHECK(sensorlog_add(&log, snap) == 0 && sensorlog_add(&log, snap) == 1 && log.rows == 1,
+          "one row per sample (the same sample twice is one row)");
+    const char *row = "2026-12-25 14:03:01,812.250,61.000,-0.500,\n";
+    CHECK(log.length == strlen(head) + strlen(row) &&
+          memcmp(log.text + strlen(head), row, strlen(row)) == 0,
+          "the row: values in their units, an empty field without a reading: %.*s",
+          (int)(log.length - strlen(head)), log.text + strlen(head));
+
+    /* Saved safely, read back whole. */
+    CHECK(sensorlog_save(log.path, log.text, log.length) == 0, "the log is saved");
+    char back[512];
+    int h = file_open(log.path, FILE_READ);
+    long n = h >= 0 ? file_read(h, back, sizeof back) : -1;
+    if (h >= 0)
+        handle_close(h);
+    CHECK(n == (long)log.length && memcmp(back, log.text, log.length) == 0,
+          "the file holds the log (%ld bytes)", n);
+    file_delete(log.path);
+
+    /* The limit: rows until the next would pass it, then it stops. */
+    uint64_t added = 1;
+    while (log.active && added < 100000) {
+        snap->seq++;
+        r = sensorlog_add(&log, snap);
+        added += r == 0;
+    }
+    CHECK(!log.active && log.full && r == -ENOSPC && log.length <= LOG_MAX_BYTES &&
+          log.length + strlen(row) + 4 > LOG_MAX_BYTES && log.text[log.length - 1] == '\n',
+          "it stops at its limit with whole rows: %lu bytes, %lu rows",
+          (unsigned long)log.length, (unsigned long)log.rows);
+    CHECK(sensorlog_add(&log, snap) == -EINVAL, "a stopped log takes no rows");
+    sensorlog_free(&log);
+    free(snap);
+
+    /* The window: the selected sensor's "Log this sensor", then Log. */
+    kui_app *a = NULL;
+    r = scene_open(PAGE_SENSORS, &a);
+    CHECK(r == 0, "the Sensors page opens headless (%d)", r);
+    if (r < 0)
+        return;
+    static const char *const info[] = { "sm", "body", "content", "page", "sensors", "panel",
+                                        "in", "info", "log" };
+    static const char *const tools[] = { "sm", "body", "content", "page", "sensors", "tools",
+                                         "log" };
+    app.message[0] = '\0';
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          !app.log.active && strstr(app.message, "Choose the sensors") != NULL,
+          "Log with no sensor chosen says how to choose: %s", app.message);
+    CHECK(win_act(a, view_id(info, 9), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          app.log_count == 1 && app_log_chosen("cpu.pkg.temp"),
+          "an agent ticks Log this sensor (%u)", app.log_count);
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0 &&
+          app.log.active && app.log.rows == 1 && strstr(app.message, "Logging 1 sensor") != NULL,
+          "Log starts a log of it: %s", app.message);
+    app_log_choose("cpu.pkg.power", true);
+    CHECK(app.log_count == 1 && strstr(app.message, "keeps its sensors") != NULL,
+          "the running log keeps its sensors: %s", app.message);
+    CHECK(win_act(a, view_id(tools, 7), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0 &&
+          !app.log.active && strstr(app.message, "Stopped the log") != NULL,
+          "Stop log stops it: %s", app.message);
+    CHECK(win_act(a, view_id(info, 9), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0 &&
+          app.log_count == 0, "unticked again (%u)", app.log_count);
+    scene_close(a);
+}
+
 int selftest_run(void)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1709,7 +1825,7 @@ int selftest_run(void)
         { "boot stages", test_boot_stages },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
         { "firmware", test_firmware }, { "power kit", test_power_kit },
-        { "window", test_window },
+        { "window", test_window }, { "sensor log", test_sensor_log },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
