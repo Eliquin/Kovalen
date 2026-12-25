@@ -611,11 +611,40 @@ static void preferences(kui_ui *ui)
 
 /* ---------------------------------------------------------------- view -- */
 
+static bool same_colors(const struct scheme *a, const struct scheme *b)
+{
+    return memcmp(a->colors, b->colors, sizeof a->colors) == 0 &&
+           a->foreground == b->foreground && a->background == b->background &&
+           a->cursor == b->cursor && a->selection == b->selection && a->match == b->match &&
+           a->match_current == b->match_current && a->selection_text == b->selection_text;
+}
+
+/* High contrast (TK9, K582): while the person has it on, the text's
+ * ground, default text, cursor, selection and find marks are the theme's
+ * tokens (scheme_for_contrast); off, the chosen scheme is back. Only a
+ * real change redraws the text (view_set_scheme forgets what is shown). */
+static void follow_contrast(kui_ui *ui)
+{
+    const struct scheme *chosen = scheme_find(app.prefs.scheme);
+    if (!kui_high_contrast(ui)) {
+        if (app.view.scheme != chosen)
+            view_set_scheme(&app.view, chosen);
+        return;
+    }
+    struct scheme want;
+    scheme_for_contrast(chosen, kui_get_theme(ui), &want);
+    if (app.view.scheme == &app.contrast && same_colors(&want, &app.contrast))
+        return;
+    app.contrast = want;
+    view_set_scheme(&app.view, &app.contrast);
+}
+
 void terminal_view(kui_ui *ui, const void *state, void *user)
 {
     (void)state;
     (void)user;
     app.scale = kui_scale(ui);
+    follow_contrast(ui);
     struct tab *t = tabs_active(&app.tabs);
     /* The cursor shows the keyboard is here: the window is the active one
      * and the text has the keys (not the find field, not a pop-up). */

@@ -1607,6 +1607,66 @@ static int win_act(kui_app *a, kui_id id, int what, enum kui_source source)
     return r;
 }
 
+/* High contrast (TK9, K582): a history graph drawn with High contrast
+ * black has the theme's solid white edge and no see-through fills (under
+ * the line, the range's red band); the same graph in the dark theme has
+ * both, so this tells the two apart. The series line stays its colour.
+ * A tint counts only inside a patch of it (its four neighbours the same):
+ * a smoothed line's edge pixels can land on the tint's exact colour by
+ * chance, a fill's inside can't be missed. */
+static int history_counts(const struct kui_theme *theme, uint32_t *edge, long *tints,
+                          long *series)
+{
+    static uint32_t pixels[400 * 160];
+    struct gfx_surface s;
+    if (!gfx_surface_init(&s, pixels, 400, 160, 400))
+        return -1;
+    struct range range;
+    range_set(&range, RANGE_HIGH, 0, 16000, "the test's");
+    struct history_paint p;
+    history_painter(&p, "acpi.battery.rate", &range, UNIT_WATT, KUI_C_RESOURCE_BATTERY, 1);
+    gfx_fill_rect(&s, gfx_surface_rect(&s), 0xFF808080u);
+    p.painter.paint(&p, &s, gfx_surface_rect(&s), theme, 100);
+    uint32_t ground = kui_theme_color(theme, KUI_C_EDITOR) | 0xFF000000u;
+    uint32_t color = kui_theme_color(theme, KUI_C_RESOURCE_BATTERY) | 0xFF000000u;
+    uint32_t danger = kui_theme_color(theme, KUI_C_DANGER);
+    uint32_t fill = gfx_mix(ground, color, 0x40) | 0xFF000000u;
+    uint32_t band = gfx_mix(ground, danger | 0xFF000000u, 0x22) | 0xFF000000u;
+    *edge = gfx_get_pixel(&s, 0, 80) | 0xFF000000u;
+    *tints = *series = 0;
+    for (int32_t y = 1; y < 159; y++)
+        for (int32_t x = 1; x < 399; x++) {
+            uint32_t q = gfx_get_pixel(&s, x, y) | 0xFF000000u;
+            bool patch = (gfx_get_pixel(&s, x - 1, y) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x + 1, y) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x, y - 1) | 0xFF000000u) == q &&
+                         (gfx_get_pixel(&s, x, y + 1) | 0xFF000000u) == q;
+            *tints += patch && (q == fill || q == band);
+            *series += q == color;
+        }
+    return 0;
+}
+
+static void test_contrast_graph(void)
+{
+    kui_app *a = NULL;
+    CHECK(scene_open(PAGE_POWER, &a) == 0, "the window opens headless for the graph");
+    if (a == NULL)
+        return;
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    uint32_t edge;
+    long tints, series;
+    CHECK(history_counts(hc, &edge, &tints, &series) == 0, "the graph is drawn");
+    CHECK(edge == (kui_theme_color(hc, KUI_C_CARD_BORDER) | 0xFF000000u),
+          "high contrast: the graph's edge is the theme's (%08x)", edge);
+    CHECK(tints == 0, "high contrast: no see-through fills (%ld pixels)", tints);
+    CHECK(series > 0, "high contrast: the series line keeps its colour");
+    CHECK(history_counts(kui_system_theme(true), &edge, &tints, &series) == 0,
+          "the graph is drawn (dark)");
+    CHECK(tints > 0, "the dark theme fills under the line (%ld pixels)", tints);
+    scene_close(a);
+}
+
 static void test_window(void)
 {
     CHECK(text_contains("Intel NVMe controller", "nvme"), "text_contains ignores case");
@@ -1709,7 +1769,7 @@ int selftest_run(void)
         { "boot stages", test_boot_stages },
         { "services", test_services }, { "drivers", test_drivers }, { "power", test_power },
         { "firmware", test_firmware }, { "power kit", test_power_kit },
-        { "window", test_window },
+        { "window", test_window }, { "high contrast graph", test_contrast_graph },
     };
     printf("sysmon self-test\n");
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {

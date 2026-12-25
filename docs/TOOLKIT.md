@@ -1083,6 +1083,13 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
   high-contrast theme: that is its look, not the person's setting), so
   an agent sees it too; an agent cannot turn it on
   or off (the High contrast switch is person-only, docs/AI.md 3.1).
+  The apps' custom painters that do (K582): Terminal's grid (the ground
+  WINDOW, text and cursor TEXT, the selection TEXT_SELECTION with
+  ON_ACCENT letters, find marks HOVER and FOCUS_RING; the 16 ANSI colours
+  are content and stay), System Monitor's history graphs (edge
+  CARD_BORDER, no see-through band or fill; the series colours stay) and
+  Paint's workspace (ground WINDOW, page edge CARD_BORDER). Calendar's
+  event chips wait for the owner's choice (PLAN.md K582).
 
 Every system surface follows, as they are kui windows: the file
 chooser, the root dialog, password fields, the desktop's dialogs, and

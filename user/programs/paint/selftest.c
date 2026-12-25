@@ -1578,6 +1578,24 @@ static bool test_recent_label(void)
     return true;
 }
 
+/* High contrast (TK9, K582): the workspace's ground and the page's edge
+ * are the theme's tokens (black, solid white), not the dark theme's
+ * greys; the dark and light themes keep theirs. */
+static bool test_contrast_workspace(void)
+{
+    const struct kui_theme *hc = kui_theme_builtin_high_contrast();
+    struct view_colors c;
+    view_colors(&c, hc, true);
+    CHECK(c.ground == (kui_theme_color(hc, KUI_C_WINDOW) | 0xFF000000u));
+    CHECK(c.edge == (kui_theme_color(hc, KUI_C_CARD_BORDER) | 0xFF000000u));
+    CHECK(c.ink == kui_theme_color(hc, KUI_C_TEXT));
+    view_colors(&c, hc, false);                 /* whatever the dark choice says */
+    CHECK(c.ground == (kui_theme_color(hc, KUI_C_WINDOW) | 0xFF000000u));
+    view_colors(&c, kui_system_theme(true), true);
+    CHECK(c.ground == gfx_rgb(0x1B, 0x1B, 0x1D));
+    return true;
+}
+
 /* The window drawn headless, its pixels hashed: the golden pictures
  * (golden.h). A changed hash is printed with the new number; the picture
  * is looked at (--golden-out) before the number here changes. */
@@ -1643,6 +1661,7 @@ int paint_selftest(int argc, char **argv)
         { "out of memory", test_out_of_memory },
         { "recent files and numbers", test_recent_label },
         { "the window", test_window },
+        { "high contrast workspace", test_contrast_workspace },
         { "pictures", test_pictures },
     };
     int failed = 0;
