@@ -389,6 +389,7 @@ hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 		return __kv_sendto(fd, m->iov[0].base, (long)m->iov[0].length, flags, m->name,
 		                   m->namelen);
 	/* One datagram (or one piece of a stream): gather first. */
+	unsigned long asked = total;
 	if (total > GATHER_MAX)
 		total = GATHER_MAX;
 	char *buffer = __builtin_alloca(total ? total : 1);
@@ -400,7 +401,13 @@ hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 		__builtin_memcpy(buffer + at, m->iov[i].base, n);
 		at += n;
 	}
-	return __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
+	long r = __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
+	/* Less than the program asked (the gather cap took the rest): a
+	 * short write to it, so an edge-triggered entry re-arms (events.c,
+	 * K645) - __kv_sendto only saw the capped size go whole. */
+	if (r >= 0 && (unsigned long)r < asked)
+		__kv_again(fd, 1);
+	return r;
 }
 
 hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
@@ -423,6 +430,7 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 	unsigned long total = 0;
 	for (int i = 0; i < m->iovlen; i++)
 		total += m->iov[i].length;
+	unsigned long asked = total;
 	if (total > GATHER_MAX)
 		total = GATHER_MAX;
 	char *buffer = __builtin_alloca(total ? total : 1);
@@ -431,6 +439,10 @@ hidden long __kv_recvmsg(long fd, struct kv_msghdr *m, long flags)
 	                        &truncated);
 	if (r < 0)
 		return r;
+	/* Less than the program's buffers hold: a short read to it (as in
+	 * __kv_sendmsg), whatever the gather cap made of it. */
+	if ((unsigned long)r < asked)
+		__kv_again(fd, 0);
 	if (m->name)
 		m->namelen = len;
 	if (truncated)

@@ -273,6 +273,37 @@ KTEST(hid_media_arrays_index_their_listed_usages)
     }
 }
 
+/* Second review: a list longer than 16 usages (some remotes list every
+ * key they have) still reaches its last ones. 19 consumer usages Kovalen
+ * has no key for, then Volume Up as the 20th. */
+KTEST(hid_media_arrays_reach_a_long_lists_last_usages)
+{
+    uint8_t d[96];
+    size_t n = 0;
+    static const uint8_t head[] = { 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+                                    0x15, 0x01, 0x25, 0x14, 0x75, 0x08, 0x95, 0x01 };
+    memcpy(d, head, sizeof head);
+    n = sizeof head;
+    for (uint8_t u = 0x30; u < 0x30 + 19; u++) {    /* power, reset, sleep ...: none ours */
+        d[n++] = 0x09;
+        d[n++] = u;
+    }
+    d[n++] = 0x09;
+    d[n++] = 0xE9;                                  /* the 20th: volume up */
+    d[n++] = 0x81;
+    d[n++] = 0x00;                                  /* Input (Data, Array) */
+    d[n++] = 0xC0;
+    struct hid_layout l;
+    KCHECK(hid_parse(d, n, &l));
+    KCHECK(l.consumer && l.consumer_list_count[0] == 20);
+    struct hid_report_result r;
+    const uint8_t twentieth = 20, first = 1;
+    hid_decode_report(&l, &twentieth, 1, &r);
+    KCHECK(r.has_media && r.media_count == 1 && r.media[0] == KEY_VOLUME_UP);
+    hid_decode_report(&l, &first, 1, &r);
+    KCHECK(r.has_media && r.media_count == 0);
+}
+
 static long take_events(struct input_client *c, struct input_event *out, size_t max)
 {
     long n = 0;

@@ -41,7 +41,8 @@
 #define HID_MAX_CONSUMER_ARRAYS 2
 #define HID_MAX_CONSUMER_BITS   16
 #define HID_MAX_MEDIA    8       /* media keys we track as down at once */
-#define HID_MAX_CONSUMER_LIST 16 /* listed usages an array's index can name */
+#define HID_MAX_CONSUMER_LIST 64 /* listed usages an array's index can name:
+                                  * all the parser keeps (MAX_USAGES) */
 
 /* One field: `count` values of `size` bits each, from `offset` (bits,
  * after the report ID byte). size 0 = the field is absent. */

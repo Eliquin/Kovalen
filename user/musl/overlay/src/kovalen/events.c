@@ -640,7 +640,6 @@ hidden void __kv_epoll_forget(long fd, unsigned long long entry)
 {
 	if (__atomic_load_n(&epolls_alive, __ATOMIC_RELAXED) == 0)
 		return;
-	int removed = 0;
 	for (int i = 0; i < OBJ_MAX; i++) {
 		if (!epoll_try_ref(i))
 			continue;
@@ -650,7 +649,6 @@ hidden void __kv_epoll_forget(long fd, unsigned long long entry)
 		for (int k = 0; o->list && k < o->n; ) {
 			if (o->list[k].fd == fd && same_file(o->list[k].entry, entry)) {
 				o->list[k] = o->list[--o->n];
-				removed = 1;
 			} else {
 				k++;
 			}
@@ -658,8 +656,10 @@ hidden void __kv_epoll_forget(long fd, unsigned long long entry)
 		unlock_obj(o, &saved);
 		__kv_obj_unref(i);
 	}
-	if (removed && (unsigned long)fd < KV_FD_MAX)
-		__atomic_store_n(&et_reported[fd], 0, __ATOMIC_RELEASE);
+	/* et_reported[fd] stays: the number may already be a new socket's,
+	 * reported meanwhile, and clearing its bit would keep its EAGAIN from
+	 * waking the waiter (second review). A stale bit costs one spare
+	 * wake-up at the next re-arm. */
 }
 
 static int find_interest(struct obj *o, long fd)
@@ -721,6 +721,13 @@ static long epoll_ctl_obj(struct obj *o, long op, long fd, const void *event_in)
 	}
 	uint64_t saved;
 	lock_obj(o, &saved);
+	/* Closed (or replaced) since it was read above: an entry made now
+	 * would be for a file nobody has, and its close's forget may have
+	 * run already (second review). */
+	if (!same_file(__kv_fd_get(fd), e)) {
+		unlock_obj(o, &saved);
+		return -KE_BADF;
+	}
 	int k = find_interest(o, fd);
 	/* An entry for an earlier file with this number (closed, its forget
 	 * not yet run): it is not this descriptor's, so it goes (K645

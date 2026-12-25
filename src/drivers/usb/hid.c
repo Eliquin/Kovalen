@@ -32,6 +32,9 @@
 #define USAGE_AC_PAN  0x238
 
 #define MAX_USAGES 64
+/* A consumer array can name every usage the parser keeps (second review:
+ * a list past 16 lost its last keys). */
+_Static_assert(HID_MAX_CONSUMER_LIST >= MAX_USAGES, "consumer list shorter than the usages kept");
 
 struct parser {
     /* Globals. */

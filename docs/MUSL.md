@@ -721,6 +721,8 @@ and `process/posix_spawn{,p}.c`.
     or receive that said EAGAIN or gave fewer bytes than asked, or any
     accept, re-arms the read side; a write or send that said EAGAIN or
     took fewer bytes, or a connect that said EINPROGRESS, the write side
+    ("fewer" against the program's own total: `sendmsg` and `recvmsg`
+    with several buffers gather at most 64 KiB at once)
     (`__kv_again`, a count per descriptor and side, bumped by the read,
     write, socket and accept paths and `__kv_dispatch`); a hang-up or
     error re-arms with either; `EPOLL_CTL_MOD` re-arms it too. The first
@@ -736,8 +738,10 @@ and `process/posix_spawn{,p}.c`.
     which EPOLLET programs take. A closed descriptor (`close`, or replaced
     by `dup2`) leaves every epoll at once, as on Linux - only its own
     entries, matched by number and file, so a descriptor another thread
-    opens with the same number meanwhile keeps its entry; an ADD over an
-    entry left for an earlier file replaces it. A report after a wait goes
+    opens with the same number meanwhile keeps its entry, and its
+    reported bits are left alone (a stale one costs a spare wake-up); an
+    ADD over an entry left for an earlier file replaces it, and an
+    `epoll_ctl` on a descriptor closed while it ran says EBADF. A report after a wait goes
     only to the entry that was looked at (an ADD number per entry), and
     `epoll_ctl` and `epoll_wait` hold the epoll for the call, so a close
     of it by another thread frees nothing under them (K645 review). An

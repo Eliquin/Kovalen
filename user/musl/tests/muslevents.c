@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <time.h>
@@ -764,6 +765,80 @@ static void check_epoll_closed_while_waiting(void)
 	close(p[1]);
 }
 
+/* sendmsg and recvmsg gather at most 64 KiB at once (socket.c): what was
+ * moved is less than the program's buffers, a short transfer to it, so
+ * an edge-triggered entry re-arms (second review: a 200 KB sendmsg that
+ * sent 65536 counted as whole, and the program waited for ever). */
+static void check_gathered_edges(void)
+{
+	int lst = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001) };
+	socklen_t len = sizeof a;
+	CHECK(lst >= 0 && bind(lst, (struct sockaddr *)&a, sizeof a) == 0 && listen(lst, 4) == 0);
+	CHECK(getsockname(lst, (struct sockaddr *)&a, &len) == 0);
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+	int p = accept4(lst, 0, 0, SOCK_NONBLOCK);
+	CHECK(p >= 0);
+	static char big[3][70000];
+	struct iovec v[3];
+	for (int i = 0; i < 3; i++) {
+		memset(big[i], 'a' + i, sizeof big[i]);
+		v[i].iov_base = big[i];
+		v[i].iov_len = sizeof big[i];
+	}
+	struct msghdr m = { .msg_iov = v, .msg_iovlen = 3 };
+
+	/* sendmsg: writable reported, 210000 asked, 65536 sent - re-armed. */
+	int ep = epoll_create1(0);
+	struct epoll_event e = { .events = EPOLLOUT | EPOLLET, .data.u64 = 51 }, out[2];
+	CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, p, &e) == 0);
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 51);
+	ssize_t sent = sendmsg(p, &m, 0);
+	CHECK(sent == 65536);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 51 && (out[0].events & EPOLLOUT));
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p, 0) == 0);
+
+	/* recvmsg: the other way, 100000 bytes queued, readable reported,
+	 * 65536 taken into 210000 of buffers - re-armed, the rest is told. */
+	int q = c;
+	CHECK(fcntl(q, F_SETFL, O_NONBLOCK) == 0);
+	char drain[8192];
+	long got = 0;
+	while (got < sent) {
+		ssize_t r = recv(q, drain, sizeof drain, 0);
+		if (r > 0) {
+			got += r;
+		} else {
+			struct pollfd pq = { q, POLLIN, 0 };
+			if (poll(&pq, 1, 1000) != 1)
+				break;
+		}
+	}
+	CHECK(got == sent);
+	e.events = EPOLLIN | EPOLLET;
+	e.data.u64 = 52;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, q, &e) == 0);
+	long put = 0;
+	while (put < 100000) {
+		ssize_t w = send(p, big[0], (size_t)(100000 - put), 0);
+		if (w <= 0)
+			break;
+		put += w;
+	}
+	CHECK(put == 100000);
+	struct timespec ts = { 0, 100 * 1000000L };
+	nanosleep(&ts, 0);                              /* all of it arrived */
+	CHECK(epoll_wait(ep, out, 2, 1000) == 1 && out[0].data.u64 == 52);
+	ssize_t taken = recvmsg(q, &m, 0);
+	CHECK(taken == 65536);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.u64 == 52 && (out[0].events & EPOLLIN));
+	close(ep);
+	close(p);
+	close(q);
+	close(lst);
+}
+
 static void check_wakeups(void)
 {
 	sigset_t set;
@@ -840,6 +915,7 @@ static void check_wakeups(void)
 	check_flags_keep_the_entry();
 	check_close_meets_open();
 	check_epoll_closed_while_waiting();
+	check_gathered_edges();
 }
 
 /* ------------------------------------------------------------ memfd -- */
