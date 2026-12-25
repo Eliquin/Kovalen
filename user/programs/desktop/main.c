@@ -821,6 +821,16 @@ static void on_key(const struct input_event *e)
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
 
+    /* The media keys (K541; abi/input.h MEDIA KEYS) are past v1's
+     * KEY_COUNT: a program built against v1 may size a table by it, so
+     * none of them ever goes to a window. The volume keys are the
+     * desktop's (volume.c); the track keys go nowhere until a media
+     * session says which app plays (PLAN.md K541). */
+    if (e->key >= KEY_COUNT) {
+        (void)volume_media_key(e);
+        return;
+    }
+
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
     /* The root dialog up (K484): every key is its, and none of the

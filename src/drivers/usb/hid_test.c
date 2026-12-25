@@ -50,7 +50,8 @@ static const uint8_t nkro_descriptor[] = {
     0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
     0x19, 0x04, 0x29, 0x73, 0x95, 0x70, 0x81, 0x02, /* 112 one-bit keys */
     0xC0,
-    /* A consumer-control report (media keys) we don't use. */
+    /* A consumer-control report (media keys, K541): an array of one
+     * 16-bit usage. */
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03,
     0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
     0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
@@ -166,10 +167,76 @@ KTEST(hid_parses_an_nkro_keyboard)
     KCHECK_EQ(r.key_count, 3);
     KCHECK(has_key(&r, 0xE2) && has_key(&r, 0x04) && has_key(&r, 0x2C));
 
-    /* The media-key report (ID 3) leaves the keyboard alone. */
+    /* The media-key report (ID 3) leaves the keyboard alone, and is
+     * Volume Up (K541). */
+    KCHECK(l.consumer);
+    KCHECK_EQ(l.consumer_id, 3);
+    KCHECK_EQ(l.consumer_array_count, 1);
     const uint8_t media[3] = { 3, 0xE9, 0x00 };
     hid_decode_report(&l, media, sizeof media, &r);
     KCHECK(!r.has_keys);
+    KCHECK(r.has_media);
+    KCHECK_EQ(r.media_count, 1);
+    KCHECK_EQ(r.media[0], KEY_VOLUME_UP);
+    /* Released: nothing down, still a media report. */
+    const uint8_t none[3] = { 3, 0x00, 0x00 };
+    hid_decode_report(&l, none, sizeof none, &r);
+    KCHECK(r.has_media && r.media_count == 0);
+    /* A usage Kovalen has no key for (AC Home, 0x223) is left out. */
+    const uint8_t home[3] = { 3, 0x23, 0x02 };
+    hid_decode_report(&l, home, sizeof home, &r);
+    KCHECK(r.has_media && r.media_count == 0);
+    /* Cut short: says nothing. */
+    hid_decode_report(&l, media, 2, &r);
+    KCHECK(!r.has_media);
+}
+
+/* K541: a media-keys interface of its own, one bit per key (as many
+ * laptop keyboards and remotes describe it): parsed on its own (no
+ * keyboard, no mouse), each bit its key. */
+static const uint8_t media_bits_descriptor[] = {
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,             /* Consumer Control */
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+    0x09, 0xCD, 0x09, 0xB5, 0x09, 0xB6, 0x09, 0xB7, /* play/pause, next, previous, stop */
+    0x09, 0xE2, 0x09, 0xE9, 0x09, 0xEA, 0x0A, 0x23, 0x02, /* mute, up, down, AC Home */
+    0x81, 0x02,                                     /* Input (Data, Variable) */
+    0xC0,
+};
+
+KTEST(hid_parses_media_keys_as_bits)
+{
+    struct hid_layout l;
+    KCHECK(hid_parse(media_bits_descriptor, sizeof media_bits_descriptor, &l));
+    KCHECK(l.consumer && !l.keyboard && !l.mouse && !l.uses_ids);
+    KCHECK_EQ(l.consumer_bit_count, 7);         /* AC Home is no key of ours */
+    struct hid_report_result r;
+    const uint8_t play_and_down[1] = { 0x41 };  /* bit 0 play/pause, bit 6 volume down */
+    hid_decode_report(&l, play_and_down, sizeof play_and_down, &r);
+    KCHECK(r.has_media && !r.has_keys && !r.has_motion);
+    KCHECK_EQ(r.media_count, 2);
+    KCHECK(r.media[0] == KEY_MEDIA_PLAY_PAUSE && r.media[1] == KEY_VOLUME_DOWN);
+    const uint8_t home_only[1] = { 0x80 };
+    hid_decode_report(&l, home_only, sizeof home_only, &r);
+    KCHECK(r.has_media && r.media_count == 0);
+    hid_decode_report(&l, play_and_down, 0, &r);
+    KCHECK(!r.has_media);
+    /* The keys' codes. */
+    KCHECK_EQ(hid_consumer_to_key(0xB5), KEY_MEDIA_NEXT);
+    KCHECK_EQ(hid_consumer_to_key(0xB6), KEY_MEDIA_PREVIOUS);
+    KCHECK_EQ(hid_consumer_to_key(0xB7), KEY_MEDIA_STOP);
+    KCHECK_EQ(hid_consumer_to_key(0xE2), KEY_VOLUME_MUTE);
+    KCHECK_EQ(hid_consumer_to_key(0x223), KEY_NONE);
+    KCHECK_EQ(hid_consumer_to_key(0), KEY_NONE);
+    /* A huge array of consumer usages is bounded like any other. */
+    static const uint8_t wild[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F,
+        0x19, 0x00, 0x2A, 0xFF, 0xFF, 0x75, 0x10, 0x95, 0xFF, 0x81, 0x00, 0xC0,
+    };
+    KCHECK(hid_parse(wild, sizeof wild, &l));
+    uint8_t big[600];
+    memset(big, 0xCD, sizeof big);
+    hid_decode_report(&l, big, sizeof big, &r);
+    KCHECK(r.has_media && r.media_count <= HID_MAX_MEDIA);
 }
 
 KTEST(hid_rejects_bad_descriptors)

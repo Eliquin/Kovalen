@@ -56,7 +56,7 @@ struct keymap {
     const char *description;
     bool        altgr;              /* right Alt = AltGr                    */
     uint32_t    keypad_decimal;     /* what keypad "." types with Num Lock  */
-    struct keymap_entry keys[KEY_COUNT];
+    struct keymap_entry keys[KEY_COUNT];   /* the media keys type nothing (K541) */
 };
 
 /* K(key, plain, shift, altgr, shift+altgr) */

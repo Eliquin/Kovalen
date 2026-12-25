@@ -101,6 +101,14 @@ static void note_mouse(struct hid_layout *out, uint8_t id)
     }
 }
 
+static void note_consumer(struct hid_layout *out, uint8_t id)
+{
+    if (!out->consumer) {
+        out->consumer = true;
+        out->consumer_id = id;
+    }
+}
+
 /* An Input item: record the fields we know. */
 static void input_item(struct parser *p, uint32_t flags, struct hid_layout *out)
 {
@@ -128,6 +136,13 @@ static void input_item(struct parser *p, uint32_t flags, struct hid_layout *out)
             (!out->keyboard || out->keyboard_id == p->id)) {
             note_keyboard(out, p->id);
             out->arrays[out->array_count++] =
+                field(p, start, (uint8_t)p->size, (uint16_t)p->count, (uint16_t)(first & 0xFFFF));
+        } else if (page == PAGE_CONSUMER && p->size <= 16 &&
+                   out->consumer_array_count < HID_MAX_CONSUMER_ARRAYS &&
+                   (!out->consumer || out->consumer_id == p->id)) {
+            /* Media keys as a list of the usages down (K541). */
+            note_consumer(out, p->id);
+            out->consumer_arrays[out->consumer_array_count++] =
                 field(p, start, (uint8_t)p->size, (uint16_t)p->count, (uint16_t)(first & 0xFFFF));
         }
         return;
@@ -159,6 +174,13 @@ static void input_item(struct parser *p, uint32_t flags, struct hid_layout *out)
             note_mouse(out, p->id);
             out->buttons = field(p, at, (uint8_t)p->size, (uint16_t)(run > 16 ? 16 : run), 1);
             i += run - 1;
+        } else if (page == PAGE_CONSUMER && p->size == 1 && !relative &&
+                   hid_consumer_to_key(usage) != KEY_NONE &&
+                   out->consumer_bit_count < HID_MAX_CONSUMER_BITS &&
+                   (!out->consumer || out->consumer_id == p->id)) {
+            /* A media key as one bit of its own (K541). */
+            note_consumer(out, p->id);
+            out->consumer_bits[out->consumer_bit_count++] = field(p, at, 1, 1, usage);
         } else if (relative && (!out->mouse || out->mouse_id == p->id)) {
             struct hid_field *target = NULL;
             if (page == PAGE_GENERIC_DESKTOP && usage == USAGE_X)
@@ -266,7 +288,7 @@ static bool parse_locked(const uint8_t *d, size_t length, struct hid_layout *out
     /* A mouse needs both axes. */
     if (out->mouse && (out->x.size == 0 || out->y.size == 0))
         out->mouse = false;
-    return out->keyboard || out->mouse;
+    return out->keyboard || out->mouse || out->consumer;
 }
 
 /* Each xHCI controller has its own thread, and a second controller (a
@@ -338,6 +360,50 @@ static void add_key(struct hid_report_result *r, uint32_t usage)
         r->keys[r->key_count++] = (uint8_t)usage;
 }
 
+static void add_media(struct hid_report_result *r, uint32_t usage)
+{
+    uint16_t key = hid_consumer_to_key(usage);
+    if (key == KEY_NONE)
+        return;
+    for (size_t i = 0; i < r->media_count; i++)
+        if (r->media[i] == key)
+            return;
+    if (r->media_count < HID_MAX_MEDIA)
+        r->media[r->media_count++] = key;
+}
+
+/* The consumer report (K541): which media keys are down. Every field is
+ * read only as far as the report holds it; a report too short for its
+ * first field says nothing (has_media stays false). */
+static void decode_consumer(const struct hid_layout *l, const uint8_t *report, size_t length,
+                            struct hid_report_result *r)
+{
+    const struct hid_field *first = l->consumer_array_count > 0 ? &l->consumer_arrays[0]
+                                  : l->consumer_bit_count > 0 ? &l->consumer_bits[0] : NULL;
+    if (first == NULL || first->offset + first->size > length * 8)
+        return;
+    uint32_t v;
+    for (size_t a = 0; a < l->consumer_array_count; a++) {
+        const struct hid_field *f = &l->consumer_arrays[a];
+        for (uint32_t i = 0; i < f->count; i++) {
+            if (!read_bits(report, length, f->offset + i * f->size, f->size, &v))
+                break;
+            int32_t value = f->logical_min < 0 ? sign_extend(v, f->size) : (int32_t)v;
+            /* In 64 bits, as the keyboard's arrays: both numbers are the
+             * device's. 0 is "nothing pressed". */
+            int64_t usage = (int64_t)value - f->logical_min + f->usage_min;
+            if (usage > 0 && usage <= 0xFFFF)
+                add_media(r, (uint32_t)usage);
+        }
+    }
+    for (size_t b = 0; b < l->consumer_bit_count; b++) {
+        const struct hid_field *f = &l->consumer_bits[b];
+        if (read_bits(report, length, f->offset, 1, &v) && v)
+            add_media(r, f->usage_min);
+    }
+    r->has_media = true;
+}
+
 void hid_decode_report(const struct hid_layout *l, const uint8_t *report, size_t length,
                        struct hid_report_result *r)
 {
@@ -384,6 +450,9 @@ void hid_decode_report(const struct hid_layout *l, const uint8_t *report, size_t
         r->has_keys = !rollover && (l->array_count == 0 ||
                       l->arrays[0].offset + l->arrays[0].size <= length * 8);
     }
+
+    if (l->consumer && id == l->consumer_id)
+        decode_consumer(l, report, length, r);
 
     if (l->mouse && id == l->mouse_id &&
         l->x.offset + l->x.size <= length * 8 && l->y.offset + l->y.size <= length * 8) {
@@ -432,6 +501,24 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
         memcpy(state->keys, r.keys, r.key_count);
         state->key_count = r.key_count;
     }
+    if (r.has_media) {
+        for (size_t i = 0; i < state->media_count; i++) {
+            bool still = false;
+            for (size_t j = 0; j < r.media_count; j++)
+                still |= r.media[j] == state->media[i];
+            if (!still)
+                input_report_key(state->media[i], false);
+        }
+        for (size_t j = 0; j < r.media_count; j++) {
+            bool was = false;
+            for (size_t i = 0; i < state->media_count; i++)
+                was |= r.media[j] == state->media[i];
+            if (!was)
+                input_report_key(r.media[j], true);
+        }
+        memcpy(state->media, r.media, r.media_count * sizeof r.media[0]);
+        state->media_count = r.media_count;
+    }
     if (r.has_motion)
         input_report_motion(r.dx, r.dy, r.wheel, r.hwheel, r.buttons);
 }
@@ -455,6 +542,24 @@ void hid_release_all(struct hid_state *state)
     for (size_t i = 0; i < state->key_count; i++)
         input_report_key(hid_usage_to_key(state->keys[i]), false);
     state->key_count = 0;
+    for (size_t i = 0; i < state->media_count; i++)
+        input_report_key(state->media[i], false);
+    state->media_count = 0;
+}
+
+/* HID usage tables, page 0x0C ("Consumer"), the keys Kovalen has (K541). */
+uint16_t hid_consumer_to_key(uint32_t usage)
+{
+    switch (usage) {
+    case 0xCD: return KEY_MEDIA_PLAY_PAUSE;
+    case 0xB5: return KEY_MEDIA_NEXT;
+    case 0xB6: return KEY_MEDIA_PREVIOUS;
+    case 0xB7: return KEY_MEDIA_STOP;
+    case 0xE2: return KEY_VOLUME_MUTE;
+    case 0xE9: return KEY_VOLUME_UP;
+    case 0xEA: return KEY_VOLUME_DOWN;
+    default:   return KEY_NONE;
+    }
 }
 
 /* HID usage tables, page 7 ("Keyboard/Keypad"). */

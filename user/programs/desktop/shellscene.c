@@ -577,6 +577,49 @@ static int volume_scene(struct gfx_surface *screen, const char *folder)
     flyout_line(NULL, first, sizeof first);
     VCHECK(strstr(first, "rows=0") && strstr(first, "status=\"none\""), "no apps: %s", first);
     VCHECK(popup.rect.h == 118 + 30 + 36, "a line saying so: %d", popup.rect.h);
+
+    /* The keyboard's media keys (K541): Volume Up and Down move the
+     * master 5 % a press and as they repeat, Mute mutes and unmutes it
+     * (a held Mute doesn't flicker), and the track keys are not the
+     * volume's (no app gets them yet: false). */
+    char before[256], after[256];
+    unsigned start_volume = 50;
+    struct input_event mk = { .type = INPUT_EVENT_KEY, .key = KEY_VOLUME_DOWN,
+                              .action = KEY_ACTION_PRESS };
+    for (int i = 0; i < 25; i++)            /* down to 0, whatever it was */
+        volume_media_key(&mk);
+    for (unsigned v = 0; v < start_volume; v += 5) {
+        mk.key = KEY_VOLUME_UP;
+        mk.action = v == 0 ? KEY_ACTION_PRESS : KEY_ACTION_REPEAT;
+        VCHECK(volume_media_key(&mk), "Volume Up is the desktop's");
+    }
+    VCHECK(flyout_has("Master volume", "value=50"), "Volume Up ten times: 50 %%");
+    mk.key = KEY_VOLUME_DOWN;
+    mk.action = KEY_ACTION_PRESS;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Master volume", "value=45"), "Volume Down: 45 %%");
+    mk.action = KEY_ACTION_RELEASE;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Master volume", "value=45"), "a release changes nothing");
+    flyout_line("Master volume", before, sizeof before);
+    mk.key = KEY_VOLUME_MUTE;
+    mk.action = KEY_ACTION_PRESS;
+    VCHECK(volume_media_key(&mk), "Mute is the desktop's");
+    VCHECK(flyout_has("Unmute all sound", "state=muted"), "Mute mutes the master");
+    mk.action = KEY_ACTION_REPEAT;
+    volume_media_key(&mk);
+    VCHECK(flyout_has("Unmute all sound", "state=muted"), "held, it stays muted");
+    mk.action = KEY_ACTION_PRESS;
+    volume_media_key(&mk);
+    flyout_line("Master volume", after, sizeof after);
+    VCHECK(flyout_has("Mute all sound", "state=sounding") && strcmp(before, after) == 0,
+           "Mute again: back at 45 %%: %s", after);
+    static const uint16_t track[] = { KEY_MEDIA_PLAY_PAUSE, KEY_MEDIA_NEXT, KEY_MEDIA_PREVIOUS,
+                                      KEY_MEDIA_STOP };
+    for (size_t i = 0; i < sizeof track / sizeof track[0]; i++) {
+        mk.key = track[i];
+        VCHECK(!volume_media_key(&mk), "a track key is not the volume's");
+    }
 out:
     popup_close();
     use_programs(3);                    /* back as the main pictures had it */

@@ -15,6 +15,15 @@
  * hid_decode() turns one report into calls to the input layer (pressed
  * and released keys, mouse movement). It keeps the keys that were down,
  * because a report says what IS down, not what changed.
+ *
+ * MEDIA KEYS (K541): a keyboard's play/pause, next, previous, stop, mute
+ * and volume keys come in a "consumer control" report (usage page 0x0C),
+ * usually on a report ID or an interface of their own: as an array of
+ * 16-bit usages (most keyboards) or one bit per key. They become the
+ * KEY_MEDIA_* and KEY_VOLUME_* codes (abi/input.h); other consumer
+ * usages (a browser's Home, a calculator key) are not keys Kovalen has
+ * and are left out. They don't repeat when held (a USB keyboard never
+ * repeats; the hub's repeat is for typing).
  */
 #ifndef DRIVERS_USB_HID_H
 #define DRIVERS_USB_HID_H
@@ -26,6 +35,9 @@
 #define HID_MAX_ARRAYS   4
 #define HID_MAX_BITMAPS  4
 #define HID_MAX_KEYS     32      /* keys we track as down at once */
+#define HID_MAX_CONSUMER_ARRAYS 2
+#define HID_MAX_CONSUMER_BITS   16
+#define HID_MAX_MEDIA    8       /* media keys we track as down at once */
 
 /* One field: `count` values of `size` bits each, from `offset` (bits,
  * after the report ID byte). size 0 = the field is absent. */
@@ -55,6 +67,15 @@ struct hid_layout {
     uint8_t          mouse_id;
     struct hid_field buttons;
     struct hid_field x, y, wheel, hwheel;
+
+    /* Media keys (K541): consumer control, usage page 0x0C. */
+    bool             consumer;
+    uint8_t          consumer_id;
+    struct hid_field consumer_arrays[HID_MAX_CONSUMER_ARRAYS];  /* usages down */
+    size_t           consumer_array_count;
+    struct hid_field consumer_bits[HID_MAX_CONSUMER_BITS];      /* one bit each:
+                                                   usage_min is its usage */
+    size_t           consumer_bit_count;
 };
 
 /* State that lives between reports: the keys that are down. */
@@ -65,10 +86,12 @@ struct hid_state {
      * delay and rate of SYS_INPUT_CONFIG (input_repeat_timing). */
     uint8_t  repeat_usage;          /* 0 = nothing to repeat */
     uint64_t repeat_at;             /* uptime in ms */
+    uint16_t media[HID_MAX_MEDIA];  /* media keys down (key codes, K541) */
+    size_t   media_count;
 };
 
 /* Parse a report descriptor. False if it is malformed or describes
- * neither a keyboard nor a mouse. */
+ * no keyboard, mouse or media keys. */
 bool hid_parse(const uint8_t *descriptor, size_t length, struct hid_layout *out);
 
 void hid_boot_keyboard(struct hid_layout *out);
@@ -83,6 +106,9 @@ struct hid_report_result {
     bool     has_motion;
     int32_t  dx, dy, wheel, hwheel;
     uint32_t buttons;               /* BUTTON_* */
+    bool     has_media;             /* a consumer report: media[] is all that is down */
+    uint16_t media[HID_MAX_MEDIA];  /* KEY_MEDIA_* / KEY_VOLUME_* down */
+    size_t   media_count;
 };
 void hid_decode_report(const struct hid_layout *layout, const uint8_t *report,
                        size_t length, struct hid_report_result *out);
@@ -98,5 +124,8 @@ void hid_release_all(struct hid_state *state);
 
 /* The key_code (abi/input.h) for a HID keyboard usage, KEY_NONE if none. */
 uint16_t hid_usage_to_key(uint8_t usage);
+/* The media key (abi/input.h, K541) for a consumer-page usage, KEY_NONE
+ * if Kovalen has none. */
+uint16_t hid_consumer_to_key(uint32_t usage);
 
 #endif

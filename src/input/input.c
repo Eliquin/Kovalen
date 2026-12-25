@@ -100,8 +100,9 @@ static struct spinlock input_lock = SPINLOCK_INIT("input");
 
 /* Everything below is protected by input_lock. */
 static uint64_t keys_down[2];
-/* Two 64-bit words: every key code below KEY_COUNT must have its bit. */
-_Static_assert(KEY_COUNT <= 2 * 64, "keys_down and hidden_releases hold 128 keys");
+/* Two 64-bit words: every key code below KEY_CODE_END (the media keys
+ * included, K541) must have its bit. */
+_Static_assert(KEY_CODE_END <= 2 * 64, "keys_down and hidden_releases hold 128 keys");
 static uint32_t modifiers;
 static uint32_t devices;
 static const struct keymap *layout;
@@ -335,7 +336,7 @@ bool key_is_agent_pause(uint16_t key, bool pressed, uint32_t mods)
 
 void input_report_key(uint16_t key, bool pressed)
 {
-    if (key == KEY_NONE || key >= KEY_COUNT)
+    if (key == KEY_NONE || key >= KEY_CODE_END)
         return;
     random_note_event(RANDOM_SOURCE_KEYBOARD, (uint64_t)key << 1 | pressed);
 

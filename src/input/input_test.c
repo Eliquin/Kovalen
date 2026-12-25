@@ -50,6 +50,23 @@ KTEST(scancode_decoder_handles_prefixes_and_oddities)
     KCHECK(c[0].key == KEY_UP && c[0].pressed);
     KCHECK(c[1].key == KEY_UP && !c[1].pressed);
 
+    /* The media keys (K541): a laptop's Fn keys and a keyboard's media
+     * row, E0-prefixed. Without the prefix they are letters. */
+    static const uint8_t media[] = { 0xE0, 0x22, 0xE0, 0xA2, 0xE0, 0x30, 0xE0, 0x2E,
+                                     0xE0, 0x20, 0xE0, 0x19, 0xE0, 0x10, 0xE0, 0x24 };
+    KCHECK_EQ(decode(media, sizeof media, c, 8), 8);
+    KCHECK(c[0].key == KEY_MEDIA_PLAY_PAUSE && c[0].pressed);
+    KCHECK(c[1].key == KEY_MEDIA_PLAY_PAUSE && !c[1].pressed);
+    KCHECK_EQ(c[2].key, KEY_VOLUME_UP);
+    KCHECK_EQ(c[3].key, KEY_VOLUME_DOWN);
+    KCHECK_EQ(c[4].key, KEY_VOLUME_MUTE);
+    KCHECK_EQ(c[5].key, KEY_MEDIA_NEXT);
+    KCHECK_EQ(c[6].key, KEY_MEDIA_PREVIOUS);
+    KCHECK_EQ(c[7].key, KEY_MEDIA_STOP);
+    static const uint8_t plain[] = { 0x22, 0x30 };
+    KCHECK_EQ(decode(plain, 2, c, 8), 2);
+    KCHECK(c[0].key == KEY_G && c[1].key == KEY_B);
+
     /* Without the prefix the same code is the keypad's 8. */
     static const uint8_t keypad[] = { 0x48 };
     KCHECK_EQ(decode(keypad, 1, c, 8), 1);
@@ -98,7 +115,7 @@ KTEST(scancode_decoder_handles_prefixes_and_oddities)
     KCHECK_EQ(c[0].key, KEY_KP_8);
 
     /* Codes we don't know produce nothing. */
-    static const uint8_t unknown[] = { 0x59, 0xE0, 0x10 };
+    static const uint8_t unknown[] = { 0x59, 0xE0, 0x11 };     /* (E0 10: Previous, K541) */
     KCHECK_EQ(decode(unknown, 3, c, 8), 0);
 }
 
@@ -494,6 +511,19 @@ KTEST(input_hub_delivers_merges_and_limits)
     KCHECK_EQ(input_grab(other), -EBUSY);       /* one at a time */
 
     hub_body(ktest_ctx, client, ev);
+
+    /* The media keys (K541), past v1's KEY_COUNT, reach the program
+     * holding the input as keys that type nothing; a held one repeats
+     * like any key, and an unknown code past them is dropped. */
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, false);
+    input_report_key(KEY_CODE_END, true);
+    KCHECK_EQ(take_all(client, ev, 16), 3);
+    KCHECK(ev[0].type == INPUT_EVENT_KEY && ev[0].key == KEY_VOLUME_UP &&
+           ev[0].action == KEY_ACTION_PRESS && ev[0].codepoint == 0);
+    KCHECK(ev[1].key == KEY_VOLUME_UP && ev[1].action == KEY_ACTION_REPEAT);
+    KCHECK(ev[2].key == KEY_VOLUME_UP && ev[2].action == KEY_ACTION_RELEASE);
 
     input_release(client);
     KCHECK_EQ(input_read(client, ev, 16, 0, false), -EPIPE);

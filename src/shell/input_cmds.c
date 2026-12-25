@@ -114,7 +114,7 @@ void cmd_input(const char *args)
     }
     kprintf("Keys down:");
     bool any = false;
-    for (uint16_t key = 1; key < KEY_COUNT; key++) {
+    for (uint16_t key = 1; key < KEY_CODE_END; key++) {
         if ((s.keys_down[key / 64] >> (key % 64)) & 1) {
             kprintf(" %s", key_name(key));
             any = true;

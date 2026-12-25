@@ -89,6 +89,8 @@ static struct {
     bool              hover_apps;
 } vol = { .dragging = NOWHERE, .hover_knob = NOWHERE, .hover_mute = NOWHERE, .focus = -1 };
 
+static void toggle_mute(int row);
+
 static bool muted(void)
 {
     return (vol.info.flags & AUDIO_FLAG_MUTED) != 0 || vol.info.volume == 0;
@@ -310,6 +312,30 @@ void volume_wheel(int steps)
 {
     if (vol.present)
         set_volume((int)vol.info.volume + steps * 5);
+}
+
+/* The keyboard's media keys (K541; abi/input.h MEDIA KEYS): Volume Up and
+ * Down move the master by 5 % a press (and as they repeat while held),
+ * Mute mutes or unmutes it - what the panel's speaker does, as on
+ * Windows; the person's own keys, never passed to a window. The track
+ * keys (play/pause, next, previous, stop) wait for a media session that
+ * says which app is playing (PLAN.md K541): false for them. */
+bool volume_media_key(const struct input_event *e)
+{
+    bool press = e->action == KEY_ACTION_PRESS, again = e->action == KEY_ACTION_REPEAT;
+    switch (e->key) {
+    case KEY_VOLUME_UP:
+    case KEY_VOLUME_DOWN:
+        if ((press || again) && vol.present)
+            volume_wheel(e->key == KEY_VOLUME_UP ? 1 : -1);
+        return true;
+    case KEY_VOLUME_MUTE:
+        if (press && vol.present)                   /* a held key doesn't flicker */
+            toggle_mute(MASTER);
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* What the person calls program `row` and its icon: the Applications

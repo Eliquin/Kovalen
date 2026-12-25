@@ -65,7 +65,27 @@ enum key_code {
     /* Modifiers. */
     KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_LEFT_ALT, KEY_LEFT_SUPER,
     KEY_RIGHT_CTRL, KEY_RIGHT_SHIFT, KEY_RIGHT_ALT, KEY_RIGHT_SUPER,
-    KEY_COUNT           /* keep last; stays below 128 (a 128-bit "down" map) */
+    KEY_COUNT,          /* the v1 keys: 106, frozen (src/abi/interface/v1.lock) */
+    /* MEDIA KEYS (K541): the consumer-control keys - USB HID's usage page
+     * 0x0C (Play/Pause 0xCD, Scan Next 0xB5, Scan Previous 0xB6, Stop
+     * 0xB7, Mute 0xE2, Volume Increment 0xE9, Volume Decrement 0xEA) and
+     * the PS/2 keyboards' E0 codes for the same (a laptop's Fn keys: E0
+     * 22, E0 19, E0 10, E0 24, E0 20, E0 30, E0 2E). They come after
+     * KEY_COUNT, which stays 106 for programs built against v1 (as
+     * AUDIO_OP_COUNT stayed 15): such a program may size a table by it,
+     * so the desktop never passes these keys on to a window - it acts on
+     * the volume keys itself (the master volume and mute, as the panel's
+     * speaker does) and keeps the others until a media session decides
+     * which app they go to (PLAN.md K541). They type no character. */
+    KEY_MEDIA_PLAY_PAUSE = KEY_COUNT,
+    KEY_MEDIA_NEXT,
+    KEY_MEDIA_PREVIOUS,
+    KEY_MEDIA_STOP,
+    KEY_VOLUME_MUTE,
+    KEY_VOLUME_UP,
+    KEY_VOLUME_DOWN,
+    KEY_CODE_END        /* keep last: every key code is below it; stays at
+                           most 128 (a 128-bit "down" map) */
 };
 
 /* Modifier and lock state, in every event (combine with |). */
