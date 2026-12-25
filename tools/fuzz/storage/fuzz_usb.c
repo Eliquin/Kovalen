@@ -125,6 +125,8 @@ size_t ksnprintf(char *out, size_t size, const char *format, ...);
 #include "sync/spinlock.h"
 #include "drivers/usb/hid.h"
 int semaphore_down_timeout(struct semaphore *s, uint64_t ms) { (void)s; ticks += ms; return -1; }
+/* Waking the controller's thread (a camera restart, K715): one thread here. */
+void semaphore_up(struct semaphore *s) { (void)s; }
 uint64_t timer_uptime_ns(void) { return ticks * 1000000; }
 void spin_lock_contended(struct spinlock *lock) { (void)lock; abort(); }
 void preempt_count_underflow(void) { abort(); }
