@@ -49,7 +49,7 @@
  * Everything else is KUI_PERSON_ONLY: the File menu and recent files,
  * Exit, Cut/Copy/Paste (the clipboard), Undo and Redo (they would take
  * back the person's own typing until nothing looks unsaved), Delete,
- * Indent/Unindent, Time/date, the line ending and byte order mark (they
+ * Indent/Unindent, Time/date, the line ending and encoding (they
  * change bytes silently), the typing settings (auto-indent, spaces for
  * tabs), and every question about the person's unsaved work (save,
  * don't save, reload, replace a file, discard a recovery). An agent
@@ -210,7 +210,12 @@ static const struct menu_item format_items[] = {
     { "Unix line endings (LF)",        NULL, CMD_EOL_LF },
     { "Windows line endings (CRLF)",   NULL, CMD_EOL_CRLF },
     { "Classic Mac line endings (CR)", NULL, CMD_EOL_CR },
-    { "Byte order mark",               NULL, CMD_BOM },
+    { NULL,             NULL,           CMD_NONE },
+    { "Encoding: UTF-8",               NULL, CMD_ENC_UTF8 },
+    { "Encoding: UTF-8 with BOM",      NULL, CMD_ENC_UTF8_BOM },
+    { "Encoding: UTF-16 LE",           NULL, CMD_ENC_UTF16LE },
+    { "Encoding: UTF-16 BE",           NULL, CMD_ENC_UTF16BE },
+    { "Encoding: Windows-1252 (ANSI)", NULL, CMD_ENC_CP1252 },
     { NULL,             NULL,           CMD_NONE },
     { "Indent lines",   "Tab",          CMD_INDENT },
     { "Unindent lines", "Shift+Tab",    CMD_UNINDENT },
@@ -252,7 +257,9 @@ bool command_person_only(enum command c)
      * the person's own typing until nothing looks unsaved; the others
      * change the bytes without the find bar's "an agent replaced" line */
     case CMD_UNDO: case CMD_REDO: case CMD_DELETE: case CMD_INDENT: case CMD_UNINDENT:
-    case CMD_TIME_DATE: case CMD_EOL_LF: case CMD_EOL_CRLF: case CMD_EOL_CR: case CMD_BOM:
+    case CMD_TIME_DATE: case CMD_EOL_LF: case CMD_EOL_CRLF: case CMD_EOL_CR:
+    case CMD_ENC_UTF8: case CMD_ENC_UTF8_BOM: case CMD_ENC_UTF16LE: case CMD_ENC_UTF16BE:
+    case CMD_ENC_CP1252:
     /* how the person's typing works (saved settings) */
     case CMD_AUTO_INDENT: case CMD_SPACES:
         return true;
@@ -606,6 +613,34 @@ static void status_part(kui_ui *ui, const char *key, const char *text, int32_t m
              .color = KUI_TOKEN(KUI_C_TEXT_2), .name = text);
 }
 
+/* The status bar's size. In UTF-8 it costs nothing (doc_file_size
+ * counts); in UTF-16 or Windows-1252 it is a pass over the text, so it
+ * is kept until the text, line ending or encoding change - and for a
+ * big text (past 8 MiB) worked out again at most twice a second, the
+ * number shown meanwhile being the last one. */
+static uint64_t status_file_size(const struct document *doc)
+{
+    static uint64_t size, generation, at_ms;
+    static enum line_ending eol;
+    static enum text_encoding encoding = ENC_COUNT;
+    static const struct document *of;
+    if (doc->encoding == ENC_UTF8 || doc->encoding == ENC_UTF8_BOM)
+        return doc_file_size(doc);
+    uint64_t now = uptime_ms();
+    bool stale = of != doc || generation != doc->generation || eol != doc->eol ||
+                 encoding != doc->encoding;
+    bool cheap = doc_length(doc) <= 8u * 1024 * 1024;
+    if (stale && (cheap || encoding != doc->encoding || now - at_ms >= 500)) {
+        size = doc_file_size(doc);
+        of = doc;
+        generation = doc->generation;
+        eol = doc->eol;
+        encoding = doc->encoding;
+        at_ms = now;
+    }
+    return size;
+}
+
 static void status_bar(kui_ui *ui)
 {
     if (!app.status_bar)
@@ -623,12 +658,13 @@ static void status_bar(kui_ui *ui)
         snprintf(position + used, sizeof position - used, "  (%s selected)", n);
     }
     snprintf(zoom, sizeof zoom, "%d%%", (int)(app.text_size * 100 / app.font_size));
-    group_digits(doc_file_size(doc), bytes, sizeof bytes);
-    snprintf(size, sizeof size, "%s byte%s", bytes, doc_file_size(doc) == 1 ? "" : "s");
+    uint64_t file_size = status_file_size(doc);
+    group_digits(file_size, bytes, sizeof bytes);
+    snprintf(size, sizeof size, "%s byte%s", bytes, file_size == 1 ? "" : "s");
     const char *eol = doc->eol == EOL_CRLF ? "Windows (CRLF)"
                     : doc->eol == EOL_CR ? "Classic Mac (CR)"
                     : doc->eol == EOL_MIXED ? "Mixed line endings" : "Unix (LF)";
-    const char *encoding = doc->binary ? "Binary" : doc->bom ? "UTF-8 with BOM" : "UTF-8";
+    const char *encoding = doc->binary ? "Binary" : encoding_name(doc->encoding);
     bool error;
     const char *left = app_status_text(&error);
     int32_t w = 0, h = 0;

@@ -145,58 +145,8 @@ size_t np_simple_prefix(const char *p, size_t n)
 
 /* ---------------------------------------------------------------- UTF-8 -- */
 
-static inline bool continuation(uint8_t b)
-{
-    return (b & 0xC0) == 0x80;
-}
-
-/*
- * Strict UTF-8 (RFC 3629): no "overlong" encodings (a character written
- * with more bytes than needed), no UTF-16 surrogates (U+D800-DFFF), nothing
- * above U+10FFFF. The checks on the SECOND byte for E0, ED, F0 and F4 are
- * what rule those out; every other lead byte accepts any continuation.
- */
-uint32_t utf8_decode(const char *text, size_t length, size_t *size)
-{
-    const uint8_t *p = (const uint8_t *)text;
-    *size = 1;
-    if (length == 0) {
-        *size = 0;
-        return 0;
-    }
-    uint8_t b = p[0];
-    if (b < 0x80)
-        return b;
-    size_t need;
-    uint32_t c;
-    uint8_t low = 0x80, high = 0xBF;        /* allowed range of byte 2 */
-    if (b >= 0xC2 && b <= 0xDF) {
-        need = 1;
-        c = b & 0x1F;
-    } else if (b >= 0xE0 && b <= 0xEF) {
-        need = 2;
-        c = b & 0x0F;
-        if (b == 0xE0) low = 0xA0;          /* else overlong            */
-        if (b == 0xED) high = 0x9F;         /* else a surrogate         */
-    } else if (b >= 0xF0 && b <= 0xF4) {
-        need = 3;
-        c = b & 0x07;
-        if (b == 0xF0) low = 0x90;          /* else overlong            */
-        if (b == 0xF4) high = 0x8F;         /* else above U+10FFFF      */
-    } else {
-        return 0xFFFD;                      /* a stray continuation, C0, C1, F5+ */
-    }
-    if (length < need + 1 || p[1] < low || p[1] > high)
-        return 0xFFFD;
-    c = c << 6 | (p[1] & 0x3F);
-    for (size_t i = 2; i <= need; i++) {
-        if (!continuation(p[i]))
-            return 0xFFFD;
-        c = c << 6 | (p[i] & 0x3F);
-    }
-    *size = need + 1;
-    return c;
-}
+/* utf8_decode, strict UTF-8 (RFC 3629): encoding.c, with the file
+ * encodings (K559). */
 
 /* ------------------------------------------------------------- the text -- */
 

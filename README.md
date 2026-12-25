@@ -1217,7 +1217,12 @@ family is JetBrains Mono, since the editor keeps every letter one column
 wide); View has the zoom on top of that size (Ctrl+Plus / Minus / 0, or
 Ctrl+wheel). Format also shows and changes the
 line ending (LF, CRLF or CR - a file is saved with the one it had, mixed
-ones are kept as they are) and the byte order mark. Bytes that are not
+ones are kept as they are) and the encoding: UTF-8 with or without a
+byte order mark, UTF-16 LE or BE, or Windows-1252 (ANSI), also shown in
+the status bar. A file is opened in its own encoding (UTF-16 by its byte
+order mark, or without one only when plainly so; Windows-1252 when it
+is not UTF-8) and saved back byte for byte; text the chosen encoding
+can't hold is refused with its line, never dropped. Bytes that are not
 valid UTF-8 are shown as boxes and saved back exactly; a file with NUL
 bytes opens read-only. Saving writes a new file next to the old one and
 only then swaps them, keeping the file's permissions, so a full disk or a

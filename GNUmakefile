@@ -970,6 +970,8 @@ include tools/fuzz/kosh/fuzz.mk
 include tools/fuzz/taskmgr/fuzz.mk
 # ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
 include tools/fuzz/wav/fuzz.mk
+# ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
+include tools/fuzz/notepad/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1051,6 +1053,21 @@ build/host/wav_test: tests/host/wav_test.c user/lib/wav.c user/include/wav.h GNU
 wav-host-test: build/host/wav_test
 	@printf '==> host check: '; build/host/wav_test
 host-tests: wav-host-test
+
+# Notepad's text encodings (user/programs/notepad/encoding.c, K559) with
+# the sanitizers: detection, every Windows-1252 byte and UTF-16 unit
+# written back unchanged, refusals at the right place, pieces cut anywhere.
+build/host/notepad_encoding_test: tests/host/notepad_encoding_test.c \
+                                  user/programs/notepad/encoding.c \
+                                  user/programs/notepad/encoding.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DNOTEPAD_HOST -Iuser/programs/notepad -Wall -Wextra -Werror \
+	    $(HOST_SANITIZE) tests/host/notepad_encoding_test.c user/programs/notepad/encoding.c -o $@
+.PHONY: notepad-encoding-host-test
+notepad-encoding-host-test: build/host/notepad_encoding_test
+	@printf '==> host check: '; build/host/notepad_encoding_test
+host-tests: notepad-encoding-host-test
 
 # Kondensar (user/lib/kondensar) on the build machine, with the sanitizers:
 # tests/host/kondensar_test.c over the archives tests/make-kondensar-archives.py

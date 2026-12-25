@@ -94,16 +94,29 @@ static int put_file(const char *path, const char *data, size_t length)
     return n == (long)length ? 0 : -EIO;
 }
 
-/* Is the file's content exactly data[0..length)? */
+/* Is the file's content exactly data[0..length)? Read a block at a
+ * time, so a file of any size is compared whole. */
 static bool file_is(const char *path, const char *data, size_t length)
 {
     static char buffer[8192];
     int h = file_open(path, FILE_READ);
     if (h < 0)
         return false;
-    long n = file_read(h, buffer, sizeof buffer);
+    size_t at = 0;
+    bool same = true;
+    for (;;) {
+        long n = file_read(h, buffer, sizeof buffer);
+        if (n < 0 || (size_t)n > length - at ||
+            memcmp(buffer, data + at, (size_t)n) != 0) {
+            same = false;
+            break;
+        }
+        if (n == 0)
+            break;
+        at += (size_t)n;
+    }
     handle_close(h);
-    return n == (long)length && memcmp(buffer, data, length) == 0;
+    return same && at == length;
 }
 
 /* No "name.kvsave-PID-N" (the safe save's new file) left behind. */
@@ -373,9 +386,8 @@ static bool test_chooser_save(void)
     doc_mark_written(&doc);
     doc_mark_saved_written(&doc);
     CHECK(!doc_modified(&doc));
-    bool bom = doc.bom;
     doc_mark_written(&doc);
-    doc_set_bom(&doc, !bom);
+    doc_set_encoding(&doc, doc.encoding == ENC_UTF8 ? ENC_UTF16LE : ENC_UTF8);
     doc_mark_saved_written(&doc);
     CHECK(doc_modified(&doc));
     doc_mark_written(&doc);
@@ -537,7 +549,7 @@ static bool test_clipboard(void)
 
 /* Load raw bytes, check the text and line ending, edit, save, compare. */
 static bool round_trip(const char *name, const char *raw, size_t raw_length,
-                       const char *text, enum line_ending eol, bool bom)
+                       const char *text, enum line_ending eol, enum text_encoding encoding)
 {
     char path[FILE_PATH_MAX], detail[300];
     snprintf(path, sizeof path, TEST_DIR "/%s", name);
@@ -546,12 +558,152 @@ static bool round_trip(const char *name, const char *raw, size_t raw_length,
     doc_init(&doc);
     CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
     CHECK(text_is(&doc, text));
-    CHECK(doc.eol == eol && doc.bom == bom && !doc_modified(&doc));
+    if (doc.eol != eol || doc.encoding != encoding || doc_modified(&doc))
+        printf("notepad selftest: %s opened as eol %d, encoding %d, modified %d\n", name,
+               (int)doc.eol, (int)doc.encoding, (int)doc_modified(&doc));
+    CHECK(doc.eol == eol && doc.encoding == encoding && !doc_modified(&doc));
     CHECK(strcmp(doc.path, path) == 0 && strcmp(doc_name(&doc), name) == 0);
     CHECK(doc_file_size(&doc) == raw_length);
     /* Unchanged: saved back byte for byte. */
     CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
     CHECK(file_is(path, raw, raw_length) && no_leftovers(path));
+    doc_free(&doc);
+    return true;
+}
+
+/* K559: a file in another encoding, opened and saved back unchanged. */
+static bool enc_trip(const char *name, const char *raw, size_t raw_length, const char *text,
+                     enum line_ending eol, enum text_encoding encoding)
+{
+    CHECK(round_trip(name, raw, raw_length, text, eol, encoding));
+    return true;
+}
+
+/* K559: UTF-16 and Windows-1252 open, show and save back byte for byte;
+ * a change of encoding writes the text that way; text an encoding can't
+ * hold is refused with its place, the file left as it was. */
+static bool test_encodings(void)
+{
+    char detail[400], path[FILE_PATH_MAX];
+    int r = dir_create(TEST_DIR);
+    CHECK(r == 0 || r == -EEXIST);
+    /* UTF-16 with its byte order mark, both ends; CRLF; a character
+     * beyond 16 bits (a surrogate pair) and an accent. */
+    CHECK(enc_trip("le.txt", "\xFF\xFEh\0\xE9\0\r\0\n\0=\xD8\0\xDE", 14,
+                   "h\xC3\xA9\n\xF0\x9F\x98\x80", EOL_CRLF, ENC_UTF16LE));
+    CHECK(enc_trip("be.txt", "\xFE\xFF\0h\0\xE9\0\n", 8, "h\xC3\xA9\n", EOL_LF, ENC_UTF16BE));
+    CHECK(enc_trip("le-empty.txt", "\xFF\xFE", 2, "", EOL_LF, ENC_UTF16LE));
+    /* Without a mark, only when it is plainly UTF-16. */
+    CHECK(enc_trip("le-bare.txt", "N\0o\0t\0e\0s\0\r\0\n\0", 14, "Notes\n", EOL_CRLF,
+                   ENC_UTF16LE));
+    {
+        /* Chosen from the menu, UTF-16 is written the usual way: with
+         * its mark. */
+        struct document bare;
+        doc_init(&bare);
+        snprintf(path, sizeof path, TEST_DIR "/le-bare.txt");
+        CHECK(doc_load(&bare, path, detail, sizeof detail) == 0 && bare.no_bom);
+        doc_set_encoding(&bare, ENC_UTF16LE);
+        CHECK(doc_modified(&bare) && !bare.no_bom && doc_file_size(&bare) == 16);
+        CHECK(doc_save(&bare, path, detail, sizeof detail) == 0);
+        CHECK(file_is(path, "\xFF\xFEN\0o\0t\0e\0s\0\r\0\n\0", 16));
+        doc_free(&bare);
+    }
+    /* A lone surrogate (not a character): kept, written back as it was. */
+    CHECK(enc_trip("lone.txt", "\xFF\xFE" "a\0\x00\xD8" "b\0", 8, "a\xED\xA0\x80" "b",
+                   EOL_LF, ENC_UTF16LE));
+    /* Windows-1252: its letters, the euro, an undefined byte. */
+    CHECK(enc_trip("ansi.txt", "caf\xE9 \x80 5\x81\r\n", 11,
+                   "caf\xC3\xA9 \xE2\x82\xAC 5\xC2\x81\n", EOL_CRLF, ENC_CP1252));
+    /* UTF-16's mark on an odd length: not UTF-16; its bytes kept. */
+    struct document doc;
+    doc_init(&doc);
+    snprintf(path, sizeof path, TEST_DIR "/odd.txt");
+    CHECK(put_file(path, "\xFF\xFEh\0i", 5) == 0);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
+    CHECK(doc.encoding == ENC_UTF8 && doc.binary && doc_length(&doc) == 5);
+    doc_free(&doc);
+
+    /* A UTF-8 file saved as UTF-16 LE, with CRLF: exact bytes; the
+     * status bar's size follows; back to UTF-8, and then 1252. */
+    doc_init(&doc);
+    snprintf(path, sizeof path, TEST_DIR "/to16.txt");
+    CHECK(put_file(path, "a\xC3\xA9\r\nb\r\n", 8) == 0);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0 && doc.encoding == ENC_UTF8);
+    doc_set_encoding(&doc, ENC_UTF16LE);
+    CHECK(doc_modified(&doc) && doc_file_size(&doc) == 16);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0 && !doc_modified(&doc));
+    CHECK(file_is(path, "\xFF\xFE" "a\0\xE9\0\r\0\n\0b\0\r\0\n\0", 16) && no_leftovers(path));
+    doc_set_encoding(&doc, ENC_CP1252);
+    CHECK(doc_file_size(&doc) == 7);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    CHECK(file_is(path, "a\xE9\r\nb\r\n", 7));
+    doc_free(&doc);
+
+    /* Text Windows-1252 can't hold: refused, with the line and the
+     * character; the file unchanged; no temporary left. Its place is
+     * the text's, past the CRLFs the save puts in. */
+    doc_init(&doc);
+    snprintf(path, sizeof path, TEST_DIR "/emoji.txt");
+    CHECK(put_file(path, "one\r\ntwo\r\n", 10) == 0);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
+    CHECK(doc_length(&doc) == 8);
+    CHECK(doc_replace(&doc, 8, 8, "x\xF0\x9F\x98\x80", 5, UNDO_OTHER) == 0);
+    doc_set_encoding(&doc, ENC_CP1252);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == -EILSEQ);
+    CHECK(doc.encode_bad == 9);
+    CHECK(strstr(detail, "Windows-1252") != NULL && strstr(detail, "line 3") != NULL &&
+          strstr(detail, "U+1F600") != NULL && strstr(detail, "not changed") != NULL);
+    CHECK(file_is(path, "one\r\ntwo\r\n", 10) && no_leftovers(path) && doc_modified(&doc));
+    /* Bytes that aren't text can't be UTF-16 either: refused at them.
+     * (A UTF-8 letter in it, or the file would read as Windows-1252.) */
+    CHECK(put_file(path, "ok\xC3\xA9\nbad\xFF\n", 10) == 0);
+    doc_free(&doc);
+    doc_init(&doc);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0 && doc.invalid_utf8 == 1);
+    doc_set_encoding(&doc, ENC_UTF16BE);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == -EILSEQ && doc.encode_bad == 8);
+    CHECK(strstr(detail, "line 2") != NULL && strstr(detail, "FF") != NULL);
+    CHECK(file_is(path, "ok\xC3\xA9\nbad\xFF\n", 10) && no_leftovers(path));
+    doc_free(&doc);
+
+    /* Bigger than the save's staging block (64 KiB), CRLF, UTF-16 BE,
+     * with a character that ends exactly across many block edges:
+     * every byte right. */
+    static char big_text[100000], big_raw[2 + 2 * 120000];
+    size_t t = 0, w = 0;
+    big_raw[w++] = (char)0xFE;
+    big_raw[w++] = (char)0xFF;
+    for (int i = 0; t + 8 < sizeof big_text; i++) {
+        if (i % 7 == 6) {
+            memcpy(big_text + t, "\xE2\x82\xAC", 3);     /* the euro, U+20AC */
+            t += 3;
+            big_raw[w++] = (char)0x20;
+            big_raw[w++] = (char)0xAC;
+        } else if (i % 7 == 5) {
+            big_text[t++] = '\n';
+            memcpy(big_raw + w, "\0\r\0\n", 4);
+            w += 4;
+        } else {
+            big_text[t++] = (char)('a' + i % 26);
+            big_raw[w++] = 0;
+            big_raw[w++] = (char)('a' + i % 26);
+        }
+    }
+    CHECK(doc_with(&doc, ""));
+    CHECK(doc_replace(&doc, 0, 0, big_text, t, UNDO_OTHER) == 0);
+    doc.eol = EOL_CRLF;
+    doc_set_encoding(&doc, ENC_UTF16BE);
+    snprintf(path, sizeof path, TEST_DIR "/big16.txt");
+    CHECK(doc_file_size(&doc) == w);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
+    CHECK(file_is(path, big_raw, w));
+    doc_free(&doc);
+    /* And opened again: the same text, UTF-16 BE, CRLF. */
+    doc_init(&doc);
+    CHECK(doc_load(&doc, path, detail, sizeof detail) == 0);
+    CHECK(doc.encoding == ENC_UTF16BE && doc.eol == EOL_CRLF && doc_length(&doc) == t);
+    CHECK(text_is(&doc, big_text));
     doc_free(&doc);
     return true;
 }
@@ -562,15 +714,15 @@ static bool test_files(void)
     int r = dir_create(TEST_DIR);
     CHECK(r == 0 || r == -EEXIST);
 
-    CHECK(round_trip("lf.txt", "one\ntwo\n", 8, "one\ntwo\n", EOL_LF, false));
+    CHECK(round_trip("lf.txt", "one\ntwo\n", 8, "one\ntwo\n", EOL_LF, ENC_UTF8));
     CHECK(round_trip("crlf.txt", "one\r\ntwo\r\n\r\nend", 15, "one\ntwo\n\nend", EOL_CRLF,
-                     false));
-    CHECK(round_trip("mixed.txt", "a\r\nb\nc\r", 7, "a\r\nb\nc\r", EOL_MIXED, false));
-    CHECK(round_trip("bom.txt", "\xEF\xBB\xBFhi\r\n", 7, "hi\n", EOL_CRLF, true));
-    CHECK(round_trip("empty.txt", "", 0, "", EOL_LF, false));
-    CHECK(round_trip("cr-cr-lf.txt", "x\r\r\ny\r\n", 7, "x\r\ny\n", EOL_CRLF, false));
-    CHECK(round_trip("cr.txt", "old\rmac\r\rtext", 13, "old\nmac\n\ntext", EOL_CR, false));
-    CHECK(round_trip("bom-only.txt", "\xEF\xBB\xBF", 3, "", EOL_LF, true));
+                     ENC_UTF8));
+    CHECK(round_trip("mixed.txt", "a\r\nb\nc\r", 7, "a\r\nb\nc\r", EOL_MIXED, ENC_UTF8));
+    CHECK(round_trip("bom.txt", "\xEF\xBB\xBFhi\r\n", 7, "hi\n", EOL_CRLF, ENC_UTF8_BOM));
+    CHECK(round_trip("empty.txt", "", 0, "", EOL_LF, ENC_UTF8));
+    CHECK(round_trip("cr-cr-lf.txt", "x\r\r\ny\r\n", 7, "x\r\ny\n", EOL_CRLF, ENC_UTF8));
+    CHECK(round_trip("cr.txt", "old\rmac\r\rtext", 13, "old\nmac\n\ntext", EOL_CR, ENC_UTF8));
+    CHECK(round_trip("bom-only.txt", "\xEF\xBB\xBF", 3, "", EOL_LF, ENC_UTF8_BOM));
 
     /* Edit a CRLF file: new lines get CRLF too. */
     struct document doc;
@@ -606,12 +758,14 @@ static bool test_files(void)
     CHECK(file_is(TEST_DIR "/prog2.bin", binary, sizeof binary));
     doc_free(&doc);
 
-    /* Not UTF-8: a warning, the bytes kept. */
+    /* Not UTF-8 and no UTF-8 character in it: an old Windows file
+     * (Windows-1252, K559), shown as its letters, the bytes kept. */
     CHECK(put_file(TEST_DIR "/latin1.txt", "caf\xE9\n", 5) == 0);
     doc_init(&doc);
     CHECK(doc_load(&doc, TEST_DIR "/latin1.txt", detail, sizeof detail) == 0);
-    CHECK(doc.invalid_utf8 == 1 && !doc.read_only && detail[0] != '\0');
-    CHECK(doc_column(&doc, 4) == 4);                /* the bad byte is one character */
+    CHECK(doc.encoding == ENC_CP1252 && doc.invalid_utf8 == 0 && !doc.read_only);
+    CHECK(text_is(&doc, "caf\xC3\xA9\n"));
+    CHECK(doc_column(&doc, 5) == 4);                /* the accent: two bytes, one column */
     CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
     CHECK(file_is(TEST_DIR "/latin1.txt", "caf\xE9\n", 5));
 
@@ -619,7 +773,7 @@ static bool test_files(void)
     CHECK(doc_load(&doc, TEST_DIR "/missing.txt", detail, sizeof detail) == -ENOENT);
     CHECK(detail[0] != '\0' && strcmp(doc.path, TEST_DIR "/latin1.txt") == 0);
     CHECK(doc_load(&doc, TEST_DIR, detail, sizeof detail) == -EISDIR);
-    CHECK(text_is(&doc, "caf\xE9\n"));
+    CHECK(text_is(&doc, "caf\xC3\xA9\n"));
     doc_free(&doc);
     return true;
 }
@@ -1361,11 +1515,11 @@ static bool test_formats(void)
     CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
     CHECK(file_is(TEST_DIR "/mixed2.txt", "a\rb\rc\rd\r", 8));
     CHECK(doc_set_line_ending(&doc, EOL_LF) == 0);
-    doc_set_bom(&doc, true);
+    doc_set_encoding(&doc, ENC_UTF8_BOM);
     CHECK(doc_modified(&doc) && doc_file_size(&doc) == 11);
     CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
     CHECK(file_is(TEST_DIR "/mixed2.txt", "\xEF\xBB\xBF" "a\nb\nc\nd\n", 11));
-    doc_set_bom(&doc, false);
+    doc_set_encoding(&doc, ENC_UTF8);
     CHECK(doc_modified(&doc) && doc_file_size(&doc) == 8);
     doc_free(&doc);
 
@@ -1393,14 +1547,17 @@ static bool test_formats(void)
     doc_free(&doc);
 
     /* Invalid UTF-8 survives editing and saving byte for byte. */
-    CHECK(put_file(TEST_DIR "/broken.txt", "\xC3(\xFF\xFE\xED\xA0\x80ok\n", 10) == 0);
+    /* (It holds a real UTF-8 letter, so it is a damaged UTF-8 file, not
+     * a Windows-1252 one: K559.) */
+    CHECK(put_file(TEST_DIR "/broken.txt", "\xC3\xA9\xC3(\xFF\xFE\xED\xA0\x80ok\n", 12) == 0);
     doc_init(&doc);
     CHECK(doc_load(&doc, TEST_DIR "/broken.txt", detail, sizeof detail) == 0);
-    CHECK(doc.invalid_utf8 > 0 && !doc.read_only);
-    doc_move(&doc, 9, false, false);
+    CHECK(doc.encoding == ENC_UTF8 && doc.invalid_utf8 > 0 && !doc.read_only);
+    CHECK(detail[0] != '\0');                     /* the warning */
+    doc_move(&doc, 11, false, false);
     CHECK(doc_type(&doc, "!", 1) == 0);
     CHECK(doc_save(&doc, doc.path, detail, sizeof detail) == 0);
-    CHECK(file_is(TEST_DIR "/broken.txt", "\xC3(\xFF\xFE\xED\xA0\x80ok!\n", 11));
+    CHECK(file_is(TEST_DIR "/broken.txt", "\xC3\xA9\xC3(\xFF\xFE\xED\xA0\x80ok!\n", 13));
     doc_free(&doc);
     return true;
 }
@@ -1458,7 +1615,7 @@ static bool test_recovery(void)
     CHECK(doc_with(&doc, "unsaved\nwork \xC3\xA9\n"));
     strlcpy(doc.path, TEST_DIR "/report.txt", sizeof doc.path);
     doc.eol = EOL_CRLF;
-    doc.bom = true;
+    doc.encoding = ENC_UTF16BE;
     const char *orphan = TEST_DIR "/recovery/notepad-999999-1.recovery";
     CHECK(recovery_write(&doc, orphan) == 0);
     doc_free(&doc);
@@ -1474,7 +1631,8 @@ static bool test_recovery(void)
     CHECK(strcmp(found[0].path, TEST_DIR "/report.txt") == 0 && found[0].length == 16);
     CHECK(doc_with(&doc, "something else"));
     CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0);
-    CHECK(text_is(&doc, "unsaved\nwork \xC3\xA9\n") && doc.eol == EOL_CRLF && doc.bom);
+    CHECK(text_is(&doc, "unsaved\nwork \xC3\xA9\n") && doc.eol == EOL_CRLF &&
+          doc.encoding == ENC_UTF16BE);
     CHECK(strcmp(doc.path, TEST_DIR "/report.txt") == 0 && doc_modified(&doc));
     CHECK(!doc_can_undo(&doc));
     doc_free(&doc);
@@ -2248,7 +2406,7 @@ static bool test_window(void)
     CHECK(win_act(a, ui_menu_item_id(CMD_TIME_DATE), KUI_ACT_PRESS, KUI_SOURCE_AGENT) ==
           -EACCES);
     static const enum command theirs[] = { CMD_UNDO, CMD_REDO, CMD_DELETE, CMD_TIME_DATE,
-                                           CMD_INDENT, CMD_UNINDENT, CMD_EOL_LF, CMD_BOM,
+                                           CMD_INDENT, CMD_UNINDENT, CMD_EOL_LF, CMD_ENC_UTF16LE,
                                            CMD_AUTO_INDENT, CMD_SPACES, CMD_PASTE };
     for (size_t i = 0; i < sizeof theirs / sizeof theirs[0]; i++)
         CHECK(command_person_only(theirs[i]));
@@ -2550,6 +2708,7 @@ int notepad_selftest(void)
         { "chooser save",           test_chooser_save },
         { "cut, copy and paste",    test_clipboard },
         { "files and line endings", test_files },
+        { "file encodings (K559)", test_encodings },
         { "safe save",              test_safe_save },
         { "limits",                 test_limits },
         { "out of memory",          test_out_of_memory },
