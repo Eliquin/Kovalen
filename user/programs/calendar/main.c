@@ -505,6 +505,7 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
      * them; the body's painter and the titles follow. */
     const struct kui_choices *choices = kui_get_choices(ui);
     app.theme = kui_get_theme(ui);
+    app.high_contrast = kui_high_contrast(ui);
     app.scale = kui_scale(ui);
     app.week_start = choices->week_start;
     app.date_format = choices->date_format;

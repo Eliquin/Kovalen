@@ -118,13 +118,26 @@ static void separator(struct gfx_surface *s, int32_t x, int32_t y, int32_t w)
 /* ---------------------------------------------------------- month view -- */
 
 /* An event in a month cell or the all-day strip: a coloured pill (all
- * day) or a dot with the time (timed). */
+ * day) or a dot with the time (timed). In high contrast an all-day pill
+ * is the window's ground with an edge and a dot in the event's colour and
+ * the theme's text (21:1): black text on the blue, red and violet event
+ * colours is under 7:1 (owner's choice, option B, 25 December 2026;
+ * K582). */
 static void draw_chip(struct gfx_surface *s, struct gfx_rect r, const struct cal_event *e,
                       int64_t day, bool faded)
 {
     uint32_t color = event_color(e->color);
     const struct gfx_font *f = FONT(CAPTION);
     bool is_hot = app.hover.kind == T_EVENT && app.hover.id == e->id && app.hover.day == day;
+    if (e->start == CAL_ALL_DAY && app.high_contrast) {
+        gfx_fill_round_rect(s, r, PX(4), INK(WINDOW));
+        gfx_draw_round_rect(s, r, PX(4), is_hot ? PX(2) : PX(1), color);
+        gfx_fill_circle(s, (float)(r.x + PX(7)), (float)r.y + (float)r.h / 2.0f,
+                        3.5f * (float)app.scale / 100.0f, color);
+        gfx_draw_text_in(s, f, gfx_rect_make(r.x + PX(14), r.y, r.w - PX(18), r.h), e->title,
+                         GFX_ALIGN_LEFT, faded ? INK(TEXT_3) : INK(TEXT));
+        return;
+    }
     if (e->start == CAL_ALL_DAY) {
         gfx_fill_round_rect(s, r, PX(4), gfx_with_alpha(color, faded ? 0x60 : is_hot ? 0xFF : 0xD0));
         gfx_draw_text_in(s, f, gfx_rect_make(r.x + PX(6), r.y, r.w - PX(10), r.h), e->title,

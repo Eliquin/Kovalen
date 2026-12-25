@@ -1088,8 +1088,9 @@ field at the struct's end: 1.0's 36-byte struct is still taken, as
   ON_ACCENT letters, find marks HOVER and FOCUS_RING; the 16 ANSI colours
   are content and stay), System Monitor's history graphs (edge
   CARD_BORDER, no see-through band or fill; the series colours stay) and
-  Paint's workspace (ground WINDOW, page edge CARD_BORDER). Calendar's
-  event chips wait for the owner's choice (PLAN.md K582).
+  Paint's workspace (ground WINDOW, page edge CARD_BORDER) and
+  Calendar's all-day chips (the window's ground, an edge and a dot in the
+  event's colour, TEXT: 21:1; owner's choice, 25 December 2026).
 
 Every system surface follows, as they are kui windows: the file
 chooser, the root dialog, password fields, the desktop's dialogs, and
