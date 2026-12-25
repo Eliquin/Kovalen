@@ -373,7 +373,7 @@ static void draw_toolbar(struct gfx_surface *s)
         gfx_draw_circle(s, ax, ay, 19.5f, 1.0f, look.flyout_edge);
     else
         gfx_fill_circle(s, ax, ay, 20.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
-    const struct icon *pic = icon_get("user");
+    const struct app_icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 14, (int32_t)ay - 14, 28, 28), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     static struct account_entry me;
@@ -429,7 +429,7 @@ static void draw_pinned(struct gfx_surface *s)
         if (lc.over == T_PIN && lc.over_index == i)
             draw_flat_hover(s, row, 8, lc.held == T_PIN && lc.held_index == i);
         const struct app *a = &apps[lc.pins[i]];
-        const struct icon *icon = icon_get(a->icon);
+        const struct app_icon *icon = icon_get(a->icon);
         gfx_blit_scaled(s, gfx_rect_make(row.x + 8, row.y + (row.h - 24) / 2, 24, 24),
                         &icon->medium, gfx_surface_rect(&icon->medium),
                         GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
@@ -445,7 +445,7 @@ static void draw_stack_icon(struct gfx_surface *s, int32_t x, int32_t y, const s
     shell_round_state(s, gfx_rect_make(x, y, 48, 48), 10, SHELL_REST, 0x26, false);
     gfx_draw_round_rect(s, gfx_rect_make(x, y, 48, 48), 10, 1, shell_line(0x40));
     for (int j = 0; j < k->count && j < 4; j++) {
-        const struct icon *icon = icon_get(apps[k->apps[j]].icon);
+        const struct app_icon *icon = icon_get(apps[k->apps[j]].icon);
         gfx_blend(s, x + 6 + (j % 2) * 20, y + 6 + (j / 2) * 20, &icon->small,
                   gfx_surface_rect(&icon->small), 255);
     }
@@ -478,7 +478,7 @@ static void draw_list_row(struct gfx_surface *s, int i)
     if (i == lc.hover || i == lc.selected)
         draw_flat_hover(s, t, 8, i == lc.pressed);
     const struct app *a = &apps[lc.shown[i].app];
-    const struct icon *icon = icon_get(a->icon);
+    const struct app_icon *icon = icon_get(a->icon);
     gfx_blit_scaled(s, gfx_rect_make(t.x + 10, t.y + (t.h - 24) / 2, 24, 24), &icon->medium,
                     gfx_surface_rect(&icon->medium), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     gfx_draw_text_in(s, desktop.font, gfx_rect_make(t.x + 46, t.y, t.w - 52, t.h), a->name,
@@ -520,7 +520,7 @@ static void launcher_draw(struct gfx_surface *s)
             draw_stack_icon(s, t.x + (t.w - 48) / 2, t.y + 14, &app_stacks[tile->stack]);
             name = app_stacks[tile->stack].name;
         } else {
-            const struct icon *icon = icon_get(apps[tile->app].icon);
+            const struct app_icon *icon = icon_get(apps[tile->app].icon);
             gfx_blend(s, t.x + (t.w - 48) / 2, t.y + 14, &icon->large,
                       gfx_surface_rect(&icon->large),
                       lc.dragging && tile->app == lc.drag_app ? 90 : 255);
@@ -540,7 +540,7 @@ static void launcher_draw(struct gfx_surface *s)
                             look.high_contrast ? look.text : shell_tint(0x40));  /* the thumb */
     }
     if (lc.dragging) {
-        const struct icon *icon = icon_get(apps[lc.drag_app].icon);
+        const struct app_icon *icon = icon_get(apps[lc.drag_app].icon);
         gfx_blend(s, lc.drag_x - 24, lc.drag_y - 24, &icon->large,
                   gfx_surface_rect(&icon->large), 220);
     }

@@ -4,6 +4,7 @@
  */
 #include "startup.h"
 #include "security.h"
+#include "app_catalog.h"
 
 /* The session's and the services' own programs: never "an app to start
  * at login" (one would fight the real one for the screen or a port). */
@@ -15,19 +16,31 @@ static const char *const known_programs[] = {
     "files", "notepad", "paint", "music", "calc", "terminal", "calendar", "taskmgr",
     "sysmon", "imgview", "search", "settings",
 };
-static const char *const known_names[] = {
-    "Files", "Notepad", "Paint", "Music", "Calculator", "Terminal", "Calendar", "Task Manager",
-    "System Monitor", "Photos", "Search", "Settings",
-};
-_Static_assert(sizeof known_programs == sizeof known_names, "one name per program");
+#define KNOWN_COUNT (sizeof known_programs / sizeof known_programs[0])
+
+/* Their names: the Applications list's (app_catalog.h), never a copy. */
+static const char *known_names[KNOWN_COUNT];
+
+/* Filled on first use, from the built-in table alone (a NULL catalog):
+ * every program here is in it, so no name is ever NULL. */
+static void fill_known_names(void)
+{
+    if (known_names[0] != NULL)
+        return;
+    for (size_t i = 0; i < KNOWN_COUNT; i++) {
+        const char *icon;
+        known_names[i] = app_catalog_program_name(NULL, known_programs[i], &icon);
+    }
+}
 
 size_t startup_known_apps(const char *const **programs, const char *const **names)
 {
+    fill_known_names();
     if (programs != NULL)
         *programs = known_programs;
     if (names != NULL)
         *names = known_names;
-    return sizeof known_programs / sizeof known_programs[0];
+    return KNOWN_COUNT;
 }
 
 /* ------------------------------------------------------------- reading -- */
@@ -259,7 +272,8 @@ void startup_command_text(const struct startup_entry *e, char *out, size_t size)
 void startup_default_name(const char *program, char *out, size_t size)
 {
     const char *base = base_name(program);
-    size_t count = sizeof known_programs / sizeof known_programs[0];
+    size_t count = KNOWN_COUNT;
+    fill_known_names();
     for (size_t i = 0; i < count; i++)
         if (strcmp(base, known_programs[i]) == 0 && strchr(program, '/') == NULL) {
             strlcpy(out, known_names[i], size);

@@ -37,6 +37,7 @@
  * panel makes that call at log-in, long before Settings can be opened.
  */
 #include "settingsapp.h"
+#include "app_catalog.h"
 
 enum { ID_VOLUME = 1, ID_MUTE, ID_TEST, ID_PROGRAM, ID_PROGRAM_MUTE };
 
@@ -59,12 +60,38 @@ static bool playing;
 static struct audio_program programs[PROGRAMS_SHOWN];
 static size_t program_count;
 
+/* The installed apps, for the programs' names and icons: the flyout's
+ * (app_catalog_program_name; K681). */
+static struct app_catalog catalog;
+static bool catalog_ready;
+
+/* The selftest's programs, or NULL (sound_test_programs). */
+static const struct audio_program *test_list;
+static size_t test_count;
+
+void sound_test_programs(const struct audio_program *list, size_t count)
+{
+    test_list = list;
+    test_count = list != NULL ? count : 0;
+}
+
 /* The programs with sound streams, but not the kernel's own tests (pid
  * 0): the same list as the panel's flyout. */
 static void read_programs(void)
 {
+    if (!catalog_ready) {
+        app_catalog_init(&catalog);
+        catalog_ready = true;
+    }
+    app_catalog_refresh(&catalog);          /* cheap when nothing changed */
     static struct audio_program all[AUDIO_PROGRAMS_MAX];
-    long n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    long n;
+    if (test_list != NULL) {
+        n = test_count < AUDIO_PROGRAMS_MAX ? (long)test_count : (long)AUDIO_PROGRAMS_MAX;
+        memcpy(all, test_list, (size_t)n * sizeof all[0]);
+    } else {
+        n = audio_programs(all, AUDIO_PROGRAMS_MAX);
+    }
     program_count = 0;
     for (long i = 0; i < n && i < (long)AUDIO_PROGRAMS_MAX; i++) {
         if (all[i].pid == 0)
@@ -78,7 +105,14 @@ static void read_programs(void)
 static void read_info(void)
 {
     read_programs();
-    info_error = audio_info(&info);
+    if (test_list != NULL) {                /* the selftest's own device */
+        memset(&info, 0, sizeof info);
+        strlcpy(info.name, "Test sound device", sizeof info.name);
+        info.volume = 50;
+        info_error = 0;
+    } else {
+        info_error = audio_info(&info);
+    }
     if (info_error < 0)
         memset(&info, 0, sizeof info);
     info.name[sizeof info.name - 1] = '\0';
@@ -154,8 +188,10 @@ static void set_program_volume(size_t i, int32_t volume, bool muted)
     if ((uint32_t)volume == programs[i].volume && muted == was_muted)
         return;
     int err = audio_program_volume(programs[i].pid, (unsigned)volume, muted);
+    const char *icon;
     if (err == -ESRCH)
-        app_toast(true, "%s has stopped making sound.", programs[i].name);
+        app_toast(true, "%s has stopped making sound.",
+                  app_catalog_program_name(&catalog, programs[i].name, &icon));
     else if (err < 0)
         complain(err, "program's volume");
     read_info();
@@ -285,12 +321,20 @@ static void view(kui_ui *ui)
             if (i > 0)
                 part_line(ui);
             char name[64], detail[48], slider_name[80];
-            snprintf(name, sizeof name, "%s", pr->name[0] ? pr->name : "A program");
+            /* The flyout's name and icon ("Music", not "music"; K681). */
+            const char *icon = NULL;
+            snprintf(name, sizeof name, "%s",
+                     pr->name[0] ? app_catalog_program_name(&catalog, pr->name, &icon)
+                                 : "A program");
+            const struct app_icon *picture = app_icon_get(&catalog, icon != NULL ? icon : "app");
+            int32_t px = kui_px(ui, 16);
+            const struct gfx_surface *shown = px <= 16 ? &picture->small
+                                            : px <= 32 ? &picture->medium : &picture->large;
             bool on = (pr->flags & AUDIO_PROGRAM_PLAYING) != 0;
             snprintf(detail, sizeof detail, "%s", pm ? (on ? "Muted, playing" : "Muted, paused")
                                                      : (on ? "Playing" : "Paused"));
             snprintf(slider_name, sizeof slider_name, "%s volume", name);
-            part_row_open(ui, name, detail);
+            part_row_open_picture(ui, name, detail, shown, (uint64_t)(uintptr_t)shown);
             kui_slider(ui, .key = kui_key("ctl"), .name = slider_name,
                        .value = (int32_t)pr->volume,
                        .min = 0, .max = (int32_t)AUDIO_VOLUME_MAX, .step = VOLUME_STEP,

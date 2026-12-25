@@ -104,15 +104,23 @@ kernel (`src/drivers/audio/mic_access.c`):
   is for, not an agent - and only from **the** portalk the desktop named
   for that question (`AUDIO_MIC_SHOW`, the desktop's alone): no program
   allows itself, and another portalk can't answer for it. The window's
-  headline names the subject the kernel verified (`"recorder" wants to
-  use the microphone`), never the name a program was started under.
+  headline names the subject the kernel verified, never the name a
+  program was started under, the way the Applications list names it
+  (`user/lib/app_catalog.c`; K670, the owner's option B): a system
+  program by its title (`"Recorder" wants to use the microphone`), an
+  installed app by the title in its app.conf - unless that title,
+  trimmed and without case, is a built-in app's or another installed
+  app's, or its app.conf is missing or broken: then by its installed
+  name. The line below always says which it is (`The installed app
+  "recorder"`), and the answer is kept for the subject, never a title.
 - Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
   an app shows as they are.
 
 **Seeing and stopping.** While anything records, the desktop shows a
-pill at the top of the screen: a red dot, "recorder is using the
-microphone" (the subject the kernel verified, never the name the program
-was started under; or how many apps), and **Stop**, which ends every listed
+pill at the top of the screen: a red dot, "Recorder is using the
+microphone" (the subject the kernel verified, named as the question
+window names it, never the name the program was started under; or how
+many apps), and **Stop**, which ends every listed
 stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`). **No
 recording is too short to see:** the kernel keeps a program in the list
 for 3 s after its streams end (`streams = 0`), longer than the desktop's

@@ -19,6 +19,7 @@
  * kernel test suite runs it (src/proc/settings_app_test.c).
  */
 #include "settingsapp.h"
+#include "app_catalog.h"
 #include "desktop_prefs.h"
 #include "golden.h"
 
@@ -767,6 +768,48 @@ static void test_info(void)
  * on any computer. Every category of the tree is checked, sub-pages
  * included, and each anchor must also have been laid out (a rectangle).
  */
+/* K681: Settings > Sound's Apps card names each program as the panel's
+ * flyout does - both by app_catalog_program_name: "Music" for music,
+ * "Calculator" for calc, a program the Applications list doesn't know by
+ * its own name. Each row's label is an anchor, so the names are read
+ * back from the frame. */
+static void test_sound_names(void)
+{
+    static const struct audio_program fake[] = {
+        { .pid = 11, .volume = 80, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "music" },
+        { .pid = 12, .volume = 40, .flags = 0, .streams = 1, .name = "calc" },
+        { .pid = 13, .volume = 60, .flags = 0, .streams = 1, .name = "mystery" },
+    };
+    static const char *const expected[] = { "Music", "Calculator", "mystery" };
+    for (size_t i = 0; i < 3; i++) {
+        const char *icon;
+        CHECK_STR(app_catalog_program_name(NULL, fake[i].name, &icon), expected[i]);
+    }
+    fonts_init();
+    app.screen_w = 1280;
+    app.screen_h = 800;
+    sound_test_programs(fake, 3);
+    kui_app *a = NULL;
+    int r = settings_headless_start("sound", 900, 3000, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0)
+        r = settings_headless_settle(a, 900, 3000, 4);
+    CHECK_EQ(r, 0);
+    for (size_t i = 0; r == 0 && i < 3; i++) {
+        kui_id id = parts_anchor(expected[i]);
+        struct gfx_rect rect = { 0 };
+        CHECK(id != 0 && kui_rect_of(kui_app_ui(a), id, &rect) && rect.w > 0);
+    }
+    CHECK(r != 0 || parts_anchor("calc") == 0);        /* never the program name */
+    if (a != NULL) {
+        const struct page *page = categories[category_find("sound")].page;
+        if (page->leave != NULL)
+            page->leave();
+        settings_headless_end(a);
+    }
+    sound_test_programs(NULL, 0);
+}
+
 static void test_anchors(void)
 {
     fonts_init();
@@ -1406,6 +1449,7 @@ int selftest_run(void)
     test_install();
     test_licences();
     test_anchors();
+    test_sound_names();
     test_randomness();
     test_pictures();
     printf("settings selftest: %d of %d checks passed\n", checks - failures, checks);

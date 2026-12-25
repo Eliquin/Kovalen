@@ -70,7 +70,7 @@ static struct {
     uint32_t         modifiers;
     /* What is drawn under the pointer. */
     struct gfx_rect  shown;             /* where the drag image was drawn   */
-    const struct icon *icon;            /* of the first path's kind         */
+    const struct app_icon *icon;            /* of the first path's kind         */
 } dnd;
 
 static uint32_t next_drag_id = 1;
@@ -115,7 +115,7 @@ static bool may_see(uint32_t target_uid)
 }
 
 /* The icon the drag shows: the first path's kind, as Files shows it. */
-static const struct icon *icon_for_path(const char *path)
+static const struct app_icon *icon_for_path(const char *path)
 {
     struct file_info info;
     uint32_t type = file_stat(path, &info) == 0 ? info.type : FILE_TYPE_FILE;

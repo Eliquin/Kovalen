@@ -180,6 +180,12 @@ void part_card_open_flags(kui_ui *ui, const char *key, uint32_t flags)
 
 void part_row_open(kui_ui *ui, const char *label, const char *detail)
 {
+    part_row_open_picture(ui, label, detail, NULL, 0);
+}
+
+void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
+                           const struct gfx_surface *picture, uint64_t version)
+{
     uint64_t key = fresh_key("row", label);
     if (p.depth <= DEPTH_MAX)
         anchor_add(label, kui_child_id(parent_id(), key));
@@ -189,6 +195,9 @@ void part_row_open(kui_ui *ui, const char *label, const char *detail)
         .align_y = KUI_CENTER, .pad = { .left = 14, .right = 14, .top = 6, .bottom = 6 },
         .radius = 6, .name = label,
         .background = lit ? KUI_TOKEN(KUI_C_ROW_SELECTED) : (struct kui_color){ 0 } });
+    if (picture != NULL)
+        kui_image(ui, .key = kui_key("picture"), .width = KUI_FIXED(16),
+                  .height = KUI_FIXED(16), .image = picture, .image_version = version);
     kui_column(ui, .key = kui_key("words"), .width = KUI_GROW, .gap = 1) {
         kui_text(ui, label, .flags = KUI_WRAP, .width = KUI_GROW);
         if (detail != NULL && detail[0] != '\0')

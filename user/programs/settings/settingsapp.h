@@ -640,6 +640,13 @@ void part_card_open_flags(kui_ui *ui, const char *key, uint32_t flags);
  * left; what the caller adds next goes at the right (give the control
  * KUI_KEY("ctl")). Close with part_close. */
 void part_row_open(kui_ui *ui, const char *label, const char *detail);
+/* The same with a 16-point picture before the words (an app's icon,
+ * app_catalog.h); `version` changes when its pixels do. */
+void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
+                           const struct gfx_surface *picture, uint64_t version);
+/* For the selftest (K681): Settings > Sound shows these programs and a
+ * sound device, not the computer's (NULL: the computer's again). */
+void sound_test_programs(const struct audio_program *list, size_t count);
 void part_close(kui_ui *ui);
 /* A line between two rows of a card. */
 void part_line(kui_ui *ui);

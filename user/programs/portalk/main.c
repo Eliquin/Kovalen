@@ -413,7 +413,11 @@ static int mic_question(int argc, char **argv)
         return 1;
     }
     static struct micask m;
+    static struct app_catalog catalog;
+    app_catalog_init(&catalog);
+    app_catalog_refresh(&catalog);          /* the titles (K670) */
     m.answer = give_mic_answer;
+    m.catalog = &catalog;
     micask_init(&m, q);
     char title[WM_TITLE_MAX];
     snprintf(title, sizeof title, "Microphone - %s", m.q.program);
@@ -462,7 +466,11 @@ static int camera_question(int argc, char **argv)
     struct audio_mic_question same;             /* the same layout (micask.h) */
     memcpy(&same, q, sizeof same);
     static struct micask m;
+    static struct app_catalog catalog;
+    app_catalog_init(&catalog);
+    app_catalog_refresh(&catalog);          /* the titles (K670) */
     m.answer = give_camera_answer;
+    m.catalog = &catalog;
     m.camera = true;
     micask_init(&m, &same);
     char title[WM_TITLE_MAX];

@@ -255,7 +255,7 @@ static void quick_draw(struct gfx_surface *s)
         gfx_draw_circle(s, ax, ay, 21.5f, 1.0f, look.flyout_edge);
     else
         gfx_fill_circle(s, ax, ay, 22.0f, look.dark ? gfx_rgb(0x3A, 0x3A, 0x3A) : shell_tint(0x12));
-    const struct icon *pic = icon_get("user");
+    const struct app_icon *pic = icon_get("user");
     gfx_blit_scaled(s, gfx_rect_make((int32_t)ax - 15, (int32_t)ay - 15, 30, 30), &pic->large,
                     gfx_surface_rect(&pic->large), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     int32_t tx = p.x + PAD + 56;
@@ -304,7 +304,7 @@ static void quick_draw(struct gfx_surface *s)
         bool down = hot && (int)q.pressed == T_TILE0 + i;
         shell_circle_state(s, cx, cy, 20.0f, shell_state_of(hot, down),
                            hot ? (down ? 0x3A : 0x26) : 0x12, true);
-        const struct icon *icon = tile_programs[i] != NULL
+        const struct app_icon *icon = tile_programs[i] != NULL
                                       ? (app_by_program(tile_programs[i]) >= 0
                                              ? icon_get(apps[app_by_program(tile_programs[i])].icon)
                                              : icon_get("app"))

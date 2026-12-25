@@ -775,6 +775,56 @@ static void test_micask(void)
     micask_init(&m, &q);
     CHECK_STR(m.kind, "The program /home/ana/rec");
     CHECK_STR(m.who, "\"rec\" wants to use the microphone");
+    /* K670 (option B): the headline shows the Applications list's name.
+     * A system program: its title. An installed app: its title, unless
+     * that is a built-in app's ("Camera") or another installed app's
+     * (trimmed, without case) - then its installed name; one whose
+     * app.conf could not be read: its installed name. The verified line
+     * always names the installed app. */
+    static struct app_catalog catalog;
+    app_catalog_init(&catalog);
+    CHECK(app_catalog_add_test(&catalog, "recorder", "Camera"));
+    CHECK(app_catalog_add_test(&catalog, "voicenotes", "Voice Notes"));
+    CHECK(app_catalog_add_test(&catalog, "twin-a", "Twin"));
+    CHECK(app_catalog_add_test(&catalog, "twin-b", " twin "));
+    CHECK(app_catalog_add_test(&catalog, "broken", NULL));
+    CHECK(app_catalog_add_test(&catalog, "spaces", "  "));
+    m.catalog = &catalog;
+    sample_mic_question(&q);
+    micask_init(&m, &q);
+    CHECK(m.catalog == &catalog);                          /* kept by init */
+    CHECK_STR(m.who, "\"recorder\" wants to use the microphone");
+    CHECK_STR(m.kind, "The installed app \"recorder\"");
+    static const struct { const char *subject, *shown; } named[] = {
+        { "app:voicenotes", "Voice Notes" },
+        { "app:twin-a", "twin-a" },
+        { "app:twin-b", "twin-b" },
+        { "app:broken", "broken" },
+        { "app:spaces", "spaces" },
+        { "app:gone", "gone" },
+        { "bin:recorder", "Recorder" },
+        { "bin:cameraapp", "Camera" },
+        { "bin:sometool", "sometool" },
+    };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        strlcpy(q.subject, named[i].subject, sizeof q.subject);
+        micask_init(&m, &q);
+        char want[96];
+        snprintf(want, sizeof want, "\"%s\" wants to use the microphone", named[i].shown);
+        CHECK_STR(m.who, want);
+    }
+    strlcpy(q.subject, "app:voicenotes", sizeof q.subject);
+    micask_init(&m, &q);
+    CHECK_STR(m.kind, "The installed app \"voicenotes\"");
+    /* A title that is a built-in app's in another case is no title. */
+    app_catalog_init(&catalog);
+    CHECK(app_catalog_add_test(&catalog, "fakecam", "  cAMERA "));
+    strlcpy(q.subject, "app:fakecam", sizeof q.subject);
+    m.camera = true;
+    micask_init(&m, &q);
+    CHECK_STR(m.who, "\"fakecam\" wants to use the camera");
+    m.camera = false;
+    m.catalog = NULL;
     sample_mic_question(&q);
     micask_init(&m, &q);
     /* Allow is dead until the window has been in front for the delay;

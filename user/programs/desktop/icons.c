@@ -614,7 +614,7 @@ static void draw_more(struct gfx_surface *s)
     struct gfx_rect cell = more_rect();
     if (!gfx_rect_overlaps(gfx_rect_inset(cell, 8), s->clip))
         return;
-    const struct icon *picture = icon_get("folder");
+    const struct app_icon *picture = icon_get("folder");
     gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
               gfx_surface_rect(&picture->large), 0xA0);
     char lines[2][40];
@@ -655,7 +655,7 @@ void icons_draw(struct gfx_surface *s)
             gfx_fill_round_rect(s, inner, 4, gfx_rgba(0xFF, 0xFF, 0xFF, 0x50));
         if (i == icons.focus && window_active() == NULL && !it->selected)
             gfx_draw_round_rect(s, inner, 4, 1, gfx_rgba(0xFF, 0xFF, 0xFF, 0x80));
-        const struct icon *picture = icon_get(kind_icon_name((enum item_kind)it->kind));
+        const struct app_icon *picture = icon_get(kind_icon_name((enum item_kind)it->kind));
         gfx_blend(s, cell.x + (CELL_W - ICON_PX) / 2, cell.y + 4, &picture->large,
                   gfx_surface_rect(&picture->large), 255);
         if (!icons.renaming || i != icons.rename_index)
