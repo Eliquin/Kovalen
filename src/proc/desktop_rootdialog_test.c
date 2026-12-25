@@ -27,7 +27,11 @@
  * (-EPERM, exit 13), nothing started. Each refusal (whole, with its rule,
  * never as a password try) and the start are in the security log.
  *
- * No portalk is left at the end. The kernel's own rules (who may call,
+ * Root's password: each test that sets its own puts "toor" back at the
+ * end. Not only when root had the built-in one: putting "toor" back makes
+ * it an ordinary password, so the second of these tests finds no built-in
+ * one, and once kept the test password for every later test (16 failures
+ * in the int-842 full run). No portalk is left at the end. The kernel's own rules (who may call,
  * the list) are rootrun_test.c's; the window's are `portalk --selftest`.
  */
 #include <stdint.h>
@@ -169,48 +173,52 @@ static bool wait_account(const char *name, bool there, uint64_t ms)
     return account_there(name) == there;
 }
 
-KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
-{
-    if (screen_width() == 0)
-        return;                         /* no screen on this machine */
-    char home[FILE_PATH_MAX];
-    KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
-    session_test_login("ktuser", CRED_USER);
-    if (account_there(NEW_ACCOUNT))
-        account_delete(NEW_ACCOUNT);
-    bool built_in = account_root_password_is_default();
-    struct process *desktop = start_desktop();
-    KCHECK(desktop != NULL);
-    session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
-    struct process *asking;
+/* The asking program of the step under way (NULL between steps): the
+ * KTEST below ends it if a check returned from the body half-way. */
+static struct process *step_asking;
 
+static int finish_asking(uint64_t ms)
+{
+    struct process *p = step_asking;
+    step_asking = NULL;
+    return finish(p, ms);
+}
+
+/* The steps, on a running desktop. A failed KCHECK returns from here;
+ * the KTEST puts everything back after it. */
+static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, bool *changed)
+{
     /* Root with the built-in password: the dialog refuses to use it. */
     if (built_in) {
-        asking = ask("2", "ktnoapp", false);
-        KCHECK(asking != NULL);
+        step_asking = ask("2", "ktnoapp", false);
+        KCHECK(step_asking != NULL);
         KCHECK(dialog_up());
         type(ACCOUNT_DEFAULT_ROOT_PASSWORD);
         tap(KEY_ENTER);
         thread_sleep_ms(1500);
         KCHECK_EQ(portals_alive(), 1);  /* still asking */
         tap(KEY_ESCAPE);
-        KCHECK_EQ(finish(asking, 10000), 10);
-        KCHECK_EQ(account_set_password("root", ROOT_TEST_PASSWORD), 0);
+        KCHECK_EQ(finish_asking(10000), 10);
     }
-    KCHECK_EQ(account_check_password("root", ROOT_TEST_PASSWORD, NULL) == 0 ||
-              account_set_password("root", ROOT_TEST_PASSWORD) == 0, true);
+    /* Root's password for the dialog. Put back at the end whenever this
+     * test changed it - not only when it was the built-in one (see the
+     * top of this file). */
+    if (account_check_password("root", ROOT_TEST_PASSWORD, NULL) != 0) {
+        KCHECK_EQ(account_set_password("root", ROOT_TEST_PASSWORD), 0);
+        *changed = true;
+    }
 
     /* Cancel. */
-    asking = ask("4", "ktuser", true);
-    KCHECK(asking != NULL);
+    step_asking = ask("4", "ktuser", true);
+    KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     tap(KEY_ESCAPE);
-    KCHECK_EQ(finish(asking, 10000), 10);
+    KCHECK_EQ(finish_asking(10000), 10);
     KCHECK(account_there("ktuser"));
 
     /* Create: the new password twice, a wrong root password, the right one. */
-    asking = ask("3", NEW_ACCOUNT, false);
-    KCHECK(asking != NULL);
+    step_asking = ask("3", NEW_ACCOUNT, false);
+    KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     type("sunny day");
     tap(KEY_TAB);
@@ -227,31 +235,59 @@ KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
     KCHECK_EQ(account_check_password(NEW_ACCOUNT, "sunny day", NULL), 0);
     thread_sleep_ms(1500);              /* the job's end is seen (100 ms polls) */
     tap(KEY_ESCAPE);
-    KCHECK_EQ(finish(asking, 10000), 0);
+    KCHECK_EQ(finish_asking(10000), 0);
 
     /* Delete it again, its home with it. */
-    asking = ask("4", NEW_ACCOUNT, true);
-    KCHECK(asking != NULL);
+    step_asking = ask("4", NEW_ACCOUNT, true);
+    KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     type(ROOT_TEST_PASSWORD);
     tap(KEY_ENTER);
     KCHECK(wait_account(NEW_ACCOUNT, false, 30000));
     thread_sleep_ms(1500);
     tap(KEY_ESCAPE);
-    KCHECK_EQ(finish(asking, 10000), 0);
+    KCHECK_EQ(finish_asking(10000), 0);
 
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
         thread_sleep_ms(100);
     KCHECK_EQ(portals_alive(), 0);
+}
 
+KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    char home[FILE_PATH_MAX];
+    KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
+    session_test_login("ktuser", CRED_USER);
+    if (account_there(NEW_ACCOUNT))
+        account_delete(NEW_ACCOUNT);
+    bool built_in = account_root_password_is_default();
+    bool toor_before = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
+    bool changed = false;
+    step_asking = NULL;
+    struct process *desktop = start_desktop();
+    session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
+    if (desktop != NULL)
+        create_delete_body(ktest_ctx, built_in, &changed);
+
+    /* Put back, whatever the body got to. */
+    if (step_asking != NULL)
+        finish_asking(0);               /* a step a check left half-way */
+    for (int i = 0; i < 50 && portals_alive() > 0; i++)
+        thread_sleep_ms(100);
     stop_desktop(desktop);
     session_test_desktop_pid(0);
     if (account_there(NEW_ACCOUNT))
         account_delete(NEW_ACCOUNT);
-    if (built_in)
-        KCHECK_EQ(account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD), 0);
+    int put_back = changed ? account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD) : 0;
+    bool toor_after = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
     session_test_forget();
     homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
+
+    KCHECK(desktop != NULL);
+    KCHECK_EQ(put_back, 0);
+    KCHECK(!toor_before || toor_after); /* left as found: later tests log in with "toor" */
 }
 
 /* The live Task Managers started as root by nobody (rootrun's detached
@@ -290,10 +326,12 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     char home[FILE_PATH_MAX];
     KCHECK_EQ(homes_session_begin("ktuser", UID_USER, home), 0);
     session_test_login("ktuser", CRED_USER);
-    bool built_in = account_root_password_is_default();
     uint64_t events_before = security_events_last();
-    bool password_set = account_check_password("root", ROOT_TEST_PASSWORD, NULL) == 0 ||
-                        account_set_password("root", ROOT_TEST_PASSWORD) == 0;
+    bool toor_before = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
+    /* Put back at the end whenever this test changed it (not only when it
+     * was the built-in one): see the test above. */
+    bool changed = account_check_password("root", ROOT_TEST_PASSWORD, NULL) != 0;
+    bool password_set = !changed || account_set_password("root", ROOT_TEST_PASSWORD) == 0;
     kill_root_started();
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
@@ -357,7 +395,8 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     int portals = portals_alive();
     stop_desktop(desktop);
     session_test_desktop_pid(0);
-    int put_back = built_in ? account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD) : 0;
+    int put_back = changed ? account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD) : 0;
+    bool toor_after = account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, NULL) == 0;
     session_test_forget();
     /* The security log: each refusal whole (the dialog hands it to the
      * kernel, LOGIN_ROOT_JOB_REFUSED, which logs it with its rule - the
@@ -403,6 +442,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     KCHECK_EQ(after, 1u);
     KCHECK_EQ(portals, 0);
     KCHECK_EQ(put_back, 0);
+    KCHECK(!toor_before || toor_after);  /* left as found */
     KCHECK_EQ(refusals, 3);
     KCHECK(trick && switch_logged && switch_rule);
     KCHECK(!as_try);                    /* an up-front refusal is no password try */

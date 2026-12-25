@@ -499,6 +499,12 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * refused (-EPERM) and logged whole, with the rule. Only the kernel sets
  * the flag (rootrun_start_program); no system call passes it. */
 #define SPAWN_ROOT_TASK (1u << 11)
+/* Every SPAWN_* flag: any other bit is refused (-EINVAL). A new flag goes
+ * in here, and the tests take their "unknown flag" from outside it. */
+#define SPAWN_KNOWN_FLAGS (SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP | \
+                           SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |       \
+                           SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE | \
+                           SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

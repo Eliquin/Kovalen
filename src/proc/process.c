@@ -603,10 +603,7 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         if (refused < 0)
             return refused;
     }
-    if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
-                      SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
-                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE |
-                      SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK)) != 0)
+    if ((flags_in & ~SPAWN_KNOWN_FLAGS) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
