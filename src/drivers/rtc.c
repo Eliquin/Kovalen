@@ -46,6 +46,23 @@
  * Once aligned, a re-read only corrects whole seconds the timer lost
  * (two or more off: one off is the few milliseconds the boundary can be
  * seen late) and keeps the anchor.
+ *
+ * A LATE LOOK IS NOT A BOUNDARY (K589). The boundary lies somewhere
+ * between the last look that saw the old second and the first that saw
+ * the new one, and the anchor is put at the second look. A 1 ms sleep
+ * normally ends 1-2 ms later, but a busy machine (one CPU running eight
+ * threads of a test, an emulator's host) can let the thread wait
+ * hundreds of milliseconds between two looks: the anchor then landed that
+ * much late, the wall clock stood still for it, and the next minute's
+ * good look put it back - a step forward of half a second, which Rust's
+ * `rusttests time` saw as SystemTime 752 ms against Instant 200 ms over
+ * a 200 ms sleep. So a change seen after a gap longer than
+ * ALIGN_MAX_GAP_NS is not used: the watch goes on to the next boundary,
+ * and if it never gets a tight pair the anchor stays where it was (the
+ * timer drifts about a millisecond a minute against QEMU's chip, far
+ * less against a laptop's). Each re-anchor's move against the old
+ * anchor's prediction is kept (rtc_align_report) and a move over
+ * ALIGN_REPORT_MS is logged, so the drift can be read on real hardware.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -333,32 +350,62 @@ bool time_now(int64_t *unix_seconds)
 #define ALIGN_FULL_POLLS 1200           /* 1 ms each: more than a second     */
 #define ALIGN_EARLY_MS   30
 #define ALIGN_WINDOW_MS  80
+#define ALIGN_MAX_GAP_NS (5ull * 1000 * 1000)   /* see A LATE LOOK, above  */
+#define ALIGN_REPORT_MS  5
 static uint64_t align_polls_last;       /* the last align_once's look count  */
+static uint64_t align_late_looks;       /* changes not used: gap too long    */
+static int64_t align_last_move_ms;      /* the last re-anchor's move         */
+static uint64_t align_test_delay_ms;    /* tests: one look this late         */
 
 /* Watch the chip, a millisecond at a time, at most `polls` times, until
- * its second changes; anchor there. 1: anchored; 0: no change seen;
- * -1: the chip can't be read. */
+ * its second changes between two looks at most ALIGN_MAX_GAP_NS apart;
+ * anchor there. 1: anchored; 0: no usable change seen; -1: the chip
+ * can't be read. */
 static int watch_for_boundary(int polls)
 {
     struct date_time dt;
     if (rtc_read(&dt) != 0)
         return -1;
     int64_t first = time_to_unix(&dt);
+    uint64_t last_old_ns = timer_uptime_ns();   /* the last look at `first` */
     for (int i = 0; i < polls; i++) {
-        thread_sleep_ms(1);
+        uint64_t delay = __atomic_exchange_n(&align_test_delay_ms, 0, __ATOMIC_RELAXED);
+        thread_sleep_ms(delay != 0 ? delay : 1);
         align_polls_last++;
+        uint64_t look_ns = timer_uptime_ns();
         if (rtc_read(&dt) != 0)
             return -1;
         int64_t now = time_to_unix(&dt);
-        if (now != first) {
-            uint64_t ticks = timer_ticks();
-            uint64_t flags = spin_lock_irqsave(&clock_lock);
-            clock_unix_at_read = now;
-            clock_ticks_at_read = ticks;
-            clock_aligned = true;
-            spin_unlock_irqrestore(&clock_lock, flags);
-            return 1;
+        if (now == first) {
+            last_old_ns = timer_uptime_ns();
+            continue;
         }
+        if (look_ns - last_old_ns > ALIGN_MAX_GAP_NS) {
+            /* The boundary is somewhere in a long gap: not used. Watch
+             * for the next one from here. */
+            align_late_looks++;
+            first = now;
+            last_old_ns = timer_uptime_ns();
+            continue;
+        }
+        uint64_t ticks = timer_ticks();
+        uint64_t flags = spin_lock_irqsave(&clock_lock);
+        bool was_aligned = clock_aligned;
+        int64_t move = 0;
+        if (was_aligned) {
+            /* Where the old anchor put this boundary, in ticks (ms). */
+            int64_t predicted = (int64_t)clock_ticks_at_read +
+                                (now - clock_unix_at_read) * 1000;
+            move = (int64_t)ticks - predicted;
+            align_last_move_ms = move;
+        }
+        clock_unix_at_read = now;
+        clock_ticks_at_read = ticks;
+        clock_aligned = true;
+        spin_unlock_irqrestore(&clock_lock, flags);
+        if (was_aligned && (move > ALIGN_REPORT_MS || move < -ALIGN_REPORT_MS))
+            klog_detail("Real-time clock: the timer drifted %ld ms from the chip's second", (long)move);
+        return 1;
     }
     return 0;
 }
@@ -478,6 +525,20 @@ bool rtc_test_align_once(uint64_t *polls)
     bool ok = align_once();
     *polls = align_polls_last;
     return ok;
+}
+
+void rtc_align_report(struct rtc_align_report *out)
+{
+    uint64_t flags = spin_lock_irqsave(&clock_lock);
+    out->aligned = clock_aligned;
+    out->last_move_ms = align_last_move_ms;
+    spin_unlock_irqrestore(&clock_lock, flags);
+    out->late_looks = __atomic_load_n(&align_late_looks, __ATOMIC_RELAXED);
+}
+
+void rtc_test_delay_next_look(uint64_t ms)
+{
+    __atomic_store_n(&align_test_delay_ms, ms, __ATOMIC_RELAXED);
 }
 
 bool rtc_aligned(void)

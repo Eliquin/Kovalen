@@ -820,10 +820,12 @@ fn time(c: &mut Checks) {
         c.check(slept >= Duration::from_millis(ms), &format!("sleep({} ms) took {:?}", ms, slept));
         c.check(slept < Duration::from_millis(ms + 2000), &format!("sleep({} ms) took {:?}", ms, slept));
     }
-    // Instant and SystemTime move together over a sleep. The wall clock
-    // may be stepped (Kovalen re-anchors it to the real-time clock's
-    // second each minute: in QEMU the step is often half a second), so it
-    // must agree in one of three tries, and every disagreement is shown.
+    // Instant and SystemTime move together over a sleep. Kovalen
+    // re-anchors the wall clock to the real-time clock's second each
+    // minute; since K589 a re-anchor moves it by the timer's drift (about
+    // a millisecond a minute in QEMU), not by a late look's half second.
+    // A setting of the clock may still step it, so it must agree in one of
+    // three tries, and every disagreement is shown.
     let mut agreed = false;
     for _ in 0..3 {
         let (i0, s0) = (Instant::now(), SystemTime::now());
