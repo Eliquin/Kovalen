@@ -161,6 +161,32 @@ static void scene_queue(void)
     }
 }
 
+/* K682: `lists` made-up playlists, "Mix 01" on, for the scrolling and
+ * clicking checks: the first holds every song of the library (an open
+ * playlist that scrolls), each other three songs, so the Playlists page
+ * has tiles enough to scroll and each opens to a short list. Through
+ * playlist.c's own calls, so its limits apply. 0, or the first error. */
+int scene_playlists(unsigned lists)
+{
+    for (unsigned k = 0; k < lists; k++) {
+        char name[PLAYLIST_NAME_MAX];
+        snprintf(name, sizeof name, "Mix %02u", k + 1);
+        long at = playlist_create(&app.playlists, name);
+        if (at < 0)
+            return (int)at;
+        size_t first = k == 0 ? 0 : k % app.lib.count;
+        size_t count = k == 0 ? app.lib.count : 3;
+        for (size_t i = 0; i < count && i < app.lib.count; i++) {
+            int err = playlist_add_path(&app.playlists.lists[at],
+                                        app.lib.songs[(first + i) % app.lib.count].path);
+            if (err < 0)
+                return err;
+        }
+    }
+    app.rows_stale = true;
+    return 0;
+}
+
 int scene_open(kui_app **out)
 {
     return scene_open_big(out, 0);

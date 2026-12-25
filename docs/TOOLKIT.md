@@ -809,7 +809,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Photos | (imgview) | **its title changed**; frames paced by the screen for its zoom (`wm_window_animate`, read here first as an "opening animation": the old Photos had none; 1.2's `kui_frames` paces the zoom again since TK7's end) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment kept kui's hairline (K572, fixed 25 December 2026: a template owns it); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys; its scroll bar is kui 1.4's (`kui_scrollbar`) |
 | Kondensar | 1,400 | its title |
 | Keep your files (keepfiles) | 740 | moved (23 December 2026, TK7's end): reference pictures of its ten screens first, then kui; the window KUI_PERSON_ONLY, root's password in kui's system password box, the recovery key drawn by a painter (in no meaning tree) |
@@ -1117,9 +1117,8 @@ element that lets the wheel pass.
   wheel turn over it, so a tracked element covering a list's row or tile
   (Music's drag grip on a queue row) stopped the list scrolling there.
   With the flag the wheel goes on to the scroll container around it; the
-  element still gets its presses, drags and keys. `wheel-passes="true"`
-  is not offered in layout files yet: only C programs have tracked
-  elements. `KUI_FLAGS_KNOWN` grew to bit 15.
+  element still gets its presses, drags and keys. `KUI_FLAGS_KNOWN` grew
+  to bit 15. In the catalogue since 1.7 (`wheel-passes`, below).
 - **A list described again when it falls short.** `kui_list_open`
   works out the rows in sight from the last frame's size; after a
   resize, a scale change or wider tiles (more columns) the rows described
@@ -1131,7 +1130,6 @@ element that lets the wheel pass.
   ends in ` scroll=Y/MAX` (points; `0/0` when nothing scrolls), added at
   the end of the line as the tree's rules ask, so an agent knows whether
   the last item is in sight.
-
 Host checks in kui_core_test.c (`test_container_bar`: the near face and
 its partial repaint, the thumb dragged to the end with nothing chosen,
 the last tile in sight, the track paging back, a click left of the bar
@@ -1139,6 +1137,42 @@ reaching the tile, a wider list described again, no bar when nothing
 scrolls, a modal dialog over it, the wheel passing and not passing).
 Music's self-test scrolls every view to its end at 100% and 150% by the
 wheel, the bar and the End key. `kui_version_minor()` is 6.
+
+**Built in 1.7 (25 December 2026, a debt pass):** additions an agent and
+a designer need; nothing a 1.6 program uses changed.
+
+- **`wheel-passes` in the catalogue** (K683). `KUI_WHEEL_PASSES` is the
+  66th property, on every element that takes `track` (today the custom
+  element): the inspector (`kui_inspect`) and a designer's catalogue show
+  it, and the day a layout file or a Lua script can make a tracked
+  element it reads and writes `wheel-passes="true"` (`wheel_passes =
+  true` in Lua) with nothing more to add. Until then a file or a script
+  is refused it by name, as it is refused `track` (`<box> has no
+  property "wheel-passes"`).
+- **An agent sets a spin box by value** (K566, 25 December 2026).
+  `kui_act_value` takes a `KUI_SPINBOX` with a `.msg` as if the value
+  were typed and Enter pressed: clamped to `.min`-`.max` (a time picker
+  without a range to 00:00-23:59, in minutes) and, as typed text,
+  not moved onto `.step` (the step is the arrows' and chevrons'); the
+  message carries the caller's source and agent, the box shows it at
+  once, and the refusals are a slider's (disabled `-EPERM`, no `.msg`
+  `-ENOSYS`, person-only and the agent rules, past 32 bits `-ERANGE`,
+  a full queue `-ENOSPC`). The meaning tree says `actions=set,step` for
+  a spin box (it said `step` before; "set" is kui_act_value) and, as
+  before, `value=V/MIN-MAX`. System Monitor's amber band is set this
+  way in its self-test.
+- **A templated segment owns its edges** (K572, 25 December 2026). The
+  hairline kui draws between two unchosen segments (DEFAULT_LOOK batch
+  5) belongs to the built-in look: when either segment of the pair is
+  drawn by the program's own template (`.template_id`, `template=` in a
+  file), kui draws none there and the template decides. Built-in
+  segments draw exactly as before, so no picture changed.
+
+Host checks in kui_core_test.c (`test_spin_box_value`, the sample's
+spin box set by an agent, `test_segment_template_owns_hairline`),
+kui_layout_test.c (`test_wheel_passes`) and kuilua_test.c. System
+Monitor's self-test sets its amber band through `kui_act_value`.
+`kui_version_minor()` is 7.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

@@ -129,18 +129,30 @@ static void put32(struct hasher *k, uint32_t v)
     put(k, &v, sizeof v);
 }
 
+/* Whether node i is drawn by one of the program's own templates (a valid
+ * .template_id; an id past the ui's templates is drawn with the built-in
+ * one, core.c expand). */
+static bool app_template(const struct kui_ui *ui, int32_t i)
+{
+    uint32_t t = ui->nodes[i].p.template_id;
+    return t != 0 && t <= ui->template_count;
+}
+
 /* A segment draws the hairline at its left when it and the segment
- * before it are both unchosen: its look depends on that neighbour. */
+ * before it are both unchosen: its look depends on that neighbour. The
+ * hairline is part of the built-in look (DEFAULT_LOOK batch 5), so K572:
+ * when either segment is drawn by the program's own template, that
+ * template owns the edge between them and kui draws nothing there. */
 static bool segment_hairline(const struct kui_ui *ui, int32_t i)
 {
     const struct kui_node *n = &ui->nodes[i];
-    if (n->kind != KUI_SEGMENT || n->p.checked || n->parent == KUI_NONE)
+    if (n->kind != KUI_SEGMENT || n->p.checked || n->parent == KUI_NONE || app_template(ui, i))
         return false;
     int32_t before = KUI_NONE;
     for (int32_t c = ui->nodes[n->parent].first; c != KUI_NONE && c != i; c = ui->nodes[c].next)
         before = c;
     return before != KUI_NONE && ui->nodes[before].kind == KUI_SEGMENT &&
-           !ui->nodes[before].p.checked;
+           !ui->nodes[before].p.checked && !app_template(ui, before);
 }
 
 uint64_t kui__look(const struct kui_ui *ui, int32_t i)

@@ -385,7 +385,9 @@ screen, full screen and a hidden pointer, for players and games; 1.3:
 `kui_msg.button` saying which; 1.4: `struct kui_scrollbar`, kui's
 scroll bar for a custom element that scrolls itself, drawn and driven
 by `kui_scrollbar_paint` and `kui_scrollbar_pointer`; 1.5: high
-contrast, below).
+contrast, below; 1.6: scroll bars that work, `KUI_WHEEL_PASSES`; 1.7:
+`kui_act_value` sets a spin box, `wheel-passes` in the catalogue, an
+app's segment template owns its edges).
 
 **High contrast (1.5, TK9).** A person can turn on Settings >
 Accessibility > High contrast. Every kui app then draws in "High

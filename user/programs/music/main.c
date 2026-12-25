@@ -35,6 +35,10 @@
  *   Ogg, damaged files...) are grey, and say why.
  *   The tray icon: left click plays or pauses; its right-click menu holds
  *   Play/Pause, Next, Previous, Show Music and Quit Music.
+ *   Files dropped on the window (from Files or the desktop; K542, the
+ *   owner's choice of 25 December 2026) play at once, as `music FILE...`;
+ *   on the Queue page they go to the queue's end, in an open playlist to
+ *   its end. MP3, FLAC and WAV only, at most 1000 a drop, no folders.
  *
  * KEYS
  *   Space play/pause      Ctrl+Left/Right previous/next song
@@ -256,6 +260,53 @@ static bool resolve_path(const char *cwd, const char *input, char *out, size_t s
     return true;
 }
 
+/* One file opened from outside the library (`music FILE...`, a drop):
+ * into the library (kept out of the scanned folders' list when it isn't
+ * in one), and its id to *id when Music can play it. False with why in
+ * `problem` (named by `shown`) otherwise. */
+static bool take_file(const char *path, const char *shown, uint32_t *id, char *problem,
+                      size_t size)
+{
+    struct file_info info;
+    int err = file_stat(path, &info);
+    if (err == 0 && info.type == FILE_TYPE_DIR) {
+        /* K542 (owner, 25 December 2026): no folder is opened whole yet */
+        snprintf(problem, size, "%s is a folder: Music opens the music files in it, not "
+                 "the folder.", shown);
+        return false;
+    }
+    if (err < 0) {
+        snprintf(problem, size, "%s can't be opened: %s.", shown, error_name(-err));
+        return false;
+    }
+    long s = library_add_file(&app.lib, path, !library_in_folders(&app.lib, path));
+    if (s < 0) {
+        snprintf(problem, size, "%s can't be opened: %s.", shown, error_name((int)-s));
+        return false;
+    }
+    char why[160];
+    if (!song_can_play(&app.lib.songs[s], why, sizeof why)) {
+        snprintf(problem, size, "%s: %s.", song_title(&app.lib.songs[s]), why);
+        return false;
+    }
+    *id = app.lib.songs[s].id;
+    return true;
+}
+
+/* Songs opened on purpose become the queue, and play in their order. */
+static void play_opened(const uint32_t *ids, size_t n)
+{
+    if (n == 0 || queue_set(&app.queue, ids, n, 0) != 0)
+        return;
+    bool shuffle = app.queue.shuffle;
+    if (shuffle)
+        queue_set_shuffle(&app.queue, false);   /* files opened on purpose: in order */
+    play_queue_index(0, 0, true);
+    app.queue.shuffle = shuffle;
+    if (n > 1)
+        app_set_view(VIEW_QUEUE);
+}
+
 /* `music FILE...`: those files become the queue, and play. */
 static void open_files(int count, char **names)
 {
@@ -271,44 +322,197 @@ static void open_files(int count, char **names)
     char problem[MESSAGE_MAX] = "";
     for (int i = 0; i < count; i++) {
         char path[MUSIC_PATH_MAX];
-        struct file_info info;
         if (!resolve_path(cwd, names[i], path, sizeof path)) {
             snprintf(problem, sizeof problem, "%s: the name is too long.", names[i]);
             continue;
         }
-        int err = file_stat(path, &info);
-        if (err == 0 && info.type == FILE_TYPE_DIR)
-            err = -EISDIR;
-        if (err < 0) {
-            snprintf(problem, sizeof problem, "%s can't be opened: %s.", names[i],
-                     error_name(-err));
-            continue;
-        }
-        long s = library_add_file(&app.lib, path, !library_in_folders(&app.lib, path));
-        if (s < 0) {
-            snprintf(problem, sizeof problem, "%s can't be opened: %s.", names[i],
-                     error_name((int)-s));
-            continue;
-        }
-        char why[160];
-        if (!song_can_play(&app.lib.songs[s], why, sizeof why)) {
-            snprintf(problem, sizeof problem, "%s: %s.", song_title(&app.lib.songs[s]), why);
-            continue;
-        }
-        ids[n++] = app.lib.songs[s].id;
+        if (take_file(path, names[i], &ids[n], problem, sizeof problem))
+            n++;
     }
-    if (n > 0 && queue_set(&app.queue, ids, n, 0) == 0) {
-        bool shuffle = app.queue.shuffle;
-        if (shuffle)
-            queue_set_shuffle(&app.queue, false);   /* files opened on purpose: in order */
-        play_queue_index(0, 0, true);
-        app.queue.shuffle = shuffle;
-        if (n > 1)
-            app_set_view(VIEW_QUEUE);
-    }
+    play_opened(ids, n);
     free(ids);
     if (problem[0] != '\0')
         app_message(true, "%s", problem);
+}
+
+/* ------------------------------------------------------ drops (files) -- */
+
+/* K542 (owner, 25 December 2026, option A): files dragged from Files or the
+ * desktop onto the window. A drop plays them now, as `music FILE...` does;
+ * on the Queue page it adds them at the queue's end, and in an open
+ * playlist at that playlist's end. At most MUSIC_DROP_MAX files a drag;
+ * only MP3, FLAC and WAV (by the name, then by what the file is:
+ * song_can_play); a folder is refused (not opened whole: a later step);
+ * only a drag whose source allows a copy (Music never moves a file).
+ * Paint's way of showing it: the answer to the desktop and a line in the
+ * message strip, no look of its own. */
+
+/* By the name: .mp3, .flac or .wav, in any case. */
+static bool drop_name_ok(const char *path)
+{
+    static const char *const kinds[] = { ".mp3", ".flac", ".wav" };
+    size_t length = strlen(path);
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        size_t e = strlen(kinds[k]);
+        if (length <= e || path[length - e - 1] == '/')
+            continue;
+        bool same = true;
+        for (size_t i = 0; i < e && same; i++) {
+            char c = path[length - e + i];
+            same = (c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) == kinds[k][i];
+        }
+        if (same)
+            return true;
+    }
+    return false;
+}
+
+static bool is_folder(const char *path)
+{
+    struct file_info info;
+    return file_stat(path, &info) == 0 && info.type == FILE_TYPE_DIR;
+}
+
+/* The last part of a path, for a message. */
+static const char *drop_shown(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash != NULL && slash[1] != '\0' ? slash + 1 : path;
+}
+
+/* Where a drop goes now: the queue's end, an open playlist's end, or it
+ * plays. */
+enum drop_place { DROP_PLAY, DROP_QUEUE, DROP_PLAYLIST };
+static enum drop_place drop_place(void)
+{
+    if (app.view == VIEW_QUEUE)
+        return DROP_QUEUE;
+    if (app.view == VIEW_PLAYLISTS && open_playlist() != NULL)
+        return DROP_PLAYLIST;
+    return DROP_PLAY;
+}
+
+/* Why this drag can't be dropped at all (into why), or false. */
+static bool drop_refused(const struct wm_drag_info *d, char *why, size_t size)
+{
+    if (d == NULL || d->paths == NULL || d->count == 0)
+        snprintf(why, size, "There is nothing in this drag that Music can open.");
+    else if (d->count > MUSIC_DROP_MAX)
+        snprintf(why, size, "Music takes at most %d files at a time; this drag has %zu.",
+                 MUSIC_DROP_MAX, d->count);
+    else if (!(d->actions & WM_DRAG_COPY))
+        snprintf(why, size, "Music only opens files where they are, and this drag can't "
+                 "be opened that way.");
+    else if (app.dialog != DIALOG_NONE)
+        snprintf(why, size, "Close the dialog first, then drop the files.");
+    else
+        return false;
+    return true;
+}
+
+static void drop_files(const struct wm_drag_info *d)
+{
+    uint32_t *ids = malloc(d->count * sizeof *ids);
+    if (ids == NULL) {
+        app_message(true, "Not enough memory to open %zu files.", d->count);
+        return;
+    }
+    size_t n = 0, refused = 0;
+    char problem[MESSAGE_MAX] = "";
+    for (size_t i = 0; i < d->count; i++) {
+        const char *path = d->paths[i];
+        char one[MESSAGE_MAX];
+        bool ok = false;
+        if (path == NULL || path[0] != '/' || strnlen(path, MUSIC_PATH_MAX) >= MUSIC_PATH_MAX)
+            snprintf(one, sizeof one, "A dropped file's name is not one Music can open.");
+        else if (is_folder(path))       /* said as a folder, not as a wrong kind */
+            snprintf(one, sizeof one, "%s is a folder: Music opens the music files in it, "
+                     "not the folder.", drop_shown(path));
+        else if (!drop_name_ok(path))
+            snprintf(one, sizeof one, "%s: Music plays MP3, FLAC and WAV files.",
+                     drop_shown(path));
+        else
+            ok = take_file(path, drop_shown(path), &ids[n], one, sizeof one);
+        if (ok) {
+            n++;
+        } else {
+            if (refused++ == 0)
+                strlcpy(problem, one, sizeof problem);   /* the first one is named */
+        }
+    }
+    char queue_problem[MESSAGE_MAX] = "";
+    enum drop_place place = drop_place();
+    if (place == DROP_PLAY) {
+        play_opened(ids, n);
+    } else if (place == DROP_QUEUE && n > 0) {
+        size_t added = 0;
+        int err = 0;
+        for (size_t i = 0; i < n && err == 0; i++) {
+            err = queue_append(&app.queue, ids[i]);
+            added += err == 0;
+        }
+        app.rows_stale = true;
+        if (err < 0)
+            snprintf(queue_problem, sizeof queue_problem,
+                     "Only %zu of %zu songs went into the queue: %s.", added, n,
+                     error_name(-err));
+        else
+            app_message(false, "Added %zu song%s to the queue.", added, added == 1 ? "" : "s");
+    } else if (place == DROP_PLAYLIST && n > 0) {
+        playlist_fill_open(ids, n);     /* says how many went in, or which limit */
+    }
+    free(ids);
+    /* a problem is said last, so it is the one left in the strip */
+    if (queue_problem[0] != '\0')
+        app_message(true, "%s", queue_problem);
+    else if (refused > 1)
+        app_message(true, "%s %zu files were left out in all.", problem, refused);
+    else if (refused == 1)
+        app_message(true, "%s", problem);
+}
+
+static void on_drop(const struct kui_msg *m)
+{
+    const struct wm_drag_info *d = m->raw_size >= sizeof *d ? m->raw : NULL;
+    char why[MESSAGE_MAX];
+    bool refused = drop_refused(d, why, sizeof why);
+    switch (m->last) {
+    case KUI_DROP_ENTER:
+    case KUI_DROP_OVER:
+        if (app.kui != NULL && !app.scene)
+            kui_drag_answer(app.kui, (uint32_t)m->value, refused ? 0 : WM_DRAG_COPY);
+        if (m->last != KUI_DROP_ENTER)
+            break;
+        if (refused) {
+            app_message(true, "%s", why);
+        } else {
+            enum drop_place place = drop_place();
+            const struct playlist *p = open_playlist();
+            app_message(false, "Drop to %s %zu file%s%s%s.",
+                        place == DROP_PLAY ? "play" : "add", d->count,
+                        d->count == 1 ? "" : "s",
+                        place == DROP_QUEUE ? " to the queue" : place == DROP_PLAYLIST ? " to " : "",
+                        place == DROP_PLAYLIST && p != NULL ? p->name : "");
+        }
+        app.drop_hint = true;
+        break;
+    case KUI_DROP_LEAVE:
+        if (app.drop_hint)
+            app_message_clear();
+        app.drop_hint = false;
+        break;
+    case KUI_DROP_DROP:
+        if (app.drop_hint)
+            app_message_clear();
+        app.drop_hint = false;
+        if (refused)
+            app_message(true, "%s", why);
+        else if (d->action == WM_DRAG_COPY)
+            drop_files(d);
+        break;
+    default:
+        break;
+    }
 }
 
 static int usage(void)
@@ -865,6 +1069,10 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         case MSG_TRAY:
             tray_click(m);
             break;
+        case MSG_DROP:
+            if (m->what == KUI_WHAT_DROP)
+                on_drop(m);
+            break;
         default:
             break;
         }
@@ -891,6 +1099,9 @@ static int setup(kui_app *a, void *user)
             restore_resume();
         int t = kui_timer_start(a, MSG_HOUSE, HOUSE_MS, true);
         app.house_timer = t > 0 ? t : 0;
+        int e = kui_accept_drops(a, MSG_DROP);      /* K542 */
+        if (e < 0 && e != -ENOSYS)
+            printf("music: files can't be dropped on the window: %s\n", error_name(-e));
     }
     app.rows_stale = true;
     app_refresh_rows(true);

@@ -40,6 +40,7 @@
  */
 #include "music.h"
 #include "golden.h"
+#include "wm/wm.h"
 
 #define TEST_DIR "/tmp/music-selftest"
 
@@ -2444,28 +2445,43 @@ static bool test_scrolling(void)
     kui_app *a = NULL;
     uint64_t clock = 1000;
     CHECK(scene_open_big(&a, 160) == 0);
-    static const enum view views[] = { VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_FOLDERS,
-                                       VIEW_QUEUE };
+    /* K682: and the Playlists page, its tiles and an open playlist (the
+     * first holds the whole library, so it scrolls as the queue does) */
+    static const struct { enum view view; bool open; const char *name; } views[] = {
+        { VIEW_SONGS, false, "Songs" }, { VIEW_ALBUMS, false, "Albums" },
+        { VIEW_ARTISTS, false, "Artists" }, { VIEW_FOLDERS, false, "Folders" },
+        { VIEW_QUEUE, false, "Queue" }, { VIEW_PLAYLISTS, false, "Playlists" },
+        { VIEW_PLAYLISTS, true, "an open playlist" },
+    };
     uint32_t *ids = calloc(app.lib.count, sizeof *ids);
     CHECK(ids != NULL);
     for (size_t i = 0; i < app.lib.count; i++)
         ids[i] = app.lib.songs[i].id;
     CHECK(queue_set(&app.queue, ids, app.lib.count, 0) == 0);
     free(ids);
+    CHECK(scene_playlists(60) == 0 && app.playlists.count == 60);
     for (uint32_t scale = 100; scale <= 150; scale += 50) {
         struct kui_choices c = *kui_get_choices(NULL);
         c.scale = scale;
         CHECK(kui_app_follow(a, &c, kui_system_theme(c.dark)) >= 0);   /* the scale */
         for (size_t v = 0; v < sizeof views / sizeof views[0]; v++) {
-            const char *name = views[v] == VIEW_SONGS ? "Songs" : views[v] == VIEW_ALBUMS
-                             ? "Albums" : views[v] == VIEW_ARTISTS ? "Artists"
-                             : views[v] == VIEW_FOLDERS ? "Folders" : "Queue";
+            const char *name = views[v].name;
             for (int how = 0; how < 3; how++) {
-                app_set_view(views[v]);
+                app_set_view(views[v].view);
                 app.list_generation++;          /* a fresh list, from the top */
                 scene_changed(a);
                 scene_step(a, &clock, NULL);
                 scene_step(a, &clock, NULL);
+                if (views[v].open) {            /* Mix 01, the first tile */
+                    CHECK(showing_tiles() && app.tile_count == 60);
+                    cmd_open_group(0);
+                    scene_changed(a);
+                    scene_step(a, &clock, NULL);
+                    scene_step(a, &clock, NULL);
+                    CHECK(!showing_tiles() && open_playlist() != NULL &&
+                          strcmp(open_playlist()->name, "Mix 01") == 0 &&
+                          app.row_count == app.lib.count);
+                }
                 CHECK(item_count() > 20);
                 struct gfx_rect lr;
                 CHECK(kui_rect_of(kui_app_ui(a), ui_list_id(), &lr));
@@ -2483,7 +2499,10 @@ static bool test_scrolling(void)
                     scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, lr.y + lr.h + 300, &clock);
                     scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, lr.y + lr.h + 300, &clock);
                     scene_step(a, &clock, NULL);
-                    CHECK(app.group_open < 0);  /* the bar opened nothing */
+                    /* the bar opened nothing (an open playlist stays the one open) */
+                    CHECK(views[v].open ? open_playlist() != NULL &&
+                                          strcmp(open_playlist()->name, "Mix 01") == 0
+                                        : app.group_open < 0);
                 } else {                        /* the keys */
                     win_app = a;
                     win_clock = clock;
@@ -2562,9 +2581,9 @@ static bool test_scrolling(void)
                          7) == 0);
     scene_step(a, &clock, NULL);
     CHECK(app.group_open >= 0);
-    /* the same in Artists and Folders: a click only chooses */
-    static const enum view more[] = { VIEW_ARTISTS, VIEW_FOLDERS };
-    for (size_t v = 0; v < 2; v++) {
+    /* the same in Artists, Folders and Playlists: a click only chooses */
+    static const enum view more[] = { VIEW_ARTISTS, VIEW_FOLDERS, VIEW_PLAYLISTS };
+    for (size_t v = 0; v < sizeof more / sizeof more[0]; v++) {
         app_set_view(more[v]);
         app.list_generation++;
         scene_changed(a);
@@ -2581,8 +2600,185 @@ static bool test_scrolling(void)
         scene_step(a, &clock, NULL);
         CHECK(app.group_open >= 0);
     }
+    /* K682: the double-click opened Mix 05 (tile 4: three songs, from the
+     * library's fifth); in it a click chooses a row and plays nothing,
+     * the row's menu comes by kui_act, Backspace goes back to the tiles */
+    CHECK(app.view == VIEW_PLAYLISTS && open_playlist() != NULL &&
+          strcmp(open_playlist()->name, "Mix 05") == 0 && app.row_count == 3);
+    clock += 1000;
+    kui_id row1 = kui_child_id(ui_list_id(), kui_key_n("row", 1));
+    CHECK(scene_center(a, row1, &x, &y));
+    enum player_state was = app.player.state;
+    scene_event(a, KUI_EV_POINTER_MOVE, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_DOWN, 0, 0, x, y, &clock);
+    scene_event(a, KUI_EV_POINTER_UP, 0, 0, x, y, &clock);
+    scene_step(a, &clock, NULL);
+    CHECK(app.selected == 1 && app.player.state == was && !showing_tiles());
+    CHECK(kui_act(kui_app_ui(a), row1, KUI_ACT_MENU, KUI_SOURCE_AGENT, 7) == 0);
+    scene_step(a, &clock, NULL);
+    CHECK(app.menu_open && !app.menu_tile);
+    win_app = a;
+    win_clock = clock;
+    win_key(KUI_KEY_ESCAPE, 0);
+    CHECK(!app.menu_open);
+    win_focus_list();
+    win_key(KUI_KEY_BACKSPACE, 0);
+    CHECK(showing_tiles() && app.view == VIEW_PLAYLISTS && app.tile_count == 60);
     scene_close(a);
     win_app = NULL;
+    return true;
+}
+
+/* ------------------------------------------------------------ drops -- */
+
+/* A drag over the window as kui_run hands it to update (KUI_WHAT_DROP, the
+ * desktop's struct wm_drag_info in .raw), then a step. */
+static void drop_send(kui_app *a, uint64_t *clock, uint32_t phase, const char *const *paths,
+                      size_t count, uint32_t actions)
+{
+    struct wm_drag_info d = { .id = 9, .x = 300, .y = 300, .actions = actions,
+                              .action = phase == KUI_DROP_DROP ? WM_DRAG_COPY : 0,
+                              .count = count, .paths = paths };
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_DROP, .what = KUI_WHAT_DROP,
+                         .source = KUI_SOURCE_PERSON, .value = 9, .last = phase,
+                         .raw = &d, .raw_size = sizeof d };
+    music_update(a, NULL, &m, NULL);
+    scene_step(a, clock, NULL);
+}
+
+static void drop_files_now(kui_app *a, uint64_t *clock, const char *const *paths, size_t count)
+{
+    drop_send(a, clock, KUI_DROP_ENTER, paths, count, WM_DRAG_COPY | WM_DRAG_MOVE);
+    drop_send(a, clock, KUI_DROP_DROP, paths, count, WM_DRAG_COPY | WM_DRAG_MOVE);
+}
+
+static bool queue_paths(const char *const *want, size_t count)
+{
+    if (app.queue.count != count)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        const struct song *s = song_by_id(app.queue.items[i]);
+        if (s == NULL || strcmp(s->path, want[i]) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* K542 (owner, 25 December 2026, option A): files dropped on the window
+ * play now; on the Queue page they go to the queue's end, in an open
+ * playlist to its end; other kinds are refused by name, a folder is
+ * refused, more than MUSIC_DROP_MAX files or a drag that allows no copy
+ * is refused whole, and the hint in the strip goes when the drag leaves. */
+static bool test_drops(void)
+{
+    remove_tree(TEST_DIR, 0);
+    CHECK(dir_create(TEST_DIR) == 0);
+    CHECK(dir_create(TEST_DIR "/folder") == 0);
+    static const char *const a_wav = TEST_DIR "/a.wav", *const b_wav = TEST_DIR "/b.wav",
+                             *const c_wav = TEST_DIR "/c.WAV", *const notes = TEST_DIR "/notes.txt",
+                             *const folder = TEST_DIR "/folder", *const fake = TEST_DIR "/fake.mp3";
+    CHECK(write_tagged_wav(a_wav, "Drop A", "Dropped", 4410, 11) == 0);
+    CHECK(write_tagged_wav(b_wav, "Drop B", "Dropped", 4410, 12) == 0);
+    CHECK(write_tagged_wav(c_wav, "Drop C", "Dropped", 4410, 13) == 0);
+    CHECK(write_file(notes, "hello", 5) == 0);
+    CHECK(write_file(fake, "not a sound at all, only words", 30) == 0);
+    kui_app *a = NULL;
+    uint64_t clock = 1000;
+    CHECK(scene_open(&a) == 0);
+
+    /* play: two files on Songs become the queue, in order, the Queue shown */
+    app_set_view(VIEW_SONGS);
+    scene_step(a, &clock, NULL);
+    const char *const two[] = { a_wav, b_wav };
+    drop_send(a, &clock, KUI_DROP_ENTER, two, 2, WM_DRAG_COPY);
+    CHECK(strcmp(app.message, "Drop to play 2 files.") == 0 && app.drop_hint);
+    drop_send(a, &clock, KUI_DROP_DROP, two, 2, WM_DRAG_COPY);
+    CHECK(queue_paths(two, 2) && app.queue.current == 0 && app.view == VIEW_QUEUE);
+    /* the hint is gone (playing may say something of its own: no device) */
+    CHECK(!app.drop_hint && strncmp(app.message, "Drop to", 7) != 0);
+
+    /* queue: on the Queue page, one more at the end (the name's case aside) */
+    const char *const one_c[] = { c_wav };
+    drop_send(a, &clock, KUI_DROP_ENTER, one_c, 1, WM_DRAG_COPY);
+    CHECK(strcmp(app.message, "Drop to add 1 file to the queue.") == 0);
+    drop_send(a, &clock, KUI_DROP_LEAVE, one_c, 1, WM_DRAG_COPY);
+    CHECK(app.message[0] == '\0' && !app.drop_hint && app.queue.count == 2);
+    drop_files_now(a, &clock, one_c, 1);
+    const char *const three[] = { a_wav, b_wav, c_wav };
+    CHECK(queue_paths(three, 3) && app.queue.current == 0);
+    CHECK(strcmp(app.message, "Added 1 song to the queue.") == 0 && !app.message_error);
+
+    /* a playlist: in an open one, to its end */
+    CHECK(playlist_create(&app.playlists, "Drops") >= 0);
+    CHECK(playlist_add_path(&app.playlists.lists[app.playlists.count - 1], c_wav) == 0);
+    app_set_view(VIEW_PLAYLISTS);
+    scene_changed(a);
+    scene_step(a, &clock, NULL);
+    long tile = -1;
+    for (size_t t = 0; t < app.tile_count; t++)
+        if (app.tiles[t] == app.playlists.count - 1)
+            tile = (long)t;
+    CHECK(tile >= 0);
+    cmd_open_group(tile);
+    scene_step(a, &clock, NULL);
+    CHECK(open_playlist() != NULL && strcmp(open_playlist()->name, "Drops") == 0);
+    drop_send(a, &clock, KUI_DROP_ENTER, two, 2, WM_DRAG_COPY);
+    CHECK(strcmp(app.message, "Drop to add 2 files to Drops.") == 0);
+    drop_send(a, &clock, KUI_DROP_DROP, two, 2, WM_DRAG_COPY);
+    const struct playlist *pl = open_playlist();
+    CHECK(pl != NULL && pl->count == 3 && strcmp(pl->paths[0], c_wav) == 0 &&
+          strcmp(pl->paths[1], a_wav) == 0 && strcmp(pl->paths[2], b_wav) == 0);
+    CHECK(strstr(app.message, "Drops") != NULL && app.queue.count == 3);
+
+    /* a kind Music doesn't play is refused by name; the rest still plays */
+    app_set_view(VIEW_SONGS);
+    scene_step(a, &clock, NULL);
+    const char *const mixed[] = { notes, b_wav };
+    drop_files_now(a, &clock, mixed, 2);
+    const char *const just_b[] = { b_wav };
+    CHECK(queue_paths(just_b, 1));
+    CHECK(app.message_error &&
+          strcmp(app.message, "notes.txt: Music plays MP3, FLAC and WAV files.") == 0);
+    /* ... and a file named .mp3 that isn't one: what it is, not its name */
+    const char *const faked[] = { fake, notes };
+    drop_files_now(a, &clock, faked, 2);
+    CHECK(queue_paths(just_b, 1) && app.message_error &&
+          strstr(app.message, "2 files were left out in all") != NULL);
+
+    /* a folder is refused (not opened whole) */
+    const char *const dir[] = { folder };
+    drop_files_now(a, &clock, dir, 1);
+    CHECK(queue_paths(just_b, 1) && app.message_error &&
+          strcmp(app.message, "folder is a folder: Music opens the music files in it, not "
+                 "the folder.") == 0);
+
+    /* more than MUSIC_DROP_MAX files: refused whole, said at once */
+    const char **many = calloc(MUSIC_DROP_MAX + 1, sizeof *many);
+    CHECK(many != NULL);
+    if (many != NULL) {
+        for (size_t i = 0; i <= MUSIC_DROP_MAX; i++)
+            many[i] = a_wav;
+        drop_send(a, &clock, KUI_DROP_ENTER, many, MUSIC_DROP_MAX + 1, WM_DRAG_COPY);
+        CHECK(app.message_error &&
+              strcmp(app.message, "Music takes at most 1000 files at a time; this drag has "
+                     "1001.") == 0);
+        drop_send(a, &clock, KUI_DROP_DROP, many, MUSIC_DROP_MAX + 1, WM_DRAG_COPY);
+        CHECK(queue_paths(just_b, 1) && app.message_error &&
+              strstr(app.message, "at most 1000 files") != NULL);
+        /* exactly the most is taken */
+        app_message_clear();
+        drop_files_now(a, &clock, many, MUSIC_DROP_MAX);
+        CHECK(app.queue.count == MUSIC_DROP_MAX && strstr(app.message, "left out") == NULL);
+        free(many);
+    }
+
+    /* a drag that allows no copy (a move only) is refused */
+    drop_send(a, &clock, KUI_DROP_ENTER, two, 2, WM_DRAG_MOVE);
+    CHECK(app.message_error && strstr(app.message, "can't be opened that way") != NULL);
+    drop_send(a, &clock, KUI_DROP_DROP, two, 2, WM_DRAG_MOVE);
+    CHECK(app.queue.count == MUSIC_DROP_MAX);
+    scene_close(a);
+    remove_tree(TEST_DIR, 0);
     return true;
 }
 
@@ -2667,7 +2863,7 @@ int music_selftest(int argc, char **argv)
         { "mp3", test_mp3 }, { "tags", test_tags }, { "resampler", test_resampler },
         { "queue", test_queue }, { "library", test_library }, { "engine", test_engine },
         { "fuzz", test_fuzz }, { "playlists", test_playlists }, { "speed", test_speed }, { "pictures", test_pictures }, { "window", test_window },
-        { "scrolling", test_scrolling },
+        { "scrolling", test_scrolling }, { "drops", test_drops },
         { "own volume", test_own_volume },
     };
     int failed = 0;

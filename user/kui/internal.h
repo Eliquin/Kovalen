@@ -433,6 +433,12 @@ bool kui__edit_key(struct kui_ui *ui, int32_t c, const struct kui_event *ev);
 bool kui__edit_text(struct kui_ui *ui, int32_t c, const char *bytes, size_t length);
 void kui__edit_pointer(struct kui_ui *ui, int32_t c, int32_t x, int32_t y, bool extend);
 void kui__spin_step(struct kui_ui *ui, int32_t c, int direction);
+/* K566: kui_act_value on spin box c, as if `source` typed `value` and
+ * pressed Enter: clamped to its range (a time picker's 00:00-23:59), not
+ * moved onto a step - a person's typed value isn't either. 0; -ENOMEM no
+ * edit state; -ENOSPC the queue is full. */
+int kui__spin_set(struct kui_ui *ui, int32_t c, int64_t value, enum kui_source source,
+                  uint32_t agent);
 uint64_t kui__edit_look(const struct kui_ui *ui, int32_t part);
 void kui__edit_word(struct kui_ui *ui, int32_t c);
 void kui__edit_choose(struct kui_edit *e, uint32_t anchor, uint32_t caret);
@@ -496,6 +502,8 @@ enum {
     /* 1.5 (TK9): past 1.0's 64-bit mask (kui_cat_element.props); kui's own
      * sets are two words (kui__props) */
     KUI__P_CONTENT_COLORS,
+    /* 1.7 (K683): KUI_WHEEL_PASSES, on elements that take track */
+    KUI__P_WHEEL_PASSES,
     KUI__P_TOTAL
 };
 /* A bit of the first 64 properties' mask (1.0's kui_cat_element.props). */

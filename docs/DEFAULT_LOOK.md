@@ -166,7 +166,7 @@ don't exist as controls today; their A is made from today's parts.
 | Date picker | **A** | a text box (the decided one) holding the date as YYYY-MM-DD, with a calendar button at the right that opens the calendar above |
 | Time picker | **A** (with the date picker) | a box with the time in 24 hours ("14:30") and the spin box's arrows |
 | Colour picker | **B** | round swatches (20 px), a faint white edge; **the chosen one ringed in white (2 px, a gap)**, the hovered one a faint ring; a "More colours..." button opens the full picker |
-| Segmented control | **A** | Settings' (settings/widgets.c ui_segmented): a dark track (black 0x38, 8 px corners, a field edge), the chosen part a solid accent pill (6 px) with bold white text, others secondary grey with a hairline between them; hover look's pill; focus ring on the chosen part |
+| Segmented control | **A** | Settings' (settings/widgets.c ui_segmented): a dark track (black 0x38, 8 px corners, a field edge), the chosen part a solid accent pill (6 px) with bold white text, others secondary grey with a hairline between them (only between built-in segments: an app's own segment template draws its own edges, K572); hover look's pill; focus ring on the chosen part |
 
 ## Batch 6 (decided 16 December 2026): text and content
 

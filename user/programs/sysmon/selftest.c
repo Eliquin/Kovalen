@@ -1648,10 +1648,29 @@ static void test_window(void)
     win_act(a, chevron, KUI_ACT_PRESS, KUI_SOURCE_PERSON);
     CHECK((app.collapsed & 1u) == 0, "and opens it again (%x)", app.collapsed);
 
-    /* The amber band's spin box sends its new value (kui keeps it in
-     * .min-.max; the page checks again: the message could be anyone's).
-     * kui_act_value takes no spin box yet (PLAN.md K566), so the message
-     * is given as the spin box would send it. */
+    /* The amber band's spin box: an agent sets it by value (K566), and
+     * kui keeps it in .min-.max (1-50) as it does typed text. */
+    static const char *const tools[] = { "sm", "body", "content", "page", "sensors", "tools",
+                                         "margin" };
+    kui_id margin = view_id(tools, 7);
+    CHECK(kui_rect_of(ui, margin, &box), "the amber band's spin box is laid out");
+    CHECK(kui_act_value(ui, margin, 30, KUI_SOURCE_AGENT, 7) == 0, "an agent sets the band");
+    win_step(a);
+    CHECK(app.margin == 30, "the amber band is 30 %% (%u)", app.margin);
+    CHECK(kui_act_value(ui, margin, 80, KUI_SOURCE_AGENT, 7) == 0, "an agent asks for 80");
+    win_step(a);
+    CHECK(app.margin == 50, "kui keeps it to 50 %% (%u)", app.margin);
+    size_t need = kui_meaning(ui, NULL, 0);
+    char *meaning = malloc(need + 1);
+    CHECK(meaning != NULL, "room for the meaning tree (%zu bytes)", need);
+    if (meaning != NULL) {
+        kui_meaning(ui, meaning, need + 1);
+        CHECK(strstr(meaning, "actions=set,step") != NULL &&
+              strstr(meaning, "value=50/1-50") != NULL,
+              "the meaning tree says the band can be set, and is 50 of 1-50");
+        free(meaning);
+    }
+    /* The page checks the message again (it could be anyone's). */
     struct kui_msg spin = { .size = sizeof spin, .msg = MSG_MARGIN, .value = 25 };
     CHECK(sensors_update(&spin), "the spin box's message is the page's");
     CHECK(app.margin == 25, "the amber band is 25 %% (%u)", app.margin);
