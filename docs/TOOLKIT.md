@@ -1465,7 +1465,8 @@ carries this into apps:
   up front, and a started command-line tool's answer says its output
   isn't shown (use sudo in a terminal). The rules and their words are one table in
   abi/syscall.h (`login_root_program_rule`, `login_root_arguments_rule`),
-  used by the kernel, portalk and Task Manager alike. The dialog shows each argument in quotes (spaces at
+  used by the kernel and portalk alike (and by Files and Settings run
+  as administrator, below). The dialog shows each argument in quotes (spaces at
   its edges can't pass for another argument), checks each with the
   kernel's own "shown as it is" rule (`login_root_text_shown_ok`: valid
   UTF-8, no control, bidi or zero-width characters), and refuses a line
@@ -1491,6 +1492,35 @@ carries this into apps:
   `agents=off`) - every window the runner puts on the screen
   (`kui__app_on_screen`); a headless ui, as in a self-test, is the
   program's own.
+  **What a root task may start (K539 final review, owner 25 December
+  2026)**: the kernel marks the dialog's program a *root task*
+  (`SPAWN_ROOT_TASK`, `struct process` `root_task`), every process it
+  starts inherits the mark, and nothing drops it. In every spawn path a
+  marked process may start only what the dialog itself could: a boot
+  image /bin program on the allow-list, under the argument rules
+  (proc/process.c `root_task_spawn_check`, the same abi/syscall.h
+  table); `files FOLDER` and `files --properties` pass, a shell, an
+  interpreter, Notepad, Kondensar or keepfiles do not (-EPERM, logged
+  whole with the rule). An ordinary root process (a service's child,
+  sudo's program) has no mark. A program reads its own mark
+  (`PROCESS_DETAIL_ROOT_TASK`; `process_is_root_task()` in kovalen.h),
+  and Task Manager, Files and Settings switch off what would start
+  anything else - Run new task, Add a startup app; opening programs and
+  other programs' files, Open with, Open terminal here, Compress,
+  Extract, Install; the licence viewer, Keep your files - saying "not
+  available in a program run as administrator; use sudo in a terminal"
+  (`ROOT_TASK_NOT_HERE`). **Every refusal is logged whole**: the rule,
+  the program and every argument in 40-byte parts
+  (`security_log_command`), a wrong password too; portalk hands each
+  refusal it makes before the password to the kernel as
+  `LOGIN_ROOT_JOB_REFUSED` (no password: never a try, never a start), so
+  the kernel logs it with its own rule (or the dialog's). Task Manager
+  leaves the dialog's rules to the dialog: a command it would refuse
+  goes there, is refused with the rule shown, and is logged. **Drags**:
+  the desktop delivers a drag only to windows of the source's account
+  (`wm_drag_may_see`), so a person's program can't hand paths to a
+  window run as root, and Files run as root refuses any drop but its
+  own drags.
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

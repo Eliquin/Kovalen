@@ -529,21 +529,29 @@ static int root_start_program(struct rootask *r)
  * wrong root password; the answer (-EPERM) changes nothing here. */
 static void root_report_refusal(const struct rootask *r)
 {
+    /* K539 final review: every up-front refusal reaches the security log
+     * whole - the kernel judges it again and logs it with its rule
+     * (LOGIN_ROOT_JOB_REFUSED: no password, never a try, never a start).
+     * The program and its arguments as read; a line that couldn't be read
+     * (or whose program is too long for the field) goes whole as args[0]. */
     static struct login_root_run2 run;
     memset(&run, 0, sizeof run);
     run.version = LOGIN_ROOT_RUN_VERSION2;
-    run.job = LOGIN_ROOT_JOB_PROGRAM;
+    run.job = LOGIN_ROOT_JOB_REFUSED;
     for (int i = 0; i < 3; i++)
         run.std[i] = PIPE_SPAWN_INHERIT;
-    /* The program as read; if that alone would pass (the refusal was about
-     * an argument or the line's words), the whole line, which can't. */
-    const char *text = r->run.program[0] != '\0' && !login_root_program_ok(r->run.program)
-                           ? r->run.program
-                           : r->argument;
-    strlcpy(run.program, text, sizeof run.program);
-    if (login_root_program_ok(run.program))
-        return;                         /* can't be: never sent as a try */
-    (void)login_root_run2(&run);
+    bool parsed = r->run.program[0] != '\0' && strlen(r->run.program) < sizeof run.program &&
+                r->run.argument_count <= LOGIN_ROOT2_ARGS_MAX;
+    if (parsed) {
+        strlcpy(run.program, r->run.program, sizeof run.program);
+        for (uint32_t a = 0; a < r->run.argument_count; a++)
+            strlcpy(run.args[a], r->run.arguments[a], sizeof run.args[a]);
+        run.argc = r->run.argument_count;
+    } else {
+        strlcpy(run.args[0], r->argument, sizeof run.args[0]);
+        run.argc = 1;
+    }
+    (void)login_root_run2(&run);        /* -EPERM: logged; nothing else can come of it */
 }
 
 static int root_start(struct rootask *r)

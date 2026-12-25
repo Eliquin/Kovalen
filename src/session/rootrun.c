@@ -421,6 +421,8 @@ static bool shown_text_ok(const char *s)
     return login_root_text_shown_ok(s);     /* the dialog runs the same check */
 }
 
+static int request2_rules(const struct login_root_run2 *r, const char **why);
+
 int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
 {
     *why = NULL;
@@ -433,6 +435,14 @@ int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
     for (int i = 0; i < 3; i++)
         if (r->std[i] != PIPE_SPAWN_INHERIT)
             return -EINVAL;             /* a detached program gets no handles */
+    return request2_rules(r, why);
+}
+
+/* The rules of a program request (its form is checked): the program's
+ * text and the allow-list, each argument shown as it is, the arguments'
+ * rules. 0, or -EPERM with *why. */
+static int request2_rules(const struct login_root_run2 *r, const char **why)
+{
     if (strncmp(r->program, "/bin/", 5) != 0 || strchr(r->program + 5, '/') != NULL ||
         !login_root_program_ok(r->program)) {
         const char *rule = strncmp(r->program, "/bin/", 5) == 0 &&
@@ -460,6 +470,30 @@ int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
     return 0;
 }
 
+int rootrun_request2_refused(const struct login_root_run2 *r, const char **rule)
+{
+    *rule = NULL;
+    if (r->version != LOGIN_ROOT_RUN_VERSION2 || r->reserved != 0 ||
+        r->job != LOGIN_ROOT_JOB_REFUSED || r->argc > LOGIN_ROOT2_ARGS_MAX ||
+        r->password[0] != '\0')
+        return -EINVAL;                 /* never a password try */
+    for (size_t i = r->argc; i < LOGIN_ROOT2_ARGS_MAX; i++)
+        if (r->args[i][0] != '\0')
+            return -EINVAL;
+    for (int i = 0; i < 3; i++)
+        if (r->std[i] != PIPE_SPAWN_INHERIT)
+            return -EINVAL;
+    /* The kernel's own rule, judged as a LOGIN_ROOT_JOB_PROGRAM would be;
+     * else the dialog's (the line can't be read or shown whole). */
+    const char *why = NULL;
+    int err = r->program[0] != '\0' ? request2_rules(r, &why) : 0;
+    *rule = err == -EPERM && why != NULL
+                ? why
+                : "refused by the root dialog before it asked for a password: the line "
+                  "isn't a command it can read or show whole";
+    return -EPERM;
+}
+
 int rootrun_start_program(const char *path, const char *const *args, size_t count,
                           int64_t *pid_out)
 {
@@ -481,9 +515,11 @@ int rootrun_start_program(const char *path, const char *const *args, size_t coun
     /* No parent: nobody's child (the dialog waits for nothing, and no
      * other thread of the caller can collect it), and nothing inherited
      * from the caller - not its group, its terminal (SPAWN_NO_TERMINAL:
-     * not even the calling thread's) or its handles. */
+     * not even the calling thread's) or its handles. SPAWN_ROOT_TASK:
+     * it and everything it starts keep to the dialog's allow-list. */
     err = process_spawn_env(path, argv, 1 + count, NULL, "/",
-                            SPAWN_BOOT_IMAGE | SPAWN_NO_TERMINAL | SPAWN_NEW_GROUP | SPAWN_HOLD,
+                            SPAWN_BOOT_IMAGE | SPAWN_ROOT_TASK | SPAWN_NO_TERMINAL |
+                                SPAWN_NEW_GROUP | SPAWN_HOLD,
                             &root, &none, &env, &child);
     env_free(&env);
     if (err < 0)
@@ -496,40 +532,33 @@ int rootrun_start_program(const char *path, const char *const *args, size_t coun
     return 0;
 }
 
-/* One piece of a start's command line in the security log, in parts of
- * ROOTRUN_LOG_PART bytes so nothing is cut: "process N program: ..." or
- * "process N argument A (part P of Q): ...". An event's detail is 96
- * bytes; the longest label, with a 19-digit pid, is 55. */
-#define ROOTRUN_LOG_PART 40
-static void log_piece(uint32_t uid, int64_t caller, int64_t pid, const char *label,
-                      const char *text)
-{
-    size_t length = strlen(text);
-    size_t parts = length == 0 ? 1 : (length + ROOTRUN_LOG_PART - 1) / ROOTRUN_LOG_PART;
-    for (size_t part = 0; part < parts; part++) {
-        char tail[24] = "";
-        if (parts > 1)
-            ksnprintf(tail, sizeof tail, " (part %u of %u)", (unsigned)part + 1,
-                     (unsigned)parts);
-        security_event(SECURITY_EVENT_ROOT_DIALOG, uid, caller, "run",
-                       "process %ld %s%s: %.40s", (long)pid, label, tail,
-                       text + part * ROOTRUN_LOG_PART);
-    }
-}
-
 void rootrun_log_start(uint32_t uid, int64_t caller, int64_t pid, const char *program,
                        const char *const *args, size_t count)
 {
     const char *slash = strrchr(program, '/');
-    security_event(SECURITY_EVENT_ROOT_DIALOG, uid, caller, slash != NULL ? slash + 1 : program,
-                   "started as root, detached (process %ld), %u argument(s)", (long)pid,
-                   (unsigned)count);
-    log_piece(uid, caller, pid, "program", program);
-    for (size_t i = 0; i < count; i++) {
-        char label[24];
-        ksnprintf(label, sizeof label, "argument %u", (unsigned)i + 1);
-        log_piece(uid, caller, pid, label, args[i]);
-    }
+    char header[96], tag[24];
+    ksnprintf(header, sizeof header, "started as root, detached (process %ld), %u argument(s)",
+              (long)pid, (unsigned)count);
+    ksnprintf(tag, sizeof tag, "process %ld", (long)pid);
+    security_log_command(SECURITY_EVENT_ROOT_DIALOG, uid, caller,
+                         slash != NULL ? slash + 1 : program, header, tag, NULL, program, args,
+                         count);
+}
+
+void rootrun_log_refusal(uint32_t uid, int64_t caller, const char *rule,
+                         const struct login_root_run2 *r)
+{
+    const char *args[LOGIN_ROOT2_ARGS_MAX];
+    size_t count = r->argc <= LOGIN_ROOT2_ARGS_MAX ? r->argc : LOGIN_ROOT2_ARGS_MAX;
+    for (size_t i = 0; i < count; i++)
+        args[i] = r->args[i];
+    char header[96];
+    ksnprintf(header, sizeof header, "refused a root task, %u argument(s)", (unsigned)count);
+    security_log_command(SECURITY_EVENT_ROOT_DIALOG, uid, caller, "program", header, "refused",
+                         rule,
+                         r->program[0] != '\0' ? r->program
+                                                : "(not read: argument 1 is the whole line)",
+                         args, count);
 }
 
 /* A version-2 request: the caller is checked already. */
@@ -548,6 +577,16 @@ static int64_t run_v2(struct process *me, const void *user_request)
         result = -EINVAL;
         goto out;
     }
+    if (r->job == LOGIN_ROOT_JOB_REFUSED) {
+        /* The dialog refused it up front (K539 final review): logged
+         * whole, with the kernel's own rule where it has one; never a
+         * password try, never a start. */
+        const char *rule = NULL;
+        result = rootrun_request2_refused(r, &rule);
+        if (result == -EPERM)
+            rootrun_log_refusal(caller.uid, process_pid(me), rule, r);
+        goto out;
+    }
     if (r->job == LOGIN_ROOT_JOB_LIST) {
         struct login_root_run *r1 = kmalloc(sizeof *r1);
         if (r1 == NULL) {
@@ -556,9 +595,8 @@ static int64_t run_v2(struct process *me, const void *user_request)
         }
         result = rootrun_request2_list(r, r1);
         if (result == -EPERM)
-            security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "list",
-                           "refused: %.40s %.40s is not on the root dialog's list",
-                           r->program, r->args[0]);
+            rootrun_log_refusal(caller.uid, process_pid(me), "not on the root dialog's list",
+                                r);
         if (result == 0)
             result = run_v1(me, r1);
         secure_zero(r1, sizeof *r1);
@@ -568,14 +606,15 @@ static int64_t run_v2(struct process *me, const void *user_request)
     const char *why = NULL;
     result = rootrun_request2_program(r, &why);
     if (result == -EPERM) {
-        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "program",
-                       "refused: %.64s: %s", r->program, why);
+        rootrun_log_refusal(caller.uid, process_pid(me), why, r);    /* the whole line */
         goto out;
     }
     if (result < 0)
         goto out;
     result = root_password(me, caller.uid, r->password, sizeof r->password, "run",
                            r->program);
+    if (result == -EACCES)
+        rootrun_log_refusal(caller.uid, process_pid(me), "a wrong root password", r);
     if (result < 0)
         goto out;
     const char *args[LOGIN_ROOT2_ARGS_MAX];
@@ -586,11 +625,11 @@ static int64_t run_v2(struct process *me, const void *user_request)
     if (err < 0) {
         /* The file opened is not the boot image's own (-EPERM), or it
          * can't run: said, and logged with the rule. */
-        security_event(SECURITY_EVENT_ROOT_DIALOG, caller.uid, process_pid(me), "program",
-                       "refused: %.64s: %s", r->program,
-                       err == -EPERM ? "the file is not the system boot image's own /bin "
-                                       "program (SPAWN_BOOT_IMAGE)"
-                                     : error_name(err));
+        rootrun_log_refusal(caller.uid, process_pid(me),
+                            err == -EPERM ? "the file is not the system boot image's own /bin "
+                                            "program (SPAWN_BOOT_IMAGE)"
+                                          : error_name(err),
+                            r);
         result = err;
         goto out;
     }

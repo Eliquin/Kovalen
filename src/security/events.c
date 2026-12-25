@@ -171,6 +171,40 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
     add(kind, uid, pid, subject, detail);
 }
 
+/* One piece of a command line, in parts of SECURITY_LOG_PART bytes so
+ * nothing is cut: "TAG LABEL (part P of Q): ...". The longest tag and
+ * label (about 55 bytes) and a part fit an event's 96-byte detail. */
+#define SECURITY_LOG_PART 40
+static void log_piece(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                      const char *tag, const char *label, const char *text)
+{
+    size_t length = strlen(text);
+    size_t parts = length == 0 ? 1 : (length + SECURITY_LOG_PART - 1) / SECURITY_LOG_PART;
+    for (size_t part = 0; part < parts; part++) {
+        char tail[24] = "";
+        if (parts > 1)
+            ksnprintf(tail, sizeof tail, " (part %u of %u)", (unsigned)part + 1,
+                      (unsigned)parts);
+        security_event(kind, uid, pid, subject, "%.24s %s%s: %.40s", tag, label, tail,
+                       text + part * SECURITY_LOG_PART);
+    }
+}
+
+void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                          const char *header, const char *tag, const char *rule,
+                          const char *program, const char *const *args, size_t count)
+{
+    security_event(kind, uid, pid, subject, "%s", header);
+    if (rule != NULL)
+        log_piece(kind, uid, pid, subject, tag, "rule", rule);
+    log_piece(kind, uid, pid, subject, tag, "program", program);
+    for (size_t i = 0; i < count; i++) {
+        char label[24];
+        ksnprintf(label, sizeof label, "argument %u", (unsigned)i + 1);
+        log_piece(kind, uid, pid, subject, tag, label, args[i] != NULL ? args[i] : "");
+    }
+}
+
 uint64_t security_events_last(void)
 {
     uint64_t flags = spin_lock_irqsave(&events_lock);

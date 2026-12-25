@@ -314,7 +314,16 @@ call, refused to an agent by both gates (agenttest checks both jobs). Even for t
 Monitor and the service and power tools; abi/syscall.h
 `login_root_program_rule`), with no test, job or file-writing switch
 (`login_root_arguments_rule`), so no interpreter, shell or script
-hidden behind a path can run as root from a dialog.
+hidden behind a path can run as root from a dialog. Nor can anything
+that program starts: the kernel marks it a root task, its descendants
+keep the mark, and a marked process may start only the same allow-list
+under the same rules (K539 final review; proc/process.c
+`root_task_spawn_check`), so a root Task Manager, Files or Settings
+can't be used to reach a shell. Every refusal is in the security log
+whole (rule, program, every argument), including the ones the dialog
+makes before the password (`LOGIN_ROOT_JOB_REFUSED`). And no person's
+program can drag paths into a window run as root (the desktop delivers
+a drag only within one account).
 And an agent never acts in a **window of a program running as root**:
 kui's `agent_gate` (user/kui/core.c), the one door every agent action
 into a window goes through, refuses them all there ("agents never act in

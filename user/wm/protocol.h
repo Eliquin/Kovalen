@@ -651,8 +651,11 @@ struct wm_get_stats {
  *
  * WHO SEES THE PATHS
  * Only the window under the pointer, and only if its program runs as the
- * same user as the source's, or as root (the window list's rule): a drag
- * never shows one user's file names to another user's program. The
+ * same user as the source's (wm_drag_may_see): a drag never shows one
+ * user's file names to another user's program, and never reaches a
+ * window run as root from a person's program (K539 final review: root
+ * Files would copy or move what a person's program named, with root's
+ * rights - a confused deputy). A root window's drags go to root windows. The
  * desktop's background is a target too (its icons: ~/Desktop).
  * WM_EV_DRAG_ENTER attaches a READ-only shared memory copy of the list,
  * made for that window alone; its `bytes` and `count` say what is in it
@@ -1090,6 +1093,9 @@ struct wm_ev_drag_done {
  * with out[i] pointing at path i when `out` is given; or -EINVAL, -E2BIG,
  * -ENAMETOOLONG). */
 int wm_drag_path_check(const char *path, size_t length);
+/* May a window of `target_uid` see (and take) a drag whose source runs as
+ * `source_uid`? Only the same account (WHO SEES THE PATHS). */
+bool wm_drag_may_see(uint32_t source_uid, uint32_t target_uid);
 int wm_drag_paths_check(const char *data, size_t bytes, size_t count, const char **out);
 
 _Static_assert(sizeof(struct wm_drag_data) <= PORT_MESSAGE_MAX, "message too big");

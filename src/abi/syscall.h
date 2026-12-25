@@ -429,6 +429,15 @@ struct login_root_run {
  *                           the caller's) and no standard handles: std[]
  *                           must all be PIPE_SPAWN_INHERIT, which here
  *                           means none.
+ *   LOGIN_ROOT_JOB_REFUSED  (K539 final review) the dialog refused a
+ *                           program request up front, before any password:
+ *                           the request as read (program and args, or an
+ *                           empty program and the whole line in args[0]
+ *                           when it couldn't be read), password EMPTY, std
+ *                           PIPE_SPAWN_INHERIT. The kernel logs it whole
+ *                           with its own rule (or the dialog's) and returns
+ *                           -EPERM; it starts nothing, checks no password
+ *                           and counts no try.
  *
  * Returns the new pid; the errors are version 1's, and -EPERM names a
  * refused rule in the security log. Every string ends inside its field;
@@ -437,6 +446,7 @@ struct login_root_run {
 #define LOGIN_ROOT_RUN_VERSION2   2u
 #define LOGIN_ROOT_JOB_LIST       1u
 #define LOGIN_ROOT_JOB_PROGRAM    2u
+#define LOGIN_ROOT_JOB_REFUSED    3u
 #define LOGIN_ROOT2_ARGS_MAX      8u
 #define LOGIN_ROOT2_PROGRAM_MAX   64u
 struct login_root_run2 {
@@ -468,7 +478,8 @@ static inline bool login_root_name_in(const char *name, const char *const *list)
 
 /* Which programs of the boot image a root job may start (K539), each
  * refusal with the words of the rule that decided (the kernel logs them,
- * the dialog and Task Manager say them):
+ * the dialog says them). The same rules hold for everything a root task
+ * starts (SPAWN_ROOT_TASK, proc/process.c root_task_spawn_check):
  *   - the session's and the services' own never (the kernel and initk
  *     start them with rights of their own);
  *   - otherwise only the short allow-list (owner, 25 December 2026):
@@ -611,8 +622,8 @@ static inline bool login_root_program_is_tool(const char *name)
  * NAME 1-63 of letters, digits, '-', '_' and '.', not starting with '.'
  * (so neither "." nor ".." nor a hidden file), no further '/', and not
  * login_root_program_refused? The text only: the kernel also checks the
- * file it opens (SPAWN_BOOT_IMAGE). Shared by the kernel, the dialog and
- * the Task Manager, so all three say the same. */
+ * file it opens (SPAWN_BOOT_IMAGE). Shared by the kernel and the dialog,
+ * so both say the same. */
 static inline bool login_root_program_ok(const char *path)
 {
     const char prefix[] = "/bin/";

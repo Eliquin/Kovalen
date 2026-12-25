@@ -268,6 +268,13 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
 /* SECURITY_EVENTS: events with seq > after, oldest first. */
 size_t security_events_copy(struct security_event *out, size_t max, uint64_t after);
 uint64_t security_events_last(void);
+/* A whole command line in the log (K539): `header` as one event, then
+ * the rule that decided (if any), the program and each argument, each in
+ * parts of 40 bytes so nothing is cut ("TAG argument A (part P of Q):
+ * ..."). For the root dialog's starts and every refusal of a root task. */
+void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                          const char *header, const char *tag, const char *rule,
+                          const char *program, const char *const *args, size_t count);
 /* For the service: the not yet written events as log lines, at most
  * `size` bytes into `out`; *last_out = the seq of the last one in it.
  * Returns the bytes (0: nothing new). */

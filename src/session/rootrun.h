@@ -98,6 +98,16 @@ int64_t rootrun_sys_password(struct process *me, const char *old_password,
  * event "started as root, detached (process N), C argument(s)", then the
  * program and each argument in parts of 40 bytes ("process N argument A
  * (part P of Q): ..."), so nothing is cut. */
+/* A LOGIN_ROOT_JOB_REFUSED request (the dialog refused it up front):
+ * -EINVAL if malformed (a password given, a bad field), else -EPERM with
+ * *rule - the kernel's own rule for it, or the dialog's. Never starts
+ * anything, never checks a password. */
+int rootrun_request2_refused(const struct login_root_run2 *r, const char **rule);
+
+/* A refused version-2 request in the security log, whole: the rule that
+ * decided, the program and each argument in parts, nothing cut. */
+void rootrun_log_refusal(uint32_t uid, int64_t caller, const char *rule,
+                         const struct login_root_run2 *r);
 void rootrun_log_start(uint32_t uid, int64_t caller, int64_t pid, const char *program,
                        const char *const *args, size_t count);
 

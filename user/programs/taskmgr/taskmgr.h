@@ -780,6 +780,11 @@ struct app {
                                        self-test): nothing asked of the
                                        desktop, the clock stands still      */
     int64_t  self_pid;              /* our own pid (a fixed one in scenes)   */
+    bool     root_task;             /* K539: run as administrator by the root
+                                       dialog: the kernel lets us start only
+                                       its allow-list, so Run new task and
+                                       Add a startup app are off
+                                       (ROOT_TASK_NOT_HERE)                 */
     uint32_t our_uid;               /* the account we run as                 */
     bool     our_uid_known;
 
@@ -919,10 +924,11 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name);
 int64_t app_run_command(const char *command, char *why, size_t size);
 /* K539: "Create this task with administrative privileges" - the same
  * command line, run as root through the system's root dialog (never by
- * Task Manager itself): only a program of the boot image, /bin/NAME, and
- * not the session's or a service's own (login_root_program_ok). Returns
- * the dialog's request (> 0; the answer comes as MSG_ROOT_RUN), or an
- * error with the reason in `why`. */
+ * Task Manager itself). The dialog and the kernel apply its rules (the
+ * allow-list, the arguments) and log a refusal; Task Manager only reads
+ * the line as Run does. Returns the dialog's request (> 0; the answer
+ * comes as MSG_ROOT_RUN), or an error with the reason in `why` (-EPERM
+ * in a root task: Run new task is off there). */
 int  app_run_command_as_root(const char *command, char *why, size_t size);
 /* The root dialog's answer to that request (MSG_ROOT_RUN's status). */
 void app_root_run_answer(int status);

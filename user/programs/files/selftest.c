@@ -1746,6 +1746,65 @@ static void test_window_scene(void)
     CHECK(strcmp(app.scene_log, "imgview sunset.bmp;") == 0, "Enter opened: %s",
           app.scene_log);
 
+    /* K539 final review: run as administrator (a root task), Files starts
+     * only the root dialog's allow-list - opening a picture with Photos is
+     * refused, said why, nothing started; the helpers are off; a Files
+     * window of its own (files FOLDER, --properties) still opens. As root,
+     * a drop from another window is refused; its own drags are not. */
+    app.root_task = true;
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    CHECK(app.scene_log[0] == '\0' && dialog_open() &&
+          strstr(dialog_text(), ROOT_TASK_NOT_HERE) != NULL,
+          "as a root task Enter refuses Photos: %s; %s", app.scene_log,
+          dialog_open() ? dialog_text() : "(no dialog)");
+    if (dialog_open()) {
+        step(a);                        /* its box drawn, then OK */
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
+    CHECK(!dialog_open(), "the refusal's box closes");
+    CHECK(!command_enabled(CMD_OPEN_PAINT) && !command_enabled(CMD_OPEN_NOTEPAD) &&
+          !command_enabled(CMD_TERMINAL) && !command_enabled(CMD_COMPRESS),
+          "Open with, Open terminal here and Compress are off");
+    const char *self_argv[] = { "files", "/tmp" };
+    const char *kosh_argv[] = { "kosh" };
+    const char *test_argv[] = { "files", "--selftest" };
+    CHECK(root_task_may_start("files", self_argv, 2) &&
+          root_task_may_start("/bin/files", self_argv, 2) &&
+          !root_task_may_start("kosh", kosh_argv, 1) &&
+          !root_task_may_start("files", test_argv, 2) &&
+          !root_task_may_start("/InstalledApps/x/x", kosh_argv, 1),
+          "the root dialog's rules decide what a root task starts");
+    app.scene_log[0] = '\0';
+    show_properties(at("notes.txt"));
+    CHECK(strncmp(app.scene_log, "files --properties", 18) == 0,
+          "Properties (Files itself) still opens: %s", app.scene_log);
+    app.root_task = false;
+    app.as_root = true;
+    {
+        const char *dropped[1] = { at("notes.txt") };
+        struct wm_drag_info d = { .id = 991, .x = 10, .y = 10,
+                                  .actions = DROP_COPY | DROP_MOVE, .action = DROP_COPY,
+                                  .count = 1, .paths = dropped };
+        struct kui_msg m = { .what = KUI_WHAT_DROP, .last = KUI_DROP_ENTER, .value = 991,
+                             .raw = &d, .raw_size = sizeof d };
+        drop_message(&m);
+        CHECK(strstr(app.status, "takes no files dropped from another window") != NULL &&
+              app.drop.kind == TARGET_NONE, "as root a drop from elsewhere is refused: %s",
+              app.status);
+        m.last = KUI_DROP_DROP;
+        drop_message(&m);
+        CHECK(dialog_open() && strstr(dialog_text(), "dropped from another window") != NULL,
+              "and the drop itself says why");
+        CHECK(!job_running(), "nothing copied");
+        dialog_close();
+        step(a);
+        CHECK(!dialog_open(), "the drop's box closes");
+    }
+    app.as_root = false;
+    app.status[0] = '\0';
+
     /* A heading sorts; clicked again it turns the order round. */
     CHECK(click(a, view_head_id(COL_SIZE), 0) && app.sort == SORT_SIZE && !app.descending,
           "the Size heading sorts by size");

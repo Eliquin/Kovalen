@@ -659,6 +659,15 @@ struct explorer {
      * written down instead (the self-test reads it): "notepad notes.txt;" */
     bool              headless;
     char              scene_log[400];
+    /* K539: run as administrator by the root dialog (a "root task"): the
+     * kernel lets us start only the dialog's allow-list, so running
+     * programs, Open with, Open terminal here, Compress and the other
+     * helpers are off (ROOT_TASK_NOT_HERE; root_task_may_start). */
+    bool              root_task;
+    /* Runs as root (a root task, sudo, root's own session): a drop from
+     * another window is refused (the desktop already keeps a person's
+     * drags from root windows; K539 final review). */
+    bool              as_root;
     /* The window's size in points, from the last frame (remembered when
      * Files closes). */
     int32_t           width, height;
@@ -788,6 +797,9 @@ void search_set(const char *text, size_t length);
 bool folder_changed_outside(void);
 uint64_t files_last_load(void);
 /* Programs we start. */
+/* K539: may a root task (app.root_task) start `program` with `argv`? The
+ * root dialog's allow-list and argument rules, as the kernel applies them. */
+bool root_task_may_start(const char *program, const char *const *argv, size_t argc);
 bool launch_with(const char *program, const char *option, const char *argument,
                  const char *target);
 void launch(const char *program, const char *argument, const char *target);

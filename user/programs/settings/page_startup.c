@@ -318,7 +318,7 @@ static void update(int id, int value, const struct kui_msg *m)
         sheet.open = true;
         break;
     case ID_TASKS:
-        app_launch_with("taskmgr", NULL);
+        app_launch_with("/bin/taskmgr", NULL);
         break;
     case ID_PICK:
         if (m->value >= 0) {

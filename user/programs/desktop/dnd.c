@@ -33,9 +33,10 @@
  *     limits, absolute canonical paths, no control characters, exactly
  *     the announced count and size.
  *   - A window sees the paths only if its program runs as the source's
- *     user or as root (the window list's rule): one user's file names are
- *     never shown to another user's program. Each target gets its own
- *     READ-only copy.
+ *     user (wm_drag_may_see): one user's file names are never shown to
+ *     another user's program, and a person's drag never reaches a window
+ *     run as root (K539 final review: no confused deputy). Each target
+ *     gets its own READ-only copy.
  *   - Answers count only from the program of the window the drag is over,
  *     for the current drag; a cancel only from the source.
  */
@@ -111,7 +112,7 @@ static struct client *source_client(void)
  * WHO SEES THE PATHS.) The desktop's background is the desktop's user. */
 static bool may_see(uint32_t target_uid)
 {
-    return target_uid == dnd.uid || target_uid == 0;
+    return wm_drag_may_see(dnd.uid, target_uid);    /* the same account only */
 }
 
 /* The icon the drag shows: the first path's kind, as Files shows it. */

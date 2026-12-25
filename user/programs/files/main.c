@@ -1508,12 +1508,36 @@ static void scene_note(const char *program, const char *const *argv, size_t argc
         snprintf(app.scene_log + n, size - n, ";");
 }
 
+bool root_task_may_start(const char *program, const char *const *argv, size_t argc)
+{
+    /* The kernel's rule (abi/syscall.h; proc/process.c's
+     * root_task_spawn_check), asked first for a clear answer: a /bin
+     * program (a bare name means one) on the allow-list, its arguments
+     * allowed. The kernel judges the file it opens again. */
+    const char *name = program;
+    if (strncmp(program, "/bin/", 5) == 0)
+        name = program + 5;
+    if (strchr(name, '/') != NULL || login_root_program_rule(name) != NULL)
+        return false;
+    return login_root_arguments_rule(name, argc > 1 ? argv + 1 : NULL,
+                                     argc > 1 ? (unsigned)(argc - 1) : 0) == NULL;
+}
+
 /* Run `program` with `argv` (argv[0]: its name) for `target` (a name,
  * for messages). True if it was started. */
 static bool launch_argv(const char *program, const char *const *argv, size_t argc,
                         const char *target)
 {
     char message[DIALOG_TEXT_MAX];
+    if (app.root_task && !root_task_may_start(program, argv, argc)) {
+        /* K539: Files run as administrator starts only what the root
+         * dialog may (the kernel refuses the rest and logs it). */
+        snprintf(message, sizeof message, "Opening %.200s with %s is " ROOT_TASK_NOT_HERE ".",
+                 target, path_name(program));
+        set_status(message, true);
+        dialog_message("Can't open", message);
+        return false;
+    }
     if (app.headless) {
         scene_note(program, argv, argc);
         snprintf(message, sizeof message, "Opened %.200s with %s.", target, path_name(program));
@@ -1891,7 +1915,7 @@ bool files_standalone(void)
  * desktop (standalone, the console is the terminal). */
 bool terminal_possible(const char *folder)
 {
-    return folder[0] == '/' && !files_standalone();
+    return folder[0] == '/' && !files_standalone() && !app.root_task;   /* K539 */
 }
 
 void open_terminal(const char *folder)
@@ -1970,6 +1994,10 @@ void install_app(void)
  * (`--compress-list FILE`, which the window reads and deletes). */
 void kondensar_compress(void)
 {
+    if (app.root_task) {                /* before its list is written (K539) */
+        dialog_message("Can't compress", "Compress is " ROOT_TASK_NOT_HERE ".");
+        return;
+    }
     size_t count = 0;
     char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
     if (paths == NULL)
@@ -2291,6 +2319,11 @@ int main(int argc, char **argv)
                "                             check the copy/move/delete/Trash code in /tmp\n"
                "                             and the window's pictures\n");
         return 2;
+    }
+    app.root_task = process_is_root_task() != 0;
+    {
+        struct process_details me;
+        app.as_root = app.root_task || process_details(getpid(), &me) < 0 || me.uid == 0;
     }
     files_prefs = settings_open("files");   /* NULL: the built-in defaults */
     if (argc == 2) {

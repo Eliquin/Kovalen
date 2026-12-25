@@ -125,6 +125,7 @@ void rootask_read_command(struct rootask *r)
     char why[160];
     memset(&r->run, 0, sizeof r->run);
     if (startup_parse_command(r->argument, &r->run, why, sizeof why) < 0) {
+        memset(&r->run, 0, sizeof r->run);  /* not read: the log gets the line */
         snprintf(r->what, sizeof r->what, "Run as root: %s", r->argument);
         refuse(r, why);
         return;

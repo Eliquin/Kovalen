@@ -137,6 +137,10 @@ static void remove_selected(void)
 /* Add a new entry (checked first). */
 static int add_entry(struct startup_entry *e, char *why, size_t size)
 {
+    if (app.root_task) {                /* every way of adding comes here */
+        snprintf(why, size, "adding a startup app is " ROOT_TASK_NOT_HERE);
+        return -EPERM;
+    }
     if (!loaded)
         startup_page_load();
     if (prefs == NULL) {
@@ -339,11 +343,14 @@ void startup_view(kui_ui *ui)
     kui_column(ui, KUI_KEY("startup"), .width = KUI_GROW, .height = KUI_GROW) {
         kui_row(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
                 .pad = { .left = 8, .top = 6, .bottom = 6 }, .gap = 8) {
-            bool can_add = entry_count < STARTUP_MAX && prefs != NULL;
+            /* K539: run as administrator, a startup command added here
+             * would be root's - off, as Run new task is. */
+            bool can_add = entry_count < STARTUP_MAX && prefs != NULL && !app.root_task;
             kui_button(ui, "Add...", KUI_KEY("add"), .msg = MSG_ST_ADD,
                        .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Add...") + 40),
                        .height = KUI_FIXED(32), .flags = can_add ? 0 : KUI_DISABLED,
                        .tooltip = can_add ? "Add a startup app"
+                                : app.root_task ? "Adding a startup app is " ROOT_TASK_NOT_HERE
                                 : prefs == NULL ? "Your settings can't be opened"
                                                 : "The list is full");
             kui_button(ui, "Remove", KUI_KEY("remove"), .msg = MSG_ST_REMOVE,
@@ -433,7 +440,10 @@ bool startup_update(const struct kui_msg *m)
             strlcpy(app.startup_selected, entries[m->value].id, sizeof app.startup_selected);
         return true;
     case MSG_ST_ADD:
-        open_add_menu();
+        if (app.root_task)
+            app_message(true, "Adding a startup app is " ROOT_TASK_NOT_HERE ".");
+        else
+            open_add_menu();
         return true;
     case MSG_ST_REMOVE:
         remove_selected();

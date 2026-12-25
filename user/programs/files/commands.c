@@ -2041,8 +2041,27 @@ static bool transfer_prepare(const char *const *paths, size_t count, const char 
     return true;
 }
 
+/* K539 final review: Files run as root takes no drop from another
+ * window - only its own drags (a confused deputy otherwise: root copying
+ * or moving what another program named). The desktop already keeps a
+ * person's drags away from root windows (wm_drag_may_see); this is the
+ * second wall, and says why. */
+static bool drop_refused_as_root(const struct wm_drag_info *d)
+{
+    return app.as_root && d->id != own_drag;
+}
+
+#define DROP_AS_ROOT_REFUSED "Files run as root takes no files dropped from another window"
+
 static void drag_over(const struct wm_drag_info *d, bool entering)
 {
+    if (drop_refused_as_root(d)) {
+        app.drop = (struct target){ TARGET_NONE, 0 };
+        if (entering)
+            set_status(DROP_AS_ROOT_REFUSED ".", true);
+        kui_drag_answer(app.kapp, d->id, 0);
+        return;
+    }
     char dest[FILE_PATH_MAX];
     struct target what;
     uint32_t action = 0;
@@ -2131,6 +2150,10 @@ static void drop(const struct wm_drag_info *d)
     char dest[FILE_PATH_MAX];
     struct target what;
     drag_leave();
+    if (drop_refused_as_root(d)) {      /* never answered yes; checked again */
+        dialog_message("Can't drop here", DROP_AS_ROOT_REFUSED ".");
+        return;
+    }
     if (d->paths == NULL || d->count == 0 || dialog_open() ||
         (d->action != DROP_COPY && d->action != DROP_MOVE) ||
         drop_destination(d->x, d->y, dest, &what) < 0)
@@ -2498,6 +2521,14 @@ bool command_enabled(enum command c)
     enum item_kind kind = i >= 0 ? (enum item_kind)app.list.items[i].kind : KIND_COUNT;
     bool folder_view = app.mode == MODE_FOLDER;
     char path[FILE_PATH_MAX];
+    /* K539: run as administrator, the helpers each start another program
+     * (an editor, a viewer, Kondensar, Settings' install): off. Open stays
+     * (a folder opens here; a file's program is refused with the reason). */
+    if (app.root_task && (c == CMD_OPEN_NOTEPAD || c == CMD_OPEN_IMGVIEW ||
+                          c == CMD_OPEN_PAINT || c == CMD_OPEN_MUSIC || c == CMD_OPEN_VIDEO ||
+                          c == CMD_EXTRACT_HERE || c == CMD_EXTRACT_TO || c == CMD_COMPRESS ||
+                          c == CMD_INSTALL_APP || c == CMD_TERMINAL))
+        return false;
     switch (c) {
     case CMD_OPEN:          return app.selected > 0;
     case CMD_OPEN_NOTEPAD:  return app.selected == 1 && kind != KIND_FOLDER && !app.in_trash;

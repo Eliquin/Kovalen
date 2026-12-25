@@ -22,9 +22,10 @@
  * desktop_root_dialog_runs_a_system_program_as_root (K539): "/bin/taskmgr"
  * (on the owner's allow-list) with root's password is started as root, detached (nobody's
  * child, working folder /), and the program hears 0 at once; a path trick
- * ("/bin/../tmp/x") and an installed app's program are refused in the
- * window before any password (-EPERM, exit 13), nothing started. Each
- * refusal and the start are in the security log.
+ * ("/bin/../tmp/x"), an installed app's program and a test switch
+ * ("/bin/files --selftest") are refused in the window before any password
+ * (-EPERM, exit 13), nothing started. Each refusal (whole, with its rule,
+ * never as a password try) and the start are in the security log.
  *
  * No portalk is left at the end. The kernel's own rules (who may call,
  * the list) are rootrun_test.c's; the window's are `portalk --selftest`.
@@ -299,13 +300,15 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     int64_t pids[16];
 
     /* Refused in the window before the password: a path trick, an
-     * installed app's program. Typing the password and Enter starts
-     * nothing; Esc closes it and the program hears -EPERM (exit 13). */
-    static const char *const refused[] = { "/bin/../tmp/x", "/InstalledApps/snake/snake" };
-    int refused_code[2] = { -1, -1 };
-    size_t refused_started[2] = { 99, 99 };
-    bool refused_shown[2] = { false, false };
-    for (size_t i = 0; i < 2 && desktop != NULL; i++) {
+     * installed app's program, an allowed program with a test switch.
+     * Typing the password and Enter starts nothing; Esc closes it and the
+     * program hears -EPERM (exit 13). */
+    static const char *const refused[] = { "/bin/../tmp/x", "/InstalledApps/snake/snake",
+                                           "/bin/files --selftest" };
+    int refused_code[3] = { -1, -1, -1 };
+    size_t refused_started[3] = { 99, 99, 99 };
+    bool refused_shown[3] = { false, false, false };
+    for (size_t i = 0; i < 3 && desktop != NULL; i++) {
         struct process *asking = ask("5", refused[i], false);
         refused_shown[i] = asking != NULL && dialog_up();
         type(ROOT_TEST_PASSWORD);
@@ -356,25 +359,36 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     session_test_desktop_pid(0);
     int put_back = built_in ? account_set_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD) : 0;
     session_test_forget();
-    /* The security log: each refusal (the dialog tells the kernel, which
-     * names its rule) and the start. */
-    static struct security_event events[64];
-    size_t count = security_events_copy(events, 64, events_before);
+    /* The security log: each refusal whole (the dialog hands it to the
+     * kernel, LOGIN_ROOT_JOB_REFUSED, which logs it with its rule - the
+     * argument's refusal too, K539 final review) and the start. */
+    static struct security_event events[128];
+    size_t count = security_events_copy(events, 128, events_before);
     int refusals = 0, starts = 0;
+    bool trick = false, switch_logged = false, switch_rule = false, as_try = false;
     for (size_t i = 0; i < count; i++) {
         if (events[i].kind != SECURITY_EVENT_ROOT_DIALOG)
             continue;
-        if (strstr(events[i].detail, "refused: ") != NULL &&
-            strstr(events[i].detail, "/bin/NAME") != NULL)
+        const char *d = events[i].detail;
+        if (strstr(d, "refused a root task, ") == d)
             refusals++;
-        if (strstr(events[i].detail, "started as root, detached") != NULL)
+        /* Not a command line the dialog reads (".."): the whole line. */
+        if (strstr(d, "refused argument 1: /bin/../tmp/x") != NULL)
+            trick = true;
+        if (strstr(d, "refused argument 1: --selftest") != NULL)
+            switch_logged = true;
+        if (strstr(d, "refused rule (part 1 of") != NULL && strstr(d, "test switches") != NULL)
+            switch_rule = true;
+        if (strstr(d, "wrong root password") != NULL || strstr(d, "a wrong root password"))
+            as_try = true;
+        if (strstr(d, "started as root, detached") != NULL)
             starts++;
     }
     homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
 
     KCHECK(password_set);
     KCHECK(desktop != NULL);
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < 3; i++) {
         KCHECK(refused_shown[i]);
         KCHECK_EQ(refused_code[i], 13);
         KCHECK_EQ(refused_started[i], 0u);
@@ -389,6 +403,8 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     KCHECK_EQ(after, 1u);
     KCHECK_EQ(portals, 0);
     KCHECK_EQ(put_back, 0);
-    KCHECK_EQ(refusals, 2);
+    KCHECK_EQ(refusals, 3);
+    KCHECK(trick && switch_logged && switch_rule);
+    KCHECK(!as_try);                    /* an up-front refusal is no password try */
     KCHECK_EQ(starts, 1);
 }

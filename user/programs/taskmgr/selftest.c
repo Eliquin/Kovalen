@@ -1672,55 +1672,58 @@ static void test_live(void)
     CHECK_STR(why, "a quote is not closed");
     CHECK(app_run_command("../bin/x", why, sizeof why) == -EINVAL);
     CHECK(app_run_command("   ", why, sizeof why) == -EINVAL);
-    /* K539: as root - only a boot-image /bin program, never a service's
-     * own; refused before any dialog is asked, the rule named. */
-    CHECK(app_run_command_as_root("/tmp/x", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "only the system's own programs, in /bin") != NULL);
-    CHECK(app_run_command_as_root("/InstalledApps/snake/snake", why, sizeof why) == -EPERM);
-    CHECK(app_run_command_as_root("/bin/sub/x", why, sizeof why) == -EPERM);
+    /* K539 final review: as root, the rules are the root dialog's - a
+     * command it will refuse goes to it all the same (it shows the rule
+     * and the kernel logs it); only what Run can't read stays here. In a
+     * scene the request is noted instead of asked. */
+    app.scene = true;
+    static const char *const to_dialog[][2] = {
+        { "/tmp/x", "/tmp/x" },
+        { "/InstalledApps/snake/snake", "/InstalledApps/snake/snake" },
+        { "portalk", "/bin/portalk" },
+        { "lua /tmp/x.lua", "/bin/lua /tmp/x.lua" },
+        { "kosh -c ls", "/bin/kosh -c ls" },
+        { "taskmgr --golden-out /bin", "/bin/taskmgr --golden-out /bin" },
+        { "service list", "/bin/service list" },
+        { "files a\xE2\x80\xAE" "b", "/bin/files a\xE2\x80\xAE" "b" },
+        { "sysmon", "/bin/sysmon" },
+    };
+    for (size_t i = 0; i < sizeof to_dialog / sizeof to_dialog[0]; i++) {
+        app.root_request = 0;
+        why[0] = '\0';
+        CHECK(app_run_command_as_root(to_dialog[i][0], why, sizeof why) == 1);
+        CHECK_STR(app.root_command, to_dialog[i][1]);
+    }
+    /* Asked already: refused here (no second dialog). */
+    CHECK(app_run_command_as_root("sysmon", why, sizeof why) == -EBUSY);
+    app.root_request = 0;
+    app.root_command[0] = '\0';
+    app.scene_log[0] = '\0';
+    app.scene = false;
     CHECK(app_run_command_as_root("/bin/../tmp/x", why, sizeof why) == -EINVAL);
-    CHECK(app_run_command_as_root("portalk", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "services' own") != NULL);
     CHECK(app_run_command_as_root("initk", why, sizeof why) == -EINVAL);
     CHECK(strstr(why, "part of the system") != NULL);
     CHECK(app_run_command_as_root("notepad \"x", why, sizeof why) == -EINVAL);
-    /* Owner, 25 December 2026: only the short allow-list runs as root -
-     * everything else refused before the dialog, the allow-list's rule
-     * named; the arguments' rules too. */
-    static const char *const others[] = { "lua /tmp/x.lua", "kui-lua", "sqlite3 /tmp/db",
-                                          "kosh -c ls", "terminal", "sudo ls", "su",
-                                          "fetch https://x/ -o /bin/x", "cp /tmp/a /bin/b",
-                                          "notepad /etc/passwd", "httpd", "nc", "fsck",
-                                          "crashme", "spin sleep" };
-    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
-        CHECK(app_run_command_as_root(others[i], why, sizeof why) == -EPERM);
-        CHECK(strstr(why, "only Task Manager, Settings, Files, Disks, System Monitor and the "
-                          "service and power tools can be run as administrator") != NULL);
-    }
-    CHECK(app_run_command_as_root("taskmgr --golden-out /bin", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "test switches") != NULL);
-    CHECK(app_run_command_as_root("settings --install-app /tmp/x.kapp", why, sizeof why) ==
-          -EPERM);
-    CHECK(strstr(why, "root dialog jobs of their own") != NULL);
-    CHECK(app_run_command_as_root("sysmon --report /bin/x", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "write a file their argument names") != NULL);
-    CHECK(app_run_command_as_root("power report 30 /etc/x", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "write a file their argument names") != NULL);
-    CHECK(app_run_command_as_root("service list", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "only print") != NULL && strstr(why, "output isn't shown") != NULL);
-    CHECK(app_run_command_as_root("sysmon --print cpu", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "only print") != NULL);
+    /* A program run as administrator (a root task): Run new task and
+     * adding a startup app are off, said why - the kernel would refuse
+     * what they start anyway. */
+    app.root_task = true;
+    CHECK(app_run_command("sysmon", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(app_run_command_as_root("sysmon", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(startup_add_command("notepad", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, ROOT_TASK_NOT_HERE) != NULL);
+    app.root_task = false;
     /* A command-line tool started: its output isn't shown, said plainly. */
     app.root_request = 3;
     strlcpy(app.root_command, "/bin/service restart netk", sizeof app.root_command);
     app_root_run_answer(0);
     CHECK_STR(app.message, "Started service as root. Its output isn't shown here; to see it, "
                            "use sudo in a terminal.");
-    CHECK(app_run_command_as_root("files a\xE2\x80\xAE" "b", why, sizeof why) == -EPERM);
-    CHECK(strstr(why, "can't show as they are") != NULL);
     /* The answers, each said in words. */
     static const struct { int status; const char *words; } answers[] = {
-        { -ECANCELED, "password was not given" }, { -EPERM, "only the system's own" },
+        { -ECANCELED, "password was not given" }, { -EPERM, "refused it and said which rule" },
         { -EAGAIN, "wait a moment" }, { -EBUSY, "another root dialog" },
         { -EIO, "Not started as root" },
     };
@@ -2053,12 +2056,14 @@ static void test_window(void)
     CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);  /* the person's */
     CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
     static const char as_root[] = "sysmon";
-    CHECK_EQ(kui_act_text(ui, field, "/tmp/evil", 9, KUI_SOURCE_PERSON, 0), 0);
+    /* A line Run can't read is refused here, the reason said (a command
+     * the root dialog's rules refuse goes to the dialog: test_live). */
+    CHECK_EQ(kui_act_text(ui, field, "/tmp/../evil", 12, KUI_SOURCE_PERSON, 0), 0);
     win_step(a);
     CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
     win_key(a, KUI_KEY_ENTER, 0);
-    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);            /* refused here, the rule said */
-    CHECK(!log_has("run as root /tmp/evil"));
+    CHECK_EQ(dialog_open_kind(), DIALOG_RUN);
+    CHECK(!log_has("run as root /tmp"));
     CHECK(kui_rect_of(ui, layer_item("dialog", generation, "problem", -1), &problem_rect));
     CHECK_EQ(kui_act_text(ui, field, as_root, sizeof as_root - 1, KUI_SOURCE_PERSON, 0), 0);
     win_step(a);

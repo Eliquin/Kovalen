@@ -19,6 +19,14 @@
  *                                                       environment
  *   root_dialog_v2_refuses_a_file_not_on_the_boot_image (K539) judged on
  *                                                       the file opened
+ *   root_task_children_keep_to_the_allow_list           (K539 final
+ *                                                       review) the mark,
+ *                                                       its children and
+ *                                                       theirs, the log
+ *   root_task_mark_leaves_ordinary_root_alone           only the dialog's
+ *   root_dialog_refusals_are_logged_whole               rule, program,
+ *                                                       each argument;
+ *                                                       the up-front job
  *
  * The whole way (the desktop starts the dialog, the person types root's
  * password, settings runs as root, a wrong password, the wait) is
@@ -641,4 +649,160 @@ KTEST(root_dialog_v2_refuses_a_print_only_command)
     }
     KCHECK(login_root_program_is_tool("service") && login_root_program_is_tool("shutdown"));
     KCHECK(!login_root_program_is_tool("taskmgr"));
+}
+
+/* Is there a root-dialog event since `before` whose detail has `text`? */
+static bool logged(uint64_t before, const char *text)
+{
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_ROOT_DIALOG && strstr(events[i].detail, text))
+            return true;
+    return false;
+}
+
+/* Start `program` from `parent` as root (kernel-side, like the child's
+ * own SYS_SPAWN would), the new process held. */
+static int child_of(struct process *parent, const char *program, const char *arg,
+                    struct process **out)
+{
+    const char *argv[] = { program, arg };
+    struct cred root = CRED_ROOT;
+    *out = NULL;
+    return process_spawn_as(program, argv, arg != NULL ? 2 : 1, parent, "/", SPAWN_HOLD, &root,
+                            out);
+}
+
+static void end_held(struct process *p)
+{
+    if (p == NULL)
+        return;
+    process_kill(p);
+    int code;
+    process_wait(p, &code, false, timer_deadline_ms(10000));
+    process_put(p);
+}
+
+/* K539 final review (owner, 25 December 2026): the root dialog's program
+ * and everything under it keep to the dialog's allow-list. A root task
+ * starting a shell is refused and logged whole, with the rule; an allowed
+ * program with allowed arguments starts and is marked too, and so is its
+ * own child, which can't start the shell either. */
+KTEST(root_task_children_keep_to_the_allow_list)
+{
+    const char *args[] = { "sleep" };
+    int64_t pid = 0;
+    KCHECK_EQ(rootrun_start_program("/bin/spin", args, 1, &pid), 0);
+    struct process *task = started(pid);
+    KCHECK(task != NULL && task->root_task);
+    if (task == NULL)
+        return;
+    uint64_t before = security_events_last();
+    struct process *shell = NULL;
+    KCHECK_EQ(child_of(task, "kosh", NULL, &shell), -EPERM);
+    KCHECK(shell == NULL);
+    KCHECK(logged(before, "a root task's start refused (as uid 0), 0 argument(s)"));
+    KCHECK(logged(before, "refused program: /bin/kosh"));
+    KCHECK(logged(before, "refused rule (part 1 of"));
+    /* Every refusal says its rule: a test switch, a file not on the boot
+     * image (a full path to one that is not /bin's). */
+    before = security_events_last();
+    KCHECK_EQ(child_of(task, "files", "--selftest", &shell), -EPERM);
+    KCHECK(logged(before, "refused argument 1: --selftest"));
+    KCHECK(logged(before, "test switches (--selftest, --golden-out)"));
+    /* Allowed: Files on a folder (a self-start like Files' own). */
+    struct process *child = NULL;
+    KCHECK_EQ(child_of(task, "files", "/tmp", &child), 0);
+    KCHECK(child != NULL && child->root_task && process_cred(child).uid == UID_ROOT);
+    /* Its child: marked, held to the same rules. */
+    struct process *grandchild = NULL;
+    if (child != NULL) {
+        KCHECK_EQ(child_of(child, "kosh", NULL, &shell), -EPERM);
+        KCHECK_EQ(child_of(child, "taskmgr", NULL, &grandchild), 0);
+        KCHECK(grandchild != NULL && grandchild->root_task);
+        if (grandchild != NULL)
+            KCHECK_EQ(child_of(grandchild, "lua", NULL, &shell), -EPERM);
+    }
+    /* A program can read its own mark (process_details), never set or
+     * drop it. */
+    struct process_details d;
+    struct cred asker = CRED_ROOT;
+    KCHECK_EQ(process_get_details(pid, &asker, &d), 0);
+    KCHECK((d.flags & PROCESS_DETAIL_ROOT_TASK) != 0);
+    end_held(grandchild);
+    end_held(child);
+    end_it(task);
+}
+
+/* The mark is the root dialog's alone: an ordinary root process (a
+ * service's child, sudo's program) starts what it may as before, and its
+ * children carry no mark. */
+KTEST(root_task_mark_leaves_ordinary_root_alone)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct cred root = CRED_ROOT;
+    struct process *plain = NULL;
+    KCHECK_EQ(process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &root, &plain), 0);
+    KCHECK(plain != NULL && !plain->root_task);
+    if (plain == NULL)
+        return;
+    struct process *child = NULL;
+    KCHECK_EQ(child_of(plain, "spin", "sleep", &child), 0);   /* not on the list: fine */
+    KCHECK(child != NULL && !child->root_task);
+    struct process_details d;
+    KCHECK_EQ(process_get_details(process_pid(plain), &root, &d), 0);
+    KCHECK((d.flags & PROCESS_DETAIL_ROOT_TASK) == 0);
+    end_held(child);
+    end_held(plain);
+}
+
+/* K539 final review: a refusal is logged whole - the rule, the program,
+ * every argument however long - and the dialog's up-front refusals reach
+ * the log through LOGIN_ROOT_JOB_REFUSED, which never takes a password. */
+KTEST(root_dialog_refusals_are_logged_whole)
+{
+    static struct login_root_run2 r;
+    memset(&r, 0, sizeof r);
+    r.version = LOGIN_ROOT_RUN_VERSION2;
+    r.job = LOGIN_ROOT_JOB_REFUSED;
+    for (int k = 0; k < 3; k++)
+        r.std[k] = PIPE_SPAWN_INHERIT;
+    strlcpy(r.program, "/bin/files", sizeof r.program);
+    strlcpy(r.args[0], "/tmp", sizeof r.args[0]);
+    for (size_t i = 0; i < 100; i++)
+        r.args[1][i] = (char)('a' + i % 26);
+    strlcpy(r.args[2], "--selftest", sizeof r.args[2]);
+    r.argc = 3;
+    const char *rule = NULL;
+    KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EPERM);
+    KCHECK(rule != NULL && strcmp(rule, LOGIN_ROOT_RULE_TEST) == 0);
+    uint64_t before = security_events_last();
+    rootrun_log_refusal(1000, 77, rule, &r);
+    KCHECK(logged(before, "refused a root task, 3 argument(s)"));
+    KCHECK(logged(before, "refused program: /bin/files"));
+    KCHECK(logged(before, "refused argument 1: /tmp"));
+    KCHECK(logged(before, "refused argument 2 (part 3 of 3): "));     /* 100 bytes, whole */
+    KCHECK(logged(before, "refused argument 3: --selftest"));
+    KCHECK(logged(before, "refused rule (part 1 of 2): test switches"));
+    /* A password in it: malformed, never a try. */
+    strlcpy(r.password, "x", sizeof r.password);
+    KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EINVAL);
+    r.password[0] = '\0';
+    /* A line the dialog couldn't read: whole in args[0], the dialog's rule. */
+    memset(r.args, 0, sizeof r.args);
+    r.program[0] = '\0';
+    strlcpy(r.args[0], "files \"unclosed", sizeof r.args[0]);
+    r.argc = 1;
+    KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EPERM);
+    KCHECK(rule != NULL && strstr(rule, "refused by the root dialog") == rule);
+    /* Allowed by the kernel's rules, refused by the dialog's own (a line
+     * too long to show): still -EPERM, the dialog's rule. */
+    strlcpy(r.program, "/bin/files", sizeof r.program);
+    strlcpy(r.args[0], "/tmp", sizeof r.args[0]);
+    KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EPERM);
+    KCHECK(rule != NULL && strstr(rule, "refused by the root dialog") == rule);
+    /* Other jobs' fields stay checked: an unused argument filled. */
+    strlcpy(r.args[5], "x", sizeof r.args[5]);
+    KCHECK_EQ(rootrun_request2_refused(&r, &rule), -EINVAL);
 }

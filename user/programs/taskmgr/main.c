@@ -501,6 +501,10 @@ static void open_location(const struct proc_row *row)
 
 int64_t app_run_command(const char *command, char *why, size_t size)
 {
+    if (app.root_task) {                /* the kernel would refuse it too */
+        snprintf(why, size, "Run new task is " ROOT_TASK_NOT_HERE);
+        return -EPERM;
+    }
     static struct startup_entry e;      /* 4 KiB of words: not on the stack */
     memset(&e, 0, sizeof e);
     char reason[160];
@@ -556,46 +560,32 @@ int64_t app_run_command(const char *command, char *why, size_t size)
 
 int app_run_command_as_root(const char *command, char *why, size_t size)
 {
+    if (app.root_task) {
+        snprintf(why, size, "Run new task is " ROOT_TASK_NOT_HERE);
+        return -EPERM;
+    }
     static struct startup_entry e;      /* 4 KiB of words: not on the stack */
     memset(&e, 0, sizeof e);
+    /* The rules (the allow-list, the arguments, the text shown) are the
+     * dialog's and the kernel's to apply, not ours: a refused command
+     * goes to the dialog, which shows the rule and hands it to the kernel
+     * for the security log (K539 final review) - a refusal here would
+     * never reach the log. What stays here is reading the line the way
+     * Run does (startup_parse_command: quotes, names, the session's own
+     * programs), a dialog already asking, and a line too long to send. */
     char reason[160];
     if (startup_parse_command(command, &e, reason, sizeof reason) < 0) {
         snprintf(why, size, "%s", reason);
         return -EINVAL;
     }
-    /* The program by its full path: what the dialog shows and the kernel
-     * judges is exactly what was typed, resolved the way Run does it. */
-    char path[STARTUP_PROGRAM_MAX + 8];
-    startup_program_path(e.program, path, sizeof path);
-    if (!login_root_program_ok(path)) {
-        /* The kernel's rule, in its words (abi/syscall.h). */
-        const char *rule = strncmp(path, "/bin/", 5) == 0 ? login_root_program_rule(path + 5)
-                                                          : NULL;
-        snprintf(why, size, "%s (the root dialog's rule)",
-                 rule != NULL ? rule
-                              : "only the system's own programs, in /bin, can run with "
-                                "administrative privileges");
-        return -EPERM;
-    }
-    const char *args[STARTUP_ARGS_MAX];
-    uint32_t count = e.argument_count < STARTUP_ARGS_MAX ? e.argument_count : STARTUP_ARGS_MAX;
-    for (uint32_t a = 0; a < count; a++) {
-        if (!login_root_text_shown_ok(e.arguments[a])) {
-            snprintf(why, size, "an argument holds characters the dialog can't show as they "
-                     "are (the root dialog's rule)");
-            return -EPERM;
-        }
-        args[a] = e.arguments[a];
-    }
-    const char *arg_rule = login_root_arguments_rule(path + 5, args, count);
-    if (arg_rule != NULL) {
-        snprintf(why, size, "%s (the root dialog's rule)", arg_rule);
-        return -EPERM;
-    }
     if (app.root_request > 0) {
         snprintf(why, size, "the root dialog is already asking for another task");
         return -EBUSY;
     }
+    /* The program by its full path: what the dialog shows and the kernel
+     * judges is exactly what was typed, resolved the way Run does it. */
+    char path[STARTUP_PROGRAM_MAX + 8];
+    startup_program_path(e.program, path, sizeof path);
     strlcpy(e.program, path, sizeof e.program);
     char text[STARTUP_COMMAND_MAX];
     startup_command_text(&e, text, sizeof text);
@@ -654,8 +644,8 @@ void app_root_run_answer(int status)
         app_message(false, "Not started: the administrator's password was not given.");
         break;
     case -EPERM:
-        app_message(true, "Not started as root: only the system's own programs in /bin may "
-                    "run with administrative privileges (the root dialog said why).");
+        app_message(true, "Not started as root: the root dialog refused it and said which "
+                    "rule (it is in the security log too).");
         break;
     case -EAGAIN:
         app_message(true, "Not started: wait a moment before asking for the root dialog "
@@ -1174,7 +1164,9 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         app_focus_later(view_search_id());
         return;
     case MSG_RUN_TASK:
-        if (dialog_open_kind() == DIALOG_NONE)
+        if (app.root_task)
+            app_message(true, "Run new task is " ROOT_TASK_NOT_HERE ".");
+        else if (dialog_open_kind() == DIALOG_NONE)
             dialog_run_task();
         return;
     case MSG_PROPERTIES:
@@ -1300,6 +1292,7 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof app);
     app.self_pid = getpid();
+    app.root_task = process_is_root_task() != 0;
     app.standalone = wm_standalone();
     app.focus_header = -1;
     struct account_entry me;

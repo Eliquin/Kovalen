@@ -1384,8 +1384,30 @@ static void test_pictures(void)
     }
 }
 
+/* K539 final review: Settings run as administrator (a root task) starts
+ * only the root dialog's allow-list - the licence viewer (Notepad) and
+ * Keep your files are refused with the reason, before anything is
+ * started; Disks (on the list) is not refused by this rule. */
+static void test_root_task(void)
+{
+    app_test_root_task(true);
+    CHECK(!app_launch_with("/bin/notepad", "/res/licences/x.txt"));
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL &&
+          strstr(app_toast_text(), "notepad") != NULL);
+    CHECK(!app_launch("/bin/keepfiles"));
+    CHECK(strstr(app_toast_text(), "Opening keepfiles is " ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(!app_launch_with("/bin/disks", "--selftest"));         /* a test switch */
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(!app_launch("/InstalledApps/x/x"));
+    CHECK(strstr(app_toast_text(), ROOT_TASK_NOT_HERE) != NULL);
+    CHECK(app_root_task());
+    app_test_root_task(false);
+    CHECK(!app_root_task() && app_toast_text()[0] == '\0');
+}
+
 int selftest_run(void)
 {
+    test_root_task();
     test_search();
     test_calendar();
     test_sizes();
