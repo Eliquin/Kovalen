@@ -1937,7 +1937,11 @@ bool     kui_app_full_screen(const kui_app *app);
  * kui_keyboard_window (in setup, before the window opens): the main
  * window never takes the keys - clicking it leaves them with the window
  * the person types into - and update gets `msg` (KUI_WHAT_KEY_TARGET)
- * each time the platform says where keys would go or why they can't.
+ * each time the platform says where keys would go or why they can't. On
+ * Kovalen only the system's own keyboard may have such a window: any
+ * other program's window is refused (-EPERM, kui_run fails), since a
+ * window that takes clicks without the keys is what a fake keyboard
+ * would need.
  * kui_key_send: one key (a key code of abi/input.h; action as there: 1
  * press, 0 release, 2 repeat), sent on kui_run's next turn, in order; -EAGAIN
  * when KUI_KEYS_QUEUED wait, -EPERM without kui_keyboard_window. The

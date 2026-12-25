@@ -430,6 +430,13 @@ static void on_create(struct client *c, struct wm_create *m)
         send_failed(c, m->request, -EINVAL);
         return;
     }
+    /* A window that takes clicks without the focus is only the system's
+     * on-screen keyboard's (wm/protocol.h WM_FLAG_NO_FOCUS): a fake one
+     * could catch what the person types. */
+    if ((m->flags & WM_FLAG_NO_FOCUS) && !vkeys_may_open_no_focus(c)) {
+        send_failed(c, m->request, -EPERM);
+        return;
+    }
     if (c->windows >= WM_WINDOWS_PER_PROGRAM) {
         send_failed(c, m->request, -EMFILE);
         return;
@@ -524,11 +531,12 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     if (h->type == WM_KEYBOARD_START) {
         /* Settings' "Virtual keyboard", the Accessibility switch: start
          * the system's on-screen keyboard as our child (only such a one
-         * may type: vkeys.c), or show the one running. Anyone of the
-         * session may ask; starting it types nothing. */
+         * may type: vkeys.c), or show the one running. Only the person's
+         * own program, just used by the person (vkeys.c says which rule
+         * refused, in the log); not answered. */
         const struct wm_keyboard_start *m = data;
         if (size == sizeof *m && m->reserved == 0)
-            vkeys_keyboard_start(m->how);
+            (void)vkeys_keyboard_start(pid, m->how);
         return;
     }
     if (h->type == WM_LOCK) {
@@ -829,6 +837,10 @@ static void on_pointer(const struct input_event *e)
     desktop.buttons = e->buttons;
     vkeys_pointer(e);                   /* the person's pointer on the keyboard? */
     bool pressed = (e->changed & e->buttons) != 0;
+    if (pressed) {
+        desktop.person_pressed = true;  /* WM_KEYBOARD_START's "the person asked" */
+        desktop.person_pressed_at = desktop.now;
+    }
     desktop.closed_by_press = POPUP_NONE;
 
     /* A drag of files takes all of the pointer until it ends (dnd.c). */
@@ -927,6 +939,10 @@ static void on_key(const struct input_event *e)
 {
     desktop.modifiers = e->modifiers;
     bool press = e->action != KEY_ACTION_RELEASE;   /* press or repeat */
+    if (e->action == KEY_ACTION_PRESS) {
+        desktop.person_pressed = true;  /* WM_KEYBOARD_START's "the person asked" */
+        desktop.person_pressed_at = desktop.now;
+    }
 
     /* The media keys (K541; abi/input.h MEDIA KEYS) are past v1's
      * KEY_COUNT: a program built against v1 may size a table by it, so

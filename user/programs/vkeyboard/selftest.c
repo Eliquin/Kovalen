@@ -349,6 +349,107 @@ static void test_agents(void)
     kui_app_destroy(app);
 }
 
+/* The id of the element named `name` in the meaning tree (0: none). */
+static kui_id named_id(kui_app *app, const char *name)
+{
+    static char text[160 * 1024];
+    char want[96];
+    snprintf(want, sizeof want, "name=\"%s\"", name);
+    kui_meaning(kui_app_ui(app), text, sizeof text);
+    char *at = strstr(text, want);
+    if (at == NULL)
+        return 0;
+    while (at > text && at[-1] != '\n')
+        at--;
+    char *id = strstr(at, " id=");
+    char *end = strchr(at, '\n');
+    if (id == NULL || (end != NULL && id > end))
+        return 0;
+    kui_id v = 0;
+    for (const char *h = id + 4; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f'); h++)
+        v = v * 16 + (uint64_t)(*h <= '9' ? *h - '0' : *h - 'a' + 10);
+    return v;
+}
+
+static bool meaning_has(kui_app *app, const char *what)
+{
+    static char text[160 * 1024];
+    kui_meaning(kui_app_ui(app), text, sizeof text);
+    return strstr(text, what) != NULL;
+}
+
+/* Hover to type comes on only by the person's own click (review of
+ * da97fe4: the settings file is anyone's of the person's to write). */
+static void test_hover_needs_the_person(void)
+{
+    const char *root = "/tmp/vkeyboard-selftest-hover";
+    (void)dir_create(root);
+    struct settings *prefs = settings_open_in(root, "vkeyboard");
+    CHECK(prefs != NULL, "settings opened in %s", root);
+    if (prefs == NULL)
+        return;
+    settings_set_bool(prefs, "hover", "on", true);   /* as any program could */
+    vk_app_init(&st, prefs, true);
+    vk_app_read_layout(&st, "us");
+    vk_app_rebuild(&st);
+    struct kui_app_def def = { .size = sizeof def, .state = &st, .view = vk_view,
+                               .update = vk_update, .user = &st, .setup = vk_setup,
+                               .close_msg = MSG_CLOSE };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "the app was made");
+    if (app != NULL) {
+        told(app, WM_KEYS_ON, "Notepad", "", 0, 0);
+        kui_app_frame(app, 864, 356);
+        read_meaning(app);
+        CHECK(!st.dwell_on && st.dwell_offer, "the file's hover to type is only offered");
+        CHECK(!meaning_has(app, "Hover to type is on"), "and not said to be on");
+        kui_id again = named_id(app, "Turn hover to type on again");
+        CHECK(again != 0, "the strip offers it");
+        /* resting on a key types nothing while it is only offered */
+        struct vk_rect k = key_rect(KEY_K);
+        pointer(app, KUI_EV_POINTER_MOVE, k.x + k.w / 2, k.y + k.h / 2);
+        for (uint64_t t = clock_ms; t < clock_ms + 3000; t += VK_DWELL_STEP_MS)
+            kui_app_tick(app, t);
+        clock_ms += 3000;
+        take(app);
+        CHECK(taken_count == 0, "no hover typing before the person turns it on");
+        pointer(app, KUI_EV_POINTER_MOVE, 2, 2);
+        /* an agent's press, and the program's own message: nothing */
+        int r = kui_act(kui_app_ui(app), again, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        kui_app_tick(app, clock_ms += 10);
+        CHECK(r == -EACCES && !st.dwell_on, "an agent can't turn it on (%d)", r);
+        struct kui_msg m = { .size = sizeof m, .msg = MSG_DWELL_AGAIN,
+                             .source = KUI_SOURCE_PROGRAM };
+        CHECK(kui_app_deliver(app, &m), "delivered");
+        m.msg = MSG_DWELL_ON;
+        m.value = 1;
+        CHECK(kui_app_deliver(app, &m), "delivered");
+        CHECK(!st.dwell_on, "nor a message that isn't the person's");
+        /* the person's click on the offer: on, and said so always */
+        deliver(app, MSG_DWELL_AGAIN, 0);
+        kui_app_tick(app, clock_ms += 10);
+        CHECK(st.dwell_on && !st.dwell_offer, "the person's click turns it on");
+        kui_app_frame(app, 864, 356);
+        CHECK(meaning_has(app, "Hover to type is on"), "the strip says it is on");
+        CHECK(strstr(st.status_name, "Hover to type is on.") != NULL,
+              "so does the status: %s", st.status_name);
+        told(app, WM_KEYS_PASSWORD, "", "the system's password dialog is open", 0, 0);
+        kui_app_tick(app, clock_ms += 10);
+        CHECK(strstr(st.status_name, "Hover to type is on.") != NULL,
+              "with the keys off too: %s", st.status_name);
+        CHECK(settings_get_bool(prefs, "hover", "on", false), "kept on for next time");
+        deliver(app, MSG_DWELL_ON, 0);
+        CHECK(!st.dwell_on && !st.dwell_offer && !settings_get_bool(prefs, "hover", "on", true),
+              "turned off: no offer next time");
+        kui_app_destroy(app);
+    }
+    settings_close(prefs);
+    char path[FILE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/vkeyboard.conf", root);
+    (void)file_delete(path);
+    (void)dir_delete(root);
+}
+
 static void test_timing(void)
 {
     kui_app *app = make(false, false);
@@ -486,8 +587,10 @@ static void test_window(void)
     settings_close(prefs);
     prefs = settings_open_in(root, "vkeyboard");
     vk_app_init(&st, prefs, true);
-    CHECK(st.numpad && st.docked && !st.sticky && st.dwell_on && st.dwell_ms == 1700 &&
+    CHECK(st.numpad && st.docked && !st.sticky && st.dwell_ms == 1700 &&
           !st.repeat_on && st.float_w == 1000 && st.float_h == 400, "every setting read back");
+    /* hover to type: kept as an offer, never on from the file */
+    CHECK(!st.dwell_on && st.dwell_offer, "a saved hover to type is offered, not on");
     /* a hand-edited file out of range: held to the limits */
     settings_set_int(prefs, "hover", "ms", 99999);
     settings_set_int(prefs, "window", "width", 5);
@@ -581,6 +684,7 @@ int vk_selftest(void)
     test_clicks();
     test_agents();
     test_timing();
+    test_hover_needs_the_person();
     test_window();
     test_pictures();
     if (failures > 0) {

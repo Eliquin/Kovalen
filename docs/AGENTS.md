@@ -347,9 +347,15 @@ pointer); and the desktop refuses keys from any sender that is not the
 system's `/bin/vkeyboard` it started itself, running as the person and
 not as an agent (`PROCESS_DETAIL_AGENT` in the process details says
 which processes run for an agent). An agent can't reach the desktop to
-open a window anyway (2.5). It can read the keyboard's meaning tree:
-where keys go now ("Types into Notepad" or "Keys off" and why), the
-layout, and which keys are held or locked.
+open a window anyway (2.5). Nor can an agent start or raise it, or turn
+on its hover to type: the desktop takes `WM_KEYBOARD_START` only from the
+person's own program right after the person's press in its window, never
+from an agent's process (and Settings' "Open" is person-only), and hover
+to type comes on only by the person's click in the keyboard, never from
+the settings file an agent could write. It can read the keyboard's
+meaning tree: where keys go now ("Types into Notepad" or "Keys off" and
+why), the layout, which keys are held or locked, and whether hover to
+type is on.
 
 ## 3. Action records (FR-12, FR-18)
 

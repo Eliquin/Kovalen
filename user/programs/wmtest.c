@@ -44,14 +44,21 @@
  *                   Open, which the kernel test cancels (Esc) - the
  *                   chooser's window must still open in the slots kept
  *                   for the system's own (WINDOWS_RESERVED)
- *   wmtest keys-target / keys-start / keys-stranger / keys-fit   the
- *                   on-screen keyboard (src/proc/desktop_vkeyboard_test.c):
- *                   a window that writes down every key it gets, with its
- *                   origin, and every change of focus; asking the desktop
- *                   for the docked keyboard; a program that is not the
- *                   keyboard sending keys and asking for the dock (both
- *                   must be refused); and a window as big as it may be,
- *                   which says its height (the dock's room)
+ *   wmtest keys-target [NAME] / keys-start [now] / keys-stranger /
+ *          keys-fit FILE   the on-screen keyboard (src/proc/
+ *                   desktop_vkeyboard_test.c): a window that writes down
+ *                   every key it gets, with its origin, and every change
+ *                   of focus (NAME: its files are NAME.up, NAME.keys and
+ *                   NAME.done, for a second one run as root); asking the
+ *                   desktop for the docked keyboard after the person's
+ *                   key press in our window (now: at once, from the
+ *                   background - exit 4 if the desktop couldn't be
+ *                   reached); a program that is not the keyboard: refused
+ *                   a no-focus window, then its keys and dock asked
+ *                   through a plain window refused; and a window as big
+ *                   as it may be, which says its height (the dock's room)
+ *   wmtest keys-show minimize|restore   the keyboard's window, as the
+ *                   taskbar would (the dock's strip follows it)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -2545,17 +2552,29 @@ static void append_line(const char *path, const char *line)
 }
 
 /* A window that takes the keys and writes each one down as "key KEY
- * ACTION CODEPOINT ORIGIN", and "focus 0/1" when that changes. */
-static int keys_target_mode(void)
+ * ACTION CODEPOINT ORIGIN", and "focus 0/1" when that changes. `name`
+ * NULL: the kernel test's usual files; else NAME.up, .keys and .done. */
+static int keys_target_mode(const char *name)
 {
+    char up[128], log[128], done[128];
+    if (name == NULL) {
+        strlcpy(up, KEYS_TARGET_FILE, sizeof up);
+        strlcpy(log, KEYS_LOG_FILE, sizeof log);
+        strlcpy(done, KEYS_DONE_FILE, sizeof done);
+    } else if (snprintf(up, sizeof up, "%s.up", name) >= (int)sizeof up ||
+               snprintf(log, sizeof log, "%s.keys", name) >= (int)sizeof log ||
+               snprintf(done, sizeof done, "%s.done", name) >= (int)sizeof done) {
+        printf("wmtest keys-target: name too long\n");
+        return 1;
+    }
     struct wm_window *w = plain_window("wmtest keys target", 480, 300);
     if (w == NULL)
         return 1;
     char text[64];
     snprintf(text, sizeof text, "%u", wm_window_id(w));
-    write_file(KEYS_TARGET_FILE, text);
+    write_file(up, text);
     uint64_t deadline = uptime_ms() + 240000;
-    while (!exists(KEYS_DONE_FILE) && uptime_ms() < deadline) {
+    while (!exists(done) && uptime_ms() < deadline) {
         struct wm_event e;
         if (wm_wait_event(&e, 100) != 1)
             continue;
@@ -2563,9 +2582,9 @@ static int keys_target_mode(void)
             snprintf(text, sizeof text, "key %u %u %u %u\n", (unsigned)e.input.key,
                      (unsigned)e.input.action, (unsigned)e.input.codepoint,
                      (unsigned)e.input_origin);
-            append_line(KEYS_LOG_FILE, text);
+            append_line(log, text);
         } else if (e.type == WM_EVENT_FOCUS) {
-            append_line(KEYS_LOG_FILE, e.on ? "focus 1\n" : "focus 0\n");
+            append_line(log, e.on ? "focus 1\n" : "focus 0\n");
         } else if (e.type == WM_EVENT_RESIZE) {
             gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x60, 0x90));
             wm_window_present(w, NULL, 0);
@@ -2573,34 +2592,70 @@ static int keys_target_mode(void)
             break;
         }
     }
-    CHECK(exists(KEYS_DONE_FILE));
+    CHECK(exists(done));
     wm_window_close(w);
     return failures > 0;
 }
 
-/* Ask the desktop for the on-screen keyboard, docked. */
-static int keys_start_mode(void)
+#define KEYS_START_UP "/tmp/vk.start.up"    /* keys-start's window is open */
+
+/* Ask the desktop for the on-screen keyboard, docked: as Settings does,
+ * from our window right after the person pressed a key in it (the
+ * kernel test taps one once KEYS_START_UP is there) - or, `now`, at once
+ * from the background, which the desktop must refuse. */
+static int keys_start_mode(bool now)
 {
-    int r = wm_keyboard_start(WM_KEYBOARD_DOCKED);
-    CHECK(r == 0);
     CHECK(wm_keyboard_start(3) == -EINVAL);
+    if (now) {
+        int r = wm_keyboard_start(WM_KEYBOARD_DOCKED);
+        printf("wmtest keys-start now: %s\n", r == 0 ? "sent" : error_name(r));
+        return r == 0 ? (failures > 0) : 4;
+    }
+    struct wm_window *w = plain_window("wmtest keys start", 300, 160);
+    if (w == NULL)
+        return 1;
+    write_file(KEYS_START_UP, "up");
+    bool asked = false;
+    uint64_t deadline = uptime_ms() + 20000;
+    while (!asked && uptime_ms() < deadline) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1)
+            continue;
+        if (e.type == WM_EVENT_KEY && e.input.action == KEY_ACTION_PRESS &&
+            e.input_origin == 0) {
+            CHECK(wm_keyboard_start(WM_KEYBOARD_DOCKED) == 0);
+            asked = true;
+        }
+    }
+    CHECK(asked);
+    wm_window_close(w);
     return failures > 0;
 }
 
-/* Not the keyboard: a no-focus window of our own, and keys sent through
- * it, and the dock asked for. Each must be refused with "not the
- * keyboard" (WM_EVENT_KEY_TARGET), the window keeps no dock, and the
- * click the kernel test makes on our window must not take the focus.
- * Exit 0: all so; 3: no window could be opened (an agent may be
- * refused one; the kernel test says which it expects). */
+/* Not the keyboard: a no-focus window is refused us (-EPERM: only the
+ * genuine keyboard may have one), and keys sent through a plain window
+ * of ours, and the dock asked for, must be refused with "not the
+ * keyboard" (WM_EVENT_KEY_TARGET), the window keeping no dock. Exit 0:
+ * all so; 3: no window could be opened at all (an agent can't reach the
+ * desktop; the kernel test says which it expects). */
 static int keys_stranger_mode(void)
 {
     int err = 0;
     struct wm_window *w = wm_window_open("wmtest keys stranger", 200, 120, WM_FLAG_NO_FOCUS,
                                          "app", &err);
+    if (w != NULL) {
+        printf("wmtest keys-stranger: a no-focus window was given to a stranger\n");
+        CHECK(false);
+        wm_window_close(w);
+        return 1;
+    }
+    printf("wmtest keys-stranger: no-focus window refused: %s\n", error_name(err));
+    if (err != -EPERM)
+        return 3;                       /* not even connected (an agent) */
+    w = wm_window_open("wmtest keys stranger", 200, 120, 0, "app", &err);
     if (w == NULL) {
         printf("wmtest keys-stranger: no window: %s\n", error_name(err));
-        return 3;
+        return 1;
     }
     gfx_clear(wm_window_surface(w), gfx_rgb(0x90, 0x30, 0x30));
     CHECK(wm_window_present(w, NULL, 0) == 0);
@@ -2622,7 +2677,7 @@ static int keys_stranger_mode(void)
                 refusals++;
             docks += e.keys.dock_height != 0;
         } else if (e.type == WM_EVENT_KEY) {
-            keys++;                     /* a no-focus window never has the keys */
+            keys++;                     /* its own refused sends never come back */
         }
     }
     printf("wmtest keys-stranger: %d refusals, %d docks, %d keys\n", refusals, docks, keys);
@@ -2631,6 +2686,27 @@ static int keys_stranger_mode(void)
     CHECK(keys == 0);
     wm_window_close(w);
     return failures > 0;
+}
+
+/* The on-screen keyboard's window minimized or restored, as the
+ * person's taskbar would (WM_WINDOW_ACTION; the same account may). */
+static int keys_show_mode(const char *how)
+{
+    bool minimize = strcmp(how, "minimize") == 0;
+    if (!minimize && strcmp(how, "restore") != 0)
+        return 2;
+    static struct wm_window_entry list[64];
+    int n = wm_list_windows(list, 64);
+    CHECK(n > 0);
+    for (int i = 0; i < n; i++)
+        if (strcmp(list[i].program, "vkeyboard") == 0) {
+            int r = wm_window_control(list[i].id, minimize ? WM_ACTION_MINIMIZE
+                                                           : WM_ACTION_RESTORE);
+            CHECK(r == 0);
+            return failures > 0;
+        }
+    printf("wmtest keys-show: no keyboard window\n");
+    return 1;
 }
 
 /* A window as big as the desktop allows: its contents' height, written
@@ -2692,13 +2768,19 @@ int main(int argc, char **argv)
              strcmp(argv[1], "root") == 0)
         return root_mode(argv[2], argv[3], argc == 5);
     else if (argc == 2 && strcmp(argv[1], "keys-target") == 0)
-        r = keys_target_mode();
+        r = keys_target_mode(NULL);
+    else if (argc == 3 && strcmp(argv[1], "keys-target") == 0)
+        r = keys_target_mode(argv[2]);
     else if (argc == 2 && strcmp(argv[1], "keys-start") == 0)
-        r = keys_start_mode();
+        r = keys_start_mode(false);
+    else if (argc == 3 && strcmp(argv[1], "keys-start") == 0 && strcmp(argv[2], "now") == 0)
+        r = keys_start_mode(true);
     else if (argc == 2 && strcmp(argv[1], "keys-stranger") == 0)
         r = keys_stranger_mode();
     else if (argc == 3 && strcmp(argv[1], "keys-fit") == 0)
         return keys_fit_mode(argv[2]);
+    else if (argc == 3 && strcmp(argv[1], "keys-show") == 0)
+        return keys_show_mode(argv[2]);
     else if (argc == 1)
         r = normal_mode();
     else {
@@ -2706,13 +2788,14 @@ int main(int argc, char **argv)
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
-               "              keys-target | keys-start | keys-stranger]\n"
-               "       wmtest keys-fit FILE\n"
+               "              keys-target [NAME] | keys-start [now] | keys-stranger]\n"
+               "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
         return 2;
     }
     printf("wmtest%s%s: %s\n", argc == 2 ? " " : "", argc == 2 ? argv[1] : "",
-           r == 0 ? "passed" : r == 3 ? "no window (exit 3)" : "FAILED");
+           r == 0 ? "passed" : r == 3 ? "no window (exit 3)"
+           : r == 4 ? "the desktop couldn't be reached (exit 4)" : "FAILED");
     return r;
 }

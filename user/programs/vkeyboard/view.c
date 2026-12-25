@@ -21,6 +21,16 @@
  * SETTINGS ("vkeyboard": /config/vkeyboard.conf in the person's home):
  *   [board]  numpad, docked, sticky       [window] width, height (points)
  *   [hover]  on, ms                       [repeat] on
+ *
+ * HOVER TO TYPE NEVER COMES ON FROM THE FILE. Any program of the
+ * person's (and an agent working for them) can write their settings, and
+ * hover to type means "resting the pointer types" - a key the person
+ * didn't click. So a saved "on" only offers it: the strip shows a
+ * "Hover to type?" button and it starts off; the person's own click
+ * there, or on the Options switch, turns it on (both person-only: an
+ * agent's or the program's own message changes nothing). While it is on
+ * the strip always says "Hover to type is on", and so does the meaning
+ * tree's status line.
  */
 #include "vkeyboard.h"
 #include "input/keymap.h"
@@ -36,7 +46,8 @@ void vk_app_init(struct vk_app *a, struct settings *prefs, bool headless)
     a->numpad = settings_get_bool(prefs, "board", "numpad", false);
     a->docked = settings_get_bool(prefs, "board", "docked", false);
     a->sticky = settings_get_bool(prefs, "board", "sticky", true);
-    a->dwell_on = settings_get_bool(prefs, "hover", "on", false);
+    a->dwell_on = false;                /* never from the file: offered */
+    a->dwell_offer = settings_get_bool(prefs, "hover", "on", false);
     int64_t ms = settings_get_int(prefs, "hover", "ms", VK_DWELL_DEFAULT_MS);
     a->dwell_ms = ms < VK_DWELL_MIN_MS ? VK_DWELL_MIN_MS
                 : ms > VK_DWELL_MAX_MS ? VK_DWELL_MAX_MS : (uint32_t)ms;
@@ -68,7 +79,7 @@ void vk_save(struct vk_app *a)
     settings_set_bool(a->prefs, "board", "numpad", a->numpad);
     settings_set_bool(a->prefs, "board", "docked", a->docked);
     settings_set_bool(a->prefs, "board", "sticky", a->sticky);
-    settings_set_bool(a->prefs, "hover", "on", a->dwell_on);
+    settings_set_bool(a->prefs, "hover", "on", a->dwell_on || a->dwell_offer);
     settings_set_int(a->prefs, "hover", "ms", a->dwell_ms);
     settings_set_bool(a->prefs, "repeat", "on", a->repeat_on);
     if (a->float_w > 0 && a->float_h > 0) {
@@ -188,11 +199,12 @@ static void refresh(struct vk_app *a)
         snprintf(a->status_name, sizeof a->status_name, "Waiting for the desktop. Layout %s.",
                  a->layout);
     else if (a->reason == WM_KEYS_ON)
-        snprintf(a->status_name, sizeof a->status_name, "Types into %s. Layout %s.%s%s",
-                 a->target, a->layout, used > 0 ? " Held: " : "", held);
+        snprintf(a->status_name, sizeof a->status_name, "Types into %s. Layout %s.%s%s%s",
+                 a->target, a->layout, used > 0 ? " Held: " : "", held,
+                 a->dwell_on ? " Hover to type is on." : "");
     else
-        snprintf(a->status_name, sizeof a->status_name, "Keys off: %s. Layout %s.",
-                 a->reason_text, a->layout);
+        snprintf(a->status_name, sizeof a->status_name, "Keys off: %s. Layout %s.%s",
+                 a->reason_text, a->layout, a->dwell_on ? " Hover to type is on." : "");
     uint64_t h = 1469598103934665603ull;
     for (const char *c = a->status_name; *c != '\0'; c++)
         h = (h ^ (unsigned char)*c) * 1099511628211ull;
@@ -329,6 +341,14 @@ static void strip(kui_ui *ui, const struct vk_app *a)
         kui_custom(ui, KUI_KEY("status"), .width = KUI_GROW, .height = KUI_GROW,
                    .name = a->status_name, .tooltip = a->status_name,
                    .painter = &a->status_painter);
+        if (a->dwell_on)
+            kui_text(ui, "Hover to type is on", KUI_KEY("hover-on"),
+                     .color = KUI_TOKEN(KUI_C_ACCENT), .font = KUI_FONT(KUI_F_STRONG));
+        else if (a->dwell_offer)
+            kui_button(ui, "Hover to type?", KUI_KEY("hover-again"), .msg = MSG_DWELL_AGAIN,
+                       .flags = KUI_PERSON_ONLY, .name = "Turn hover to type on again",
+                       .tooltip = "It was on last time. It never comes back on by itself: "
+                                  "click to turn it on");
         toggle(ui, "Number pad", "numpad", a->numpad, MSG_NUMPAD,
                "Show the number pad beside the keys");
         if (!a->docked)
@@ -358,7 +378,7 @@ static void options(kui_ui *ui, const struct vk_app *a)
                .pad = { .left = 4, .top = 8, .right = 4 }) {
         kui_text(ui, "Options", .font = KUI_FONT(KUI_F_SUBTITLE));
         kui_switch(ui, "Hover to type", KUI_KEY("hover"), .checked = a->dwell_on,
-                   .msg = MSG_DWELL_ON);
+                   .msg = MSG_DWELL_ON, .flags = KUI_PERSON_ONLY);
         kui_text(ui, "Rest the pointer on a key to type it, without clicking.",
                  .color = KUI_TOKEN(KUI_C_TEXT_2));
         kui_row(ui, KUI_KEY("hover-row"), .width = KUI_GROW, .gap = 12,
@@ -638,7 +658,13 @@ void vk_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         kui_quit(app, 0);
         break;
     case MSG_DWELL_ON:
-        a->dwell_on = m->value != 0;
+    case MSG_DWELL_AGAIN:
+        /* Only the person turns hover to type on (the window is
+         * KUI_PERSON_ONLY; the program's own messages count for nothing). */
+        if (m->source != KUI_SOURCE_PERSON)
+            break;
+        a->dwell_on = m->msg == MSG_DWELL_AGAIN || m->value != 0;
+        a->dwell_offer = false;
         stop_dwell(a);
         vk_save(a);
         break;

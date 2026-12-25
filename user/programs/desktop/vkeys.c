@@ -12,11 +12,21 @@
  *     person and not as root or an agent; the key comes through its own
  *     shown no-focus window; the person's real pointer is on that window
  *     (a key exists because someone clicked or hovered there - no program
- *     or agent can move the hardware's pointer); a program's window has
- *     the keys - never the desktop's own, never a system window, never
- *     while the root dialog or any portalk window is up, never while the
- *     screen is locked; and not faster than a person types. Anything else
- *     is refused with the rule's words (docs/AI.md 3.1).
+ *     or agent can move the hardware's pointer), and the keyboard has
+ *     stayed put for WM_KEYS_SETTLE_MS (not just shown, raised, moved or
+ *     uncovered: no keyboard brought up under a click meant for something
+ *     else); a window of a program of the person's own account has the
+ *     keys - never root's or another account's, never the desktop's own,
+ *     never a system window, never while the root dialog or any portalk
+ *     window is up, never while the screen is locked; and not faster
+ *     than a person types. Anything else is refused with the rule's
+ *     words (docs/AI.md 3.1).
+ *   - THE NO-FOCUS FLAG. Only the genuine keyboard may open a
+ *     WM_FLAG_NO_FOCUS window (vkeys_may_open_no_focus): a window that
+ *     takes clicks without the focus is what a fake keyboard would need.
+ *   - STARTING IT. WM_KEYBOARD_START from a program counts only when the
+ *     person just asked in that program's window; the desktop's own ways
+ *     (menu, Run) always may; never more than one keyboard being started.
  *   - TYPING. The key's character is worked out here, with the person's
  *     layout and the kernel's own tables (src/input/keymap.c, compiled
  *     into the user library), dead accents included, with the on-screen
@@ -96,9 +106,21 @@ static struct {
     /* The dock: its window, the height kept (contents = frame). */
     uint32_t dock_window;
     int32_t  dock_height;
-    /* WM_KEYBOARD_START: a start not yet seen opening its window. */
+    /* WM_KEYBOARD_START: a start not yet seen opening its window, and
+     * when a program's start was last taken (WM_KEYBOARD_START_GAP_MS). */
     int64_t  starting_pid;
     uint64_t starting_at;
+    uint64_t asked_at;
+    bool     asked_ever;
+    /* Rule 4's stillness: the keyboard as last seen (its frame, shown or
+     * not, how many windows over it overlap it) and when keys may come
+     * again after it last changed. */
+    struct gfx_rect seen_frame;
+    bool     seen_minimized;
+    int      seen_over;
+    uint64_t settled_at;
+    /* The dock's window minimized as last seen (the work area follows). */
+    bool     dock_minimized;
 } kb;
 
 /* A start that never opens a window doesn't block the next one longer. */
@@ -118,6 +140,8 @@ static const char *const reason_words[WM_KEYS_REASON_COUNT] = {
     [WM_KEYS_TOO_FAST]     = "keys came faster than a person types",
     [WM_KEYS_BAD_KEY]      = "that key can't be typed",
     [WM_KEYS_LOCKED]       = "the screen is locked",
+    [WM_KEYS_OTHER_ACCOUNT] = "that window runs as root or another account",
+    [WM_KEYS_JUST_SHOWN]   = "the keyboard just appeared or moved - a moment, then click again",
 };
 
 /* ------------------------------------------------------- who it is -- */
@@ -178,6 +202,13 @@ static uint32_t target_now(struct window **target)
         return WM_KEYS_DESKTOP;
     if (w->system || portal_is_portal(w->client->pid))
         return WM_KEYS_SYSTEM;
+    /* A program of root's (`sudo files`, a root task) or of another
+     * account (`su`) never gets the person's on-screen keys: the person's
+     * keyboard program would type into a more privileged program. Its
+     * account is the kernel's answer when it connected (main.c), and a
+     * process's account never changes. */
+    if (desktop.uid == 0 || w->client->uid != desktop.uid)
+        return WM_KEYS_OTHER_ACCOUNT;
     *target = w;
     return WM_KEYS_ON;
 }
@@ -344,6 +375,45 @@ static bool person_present(void)
     return desktop.now - kb.pointer_left < WM_KEYS_POINTER_GRACE_MS;
 }
 
+/* Rule 4's stillness: how many shown windows over the keyboard's overlap
+ * it (one going uncovers part of it, one coming covers part of it). */
+static int windows_over(const struct window *w)
+{
+    int over = 0;
+    bool above = false;
+    for (int i = 0; i < stack_count; i++) {
+        if (stack[i] == w) {
+            above = true;
+            continue;
+        }
+        if (above && !stack[i]->minimized &&
+            gfx_rect_overlaps(stack[i]->frame, w->frame))
+            over++;
+    }
+    return over;
+}
+
+/* Has the keyboard's window stayed as it is for WM_KEYS_SETTLE_MS? Looked
+ * at on every key and every batch of events (vkeys_tick), so a change by
+ * any path - raised, shown, moved, docked, a window over it gone - starts
+ * the wait, whoever caused it. */
+static bool keyboard_settled(void)
+{
+    struct window *w = kb.window != 0 ? window_find(kb.window) : NULL;
+    if (w == NULL)
+        return false;
+    int over = windows_over(w);
+    if ((w->frame.x != kb.seen_frame.x || w->frame.y != kb.seen_frame.y ||
+         w->frame.w != kb.seen_frame.w || w->frame.h != kb.seen_frame.h) || w->minimized != kb.seen_minimized ||
+        over != kb.seen_over) {
+        kb.seen_frame = w->frame;
+        kb.seen_minimized = w->minimized;
+        kb.seen_over = over;
+        kb.settled_at = desktop.now + WM_KEYS_SETTLE_MS;
+    }
+    return desktop.now >= kb.settled_at;
+}
+
 /* Register `c` as the keyboard, through window `w`, if it is the
  * genuine one and none is registered. */
 static bool take_keyboard(struct client *c, struct window *w)
@@ -365,9 +435,18 @@ static bool take_keyboard(struct client *c, struct window *w)
     kb.told = false;
     kb.pointer_in = false;
     kb.pointer_left = 0;
+    kb.seen_frame = w->frame;
+    kb.seen_minimized = w->minimized;
+    kb.seen_over = windows_over(w);
+    kb.settled_at = desktop.now + WM_KEYS_SETTLE_MS;  /* it just appeared */
     if (kb.starting_pid == c->pid)
         kb.starting_pid = 0;
     return true;
+}
+
+bool vkeys_may_open_no_focus(struct client *c)
+{
+    return sender_rule(c) == WM_KEYS_ON;
 }
 
 void vkeys_key_send(struct client *c, const struct wm_key_send *m)
@@ -405,6 +484,8 @@ void vkeys_key_send(struct client *c, const struct wm_key_send *m)
     }
     if (reason == WM_KEYS_ON && !person_present())
         reason = WM_KEYS_NOT_PRESENT;
+    if (reason == WM_KEYS_ON && !keyboard_settled())
+        reason = WM_KEYS_JUST_SHOWN;
     /* A repeat only while the person holds a button on it: a key held by
      * the pointer, not one a program keeps going. */
     if (reason == WM_KEYS_ON && action == KEY_ACTION_REPEAT &&
@@ -449,7 +530,10 @@ void vkeys_key_send(struct client *c, const struct wm_key_send *m)
 
 int32_t vkeys_dock_height(void)
 {
-    return kb.dock_window != 0 && window_find(kb.dock_window) != NULL ? kb.dock_height : 0;
+    /* A minimized docked keyboard keeps no strip: the work area is whole
+     * until it is shown again (vkeys_tick refreshes the layout then). */
+    struct window *w = kb.dock_window != 0 ? window_find(kb.dock_window) : NULL;
+    return w != NULL && !w->minimized ? kb.dock_height : 0;
 }
 
 bool vkeys_is_dock(const struct window *w)
@@ -495,6 +579,7 @@ void vkeys_dock(struct client *c, const struct wm_dock *m)
         }
         w->docked = true;
         kb.dock_window = w->id;
+        kb.dock_minimized = false;      /* own_window: it is shown */
         kb.dock_height = h;
         layout_refresh();               /* refits it, and the others above */
     }
@@ -517,6 +602,7 @@ void vkeys_window_gone(struct window *w)
     if (w->id == kb.dock_window) {
         kb.dock_window = 0;
         kb.dock_height = 0;
+        kb.dock_minimized = false;
         w->docked = false;
         layout_refresh();               /* maximized windows grow back */
     }
@@ -561,6 +647,13 @@ void vkeys_tick(void)
         kb.window = 0;
         return;
     }
+    /* The docked keyboard minimized or shown again: the work area follows. */
+    struct window *dock = kb.dock_window != 0 ? window_find(kb.dock_window) : NULL;
+    if (dock != NULL && dock->minimized != kb.dock_minimized) {
+        kb.dock_minimized = dock->minimized;
+        layout_refresh();
+    }
+    (void)keyboard_settled();           /* a change starts rule 4's wait now */
     struct window *target;
     uint32_t reason = target_now(&target);
     /* Keys held for a window that no longer has them are let go. */
@@ -577,37 +670,84 @@ void vkeys_screen_locked(void)
     release_all();
 }
 
-void vkeys_keyboard_start(uint32_t how)
+/* WM_KEYBOARD_START from a program: did the person ask, through it?
+ * WM_KEYS_ON, or the rule that says no (in words for the log). */
+static const char *program_may_start(int64_t pid)
+{
+    struct process_details d;
+    if (process_details(pid, &d) < 0)
+        return "the program can't be looked up";
+    if (d.uid == 0 || desktop.uid == 0 || d.uid != desktop.uid ||
+        (d.flags & (PROCESS_DETAIL_AGENT | PROCESS_DETAIL_ROOT_TASK)))
+        return "only the person's own programs may ask - not root, a root task, another "
+               "account or an agent";
+    /* The person just used that program's window: it has the keys, and
+     * a key or a button was pressed a moment ago. A program in the
+     * background, or an agent working a program's controls, can't. */
+    struct window *active = window_active();
+    if (active == NULL || active->client == NULL || active->client->pid != pid ||
+        !desktop.person_pressed || desktop.now - desktop.person_pressed_at > WM_KEYBOARD_ASK_MS)
+        return "the person didn't just ask for it in that program's window";
+    if (kb.asked_ever && desktop.now - kb.asked_at < WM_KEYBOARD_START_GAP_MS)
+        return "asked again too soon";
+    return NULL;
+}
+
+int vkeys_keyboard_start(int64_t pid, uint32_t how)
 {
     if (how > WM_KEYBOARD_FLOATING)
-        return;
-    /* Running: show it (a click on its taskbar button would do the same). */
+        return -EINVAL;
+    if (pid != 0) {
+        const char *no = program_may_start(pid);
+        if (no != NULL) {
+            program_log(LOG_PROBLEM, "desktop: the Virtual Keyboard's start asked by pid %ld "
+                        "refused: %s (wm/protocol.h WM_KEYBOARD_START)", (long)pid, no);
+            return -EPERM;
+        }
+        kb.asked_at = desktop.now;
+        kb.asked_ever = true;
+    }
+    /* Running: show it (a click on its taskbar button would do the same).
+     * Rule 4's wait starts: it may now be under the pointer. */
     struct window *w = kb.pid != 0 ? window_find(kb.window) : NULL;
     if (w != NULL) {
         window_activate(w);             /* raised and shown; never focused */
-        return;
+        kb.settled_at = desktop.now + WM_KEYS_SETTLE_MS;
+        return 0;
     }
-    /* Started a moment ago and not yet open: one is enough. */
-    if (kb.starting_pid != 0 && desktop.now - kb.starting_at < START_PATIENCE_MS)
-        return;
+    /* One being started is enough: within the patience, or after it while
+     * that program still runs (it may be slow, or stuck - Task Manager
+     * ends it). So repeated asks never start a crowd of keyboards. */
+    if (kb.starting_pid != 0) {
+        struct process_details d;
+        if (desktop.now - kb.starting_at < START_PATIENCE_MS)
+            return 0;
+        if (process_details(kb.starting_pid, &d) == 0 && !(d.flags & PROCESS_DETAIL_FINISHED))
+            return -EBUSY;
+        kb.starting_pid = 0;
+    }
     const char *argv[2] = { WM_KEYBOARD_PROGRAM, how == WM_KEYBOARD_DOCKED ? "--dock"
                                                  : how == WM_KEYBOARD_FLOATING ? "--float"
                                                                                : NULL };
-    int64_t pid = program_launch_argv_pid(WM_KEYBOARD_PROGRAM, argv, argv[1] != NULL ? 2 : 1);
-    if (pid < 0) {
-        char text[120];
-        snprintf(text, sizeof text, "The Virtual Keyboard couldn't be started: %s.",
-                 error_name((int)pid));
-        notify("Virtual Keyboard", text, "info");
-        return;
-    }
-    kb.starting_pid = pid;
+    int64_t started = program_launch_argv_pid(WM_KEYBOARD_PROGRAM, argv,
+                                              argv[1] != NULL ? 2 : 1);
+    if (started < 0)
+        return (int)started;
+    kb.starting_pid = started;
     kb.starting_at = desktop.now;
+    return 0;
 }
 
 /* The Applications menu's Virtual Keyboard: as WM_KEYBOARD_START with
  * the person's saved choice, so a second click shows the running one. */
 void vkeyboard_open(void)
 {
-    vkeys_keyboard_start(WM_KEYBOARD_AS_SAVED);
+    int err = vkeys_keyboard_start(0, WM_KEYBOARD_AS_SAVED);
+    if (err < 0) {
+        char text[160];
+        snprintf(text, sizeof text, "The Virtual Keyboard couldn't be started: %s.%s",
+                 error_name(err), err == -EBUSY ? " The one started before is still "
+                 "starting; Task Manager can end it." : "");
+        notify("Virtual Keyboard", text, "info");
+    }
 }

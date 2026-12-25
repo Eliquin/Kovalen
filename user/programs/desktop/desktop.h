@@ -644,6 +644,10 @@ struct desktop {
     uint32_t           buttons;
     uint32_t           modifiers;
     enum wm_cursor     cursor;
+    /* The person's last press of a real key or button (WM_KEYBOARD_START:
+     * a program asks for the keyboard only right after one, vkeys.c). */
+    bool               person_pressed;
+    uint64_t           person_pressed_at;
 
     bool               quit;            /* leave the main loop             */
     enum popup_kind    closed_by_press; /* the pop-up this pointer press closed */
@@ -1024,7 +1028,13 @@ void portal_client_gone(int64_t pid);
  * whether w is the docked window, and its strip under `base`. */
 void vkeys_key_send(struct client *c, const struct wm_key_send *m);
 void vkeys_dock(struct client *c, const struct wm_dock *m);
-void vkeys_keyboard_start(uint32_t how);
+/* `pid` 0: the desktop's own way (menu, Run); else the program that
+ * asked (it must be the person's, asking through its window that has
+ * the keys). 0, or -EPERM (refused, logged), -EBUSY (one still being
+ * started), -EINVAL, or why the program couldn't start. */
+int vkeys_keyboard_start(int64_t pid, uint32_t how);
+/* May c open a WM_FLAG_NO_FOCUS window? Only the genuine keyboard. */
+bool vkeys_may_open_no_focus(struct client *c);
 void vkeyboard_open(void);              /* the Applications menu's entry   */
 void vkeys_window_created(struct window *w);
 void vkeys_window_gone(struct window *w);

@@ -29,6 +29,7 @@ enum {
     MSG_LAYOUT_TICK,        /* look at the person's layout now and then      */
     MSG_SIZE,               /* the keys' room changed (KUI_WHAT_SIZE)        */
     MSG_STATUS,             /* the status line (a name and a tooltip only)   */
+    MSG_DWELL_AGAIN,        /* "Hover to type?": the person turns it back on */
     MSG_KEY_BASE = 1000,    /* key i of the board: MSG_KEY_BASE + i          */
 };
 
@@ -78,6 +79,7 @@ struct vk_app {
     /* the person's choices (kept in the settings) */
     bool numpad, docked, sticky, dwell_on, repeat_on;
     uint32_t dwell_ms;
+    bool dwell_offer;               /* it was on last time: offered, not on   */
     int32_t float_w, float_h;       /* the floating window, points (0: default) */
     /* the keys */
     struct vk_board board;

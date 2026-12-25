@@ -1759,7 +1759,44 @@ desktop's Run box or the root dialog has the keys; the dock given back
 when the keyboard is killed), `process_details_say_which_processes_run_for_an_agent`,
 `keymap_levels_give_each_keys_printed_characters`; the Applications
 menu's and Settings' pictures changed by the new entry only (looked at;
-hashes updated). Run: `make test-one REPEAT=2` of every desktop_ test, Settings, the keyboard's, the agent flag and keymap tests 62/62, then again after the last fixes (the keyboard's, the shell scene, Settings, the window protocol) 18/18; `make host-tests` passed (the generated C# binding regenerated for kui 1.7). Not run: the full make test (it goes in the combined run); the Legion (K787).
+hashes updated). Run: `make test-one REPEAT=2` of every desktop_ test, Settings, the keyboard's, the agent flag and keymap tests 62/62, then again after the last fixes (the keyboard's, the shell scene, Settings, the window protocol) 18/18; `make host-tests` passed (the generated C# binding regenerated for kui 1.8; rebased on wip/int-842, whose kui 1.7 came first). Not run: the full make test (it goes in the combined run); the Legion (K787).
+**Fresh security review of da97fe4 (25 December 2026; no memory bugs, no
+way to take the keyboard's role), each claim checked against the code:**
+(1) true - a window of root's or another account's (`sudo files`, `su`)
+got the person's on-screen keys: `target_now` now refuses it,
+`WM_KEYS_OTHER_ACCOUNT`; (2) true - `WM_KEYBOARD_START` was taken from
+anyone and raised the keyboard at once (a click could land on a key the
+person didn't aim at): it is now taken only from the person's own
+program (not root, a root task, another account or an agent) that owns
+the window with the keys, within `WM_KEYBOARD_ASK_MS` (2 s) of the
+person's real key or button press, one per `WM_KEYBOARD_START_GAP_MS`
+(1 s), refusals logged with the rule; Settings' Typing card is
+person-only; and every key within `WM_KEYS_SETTLE_MS` (500 ms) of the
+keyboard being shown, raised, moved, docked or uncovered is refused
+(`WM_KEYS_JUST_SHOWN`, watched on every key and every batch, whatever
+caused the change); (3) true - hover to type came on from the settings
+file any program can write: option "confirm in the keyboard" chosen -
+a saved "on" is only offered ("Hover to type?" in the strip), turned on
+only by the person's click there or on the Options switch (both
+person-only), and "Hover to type is on" is always in the strip and the
+status while on; (4) true - any program could open a
+`WM_FLAG_NO_FOCUS` window (a fake keyboard): nothing else needs it, so
+`on_create` refuses it (-EPERM) to all but the genuine keyboard; no
+debt row needed; (5) all true - a minimized docked keyboard kept its
+strip (`vkeys_dock_height` checks `minimized`, the layout follows);
+Run, a program icon and the menu started /bin/vkeyboard directly,
+around the start's rules (the code fixed: every desktop launch of it
+goes through `vkeys_keyboard_start`, the doc names Run); after the 8 s
+patience every ask could start another keyboard (now none while the one
+started before still runs without its window, -EBUSY). Tests added: the
+KTEST starts from a background program, an agent and root (none taken),
+a key within the settle time refused then typed, minimize/restore of the
+dock, a stranger refused a no-focus window, a root-owned target that
+gets nothing; `vkeyboard --selftest` `test_hover_needs_the_person`.
+Rebased on wip/int-842: kui's keyboard additions are 1.8 (int-842's
+1.7 came first), `PROCESS_DETAIL_AGENT` is bit 7 (K539's root task
+took bit 6), the built-in table moved to user/lib/app_catalog.c (the
+Virtual Keyboard entry with `own` "vkeyboard").
 Open: K780-K789.
 Why not Linux compatibility: downloaded Linux desktop apps also need
 glibc's dynamic linker, an X11 or Wayland server and OpenGL/Vulkan

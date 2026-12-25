@@ -1169,9 +1169,11 @@ struct wm_ev_drag_done {
  * WM_FLAG_NO_FOCUS: a window that a click never makes active. It is
  * raised and gets the pointer as any window does, but the keyboard focus
  * stays with the window that had it - so a person can click keys on the
- * screen while the text they type into keeps its caret. Any program may
- * ask for it (a floating palette has the same need); such a window never
- * gets keys of its own.
+ * screen while the text they type into keeps its caret. Only the
+ * system's on-screen keyboard may open one (rules 1 and 2 below; anyone
+ * else's WM_CREATE with it fails -EPERM): a window that takes clicks
+ * without moving the focus is what a fake keyboard needs to catch what a
+ * person types, so nothing else gets it (no other program needs it).
  *
  * WM_KEY_SEND: a key of the on-screen keyboard, pressed, repeated or let
  * go. The desktop types it into the window that has the keys as an
@@ -1200,8 +1202,14 @@ struct wm_ev_drag_done {
  *   4. the person's own pointer - the hardware's, which no program and
  *      no agent can move - is on that window, or left it less than
  *      WM_KEYS_POINTER_GRACE_MS ago: a key is sent because a person
- *      clicked or hovered there, never by a program on its own;
- *   5. a window of a program has the keys: not the desktop's own (Run,
+ *      clicked or hovered there, never by a program on its own; and the
+ *      keyboard has been where it is, as it is, for WM_KEYS_SETTLE_MS:
+ *      not just shown, raised, moved, docked, or uncovered by a window
+ *      over it going (WM_KEYS_JUST_SHOWN) - so a program can't bring the
+ *      keyboard up under a click the person meant for something else;
+ *   5. a window of a program of the person's own account has the keys:
+ *      not a program run as root (`sudo files`) or as another account
+ *      (`su`) (WM_KEYS_OTHER_ACCOUNT), not the desktop's own (Run,
  *      its dialogs, the panel's pop-ups), not a system window (the file
  *      chooser, an agent's question); while the root dialog is up every
  *      key is refused ("Keys off: the system's password dialog is open"),
@@ -1232,17 +1240,34 @@ struct wm_ev_drag_done {
  * closes or its program ends. Answered with WM_EV_KEY_TARGET
  * (dock_height: what is kept now; a WM_EV_RESIZE follows for the size).
  *
- * WM_KEYBOARD_START: any program of the session (Settings > Accessibility,
- * a launcher) asks the desktop to start the system's on-screen keyboard -
- * as its own child, which is what rule 1 needs - or, when it runs, to
- * show it. `how` WM_KEYBOARD_AS_SAVED, _DOCKED or _FLOATING. Needs no
- * hello; not answered.
+ * WM_KEYBOARD_START: a program of the person's (Settings > Accessibility)
+ * asks the desktop to start the system's on-screen keyboard - as its own
+ * child, which is what rule 1 needs - or, when it runs, to show it.
+ * `how` WM_KEYBOARD_AS_SAVED, _DOCKED or _FLOATING. Needs no hello; not
+ * answered. Taken only when the person asked, through that program:
+ *   - the sender runs as the person the desktop runs as, not as root,
+ *     not as an agent and not as a root task (PROCESS_DETAIL_ROOT_TASK);
+ *   - it owns the window that has the keys, and the person pressed a key
+ *     or a button in the last WM_KEYBOARD_ASK_MS (a background program,
+ *     or an agent driving a program's controls, can't pop the keyboard
+ *     up under the person's pointer, nor bring back one they closed);
+ *   - at most one start taken per WM_KEYBOARD_START_GAP_MS.
+ * A refused start is written to the desktop's log with the rule's words.
+ * The desktop's own ways (the Applications menu, Run, a program icon)
+ * go through the same start without the first two rules - the person
+ * is using the desktop itself. However it is asked, at most one keyboard
+ * is ever being started: while one started earlier is still running
+ * without its window, no other is started.
  */
 #define WM_KEYBOARD_PROGRAM       "/bin/vkeyboard"
 #define WM_KEYS_POINTER_GRACE_MS  750u
 #define WM_KEYS_BURST             32u
 #define WM_KEYS_PER_SECOND        40u
 #define WM_KEYS_TEXT_MAX          96u   /* bytes of a reason, with the '\0'  */
+#define WM_KEYS_SETTLE_MS         500u  /* rule 4: still this long first     */
+#define WM_KEYBOARD_ASK_MS        2000u /* WM_KEYBOARD_START: the person's
+                                           press in the sender's window     */
+#define WM_KEYBOARD_START_GAP_MS  1000u /* one start taken per this long     */
 
 struct wm_key_send {
     struct wm_header header;        /* window = the keyboard's own window    */
@@ -1280,6 +1305,9 @@ enum wm_keys_reason {
     WM_KEYS_TOO_FAST,               /* rule 6                                */
     WM_KEYS_BAD_KEY,                /* a key code or action it can't type    */
     WM_KEYS_LOCKED,                 /* the screen is locked                  */
+    WM_KEYS_OTHER_ACCOUNT,          /* rule 5: root's or another account's
+                                       window has them                      */
+    WM_KEYS_JUST_SHOWN,             /* rule 4: just shown, raised or moved   */
     WM_KEYS_REASON_COUNT
 };
 

@@ -15,14 +15,23 @@
  *   the dock     while docked, a window as big as it may be is shorter
  *                by the dock; after the keyboard is killed it is as tall
  *                as before (the strip given back when the program dies);
- *   strangers    `wmtest keys-stranger` - not /bin/vkeyboard - sends keys
- *                and asks for the dock: refused "not the keyboard", no
+ *   starting it  WM_KEYBOARD_START from a program in the background, from
+ *                an agent and from root starts nothing; from the
+ *                person's program right after their key press in it, it
+ *                does (review of da97fe4);
+ *   stillness    a key clicked within WM_KEYS_SETTLE_MS of the keyboard
+ *                being raised is refused; a moment later it types;
+ *   minimized    the docked keyboard minimized gives the strip back, and
+ *                shown again takes it again;
+ *   strangers    `wmtest keys-stranger` - not /bin/vkeyboard - is refused
+ *                a no-focus window, and the keys and dock it sends
+ *                through a plain one are refused "not the keyboard", no
  *                key typed; the same program run as an agent: refused
- *                too; a click on its no-focus window doesn't move the
- *                focus;
- *   no target    with the desktop's own Run box active, and with the
- *                system's root dialog open, a click on the space bar
- *                types nothing anywhere; with them gone, it types again.
+ *                too;
+ *   no target    with a window of root's active, with the desktop's own
+ *                Run box active, and with the system's root dialog open,
+ *                a click on the space bar types nothing anywhere; with
+ *                them gone, it types again.
  * The keyboard's own rules (sticky keys, hover, repeat, agents' presses
  * refused) are in `vkeyboard --selftest` (vkeyboard_test.c).
  *
@@ -59,6 +68,11 @@
 #define STRANGER_UP   "/tmp/vk.target.stranger"
 #define STRANGER_DONE "/tmp/vk.done.stranger"
 #define FIT_FILE      "/tmp/vk.fit"
+#define START_UP      "/tmp/vk.start.up"
+#define ROOT_NAME     "/tmp/vk.root"     /* a keys-target run as root      */
+#define ROOT_UP       ROOT_NAME ".up"
+#define ROOT_KEYS     ROOT_NAME ".keys"
+#define ROOT_DONE     ROOT_NAME ".done"
 #define KEYBOARD_CONF "/config/vkeyboard.conf"
 
 #define DOCK_LINES    304               /* vk_dock_points(800 lines)       */
@@ -81,7 +95,8 @@ static void put_mark(const char *path)
 static void forget_files(void)
 {
     static const char *const files[] = { TARGET_FILE, KEYS_FILE, DONE_FILE, STRANGER_UP,
-                                         STRANGER_DONE, FIT_FILE };
+                                         STRANGER_DONE, FIT_FILE, START_UP, ROOT_UP,
+                                         ROOT_KEYS, ROOT_DONE };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
         vfs_unlink(files[i]);
 }
@@ -99,20 +114,25 @@ static bool wait_file(const char *path, uint64_t ms)
     return file_exists(path);
 }
 
-/* The target's log, as text (empty when there is none). */
+/* A target's log, as text (empty when there is none). */
 static char log_text[4096];
 
-static const char *read_log(void)
+static const char *read_log_of(const char *path)
 {
     log_text[0] = '\0';
     void *data = NULL;
     size_t size = 0;
-    if (vfs_read_whole(KEYS_FILE, sizeof log_text - 1, &data, &size) == 0) {
+    if (vfs_read_whole(path, sizeof log_text - 1, &data, &size) == 0) {
         memcpy(log_text, data, size);
         log_text[size] = '\0';
         kfree(data);
     }
     return log_text;
+}
+
+static const char *read_log(void)
+{
+    return read_log_of(KEYS_FILE);
 }
 
 static int count_lines(const char *text, const char *line)
@@ -178,6 +198,16 @@ static void click_space(void)
     click(SPACE_X, h - DOCK_LINES + SPACE_Y);
 }
 
+/* Press and let go where the pointer is, at once. */
+static void press_here(int32_t x, int32_t y)
+{
+    held = BUTTON_LEFT;
+    pointer_at(x, y);
+    thread_sleep_ms(80);
+    held = 0;
+    pointer_at(x, y);
+}
+
 /* ------------------------------------------------------------ programs -- */
 
 static int finish(struct process *p, uint64_t ms)
@@ -194,9 +224,14 @@ static int finish(struct process *p, uint64_t ms)
     return code;
 }
 
+/* agent: run for that agent; AS_ROOT: run as root; 0: as ktuser. */
+#define AS_ROOT 0xFFFFFFFFu
+
 static struct process *run_wmtest(const char *const *argv, size_t argc, uint32_t agent)
 {
-    struct cred who = CRED_USER;
+    struct cred who = agent == AS_ROOT ? CRED_ROOT : CRED_USER;
+    if (agent == AS_ROOT)
+        agent = 0;
     struct process *p = NULL;
     int err = agent != 0
         ? process_spawn_agent("wmtest", argv, argc, NULL, "/", 0, &who, NULL, NULL, NULL,
@@ -324,8 +359,29 @@ KTEST(desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else)
     KCHECK(wait_file(TARGET_FILE, 10000));
     thread_sleep_ms(500);
 
-    /* The keyboard, docked, started by the desktop. */
-    KCHECK_EQ(wmtest("keys-start", NULL, 0, 20000), 0);
+    /* Starts that the person didn't ask for start nothing: from a program
+     * in the background (the target has the keys, not it), from an agent
+     * (it can't even reach the desktop) and from root. */
+    KCHECK_EQ(wmtest("keys-start", "now", 0, 20000), 0);
+    int from_agent = wmtest("keys-start", "now", agent, 20000);
+    KCHECK(from_agent == 0 || from_agent == 4);
+    int from_root = wmtest("keys-start", "now", AS_ROOT, 20000);
+    KCHECK(from_root == 0 || from_root == 4);
+    kprintf("    starts: agent %s, root %s - none taken\n",
+            from_agent == 4 ? "can't reach the desktop" : "sent",
+            from_root == 4 ? "can't reach the desktop" : "sent");
+    thread_sleep_ms(2000);
+    KCHECK_EQ(running("vkeyboard"), 0);
+
+    /* The keyboard, docked, started by the desktop: asked from the
+     * person's window right after their key press in it. */
+    const char *start_argv[] = { "wmtest", "keys-start" };
+    struct process *starter = run_wmtest(start_argv, 2, 0);
+    KCHECK(starter != NULL);
+    KCHECK(wait_file(START_UP, 10000));
+    thread_sleep_ms(500);
+    tap(KEY_K);
+    KCHECK_EQ(finish(starter, 15000), 0);
     int64_t keyboard = 0;
     for (int i = 0; i < 100 && (keyboard = running("vkeyboard")) == 0; i++)
         thread_sleep_ms(100);
@@ -333,6 +389,7 @@ KTEST(desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else)
     thread_sleep_ms(2500);              /* opened, docked, told its target */
 
     /* Typing: a space, press and release, from the keyboard; the focus stays. */
+    vfs_unlink(KEYS_FILE);
     click_space();
     thread_sleep_ms(500);
     const char *log = read_log();
@@ -341,6 +398,34 @@ KTEST(desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else)
     KCHECK(strstr(log, "focus 0") == NULL);
     kprintf("    target got: %s\n", log);
 
+    /* Stillness: the keyboard raised (asked again, by the person), and a
+     * click on it a moment later - well within WM_KEYS_SETTLE_MS - types
+     * nothing; after the wait it types. The pointer waits on the space
+     * bar first, so the press comes right after the raise. */
+    vfs_unlink(START_UP);
+    starter = run_wmtest(start_argv, 2, 0);
+    KCHECK(starter != NULL);
+    KCHECK(wait_file(START_UP, 10000));
+    thread_sleep_ms(500);
+    int32_t space_y = (int32_t)screen_height() - DOCK_LINES + SPACE_Y;
+    pointer_at(SPACE_X, space_y);
+    thread_sleep_ms(300);
+    vfs_unlink(KEYS_FILE);
+    tap(KEY_K);                         /* keys-start asks: the keyboard is raised */
+    thread_sleep_ms(250);               /* it has; the wait is 500 ms from then */
+    press_here(SPACE_X, space_y);
+    KCHECK_EQ(finish(starter, 15000), 0);
+    thread_sleep_ms(300);
+    log = read_log();
+    KCHECK(strstr(log, "key 41 ") == NULL);
+    thread_sleep_ms(1000);
+    click_space();
+    thread_sleep_ms(500);
+    log = read_log();
+    KCHECK_EQ(count_lines(log, SPACE_PRESS), 1);
+    KCHECK_EQ(count_lines(log, SPACE_RELEASE), 1);
+    KCHECK_EQ(running("vkeyboard"), keyboard);   /* raised, not a second one */
+
     /* The dock: a big window now fits above it. */
     vfs_unlink(FIT_FILE);
     KCHECK_EQ(wmtest("keys-fit", FIT_FILE, 0, 20000), 0);
@@ -348,21 +433,30 @@ KTEST(desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else)
     KCHECK(docked > 0 && docked <= tall - DOCK_LINES + 8);
     kprintf("    room: %ld lines, docked %ld\n", (long)tall, (long)docked);
 
-    /* A stranger: refused, nothing typed; its click doesn't take the focus. */
+    /* Minimized, the docked keyboard keeps no strip; shown, it does again. */
+    KCHECK_EQ(wmtest("keys-show", "minimize", 0, 20000), 0);
+    thread_sleep_ms(800);
+    vfs_unlink(FIT_FILE);
+    KCHECK_EQ(wmtest("keys-fit", FIT_FILE, 0, 20000), 0);
+    KCHECK_EQ(read_number(FIT_FILE), tall);
+    KCHECK_EQ(wmtest("keys-show", "restore", 0, 20000), 0);
+    thread_sleep_ms(800);
+    vfs_unlink(FIT_FILE);
+    KCHECK_EQ(wmtest("keys-fit", FIT_FILE, 0, 20000), 0);
+    KCHECK_EQ(read_number(FIT_FILE), docked);
+    thread_sleep_ms(500);
+
+    /* A stranger: refused a no-focus window; its keys and dock refused. */
     vfs_unlink(KEYS_FILE);
     const char *stranger_argv[] = { "wmtest", "keys-stranger" };
     struct process *stranger = run_wmtest(stranger_argv, 2, 0);
     KCHECK(stranger != NULL);
     KCHECK(wait_file(STRANGER_UP, 10000));
-    thread_sleep_ms(500);
-    /* It opened in the middle of the work area's bottom: a click on its
-     * middle (200 x 120 contents, centred, above the dock). */
-    click(640, (int32_t)screen_height() - DOCK_LINES - 70);
+    thread_sleep_ms(1500);
     put_mark(STRANGER_DONE);
     KCHECK_EQ(finish(stranger, 15000), 0);
     log = read_log();
     KCHECK(strstr(log, "key ") == NULL);
-    KCHECK(strstr(log, "focus 0") == NULL);
     vfs_unlink(STRANGER_UP);
     vfs_unlink(STRANGER_DONE);
 
@@ -372,8 +466,30 @@ KTEST(desktop_types_the_virtual_keyboards_keys_and_refuses_everyone_else)
     kprintf("    as an agent: %s\n", as_agent == 0 ? "refused" : "no window for it");
     log = read_log();
     KCHECK(strstr(log, "key ") == NULL);
+    thread_sleep_ms(800);
+
+    /* A window of root's has the keys (`sudo files`): nothing typed into
+     * it, nor anywhere else. */
+    vfs_unlink(KEYS_FILE);
+    const char *root_target_argv[] = { "wmtest", "keys-target", ROOT_NAME };
+    struct process *root_target = run_wmtest(root_target_argv, 3, AS_ROOT);
+    KCHECK(root_target != NULL);
+    KCHECK(wait_file(ROOT_UP, 10000));
+    thread_sleep_ms(800);
+    click_space();
+    thread_sleep_ms(500);
+    KCHECK(strstr(read_log_of(ROOT_KEYS), "key ") == NULL);
+    KCHECK(strstr(read_log_of(ROOT_KEYS), "focus 1") != NULL);   /* it had the keys */
+    KCHECK(strstr(read_log(), "key ") == NULL);
+    put_mark(ROOT_DONE);
+    KCHECK_EQ(finish(root_target, 15000), 0);
+    thread_sleep_ms(800);
 
     /* The desktop's own Run box has the keys: nothing typed. */
+    vfs_unlink(KEYS_FILE);
+    click_space();                      /* the target has the keys again: typed */
+    thread_sleep_ms(500);
+    KCHECK_EQ(count_lines(read_log(), SPACE_PRESS), 1);
     vfs_unlink(KEYS_FILE);
     input_report_key(KEY_LEFT_SUPER, true);
     thread_sleep_ms(30);

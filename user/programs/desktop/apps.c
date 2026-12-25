@@ -217,6 +217,28 @@ int command_split(char *line, const char **argv, size_t *argc)
     return 0;
 }
 
+/* Is argv the system's on-screen keyboard ("vkeyboard", "/bin/vkeyboard",
+ * with --dock or --float or nothing after the program's own word)? Then it starts the one way every
+ * start of it goes (vkeys.c: one at a time, the running one shown), and
+ * *err says how that went. Any other argument: -EINVAL. */
+static bool keyboard_launch(const char *program, const char *const *argv, size_t argc,
+                            int *err)
+{
+    if (strcmp(program, "vkeyboard") != 0 && strcmp(program, WM_KEYBOARD_PROGRAM) != 0)
+        return false;
+    uint32_t how = WM_KEYBOARD_AS_SAVED;
+    if (argc == 2 && strcmp(argv[1], "--dock") == 0)
+        how = WM_KEYBOARD_DOCKED;
+    else if (argc == 2 && strcmp(argv[1], "--float") == 0)
+        how = WM_KEYBOARD_FLOATING;
+    else if (argc != 1) {
+        *err = -EINVAL;
+        return true;
+    }
+    *err = vkeys_keyboard_start(0, how);
+    return true;
+}
+
 int program_launch(const char *command_line)
 {
     char copy[TEXT_MAX];
@@ -226,6 +248,8 @@ int program_launch(const char *command_line)
     size_t argc;
     int err = command_split(copy, argv, &argc);
     if (err < 0)
+        return err;
+    if (keyboard_launch(argv[0], argv, argc, &err))
         return err;
     /* If it is one of ours, it gets its icon and name. */
     int app = -1;
@@ -239,6 +263,9 @@ int program_launch(const char *command_line)
 
 int program_launch_argv(const char *program, const char *const *argv, size_t argc)
 {
+    int err;
+    if (argc >= 1 && keyboard_launch(program, argv, argc, &err))
+        return err;
     int64_t pid = program_launch_argv_pid(program, argv, argc);
     return pid < 0 ? (int)pid : 0;
 }

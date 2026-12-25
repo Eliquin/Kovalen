@@ -29,8 +29,11 @@
  *
  * The High contrast card is person-only (KUI_PERSON_ONLY, docs/AI.md
  * 3.1; the owner, 23 December 2026): an agent that turned high contrast
- * off could leave someone unable to see what it does next. The other
- * choices stay open to agents, as before.
+ * off could leave someone unable to see what it does next. So is the
+ * Typing card: the desktop starts the keyboard only right after the
+ * person's own press in Settings (wm/protocol.h WM_KEYBOARD_START), and
+ * an agent can't press "Open" for them either. The other choices stay
+ * open to agents, as before.
  */
 #include "settingsapp.h"
 
@@ -76,7 +79,7 @@ static void view(kui_ui *ui)
     part_note(ui, "Every window changes at once; the desktop within two seconds.");
 
     part_heading(ui, "Typing");
-    part_card_open(ui, "typing");
+    part_card_open_flags(ui, "typing", KUI_PERSON_ONLY);
     part_action(ui, "Virtual keyboard",
                 "A keyboard on the screen: click or touch its keys, or rest the pointer on "
                 "them, to type into the window you were using", "Open", ID_KEYBOARD, 0,
