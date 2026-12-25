@@ -264,11 +264,13 @@ static int v2_check(const char *program, const char *a0, const char *a1)
 KTEST(root_dialog_v2_takes_only_a_boot_image_program_text)
 {
     /* The boot image's programs, with arguments as the person typed them. */
-    KCHECK_EQ(v2_check("/bin/spin", "sleep", NULL), 0);
-    KCHECK_EQ(v2_check("/bin/taskmgr", "--page", "processes"), 0);
-    KCHECK_EQ(v2_check("/bin/hello", NULL, NULL), 0);
-    KCHECK_EQ(v2_check("/bin/kosh", "-c", "x"), -EPERM);         /* a shell: owner, 25 Dec 2026 */
-    KCHECK_EQ(v2_check("/bin/notepad", "/home/ann/todo list.txt", NULL), -EPERM);  /* writes */
+    KCHECK_EQ(v2_check("/bin/taskmgr", "--service", "netk"), 0);
+    KCHECK_EQ(v2_check("/bin/files", "/home/ann/my folder", NULL), 0);
+    KCHECK_EQ(v2_check("/bin/service", "restart", "netk"), 0);
+    /* Not on the owner's allow-list (25 December 2026). */
+    KCHECK_EQ(v2_check("/bin/spin", "sleep", NULL), -EPERM);
+    KCHECK_EQ(v2_check("/bin/kosh", "-c", "x"), -EPERM);
+    KCHECK_EQ(v2_check("/bin/notepad", "/home/ann/todo list.txt", NULL), -EPERM);
     KCHECK(rootrun_request2_terminated(&v2));
     /* Path tricks: up and out, a folder under /bin, a relative or bare
      * name (which would fall back to an installed app), an installed
@@ -290,12 +292,12 @@ KTEST(root_dialog_v2_takes_only_a_boot_image_program_text)
         strlcpy(path + 5, own[i], sizeof path - 5);
         KCHECK_EQ(v2_check(path, NULL, NULL), -EPERM);
     }
-    KCHECK_EQ(v2_check("/bin/desktop2", NULL, NULL), 0);   /* only those names */
+    KCHECK_EQ(v2_check("/bin/desktop2", NULL, NULL), -EPERM);  /* nor anything off the list */
     /* An argument the dialog can't show as it is (a right-to-left mark, a
      * control character, broken UTF-8). */
-    KCHECK_EQ(v2_check("/bin/spin", "a\xE2\x80\xAE" "b", NULL), -EPERM);
-    KCHECK_EQ(v2_check("/bin/spin", "ok", "a\nb"), -EPERM);
-    KCHECK_EQ(v2_check("/bin/spin", "\xFF", NULL), -EPERM);
+    KCHECK_EQ(v2_check("/bin/files", "a\xE2\x80\xAE" "b", NULL), -EPERM);
+    KCHECK_EQ(v2_check("/bin/files", "ok", "a\nb"), -EPERM);
+    KCHECK_EQ(v2_check("/bin/files", "\xFF", NULL), -EPERM);
     /* Malformed: standard handles asked for, an unused argument not
      * empty, too many, another job, version or reserved word. */
     const char *why;
@@ -549,55 +551,67 @@ KTEST(root_dialog_v2_start_logs_every_argument)
         KCHECK_EQ(strcmp(rebuilt[a], args[a]), 0);
 }
 
-/* Owner, 25 December 2026 ("block interpreters"): every boot-image program
- * that runs scripts or code, starts other programs, or writes files its
- * arguments name is refused by the kernel, each with its rule; so are the
- * test switches. A plain program still passes. */
-KTEST(root_dialog_v2_refuses_interpreters_and_file_writers)
+/* Owner, 25 December 2026: only the short allow-list runs as root - each
+ * allowed program passes; everything else (interpreters, file tools,
+ * network servers, fsck, a crash test, an unknown name) is refused by the
+ * allow-list's own rule. The arguments' rules: test switches, Settings'
+ * job switches, and the switches that write a file the argument names. */
+static int v2_rule(const char *program, const char *a, const char *b, const char *c,
+                   const char **why)
 {
-    static const char *const code[] = { "lua", "kui-lua", "sqlite3", "kosh", "sh",
-                                        "terminal", "su", "sudo" };
-    static const char *const writes[] = { "fetch", "cp", "mv", "rm", "ln", "chmod", "chown",
-                                          "touch", "mkdir", "rmdir", "minigzip", "kondensar",
-                                          "kondensar-app", "notepad", "paint", "imgview",
-                                          "recorder" };
     static struct login_root_run2 r;
-    const char *why;
-    for (size_t i = 0; i < sizeof code / sizeof code[0] + sizeof writes / sizeof writes[0];
-         i++) {
-        bool is_code = i < sizeof code / sizeof code[0];
-        const char *name = is_code ? code[i] : writes[i - sizeof code / sizeof code[0]];
-        memset(&r, 0, sizeof r);
-        r.version = LOGIN_ROOT_RUN_VERSION2;
-        r.job = LOGIN_ROOT_JOB_PROGRAM;
-        for (int k = 0; k < 3; k++)
-            r.std[k] = PIPE_SPAWN_INHERIT;
-        strlcpy(r.program, "/bin/", sizeof r.program);
-        strlcpy(r.program + 5, name, sizeof r.program - 5);
-        why = NULL;
-        KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
-        KCHECK(why != NULL && strcmp(why, is_code ? LOGIN_ROOT_RULE_CODE
-                                                  : LOGIN_ROOT_RULE_WRITES) == 0);
-        KCHECK(!login_root_program_ok(r.program));
-    }
     memset(&r, 0, sizeof r);
     r.version = LOGIN_ROOT_RUN_VERSION2;
     r.job = LOGIN_ROOT_JOB_PROGRAM;
     for (int k = 0; k < 3; k++)
         r.std[k] = PIPE_SPAWN_INHERIT;
-    strlcpy(r.program, "/bin/taskmgr", sizeof r.program);
-    r.argc = 2;
-    strlcpy(r.args[0], "--golden-out", sizeof r.args[0]);
-    strlcpy(r.args[1], "/bin", sizeof r.args[1]);
-    why = NULL;
-    KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
-    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_TEST) == 0);
-    strlcpy(r.args[0], "--selftest", sizeof r.args[0]);
-    KCHECK_EQ(rootrun_request2_program(&r, &why), -EPERM);
-    strlcpy(r.args[0], "sleep", sizeof r.args[0]);
-    r.argc = 1;
-    r.args[1][0] = '\0';
-    strlcpy(r.program, "/bin/spin", sizeof r.program);
-    KCHECK_EQ(rootrun_request2_program(&r, &why), 0);
+    strlcpy(r.program, program, sizeof r.program);
+    const char *args[3] = { a, b, c };
+    for (int k = 0; k < 3 && args[k] != NULL; k++) {
+        strlcpy(r.args[k], args[k], sizeof r.args[k]);
+        r.argc++;
+    }
+    *why = NULL;
+    return rootrun_request2_program(&r, why);
 }
 
+KTEST(root_dialog_v2_runs_only_the_allow_list)
+{
+    const char *why;
+    static const char *const allowed[] = { "/bin/taskmgr", "/bin/settings", "/bin/files",
+                                           "/bin/disks", "/bin/sysmon", "/bin/service",
+                                           "/bin/power", "/bin/reboot", "/bin/shutdown" };
+    for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
+        KCHECK_EQ(v2_rule(allowed[i], NULL, NULL, NULL, &why), 0);
+        KCHECK(login_root_program_ok(allowed[i]));
+    }
+    static const char *const refused[] = { "/bin/lua", "/bin/fetch", "/bin/httpd", "/bin/nc",
+                                           "/bin/fsck", "/bin/crashme", "/bin/no-such-thing",
+                                           "/bin/kui-lua", "/bin/sqlite3", "/bin/kosh",
+                                           "/bin/sudo", "/bin/su", "/bin/terminal",
+                                           "/bin/cp", "/bin/rm", "/bin/notepad", "/bin/spin" };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        KCHECK_EQ(v2_rule(refused[i], NULL, NULL, NULL, &why), -EPERM);
+        KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_ALLOWED) == 0);
+    }
+    KCHECK_EQ(v2_rule("/bin/initk", NULL, NULL, NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_SERVICE) == 0);
+    /* The arguments. */
+    KCHECK_EQ(v2_rule("/bin/taskmgr", "--golden-out", "/bin", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_TEST) == 0);
+    KCHECK_EQ(v2_rule("/bin/files", "--selftest-links", "/tmp", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_TEST) == 0);
+    KCHECK_EQ(v2_rule("/bin/settings", "--install-app", "/tmp/x.kapp", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_JOBS) == 0);
+    KCHECK_EQ(v2_rule("/bin/settings", "--delete-account", "ann", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_JOBS) == 0);
+    KCHECK_EQ(v2_rule("/bin/sysmon", "--report", "/bin/x", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_WRITES) == 0);
+    KCHECK_EQ(v2_rule("/bin/power", "report", "/bin/x", NULL, &why), -EPERM);
+    KCHECK(why != NULL && strcmp(why, LOGIN_ROOT_RULE_WRITES) == 0);
+    KCHECK_EQ(v2_rule("/bin/power", "report", "30", "/etc/x", &why), -EPERM);
+    KCHECK_EQ(v2_rule("/bin/power", "report", "30", NULL, &why), 0);
+    KCHECK_EQ(v2_rule("/bin/power", "balanced", NULL, NULL, &why), 0);
+    KCHECK_EQ(v2_rule("/bin/sysmon", "--print", "cpu", NULL, &why), 0);
+    KCHECK_EQ(v2_rule("/bin/settings", NULL, NULL, NULL, &why), 0);
+}

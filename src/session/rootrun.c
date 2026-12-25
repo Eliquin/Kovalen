@@ -444,16 +444,18 @@ int rootrun_request2_program(const struct login_root_run2 *r, const char **why)
                               "as root from the root dialog";
         return -EPERM;
     }
+    const char *args[LOGIN_ROOT2_ARGS_MAX];
     for (size_t i = 0; i < r->argc; i++) {
         if (!shown_text_ok(r->args[i])) {
             *why = "an argument holds characters the dialog can't show as they are";
             return -EPERM;
         }
-        const char *rule = login_root_argument_rule(r->args[i]);
-        if (rule != NULL) {
-            *why = rule;
-            return -EPERM;
-        }
+        args[i] = r->args[i];
+    }
+    const char *rule = login_root_arguments_rule(r->program + 5, args, r->argc);
+    if (rule != NULL) {
+        *why = rule;
+        return -EPERM;
     }
     return 0;
 }

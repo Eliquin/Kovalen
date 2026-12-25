@@ -466,44 +466,36 @@ static inline bool login_root_name_in(const char *name, const char *const *list)
     return false;
 }
 
-/* The rules naming programs of the boot image a root job may never start
- * (K539), each with its words (the kernel logs them, the dialog and Task
- * Manager say them):
- *   - the session's and the services' own, which the kernel and initk
- *     start with rights of their own;
- *   - (owner, 25 December 2026: "block interpreters") the programs that
- *     run scripts or code given to them - a script the person can't read
- *     in the dialog would run as root - and those that start other
- *     programs (su, sudo, a shell, the terminal);
- *   - the programs that write, move or delete files their arguments name
- *     (or fetch them from the network), so a line can't overwrite a
- *     system file as root.
- * NULL: no rule names it. */
+/* Which programs of the boot image a root job may start (K539), each
+ * refusal with the words of the rule that decided (the kernel logs them,
+ * the dialog and Task Manager say them):
+ *   - the session's and the services' own never (the kernel and initk
+ *     start them with rights of their own);
+ *   - otherwise only the short allow-list (owner, 25 December 2026):
+ *     Task Manager, Settings, Files, Disks, System Monitor and the
+ *     service and power tools. No interpreter, shell, su/sudo or file
+ *     tool is on it: a script or a file the person can't read in the
+ *     dialog can't run or be written as root this way.
+ * NULL: allowed (the arguments are checked by login_root_arguments_rule). */
 #define LOGIN_ROOT_RULE_SERVICE "the session's and the services' own programs never start as a " \
                                 "root task"
-#define LOGIN_ROOT_RULE_CODE    "programs that run scripts or code given to them can't be run " \
-                                "as administrator; use sudo in a terminal"
-#define LOGIN_ROOT_RULE_WRITES  "programs that write files their arguments name can't be run " \
-                                "as administrator; use sudo in a terminal"
+#define LOGIN_ROOT_RULE_ALLOWED "only Task Manager, Settings, Files, Disks, System Monitor and " \
+                                "the service and power tools can be run as administrator; use " \
+                                "sudo in a terminal for others"
 static inline const char *login_root_program_rule(const char *name)
 {
     static const char *const services[] = {
         "initk", "securityk", "sessionk", "accountk", "netk", "diskk", "desktop", "login",
         "portalk", 0,
     };
-    static const char *const code[] = {
-        "lua", "kui-lua", "sqlite3", "kosh", "sh", "terminal", "su", "sudo", 0,
-    };
-    static const char *const writes[] = {
-        "fetch", "cp", "mv", "rm", "ln", "chmod", "chown", "touch", "mkdir", "rmdir",
-        "minigzip", "kondensar", "kondensar-app", "notepad", "paint", "imgview", "recorder", 0,
+    static const char *const allowed[] = {
+        "taskmgr", "settings", "files", "disks", "sysmon", "service", "power", "reboot",
+        "shutdown", 0,
     };
     if (login_root_name_in(name, services))
         return LOGIN_ROOT_RULE_SERVICE;
-    if (login_root_name_in(name, code))
-        return LOGIN_ROOT_RULE_CODE;
-    if (login_root_name_in(name, writes))
-        return LOGIN_ROOT_RULE_WRITES;
+    if (!login_root_name_in(name, allowed))
+        return LOGIN_ROOT_RULE_ALLOWED;
     return 0;
 }
 
@@ -512,23 +504,73 @@ static inline bool login_root_program_refused(const char *name)
     return login_root_program_rule(name) != 0;
 }
 
-/* An argument no root job may carry: the programs' test switches, which
- * write where they are told (--golden-out DIR) or run test code
- * (--selftest). NULL if it may. */
-#define LOGIN_ROOT_RULE_TEST "test switches (--selftest, --golden-out) can't be used as " \
-                             "administrator"
-static inline const char *login_root_argument_rule(const char *arg)
+/* Does `arg` start with `prefix`? */
+static inline bool login_root_starts(const char *arg, const char *prefix)
 {
-    static const char *const prefixes[] = { "--selftest", "--golden-out", 0 };
-    for (unsigned i = 0; prefixes[i] != 0; i++) {
-        const char *a = prefixes[i], *b = arg;
-        while (*a != '\0' && *a == *b) {
-            a++;
-            b++;
-        }
-        if (*a == '\0')
-            return LOGIN_ROOT_RULE_TEST;
+    while (*prefix != '\0' && *prefix == *arg) {
+        prefix++;
+        arg++;
     }
+    return *prefix == '\0';
+}
+
+/* Is `a` exactly `b`? */
+static inline bool login_root_same(const char *a, const char *b)
+{
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* The arguments an allowed program may not be given as root (K539
+ * review), each with its rule; NULL if they may all be:
+ *   - any program: the test switches (--selftest..., --golden-out...),
+ *     which run test code and write where they are told;
+ *   - settings: its app and account switches - those are the root
+ *     dialog's own jobs (version 1's list), with their own checks;
+ *   - sysmon --report FILE and `power report [SECONDS] FILE`: they write
+ *     the file their argument names.
+ * (Files' FOLDER only opens a window there and --properties shows one;
+ * taskmgr's --service and service's words name services, which initk
+ * checks; --json and --print only print.) */
+#define LOGIN_ROOT_RULE_TEST   "test switches (--selftest, --golden-out) can't be used as " \
+                               "administrator"
+#define LOGIN_ROOT_RULE_JOBS   "Settings' app and account switches are root dialog jobs of " \
+                               "their own, not a program to run as administrator"
+#define LOGIN_ROOT_RULE_WRITES "switches that write a file their argument names can't be used " \
+                               "as administrator"
+static inline const char *login_root_arguments_rule(const char *name, const char *const *args,
+                                                    unsigned count)
+{
+    static const char *const settings_jobs[] = {
+        "--install-app", "--uninstall-app", "--create-account", "--delete-account",
+        "--no-window", "--delete-data", "--delete-home", "--expect", "--sha256", 0,
+    };
+    bool settings = login_root_same(name, "settings");
+    bool sysmon = login_root_same(name, "sysmon");
+    bool power = login_root_same(name, "power");
+    for (unsigned i = 0; i < count; i++) {
+        if (login_root_starts(args[i], "--selftest") || login_root_starts(args[i], "--golden-out"))
+            return LOGIN_ROOT_RULE_TEST;
+        for (unsigned k = 0; settings && settings_jobs[k] != 0; k++)
+            if (login_root_starts(args[i], settings_jobs[k]))
+                return LOGIN_ROOT_RULE_JOBS;
+        if (sysmon && login_root_starts(args[i], "--report"))
+            return LOGIN_ROOT_RULE_WRITES;
+    }
+    /* power report [SECONDS] [FILE]: anything after "report" that isn't
+     * a number of seconds is a file to write. */
+    if (power && count > 0 && login_root_same(args[0], "report"))
+        for (unsigned i = 1; i < count; i++) {
+            const char *a = args[i];
+            bool digits = a[0] != '\0';
+            for (; *a != '\0'; a++)
+                digits = digits && *a >= '0' && *a <= '9';
+            if (!digits)
+                return LOGIN_ROOT_RULE_WRITES;
+        }
     return 0;
 }
 

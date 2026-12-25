@@ -1295,15 +1295,15 @@ static void test_root(void)
 static void test_root_program(void)
 {
     static struct rootask r;
-    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin sleep \"two words\"");
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep \"two words\"");
     CHECK(r.phase == ROOTASK_ASKING);
     CHECK(strcmp(r.ok_label, "Run") == 0);
-    CHECK(strstr(r.what, "Run as root: /bin/spin") != NULL);
+    CHECK(strstr(r.what, "Run as root: /bin/files") != NULL);
     CHECK(strstr(r.what, "\nArgument 1: \"sleep\"") != NULL);
     CHECK(strstr(r.what, "\nArgument 2: \"two words\"") != NULL);
     CHECK(rootask_what_height(&r) >= 48);            /* three lines */
-    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/spin"));
-    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin sleep");
+    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/files"));
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep");
     start_gives = 0;
     /* An agent's OK and typing count for nothing. */
     root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "toor", KUI_EDIT_SUBMIT);
@@ -1315,14 +1315,14 @@ static void test_root_program(void)
     CHECK(strcmp(started_password, "root pw") == 0);
     CHECK(all_zero(r.password, sizeof r.password));
     CHECK(r.phase == ROOTASK_DONE && r.status == 0);
-    CHECK(strstr(r.info, "Started /bin/spin as root (process 4242)") != NULL);
+    CHECK(strstr(r.info, "Started /bin/files as root (process 4242)") != NULL);
     CHECK_EQ(r.poll_timer, 0);                       /* nothing to wait for */
     /* Refused at once, the rule named, Close only: not the boot image's
      * /bin, a path trick, an installed app, a bare name, a service's own,
      * a broken command line. */
     static const char *const refused[] = {
         "/tmp/x", "/bin/../tmp/x", "/bin/sub/x", "/InstalledApps/snake/snake", "spin",
-        "/bin/.hidden", "/bin/initk", "/bin/portalk", "\"/bin/spin", "",
+        "/bin/.hidden", "/bin/initk", "/bin/portalk", "\"/bin/files", "",
     };
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
         if (refused[i][0] == '\0') {
@@ -1343,16 +1343,16 @@ static void test_root_program(void)
     /* Owner, 25 December 2026: interpreters, shells and file writers are
      * refused with the kernel's words, before the password. */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");
-    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_CODE) != NULL);
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/fetch https://example.org -o /bin/x");
-    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_WRITES) != NULL);
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/taskmgr --golden-out /bin");
     CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_TEST) != NULL);
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/tmp/x");
     CHECK(strstr(r.info, "/bin/NAME") != NULL);
     /* The kernel refused where the dialog didn't (the file opened is not
      * the boot image's): said, Close only. */
-    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin");
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
     start_gives = -EPERM;
     root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
     CHECK_EQ(start_calls, 1);
@@ -1360,17 +1360,17 @@ static void test_root_program(void)
     CHECK(strstr(r.info, "kernel refused") != NULL);
     /* An argument of spaces, or with spaces at its edges, is shown in
      * quotes: it can't pass for another line or argument (review 5c). */
-    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin \"   \" \" x \"");
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files \"   \" \" x \"");
     CHECK(r.phase == ROOTASK_ASKING);
     CHECK(strstr(r.what, "\nArgument 1: \"   \"\nArgument 2: \" x \"") != NULL);
     /* Bidi and zero-width characters: refused with the kernel's own rule
      * (review 5b), not as "a control character". */
     static const char *const unshowable[] = {
-        "/bin/spin a\xE2\x80\xAE" "b",             /* U+202E right-to-left override */
-        "/bin/spin a\xE2\x80\x8B" "b",             /* U+200B zero-width space */
-        "/bin/spin a\xEF\xBB\xBF" "b",             /* U+FEFF */
-        "/bin/spin a\xC0\xAF" "b",                  /* an overlong '/' */
-        "/bin/spin a\xED\xA0\x80" "b",             /* a surrogate */
+        "/bin/files a\xE2\x80\xAE" "b",             /* U+202E right-to-left override */
+        "/bin/files a\xE2\x80\x8B" "b",             /* U+200B zero-width space */
+        "/bin/files a\xEF\xBB\xBF" "b",             /* U+FEFF */
+        "/bin/files a\xC0\xAF" "b",                  /* an overlong '/' */
+        "/bin/files a\xED\xA0\x80" "b",             /* a surrogate */
     };
     for (size_t i = 0; i < sizeof unshowable / sizeof unshowable[0]; i++) {
         root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, unshowable[i]);
@@ -1384,10 +1384,10 @@ static void test_root_program(void)
     {
         static char line[FILE_PATH_MAX];
         size_t longest = 0, over = 0;
-        for (size_t width = 1; width <= 38 && over == 0; width++) {   /* 9 + 6 * 40 < 256 */
+        for (size_t width = 1; width <= 38 && over == 0; width++) {   /* 10 + 6 * 40 < 256 */
             for (size_t extra = 0; extra < 6 && over == 0; extra++) {
                 /* arguments 1..extra are one W longer than the rest */
-                size_t used = (size_t)snprintf(line, sizeof line, "/bin/spin");
+                size_t used = (size_t)snprintf(line, sizeof line, "/bin/files");
                 for (size_t a = 0; a < 6; a++) {
                     line[used++] = ' ';
                     size_t n = width + (a < extra ? 1 : 0);
@@ -1415,7 +1415,7 @@ static void test_root_program(void)
         CHECK(longest > 0 && over == longest + 1);
     }
     /* A wrong password: asked again, as for any job. */
-    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/spin");
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
     start_gives = -EACCES;
     root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "nope", KUI_EDIT_SUBMIT);
     CHECK(r.phase == ROOTASK_ASKING);

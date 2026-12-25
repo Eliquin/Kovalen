@@ -156,14 +156,17 @@ void rootask_read_command(struct rootask *r)
                       "root dialog's rule)");
             return;
         }
-    for (uint32_t a = 0; a < r->run.argument_count; a++) {
-        const char *rule = login_root_argument_rule(r->run.arguments[a]);
-        if (rule != NULL) {
-            char why[160];
-            snprintf(why, sizeof why, "%s (the root dialog's rule)", rule);
-            refuse(r, why);
-            return;
-        }
+    const char *args[STARTUP_ARGS_MAX];
+    uint32_t count = r->run.argument_count < STARTUP_ARGS_MAX ? r->run.argument_count
+                                                              : STARTUP_ARGS_MAX;
+    for (uint32_t a = 0; a < count; a++)
+        args[a] = r->run.arguments[a];
+    const char *arg_rule = login_root_arguments_rule(r->run.program + 5, args, count);
+    if (arg_rule != NULL) {
+        char why[160];
+        snprintf(why, sizeof why, "%s (the root dialog's rule)", arg_rule);
+        refuse(r, why);
+        return;
     }
     int32_t lines = what_lines(r->what);
     if (lines > ROOTASK_WHAT_LINES) {

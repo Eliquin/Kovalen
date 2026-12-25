@@ -19,8 +19,8 @@
  *              program hears 0.
  *   delete     the right password: the account is gone; 0 again.
  *
- * desktop_root_dialog_runs_a_system_program_as_root (K539): "/bin/spin
- * sleep" with root's password is started as root, detached (nobody's
+ * desktop_root_dialog_runs_a_system_program_as_root (K539): "/bin/taskmgr"
+ * (on the owner's allow-list) with root's password is started as root, detached (nobody's
  * child, working folder /), and the program hears 0 at once; a path trick
  * ("/bin/../tmp/x") and an installed app's program are refused in the
  * window before any password (-EPERM, exit 13), nothing started. Each
@@ -253,23 +253,23 @@ KTEST(desktop_root_dialog_creates_and_deletes_an_account_with_roots_password)
     homes_session_begin("root", UID_ROOT, home);    /* the tests' own session again */
 }
 
-/* The live spin processes started as root by nobody (rootrun's detached
+/* The live Task Managers started as root by nobody (rootrun's detached
  * start), their pids in `pids`. */
-static size_t root_spins(int64_t *pids, size_t max)
+static size_t root_started(int64_t *pids, size_t max)
 {
     static struct process_info list[256];
     size_t n = process_snapshot(list, 256), found = 0;
     for (size_t i = 0; i < n; i++)
-        if (strcmp(list[i].name, "spin") == 0 && list[i].state == PROCESS_ALIVE &&
+        if (strcmp(list[i].name, "taskmgr") == 0 && list[i].state == PROCESS_ALIVE &&
             list[i].uid == UID_ROOT && list[i].parent_pid == 0 && found < max)
             pids[found++] = list[i].pid;
     return found;
 }
 
-static void kill_root_spins(void)
+static void kill_root_started(void)
 {
     int64_t pids[16];
-    size_t n = root_spins(pids, 16);
+    size_t n = root_started(pids, 16);
     for (size_t i = 0; i < n; i++) {
         struct process *p = process_find(pids[i]);
         if (p != NULL) {
@@ -293,7 +293,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     uint64_t events_before = security_events_last();
     bool password_set = account_check_password("root", ROOT_TEST_PASSWORD, NULL) == 0 ||
                         account_set_password("root", ROOT_TEST_PASSWORD) == 0;
-    kill_root_spins();
+    kill_root_started();
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     int64_t pids[16];
@@ -313,7 +313,7 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
         thread_sleep_ms(1500);
         tap(KEY_ESCAPE);
         refused_code[i] = finish(asking, 10000);
-        refused_started[i] = root_spins(pids, 16);
+        refused_started[i] = root_started(pids, 16);
     }
 
     /* Allowed: started as root, detached; the program hears 0 when it has
@@ -325,12 +325,12 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     char cwd[FILE_PATH_MAX] = "";
     int code = -1;
     if (desktop != NULL) {
-        struct process *asking = ask("5", "/bin/spin sleep", false);
+        struct process *asking = ask("5", "/bin/taskmgr", false);
         shown = asking != NULL && dialog_up();
         type(ROOT_TEST_PASSWORD);
         tap(KEY_ENTER);
         for (int waited = 0; waited < 100 && started == 0; waited++) {
-            started = root_spins(pids, 16);
+            started = root_started(pids, 16);
             if (started == 0)
                 thread_sleep_ms(100);
         }
@@ -346,9 +346,9 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
         thread_sleep_ms(1500);          /* the window shows it started */
         tap(KEY_ESCAPE);
         code = finish(asking, 10000);
-        after = root_spins(pids, 16);   /* runs on after the dialog */
+        after = root_started(pids, 16);   /* runs on after the dialog */
     }
-    kill_root_spins();
+    kill_root_started();
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
         thread_sleep_ms(100);
     int portals = portals_alive();

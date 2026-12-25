@@ -1447,18 +1447,21 @@ carries this into apps:
   starting with `.`; no other folder, no `..`, no installed app) and not
   the session's or the services' own (initk, securityk, sessionk,
   accountk, netk, diskk, desktop, login, portalk;
-  `login_root_program_ok`). The owner decided (25 December 2026, "block
-  interpreters") that no program that runs scripts or code given to it,
-  or starts other programs, runs this way (lua, kui-lua, sqlite3, kosh,
-  sh, terminal, su, sudo: "programs that run scripts or code given to
-  them can't be run as administrator; use sudo in a terminal"), nor one
-  that writes files its arguments name (fetch, cp, mv, rm, ln, chmod,
-  chown, touch, mkdir, rmdir, minigzip, kondensar, kondensar-app,
-  notepad, paint, imgview, recorder), nor any line with a test switch
-  (`--selftest`, `--golden-out`). The rules and their words are one
-  table in abi/syscall.h (`login_root_program_rule`,
-  `login_root_argument_rule`), used by the kernel, portalk and Task
-  Manager alike. The dialog shows each argument in quotes (spaces at
+  `login_root_program_ok`). The owner decided (25 December 2026) that only a short
+  allow-list runs this way: Task Manager, Settings, Files, Disks, System
+  Monitor and the service and power tools (`taskmgr`, `settings`,
+  `files`, `disks`, `sysmon`, `service`, `power`, `reboot`,
+  `shutdown`); everything else is refused with that rule's own words
+  ("only Task Manager, Settings, Files, Disks, System Monitor and the
+  service and power tools can be run as administrator; use sudo in a
+  terminal for others") - so no interpreter, shell, su/sudo, file tool
+  or server. Their arguments are checked too: no test switch
+  (`--selftest...`, `--golden-out...`), none of Settings' app and
+  account switches (those are the dialog's own jobs), and no switch that
+  writes a file its argument names (`sysmon --report FILE`, `power
+  report [SECONDS] FILE`). The rules and their words are one table in
+  abi/syscall.h (`login_root_program_rule`, `login_root_arguments_rule`),
+  used by the kernel, portalk and Task Manager alike. The dialog shows each argument in quotes (spaces at
   its edges can't pass for another argument), checks each with the
   kernel's own "shown as it is" rule (`login_root_text_shown_ok`: valid
   UTF-8, no control, bidi or zero-width characters), and refuses a line

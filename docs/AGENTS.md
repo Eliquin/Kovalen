@@ -309,11 +309,12 @@ actions are ignored.
 
 The same holds for version 2's "run this program as root" (K539, Task
 Manager's "Create this task with administrative privileges"): the same
-call, refused to an agent by both gates (agenttest checks both jobs). Even for the person it never starts an interpreter, a
-shell, su or sudo, or a program that writes files its arguments name
-(owner, 25 December 2026: "block interpreters"; abi/syscall.h
-`login_root_program_rule`), so no script hidden behind a path can run
-as root from a dialog.
+call, refused to an agent by both gates (agenttest checks both jobs). Even for the person it starts only a short allow-list
+(owner, 25 December 2026: Task Manager, Settings, Files, Disks, System
+Monitor and the service and power tools; abi/syscall.h
+`login_root_program_rule`), with no test, job or file-writing switch
+(`login_root_arguments_rule`), so no interpreter, shell or script
+hidden behind a path can run as root from a dialog.
 And an agent never acts in a **window of a program running as root**:
 kui's `agent_gate` (user/kui/core.c), the one door every agent action
 into a window goes through, refuses them all there ("agents never act in

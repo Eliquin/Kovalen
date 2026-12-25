@@ -1684,24 +1684,29 @@ static void test_live(void)
     CHECK(app_run_command_as_root("initk", why, sizeof why) == -EINVAL);
     CHECK(strstr(why, "part of the system") != NULL);
     CHECK(app_run_command_as_root("notepad \"x", why, sizeof why) == -EINVAL);
-    /* Owner, 25 December 2026: no interpreter, shell or file writer runs
-     * as root from here - refused before the dialog, the rule named. */
-    static const char *const code[] = { "lua /tmp/x.lua", "kui-lua", "sqlite3 /tmp/db",
-                                        "kosh -c ls", "terminal", "sudo ls", "su" };
-    for (size_t i = 0; i < sizeof code / sizeof code[0]; i++) {
-        CHECK(app_run_command_as_root(code[i], why, sizeof why) == -EPERM);
-        CHECK(strstr(why, "run scripts or code given to them can't be run as administrator; "
-                          "use sudo in a terminal") != NULL);
-    }
-    static const char *const writes[] = { "fetch https://x/ -o /bin/x", "cp /tmp/a /bin/b",
-                                          "rm /etc/x", "notepad /etc/passwd", "minigzip x" };
-    for (size_t i = 0; i < sizeof writes / sizeof writes[0]; i++) {
-        CHECK(app_run_command_as_root(writes[i], why, sizeof why) == -EPERM);
-        CHECK(strstr(why, "write files their arguments name") != NULL);
+    /* Owner, 25 December 2026: only the short allow-list runs as root -
+     * everything else refused before the dialog, the allow-list's rule
+     * named; the arguments' rules too. */
+    static const char *const others[] = { "lua /tmp/x.lua", "kui-lua", "sqlite3 /tmp/db",
+                                          "kosh -c ls", "terminal", "sudo ls", "su",
+                                          "fetch https://x/ -o /bin/x", "cp /tmp/a /bin/b",
+                                          "notepad /etc/passwd", "httpd", "nc", "fsck",
+                                          "crashme", "spin sleep" };
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
+        CHECK(app_run_command_as_root(others[i], why, sizeof why) == -EPERM);
+        CHECK(strstr(why, "only Task Manager, Settings, Files, Disks, System Monitor and the "
+                          "service and power tools can be run as administrator") != NULL);
     }
     CHECK(app_run_command_as_root("taskmgr --golden-out /bin", why, sizeof why) == -EPERM);
     CHECK(strstr(why, "test switches") != NULL);
-    CHECK(app_run_command_as_root("spin a\xE2\x80\xAE" "b", why, sizeof why) == -EPERM);
+    CHECK(app_run_command_as_root("settings --install-app /tmp/x.kapp", why, sizeof why) ==
+          -EPERM);
+    CHECK(strstr(why, "root dialog jobs of their own") != NULL);
+    CHECK(app_run_command_as_root("sysmon --report /bin/x", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "write a file their argument names") != NULL);
+    CHECK(app_run_command_as_root("power report 30 /etc/x", why, sizeof why) == -EPERM);
+    CHECK(strstr(why, "write a file their argument names") != NULL);
+    CHECK(app_run_command_as_root("files a\xE2\x80\xAE" "b", why, sizeof why) == -EPERM);
     CHECK(strstr(why, "can't show as they are") != NULL);
     /* The answers, each said in words. */
     static const struct { int status; const char *words; } answers[] = {
@@ -2037,7 +2042,7 @@ static void test_window(void)
     CHECK(kui_rect_of(ui, admin, &admin_rect) && admin_rect.w > 0);
     CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);  /* the person's */
     CHECK_EQ(win_act(a, admin, KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
-    static const char as_root[] = "spin sleep";
+    static const char as_root[] = "sysmon";
     CHECK_EQ(kui_act_text(ui, field, "/tmp/evil", 9, KUI_SOURCE_PERSON, 0), 0);
     win_step(a);
     CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
@@ -2049,12 +2054,12 @@ static void test_window(void)
     win_step(a);
     win_key(a, KUI_KEY_ENTER, 0);
     CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
-    CHECK(log_has("run as root /bin/spin sleep"));
-    CHECK(!log_has("run /bin/spin"));                    /* never run by Task Manager */
+    CHECK(log_has("run as root /bin/sysmon"));
+    CHECK(!log_has("run /bin/sysmon"));                  /* never run by Task Manager */
     CHECK(strstr(app.message, "root's password") != NULL);
     CHECK(app.root_request > 0);
     app_root_run_answer(0);
-    CHECK_STR(app.message, "Started /bin/spin sleep as root.");
+    CHECK_STR(app.message, "Started /bin/sysmon as root.");
     CHECK_EQ(app.root_request, 0);
     /* reopened, the box starts unticked: as root is chosen each time, so
      * the same line now runs as the person */
@@ -2071,7 +2076,7 @@ static void test_window(void)
     CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
     win_key(a, KUI_KEY_ENTER, 0);
     CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
-    CHECK(log_has("run /bin/spin"));
+    CHECK(log_has("run /bin/sysmon"));
     CHECK_EQ(app.root_request, 0);
 
     /* the header's button opens it too; Esc closes it */

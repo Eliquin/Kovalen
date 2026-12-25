@@ -577,14 +577,20 @@ int app_run_command_as_root(const char *command, char *why, size_t size)
                                 "administrative privileges");
         return -EPERM;
     }
-    for (uint32_t a = 0; a < e.argument_count; a++) {
-        const char *rule = !login_root_text_shown_ok(e.arguments[a])
-                               ? "an argument holds characters the dialog can't show as they are"
-                               : login_root_argument_rule(e.arguments[a]);
-        if (rule != NULL) {
-            snprintf(why, size, "%s (the root dialog's rule)", rule);
+    const char *args[STARTUP_ARGS_MAX];
+    uint32_t count = e.argument_count < STARTUP_ARGS_MAX ? e.argument_count : STARTUP_ARGS_MAX;
+    for (uint32_t a = 0; a < count; a++) {
+        if (!login_root_text_shown_ok(e.arguments[a])) {
+            snprintf(why, size, "an argument holds characters the dialog can't show as they "
+                     "are (the root dialog's rule)");
             return -EPERM;
         }
+        args[a] = e.arguments[a];
+    }
+    const char *arg_rule = login_root_arguments_rule(path + 5, args, count);
+    if (arg_rule != NULL) {
+        snprintf(why, size, "%s (the root dialog's rule)", arg_rule);
+        return -EPERM;
     }
     if (app.root_request > 0) {
         snprintf(why, size, "the root dialog is already asking for another task");
