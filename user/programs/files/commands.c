@@ -2088,6 +2088,7 @@ void run_pending(void)
     }
     if (eject_choice >= 0)
         run_eject();
+    open_selected_pending();
     if (pending_paste) {
         pending_paste = false;
         /* Checked again as the asker, in the folder it was asked for: an
@@ -2392,11 +2393,11 @@ bool command_enabled(enum command c)
 /* Is a program among the selection (Open would run it)? */
 static bool selection_has_program(void)
 {
-    /* Open opens the focused (or first) item only: is IT a program - by
-     * its place in /bin, or by what it holds (an ELF file named
+    /* Open opens each selected item (K552): is one of them a program -
+     * by its place in /bin, or by what it holds (an ELF file named
      * notes.txt runs too, open_program_for)? This only greys the menu and
-     * marks the command for kui; open_file checks again when it runs. */
-    return app.selected > 0 && item_runs_itself(primary_item());
+     * marks the command for kui; open_selected checks again when it runs. */
+    return selection_runs_programs();
 }
 
 /*
@@ -2430,12 +2431,10 @@ bool command_person_only(enum command c)
 bool command_run(enum command c)
 {
     char path[FILE_PATH_MAX];
-    long i = primary_item();
     switch (c) {
     case CMD_OPEN:
-        /* Several selected: Explorer opens them all; Files opens the
-         * focused (or first) one, as before (opening several at once: PLAN.md K552). */
-        open_item(i);
+        /* Several selected: each is opened, as Explorer does (K552). */
+        open_selected();
         break;
     case CMD_OPEN_NOTEPAD:
     case CMD_OPEN_IMGVIEW:

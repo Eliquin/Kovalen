@@ -19,7 +19,9 @@
  * delete for good, empty the Trash) has a red first button that only the
  * person may press (KUI_PERSON_ONLY): an agent's press is refused with
  * kui's reason. Esc and the other button stay open to anyone - saying no
- * is never dangerous.
+ * is never dangerous. A question that loses nothing but is still the
+ * person's to start (dialog_ask_person: opening many items at once) has
+ * the same rule with the usual accent button.
  *
  * The look is kui's dialog (DEFAULT_LOOK batch 7): the title at the top,
  * the text in the secondary colour, the buttons in a row at the bottom
@@ -45,6 +47,8 @@ static struct {
     int               button_count;
     bool              danger;           /* the first button is red, the  */
                                         /* person's alone                */
+    bool              person_only;      /* the first button is the       */
+                                        /* person's alone (not red)      */
     dialog_done       done;
     char              field[DIALOG_FIELD_MAX];
     char              error[160];
@@ -65,6 +69,7 @@ static void open_box(enum box_type type, const char *title, const char *text,
     if (no != NULL)
         strlcpy(box.buttons[box.button_count++], no, sizeof box.buttons[0]);
     box.danger = false;
+    box.person_only = false;
     box.done = done;
     box.field[0] = '\0';
     box.error[0] = '\0';
@@ -87,6 +92,13 @@ void dialog_ask_danger(const char *title, const char *text, const char *yes, con
 {
     open_box(BOX_ASK, title, text, yes, no, done);
     box.danger = true;
+}
+
+void dialog_ask_person(const char *title, const char *text, const char *yes, const char *no,
+                       dialog_done done)
+{
+    open_box(BOX_ASK, title, text, yes, no, done);
+    box.person_only = true;
 }
 
 void dialog_input(const char *title, const char *prompt, const char *initial,
@@ -209,7 +221,8 @@ void dialog_view(kui_ui *ui)
             kui_button(ui, box.buttons[b], KUI_KEY_N("button", (uint64_t)b),
                        .variant = variant, .msg = MSG_DIALOG_BUTTON, .value = b,
                        .width = KUI_FIXED(BUTTON_W), .height = KUI_FIXED(BUTTON_H),
-                       .flags = first && box.danger ? KUI_PERSON_ONLY : 0);
+                       .flags = first && (box.danger || box.person_only) ? KUI_PERSON_ONLY
+                                                                        : 0);
         }
     }
     kui_close(ui);

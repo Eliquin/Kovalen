@@ -481,6 +481,11 @@ void dialog_ask(const char *title, const char *text, const char *yes, const char
                 dialog_done done);
 void dialog_ask_danger(const char *title, const char *text, const char *yes, const char *no,
                        dialog_done done);
+/* A question only the person may say yes to (its first button is
+ * KUI_PERSON_ONLY), not red: nothing is lost, but it is theirs to start
+ * (opening many items at once). */
+void dialog_ask_person(const char *title, const char *text, const char *yes, const char *no,
+                       dialog_done done);
 /* A box with a text field, `initial` in it with its first `select_to`
  * bytes chosen (a rename chooses the name, not the extension). */
 void dialog_input(const char *title, const char *prompt, const char *initial,
@@ -781,6 +786,10 @@ bool launch_with(const char *program, const char *option, const char *argument,
 void launch(const char *program, const char *argument, const char *target);
 void show_properties(const char *path);
 void open_item(long index);
+/* Open with the selection: several are each opened (K552, main.c). */
+void open_selected(void);
+void open_selected_pending(void);
+bool selection_runs_programs(void);
 void children_tick(void);
 void step_aside_tick(void);
 void children_quit(void);

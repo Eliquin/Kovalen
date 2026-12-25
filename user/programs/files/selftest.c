@@ -2137,6 +2137,114 @@ static void test_window_files(void)
     navigate(at("win"), true);
     STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
 
+    /* Open with several selected opens each (K552): files with what suits
+     * them, a folder in a new window; the window shown stays put. */
+    {
+        char mix[FILE_PATH_MAX];
+        strlcpy(mix, at("win/mix"), sizeof mix);
+        CHECK(dir_create(mix) == 0 && write_file(at("win/mix/o1.txt"), "1", 1) == 0 &&
+              write_file(at("win/mix/o2.txt"), "2", 1) == 0 &&
+              dir_create(at("win/mix/of")) == 0, "make mix/o1.txt, o2.txt and of/");
+        navigate(mix, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, mix) == 0 &&
+                      app.list.count == 3);
+        key_event(a, 'a', KUI_MOD_CTRL);    /* Ctrl+A: the commands drawn with it */
+        app.scene_log[0] = '\0';
+        CHECK(!command_person_only(CMD_OPEN), "Open of two notes and a folder is an "
+              "agent's too");
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && strstr(app.scene_log, "o1.txt;") != NULL &&
+              strstr(app.scene_log, "o2.txt;") != NULL &&
+              strstr(app.scene_log, "files of;") != NULL && strcmp(app.list.path, mix) == 0 &&
+              strstr(app.status, "Opened 3 items") != NULL,
+              "an agent's Open opened all three: %s (%s) selected %lu box %s: [%s] %s",
+              error_name(r), kui_refusal(ui), (unsigned long)app.selected,
+              dialog_open() ? dialog_title() : "-", app.scene_log, app.status);
+
+        /* One of them a program (an ELF file named prog.txt): an agent's
+         * Open is refused as a whole; the person's runs it with the rest. */
+        CHECK(write_file(at("win/mix/prog.txt"), elf, sizeof elf) == 0, "write prog.txt");
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && index_of("prog.txt") >= 0);
+        command_run(CMD_SELECT_ALL);
+        app.scene_log[0] = '\0';
+        CHECK(command_person_only(CMD_OPEN), "Open is the person's with a program among them");
+        app.agent = true;               /* past kui's mark: the gate itself */
+        open_selected();
+        app.agent = false;
+        step(a);
+        CHECK(app.scene_log[0] == '\0' && strstr(app.status, "Refused: running programs")
+              != NULL, "an agent's Open with a program among them opens nothing: [%s] %s",
+              app.scene_log, app.status);
+        command_run(CMD_OPEN);
+        step(a);
+        CHECK(strstr(app.scene_log, "prog.txt;") != NULL &&
+              strstr(app.scene_log, "o1.txt;") != NULL, "the person's Open runs it too: [%s]",
+              app.scene_log);
+
+        /* More than 15: a question first, the person's to answer. */
+        char many[FILE_PATH_MAX];
+        strlcpy(many, at("win/many"), sizeof many);
+        CHECK(dir_create(many) == 0, "make win/many");
+        for (int k = 0; k < 17; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        navigate(many, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, many) == 0 &&
+                      app.list.count == 17);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0 &&
+              app.scene_log[0] == '\0', "opening 17 asks first: %s (%s) %s; %s",
+              error_name(r), kui_refusal(ui), dialog_open() ? dialog_title() : "(no box)",
+              app.status);
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && dialog_open() && app.scene_log[0] == '\0',
+              "an agent can't say yes: %s", error_name(r));
+        kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        CHECK(!dialog_open() && app.scene_log[0] == '\0', "Cancel opens nothing: [%s]",
+              app.scene_log);
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the person's Open asks too");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        CHECK(r == 0, "the person's yes is taken: %s (%s)", error_name(r), kui_refusal(ui));
+        STEP_UNTIL(a, !dialog_open());
+        size_t opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            opened++;
+        CHECK(opened == 17 && strstr(app.status, "Opened 17 items") != NULL,
+              "the person's yes opened all 17: %lu, %s", (unsigned long)opened, app.status);
+
+        /* More than Files keeps track of (64): refused, nothing started. */
+        for (int k = 17; k < 66; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && app.list.count == 66);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Too many to open") == 0 &&
+              strstr(dialog_text(), "at most 64") != NULL && app.scene_log[0] == '\0',
+              "opening 66 is refused: %s", dialog_open() ? dialog_text() : "(no box)");
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
+    navigate(at("win"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
+
     /* A folder changed outside (another program): seen, read again. */
     CHECK(write_file(at("win/outside.txt"), "o", 1) == 0, "write a file from outside");
     STEP_UNTIL(a, index_of("outside.txt") >= 0);
