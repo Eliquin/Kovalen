@@ -196,6 +196,9 @@ enum wm_request {
     /* The Magnifier (December 2026; "THE MAGNIFIER", below). */
     WM_MAGNIFY,         /* 36: the lens on or off, its size and zoom
                            (struct wm_magnify; /bin/magnifier only)        */
+    /* Snip (December 2026; "SNIP", below). */
+    WM_SNIP,            /* 37: let the person snip a part of the screen
+                           (struct wm_snip; /bin/snip only)                */
 };
 
 struct wm_hello {
@@ -828,6 +831,9 @@ enum wm_event_kind {
                                wm_ev_key_target)                          */
     WM_EV_MAGNIFIER,        /* 134: the lens as the desktop shows it, or why
                                not (struct wm_ev_magnifier)               */
+    WM_EV_SNIP,             /* 135: the snip the person took, or why none
+                               (struct wm_ev_snip; attach: its pixels,
+                               shm READ, when result is WM_SNIP_OK)       */
 };
 
 struct wm_ev_welcome {
@@ -1390,6 +1396,73 @@ struct wm_ev_magnifier {
 
 _Static_assert(sizeof(struct wm_magnify) == 24, "message layout");
 _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
+
+/*
+ * SNIP (December 2026; docs/SNIP.md). A picture of a part of the screen
+ * the PERSON chooses, for the Snip app (/bin/snip) to copy or save.
+ *
+ * The desktop takes the picture itself, from the scene it composes, so no
+ * program can read the screen: WM_SNIP only asks the desktop to let the
+ * person choose. The desktop then freezes the screen (the asking
+ * program's own windows left out), dims it and shows a small bar with the
+ * three ways (a rectangle dragged, a window clicked, the whole screen);
+ * all keys and the pointer are the capture's until it ends. Esc, the
+ * bar's X, a lock or the root dialog end it with nothing taken. The
+ * answer is one WM_EV_SNIP: on WM_SNIP_OK it attaches a READ-only shared
+ * memory of width x height pixels (0xAARRGGBB, rows top to bottom, no
+ * gaps), the program's to map, copy and close.
+ *
+ * The rules, checked at every request (pids are never reused):
+ *   1. it comes from the system's /bin/snip (PROCESS_DETAIL_SYSTEM),
+ *      started by this desktop (WM_SNIP_NOT_SNIP otherwise);
+ *   2. run as the person - not root, another account or an agent
+ *      (WM_SNIP_NOT_PERSON); the app also lets only the person press New;
+ *   3. one capture at a time (WM_SNIP_BUSY), never while the screen is
+ *      locked or the root dialog is up (WM_SNIP_LOCKED);
+ *   4. mode and delay in range (WM_SNIP_BAD_REQUEST).
+ * Nothing is ever taken without the person's own drag or click, and
+ * Super+Shift+S starts /bin/snip --new from anywhere.
+ */
+#define WM_SNIP_PROGRAM     "/bin/snip"
+#define WM_SNIP_DELAY_MAX   10u             /* seconds before the freeze     */
+#define WM_SNIP_TEXT_MAX    96u
+
+enum wm_snip_mode {
+    WM_SNIP_RECTANGLE = 0,          /* drag a rectangle                      */
+    WM_SNIP_WINDOW    = 1,          /* click a window                        */
+    WM_SNIP_SCREEN    = 2,          /* the whole screen, at once             */
+    WM_SNIP_MODE_COUNT
+};
+
+struct wm_snip {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t mode;                  /* enum wm_snip_mode: the bar's first    */
+    uint32_t delay_s;               /* 0 .. WM_SNIP_DELAY_MAX                */
+};
+
+enum wm_snip_result {
+    WM_SNIP_OK = 0,                 /* taken: pixels attached                */
+    WM_SNIP_CANCELLED,              /* the person ended it (Esc, X)          */
+    WM_SNIP_NOT_SNIP,               /* rule 1                                */
+    WM_SNIP_NOT_PERSON,             /* rule 2                                */
+    WM_SNIP_BUSY,                   /* rule 3: one is going on               */
+    WM_SNIP_LOCKED,                 /* rule 3: locked, or the root dialog    */
+    WM_SNIP_BAD_REQUEST,            /* rule 4                                */
+    WM_SNIP_NO_MEMORY,              /* the desktop couldn't hold the picture */
+    WM_SNIP_RESULT_COUNT
+};
+
+struct wm_ev_snip {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t result;                /* enum wm_snip_result                   */
+    uint32_t mode;                  /* how it was taken (OK)                 */
+    int32_t  width, height;         /* the picture (OK; else 0)              */
+    uint32_t reserved[2];           /* 0                                     */
+    char     text[WM_SNIP_TEXT_MAX]; /* the result in words ("" when OK)     */
+};
+
+_Static_assert(sizeof(struct wm_snip) == 16, "message layout");
+_Static_assert(sizeof(struct wm_ev_snip) == 128, "message layout");
 
 /* The checks the desktop and the library make (user/wm/drag.c, in libkovalen): one path of
  * `length` bytes (0 or -EINVAL / -ENAMETOOLONG), and a whole list -

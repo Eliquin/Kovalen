@@ -90,6 +90,7 @@ static struct {
     enum mode        mode;
     bool             gone;              /* WM_EVENT_GONE was queued         */
     int32_t          screen_width, screen_height, work_height;
+    void            *snip_map;          /* the last snip's pixels (READ)   */
     struct wm_window windows[WM_WINDOWS_PER_PROGRAM];
 
     struct wm_event  queue[EVENT_QUEUE];/* events for the program           */
@@ -990,6 +991,42 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         push_event(&e);
         break;
     }
+    case WM_EV_SNIP: {
+        /* Snip's answer (protocol.h, SNIP). The pixels are used only
+         * after the kernel said the memory holds them all; the previous
+         * snip's mapping goes (one kept, so a lost event leaks nothing). */
+        const struct wm_ev_snip *m = (const struct wm_ev_snip *)data;
+        if (size < (long)sizeof *m)
+            break;
+        e.type = WM_EVENT_SNIP;
+        e.window = NULL;
+        e.snip.result = m->result < WM_SNIP_RESULT_COUNT ? m->result : WM_SNIP_NOT_SNIP;
+        e.snip.mode = m->mode < WM_SNIP_MODE_COUNT ? m->mode : WM_SNIP_RECTANGLE;
+        copy_text(e.snip.text, m->text, sizeof e.snip.text);
+        if (e.snip.result == WM_SNIP_OK) {
+            wm_snip_release();
+            void *pixels = NULL;
+            if (handle >= 0 && m->width >= 1 && m->width <= WM_SNIP_SIDE_MAX &&
+                m->height >= 1 && m->height <= WM_SNIP_SIDE_MAX) {
+                uint64_t bytes = (uint64_t)m->width * (uint64_t)m->height * 4u;
+                long have = shm_size(handle);
+                int err;
+                if (have > 0 && (uint64_t)have >= bytes)
+                    pixels = shm_map(handle, MAP_READ, &err);
+            }
+            if (pixels == NULL) {
+                e.snip.result = WM_SNIP_NO_MEMORY;  /* unusable: as none taken */
+                copy_text(e.snip.text, "the picture couldn't be read", sizeof e.snip.text);
+            } else {
+                wm.snip_map = pixels;
+                e.snip.pixels = pixels;
+                e.snip.width = m->width;
+                e.snip.height = m->height;
+            }
+        }
+        push_event(&e);
+        break;
+    }
     case WM_EV_WINDOW_LIST_OVERFLOW:
         /* The desktop lost change events for us: the program lists the
          * windows again (take_event hands it WM_CHANGE_LIST_AGAIN). */
@@ -1676,6 +1713,29 @@ int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct)
     m.height = height;
     m.zoom_pct = zoom_pct;
     return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+int wm_snip(uint32_t mode, uint32_t delay_s)
+{
+    if (mode >= WM_SNIP_MODE_COUNT || delay_s > WM_SNIP_DELAY_MAX)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP)
+        return -ENOSYS;
+    if (wm.gone)
+        return -EPIPE;
+    struct wm_snip m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_SNIP;
+    m.mode = mode;
+    m.delay_s = delay_s;
+    return port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+}
+
+void wm_snip_release(void)
+{
+    if (wm.snip_map != NULL)
+        memory_unmap(wm.snip_map);
+    wm.snip_map = NULL;
 }
 
 /* A pure pointer MOVE: no button changed, no wheel. */

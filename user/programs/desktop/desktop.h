@@ -1066,6 +1066,32 @@ bool magnify_drawing(void);
 void magnify_frame_start(struct gfx_damage *d);
 void magnify_frame_draw(struct gfx_surface *s, const struct gfx_damage *d);
 void magnify_state(struct magnify_state *out);
+
+/* SNIP (snip.c; wm/protocol.h). WM_SNIP from Snip starts a capture: after
+ * its delay the scene is frozen (compose_scene while snip_freezing, which
+ * leaves out the pointer and snip_hides' windows), then while
+ * snip_capturing compose draws snip_draw instead of the scene, and
+ * snip_pointer / snip_key take all of the input. snip_tick: when the
+ * delay ends (and stops it when locked or the root dialog is up).
+ * snip_start: Super+Shift+S. snip_state: for the self-test. */
+struct snip_state {
+    int             phase;              /* 0 idle, 1 waiting, 2 choosing    */
+    uint32_t        mode;
+    int64_t         owner_pid;
+    struct gfx_rect sel, bar;
+};
+void     snip_request(struct client *c, const struct wm_snip *m);
+void     snip_client_gone(struct client *c);
+void     snip_screen_locked(void);
+uint64_t snip_tick(void);
+bool     snip_capturing(void);
+bool     snip_freezing(void);
+bool     snip_hides(const struct window *w);
+bool     snip_pointer(const struct input_event *e);
+bool     snip_key(const struct input_event *e);
+void     snip_draw(struct gfx_surface *s);
+void     snip_start(void);
+void     snip_state(struct snip_state *out);
 /* The work area without the dock (what it may take half of), and a
  * refit of every window to the work area as it is now. */
 struct gfx_rect layout_base_work(void);

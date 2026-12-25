@@ -701,6 +701,27 @@ def magnifier(path):
     finish(img, path)
 
 
+def snip_icon(path):
+    """Snip: a white dashed selection corner and a pair of scissors on a
+    teal rounded square."""
+    img = canvas()
+    shape = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shape).rounded_rectangle([s(5), s(5), s(43), s(43)], radius=s(9), fill=255)
+    img.alpha_composite(masked(vertical_gradient(img.size, (52, 196, 186, 255),
+                                                 (18, 120, 140, 255)), shape))
+    d = ImageDraw.Draw(img)
+    white = (255, 255, 255, 255)
+    for k in range(0, 5):                                                       # dashed frame
+        x = 11 + k * 6
+        d.line([s(x), s(11), s(x + 3), s(11)], fill=white, width=s(2))
+        d.line([s(11), s(x), s(11), s(x + 3)], fill=white, width=s(2))
+    d.line([s(22), s(22), s(37), s(37)], fill=white, width=s(3))               # the blades
+    d.line([s(22), s(37), s(37), s(22)], fill=white, width=s(3))
+    d.ellipse([s(17), s(32), s(25), s(40)], outline=white, width=s(2.5))       # the rings
+    d.ellipse([s(17), s(17), s(25), s(25)], outline=white, width=s(2.5))
+    finish(img, path)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -725,6 +746,7 @@ def main():
     camera_app(f"{out}/cameraapp.bmp")
     virtual_keyboard(f"{out}/vkeyboard.bmp")
     magnifier(f"{out}/magnifier.bmp")
+    snip_icon(f"{out}/snip.bmp")
     calculator(f"{out}/calc.bmp")
     terminal(f"{out}/terminal.bmp")
     settings(f"{out}/settings.bmp")

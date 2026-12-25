@@ -1230,7 +1230,20 @@ the 1.0 record still holds. `kui_version_minor()` is 8.
 - Headless, nothing is sent: `kui_app_magnify_asked` hands a self-test
   what was asked and its serial.
 
-Not an element either: only the program's own code reaches it.
+Also in 1.9, for Snip (docs/SNIP.md):
+
+- **`kui_snipper(app, msg)`** (in setup): `update` gets `msg` with
+  `KUI_WHAT_SNIP` (34) for each snip's answer (`.raw` a `struct
+  wm_snip_info`: the result, the size and, when taken, the pixels -
+  valid only during update; `.value` the result).
+- **`kui_snip(app, mode, delay_s)`**: ask the desktop to let the person
+  snip (`KUI_SNIP_RECTANGLE`, `_WINDOW`, `_SCREEN`; 0-10 s); sent on
+  kui_run's next turn; -EINVAL, -EPERM without `kui_snipper`. The
+  desktop takes the picture only from the person's own drag or click,
+  and listens only to the system's Snip. Headless:
+  `kui_app_snip_asked`.
+
+Neither is an element: only the program's own code reaches them.
 `kui_version_minor()` is 9.
 
 **The additions this asks for**, each a later step's, none needed for the

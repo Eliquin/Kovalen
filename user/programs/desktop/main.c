@@ -249,6 +249,7 @@ static void client_remove(struct client *c)
     dnd_client_gone(c);
     vkeys_client_gone(c);
     magnify_client_gone(c);         /* the lens goes with its program */
+    snip_client_gone(c);            /* and a capture it asked for */
     portal_client_gone(c->pid);
     handle_close(c->port);
     doomed[c - clients] = false;
@@ -639,6 +640,10 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         if (size == sizeof(struct wm_magnify))
             magnify_request(c, data);
         break;
+    case WM_SNIP:
+        if (size == sizeof(struct wm_snip))
+            snip_request(c, data);
+        break;
     case WM_MENUBAR: {
         /* Kovalen Look: kept per window, shown only while it is in the look */
         const struct wm_menubar *m = data;
@@ -848,6 +853,11 @@ static void on_pointer(const struct input_event *e)
     }
     desktop.closed_by_press = POPUP_NONE;
 
+    /* Snip's capture screen takes all of the pointer until it ends. */
+    if (snip_pointer(e)) {
+        set_cursor(WM_CURSOR_ARROW, e->x, e->y);
+        return;
+    }
     /* A drag of files takes all of the pointer until it ends (dnd.c). */
     if (dnd_active()) {
         dnd_pointer(e);
@@ -958,6 +968,9 @@ static void on_key(const struct input_event *e)
         (void)volume_media_key(e);
         return;
     }
+    /* Snip's capture screen takes every key but Super+L (snip.c). */
+    if (snip_key(e))
+        return;
 
     /* The Windows key alone opens the Start menu (or the launcher) - on its RELEASE, so
      * that Win+D and friends don't. */
@@ -1010,6 +1023,13 @@ static void on_key(const struct input_event *e)
             return;
         case KEY_F:
             stats_overlay_toggle();     /* frame times in the corner */
+            return;
+        case KEY_S:
+            /* Super+Shift+S: Snip, to take a snip now (snip.c). */
+            if (!(e->modifiers & MOD_SHIFT))
+                break;
+            popup_close();
+            snip_start();
             return;
         case KEY_ESCAPE:
             /* The Magnifier's lens away at once, whatever has the keys
@@ -1463,6 +1483,9 @@ int main(int argc, char **argv)
         if (t < timeout)
             timeout = t;
         t = dialogs_tick();
+        if (t < timeout)
+            timeout = t;
+        t = snip_tick();
         if (t < timeout)
             timeout = t;
         if (desktop.now >= next_reap) {

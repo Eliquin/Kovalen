@@ -128,6 +128,8 @@ struct kui_app {
     bool     mag_on;
     int32_t  mag_w, mag_h;
     uint32_t mag_zoom, mag_serial;
+    uint32_t snip_msg;
+    uint32_t snip_mode, snip_delay, snip_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
     struct kui__tray tray[KUI_TRAY_MAX];
@@ -1047,6 +1049,42 @@ uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int
     if (zoom_pct != NULL)
         *zoom_pct = app != NULL ? app->mag_zoom : 0;
     return app != NULL ? app->mag_serial : 0;
+}
+
+/* --------------------------------------------------- 1.9: Snip ------- */
+
+int kui_snipper(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->snip_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_snipper(const kui_app *app)
+{
+    return app != NULL ? app->snip_msg : 0;
+}
+
+int kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s)
+{
+    if (app == NULL || mode > KUI_SNIP_SCREEN || delay_s > KUI_SNIP_DELAY_MAX)
+        return -EINVAL;
+    if (app->snip_msg == 0)
+        return -EPERM;
+    app->snip_mode = mode;
+    app->snip_delay = delay_s;
+    app->snip_serial++;                 /* every ask is a new capture */
+    return 0;
+}
+
+uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s)
+{
+    if (mode != NULL)
+        *mode = app != NULL ? app->snip_mode : 0;
+    if (delay_s != NULL)
+        *delay_s = app != NULL ? app->snip_delay : 0;
+    return app != NULL ? app->snip_serial : 0;
 }
 
 int kui_full_screen(kui_app *app, bool on)

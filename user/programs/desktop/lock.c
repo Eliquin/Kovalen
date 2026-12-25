@@ -30,6 +30,7 @@ int lock_screen(void)
     if (r == 0) {
         lk.asked = true;
         vkeys_screen_locked();      /* nothing the on-screen keyboard held stays held */
+        snip_screen_locked();       /* a capture under way ends: nothing taken */
         return 0;
     }
     if (r == -EPERM)

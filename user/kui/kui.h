@@ -1352,6 +1352,10 @@ enum kui_drop_phase {
  * .raw is its record (Kovalen: struct wm_magnifier_info, wm/wm.h),
  * .value its reason (0: as asked). */
 #define KUI_WHAT_MAGNIFIER  33
+/* 1.9: a snip the person took, or why none (kui_snipper): .raw is its
+ * record (Kovalen: struct wm_snip_info, wm/wm.h; its pixels valid only
+ * during update - copy them), .value its result (0: taken). */
+#define KUI_WHAT_SNIP       34
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -1999,6 +2003,25 @@ uint32_t kui_app_magnifier(const kui_app *app);
 int      kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t zoom_pct);
 uint32_t kui_app_magnify_asked(const kui_app *app, bool *on, int32_t *width, int32_t *height,
                                uint32_t *zoom_pct);
+
+/* 1.9: SNIP (December 2026; the Snip app, user/programs/snip;
+ * wm/protocol.h "SNIP").
+ *
+ * kui_snipper (in setup): update gets `msg` (KUI_WHAT_SNIP) with each
+ * snip's answer. kui_snip: ask the desktop to let the person snip, its
+ * bar starting at `mode` (KUI_SNIP_*), after delay_s seconds; sent on
+ * kui_run's next turn; -EINVAL out of range, -EPERM without kui_snipper.
+ * The desktop takes the picture and only from the person's own drag or
+ * click; only the system's own Snip is listened to. Headless nothing is
+ * sent: kui_app_snip_asked says what was asked and its serial. */
+#define KUI_SNIP_RECTANGLE   0u
+#define KUI_SNIP_WINDOW      1u
+#define KUI_SNIP_SCREEN      2u
+#define KUI_SNIP_DELAY_MAX   10u
+int      kui_snipper(kui_app *app, uint32_t msg);
+uint32_t kui_app_snipper(const kui_app *app);
+int      kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s);
+uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s);
 
 /*
  * SEVERAL WINDOWS (1.1, TK7; the owner's choice, 23 December 2026). An app

@@ -186,6 +186,12 @@ Additions keep version 1 (old apps never send or expect them):
   request from any program but `/bin/magnifier` it started, run by the
   person (wm/protocol.h "THE MAGNIFIER", docs/MAGNIFIER.md). An app has
   nothing to do for the lens: it magnifies the screen as it is.
+* **Snip (December 2026)**: `WM_SNIP` (37, `wm_snip()`) and the event
+  `WM_EV_SNIP` (135, `WM_EVENT_SNIP`) are the system Snip's own: the
+  desktop freezes the screen, the person chooses, and only the chosen
+  part goes to `/bin/snip` it started, run by the person (wm/protocol.h
+  "SNIP", docs/SNIP.md). No app can read the screen. `png_write.h`
+  (`png_write_xrgb`) saves any picture as a PNG.
 * **The on-screen keyboard (December 2026)**: the window flag
   `WM_FLAG_NO_FOCUS` (bit 2; `WM_FLAGS_ALL` is today's set, while
   `WM_FLAGS_KNOWN` stays version 1's): a click never makes the window

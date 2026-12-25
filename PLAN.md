@@ -1834,6 +1834,39 @@ and a fresh agent's review (the owner asked for this one to be done
 without other agents; the gate is the keyboard's, already reviewed).
 Open: K790-K794.
 
+**Snip (25 December 2026, wip/magnifier; docs/SNIP.md).** The owner
+asked for a simple snipping tool like Windows 11's, nothing fancy; of
+the design pictures they chose snip, copy and save only (no pen, no
+crop). The desktop takes the picture (`user/programs/desktop/snip.c`):
+WM_SNIP (37) from the system's /bin/snip the desktop started, run by
+the person (the Magnifier's rules 1 and 2), after its delay (0/3/5/10
+s) freezes the scene once more without the pointer and without Snip's
+own windows, dims it, and shows a small bar (rectangle, window, whole
+screen, X) and a hint; all input is the capture's; a drag, a click on a
+window or a click for the screen takes it, Esc / X / a lock / the root
+dialog end it with nothing taken. The chosen part goes to Snip alone as
+READ-only shared memory with WM_EV_SNIP (135; `wm_snip()`, kui 1.9
+`kui_snipper` / `kui_snip`, KUI_WHAT_SNIP 34). Super+Shift+S starts
+`snip --new`, or summons the running Snip. The app
+(`user/programs/snip`, kui): New (person-only), the way and the delay
+(segmented), Copy (a BMP on the clipboard, done at once after a snip)
+and Save (a PNG through the system's Save dialog; the PNG writer is
+miniz's, already vendored: `png_write_xrgb`, user/lib/kondensar/kz_png.c).
+Tests: `snip --selftest` (86 checks, five golden images: the copy's
+BMP and the PNG decoded back to the same pixels, agents refused New, a
+faked desktop answer ignored), and the KTEST
+`desktop_lets_the_person_snip_and_refuses_everyone_else`: strangers and
+agents refused, the real screen dimmed to half, Esc taking nothing,
+the key summoning the running Snip with its window left out of the
+picture, a dragged 201 x 101 rectangle arriving on the clipboard byte
+for byte the right size, and the capture ending with Snip. Both passed
+twice, with the Magnifier's tests. The shell scene's six launcher
+pictures changed again (Snip in the menu; checked by eye). Then the
+desktop, keyboard, Settings, frames, wmtest, Snip and Magnifier tests
+56/56 and `make host-tests` passed. Not yet: the
+full `make test`, the Legion, a fresh agent's review (the owner asked
+for no other agents). Open: K795-K798.
+
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
 permissions without translation, a journal, files over 4 GB, and Linux's
@@ -4089,6 +4122,10 @@ confirming.
 | K792 | The zoom and the lens's size change only in the Magnifier's window: no keys that work anywhere (Super+Plus / Super+Minus) and no wheel with a modifier. The desktop has the keys; it would need the zoom steps and a way to tell the app what changed (WM_EV_MAGNIFIER does that already) | magnifier | open |
 | K793 | The lens follows only the pointer, not the keyboard focus or the text caret: the desktop doesn't know where a program's caret is. A program could say so (a caret rectangle in the meaning tree, or a small message), which a screen reader (TK9 part 2) needs as well | magnifier, TK9 | open |
 | K794 | No lens on the lock and login screens: they are separate programs on the kernel's secure screen, which the desktop can't draw over (as K781 for the on-screen keyboard). After an unlock the lens is back as it was | magnifier | open |
+| K795 | Snip can't copy a snip bigger than the clipboard holds: CLIPBOARD_ITEM_MAX is 4 MB (abi/clipboard.h, in the v1 interface lock), and a 24-bit BMP of a whole 1920 x 1080 screen is 6.2 MB. Snip says so and Save still keeps it as a PNG. Raising the limit (kernel memory a program may pin) or a compressed clipboard format is the owner's call | snip, clipboard | open (owner) |
+| K796 | Snip needs the Legion: Super+Shift+S from any app, the three ways with the touchpad and a mouse, a delay with a menu open, the accent outline, Copy into Paint, Save as PNG, and how long a whole-screen PNG takes to write | snip | open (Legion) |
+| K797 | Snip's window way takes the window's rectangle from the frozen picture: whatever covered part of it is in the snip too (Windows does the same for a covered window), and a window that moved during the capture is cut where it was | snip | open |
+| K798 | Snip has no pen, highlighter, crop or free-form shape (the owner chose snip, copy and save only), no snip history and no capture of the lock or login screens (the secure screen, as K794) | snip | open |
 | K680 | The desktop's shell (the panel and its flyouts) has no meaning tree, so an agent can't read or move the sound flyout's sliders as it can a kui window's: its parts have names and states (`volume_flyout_describe`: "Mute Music", "Music volume"), but only the shell's self-test reads them. An agent changes a program's volume today through AUDIO_PROGRAM_VOLUME or `volume app NAME N`, under the kernel's rule. Fix: the shell describes its open flyout as a kui window's meaning tree does (or the flyout moves to kui), with each part's actions | shell, docs/AI.md 3.1 | open |
 | K681 | ~~Settings > Sound's Apps card names a program by its program name ("music", "calc"), while the panel's flyout shows the Applications list's name and icon ("Music", "Calculator"): the catalogue is the desktop's (apps.c), not shared. Fix: the app names and icons in a small library both use (installed apps' names from their .kapp too)~~ **Done (wip/debt-easy-a; the owner chose option A, 25 December 2026):** Settings > Sound's Apps card names each program with the call the flyout uses (`app_catalog_program_name`: "Music", "Calculator"; an unknown program by its own name) and shows the same icon, 16 points before the name (the icon loader moved from the desktop to `user/lib/app_icons.c`; a new `part_row_open_picture`). The startup apps' second copy of the names (user/lib/startup.c) now comes from the same table. Test: the Settings selftest shows fake programs on the Sound page and finds the rows "Music", "Calculator" and "mystery" (never "calc") | shell, Settings | done |
 | K682 | Music's self-test scrolls and clicks Songs, Albums, Artists, Folders and the Queue, but not the Playlists page (the test library has no playlists): its tiles are drawn by the same code as Albums', with the same click and double-click rule, but the page itself isn't driven. Fix: the scene makes a few playlists and the scrolling and click steps take Playlists and an open playlist too. **Done (25 December 2026, wip/debt-easy-b):** the row held (`test_scrolling` covered five views; the only playlist test drove a one-tile page by keys). scenes.c `scene_playlists` makes 60 playlists through playlist.c's own calls (Mix 01 the whole library, the others three songs each); the scrolling steps now take the Playlists page and an open playlist (Mix 01) too, at 100% and 150%, by the wheel, the bar's thumb and track, and End; the click steps take Playlists with Artists and Folders (a click chooses, a double-click opens), then in the open Mix 05 a click chooses a row and plays nothing, its menu comes by `kui_act`, Backspace goes back to the tiles. Music's self-test: scrolling 232 checks, `make test-one KTEST=music_core_passes_its_self_test REPEAT=2` 2/2 | Music | done |

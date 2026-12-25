@@ -67,6 +67,7 @@ struct runner {
     uint32_t dock_serial, size_serial;
     /* 1.9: the Magnifier's lens, as last told */
     uint32_t mag_serial;
+    uint32_t snip_serial;
     /* 1.1: what the app asked for, carried out (asks()). */
     uint32_t title_serial;
     uint32_t tray_serial[KUI_TRAY_MAX];
@@ -690,10 +691,29 @@ static void magnifier_asks(struct runner *r)
         r->mag_serial = serial;         /* sent, or never will be (-ENOSYS) */
 }
 
+/* 1.9: a snip asked for, carried out (again next turn if the desktop's
+ * queue was full). */
+_Static_assert(KUI_SNIP_RECTANGLE == WM_SNIP_RECTANGLE && KUI_SNIP_WINDOW == WM_SNIP_WINDOW &&
+               KUI_SNIP_SCREEN == WM_SNIP_SCREEN && KUI_SNIP_DELAY_MAX == WM_SNIP_DELAY_MAX,
+               "kui's snip values are the desktop's");
+static void snip_asks(struct runner *r)
+{
+    if (kui_app_snipper(r->app) == 0)
+        return;
+    uint32_t mode, delay;
+    uint32_t serial = kui_app_snip_asked(r->app, &mode, &delay);
+    if (serial == r->snip_serial)
+        return;
+    int err = wm_snip(mode, delay);
+    if (err != -EAGAIN)
+        r->snip_serial = serial;
+}
+
 static void asks(struct runner *r)
 {
     keyboard_asks(r);
     magnifier_asks(r);
+    snip_asks(r);
     uint32_t serial = kui__app_title_serial(r->app);
     if (serial != r->title_serial && r->window != NULL) {
         (void)wm_window_set_title(r->window, kui_app_title(r->app));
@@ -1159,6 +1179,18 @@ int kui_run_app(const struct kui_app_def *def)
                                      .raw_size = sizeof ev.magnifier };
                 (void)kui_app_deliver(r.app, &m);
             }
+            break;
+        case WM_EVENT_SNIP:
+            if (kui_app_snipper(r.app) != 0) {
+                /* 1.9: the person's snip, or why none; its pixels are
+                 * the app's to copy during update */
+                struct kui_msg m = { .size = sizeof m, .msg = kui_app_snipper(r.app),
+                                     .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SNIP,
+                                     .value = ev.snip.result, .raw = &ev.snip,
+                                     .raw_size = sizeof ev.snip };
+                (void)kui_app_deliver(r.app, &m);
+            }
+            wm_snip_release();
             break;
         case WM_EVENT_SUMMON:
             if (!kui__app_summon(r.app) && r.window != NULL)

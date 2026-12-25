@@ -109,6 +109,21 @@ enum wm_event_type {
                                go now, or why not (keys)                */
     WM_EVENT_MAGNIFIER,     /* the Magnifier only: the lens as shown, or
                                why not (magnifier; window 0)            */
+    WM_EVENT_SNIP,          /* Snip only: the person's snip, or why none
+                               (snip; window 0)                         */
+};
+
+/* WM_EVENT_SNIP (protocol.h, SNIP): checked and '\0'-ended by the
+ * library. On WM_SNIP_OK `pixels` points to width x height pixels (rows
+ * of `width`, top to bottom), mapped READ-only by the library: valid
+ * until wm_snip_release() or the next WM_EVENT_SNIP - copy them out. */
+#define WM_SNIP_SIDE_MAX  16384
+struct wm_snip_info {
+    uint32_t        result;         /* enum wm_snip_result                  */
+    uint32_t        mode;           /* enum wm_snip_mode (OK)               */
+    int32_t         width, height;  /* 1 .. WM_SNIP_SIDE_MAX (OK; else 0)   */
+    const uint32_t *pixels;         /* OK only; else NULL                   */
+    char            text[WM_SNIP_TEXT_MAX]; /* the result in words          */
 };
 
 /* WM_EVENT_MAGNIFIER (protocol.h, THE MAGNIFIER): checked and '\0'-ended
@@ -204,6 +219,7 @@ struct wm_event {
     uint32_t           input_origin;    /* KEY, POINTER: WM_INPUT_FROM_*     */
     struct wm_keys_info keys;           /* KEY_TARGET                        */
     struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
+    struct wm_snip_info snip;           /* SNIP                              */
 };
 
 /*
@@ -417,6 +433,17 @@ int wm_keyboard_start(uint32_t how);
  * (standalone: no desktop to draw a lens), -EPIPE.
  */
 int wm_magnify(uint32_t on, int32_t width, int32_t height, uint32_t zoom_pct);
+
+/*
+ * SNIP (protocol.h has the rules). wm_snip: ask the desktop to let the
+ * person snip, the bar starting at `mode` (enum wm_snip_mode), after
+ * delay_s seconds (0 .. WM_SNIP_DELAY_MAX). Only the system's /bin/snip
+ * started by the desktop is listened to; the answer comes as
+ * WM_EVENT_SNIP. 0 when sent, -EINVAL, -ENOSYS (standalone), -EPIPE.
+ * wm_snip_release: unmap the last snip's pixels (safe to call any time).
+ */
+int  wm_snip(uint32_t mode, uint32_t delay_s);
+void wm_snip_release(void);
 
 /* True if running without the desktop (the window is the screen). */
 bool wm_standalone(void);

@@ -63,6 +63,9 @@
  *                   lens (src/proc/desktop_magnifier_test.c): refused
  *                   "not the Magnifier", the lens not shown (exit 3: not
  *                   even connected, as an agent)
+ *   wmtest snip-stranger  a program that is not Snip asks for a snip
+ *                   (src/proc/desktop_snip_test.c): refused "not Snip",
+ *                   no capture (exit 3: not even connected, as an agent)
  *
  * The kernel test (proc_test.c) starts `desktop`, then `wmtest`; once
  * the file /tmp/wmtest.ready exists it presses W until wmtest exits.
@@ -2724,6 +2727,38 @@ static int mag_stranger_mode(void)
     return failures > 0;
 }
 
+/* A snip asked for by a program that isn't the system's Snip: the
+ * desktop answers with the rule, and no capture screen comes. */
+static int snip_stranger_mode(void)
+{
+    int err = 0;
+    struct wm_window *w = wm_window_open("wmtest snip stranger", 200, 120, 0, "app", &err);
+    if (w == NULL) {
+        printf("wmtest snip-stranger: no window: %s\n", error_name(err));
+        return 3;                       /* not even connected (an agent) */
+    }
+    gfx_clear(wm_window_surface(w), gfx_rgb(0x30, 0x90, 0x30));
+    CHECK(wm_window_present(w, NULL, 0) == 0);
+    CHECK(wm_snip(WM_SNIP_RECTANGLE, 0) == 0);
+    CHECK(wm_snip(WM_SNIP_MODE_COUNT, 0) == -EINVAL);   /* the library holds the range */
+    CHECK(wm_snip(WM_SNIP_RECTANGLE, WM_SNIP_DELAY_MAX + 1) == -EINVAL);
+    int answers = 0;
+    uint64_t deadline = uptime_ms() + 6000;
+    while (uptime_ms() < deadline && answers == 0) {
+        struct wm_event e;
+        if (wm_wait_event(&e, 100) != 1 || e.type != WM_EVENT_SNIP)
+            continue;
+        answers++;
+        printf("wmtest snip-stranger: result %u: %s\n", (unsigned)e.snip.result, e.snip.text);
+        CHECK(e.snip.result == WM_SNIP_NOT_SNIP);
+        CHECK(e.snip.pixels == NULL && e.snip.width == 0);
+        CHECK(strstr(e.snip.text, "Snip") != NULL);
+    }
+    CHECK(answers == 1);
+    wm_window_close(w);
+    return failures > 0;
+}
+
 /* The on-screen keyboard's window minimized or restored, as the
  * person's taskbar would (WM_WINDOW_ACTION; the same account may). */
 static int keys_show_mode(const char *how)
@@ -2815,6 +2850,8 @@ int main(int argc, char **argv)
         r = keys_stranger_mode();
     else if (argc == 2 && strcmp(argv[1], "mag-stranger") == 0)
         r = mag_stranger_mode();
+    else if (argc == 2 && strcmp(argv[1], "snip-stranger") == 0)
+        r = snip_stranger_mode();
     else if (argc == 3 && strcmp(argv[1], "keys-fit") == 0)
         return keys_fit_mode(argv[2]);
     else if (argc == 3 && strcmp(argv[1], "keys-show") == 0)
@@ -2826,7 +2863,7 @@ int main(int argc, char **argv)
                "              list-flood-raw | perm-target | perm-other |\n"
                "              dnd-target | dnd-source | dnd-raw | choose-raw | choose |\n"
                "              choose-gone | choose-full | fill N | fill-big N |\n"
-               "              keys-target [NAME] | keys-start [now] | keys-stranger | mag-stranger]\n"
+               "              keys-target [NAME] | keys-start [now] | keys-stranger | mag-stranger | snip-stranger]\n"
                "       wmtest keys-fit FILE | keys-show minimize|restore\n"
                "       wmtest root ACTION ARGUMENT [delete]\n"
                "       (run by the kernel tests, with the desktop)\n");
