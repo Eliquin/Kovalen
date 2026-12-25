@@ -1137,6 +1137,18 @@ element that lets the wheel pass.
   ends in ` scroll=Y/MAX` (points; `0/0` when nothing scrolls), added at
   the end of the line as the tree's rules ask, so an agent knows whether
   the last item is in sight.
+- **An agent sets a spin box by value** (K566, 25 December 2026).
+  `kui_act_value` takes a `KUI_SPINBOX` with a `.msg` as if the value
+  were typed and Enter pressed: clamped to `.min`-`.max` (a time picker
+  without a range to 00:00-23:59, in minutes) and, as typed text,
+  not moved onto `.step` (the step is the arrows' and chevrons'); the
+  message carries the caller's source and agent, the box shows it at
+  once, and the refusals are a slider's (disabled `-EPERM`, no `.msg`
+  `-ENOSYS`, person-only and the agent rules, past 32 bits `-ERANGE`,
+  a full queue `-ENOSPC`). The meaning tree says `actions=set,step` for
+  a spin box (it said `step` before; "set" is kui_act_value) and, as
+  before, `value=V/MIN-MAX`. System Monitor's amber band is set this
+  way in its self-test.
 
 Host checks in kui_core_test.c (`test_container_bar`: the near face and
 its partial repaint, the thumb dragged to the end with nothing chosen,

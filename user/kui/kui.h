@@ -1518,7 +1518,10 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
 /* Set a slider (the one action with a value): as if the person moved it
  * to `value` (clamped to its range and step). Also a splitter's size, a
  * list's item, a calendar's date and a share bar's share (its place;
- * -ERANGE past its shares). 0; -ENOENT; -EPERM disabled; -ENOSYS not one
+ * -ERANGE past its shares). K566 (kui 1.6): and a spin box's value, as if
+ * typed and Enter pressed - clamped to .min-.max (a time picker's without
+ * a range: 00:00-23:59, minutes) but, as typed text, not moved onto
+ * .step; -ENOMEM when its edit state can't be made. 0; -ENOENT; -EPERM disabled; -ENOSYS not one
  * of those with a .msg; -ERANGE beyond 32 bits; -ENOSPC the queue is
  * full. */
 int kui_act_value(kui_ui *ui, kui_id id, int64_t value, enum kui_source source,

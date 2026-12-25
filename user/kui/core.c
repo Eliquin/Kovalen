@@ -3902,7 +3902,8 @@ static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source
     if (n->p.flags & KUI_DISABLED)
         return -EPERM;
     if ((n->kind != KUI_SLIDER && n->kind != KUI_SPLITTER && n->kind != KUI_LIST &&
-         n->kind != KUI_CALENDAR && n->kind != KUI_SHAREBAR) || n->p.msg == 0)
+         n->kind != KUI_CALENDAR && n->kind != KUI_SHAREBAR && n->kind != KUI_SPINBOX) ||
+        n->p.msg == 0)
         return -ENOSYS;
     if (n->kind == KUI_SHAREBAR) {      /* choose a share by its place */
         if (value < 0 || value >= share_count(ui, i))
@@ -3917,6 +3918,8 @@ static int act_value_inner(kui_ui *ui, kui_id id, int64_t value, enum kui_source
     }
     if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX)
         return -ERANGE;
+    if (n->kind == KUI_SPINBOX)         /* K566: as if typed and Enter pressed */
+        return kui__spin_set(ui, i, value, source, agent);
     if (n->kind == KUI_LIST) {          /* choose an item */
         if (value < 0 || value >= (int64_t)n->p.count)
             return -ERANGE;
