@@ -24,7 +24,8 @@
 #include "mm/vmm.h"
 #include "mm/dma.h"
 #include "mm/memory.h"
-#include "net/firewall.h"
+#include "mm/leakcheck.h"
+#include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -223,8 +224,10 @@ static void read_counts(struct mm_counts *c)
     struct vmm_stats v;
     kheap_trim();               /* empty slabs back: exact page counts   */
     vmm_kva_purge();            /* deferred kernel frees done: the same  */
-    pmm_get_stats(&p);
-    vmm_kva_table_census(&c->tables, &c->empty_tables);
+    /* One hold of the kernel area's lock for both (vmm.h, K450): read
+     * apart, a block freed in between by another thread took its page
+     * table out of both counts - "tables 7/6, free pages equal". */
+    vmm_kva_table_census(&c->tables, &c->empty_tables, &p);
     kheap_get_stats(&h);
     vmm_get_stats(&v);
     c->free_pages = p.free_pages;
@@ -248,8 +251,9 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
      * never rests, the last reading is used and the check below says). */
     /* Background work the tests before left behind first: the firewall
      * writes a rule a test added in its own thread, after the test (two
-     * full runs saw its buffers in these counts, 16 December 2026). */
-    firewall_test_settle(5000);
+     * full runs saw its buffers in these counts, 16 December 2026), and
+     * an earlier test's program may still be giving its memory back. */
+    mem_wait_for_ended_work();          /* and programs being taken apart (K450) */
     read_counts(&before);
     for (int tries = 0; tries < 100; tries++) {
         thread_sleep_ms(20);
@@ -279,6 +283,7 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     /* Back at rest, and where it was: up to 2 s for the others to finish
      * what they were doing (see the top). */
     uint64_t waited_ms = 0;
+    mem_wait_for_ended_work();
     for (;;) {
         read_counts(&after);
         if (same_counts(&after, &before) || waited_ms >= 2000)
@@ -311,4 +316,29 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     KCHECK_EQ(after.empty_tables, 0);
     KCHECK(pmm_check_consistency(problem, sizeof problem));
     KCHECK(kheap_check_consistency(problem, sizeof problem));
+}
+
+/*
+ * mem_settle_like waits for earlier tests' ended work once, then retries
+ * only the counts (fresh review, 25 December 2026). Each wait can take
+ * seconds (the firewall, a program's sound, programs being taken apart,
+ * ended threads), and running it at each 20 ms retry made a settle that
+ * never matched run many times over its time-out. Counts that can never
+ * match: the settle gives up after its 300 ms, having waited once.
+ */
+KTEST(mem_settle_like_waits_for_ended_work_once_and_keeps_its_time_out)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    struct mem_snapshot unreachable = before;
+    unreachable.comparable_pages += 1000000;
+    unreachable.heap_allocations += 1000000;
+    uint64_t waits = mem_test_ended_work_waits();
+    uint64_t start = timer_uptime_ms();
+    KCHECK(mem_settle_like(&unreachable, 300, &after));
+    uint64_t took = timer_uptime_ms() - start;
+    uint64_t waited = mem_test_ended_work_waits() - waits;
+    kprintf("(%lu ms, %lu waits) ", (unsigned long)took, (unsigned long)waited);
+    KCHECK_EQ(waited, 1);
+    KCHECK(after.comparable_pages != unreachable.comparable_pages);
 }

@@ -29,6 +29,7 @@
 #include "mm/memory.h"
 #include "mm/vmm.h"
 #include "mm/page_cache.h"
+#include "mm/leakcheck.h"
 #include "net/firewall.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
@@ -191,11 +192,14 @@ KTEST(mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing)
 {
     /* Counted before anything is made: the helper's memory (its thread,
      * this table and the slab under it) is all given back by the end.
-     * Not while the firewall saves its file (it holds pages for that; a
-     * one-CPU run saw the count end 49 pages above its start). */
-    firewall_test_settle(5000);
-    kheap_trim();
-    uint64_t before = pmm_now().free_pages;
+     * Counted at rest, as the leak tests count (mm/leakcheck.h): after the
+     * firewall's save, programs being taken apart and ended threads (the
+     * one-CPU failure of K450 had 52 pages of freed kernel blocks - 13
+     * thread stacks - land in its window, free pages ending 38-48 above
+     * the start), with the kernel tables and the caches in use counted
+     * as in use. */
+    struct mem_snapshot mem_before, mem_after;
+    mem_snapshot_now(&mem_before);
     {
         struct vmm_stats v;
         vmm_get_stats(&v);
@@ -232,7 +236,19 @@ KTEST(mm_cpu_cache_pages_in_another_cpus_cache_are_handed_out_before_failing)
     KCHECK(taken > 0);
     KCHECK_EQ(ours + elsewhere, HELPER_PAGES);  /* none stuck in a cache  */
     KCHECK(ours > 0);
-    KCHECK(settled(before, NULL));
+    /* No disk work of its own: the block cache is left out (leakcheck.h, 9.). */
+    bool rested = mem_settle_like_apart_from_disk_cache(&mem_before, 2000, &mem_after);
+    if (mem_pages_apart_from_disk_cache(&mem_after) != mem_pages_apart_from_disk_cache(&mem_before))
+        kprintf("    pages %lu before, %lu after (free %lu/%lu, kernel tables %lu/%lu, cache "
+                "pages %lu/%lu)\n    ", mem_pages_apart_from_disk_cache(&mem_before),
+                mem_pages_apart_from_disk_cache(&mem_after), mem_before.free_pages,
+                mem_after.free_pages, mem_before.kernel_tables, mem_after.kernel_tables,
+                mem_before.cache_pages, mem_after.cache_pages);
+    KCHECK(rested);
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&mem_after),
+              mem_pages_apart_from_disk_cache(&mem_before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&mem_after),
+              mem_heap_apart_from_disk_cache(&mem_before));
 }
 
 /* ------------------------------------------------------------- heap -- */

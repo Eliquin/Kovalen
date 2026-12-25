@@ -3,9 +3,9 @@
  *
  * A leak test does some work (start programs, open files, run the system
  * call fuzzer) and then checks that the kernel got every page back. That
- * only works if "every page back" is a stable number. Nine things used to
+ * only works if "every page back" is a stable number. Ten things used to
  * make it wobble even when nothing leaked (debt K11; 6 and 7: K222; 8: K355;
- * 9: K375):
+ * 9: K375; 10: K450):
  *
  *   1. Clean-up that happens LATER. A finished thread's stack and
  *      descriptor are freed by the next thread on its CPU; a terminal's
@@ -91,6 +91,14 @@
  *      The plain counts still include it: a test of the block layer
  *      itself sees a cache block it failed to free.
  *
+ *  10. Two counts read apart (K450). A kernel block freed between the
+ *      free-page count and the table census moved its page table from
+ *      "table" to "free" between the two readings, so it was in neither
+ *      (mm_stress: "tables 7/6, free pages equal"). Both are read in one
+ *      hold of the kernel area's lock now (vmm_kva_table_census).
+ *      And programs still being taken apart give their memory back on
+ *      their own time: each snapshot waits for them first.
+ *
  * What remains is exact: the same work, done again, must give back the
  * same number of comparable pages - not "about the same". A page that a
  * process, a thread, a heap block or a user page table really lost still
@@ -169,8 +177,21 @@ bool mem_settle_like(const struct mem_snapshot *before, uint64_t timeout_ms,
 bool mem_settle_like_apart_from_disk_cache(const struct mem_snapshot *before,
                                            uint64_t timeout_ms, struct mem_snapshot *out);
 
-/* The snapshot as it is now, after trimming the caches (no waiting): the
- * starting point, before the work. */
+/* Wait (bounded) for work earlier tests left running that gives memory
+ * back on its own time: the firewall saving a rule, an ended program's
+ * sound, programs being taken apart (K450), ended threads not yet
+ * cleaned up. mem_snapshot_now does it first; tests that count memory
+ * their own way (mm_stress) call it before each count. mem_settle_like
+ * runs it once (in mem_settle), not at each of its retries. If programs
+ * are still being taken apart when its wait runs out, it says so. */
+void mem_wait_for_ended_work(void);
+
+/* Tests: how many times mem_wait_for_ended_work has run. */
+uint64_t mem_test_ended_work_waits(void);
+
+/* The snapshot as it is now, after the waits above and trimming the
+ * caches: the starting point, before the work. Free pages and kernel
+ * tables are read in one hold of the kernel area's lock (vmm.h, K450). */
 void mem_snapshot_now(struct mem_snapshot *out);
 
 #endif

@@ -283,18 +283,28 @@ panic machinery and its messages, `std::io`, the backtrace printer even
 with `panic=abort`). Shipping strips debug information like every other
 program; symbols stay so crash reports can name functions.
 
-**Start-up** (a program started and waited for, output to a file; median
-of 21, p10-p90 in brackets):
+**Start-up** (a program started and waited for, output to a file;
+`make bench KBENCH=proc_rust_start`, QEMU without KVM, 4 CPUs; the median
+of 5 boots with `tools/bench_ab.sh`, the range in brackets):
 
-| | median |
-|---|---|
-| `muslhello quiet` | 19.2 ms (18.1-20.5) |
-| `rusthello quiet` | 52.8 ms (50.9-55.3) |
+| | before K588 | after K588 |
+|---|---|---|
+| `muslhello quiet` | 22.7 ms (19.4-23.5) | 7.7 ms (7.1-15.0) |
+| `rusthello quiet` | 64.8 ms (61.3-72.0) | 24.3 ms (21.8-35.1) |
 
-The Rust program costs about 33 ms more under QEMU's emulation. std's own
-set-up is only a few system calls; the rest is not broken down yet (K588:
-most likely the bigger file's pages faulting in, and Rust's start-up
-code). Measure on the Legion before changing anything.
+Where the time went (K588, measured with timestamps in the kernel): the
+spawn is about 1 ms and the program's own run 4-5 ms (C) or 11-12 ms
+(Rust: 51 page faults against 18, 28 system calls against 9). Most of the
+rest was the program's end: the boot file system has no device, so a
+file's page cache is not kept once nobody uses it, and destroying it
+wipes every page with `secure_zero` - which was a volatile byte loop, 12
+times memset's time. It is memset plus a compiler barrier now
+(src/lib/sha256.c). What is left of the gap under QEMU is mostly the
+emulator: the first write to a page the program ran code from makes QEMU
+throw away its translated code (a page's first wipe 60-1,900 us, a second
+wipe of the same page 2-3 us); the Rust file has 43 such pages, the C one
+18. On real hardware a page's wipe is a fraction of a microsecond. Measure
+on the Legion before changing anything more (K588).
 
 **Threads and locks** (inside `rusttests bench`, one run each):
 

@@ -1839,13 +1839,22 @@ bool vmm_is_guard_page(uintptr_t va)
     return bit_get(kva_start, (va - KVA_BASE) / PAGE_SIZE);
 }
 
-void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables)
+void vmm_kva_table_census(uint64_t *tables, uint64_t *empty_tables, struct pmm_stats *pages)
 {
     *tables = 0;
     *empty_tables = 0;
-    if (!vmm_ready)
+    if (!vmm_ready) {
+        if (pages != NULL)
+            pmm_get_stats(pages);
         return;
+    }
     uint64_t lock_flags = spin_lock_irqsave(&kernel_space.lock);
+    /* In the same hold (vmm.h): every change of a table between "in use"
+     * and "freeable" (counted as free) happens under this lock, with its
+     * pmm_note_deferred / pmm_undo_deferred. The lock order is the one
+     * vmm_free already uses: kernel_space.lock, then the allocator's. */
+    if (pages != NULL)
+        pmm_get_stats(pages);
     /* The KVA is 1 GiB, aligned to 1 GiB: exactly one directory page,
      * reached through one top-level and one PDPT entry. */
     uint64_t *pde0;

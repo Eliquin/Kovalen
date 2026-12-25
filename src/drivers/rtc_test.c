@@ -11,11 +11,21 @@
  *       once aligned, a pass sleeps to just before the predicted second
  *       boundary and finds it within its window: tens of 1 ms looks, not
  *       up to 1,200.
+ *   rtc_alignment_does_not_anchor_at_a_late_look
+ *       K589: a look that takes 500 ms (a busy machine, or a thread
+ *       preempted inside rtc_read after it read the chip) lets the chip's
+ *       second change somewhere in that gap; anchoring after it put the
+ *       wall clock half a second late, and the next good look stepped it
+ *       forward. The change is not used: the anchor moves by no more than
+ *       the timer's drift and a normal look's lateness. The delay comes
+ *       after the read, so a gap measured between the looks' starts
+ *       alone would miss it.
  */
 #include "test/ktest.h"
 #include "drivers/rtc.h"
 #include "drivers/timer.h"
 #include "lib/errno.h"
+#include "lib/kprintf.h"
 
 KTEST(rtc_read_gives_up_within_its_deadline)
 {
@@ -54,4 +64,30 @@ KTEST(rtc_alignment_watches_only_near_the_boundary)
     }
     KCHECK(near >= 2);
     KCHECK(rtc_aligned());
+}
+
+KTEST(rtc_alignment_does_not_anchor_at_a_late_look)
+{
+    uint64_t polls = 0;
+    if (!rtc_aligned())
+        KCHECK(rtc_test_align_once(&polls));
+    if (!rtc_aligned())
+        return;
+    KCHECK(rtc_test_align_once(&polls));        /* a fresh anchor first */
+    struct rtc_align_report before, after;
+    rtc_align_report(&before);
+    /* The pass sleeps to 30 ms before the predicted boundary; its first
+     * look reads the old second, then takes 500 ms more before it notes
+     * the time - across the boundary. */
+    rtc_test_delay_next_look(500);
+    KCHECK(rtc_test_align_once(&polls));
+    rtc_test_delay_next_look(0);
+    rtc_align_report(&after);
+    kprintf("(moved %ld ms; %lu late looks set aside; %lu looks) ", (long)after.last_move_ms,
+            (unsigned long)(after.late_looks - before.late_looks), (unsigned long)polls);
+    KCHECK(after.aligned);
+    /* Drift is about 1 ms a minute here; a good look is at most 5 ms
+     * late, and the emulator may add a little. Anchoring at the late
+     * look would move it by about 470 ms. */
+    KCHECK(after.last_move_ms <= 20 && after.last_move_ms >= -20);
 }
