@@ -12,7 +12,10 @@
  * written (position), takes the new frames - zeroed while the mic is
  * muted - and copies them into every open stream's ring, converting the
  * channels (mono: the average of left and right; stereo from mono: the
- * sample twice). A stream whose program doesn't read fast enough loses
+ * sample twice) and, for a stream that asked for a lower rate than the
+ * microphone's 48 kHz, through its own RESAMPLER (resample.c: a
+ * band-limited low-pass, so nothing above the new rate's half folds
+ * back; K662). A stream whose program doesn't read fast enough loses
  * what doesn't fit (lost_frames): never anyone else's, never a stall. If
  * the thread itself was held up longer than the input ring lasts
  * (0.34 s), what the hardware wrote over is lost for every stream, and
@@ -72,6 +75,7 @@
 #include "drivers/audio/audio.h"
 #include "drivers/audio/audio_device.h"
 #include "drivers/audio/mic_access.h"
+#include "drivers/audio/resample.h"
 #include "drivers/timer.h"
 #include "proc/object.h"
 #include "proc/process.h"
@@ -97,6 +101,10 @@
 #define STALL_MS           3000         /* recording, no pump: the input failed */
 #define RECENT_KEPT        AUDIO_CAPTURE_STREAMS_MAX
 
+_Static_assert(AUDIO_CAPTURE_RATE_MIN >= RESAMPLE_RATE_MIN &&
+               AUDIO_CAPTURE_RATE_MAX <= RESAMPLE_RATE_MAX &&
+               AUDIO_SAMPLE_RATE == RESAMPLE_IN_RATE, "capture: the resampler covers every rate");
+
 struct capture_stream {
     struct kobject   object;            /* first: handles point here         */
     struct list_node node;              /* in cap.streams (audio.lock)       */
@@ -105,6 +113,8 @@ struct capture_stream {
     char             subject[AUDIO_MIC_SUBJECT_MAX];
     char             name[40];
     uint32_t         channels;
+    uint32_t         rate;              /* frames a second (as asked)        */
+    struct resampler *resampler;        /* NULL at 48 kHz; the pump's (lock) */
     int16_t         *ring;              /* ring_frames frames of `channels`  */
     uint32_t         ring_frames;
     uint64_t         written;           /* frames, by the pump (release)     */
@@ -245,7 +255,9 @@ static void input_failed(struct audio_device *d, const char *why)
         mark_broken(d, "the input stream does not start again");
 }
 
-/* Put `frames` stereo frames (from `block`) into every live stream. */
+/* Put `frames` stereo 48 kHz frames (from `block`) into every live
+ * stream: its channels, then its resampler if it has one. An output frame
+ * that finds the ring full is lost (counted), never anyone else's. */
 static void deliver(const int16_t *block, uint32_t frames, uint64_t now_ns)
 {
     list_for_each(node, &cap.streams) {
@@ -254,17 +266,30 @@ static void deliver(const int16_t *block, uint32_t frames, uint64_t now_ns)
             continue;
         uint64_t taken = __atomic_load_n(&s->taken, __ATOMIC_ACQUIRE);
         uint64_t room = s->ring_frames - (s->written - taken);
-        uint32_t n = frames <= room ? frames : (uint32_t)room;
-        s->lost += frames - n;
-        for (uint32_t i = 0; i < n; i++) {
-            uint32_t at = (uint32_t)((s->written + i) % s->ring_frames);
+        uint64_t n = 0;
+        for (uint32_t i = 0; i < frames; i++) {
             int32_t l = block[2 * i], r = block[2 * i + 1];
+            int16_t frame[2], out[2];
             if (s->channels == 1) {
-                s->ring[at] = (int16_t)((l + r) / 2);
+                frame[0] = (int16_t)((l + r) / 2);
             } else {
-                s->ring[2 * at] = (int16_t)l;
-                s->ring[2 * at + 1] = (int16_t)r;
+                frame[0] = (int16_t)l;
+                frame[1] = (int16_t)r;
             }
+            const int16_t *put = frame;
+            if (s->resampler != NULL) {
+                if (!resampler_push(s->resampler, frame, out))
+                    continue;           /* this input made no output frame */
+                put = out;
+            }
+            if (n == room) {
+                s->lost++;
+                continue;
+            }
+            uint32_t at = (uint32_t)((s->written + n) % s->ring_frames);
+            for (uint32_t k = 0; k < s->channels; k++)
+                s->ring[at * s->channels + k] = put[k];
+            n++;
         }
         __atomic_store_n(&s->written, s->written + n, __ATOMIC_RELEASE);
         s->last_ns = now_ns;
@@ -308,8 +333,10 @@ static void pump(struct audio_device *d)
     uint32_t ring_frames = total / frame;
     if (elapsed > ring_frames) {
         uint64_t gone = elapsed - bytes / frame;
-        list_for_each(node, &cap.streams)
-            list_entry(node, struct capture_stream, node)->lost += gone;
+        list_for_each(node, &cap.streams) {
+            struct capture_stream *s = list_entry(node, struct capture_stream, node);
+            s->lost += gone * s->rate / AUDIO_SAMPLE_RATE;      /* in its frames */
+        }
     }
     cap.last_ns = now;
     uint64_t now_ms = now / 1000000ull;
@@ -403,6 +430,7 @@ bool capture_pass_locked(uint64_t now_ms)
 
 static void stream_free(struct capture_stream *s)
 {
+    kfree(s->resampler);
     kfree(s->ring);
     kfree(s);
 }
@@ -486,7 +514,9 @@ void capture_who_of(const struct process *p, struct capture_who *out)
 int capture_open(const struct capture_who *who, const struct audio_capture_config *c,
                  struct kobject **out)
 {
+    uint32_t rate = c->rate != 0 ? c->rate : AUDIO_SAMPLE_RATE;
     if ((c->channels != 1 && c->channels != 2) || c->flags != 0 ||
+        rate < AUDIO_CAPTURE_RATE_MIN || rate > AUDIO_CAPTURE_RATE_MAX ||
         (c->buffer_ms != 0 && (c->buffer_ms < AUDIO_CAPTURE_BUFFER_MS_MIN ||
                                c->buffer_ms > AUDIO_CAPTURE_BUFFER_MS_MAX)))
         return -EINVAL;
@@ -509,11 +539,21 @@ int capture_open(const struct capture_who *who, const struct audio_capture_confi
     struct capture_stream *s = kzalloc(sizeof *s);
     if (s == NULL)
         return -ENOMEM;
-    s->ring_frames = ms * FRAMES_PER_MS;
+    s->rate = rate;
+    s->ring_frames = (uint32_t)((uint64_t)ms * rate / 1000);
     s->ring = kmalloc((size_t)s->ring_frames * c->channels * sizeof(int16_t));
     if (s->ring == NULL) {
         kfree(s);
         return -ENOMEM;
+    }
+    if (rate != AUDIO_SAMPLE_RATE) {
+        s->resampler = kmalloc(sizeof *s->resampler);
+        if (s->resampler == NULL) {
+            stream_free(s);
+            return -ENOMEM;
+        }
+        bool ready = resampler_init(s->resampler, rate, c->channels);
+        KASSERT(ready);                 /* rate and channels checked above */
     }
     kobject_init(&s->object, KOBJECT_AUDIO_CAPTURE, &stream_ops);
     list_node_init(&s->node);
@@ -649,7 +689,7 @@ int capture_status(struct kobject *stream, struct audio_capture_status *out)
                  (broken ? AUDIO_CAPTURE_FLAG_BROKEN : 0) |
                  (cap.jack ? AUDIO_CAPTURE_FLAG_JACK : 0);
     out->channels = s->channels;
-    out->rate = AUDIO_SAMPLE_RATE;
+    out->rate = s->rate;
     out->peak = timer_uptime_ms() - cap.peak_ms < 4 * PEAK_HOLD_MS && !stopped ? cap.peak : 0;
     if (input_of(d) != NULL)
         strlcpy(out->source, input_of(d)->source, sizeof out->source);

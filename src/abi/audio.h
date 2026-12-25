@@ -196,9 +196,13 @@
  * Recording is the person's to allow, app by app, and always visible:
  *   - A program records through a CAPTURE STREAM (AUDIO_CAPTURE_OPEN, a
  *     handle of kernel object type 13, RIGHT_READ only: it can't be sent
- *     to another program). Samples are 48000 Hz, 16-bit signed little-
- *     endian, 1 or 2 channels as asked (mono is the average of a stereo
- *     source; stereo repeats a mono one). The stream buffers
+ *     to another program). Samples are 16-bit signed little-endian, at
+ *     the rate asked (rate: 0 for AUDIO_SAMPLE_RATE, else any from
+ *     AUDIO_CAPTURE_RATE_MIN to AUDIO_CAPTURE_RATE_MAX frames a second;
+ *     the microphone records at 48000 and the kernel resamples through a
+ *     low-pass filter, so nothing above the new rate's half folds back:
+ *     docs/AUDIO.md 4), 1 or 2 channels as asked (mono is the average of
+ *     a stereo source; stereo repeats a mono one). The stream buffers
  *     buffer_ms (0: AUDIO_CAPTURE_BUFFER_MS_DEFAULT); what doesn't fit
  *     because the program didn't read is LOST (counted: lost_frames),
  *     never stalling anyone else.
@@ -465,11 +469,16 @@ _Static_assert(sizeof(struct audio_info) == 128, "ABI: audio_info");
 /* AUDIO_CAPTURE_READ's last argument */
 #define AUDIO_READ_WAIT             (1u << 0)
 
+/* audio_capture_config.rate (0: AUDIO_SAMPLE_RATE) */
+#define AUDIO_CAPTURE_RATE_MIN      8000u
+#define AUDIO_CAPTURE_RATE_MAX      48000u
+
 struct audio_capture_config {
     uint32_t channels;              /* 1 or 2                                 */
     uint32_t buffer_ms;             /* 0 or _BUFFER_MS_MIN .. _MAX            */
     uint32_t flags;                 /* 0                                      */
-    uint32_t reserved[5];           /* 0                                      */
+    uint32_t rate;                  /* 0 (48000) or _RATE_MIN .. _RATE_MAX    */
+    uint32_t reserved[4];           /* 0                                      */
 };
 
 _Static_assert(sizeof(struct audio_capture_config) == 32, "ABI: audio_capture_config");
@@ -492,7 +501,7 @@ struct audio_capture_status {
     uint32_t buffer_frames;
     uint32_t flags;                 /* AUDIO_CAPTURE_FLAG_*                   */
     uint32_t channels;
-    uint32_t rate;                  /* AUDIO_SAMPLE_RATE                      */
+    uint32_t rate;                  /* the stream's (as asked at OPEN)        */
     uint32_t peak;                  /* loudest sample of the last ~50 ms,
                                        0..32767 (the level meter)             */
     char     source[32];            /* "Microphone jack", "Built-in microphone",

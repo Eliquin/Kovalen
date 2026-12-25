@@ -141,8 +141,26 @@ Settings.
 ## 4. Capture streams (the contract)
 
 `AUDIO_CAPTURE_OPEN` gives a handle (a kernel object, read-only right)
-for 48 kHz 16-bit, mono (the left and right averaged) or stereo, with a
-buffer of 100 ms to 2 s (1 s by default). `AUDIO_CAPTURE_READ` takes whole
+for 16-bit samples, mono (the left and right averaged) or stereo, with a
+buffer of 100 ms to 2 s (1 s by default) at the stream's rate. The rate
+is 48 kHz (`rate` 0, the microphone's own) or any from 8000 to 48000
+frames a second (K662): the pump then runs the stream's own **resampler**
+(`resample.c`). Going down in rate, what lies above the new rate's half
+must go first or it folds back as a false tone (a 12 kHz whistle
+recorded at 16 kHz would come out at 4 kHz), so this is not the mixer's
+straight line but a band-limited interpolation: a Kaiser-windowed sinc
+(16 zero crossings each side, beta 6, cutoff 0.9 of the new half; the
+table is worked out by `tools/make_resample_table.py` and committed as
+whole numbers, since the kernel has no FPU). It passes the band flat
+(a 6 kHz tone at 16 kHz keeps its level), stops what would fold back by
+more than 60 dB (a 12 kHz tone at 16 kHz comes out at 1/16000 of its
+level), keeps a constant level exactly and the frame count exact (no
+drift). It looks ahead `half` input frames, so a resampled stream is
+0.4 ms (44.1 kHz) to 2.3 ms (8 kHz) behind a 48 kHz one. **Cost**,
+measured on the build host: a second of stereo takes 4.1 ms to 8 kHz,
+4.2 ms to 16 kHz and 4.6 ms to 44.1 kHz (under 0.5 % of a core per
+stream; 48 kHz streams take no resampler and cost what they did); the
+KTEST `resampler_cost_is_small` prints the figures inside Kovalen. `AUDIO_CAPTURE_READ` takes whole
 frames, waiting with `AUDIO_READ_WAIT`; what the program doesn't read in
 time is counted as lost, never blocks the hardware. `AUDIO_CAPTURE_STATUS`
 gives the counts and the **peak** of the last ~50 ms (a level meter

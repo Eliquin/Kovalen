@@ -335,6 +335,14 @@ KTEST(capture_refuses_bad_configurations_and_no_device)
     c = config_of(1, 0);
     c.reserved[0] = 1;
     KCHECK_EQ(capture_open(&who, &c, &s), -EINVAL);
+    /* K662: a rate from 8000 to 48000 (0: 48000); nothing else. */
+    c = config_of(1, 0);
+    c.rate = AUDIO_CAPTURE_RATE_MIN - 1;
+    KCHECK_EQ(capture_open(&who, &c, &s), -EINVAL);
+    c.rate = AUDIO_CAPTURE_RATE_MAX + 1;
+    KCHECK_EQ(capture_open(&who, &c, &s), -EINVAL);
+    c.rate = 0xffffffffu;
+    KCHECK_EQ(capture_open(&who, &c, &s), -EINVAL);
     if (!have_mic()) {
         c = config_of(1, 0);
         KCHECK_EQ(capture_open(&who, &c, &s), -ENODEV);
@@ -399,6 +407,48 @@ KTEST(capture_records_reads_and_stops_the_input_when_closed)
     KCHECK(wait_for(input_stopped, 1000));
     capture_mic_state(&flags, &streams, source, sizeof source);
     KCHECK_EQ(flags & AUDIO_MIC_IN_USE, 0);
+}
+
+/* K662: a stream at a lower rate gets that many frames a second (the
+ * kernel resamples), its buffer is buffer_ms at its own rate, and a 48 kHz
+ * stream beside it is unchanged. */
+KTEST(capture_resamples_to_the_rate_asked)
+{
+    NEED_MIC();
+    struct capture_who who = kernel_who(9003);
+    struct audio_capture_config low = config_of(1, 0), full = config_of(2, 0);
+    low.rate = 16000;
+    struct kobject *s, *f;
+    KCHECK_EQ(capture_open(&who, &low, &s), 0);
+    KCHECK_EQ(capture_open(&who, &full, &f), 0);
+    static int16_t buffer[48000 * 2];
+    uint64_t start = timer_uptime_ms();
+    /* Half a second at 16 kHz: 8000 frames, and it takes about that long. */
+    KCHECK_EQ(read_frames(s, buffer, 8000, 1), 16000);
+    uint64_t took = timer_uptime_ms() - start;
+    if (took < 400 || took >= 3000)
+        kprintf("  half a second at 16 kHz took %lu ms to record\n", (unsigned long)took);
+    KCHECK(took >= 400 && took < 3000);
+    struct audio_capture_status st, fst;
+    KCHECK_EQ(capture_status(s, &st), 0);
+    KCHECK_EQ(capture_status(f, &fst), 0);
+    KCHECK_EQ(st.rate, 16000);
+    KCHECK_EQ(st.buffer_frames, 16000);         /* the default second, at 16 kHz */
+    KCHECK_EQ(fst.rate, AUDIO_SAMPLE_RATE);
+    KCHECK_EQ(fst.buffer_frames, 48000);
+    /* Both saw about the same input (opened a pump apart at most; the
+     * 16 kHz one a few ms behind for its filter): the 48 kHz one has about
+     * three times as many frames, within 100 ms. */
+    uint64_t three = (st.captured_frames + st.lost_frames) * 3;
+    uint64_t all = fst.captured_frames + fst.lost_frames;
+    uint64_t apart = all > three ? all - three : three - all;
+    if (apart > 4800)
+        kprintf("  16 kHz: %lu frames, 48 kHz: %lu\n",
+                (unsigned long)(st.captured_frames + st.lost_frames), (unsigned long)all);
+    KCHECK(apart <= 4800);
+    kobject_put(f);
+    kobject_put(s);
+    KCHECK(wait_for(no_streams, 1000));
 }
 
 KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
