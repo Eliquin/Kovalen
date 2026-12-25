@@ -1474,6 +1474,95 @@ carries this into apps:
   root; a person changes their own password with `SYS_LOGIN
   LOGIN_PASSWORD` (the old one, then the new one), so no password is
   typed into a hidden terminal any more.
+  **Version 2 (K539)**: `struct login_root_run2` (abi/syscall.h; the
+  same call, told apart by its first word, so version 1's requests work
+  as before) has two jobs. `LOGIN_ROOT_JOB_LIST` is version 1's list.
+  `LOGIN_ROOT_JOB_PROGRAM` runs one program as root: Task Manager's Run
+  new task with "Create this task with administrative privileges" asks
+  for it (`WM_ROOT_RUN_PROGRAM`, the command line with the program's full
+  path). The dialog shows the exact program and each argument before the
+  password, and refuses at once, naming the rule, anything but a program
+  of the boot image: `/bin/NAME` (letters, digits, `-`, `_`, `.`, not
+  starting with `.`; no other folder, no `..`, no installed app) and not
+  the session's or the services' own (initk, securityk, sessionk,
+  accountk, netk, diskk, desktop, login, portalk;
+  `login_root_program_ok`). The owner decided (25 December 2026) that only a short
+  allow-list runs this way: Task Manager, Settings, Files, Disks, System
+  Monitor and the service and power tools (`taskmgr`, `settings`,
+  `files`, `disks`, `sysmon`, `service`, `power`, `reboot`,
+  `shutdown`); everything else is refused with that rule's own words
+  ("only Task Manager, Settings, Files, Disks, System Monitor and the
+  service and power tools can be run as administrator; use sudo in a
+  terminal for others") - so no interpreter, shell, su/sudo, file tool
+  or server. Their arguments are checked too: no test switch
+  (`--selftest...`, `--golden-out...`), none of Settings' app and
+  account switches (those are the dialog's own jobs), and no switch that
+  writes a file its argument names (`sysmon --report FILE`, `power
+  report [SECONDS] FILE`), and no command that only prints (`--json`,
+  `--print`, `--help`, `--preview`, `service list`/status/log, `power`
+  alone or `power report`): a root task has no output, so it is refused
+  up front, and a started command-line tool's answer says its output
+  isn't shown (use sudo in a terminal). The rules and their words are one table in
+  abi/syscall.h (`login_root_program_rule`, `login_root_arguments_rule`),
+  used by the kernel and portalk alike (and by Files and Settings run
+  as administrator, below). The dialog shows each argument in quotes (spaces at
+  its edges can't pass for another argument), checks each with the
+  kernel's own "shown as it is" rule (`login_root_text_shown_ok`: valid
+  UTF-8, no control, bidi or zero-width characters), and refuses a line
+  that would take more than 12 lines in its box (measured with the
+  body font as drawn); with a bigger text size the box scrolls, so the
+  whole command is always there to read. The kernel checks the same text rule
+  (rootrun.c `rootrun_request2_program`), then, as it opens the file,
+  that what it resolved is the boot image's read-only `/bin` itself
+  (`SPAWN_BOOT_IMAGE`, `exec_policy_boot_image`): a link or a mount
+  can't pass a different file off as one. It starts the program as root,
+  detached (nobody's child, its own group, no standard handles, working
+  folder `/`, root's own minimal environment - PATH, LANG, HOME, USER,
+  LOGNAME - never the caller's), and answers at once: 0 means started,
+  not finished; the dialog says the process number and that it is ended
+  in Task Manager. Every start and every refusal is in the security log
+  with the rule (a line the dialog refuses before asking is still sent
+  to the kernel, without a password, so the kernel refuses and logs it
+  itself); a start is logged whole - the program and every argument, in
+  parts of 40 bytes, so nothing is cut. The started program has no
+  terminal (`SPAWN_NO_TERMINAL`), not even the calling thread's. Agents can never ask for it (section 2.5 of docs/
+  AGENTS.md), and kui refuses every agent action in a window of a
+  program that runs as root (`agent_gate`; its meaning tree says
+  `agents=off`) - every window the runner puts on the screen
+  (`kui__app_on_screen`); a headless ui, as in a self-test, is the
+  program's own.
+  **What a root task may start (K539 final review, owner 25 December
+  2026)**: the kernel marks the dialog's program a *root task*
+  (`SPAWN_ROOT_TASK`, `struct process` `root_task`), every process it
+  starts inherits the mark, and nothing drops it. In every spawn path a
+  marked process may start only what the dialog itself could: a boot
+  image /bin program on the allow-list, under the argument rules
+  (proc/process.c `root_task_spawn_check`, the same abi/syscall.h
+  table); `files FOLDER` and `files --properties` pass, a shell, an
+  interpreter, Notepad, Kondensar or keepfiles do not (-EPERM, logged
+  whole with the rule). An ordinary root process (a service's child,
+  sudo's program) has no mark. A program reads its own mark
+  (`PROCESS_DETAIL_ROOT_TASK`; `process_is_root_task()` in kovalen.h),
+  and Task Manager, Files and Settings switch off what would start
+  anything else - Run new task, Add a startup app; opening programs and
+  other programs' files, Open with, Open terminal here, Compress,
+  Extract, Install; the licence viewer, Keep your files - saying "not
+  available in a program run as administrator; use sudo in a terminal"
+  (`ROOT_TASK_NOT_HERE`). **Every refusal is logged whole**: the rule,
+  the program and every argument in 40-byte parts
+  (`security_log_command`), a wrong password too; portalk hands each
+  refusal it makes before the password to the kernel as
+  `LOGIN_ROOT_JOB_REFUSED` (no password: never a try, never a start), so
+  the kernel logs it with its own rule (or the dialog's). Task Manager
+  leaves the dialog's rules to the dialog: a command it would refuse
+  goes there, is refused with the rule shown, and is logged. **Drags**:
+  the desktop delivers a drag only to windows of the source's account
+  (`wm_drag_may_see`), so a person's program can't hand paths to a
+  window run as root, and Files run as root refuses any drop but its
+  own drags. The clipboard is the person's alone already (the kernel's
+  `clipboard_may_use`); Files run as root also pastes only a clip root
+  itself set (`paste_refused_as_root`). What these root tools may
+  change, rather than start, is a known property (PLAN.md K751).
 - **An app can't pretend to be the system**: windows show the app's
   name from its `app.conf`, and system dialogs carry a mark apps can't
   draw (as the secure screen already has). The desktop draws it on the

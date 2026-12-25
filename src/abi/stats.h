@@ -176,6 +176,9 @@ _Static_assert(sizeof(struct sched_summary) == 72, "struct sched_summary is ABI"
 #define PROCESS_DETAIL_CWD_HIDDEN   (1u << 3)   /* another account's: no cwd   */
 #define PROCESS_DETAIL_CUT          (1u << 4)   /* command line cut to fit     */
 #define PROCESS_DETAIL_IO_HIDDEN    (1u << 5)   /* another account's: no I/O   */
+#define PROCESS_DETAIL_ROOT_TASK    (1u << 6)   /* K539: run as administrator  */
+                                                /* by the root dialog, or one of
+                                                 * its descendants (never dropped) */
 
 struct process_details {
     int64_t  pid;

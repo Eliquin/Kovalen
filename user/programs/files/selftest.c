@@ -1746,6 +1746,79 @@ static void test_window_scene(void)
     CHECK(strcmp(app.scene_log, "imgview sunset.bmp;") == 0, "Enter opened: %s",
           app.scene_log);
 
+    /* K539 final review: run as administrator (a root task), Files starts
+     * only the root dialog's allow-list - opening a picture with Photos is
+     * refused, said why, nothing started; the helpers are off; a Files
+     * window of its own (files FOLDER, --properties) still opens. As root,
+     * a drop from another window is refused; its own drags are not. */
+    app.root_task = true;
+    app.scene_log[0] = '\0';
+    key_event(a, KUI_KEY_ENTER, 0);
+    CHECK(app.scene_log[0] == '\0' && dialog_open() &&
+          strstr(dialog_text(), ROOT_TASK_NOT_HERE) != NULL,
+          "as a root task Enter refuses Photos: %s; %s", app.scene_log,
+          dialog_open() ? dialog_text() : "(no dialog)");
+    if (dialog_open()) {
+        step(a);                        /* its box drawn, then OK */
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
+    CHECK(!dialog_open(), "the refusal's box closes");
+    CHECK(!command_enabled(CMD_OPEN_PAINT) && !command_enabled(CMD_OPEN_NOTEPAD) &&
+          !command_enabled(CMD_TERMINAL) && !command_enabled(CMD_COMPRESS),
+          "Open with, Open terminal here and Compress are off");
+    const char *self_argv[] = { "files", "/tmp" };
+    const char *kosh_argv[] = { "kosh" };
+    const char *test_argv[] = { "files", "--selftest" };
+    CHECK(root_task_may_start("files", self_argv, 2) &&
+          root_task_may_start("/bin/files", self_argv, 2) &&
+          !root_task_may_start("kosh", kosh_argv, 1) &&
+          !root_task_may_start("files", test_argv, 2) &&
+          !root_task_may_start("/InstalledApps/x/x", kosh_argv, 1),
+          "the root dialog's rules decide what a root task starts");
+    app.scene_log[0] = '\0';
+    show_properties(at("notes.txt"));
+    CHECK(strncmp(app.scene_log, "files --properties", 18) == 0,
+          "Properties (Files itself) still opens: %s", app.scene_log);
+    app.root_task = false;
+    app.as_root = true;
+    {
+        const char *dropped[1] = { at("notes.txt") };
+        struct wm_drag_info d = { .id = 991, .x = 10, .y = 10,
+                                  .actions = DROP_COPY | DROP_MOVE, .action = DROP_COPY,
+                                  .count = 1, .paths = dropped };
+        struct kui_msg m = { .what = KUI_WHAT_DROP, .last = KUI_DROP_ENTER, .value = 991,
+                             .raw = &d, .raw_size = sizeof d };
+        drop_message(&m);
+        CHECK(strstr(app.status, "takes no files dropped from another window") != NULL &&
+              app.drop.kind == TARGET_NONE, "as root a drop from elsewhere is refused: %s",
+              app.status);
+        m.last = KUI_DROP_DROP;
+        drop_message(&m);
+        CHECK(dialog_open() && strstr(dialog_text(), "dropped from another window") != NULL,
+              "and the drop itself says why");
+        CHECK(!job_running(), "nothing copied");
+        dialog_close();
+        step(a);
+        CHECK(!dialog_open(), "the drop's box closes");
+    }
+    /* ...and pastes only root's own clip: never another account's list,
+     * a clip it may not read, or one that changed while it was read. */
+    {
+        struct clipboard_info mine = { .sequence = 9, .owner_uid = 0 };
+        struct clipboard_info person = { .sequence = 9, .owner_uid = 1000 };
+        CHECK(!paste_refused_as_root(0, &mine, 9) && !paste_refused_as_root(0, &mine, 0),
+              "root's own clip pastes");
+        CHECK(paste_refused_as_root(0, &person, 9) && paste_refused_as_root(0, &person, 0),
+              "another account's clip is refused");
+        CHECK(paste_refused_as_root(-EPERM, &mine, 0), "a clip it may not read is refused");
+        CHECK(paste_refused_as_root(0, &mine, 8), "a clip that changed meanwhile is refused");
+        app.as_root = false;
+        CHECK(!paste_refused_as_root(0, &person, 9), "not as root: the kernel's rule alone");
+    }
+    app.as_root = false;
+    app.status[0] = '\0';
+
     /* A heading sorts; clicked again it turns the order round. */
     CHECK(click(a, view_head_id(COL_SIZE), 0) && app.sort == SORT_SIZE && !app.descending,
           "the Size heading sorts by size");
@@ -2161,6 +2234,10 @@ static void test_window_files(void)
     STEP_UNTIL(a, !load_pending() && index_of("b.txt") >= 0);
     CHECK(r == 0 && exists(at("win/b.txt")) && !exists(at("win/c.txt")),
           "an agent's Undo renamed c.txt back to b.txt: %s", error_name(r));
+    /* Redo (Ctrl+Y) would do it again (K550). */
+    CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo rename") == 0 &&
+          command_enabled(CMD_REDO) && !command_person_only(CMD_REDO),
+          "then Redo offers: %s", redo_label() != NULL ? redo_label() : "(nothing)");
     /* Next, the agent's new folder: undoing it moves it to the Trash - the
      * person's, as Move to Trash is. */
     CHECK(undo_label() != NULL && strcmp(undo_label(), "Undo new item") == 0,
@@ -2179,6 +2256,9 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("made-by-agent") < 0);
         CHECK(!exists(at("win/made-by-agent")) && undo_label() == NULL,
               "the person's Ctrl+Z moved the new folder to the Trash; nothing more to undo");
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo new item") == 0,
+              "Redo would restore the new folder: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
         /* Delete (to the Trash), then the agent's Undo restores it. */
         click(a, view_item_id(index_of("b.txt")), 0);
         kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
@@ -2186,9 +2266,32 @@ static void test_window_files(void)
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
         CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
               strcmp(undo_label(), "Undo move to Trash") == 0, "Delete moved b.txt to the Trash");
+        CHECK(redo_label() == NULL && !command_enabled(CMD_REDO),
+              "a new change empties Redo: %s", redo_label() != NULL ? redo_label() : "");
         r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
         STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
         CHECK(r == 0 && exists(at("win/b.txt")), "an agent's Undo restored b.txt: %s",
+              error_name(r));
+        /* Redo moves it to the Trash again: the person's, as Delete is. */
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move to Trash") == 0 &&
+              command_person_only(CMD_REDO), "Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && exists(at("win/b.txt")),
+              "an agent can't redo a move to the Trash: %s", error_name(r));
+        click(a, view_item_id(index_of("b.txt")), 0);
+        kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+        key_event(a, 'y', KUI_MOD_CTRL);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") < 0);
+        CHECK(!exists(at("win/b.txt")) && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move to Trash") == 0 && redo_label() == NULL,
+              "the person's Ctrl+Y moved b.txt to the Trash again: %s / %s",
+              undo_label() != NULL ? undo_label() : "-", redo_label() != NULL ? redo_label()
+                                                                              : "-");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !load_pending() && index_of("b.txt") >= 0);
+        CHECK(r == 0 && exists(at("win/b.txt")), "and Undo restored it once more: %s",
               error_name(r));
     }
 
@@ -2232,6 +2335,44 @@ static void test_window_files(void)
     CHECK(undo_label() == NULL || strcmp(undo_label(), "Undo copy") != 0,
           "the stale record is dropped");
 
+    /* A move whose items came from two folders (as from Recent or
+     * Starred) is offered for Undo too: each goes back into its own
+     * folder; Redo moves them again (K550). */
+    {
+        char m1[FILE_PATH_MAX], m2[FILE_PATH_MAX], other[FILE_PATH_MAX];
+        strlcpy(m1, at("win/m1.txt"), sizeof m1);
+        strlcpy(other, at("win/other"), sizeof other);
+        strlcpy(m2, at("win/other/m2.txt"), sizeof m2);
+        CHECK(dir_create(other) == 0 && write_file(m1, "one", 3) == 0 &&
+              write_file(m2, "two", 3) == 0, "make m1.txt and other/m2.txt");
+        const char *two[2] = { m1, m2 };
+        files_transfer_paths(two, 2, sub, true);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              undo_label() != NULL && strcmp(undo_label(), "Undo move") == 0,
+              "a move from two folders can be undone: %s",
+              undo_label() != NULL ? undo_label() : "(no undo)");
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2) && !exists(at("win/sub/m1.txt")) &&
+              !exists(at("win/sub/m2.txt")), "Undo put each back into its own folder: %s",
+              error_name(r));
+        CHECK(redo_label() != NULL && strcmp(redo_label(), "Redo move") == 0 &&
+              !command_person_only(CMD_REDO), "then Redo offers: %s",
+              redo_label() != NULL ? redo_label() : "(nothing)");
+        r = kui_act(ui, view_command_id(CMD_REDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && !exists(m1) && !exists(m2));
+        CHECK(r == 0 && exists(at("win/sub/m1.txt")) && exists(at("win/sub/m2.txt")) &&
+              redo_label() == NULL && undo_label() != NULL &&
+              strcmp(undo_label(), "Undo move") == 0,
+              "an agent's Redo moved both again: %s", error_name(r));
+        /* And undone again: each still finds its own folder. */
+        r = kui_act(ui, view_command_id(CMD_UNDO), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        STEP_UNTIL(a, !job_running() && exists(m1) && exists(m2));
+        CHECK(r == 0 && exists(m1) && exists(m2), "the redone move undone again: %s",
+              error_name(r));
+    }
+
     /* An agent can't run a program by opening it: not one in /bin, and
      * not an ELF file dressed up as notes.txt (it would run as itself).
      * The person can. (Enter and double-click are the list's ACTIVATE.) */
@@ -2265,6 +2406,134 @@ static void test_window_files(void)
           strstr(app.status, "Refused: running the program hello") != NULL,
           "an agent's Enter on /bin/hello is refused: %s, [%s] %s", error_name(r),
           app.scene_log, app.status);
+    navigate(at("win"), true);
+    STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
+
+    /* Open with several selected opens each (K552): files with what suits
+     * them, a folder in a new window; the window shown stays put. */
+    {
+        char mix[FILE_PATH_MAX];
+        strlcpy(mix, at("win/mix"), sizeof mix);
+        CHECK(dir_create(mix) == 0 && write_file(at("win/mix/o1.txt"), "1", 1) == 0 &&
+              write_file(at("win/mix/o2.txt"), "2", 1) == 0 &&
+              dir_create(at("win/mix/of")) == 0, "make mix/o1.txt, o2.txt and of/");
+        navigate(mix, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, mix) == 0 &&
+                      app.list.count == 3);
+        key_event(a, 'a', KUI_MOD_CTRL);    /* Ctrl+A: the commands drawn with it */
+        app.scene_log[0] = '\0';
+        CHECK(!command_person_only(CMD_OPEN), "Open of two notes and a folder is an "
+              "agent's too");
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && strstr(app.scene_log, "o1.txt;") != NULL &&
+              strstr(app.scene_log, "o2.txt;") != NULL &&
+              strstr(app.scene_log, "files of;") != NULL && strcmp(app.list.path, mix) == 0 &&
+              strstr(app.status, "Opened 3 items") != NULL,
+              "an agent's Open opened all three: %s (%s) selected %lu box %s: [%s] %s",
+              error_name(r), kui_refusal(ui), (unsigned long)app.selected,
+              dialog_open() ? dialog_title() : "-", app.scene_log, app.status);
+
+        /* One of them a program (an ELF file named prog.txt): an agent's
+         * Open is refused as a whole; the person's runs it with the rest. */
+        CHECK(write_file(at("win/mix/prog.txt"), elf, sizeof elf) == 0, "write prog.txt");
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && index_of("prog.txt") >= 0);
+        command_run(CMD_SELECT_ALL);
+        app.scene_log[0] = '\0';
+        CHECK(command_person_only(CMD_OPEN), "Open is the person's with a program among them");
+        app.agent = true;               /* past kui's mark: the gate itself */
+        open_selected();
+        app.agent = false;
+        step(a);
+        CHECK(app.scene_log[0] == '\0' && strstr(app.status, "Refused: running programs")
+              != NULL, "an agent's Open with a program among them opens nothing: [%s] %s",
+              app.scene_log, app.status);
+        command_run(CMD_OPEN);
+        step(a);
+        CHECK(strstr(app.scene_log, "prog.txt;") != NULL &&
+              strstr(app.scene_log, "o1.txt;") != NULL, "the person's Open runs it too: [%s]",
+              app.scene_log);
+
+        /* More than 15: a question first, the person's to answer. */
+        char many[FILE_PATH_MAX];
+        strlcpy(many, at("win/many"), sizeof many);
+        CHECK(dir_create(many) == 0, "make win/many");
+        for (int k = 0; k < 17; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        navigate(many, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, many) == 0 &&
+                      app.list.count == 17);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0 &&
+              app.scene_log[0] == '\0', "opening 17 asks first: %s (%s) %s; %s",
+              error_name(r), kui_refusal(ui), dialog_open() ? dialog_title() : "(no box)",
+              app.status);
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == -EACCES && dialog_open() && app.scene_log[0] == '\0',
+              "an agent can't say yes: %s", error_name(r));
+        kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        CHECK(!dialog_open() && app.scene_log[0] == '\0', "Cancel opens nothing: [%s]",
+              app.scene_log);
+        /* An agent's 17, one file swapped for a program while the question
+         * is up: the person's yes opens the 16 others, never the program
+         * (checked again as it opens, as the asker). */
+        app.scene_log[0] = '\0';
+        r = kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+        step(a);
+        CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the agent's 17 asks: %s", error_name(r));
+        CHECK(write_file(at("win/many/n03.txt"), elf, sizeof elf) == 0, "swap n03 for a program");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        size_t swapped_opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            swapped_opened++;
+        CHECK(r == 0 && strstr(app.scene_log, "n03.txt;") == NULL && swapped_opened == 16 &&
+              strstr(app.status, "Opened 16 of 17") != NULL,
+              "an agent's list never runs the swapped-in program: %lu [%s] %s",
+              (unsigned long)swapped_opened, app.scene_log, app.status);
+        CHECK(write_file(at("win/many/n03.txt"), "n", 1) == 0, "n03 a note again");
+        app.scene_log[0] = '\0';
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
+              "the person's Open asks too");
+        r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        CHECK(r == 0, "the person's yes is taken: %s (%s)", error_name(r), kui_refusal(ui));
+        STEP_UNTIL(a, !dialog_open());
+        size_t opened = 0;
+        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+            opened++;
+        CHECK(opened == 17 && strstr(app.status, "Opened 17 items") != NULL,
+              "the person's yes opened all 17: %lu, %s", (unsigned long)opened, app.status);
+
+        /* More than Files keeps track of (64): refused, nothing started. */
+        for (int k = 17; k < 66; k++) {
+            char name[32];
+            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            write_file(at(name), "n", 1);
+        }
+        key_event(a, KUI_KEY_F5, 0);
+        STEP_UNTIL(a, !load_pending() && app.list.count == 66);
+        key_event(a, 'a', KUI_MOD_CTRL);
+        app.scene_log[0] = '\0';
+        kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(dialog_open() && strcmp(dialog_title(), "Too many to open") == 0 &&
+              strstr(dialog_text(), "at most 64") != NULL && app.scene_log[0] == '\0',
+              "opening 66 is refused: %s", dialog_open() ? dialog_text() : "(no box)");
+        kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+    }
     navigate(at("win"), true);
     STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, at("win")) == 0);
 

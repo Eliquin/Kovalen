@@ -307,6 +307,34 @@ more that the root dialog's caller is not an agent (-EPERM). Inside the
 dialog only the person's own input counts: kui's agent and program
 actions are ignored.
 
+The same holds for version 2's "run this program as root" (K539, Task
+Manager's "Create this task with administrative privileges"): the same
+call, refused to an agent by both gates (agenttest checks both jobs). Even for the person it starts only a short allow-list
+(owner, 25 December 2026: Task Manager, Settings, Files, Disks, System
+Monitor and the service and power tools; abi/syscall.h
+`login_root_program_rule`), with no test, job or file-writing switch
+(`login_root_arguments_rule`), so no interpreter, shell or script
+hidden behind a path can run as root from a dialog. Nor can anything
+that program starts: the kernel marks it a root task, its descendants
+keep the mark, and a marked process may start only the same allow-list
+under the same rules (K539 final review; proc/process.c
+`root_task_spawn_check`), so a root Task Manager, Files or Settings
+can't be used to reach a shell. Every refusal is in the security log
+whole (rule, program, every argument), including the ones the dialog
+makes before the password (`LOGIN_ROOT_JOB_REFUSED`). And no person's
+program can drag paths into a window run as root (the desktop delivers
+a drag only within one account).
+And an agent never acts in a **window of a program running as root**:
+kui's `agent_gate` (user/kui/core.c), the one door every agent action
+into a window goes through, refuses them all there ("agents never act in
+a window of a program running as root", -EACCES), and the window's
+meaning tree says `agents=off` - every window kui's runner puts on the
+screen (`kui__app_on_screen`). That is the one place it is enforced:
+an agent's program has no connection to the desktop at all (it can't
+look it up), and the desktop's own window controls (`WM_WINDOW_ACTION`)
+are only for the window's own account or root, so the only way an
+agent's action reaches a window is through kui's agent path.
+
 ## 3. Action records (FR-12, FR-18)
 
 Every agent has its own **action record**: what was done to it and by it,

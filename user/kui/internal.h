@@ -271,11 +271,23 @@ struct kui_ui {
     /* agents (TK8a): the window's switch, the last refusal's words, the
      * watcher of every agent's action */
     enum kui_agents agents;
+    bool     as_root;                   /* K539: the program runs as root:
+                                           no agent acts here, ever         */
     const char *refusal;
     kui_agent_watch_fn agent_watch;
     void    *agent_watch_user;
     bool     inspect;                   /* kui_inspect allowed (TK8c)         */
 };
+
+#ifdef KUI_HOST
+/* Tests: what kui__on_screen believes about the program's account (the
+ * build machine's tests may well run as root; they say instead). */
+extern bool kui__test_as_root;
+#endif
+/* K539: the runner's window is on the screen: agents are refused in it
+ * when the program runs as root (core.c agent_gate). */
+void kui__on_screen(kui_ui *ui);
+void kui__app_on_screen(kui_app *app);  /* the app's windows, now and later */
 
 /* core.c */
 int32_t kui__px(const struct kui_ui *ui, int32_t points);

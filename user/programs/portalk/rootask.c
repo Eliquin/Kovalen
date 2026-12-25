@@ -3,6 +3,7 @@
  * why).
  */
 #include "rootask.h"
+#include "gfx/font.h"
 
 static void wipe(char *p, size_t n)
 {
@@ -35,7 +36,7 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->start = start;
     r->poll = poll;
     r->job = job;
-    if (action < WM_ROOT_INSTALL_APP || action > WM_ROOT_DELETE_ACCOUNT ||
+    if (action < WM_ROOT_INSTALL_APP || action > WM_ROOT_RUN_PROGRAM ||
         option > WM_ROOT_OPTION_DELETE || argument == NULL || argument[0] == '\0' ||
         strlen(argument) >= sizeof r->argument)
         return false;
@@ -58,6 +59,11 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
         snprintf(r->what, sizeof r->what, "Create the account \"%s\"", argument);
         r->ok_label = "Create";
         break;
+    case WM_ROOT_RUN_PROGRAM:
+        if (option != 0)
+            return false;
+        r->ok_label = "Run";
+        break;
     default:
         snprintf(r->what, sizeof r->what, "Delete the account \"%s\"%s", argument,
                  deleting ? ", and its home folder" : " (its home folder is kept)");
@@ -67,16 +73,137 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->phase = ROOTASK_ASKING;
     r->status = -ECANCELED;             /* closing it before the end */
     r->info_color = KUI_C_DANGER;
+    if (action == WM_ROOT_RUN_PROGRAM)
+        rootask_read_command(r);
     return true;
+}
+
+/* The program and its arguments exactly, one per line, each argument in
+ * quotes so spaces at its edges (or an argument of spaces only) can't
+ * pass for more lines or another argument: "Run as root: /bin/spin" then
+ * `Argument 1: "sleep"`. False if it doesn't all fit (then refused). */
+static bool describe_command(struct rootask *r)
+{
+    int n = snprintf(r->what, sizeof r->what, "Run as root: %s%s", r->run.program,
+                     r->run.argument_count == 0 ? " (no arguments)" : "");
+    if (n < 0 || (size_t)n >= sizeof r->what)
+        return false;
+    size_t used = (size_t)n;
+    for (uint32_t a = 0; a < r->run.argument_count; a++) {
+        n = snprintf(r->what + used, sizeof r->what - used, "\nArgument %u: \"%s\"",
+                     (unsigned)a + 1, r->run.arguments[a]);
+        if (n < 0 || (size_t)n >= sizeof r->what - used)
+            return false;
+        used += (size_t)n;
+    }
+    return true;
+}
+
+/* The lines `text` takes in the dialog's job box at the usual text size,
+ * wrapped as kui draws it (the theme's body font, ROOTASK_WHAT_W wide). */
+static int32_t what_lines(const char *text)
+{
+    const struct gfx_font *f = kui_theme_font(kui_theme_builtin(), KUI_F_BODY, 100);
+    if (f == NULL || f->line_height <= 0)
+        return INT32_MAX;               /* can't tell: refused, not guessed */
+    return gfx_text_wrapped_height(f, text, ROOTASK_WHAT_W) / f->line_height;
+}
+
+/* Refused before anything is asked: said, Close only, -EPERM. */
+static void refuse(struct rootask *r, const char *why)
+{
+    char text[sizeof r->info];
+    snprintf(text, sizeof text, "This program can't run as root: %s. Nothing was started.",
+             why);
+    r->phase = ROOTASK_DONE;
+    r->status = -EPERM;
+    say(r, KUI_C_DANGER, text);
+}
+
+void rootask_read_command(struct rootask *r)
+{
+    char why[160];
+    memset(&r->run, 0, sizeof r->run);
+    if (startup_parse_command(r->argument, &r->run, why, sizeof why) < 0) {
+        memset(&r->run, 0, sizeof r->run);  /* not read: the log gets the line */
+        snprintf(r->what, sizeof r->what, "Run as root: %s", r->argument);
+        refuse(r, why);
+        return;
+    }
+    if (!describe_command(r)) {
+        snprintf(r->what, sizeof r->what, "Run as root: (the command line is too long to "
+                 "show)");
+        refuse(r, "the command line is too long to show whole in the dialog (the root "
+                  "dialog's rule)");
+        return;
+    }
+    if (!login_root_program_ok(r->run.program)) {
+        /* The kernel's own rule and words (abi/syscall.h). */
+        const char *rule = strncmp(r->run.program, "/bin/", 5) == 0
+                               ? login_root_program_rule(r->run.program + 5)
+                               : NULL;
+        char why[192];
+        snprintf(why, sizeof why, "%s (the root dialog's rule)",
+                 rule != NULL ? rule
+                              : "only the system's own programs, /bin/NAME on the boot image, "
+                                "may run as root");
+        refuse(r, why);
+        return;
+    }
+    /* The kernel's own check (abi/syscall.h), so the reason is the same. */
+    for (uint32_t a = 0; a < r->run.argument_count; a++)
+        if (!login_root_text_shown_ok(r->run.arguments[a])) {
+            refuse(r, "an argument holds characters the dialog can't show as they are (the "
+                      "root dialog's rule)");
+            return;
+        }
+    const char *args[STARTUP_ARGS_MAX];
+    uint32_t count = r->run.argument_count < STARTUP_ARGS_MAX ? r->run.argument_count
+                                                              : STARTUP_ARGS_MAX;
+    for (uint32_t a = 0; a < count; a++)
+        args[a] = r->run.arguments[a];
+    const char *arg_rule = login_root_arguments_rule(r->run.program + 5, args, count);
+    if (arg_rule != NULL) {
+        char why[160];
+        snprintf(why, sizeof why, "%s (the root dialog's rule)", arg_rule);
+        refuse(r, why);
+        return;
+    }
+    int32_t lines = what_lines(r->what);
+    if (lines > ROOTASK_WHAT_LINES) {
+        refuse(r, "the command line is too long to show whole in the dialog (the root "
+                  "dialog's rule: at most 12 lines)");
+        /* What is shown is only the program: never part of the line. */
+        snprintf(r->what, sizeof r->what, "Run as root: %s (%d lines: too long to show)",
+                 r->run.program, (int)lines);
+    }
 }
 
 int32_t rootask_what_height(const struct rootask *r)
 {
-    /* About 56 characters a line in the box; a long one wraps whole. */
+    if (r->action == WM_ROOT_RUN_PROGRAM) {
+        /* Measured as drawn (K539): every line of the command shows. */
+        int32_t lines = what_lines(r->what);
+        lines = lines < 1 ? 1 : lines > ROOTASK_WHAT_LINES ? ROOTASK_WHAT_LINES : lines;
+        const struct gfx_font *f = kui_theme_font(kui_theme_builtin(), KUI_F_BODY, 100);
+        return lines * (f != NULL && f->line_height > 0 ? f->line_height : 20);
+    }
+    /* About 56 characters a line in the box; a long one wraps whole, and
+     * a program's arguments each start a line of their own (K539). */
     size_t n = strlen(r->what);
-    if (n <= 56)
+    if (n <= 56 && strchr(r->what, '\n') == NULL)
         return 22;
-    size_t lines = (n + 55) / 56;
+    size_t lines = 0, run = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || r->what[i] == '\n') {
+            lines += run == 0 ? 1 : (run + 55) / 56;
+            run = 0;
+        } else {
+            run++;
+        }
+    }
+    if (strchr(r->what, '\n') != NULL)
+        return (int32_t)(lines > 12 ? 12 : lines) * 20;
     return (int32_t)(lines < 3 ? 3 : lines > 7 ? 7 : lines) * 20;
 }
 
@@ -193,6 +320,20 @@ static void try_it(kui_app *app, struct rootask *r)
     case 0:
         wipe(r->fresh, sizeof r->fresh);    /* written to the job already */
         wipe(r->again, sizeof r->again);
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* Detached (K539): started is all there is to know here. */
+            char text[sizeof r->info];
+            if (login_root_program_is_tool(r->run.program + 5))
+                snprintf(text, sizeof text, "Started %s as root (process %ld). %s",
+                         r->run.program + 5, (long)r->started_pid, LOGIN_ROOT_TOOL_NOTE);
+            else
+                snprintf(text, sizeof text, "Started %s as root (process %ld). It runs on its "
+                         "own; end it in Task Manager.", r->run.program, (long)r->started_pid);
+            r->phase = ROOTASK_DONE;
+            r->status = 0;
+            say(r, KUI_C_GOOD, text);
+            return;
+        }
         r->phase = ROOTASK_WORKING;
         r->info[0] = '\0';
         r->poll_timer = kui_timer_start(app, ROOT_MSG_POLL, ROOTASK_POLL_MS, true);
@@ -221,6 +362,13 @@ static void try_it(kui_app *app, struct rootask *r)
             "be checked now. Nothing was done.");
         return;
     case -EPERM:
+        if (r->action == WM_ROOT_RUN_PROGRAM) {
+            /* The kernel's rule held where ours passed: the file it opened
+             * is not the boot image's own (K539). Close only. */
+            refuse(r, "the kernel refused it - only a program file of the system's boot "
+                      "image, directly in /bin, starts as root (the root dialog's rule)");
+            return;
+        }
         say(r, KUI_C_DANGER, "Kovalen does not allow this job from here. Nothing was done.");
         return;
     default: {
@@ -380,10 +528,28 @@ void rootask_view(kui_ui *ui, const void *state, void *user)
                      .color = KUI_TOKEN(KUI_C_TEXT_2), .name = who);
             kui_column(ui, KUI_KEY("what-box"), .width = KUI_GROW, .pad = KUI_EDGES_XY(12, 8),
                        .background = KUI_TOKEN(KUI_C_TRACK), .radius = 6)
-                /* A long path wraps whole: nothing of the job may be cut off. */
-                kui_text(ui, r->what, KUI_KEY("what"), .width = KUI_GROW,
-                         .height = KUI_FIXED(rootask_what_height(r)), .flags = KUI_WRAP,
-                         .name = r->what);
+                /* A long path wraps whole: nothing of the job may be cut off.
+                 * A program's command (K539) is measured with the person's
+                 * own text size and scrolls if a bigger text size makes it
+                 * longer than the box the window was made with. */
+                if (r->action == WM_ROOT_RUN_PROGRAM) {
+                    const struct gfx_font *f =
+                        kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+                    int32_t full = f != NULL ? gfx_text_wrapped_height(f, r->what,
+                                                                       ROOTASK_WHAT_W)
+                                             : rootask_what_height(r);
+                    int32_t box = rootask_what_height(r);
+                    kui_scroll(ui, KUI_KEY("what-scroll"), .width = KUI_GROW,
+                               .height = KUI_FIXED(box)) {
+                        kui_text(ui, r->what, KUI_KEY("what"), .width = KUI_GROW,
+                                 .height = KUI_FIXED(full > box ? full : box),
+                                 .flags = KUI_WRAP, .name = r->what);
+                    }
+                } else {
+                    kui_text(ui, r->what, KUI_KEY("what"), .width = KUI_GROW,
+                             .height = KUI_FIXED(rootask_what_height(r)), .flags = KUI_WRAP,
+                             .name = r->what);
+                }
             if (r->action == WM_ROOT_CREATE_ACCOUNT) {
                 kui_text(ui, "The new account's password", KUI_KEY("fresh-label"),
                          .width = KUI_GROW, .height = KUI_FIXED(18),

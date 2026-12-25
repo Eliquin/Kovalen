@@ -305,7 +305,9 @@ static void header(kui_ui *ui, int32_t content_w)
         if (run)
             kui_button(ui, "Run new task", KUI_KEY("run"), .template_id = end_template,
                        .image = icon(ICON_RUN), .width = KUI_FIXED(run_w),
-                       .msg = MSG_RUN_TASK, .tooltip = "Start a program (Ctrl+N)");
+                       .msg = MSG_RUN_TASK, .flags = app.root_task ? KUI_DISABLED : 0,
+                       .tooltip = app.root_task ? "Run new task is " ROOT_TASK_NOT_HERE
+                                                : "Start a program (Ctrl+N)");
         if (end) {
             /* Enabled for a selected program that still runs; greyed out
              * with the reason otherwise. */

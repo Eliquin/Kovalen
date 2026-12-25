@@ -601,6 +601,21 @@ static inline int stats_sched(struct sched_summary *out)
 /* -ESRCH: no such program (any more). */
 static inline int process_details(int64_t pid, struct process_details *out)
 { return (int)syscall3(SYS_STATS, STATS_PROCESS, pid, out); }
+/* K539: was this program run as administrator by the root dialog, or
+ * started by one that was (a "root task")? Such a program may start only
+ * the dialog's allow-list (the kernel refuses the rest), so its apps hide
+ * what would start anything else. 1 yes, 0 no; a program that can't ask
+ * is taken as one (fails closed). */
+#define ROOT_TASK_NOT_HERE "not available in a program run as administrator; use sudo in " \
+                           "a terminal"
+static inline int process_is_root_task(void)
+{
+    struct process_details me;
+    int64_t pid = syscall0(SYS_GETPID);
+    if (pid <= 0 || process_details(pid, &me) < 0)
+        return 1;
+    return (me.flags & PROCESS_DETAIL_ROOT_TASK) != 0;
+}
 /* The kernel's own threads (K145): up to `max` into out; returns how
  * many there are (may be more than max), or a negative error. */
 static inline long kernel_threads(struct kernel_thread_entry *out, size_t max)

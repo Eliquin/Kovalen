@@ -207,6 +207,9 @@ struct file_job {
     char   (*names)[FILE_NAME_MAX];     /* a transfer (an undo): each path's */
                                         /* name to have in dest; NULL: its   */
                                         /* own (the job frees it)            */
+    char   (*dests)[FILE_PATH_MAX];     /* a transfer (an undo): each path's */
+                                        /* own folder instead of dest; NULL: */
+                                        /* dest for all (the job frees it)   */
 
     /* Results: the worker's until file_job_finished, then the window's. */
     struct op_report report;
@@ -221,6 +224,8 @@ struct file_job {
     uint64_t need, room;
     bool     cancelled_counting;        /* cancelled before anything was done */
     char     restored_to[FILE_PATH_MAX];/* a restore: where the last one went */
+    char   (*restored)[FILE_PATH_MAX];  /* a restore: per path, once done,   */
+                                        /* where it went (for Undo)          */
 
     /* Shared while it runs. */
     mutex_t  lock;                      /* guards `progress`                 */
@@ -481,6 +486,11 @@ void dialog_ask(const char *title, const char *text, const char *yes, const char
                 dialog_done done);
 void dialog_ask_danger(const char *title, const char *text, const char *yes, const char *no,
                        dialog_done done);
+/* A question only the person may say yes to (its first button is
+ * KUI_PERSON_ONLY), not red: nothing is lost, but it is theirs to start
+ * (opening many items at once). */
+void dialog_ask_person(const char *title, const char *text, const char *yes, const char *no,
+                       dialog_done done);
 /* A box with a text field, `initial` in it with its first `select_to`
  * bytes chosen (a rename chooses the name, not the extension). */
 void dialog_input(const char *title, const char *prompt, const char *initial,
@@ -569,6 +579,7 @@ enum command {
     CMD_EXTRACT_HERE, CMD_EXTRACT_TO, CMD_COMPRESS,     /* Kondensar */
     CMD_INSTALL_APP,                                    /* a NAME.kapp  */
     CMD_UNDO,                                           /* Ctrl+Z       */
+    CMD_REDO,                                           /* Ctrl+Y       */
     CMD_COUNT
 };
 
@@ -648,6 +659,15 @@ struct explorer {
      * written down instead (the self-test reads it): "notepad notes.txt;" */
     bool              headless;
     char              scene_log[400];
+    /* K539: run as administrator by the root dialog (a "root task"): the
+     * kernel lets us start only the dialog's allow-list, so running
+     * programs, Open with, Open terminal here, Compress and the other
+     * helpers are off (ROOT_TASK_NOT_HERE; root_task_may_start). */
+    bool              root_task;
+    /* Runs as root (a root task, sudo, root's own session): a drop from
+     * another window is refused (the desktop already keeps a person's
+     * drags from root windows; K539 final review). */
+    bool              as_root;
     /* The window's size in points, from the last frame (remembered when
      * Files closes). */
     int32_t           width, height;
@@ -679,6 +699,7 @@ bool command_enabled(enum command c);
 /* Only the person may run it (an agent's press is refused). */
 /* What Ctrl+Z would undo ("Undo rename"), or NULL (commands.c, UNDO). */
 const char *undo_label(void);
+const char *redo_label(void);
 bool command_person_only(enum command c);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);
@@ -776,11 +797,22 @@ void search_set(const char *text, size_t length);
 bool folder_changed_outside(void);
 uint64_t files_last_load(void);
 /* Programs we start. */
+/* K539: may a root task (app.root_task) start `program` with `argv`? The
+ * root dialog's allow-list and argument rules, as the kernel applies them. */
+bool root_task_may_start(const char *program, const char *const *argv, size_t argc);
+/* K539: does Files run as root (app.as_root) refuse to paste this clip?
+ * `err` and `info` are clipboard_info's; `sequence` the clip read (0 if
+ * not read yet). Only root's own clip passes. */
+bool paste_refused_as_root(int err, const struct clipboard_info *info, uint64_t sequence);
 bool launch_with(const char *program, const char *option, const char *argument,
                  const char *target);
 void launch(const char *program, const char *argument, const char *target);
 void show_properties(const char *path);
 void open_item(long index);
+/* Open with the selection: several are each opened (K552, main.c). */
+void open_selected(void);
+void open_selected_pending(void);
+bool selection_runs_programs(void);
 void children_tick(void);
 void step_aside_tick(void);
 void children_quit(void);

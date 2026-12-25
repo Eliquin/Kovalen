@@ -118,6 +118,7 @@ struct kui_app {
     struct kui__tray tray[KUI_TRAY_MAX];
     /* 1.1: several windows; the main one hidden (kui_app_show) */
     struct window windows[KUI_WINDOWS_MAX];
+    bool    on_screen;                  /* K539: run by kui_run (kui__app_on_screen) */
     uint32_t next_window;
     bool     hidden;
 };
@@ -134,6 +135,19 @@ static void unlock(struct kui_app *app)
 }
 
 /* -------------------------------------------------------------- making -- */
+
+/* K539: the runner shows this app on the screen: its windows, now and
+ * later, refuse agents when the program runs as root (core.c). */
+void kui__app_on_screen(kui_app *app)
+{
+    if (app == NULL)
+        return;
+    app->on_screen = true;
+    kui__on_screen(app->ui);
+    for (int i = 0; i < KUI_WINDOWS_MAX; i++)
+        if (app->windows[i].ui != NULL)
+            kui__on_screen(app->windows[i].ui);
+}
 
 int kui_app_create(const struct kui_app_def *def, kui_app **out)
 {
@@ -1153,6 +1167,8 @@ int kui_window_open(kui_app *app, const struct kui_window_def *def)
         free(title);
         return e;
     }
+    if (app->on_screen)
+        kui__on_screen(ui);             /* K539: as the main window */
     /* the main window's look and the person's choices, as they are now */
     kui_set_theme(ui, &app->ui->theme);
     kui_set_scale(ui, app->ui->scale);

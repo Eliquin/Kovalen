@@ -332,6 +332,7 @@ void app_toggle_column(enum column c)
 void app_reset_columns(void)
 {
     app.columns = columns_default();
+    memset(app.column_widths, 0, sizeof app.column_widths);     /* K538 */
 }
 
 void app_set_grouped(bool grouped)
@@ -500,6 +501,10 @@ static void open_location(const struct proc_row *row)
 
 int64_t app_run_command(const char *command, char *why, size_t size)
 {
+    if (app.root_task) {                /* the kernel would refuse it too */
+        snprintf(why, size, "Run new task is " ROOT_TASK_NOT_HERE);
+        return -EPERM;
+    }
     static struct startup_entry e;      /* 4 KiB of words: not on the stack */
     memset(&e, 0, sizeof e);
     char reason[160];
@@ -551,6 +556,109 @@ int64_t app_run_command(const char *command, char *why, size_t size)
     app.selected_pid = pid;             /* the new line is chosen when it shows */
     app_sample_soon();
     return pid;
+}
+
+int app_run_command_as_root(const char *command, char *why, size_t size)
+{
+    if (app.root_task) {
+        snprintf(why, size, "Run new task is " ROOT_TASK_NOT_HERE);
+        return -EPERM;
+    }
+    static struct startup_entry e;      /* 4 KiB of words: not on the stack */
+    memset(&e, 0, sizeof e);
+    /* The rules (the allow-list, the arguments, the text shown) are the
+     * dialog's and the kernel's to apply, not ours: a refused command
+     * goes to the dialog, which shows the rule and hands it to the kernel
+     * for the security log (K539 final review) - a refusal here would
+     * never reach the log. What stays here is reading the line the way
+     * Run does (startup_parse_command: quotes, names, the session's own
+     * programs), a dialog already asking, and a line too long to send. */
+    char reason[160];
+    if (startup_parse_command(command, &e, reason, sizeof reason) < 0) {
+        snprintf(why, size, "%s", reason);
+        return -EINVAL;
+    }
+    if (app.root_request > 0) {
+        snprintf(why, size, "the root dialog is already asking for another task");
+        return -EBUSY;
+    }
+    /* The program by its full path: what the dialog shows and the kernel
+     * judges is exactly what was typed, resolved the way Run does it. */
+    char path[STARTUP_PROGRAM_MAX + 8];
+    startup_program_path(e.program, path, sizeof path);
+    strlcpy(e.program, path, sizeof e.program);
+    char text[STARTUP_COMMAND_MAX];
+    startup_command_text(&e, text, sizeof text);
+    if (strlen(text) >= sizeof text - 1 || strlen(text) >= FILE_PATH_MAX) {
+        snprintf(why, size, "the command line is too long for the root dialog");
+        return -ENAMETOOLONG;
+    }
+    if (app.scene) {
+        scene_note("run as root %s", text);
+        strlcpy(app.root_command, text, sizeof app.root_command);
+        app.root_request = 1;
+        return 1;
+    }
+    int request = kui_ask_root(app.kui, MSG_ROOT_RUN, WM_ROOT_RUN_PROGRAM, text, false);
+    if (request == -ENOSYS) {
+        snprintf(why, size, "the root dialog needs the desktop (Task Manager has the whole "
+                 "screen)");
+        return request;
+    }
+    if (request < 0) {
+        snprintf(why, size, "the root dialog can't be asked: %s", error_name(request));
+        return request;
+    }
+    strlcpy(app.root_command, text, sizeof app.root_command);
+    app.root_request = request;
+    return request;
+}
+
+void app_root_run_answer(int status)
+{
+    const char *what = app.root_command[0] != '\0' ? app.root_command : "the task";
+    app.root_request = 0;
+    switch (status) {
+    case 0: {
+        /* A command-line tool's output goes nowhere: said plainly. */
+        char name[STARTUP_PROGRAM_MAX];
+        const char *space = strchr(what, ' ');
+        size_t n = space != NULL ? (size_t)(space - what) : strlen(what);
+        const char *first = what;
+        if (strncmp(first, "/bin/", 5) == 0 && n > 5) {
+            first += 5;
+            n -= 5;
+        }
+        if (n >= sizeof name)
+            n = sizeof name - 1;
+        memcpy(name, first, n);
+        name[n] = '\0';
+        if (login_root_program_is_tool(name))
+            app_message(false, "Started %s as root. %s", name, LOGIN_ROOT_TOOL_NOTE);
+        else
+            app_message(false, "Started %s as root.", what);
+        app_sample_soon();
+        break;
+    }
+    case -ECANCELED:
+        app_message(false, "Not started: the administrator's password was not given.");
+        break;
+    case -EPERM:
+        app_message(true, "Not started as root: the root dialog refused it and said which "
+                    "rule (it is in the security log too).");
+        break;
+    case -EAGAIN:
+        app_message(true, "Not started: wait a moment before asking for the root dialog "
+                    "again.");
+        break;
+    case -EBUSY:
+        app_message(true, "Not started: another root dialog is open.");
+        break;
+    default:
+        app_message(true, "Not started as root: %s.", error_name(status));
+        break;
+    }
+    app.root_command[0] = '\0';
 }
 
 void app_do_action(enum proc_action action)
@@ -707,6 +815,8 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name)
  *   view.navigation    the left rail with labels (true) or icons only
  *   view.speed         fast | normal | slow | paused
  *   processes.columns  the columns shown: [name, pid, status, ...]
+ *   processes.widths   the columns the person sized by dragging their
+ *                      headings' edges: [cpu:90, name:240] (K538)
  *   processes.sort     a column's word
  *   processes.descending
  *   processes.grouped  in groups (yours / Kovalen processes / others')
@@ -762,6 +872,9 @@ static void load_settings(struct settings *s)
         column_keys[c] = column_info[c].key;
     app.sort_key = (enum column)setting_choice(s, "processes", "sort", column_keys,
                                                COLUMN_COUNT, COLUMN_NAME);
+    const char *width_words[COLUMN_COUNT];
+    size_t widths = settings_get_list(s, "processes", "widths", width_words, COLUMN_COUNT);
+    columns_widths_from_words(width_words, widths, app.column_widths);
     app.sort_descending = settings_get_bool(s, "processes", "descending", false);
     app.grouped = settings_get_bool(s, "processes", "grouped", true);
     app.collapsed = folded_groups(s);
@@ -830,6 +943,22 @@ static void save_settings(struct settings *s)
         const char *words[COLUMN_COUNT];
         size_t n = columns_to_words(app.columns, words, COLUMN_COUNT);
         settings_set_list(s, "processes", "columns", words, n);
+    }
+    /* The dragged widths (K538): written only when they changed. */
+    const char *width_words[COLUMN_COUNT];
+    size_t width_n = settings_get_list(s, "processes", "widths", width_words, COLUMN_COUNT);
+    int32_t saved_widths[COLUMN_COUNT];
+    columns_widths_from_words(width_words, width_n, saved_widths);
+    if (memcmp(saved_widths, app.column_widths, sizeof saved_widths) != 0) {
+        char texts[COLUMN_COUNT][24];
+        const char *items[COLUMN_COUNT];
+        size_t n = columns_widths_to_words(app.column_widths, texts, COLUMN_COUNT);
+        for (size_t i = 0; i < n; i++)
+            items[i] = texts[i];
+        if (n == 0)
+            settings_remove(s, "processes", "widths");
+        else
+            settings_set_list(s, "processes", "widths", items, n);
     }
     if (window_w != settings_get_int(s, "window", "width", WINDOW_W_DEFAULT))
         settings_set_int(s, "window", "width", window_w);
@@ -1035,7 +1164,9 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         app_focus_later(view_search_id());
         return;
     case MSG_RUN_TASK:
-        if (dialog_open_kind() == DIALOG_NONE)
+        if (app.root_task)
+            app_message(true, "Run new task is " ROOT_TASK_NOT_HERE ".");
+        else if (dialog_open_kind() == DIALOG_NONE)
             dialog_run_task();
         return;
     case MSG_PROPERTIES:
@@ -1055,6 +1186,13 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         return;
     case MSG_END_TASK:
         app_do_action(ACT_END_TASK);
+        return;
+    case MSG_ROOT_RUN:
+        /* The root dialog's answer (kui: KUI_WHAT_CHOSEN, .last the
+         * request, .value the status); only ours, from kui itself. */
+        if (m->what == KUI_WHAT_CHOSEN && m->source == KUI_SOURCE_PROGRAM &&
+            app.root_request > 0 && m->last == app.root_request)
+            app_root_run_answer((int)m->value);
         return;
     case MSG_BODY_SIZE:
         if (m->what == KUI_WHAT_SIZE) {
@@ -1154,6 +1292,7 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof app);
     app.self_pid = getpid();
+    app.root_task = process_is_root_task() != 0;
     app.standalone = wm_standalone();
     app.focus_header = -1;
     struct account_entry me;

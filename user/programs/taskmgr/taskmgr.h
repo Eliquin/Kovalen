@@ -251,21 +251,37 @@ uint32_t columns_from_words(const char *const *words, size_t count);
 size_t   columns_to_words(uint32_t shown, const char **words, size_t max);
 /*
  * The widths of the columns for a table `available` pixels wide: each
- * chosen column at its width; Name takes what is left, between
- * NAME_MIN_WIDTH and NAME_MAX_WIDTH; the rest of any extra space is
- * shared by the others in proportion; columns of the lowest priority are
- * left out (width 0) while Name would get less than NAME_MIN_WIDTH. The
- * widths add up to exactly `available` (when it is at least Name's
- * minimum).
+ * chosen column at the width the person gave it by dragging its
+ * heading's edge (`person[c]` > 0; K538), else at its usual width (grown
+ * with the text size in columns_layout_sized, K583); Name
+ * takes what is left, between NAME_MIN_WIDTH and NAME_MAX_WIDTH (or the
+ * person's width for it); the rest of any extra space is shared in
+ * proportion by the columns the person has not sized (Name if they all
+ * are, the last column if Name is sized too); columns of the lowest
+ * priority are left out (width 0) while Name would get less than
+ * NAME_MIN_WIDTH. The widths add up to exactly `available` (when it is
+ * at least Name's minimum). `person` may be NULL: the usual widths.
  */
 #define NAME_MIN_WIDTH 150
 #define NAME_MAX_WIDTH 300
-void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT]);
-/* The same at the person's text size (per cent, 100-200): every width
- * above, and Name's limits, grow with the text (K583). At 100 it is
- * columns_layout. */
-void columns_layout_sized(uint32_t shown, int32_t available, uint32_t text_size,
-                          int32_t widths[COLUMN_COUNT]);
+#define COLUMN_MIN_WIDTH 40         /* a column dragged narrower stops here  */
+#define COLUMN_MAX_WIDTH 1200       /* ... wider                             */
+/* `person` (may be NULL) holds the widths the person dragged columns to,
+ * 0 for "not sized" (K538); a sized column keeps that width. */
+void columns_layout(uint32_t shown, const int32_t person[COLUMN_COUNT], int32_t available,
+                    int32_t widths[COLUMN_COUNT]);
+/* The same at the person's text size (per cent, 100-200): the default
+ * widths, and Name's limits, grow with the text (K583); the person's own
+ * widths stay as dragged. At 100 it is columns_layout. */
+void columns_layout_sized(uint32_t shown, const int32_t person[COLUMN_COUNT], int32_t available,
+                          uint32_t text_size, int32_t widths[COLUMN_COUNT]);
+/* A width the person dragged column c to, kept in its bounds. */
+int32_t column_width_clamp(enum column c, int64_t width);
+/* The person's widths as settings words ("cpu:90") and back (unknown or
+ * out-of-bounds words ignored). */
+size_t columns_widths_to_words(const int32_t person[COLUMN_COUNT], char words[][24], size_t max);
+void   columns_widths_from_words(const char *const *words, size_t count,
+                                 int32_t person[COLUMN_COUNT]);
 
 /* Compare two rows by a column, ascending; 0 if equal in that column. */
 int  row_compare(const struct proc_row *a, const struct proc_row *b, enum column key);
@@ -772,11 +788,18 @@ struct app {
                                        self-test): nothing asked of the
                                        desktop, the clock stands still      */
     int64_t  self_pid;              /* our own pid (a fixed one in scenes)   */
+    bool     root_task;             /* K539: run as administrator by the root
+                                       dialog: the kernel lets us start only
+                                       its allow-list, so Run new task and
+                                       Add a startup app are off
+                                       (ROOT_TASK_NOT_HERE)                 */
     uint32_t our_uid;               /* the account we run as                 */
     bool     our_uid_known;
 
     /* Processes page. */
     uint32_t columns;               /* COLUMN_BIT()s chosen                  */
+    int32_t  column_widths[COLUMN_COUNT];   /* dragged by the person (K538); */
+                                            /* 0: the usual width            */
     enum column sort_key;
     bool     sort_descending;
     uint16_t view[VIEW_MAX];        /* what is shown, in order: rows (indexes),
@@ -828,6 +851,9 @@ struct app {
     /* Scenes: what the actions would have asked of the system ("end 109;
      * copy ..."), for the window's self-test (main.c, scene_note). */
     char     scene_log[512];
+    /* K539: the command line sent to the root dialog, until it answers. */
+    char     root_command[STARTUP_COMMAND_MAX];
+    int      root_request;          /* > 0 while one is open                 */
 };
 extern struct app app;
 
@@ -845,10 +871,13 @@ enum {
     MSG_MENU, MSG_SUBMENU, MSG_SUBMENU_CLOSE, MSG_PROC_ACTION, MSG_COLUMN, MSG_GROUPED,
     MSG_RESET_COLUMNS, MSG_SPEED, MSG_REFRESH, MSG_SVC_ACTION, MSG_ST_KNOWN, MSG_ST_OTHER,
     MSG_DLG, MSG_DLG_OK, MSG_DLG_CANCEL, MSG_DLG_COPY, MSG_DLG_FIELD,
+    MSG_DLG_ADMIN,                  /* Run new task's "administrative privileges" */
+    MSG_ROOT_RUN,                   /* the root dialog's answer (K539)       */
     MSG_PAGE_0 = 0x100,             /* + page: the rail                      */
     MSG_SORT_0 = 0x200,             /* + column: a heading                   */
     MSG_SET_SPEED_0 = 0x300,        /* + speed: Settings' radios             */
     MSG_SET_COLUMN_0 = 0x400,       /* + column: Settings' check boxes       */
+    MSG_EDGE_0 = 0x480,             /* + column: its heading's right edge    */
     MSG_SVC_BUTTON_0 = 0x500,       /* + toolbar button                      */
     MSG_ST_SWITCH_0 = 0x600,        /* + row: a startup app's switch         */
 };
@@ -901,6 +930,16 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name);
  * new pid (> 0; 0 in a scene), or a negative error with the reason, for
  * the person, in `why`. */
 int64_t app_run_command(const char *command, char *why, size_t size);
+/* K539: "Create this task with administrative privileges" - the same
+ * command line, run as root through the system's root dialog (never by
+ * Task Manager itself). The dialog and the kernel apply its rules (the
+ * allow-list, the arguments) and log a refusal; Task Manager only reads
+ * the line as Run does. Returns the dialog's request (> 0; the answer
+ * comes as MSG_ROOT_RUN), or an error with the reason in `why` (-EPERM
+ * in a root task: Run new task is off there). */
+int  app_run_command_as_root(const char *command, char *why, size_t size);
+/* The root dialog's answer to that request (MSG_ROOT_RUN's status). */
+void app_root_run_answer(int status);
 /* The window's root id, and an id under it (kui_child_id). */
 kui_id app_root_id(void);
 /* The id of the element at `path` (keys from the root down). */

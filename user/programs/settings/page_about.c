@@ -367,7 +367,7 @@ static void open_licence(int i)
         app_toast(true, "%s's licence text (%s) can't be read: %s.", e->name, e->text,
                   error_name(err));
     else
-        app_launch_with("notepad", e->text);
+        app_launch_with("/bin/notepad", e->text);
 }
 
 static void enter(void)

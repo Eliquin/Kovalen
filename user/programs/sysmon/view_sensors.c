@@ -181,6 +181,25 @@ static void toolbar(kui_ui *ui, int32_t w)
                   .msg = MSG_SENSOR_FILTER, .max_length = SENSOR_FILTER_MAX - 1,
                   .name = "Filter the sensors", .placeholder = "Filter sensors (Ctrl+F)");
         kui_box(ui, .width = KUI_GROW);
+        /* The sensor log (K567): the chosen sensors to a CSV file. */
+        char log_label[32], log_tip[160];
+        if (app.log.active) {
+            snprintf(log_label, sizeof log_label, "Stop log");
+            snprintf(log_tip, sizeof log_tip, "Stop logging %u sensors (%llu rows so far) "
+                     "and save the file", app.log.count, (unsigned long long)app.log.rows);
+        } else if (app.log_count == 0) {
+            snprintf(log_label, sizeof log_label, "Log");
+            snprintf(log_tip, sizeof log_tip, "Log sensors to a CSV file in Documents: "
+                     "choose them first with \"Log this sensor\" below");
+        } else {
+            snprintf(log_label, sizeof log_label, "Log %u", app.log_count);
+            snprintf(log_tip, sizeof log_tip, "Log the %u chosen sensors to a CSV file in "
+                     "Documents (choose them with \"Log this sensor\")", app.log_count);
+        }
+        kui_button(ui, log_label, KUI_KEY("log"), .msg = MSG_LOG,
+                   .variant = app.log.active ? KUI_BUTTON_PRIMARY : KUI_BUTTON_NORMAL,
+                   .name = app.log.active ? "Stop the sensor log" : "Start the sensor log",
+                   .tooltip = log_tip);
         /* The amber band: a spin box (typed, the arrows or its chevrons),
          * 1 to 50 per cent of the range before a limit. */
         if (w >= 560)
@@ -385,6 +404,12 @@ static void panel(kui_ui *ui, const struct sensor *sen, int32_t w)
                 kui_text(ui, text, KUI_KEY("source"), .width = KUI_GROW, .flags = KUI_WRAP,
                          .color = KUI_TOKEN(KUI_C_TEXT_3));
                 kui_box(ui, .height = KUI_GROW);
+                /* Chosen for the sensor log (K567); fixed while one runs. */
+                kui_checkbox(ui, "Log this sensor", KUI_KEY("log"),
+                             .checked = app_log_chosen(sen->key), .msg = MSG_LOG_SENSOR,
+                             .flags = app.log.active ? KUI_DISABLED : 0,
+                             .tooltip = "Add this sensor to the log the toolbar's Log button "
+                                        "writes to a CSV file");
                 snprintf(text, sizeof text, "Key: %s", sen->key);
                 kui_text(ui, text, KUI_KEY("key"), .width = KUI_GROW,
                          .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
@@ -503,6 +528,12 @@ bool sensors_update(const struct kui_msg *m)
             select_row((size_t)m->value);
             break;
         }
+        return true;
+    }
+    case MSG_LOG_SENSOR: {
+        const struct sensor *sen = selected_sensor();
+        if (sen != NULL)
+            app_log_choose(sen->key, m->value != 0);
         return true;
     }
     case MSG_MARGIN:

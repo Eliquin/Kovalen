@@ -399,7 +399,8 @@ int wm_choose(struct wm_window *window, uint32_t request, unsigned mode, const c
  * to do one of the system's root jobs (WM_ROOT_INSTALL_APP with the
  * .kapp's absolute path; WM_ROOT_UNINSTALL_APP, _CREATE_ACCOUNT or
  * _DELETE_ACCOUNT with the name; `option`: delete the app's data or the
- * account's home too). The person types root's password there - never in
+ * account's home too; K539: WM_ROOT_RUN_PROGRAM with the command line,
+ * its program a full /bin path, started detached). The person types root's password there - never in
  * the program. The answer is WM_EVENT_CHOSEN with mode WM_CHOOSE_ROOT and
  * a status only (0 done, -ECANCELED, -EIO the job failed and the dialog
  * said why). Errors as wm_choose's.

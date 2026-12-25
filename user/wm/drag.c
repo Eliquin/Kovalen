@@ -11,6 +11,15 @@
 #include "kovalen.h"
 #include "wm/wm.h"
 
+bool wm_drag_may_see(uint32_t source_uid, uint32_t target_uid)
+{
+    /* K539 final review: the same account only. Root no longer sees
+     * every drag: a person's program could otherwise hand its own paths
+     * to a window run as administrator (a confused deputy - root Files
+     * copying or moving what the person names, with root's rights). */
+    return source_uid == target_uid;
+}
+
 int wm_drag_path_check(const char *path, size_t length)
 {
     if (length == 0 || path[0] != '/')

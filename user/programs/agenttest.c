@@ -188,6 +188,21 @@ static int check(const char *folder, const char *outside, int64_t person_pid)
     snprintf(run.args[0], sizeof run.args[0], "--delete-account");
     snprintf(run.args[1], sizeof run.args[1], "ktuser");
     EXPECT(login_root_run(&run), -EACCES);
+    /* K539: nor version 2's "run this program as root", however good the
+     * request: agents never ask for it. */
+    static struct login_root_run2 run2;
+    memset(&run2, 0, sizeof run2);
+    run2.version = LOGIN_ROOT_RUN_VERSION2;
+    run2.job = LOGIN_ROOT_JOB_PROGRAM;
+    run2.argc = 1;
+    for (int i = 0; i < 3; i++)
+        run2.std[i] = PIPE_SPAWN_INHERIT;
+    snprintf(run2.program, sizeof run2.program, "/bin/spin");
+    snprintf(run2.args[0], sizeof run2.args[0], "sleep");
+    EXPECT(login_root_run2(&run2), -EACCES);
+    run2.job = LOGIN_ROOT_JOB_LIST;
+    snprintf(run2.program, sizeof run2.program, "settings");
+    EXPECT(login_root_run2(&run2), -EACCES);
     EXPECT(login_password("old", "newer"), -EACCES);
     printf("agenttest: %d failure(s)\n", failures);
     return failures;

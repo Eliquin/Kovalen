@@ -31,6 +31,18 @@
  * package. A package that can't be read or would be refused is said so,
  * and only Close is left.
  *
+ * A PROGRAM AS ROOT (K539, Task Manager's "Create this task with
+ * administrative privileges"): the argument is the command line, its
+ * program a full path. The dialog reads it as the Task Manager did
+ * (startup_parse_command) and shows the exact program and every
+ * argument before the password; a program that is not the boot image's
+ * own /bin/NAME, or is the session's or a service's own
+ * (login_root_program_ok, the kernel's rule), is refused there and then,
+ * the rule named, Close only (-EPERM to the program). The kernel checks
+ * the text again and the opened file too, and starts it detached: the
+ * dialog says it started (its pid) and closes on the person's word; it
+ * waits for nothing.
+ *
  * Like the other portal windows, the model knows nothing about the
  * kernel call or the window protocol: the job goes through
  * rootask.start/poll, so `portalk --selftest` runs it headless.
@@ -41,6 +53,7 @@
 #include "kovalen.h"
 #include "security.h"
 #include "appconf.h"
+#include "startup.h"
 #include "kui/kui.h"
 #include "wm/protocol.h"
 
@@ -68,6 +81,16 @@ enum {
 #define ROOTASK_FRESH_MAX  71       /* create: what `settings --create-account`
                                        takes (its FIELD_MAX - 1, settingsapp.h) */
 #define ROOTASK_OUTPUT     1024     /* what the job printed, the end kept     */
+/* The job in words. The longest is a program as root (K539): the line is
+ * under FILE_PATH_MAX bytes, and each of its STARTUP_ARGS_MAX arguments
+ * adds at most 15 (`\nArgument N: "..."`), the program 13 + 15 - well
+ * under this; a text that still didn't fit would be refused, never cut. */
+#define ROOTASK_WHAT       (FILE_PATH_MAX * 2)
+/* A program as root shows at most this many lines (wrapped as the dialog
+ * draws them, at the usual text size): a longer one is refused, so the
+ * person always sees the whole command before the password. */
+#define ROOTASK_WHAT_LINES 12
+#define ROOTASK_WHAT_W     448      /* the job's text: 520 - 2 * 24 - 2 * 12  */
 
 enum rootask_phase { ROOTASK_ASKING, ROOTASK_WORKING, ROOTASK_DONE };
 
@@ -76,12 +99,16 @@ struct rootask {
     uint8_t  option;                    /* WM_ROOT_OPTION_DELETE or 0       */
     char     who[160];                  /* who asks ("Settings (settings)") */
     char     argument[FILE_PATH_MAX];   /* the file or the name             */
-    char     what[FILE_PATH_MAX + 64];  /* the job in plain words           */
+    char     what[ROOTASK_WHAT];        /* the job in plain words           */
     const char *ok_label;               /* "Install", "Remove", ...         */
     /* An install (K487): the app read from the package, and its SHA-256
      * as 64 hex digits; both go into the request. */
     char     app_name[APPCONF_NAME_MAX + 1];
     char     sha256[65];
+    /* A program as root (K539): the command line as read, and the pid it
+     * got (main.c's start sets it). */
+    struct startup_entry run;
+    int64_t  started_pid;
     char     password[ROOTASK_SECRET];  /* root's; wiped after each try     */
     char     fresh[ROOTASK_SECRET];     /* create: the new account's        */
     char     again[ROOTASK_SECRET];
@@ -108,6 +135,9 @@ struct rootask {
 /* Ready the dialog. False for arguments the desktop never sends. */
 bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const char *who,
                   const char *argument);
+/* K539: read r->argument as a command line into r->run and describe it,
+ * or refuse it (rootask_init does this for WM_ROOT_RUN_PROGRAM). */
+void rootask_read_command(struct rootask *r);
 /* The job's line's height in the window (a long one wraps whole; at
  * least the 60 points a long path always had). */
 int32_t rootask_what_height(const struct rootask *r);

@@ -83,6 +83,11 @@ struct vfs_file;
 int  exec_policy_open_image(const char *path, uint64_t max_size, struct vfs_file **file_out,
                             uint64_t *size_out);
 void exec_policy_close_image(struct vfs_file *file);
+/* K539: is `file` (open) a program of the boot image itself - on the
+ * read-only boot file system, directly in /bin ("/bin/NAME", no folder
+ * under it)? Whatever the execution policy says (an "open" policy trusts
+ * everything; this never does). */
+bool exec_policy_boot_image(const struct vfs_file *file);
 /* Would a program at `path` (absolute) be allowed to run? 0 or
  * -EUNTRUSTED, or why it can't be found. Logs nothing. */
 int  exec_policy_check(const char *path);
@@ -263,6 +268,23 @@ void security_event(uint32_t kind, uint32_t uid, int64_t pid, const char *subjec
 /* SECURITY_EVENTS: events with seq > after, oldest first. */
 size_t security_events_copy(struct security_event *out, size_t max, uint64_t after);
 uint64_t security_events_last(void);
+/* A command line in the log (K539): `header` as one event, then the rule
+ * that decided (if any, whole), the program and each argument in parts of
+ * SECURITY_LOG_PART bytes ("TAG argument A (part P of Q): ..."). At most
+ * SECURITY_LOG_COMMAND_PARTS parts of the line (about 400 bytes), so a
+ * long line can't flood the ring; a longer one ends with "TAG cut here:
+ * the line is N bytes" and "TAG sha256 HEX" (security_command_hash). For
+ * the root dialog's starts and refusals and a root task's refusals. At
+ * most 3 + rule parts + SECURITY_LOG_COMMAND_PARTS events. */
+#define SECURITY_LOG_PART           40
+#define SECURITY_LOG_COMMAND_PARTS  10
+/* The SHA-256 of a command line as logged: the program and each argument,
+ * each with its '\0', in order; *bytes their total length. */
+void security_command_hash(const char *program, const char *const *args, size_t count,
+                           uint8_t out[32], size_t *bytes);
+void security_log_command(uint32_t kind, uint32_t uid, int64_t pid, const char *subject,
+                          const char *header, const char *tag, const char *rule,
+                          const char *program, const char *const *args, size_t count);
 /* For the service: the not yet written events as log lines, at most
  * `size` bytes into `out`; *last_out = the seq of the last one in it.
  * Returns the bytes (0: nothing new). */

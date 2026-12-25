@@ -324,6 +324,13 @@ struct process {
      * Handed to children at spawn like `input_family`. 0: none. */
     int64_t            input_family_pending;
     bool               system_program;  /* loaded from /bin (boot image)    */
+    /* Started by the root dialog, or by a process that was (SPAWN_ROOT_TASK):
+     * set at spawn, never cleared, handed to every child. */
+    bool               root_task;
+    /* Starts refused to it as a root task (root_task_spawn_check): the
+     * first ROOT_TASK_REFUSALS_LOGGED are logged whole, then only a count
+     * every ROOT_TASK_REFUSALS_EVERY, so a loop can't flood the log. */
+    uint32_t           root_task_refusals;
     /* The network (net/netaccess.h; docs/AI.md FR-05, G7): set at spawn,
      * never changed - an enum net_access, from its installed app's
      * `network` line or its parent's refusal; `net_app` names the app
@@ -473,6 +480,25 @@ int  process_spawn_in(const char *program, const char *const *argv, size_t argc,
  * DISK_SVC_*): /bin/diskk from the boot image only. */
 #define SPAWN_DISK_SERVICE (1u << 8)
 #define DISK_SERVICE_PROGRAM "diskk"
+/* SPAWN_BOOT_IMAGE (K539, the root dialog's "run this program as root"):
+ * only a program whose file - the one really opened, links resolved - is
+ * on the read-only boot image, directly in /bin (exec_policy_boot_image):
+ * not an installed app, not a file on a disk, not one in a folder under
+ * /bin. Anything else is refused (-EPERM) before the process exists. */
+#define SPAWN_BOOT_IMAGE (1u << 9)
+/* SPAWN_NO_TERMINAL (K539 review): no console of the starter's - not its
+ * parent's, not the starting thread's terminal window. The root dialog's
+ * detached start; its output goes nowhere a person's window shows. */
+#define SPAWN_NO_TERMINAL (1u << 10)
+/* SPAWN_ROOT_TASK (K539 final review, owner 25 December 2026): the
+ * root dialog's program and everything it starts carry the `root_task`
+ * mark (struct process), which no child can drop. A process with the mark
+ * may start only the boot image's own /bin programs on the root dialog's
+ * allow-list, under its argument rules (abi/syscall.h,
+ * login_root_program_rule / login_root_arguments_rule); anything else is
+ * refused (-EPERM) and logged whole, with the rule. Only the kernel sets
+ * the flag (rootrun_start_program); no system call passes it. */
+#define SPAWN_ROOT_TASK (1u << 11)
 int  process_spawn_flags(const char *program, const char *const *argv, size_t argc,
                          struct process *parent, const char *cwd, unsigned flags,
                          struct process **out);

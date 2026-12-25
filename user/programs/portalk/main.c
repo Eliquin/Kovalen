@@ -19,7 +19,8 @@
  *   portalk root TICKET ACTION OPTION WHO PROGRAM ARGUMENT
  *                     started by the desktop when a program asks for root
  *                     work (TK5c; rootask.h): root's password, then the
- *                     kernel starts the job as root
+ *                     kernel starts the job as root (K539: or a boot-image
+ *                     program, detached; ARGUMENT its command line)
  *   portalk --selftest [--golden-out FOLDER]
  *                     check the chooser without a window (exit code 0 =
  *                     all passed)
@@ -499,8 +500,72 @@ struct root_job {
     int     output;                     /* the read end, or -1              */
 };
 
+/* K539: a program as root - version 2's LOGIN_ROOT_JOB_PROGRAM. The
+ * kernel starts it detached (no parent, no handles): nothing to read,
+ * nothing to wait for. */
+static int root_start_program(struct rootask *r)
+{
+    static struct login_root_run2 run;  /* 2.3 KiB: not on the stack */
+    memset(&run, 0, sizeof run);
+    run.version = LOGIN_ROOT_RUN_VERSION2;
+    run.job = LOGIN_ROOT_JOB_PROGRAM;
+    for (int i = 0; i < 3; i++)
+        run.std[i] = PIPE_SPAWN_INHERIT;
+    strlcpy(run.password, r->password, sizeof run.password);
+    int64_t result = -EINVAL;
+    if (strlen(r->run.program) < sizeof run.program &&
+        r->run.argument_count <= LOGIN_ROOT2_ARGS_MAX) {
+        strlcpy(run.program, r->run.program, sizeof run.program);
+        for (uint32_t a = 0; a < r->run.argument_count; a++)
+            strlcpy(run.args[a], r->run.arguments[a], sizeof run.args[a]);
+        run.argc = r->run.argument_count;
+        result = login_root_run2(&run);
+    }
+    volatile char *secret = run.password;
+    for (size_t i = 0; i < sizeof run.password; i++)
+        secret[i] = 0;
+    if (result < 0)
+        return (int)result;
+    r->started_pid = result;
+    return 0;
+}
+
+/* K539: the dialog refused the command line before asking (rootask.c
+ * refuse): the kernel is told too, without a password, so the refusal is
+ * in the security log with the kernel's own rule. Only a text the kernel's
+ * rule refuses is sent (login_root_program_ok), so this never counts as a
+ * wrong root password; the answer (-EPERM) changes nothing here. */
+static void root_report_refusal(const struct rootask *r)
+{
+    /* K539 final review: every up-front refusal reaches the security log
+     * whole - the kernel judges it again and logs it with its rule
+     * (LOGIN_ROOT_JOB_REFUSED: no password, never a try, never a start).
+     * The program and its arguments as read; a line that couldn't be read
+     * (or whose program is too long for the field) goes whole as args[0]. */
+    static struct login_root_run2 run;
+    memset(&run, 0, sizeof run);
+    run.version = LOGIN_ROOT_RUN_VERSION2;
+    run.job = LOGIN_ROOT_JOB_REFUSED;
+    for (int i = 0; i < 3; i++)
+        run.std[i] = PIPE_SPAWN_INHERIT;
+    bool parsed = r->run.program[0] != '\0' && strlen(r->run.program) < sizeof run.program &&
+                r->run.argument_count <= LOGIN_ROOT2_ARGS_MAX;
+    if (parsed) {
+        strlcpy(run.program, r->run.program, sizeof run.program);
+        for (uint32_t a = 0; a < r->run.argument_count; a++)
+            strlcpy(run.args[a], r->run.arguments[a], sizeof run.args[a]);
+        run.argc = r->run.argument_count;
+    } else {
+        strlcpy(run.args[0], r->argument, sizeof run.args[0]);
+        run.argc = 1;
+    }
+    (void)login_root_run2(&run);        /* -EPERM: logged; nothing else can come of it */
+}
+
 static int root_start(struct rootask *r)
 {
+    if (r->action == WM_ROOT_RUN_PROGRAM)
+        return root_start_program(r);
     struct root_job *j = r->job;
     int out[2], in[2] = { -1, -1 };
     int err = pipe_create(out, 0);
@@ -625,6 +690,8 @@ static int root_work(int argc, char **argv)
         return 2;
     }
     (void)argv[6];                      /* the program's name: in WHO already */
+    if (action == WM_ROOT_RUN_PROGRAM && r.phase == ROOTASK_DONE && r.status == -EPERM)
+        root_report_refusal(&r);
     if (action == WM_ROOT_INSTALL_APP) {
         /* K487: read the package ourselves, as the person, and show what
          * is in it; the request names exactly these bytes. */

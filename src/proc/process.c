@@ -39,6 +39,7 @@
 #include "lib/panic.h"
 #include "lib/kprintf.h"
 #include "lib/random.h"
+#include "lib/format.h"
 #include "abi/program.h"
 #include "security/security.h"     /* S3/S4 hooks: exec policy, protection */
 #include "security/apps.h"         /* installed apps by name */
@@ -524,6 +525,60 @@ int process_spawn_grouped(const char *program, const char *const *argv, size_t a
                                group, AGENT_INHERIT, out);
 }
 
+/*
+ * May a root task (SPAWN_ROOT_TASK) start this? Only the boot image's own
+ * /bin program, on the root dialog's allow-list, with arguments its rules
+ * allow - the same rules the dialog applies (abi/syscall.h), so a self-
+ * start like `files FOLDER` passes and `kosh`, `lua` or `files --selftest`
+ * do not. A refusal goes to the security log with its rule, the program
+ * and its arguments (security_log_command: about 400 bytes of the line,
+ * then its length and SHA-256); a process's first ROOT_TASK_REFUSALS_LOGGED
+ * refusals so, then one count per ROOT_TASK_REFUSALS_EVERY.
+ */
+#define ROOT_TASK_REFUSALS_LOGGED 4     /* whole, per process */
+#define ROOT_TASK_REFUSALS_EVERY  16    /* then one count per this many */
+static int root_task_spawn_check(struct process *parent, const struct cred *cred,
+                                 const struct vfs_file *image, const char *path,
+                                 const char *const *argv, size_t argc)
+{
+    const char *name = strrchr(path, '/') + 1;
+    const char *const *args = argc > 1 ? argv + 1 : NULL;
+    size_t count = argc > 1 ? argc - 1 : 0;
+    const char *rule = NULL;
+    if (!exec_policy_boot_image(image))
+        rule = "a program run as administrator may start only the system boot image's "
+               "own /bin programs";
+    if (rule == NULL)
+        rule = login_root_program_rule(name);
+    if (rule == NULL)
+        rule = login_root_arguments_rule(name, args, (unsigned)count);
+    if (rule == NULL)
+        return 0;
+    /* A loop of refused starts must not push the log's other entries out
+     * of its ring: the first few whole, then a count now and then. Its
+     * own threads may spawn at once, hence atomic. */
+    uint32_t n = parent != NULL
+                     ? __atomic_add_fetch(&parent->root_task_refusals, 1, __ATOMIC_RELAXED)
+                     : 1;
+    if (n > ROOT_TASK_REFUSALS_LOGGED) {
+        if ((n - ROOT_TASK_REFUSALS_LOGGED) % ROOT_TASK_REFUSALS_EVERY == 0)
+            security_event(SECURITY_EVENT_ROOT_DIALOG, parent->cred.uid, process_pid(parent),
+                           parent->name, "refused %u more root-task starts (%u in all); the "
+                           "last: %.40s", (unsigned)ROOT_TASK_REFUSALS_EVERY, (unsigned)n,
+                           path);
+        return -EPERM;
+    }
+    char header[96];
+    ksnprintf(header, sizeof header, "a root task's start refused (as uid %u), %u argument(s)",
+              (unsigned)cred->uid, (unsigned)count);
+    security_log_command(SECURITY_EVENT_ROOT_DIALOG,
+                         parent != NULL ? parent->cred.uid : cred_current().uid,
+                         parent != NULL ? process_pid(parent) : 0,
+                         parent != NULL ? parent->name : "kernel", header, "refused", rule,
+                         path, args, count);
+    return -EPERM;
+}
+
 int process_spawn_agent(const char *program, const char *const *argv, size_t argc,
                         struct process *parent, const char *cwd, unsigned flags_in,
                         const struct cred *cred_in, const struct spawn_std *std,
@@ -550,7 +605,8 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
     }
     if ((flags_in & ~(SPAWN_FOREGROUND | SPAWN_PROTECTED | SPAWN_INIT | SPAWN_NEW_GROUP |
                       SPAWN_SESSION_MANAGER | SPAWN_HOLD | SPAWN_NET_SERVICE |
-                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE)) != 0)
+                      SPAWN_ACCOUNT_SERVICE | SPAWN_DISK_SERVICE | SPAWN_BOOT_IMAGE |
+                      SPAWN_NO_TERMINAL | SPAWN_ROOT_TASK)) != 0)
         return -EINVAL;
     /* "hello" means /bin/hello (the boot modules); anything with a '/'
      * must be a full path, e.g. /disk/tools/hello. */
@@ -599,6 +655,26 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
      * named "accountk" elsewhere is not /bin/accountk, and a link to
      * /bin/hello is /bin/hello. */
     strlcpy(path, image->path, sizeof path);
+    /* K539: the root dialog's program is the boot image's own, judged on
+     * the file just opened - never on the name asked for. */
+    if ((flags_in & SPAWN_BOOT_IMAGE) && !exec_policy_boot_image(image)) {
+        exec_policy_close_image(image);
+        return -EPERM;
+    }
+    /* K539 final review: a root task's children are held to the root
+     * dialog's own rules - else Task Manager or Files run as root could
+     * start a shell, an interpreter or any program as root. Judged on the
+     * file opened (links resolved), whoever's cred it will run with.
+     * The dialog's own start (SPAWN_ROOT_TASK) was judged by the same
+     * rules in session/rootrun.c before it got here. */
+    bool root_task = (flags_in & SPAWN_ROOT_TASK) || (parent != NULL && parent->root_task);
+    if (parent != NULL && parent->root_task) {
+        err = root_task_spawn_check(parent, &cred, image, path, argv, argc);
+        if (err < 0) {
+            exec_policy_close_image(image);
+            return err;
+        }
+    }
 
     /* The process is called by the last part of the path. */
     const char *name = strrchr(path, '/') + 1;
@@ -636,14 +712,17 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
         process_discard(p);             /* closes the image too */
         return err;
     }
-    /* Its console: its parent's, or the starting kernel thread's (a
-     * terminal window's shell). Only the parent itself spawns its
+    /* Its console: none with SPAWN_NO_TERMINAL, else its parent's, or the
+     * starting kernel thread's (a terminal window's shell). Only the parent itself spawns its
      * children, so parent->terminal can't change under us. */
-    p->terminal = parent != NULL ? parent->terminal : thread_current()->terminal;
+    p->terminal = (flags_in & SPAWN_NO_TERMINAL) ? NULL
+                  : parent != NULL                ? parent->terminal
+                                                  : thread_current()->terminal;
     if (p->terminal != NULL)
         terminal_get(p->terminal);
     /* `path` is normalised, so "/bin/../disk/x" can't pass for /bin. */
     p->system_program = strncmp(path, "/bin/", 5) == 0;
+    p->root_task = root_task;           /* never cleared (SPAWN_ROOT_TASK) */
     /* May it use the network (net/netaccess.h, FR-05): its app's
      * `network` line, read from the folder the hash rule just checked,
      * and its parent's refusal, which its children keep. */
@@ -1939,6 +2018,7 @@ int process_get_details(int64_t pid, const struct cred *asker, struct process_de
         out->flags |= (p->state != PROCESS_ALIVE ? PROCESS_DETAIL_FINISHED : 0) |
                       (p->system_program ? PROCESS_DETAIL_SYSTEM : 0) |
                       (p->terminal != NULL ? PROCESS_DETAIL_TERMINAL : 0) |
+                      (p->root_task ? PROCESS_DETAIL_ROOT_TASK : 0) |
                       (p->command_line_cut ? PROCESS_DETAIL_CUT : 0);
         out->children = p->child_count;
         out->ended_by = p->ended_by;

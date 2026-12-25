@@ -109,8 +109,10 @@ static void run_transfer(struct file_job *job, struct op_context *ctx)
     }
     for (size_t i = 0; i < job->count && !cancelled(job); i++) {
         const char *from = job->paths[i];
+        /* An undo of a move from several folders: each back into its own. */
+        const char *dest = job->dests != NULL ? job->dests[i] : job->dest;
         char why[REPORT_LINE_MAX];
-        const char *problem = paste_problem(from, job->dest, job->move, why, sizeof why);
+        const char *problem = paste_problem(from, dest, job->move, why, sizeof why);
         if (problem != NULL) {
             if (job->refused < JOB_REFUSALS)
                 strlcpy(job->refusals[job->refused], problem, REPORT_LINE_MAX);
@@ -123,8 +125,7 @@ static void run_transfer(struct file_job *job, struct op_context *ctx)
         bool is_folder = file_stat(from, &info) == 0 && info.type == FILE_TYPE_DIR;
         /* An undo puts things back under their old names (job->names). */
         const char *want = job->names != NULL ? job->names[i] : path_name(from);
-        int err = free_destination(job->dest, want, is_folder,
-                                   strcmp(parent, job->dest) == 0, target);
+        int err = free_destination(dest, want, is_folder, strcmp(parent, dest) == 0, target);
         if (err < 0) {
             report_failure(&job->report, "find a free name for", from, err);
             continue;
@@ -166,9 +167,12 @@ static void run_trash(struct file_job *job, struct op_context *ctx)
 
 static void run_restore(struct file_job *job, struct op_context *ctx)
 {
-    for (size_t i = 0; i < job->count && !cancelled(job); i++)
+    for (size_t i = 0; i < job->count && !cancelled(job); i++) {
         job->done[i] = trash_restore(job->trash, path_name(job->paths[i]), job->restored_to,
                                      &job->report, ctx) == 0;
+        if (job->done[i])               /* where it went, for Undo (commands.c) */
+            strlcpy(job->restored[i], job->restored_to, FILE_PATH_MAX);
+    }
 }
 
 int64_t file_job_run(struct file_job *job)
@@ -200,14 +204,18 @@ struct file_job *file_job_new(enum file_job_kind kind, char (*paths)[FILE_PATH_M
         /* Where each one went, for Undo (commands.c). */
         if (kind == FILE_JOB_TRANSFER || kind == FILE_JOB_TRASH)
             job->landed = calloc(slots, FILE_NAME_MAX);
+        if (kind == FILE_JOB_RESTORE)
+            job->restored = calloc(slots, FILE_PATH_MAX);
     }
     bool no_landed = kind != FILE_JOB_TRANSFER && kind != FILE_JOB_TRASH;
     if (job == NULL || job->done == NULL || (kind == FILE_JOB_TRANSFER && job->made == NULL) ||
-        (!no_landed && job->landed == NULL)) {
+        (!no_landed && job->landed == NULL) ||
+        (kind == FILE_JOB_RESTORE && job->restored == NULL)) {
         if (job != NULL) {
             free(job->done);
             free(job->made);
             free(job->landed);
+            free(job->restored);
             free(job);
         }
         free(paths);
@@ -245,6 +253,8 @@ void file_job_free(struct file_job *job)
     free(job->done);
     free(job->made);
     free(job->landed);
+    free(job->restored);
     free(job->names);
+    free(job->dests);
     free(job);
 }

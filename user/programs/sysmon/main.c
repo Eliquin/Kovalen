@@ -226,6 +226,172 @@ static void find(void)
         app_message(false, "This page has no search; Sensors and Devices have one.");
 }
 
+/* ---------------------------------------------------------- the log -- */
+
+/*
+ * The sensor log (sensorlog.c, K567): rows are added here as the window
+ * takes each new snapshot; the file is saved by a kui task every
+ * LOG_SAVE_MS, when logging stops and - once kui's tasks have ended -
+ * when the window closes (main). One save at a time: a save still
+ * running when the timer comes is simply followed by the next one.
+ */
+bool app_log_chosen(const char *key)
+{
+    for (uint32_t i = 0; i < app.log_count; i++)
+        if (strcmp(app.log_keys[i], key) == 0)
+            return true;
+    return false;
+}
+
+void app_log_choose(const char *key, bool on)
+{
+    if (app.log.active) {
+        app_message(false, "The log that is running keeps its sensors; stop it to choose "
+                           "others.");
+        return;
+    }
+    if (!sensorlog_key_ok(key))
+        return;
+    for (uint32_t i = 0; i < app.log_count; i++) {
+        if (strcmp(app.log_keys[i], key) != 0)
+            continue;
+        if (!on) {
+            memmove(&app.log_keys[i], &app.log_keys[i + 1],
+                    (app.log_count - i - 1) * sizeof app.log_keys[0]);
+            app.log_count--;
+        }
+        return;
+    }
+    if (!on)
+        return;
+    if (app.log_count == LOG_SENSORS_MAX) {
+        app_message(true, "A log holds at most %d sensors; untick one first.",
+                    LOG_SENSORS_MAX);
+        return;
+    }
+    strlcpy(app.log_keys[app.log_count++], key, LOG_KEY_MAX);
+}
+
+static int64_t log_save_work(void *data, const kui_task *task)
+{
+    (void)task;
+    const char *bytes = data;           /* the path, '\0', then the text */
+    size_t path_length = strlen(bytes);
+    size_t length;
+    memcpy(&length, bytes + path_length + 1, sizeof length);
+    return sensorlog_save(bytes, bytes + path_length + 1 + sizeof length, length);
+}
+
+/* Save the log as it is now, as a task (headless: not at all). */
+static void log_save_soon(void)
+{
+    if (app.scene || app.kui == NULL || app.log.text == NULL || app.log_task > 0)
+        return;
+    size_t path_length = strlen(app.log.path), length = app.log.length;
+    char *bytes = malloc(path_length + 1 + sizeof length + length);
+    if (bytes == NULL) {
+        app_message(true, "No memory to save the sensor log now; it is tried again later.");
+        return;
+    }
+    memcpy(bytes, app.log.path, path_length + 1);
+    memcpy(bytes + path_length + 1, &length, sizeof length);
+    memcpy(bytes + path_length + 1 + sizeof length, app.log.text, length);
+    int id = kui_task_start(app.kui, MSG_LOG_SAVED, log_save_work, bytes);
+    if (id < 0) {
+        free(bytes);
+        return;                         /* the timer tries again */
+    }
+    app.log_task = id;
+    app.log_saving = bytes;
+}
+
+/* The log ended (stopped, full, or a save failed): the last save, and
+ * the log freed once nothing reads it. */
+static void log_end(void)
+{
+    timer_stop(&app.log_timer);
+    app.log.active = false;
+    log_save_soon();
+}
+
+static void log_saved(const struct kui_msg *m)
+{
+    if ((int)m->last != app.log_task)
+        return;
+    free(app.log_saving);
+    app.log_saving = NULL;
+    app.log_task = 0;
+    if (m->value < 0) {
+        app_message(true, "The sensor log could not be saved to %s: %s. Logging stopped.",
+                    app.log.path, error_name((int)m->value));
+        timer_stop(&app.log_timer);
+        sensorlog_free(&app.log);
+        return;
+    }
+    if (!app.log.active && app.log.text != NULL) {
+        if (app.log.full)
+            app_message(true, "The sensor log reached its limit of %u MB and stopped: %s "
+                              "(%llu rows).", LOG_MAX_BYTES / (1024 * 1024), app.log.path,
+                        (unsigned long long)app.log.rows);
+        else
+            app_message(false, "Saved the log of %u sensors (%llu rows) to %s.",
+                        app.log.count, (unsigned long long)app.log.rows, app.log.path);
+        sensorlog_free(&app.log);
+    }
+}
+
+void app_log_toggle(void)
+{
+    if (app.log.active) {
+        log_end();
+        if (app.scene) {
+            app_message(false, "Stopped the log of %u sensors (%llu rows).", app.log.count,
+                        (unsigned long long)app.log.rows);
+            sensorlog_free(&app.log);
+        }
+        return;
+    }
+    if (app.log.text != NULL || app.log_task > 0) {
+        app_message(false, "The last log is still being saved; try again in a moment.");
+        return;
+    }
+    if (app.log_count == 0) {
+        app_message(false, "Choose the sensors to log first: select one on the Sensors page "
+                           "and tick \"Log this sensor\".");
+        return;
+    }
+    if (app.snap == NULL) {
+        app_message(true, "Nothing measured yet; try again in a second.");
+        return;
+    }
+    char path[256];
+    int err = app.scene ? (strlcpy(path, "/tmp/sysmon-log-scene.csv", sizeof path), 0)
+                        : sensorlog_default_path(path, sizeof path, app.snap->unix_time);
+    if (err == 0)
+        err = sensorlog_start(&app.log, app.log_keys, app.log_count, app.snap, path);
+    if (err == 0)
+        err = sensorlog_add(&app.log, app.snap) < 0 ? -ENOSPC : 0;
+    if (err < 0) {
+        sensorlog_free(&app.log);
+        app_message(true, "The sensor log could not start: %s.", error_name(err));
+        return;
+    }
+    app.log_timer = timer_start(MSG_LOG_SAVE, LOG_SAVE_MS, true);
+    log_save_soon();                    /* the file is there from the start */
+    app_message(false, "Logging %u sensor%s every %s to %s (at most %u MB).", app.log_count,
+                app.log_count == 1 ? "" : "s", rate_names[app.rate], path,
+                LOG_MAX_BYTES / (1024 * 1024));
+}
+
+/* A new snapshot: its row. */
+static void log_row(void)
+{
+    if (!app.log.active || app.snap == NULL)
+        return;
+    if (sensorlog_add(&app.log, app.snap) == -ENOSPC)
+        log_end();                      /* full: said once saved (log_saved) */
+}
+
 /* A newer snapshot or inventory from the sampler: hold it instead. */
 static void take_new(void)
 {
@@ -239,6 +405,7 @@ static void take_new(void)
                 snapshot_release(app.snap);
             app.snap = s;
             app.shown_seq = s->seq;
+            log_row();
         }
     }
     uint64_t gen = inventory_latest_generation();
@@ -262,6 +429,8 @@ static void take_new(void)
  *   sample.rate      the refresh in ms: 250, 500, 1000, 2000 or 5000
  *   view.navigation  the rail shows the pages' names (true) or icons only
  *   sample.margin    amber within this many per cent of a limit (1-50)
+ *   log.sensors      the sensors chosen for the log (K567), their keys
+ *                    with spaces between
  *   window.width/height  in points
  */
 static void load_settings(struct settings *s)
@@ -278,6 +447,24 @@ static void load_settings(struct settings *s)
             app.rate = (unsigned)i;
     app.margin = (unsigned)settings_get_int_in(s, "sample", "margin", 10, 1, 50);
     app.nav_expanded = settings_get_bool(s, "view", "navigation", true);
+    /* The log's sensors: each word a key (checked; the rest ignored). */
+    const char *keys = settings_get_string(s, "log", "sensors", "");
+    app.log_count = 0;
+    while (*keys != '\0' && app.log_count < LOG_SENSORS_MAX) {
+        while (*keys == ' ')
+            keys++;
+        size_t n = 0;
+        while (keys[n] != '\0' && keys[n] != ' ')
+            n++;
+        if (n > 0 && n < LOG_KEY_MAX) {
+            char key[LOG_KEY_MAX];
+            memcpy(key, keys, n);
+            key[n] = '\0';
+            if (sensorlog_key_ok(key) && !app_log_chosen(key))
+                strlcpy(app.log_keys[app.log_count++], key, LOG_KEY_MAX);
+        }
+        keys += n;
+    }
     window_w = (int32_t)settings_get_int_in(s, "window", "width", WINDOW_W_DEFAULT, 560, 4096);
     window_h = (int32_t)settings_get_int_in(s, "window", "height", WINDOW_H_DEFAULT, 360, 4096);
 }
@@ -294,6 +481,13 @@ static void save_settings(struct settings *s)
         settings_set_int(s, "sample", "margin", app.margin);
     if (settings_get_bool(s, "view", "navigation", true) != app.nav_expanded)
         settings_set_bool(s, "view", "navigation", app.nav_expanded);
+    char keys[LOG_SENSORS_MAX * LOG_KEY_MAX] = "";
+    size_t used = 0;
+    for (uint32_t i = 0; i < app.log_count && used < sizeof keys; i++)
+        used += (size_t)snprintf(keys + used, sizeof keys - used, "%s%s", i > 0 ? " " : "",
+                                 app.log_keys[i]);
+    if (strcmp(settings_get_string(s, "log", "sensors", ""), keys) != 0)
+        settings_set_string(s, "log", "sensors", keys);
     if (window_w != settings_get_int(s, "window", "width", WINDOW_W_DEFAULT))
         settings_set_int(s, "window", "width", window_w);
     if (window_h != settings_get_int(s, "window", "height", WINDOW_H_DEFAULT))
@@ -390,6 +584,9 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
     case MSG_NAV_MENU:
         app.nav_expanded = !app.nav_expanded;
         return;
+    case MSG_LOG:       app_log_toggle(); return;
+    case MSG_LOG_SAVE:  log_save_soon(); return;
+    case MSG_LOG_SAVED: log_saved(m); return;
     case MSG_RESET:     reset_stats(); return;
     case MSG_COPY:      copy_report(); return;
     case MSG_SAVE:      save_report(); return;
@@ -455,7 +652,7 @@ struct kui_app_def sysmon_app_def(int32_t width, int32_t height)
 struct scene_picture { const char *name; enum page page; uint64_t expected; };
 static const struct scene_picture scene_pictures[] = {
     { "summary",  PAGE_SUMMARY,  0x9920a666d0e47bb0ull },
-    { "sensors",  PAGE_SENSORS,  0xd760439bb68176d4ull },
+    { "sensors",  PAGE_SENSORS,  0x713c632f1b75a515ull },
     { "thermal",  PAGE_THERMAL,  0xd0fecf3243e63014ull },
     { "power",    PAGE_POWER,    0xe92e5dc7ebcdee0bull },
     { "devices",  PAGE_DEVICES,  0xa663d5b087f2d34full },
@@ -512,6 +709,8 @@ void scene_close(kui_app *a)
 {
     if (a != NULL)
         kui_app_destroy(a);
+    sensorlog_free(&app.log);
+    free(app.log_saving);
     memset(&app, 0, sizeof app);
 }
 
@@ -681,6 +880,17 @@ int main(int argc, char **argv)
         code = kui_run_app(&def);       /* a remembered size the screen refuses */
     }
     app.kui = NULL;                     /* freed by kui_run_app */
+    /* A log still open: its last save, now that no task writes the file
+     * any more (kui_run_app waited for them). */
+    free(app.log_saving);
+    app.log_saving = NULL;
+    if (app.log.text != NULL) {
+        int saved = sensorlog_save(app.log.path, app.log.text, app.log.length);
+        if (saved < 0)
+            printf("sysmon: the sensor log could not be saved to %s: %s\n", app.log.path,
+                   error_name(saved));
+        sensorlog_free(&app.log);
+    }
     sampler_stop();
     if (app.snap != NULL)
         snapshot_release(app.snap);

@@ -138,10 +138,13 @@ static void column_section(kui_ui *ui)
     }
     kui_box(ui, .height = KUI_FIXED(6));
     bool usual = app.columns == columns_default();
+    for (int c = 0; c < COLUMN_COUNT; c++)
+        usual = usual && app.column_widths[c] == 0;     /* K538: the widths too */
     kui_row(ui, KUI_KEY("reset-row"), .width = KUI_GROW) {
         kui_button(ui, "Reset columns", KUI_KEY("reset"), .msg = MSG_SET_RESET,
                    .flags = usual ? KUI_DISABLED : 0,
-                   .tooltip = usual ? "These are the usual columns" : NULL);
+                   .tooltip = usual ? "These are the usual columns"
+                                    : "The usual columns, at their usual widths");
     }
 }
 

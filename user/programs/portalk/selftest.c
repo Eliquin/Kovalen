@@ -1071,6 +1071,8 @@ static kui_app *root_app;
 static int fake_start(struct rootask *r)
 {
     start_calls++;
+    if (r->action == WM_ROOT_RUN_PROGRAM && start_gives == 0)
+        r->started_pid = 4242;          /* what the kernel would give */
     strlcpy(started_password, r->password, sizeof started_password);
     strlcpy(started_fresh, r->fresh, sizeof started_fresh);
     return start_gives;
@@ -1240,7 +1242,7 @@ static void test_root(void)
     /* Only what the desktop sends. */
     r.start = fake_start;
     CHECK(!rootask_init(&r, 0, 0, "x", "a"));
-    CHECK(!rootask_init(&r, WM_ROOT_DELETE_ACCOUNT + 1, 0, "x", "a"));
+    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM + 1, 0, "x", "a"));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 2, "x", "a"));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", ""));
     CHECK(!rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", NULL));
@@ -1464,10 +1466,157 @@ static void test_root(void)
     test_root_typing();
 }
 
+/* K539: a program as root - the exact program and each argument shown,
+ * anything but a boot-image /bin program refused before the password,
+ * started (detached) means done; the kernel's own refusal said too. */
+static void test_root_program(void)
+{
+    static struct rootask r;
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep \"two words\"");
+    CHECK(r.phase == ROOTASK_ASKING);
+    CHECK(strcmp(r.ok_label, "Run") == 0);
+    CHECK(strstr(r.what, "Run as root: /bin/files") != NULL);
+    CHECK(strstr(r.what, "\nArgument 1: \"sleep\"") != NULL);
+    CHECK(strstr(r.what, "\nArgument 2: \"two words\"") != NULL);
+    CHECK(rootask_what_height(&r) >= 48);            /* three lines */
+    CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, WM_ROOT_OPTION_DELETE, "x", "/bin/files"));
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files sleep");
+    start_gives = 0;
+    /* An agent's OK and typing count for nothing. */
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_AGENT, "toor", KUI_EDIT_SUBMIT);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_AGENT, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", 0);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 1);
+    CHECK(strcmp(started_password, "root pw") == 0);
+    CHECK(all_zero(r.password, sizeof r.password));
+    CHECK(r.phase == ROOTASK_DONE && r.status == 0);
+    CHECK(strstr(r.info, "Started /bin/files as root (process 4242)") != NULL);
+    CHECK_EQ(r.poll_timer, 0);                       /* nothing to wait for */
+    /* Refused at once, the rule named, Close only: not the boot image's
+     * /bin, a path trick, an installed app, a bare name, a service's own,
+     * a broken command line. */
+    static const char *const refused[] = {
+        "/tmp/x", "/bin/../tmp/x", "/bin/sub/x", "/InstalledApps/snake/snake", "spin",
+        "/bin/.hidden", "/bin/initk", "/bin/portalk", "\"/bin/files", "",
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        if (refused[i][0] == '\0') {
+            CHECK(!rootask_init(&r, WM_ROOT_RUN_PROGRAM, 0, "x", ""));
+            continue;
+        }
+        root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, refused[i]);
+        CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+        CHECK(strstr(r.info, "can't run as root") != NULL);
+        root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+        root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+        CHECK_EQ(start_calls, 0);
+    }
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/initk");
+    CHECK(strstr(r.info, "part of the system") != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/../tmp/x");
+    CHECK(strstr(r.info, "not a plain full path") != NULL);
+    /* Owner, 25 December 2026: interpreters, shells and file writers are
+     * refused with the kernel's words, before the password. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/lua /tmp/x.lua");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/fetch https://example.org -o /bin/x");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_ALLOWED) != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/taskmgr --golden-out /bin");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_TEST) != NULL);
+    /* A command that only prints: refused, its output would go nowhere. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service list");
+    CHECK(r.status == -EPERM && strstr(r.info, LOGIN_ROOT_RULE_PRINTS) != NULL);
+    /* A command-line tool started: the answer says its output isn't shown. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/service restart netk");
+    CHECK(r.phase == ROOTASK_ASKING);
+    start_gives = 0;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    CHECK(r.phase == ROOTASK_DONE && r.status == 0);
+    CHECK(strstr(r.info, "Started service as root (process 4242). Its output isn't shown "
+                         "here; to see it, use sudo in a terminal.") != NULL);
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/tmp/x");
+    CHECK(strstr(r.info, "/bin/NAME") != NULL);
+    /* The kernel refused where the dialog didn't (the file opened is not
+     * the boot image's): said, Close only. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
+    start_gives = -EPERM;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "root pw", KUI_EDIT_SUBMIT);
+    CHECK_EQ(start_calls, 1);
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+    CHECK(strstr(r.info, "kernel refused") != NULL);
+    /* An argument of spaces, or with spaces at its edges, is shown in
+     * quotes: it can't pass for another line or argument (review 5c). */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files \"   \" \" x \"");
+    CHECK(r.phase == ROOTASK_ASKING);
+    CHECK(strstr(r.what, "\nArgument 1: \"   \"\nArgument 2: \" x \"") != NULL);
+    /* Bidi and zero-width characters: refused with the kernel's own rule
+     * (review 5b), not as "a control character". */
+    static const char *const unshowable[] = {
+        "/bin/files a\xE2\x80\xAE" "b",             /* U+202E right-to-left override */
+        "/bin/files a\xE2\x80\x8B" "b",             /* U+200B zero-width space */
+        "/bin/files a\xEF\xBB\xBF" "b",             /* U+FEFF */
+        "/bin/files a\xC0\xAF" "b",                  /* an overlong '/' */
+        "/bin/files a\xED\xA0\x80" "b",             /* a surrogate */
+    };
+    for (size_t i = 0; i < sizeof unshowable / sizeof unshowable[0]; i++) {
+        root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, unshowable[i]);
+        CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+        CHECK(strstr(r.info, "can't show as they are") != NULL);
+    }
+    CHECK(login_root_text_shown_ok("caf\xC3\xA9 \xF0\x9F\x99\x82"));  /* é and an emoji */
+    /* The longest line the dialog shows whole, and one character more:
+     * refused before the password, the rule named - never shown cut (the
+     * kernel would get it whole). Six arguments of W, grown together. */
+    {
+        static char line[FILE_PATH_MAX];
+        size_t longest = 0, over = 0;
+        for (size_t width = 1; width <= 38 && over == 0; width++) {   /* 10 + 6 * 40 < 256 */
+            for (size_t extra = 0; extra < 6 && over == 0; extra++) {
+                /* arguments 1..extra are one W longer than the rest */
+                size_t used = (size_t)snprintf(line, sizeof line, "/bin/files");
+                for (size_t a = 0; a < 6; a++) {
+                    line[used++] = ' ';
+                    size_t n = width + (a < extra ? 1 : 0);
+                    for (size_t k = 0; k < n; k++)
+                        line[used++] = 'W';
+                }
+                line[used] = '\0';
+                root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, line);
+                if (r.phase == ROOTASK_ASKING) {
+                    longest = used;
+                    /* every argument whole in what is shown */
+                    const char *at = r.what;
+                    for (size_t a = 0; a < 6 && at != NULL; a++)
+                        at = strstr(at, "\nArgument ");
+                    CHECK(at != NULL);
+                    CHECK(rootask_what_height(&r) <= ROOTASK_WHAT_LINES * 24);
+                } else {
+                    over = used;
+                    CHECK(r.status == -EPERM && strstr(r.info, "too long to show whole") != NULL);
+                    CHECK(strstr(r.what, "W\"") == NULL);  /* no argument shown, cut */
+                    CHECK_EQ(start_calls, 0);
+                }
+            }
+        }
+        CHECK(longest > 0 && over == longest + 1);
+    }
+    /* A wrong password: asked again, as for any job. */
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files");
+    start_gives = -EACCES;
+    root_send(&r, ROOT_MSG_PASSWORD, KUI_SOURCE_PERSON, "nope", KUI_EDIT_SUBMIT);
+    CHECK(r.phase == ROOTASK_ASKING);
+    start_gives = 0;
+    rootask_wipe(&r);
+}
+
 /* The root dialog's look (TK5c), approved by the owner on 21 December 2026. */
 #define GOLDEN_ROOT              0x3acb8150b049527bull
 #define GOLDEN_ROOT_CREATE_LIGHT 0xf2b55a335d59c030ull
 #define GOLDEN_ROOT_DONE         0x874af86b43388dd9ull
+/* K539: a program as root, in the same look. */
+#define GOLDEN_ROOT_RUN          0x69c2ae4c8f8735f4ull
 
 static void root_picture(const char *name, const struct kui_choices *choices, uint32_t action,
                          const char *argument, int how, uint64_t expected)
@@ -1487,7 +1636,8 @@ static void root_picture(const char *name, const struct kui_choices *choices, ui
     }
     struct gfx_surface s;
     uint32_t scale = choices != NULL ? choices->scale : 100;
-    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0);
+    int32_t height = ROOTASK_HEIGHT + (action == WM_ROOT_CREATE_ACCOUNT ? ROOTASK_NEW_EXTRA : 0) +
+                     (rootask_what_height(&r) - 22);    /* as main.c sizes it */
     if (gfx_surface_alloc(&s, (int32_t)(ROOTASK_WIDTH * scale / 100),
                           (int32_t)((uint32_t)height * scale / 100)) < 0) {
         printf("FAIL picture %s: no memory\n", name);
@@ -1548,6 +1698,10 @@ int portalk_selftest(void)
     root_picture("root-create-light", &light, WM_ROOT_CREATE_ACCOUNT, "sam", 1,
                  GOLDEN_ROOT_CREATE_LIGHT);
     root_picture("root-done", NULL, WM_ROOT_UNINSTALL_APP, "paint", 2, GOLDEN_ROOT_DONE);
+    test_root_program();
+    root_picture("root-run", NULL, WM_ROOT_RUN_PROGRAM,
+                 "/bin/taskmgr --page \"Startup apps\"", 0,
+                 GOLDEN_ROOT_RUN);
     remove_scratch();
     printf("portalk selftest: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -791,8 +791,18 @@ void app_show_page(const char *key);
 /* Start another program (e.g. "disks") in a window of its own. Reports
  * a failure as a toast; true if started. */
 bool app_launch(const char *program);
-/* The same with one argument (Notepad and a file to open). */
+/* The same with one argument (Notepad and a file to open). Give a full
+ * /bin path: a bare name falls back to an installed app of that name.
+ * Run as administrator (app_root_task), only the root dialog's
+ * allow-list starts; anything else is a toast saying why (K539). */
 bool app_launch_with(const char *program, const char *argument);
+/* K539: was Settings run as administrator by the root dialog (a root
+ * task)? Its pages switch off what would start another program. The
+ * self-test sets it with app_test_root_task. */
+bool app_root_task(void);
+void app_test_root_task(bool on);
+/* The toast shown last ("" none), for the self-test. */
+const char *app_toast_text(void);
 /* Ask the person to choose a file in the system's chooser (TK5a): the
  * answer comes to the page's update as its `id` with KUI_WHAT_CHOSEN.
  * The request (> 0) or an error. */

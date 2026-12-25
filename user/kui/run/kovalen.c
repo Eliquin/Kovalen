@@ -998,6 +998,7 @@ int kui_run_app(const struct kui_app_def *def)
     int e = kui_app_create(def, &r.app);
     if (e < 0)
         return e;
+    kui__app_on_screen(r.app);          /* K539: a root program's windows refuse agents */
     /* Connect first (wm_connect), so the person's choices are known
      * before the window's size is worked out. */
     e = wm_connect();

@@ -55,7 +55,9 @@ struct explorer app;
 struct settings *files_prefs;
 
 #define HISTORY_MAX     32
-#define MAX_CHILDREN    16
+#define MAX_CHILDREN    64      /* programs started and not yet ended:   */
+                                /* also the most Open starts at once     */
+#define OPEN_MANY_ASK   15      /* opening more asks first (as Windows)  */
 #define RECENT_MAX      12
 #define STARRED_MAX     32
 #define LIST_BUDGET     900     /* bytes of paths in one settings line   */
@@ -1534,12 +1536,36 @@ static void scene_note(const char *program, const char *const *argv, size_t argc
         snprintf(app.scene_log + n, size - n, ";");
 }
 
+bool root_task_may_start(const char *program, const char *const *argv, size_t argc)
+{
+    /* The kernel's rule (abi/syscall.h; proc/process.c's
+     * root_task_spawn_check), asked first for a clear answer: a /bin
+     * program (a bare name means one) on the allow-list, its arguments
+     * allowed. The kernel judges the file it opens again. */
+    const char *name = program;
+    if (strncmp(program, "/bin/", 5) == 0)
+        name = program + 5;
+    if (strchr(name, '/') != NULL || login_root_program_rule(name) != NULL)
+        return false;
+    return login_root_arguments_rule(name, argc > 1 ? argv + 1 : NULL,
+                                     argc > 1 ? (unsigned)(argc - 1) : 0) == NULL;
+}
+
 /* Run `program` with `argv` (argv[0]: its name) for `target` (a name,
  * for messages). True if it was started. */
 static bool launch_argv(const char *program, const char *const *argv, size_t argc,
                         const char *target)
 {
     char message[DIALOG_TEXT_MAX];
+    if (app.root_task && !root_task_may_start(program, argv, argc)) {
+        /* K539: Files run as administrator starts only what the root
+         * dialog may (the kernel refuses the rest and logs it). */
+        snprintf(message, sizeof message, "Opening %.200s with %s is " ROOT_TASK_NOT_HERE ".",
+                 target, path_name(program));
+        set_status(message, true);
+        dialog_message("Can't open", message);
+        return false;
+    }
     if (app.headless) {
         scene_note(program, argv, argc);
         snprintf(message, sizeof message, "Opened %.200s with %s.", target, path_name(program));
@@ -1635,8 +1661,9 @@ bool item_runs_itself(long index)
     return known_answer;
 }
 
-/* Open a file (not a folder) with what suits it; remember it in Recent. */
-static void open_file(const char *path, enum item_kind kind)
+/* Open a file (not a folder) with what suits it; remember it in Recent.
+ * True if it was started. */
+static bool open_file(const char *path, enum item_kind kind)
 {
     const char *name = path_name(path);
     char program[FILE_PATH_MAX];
@@ -1649,17 +1676,16 @@ static void open_file(const char *path, enum item_kind kind)
         char what[FILE_NAME_MAX + 32];
         snprintf(what, sizeof what, "running the program %.200s", name);
         if (agent_refused(what))
-            return;
-        launch(path, NULL, name);
-        return;
+            return false;
+        return launch_with(path, NULL, NULL, name);
     }
     if (app.in_trash) {
         dialog_message("In the Trash", "Files in the Trash can't be opened. Restore it first "
                        "(right-click, Restore).");
-        return;
+        return false;
     }
     remember_recent(path);
-    launch(program, path, name);
+    return launch_with(program, NULL, path, name);
 }
 
 void open_item(long index)
@@ -1678,6 +1704,235 @@ void open_item(long index)
         open_file(path, (enum item_kind)it->kind);
 }
 
+/*
+ * OPEN WITH SEVERAL SELECTED (K552), as in Windows' File Explorer: each
+ * one is opened - a file with what suits it (as Enter on it alone), a
+ * folder in a new Files window (the window shown stays where it is).
+ * Opening many at once starts a program for each, so:
+ *   - more than OPEN_MANY_ASK asks first ("Open 40 items?"), and only
+ *     the person may say yes (the box's first button is
+ *     KUI_PERSON_ONLY): 200 programs are never started by a slip, nor by
+ *     an agent;
+ *   - more than Files can keep track of (MAX_CHILDREN programs started
+ *     and still running) is refused before anything starts, saying how
+ *     many it can open now - never a pile of error boxes half-way;
+ *   - if any of them would run as a program (in /bin, or a file that
+ *     holds one), an agent's Open is refused as a whole, as for one;
+ *   - in the Trash nothing opens (restore first), and without the
+ *     desktop (full screen) only the focused one does: Files steps aside
+ *     for one program at a time there.
+ * The paths are taken when Open is pressed and kept over the question,
+ * so the answer opens exactly what was asked about; each is checked
+ * again as it opens (open_file), as whoever asked: an agent's list never
+ * runs a program, even one swapped in while the person read the question
+ * and said yes (review of K552).
+ */
+struct open_entry {
+    char    path[FILE_PATH_MAX];
+    uint8_t kind;                       /* enum item_kind                */
+};
+static struct open_entry *open_list;   /* waiting for the question      */
+static size_t open_list_count;
+static bool open_list_confirmed;
+/* Who asked: an agent's list never runs a program, whoever answers the
+ * question - checked again as each item opens (a file swapped for a
+ * program while the question was up is still refused). */
+static bool open_list_agent;
+
+static void open_list_forget(void)
+{
+    free(open_list);
+    open_list = NULL;
+    open_list_count = 0;
+    open_list_confirmed = false;
+    open_list_agent = false;
+}
+
+/* How many more programs Files can start now (headless: no limit). */
+static size_t open_room(void)
+{
+    if (app.headless)
+        return MAX_CHILDREN;
+    reap_children();
+    return (size_t)(MAX_CHILDREN - child_count);
+}
+
+/* Open every entry of open_list (it is used up). */
+static void open_list_run(void)
+{
+    size_t opened = 0, count = open_list_count;
+    /* As the asker: open_file's gate refuses programs for an agent's list
+     * even when the person said yes to the question (as a paste is run as
+     * its asker, pending_paste_agent). */
+    bool agent = app.agent;
+    app.agent = app.agent || open_list_agent;
+    for (size_t i = 0; i < count; i++) {
+        const struct open_entry *e = &open_list[i];
+        bool ok = e->kind == KIND_FOLDER
+                      ? launch_with("files", NULL, e->path, path_name(e->path))
+                      : open_file(e->path, (enum item_kind)e->kind);
+        opened += ok;
+        if (!ok && dialog_open())
+            break;                      /* it said why; the rest waits */
+    }
+    app.agent = agent;
+    files_activity("opened %lu of %lu selected items", (unsigned long)opened,
+                   (unsigned long)count);
+    char message[96];
+    if (opened == count)
+        snprintf(message, sizeof message, "Opened %lu items.", (unsigned long)count);
+    else
+        snprintf(message, sizeof message, "Opened %lu of %lu items.", (unsigned long)opened,
+                 (unsigned long)count);
+    set_status(message, opened != count);
+    open_list_forget();
+}
+
+static bool open_many_answer(int button, const char *text)
+{
+    (void)text;
+    if (button == 0 && !app.agent)
+        open_list_confirmed = true;     /* opened in run_pending, box closed */
+    else
+        open_list_forget();
+    return true;
+}
+
+/* run_pending: the person said yes to opening many (the box is closed). */
+void open_selected_pending(void)
+{
+    if (open_list != NULL && open_list_confirmed)
+        open_list_run();
+}
+
+/* Is any selected item one that would run as a program? (The view asks
+ * every frame, to mark Open as the person's; the answer is kept until
+ * the selection, a name, a size or a time changes - is_program_file
+ * reads each file's start. open_selected never relies on it.) */
+bool selection_runs_programs(void)
+{
+    if (app.selected == 0)
+        return false;
+    if (app.selected == 1)
+        return item_runs_itself(primary_item());
+    uint64_t print = 1469598103934665603ull;        /* FNV-1a over what counts */
+    for (const char *c = app.list.path; *c != '\0'; c++)
+        print = (print ^ (uint8_t)*c) * 1099511628211ull;
+    for (size_t k = 0; k < app.list.count; k++) {
+        const struct item *it = &app.list.items[k];
+        if (!it->selected)
+            continue;
+        const char *name = item_name(&app.list, it);
+        for (const char *c = name; *c != '\0'; c++)
+            print = (print ^ (uint8_t)*c) * 1099511628211ull;
+        print = (print ^ it->size) * 1099511628211ull;
+        print = (print ^ (uint64_t)it->modified) * 1099511628211ull;
+        print = (print ^ it->kind) * 1099511628211ull;
+    }
+    static uint64_t known_print;
+    static bool known_answer;
+    if (print == known_print && known_print != 0)
+        return known_answer;
+    bool runs = false;
+    char path[FILE_PATH_MAX];
+    for (size_t k = 0; k < app.list.count && !runs; k++) {
+        const struct item *it = &app.list.items[k];
+        if (!it->selected || it->kind == KIND_FOLDER)
+            continue;
+        runs = it->kind == KIND_PROGRAM ||
+               (item_path(&app.list, it, path) == 0 && is_program_file(path));
+    }
+    known_print = print;
+    known_answer = runs;
+    return runs;
+}
+
+/* Open (Enter, double-click, the menu's Open) with the selection: one
+ * item as before, several each (see above). */
+void open_selected(void)
+{
+    long primary = primary_item();
+    if (app.selected <= 1 || primary < 0) {
+        open_item(primary);
+        return;
+    }
+    if (files_standalone()) {
+        open_item(primary);
+        set_status("Without the desktop, Files opens one item at a time: the focused one "
+                   "was opened.", false);
+        return;
+    }
+    if (app.in_trash) {
+        dialog_message("In the Trash", "Things in the Trash can't be opened. Restore them "
+                       "first (right-click, Restore).");
+        return;
+    }
+    size_t count = app.selected, room = open_room();
+    if (count > room) {
+        char message[DIALOG_TEXT_MAX];
+        if (room == 0)
+            snprintf(message, sizeof message, "%lu items are selected, and Files can't start "
+                     "any more programs now: %d it started are still running. Close some of "
+                     "them first.", (unsigned long)count, MAX_CHILDREN);
+        else
+            snprintf(message, sizeof message, "%lu items are selected, and Files can open "
+                     "at most %lu more at once now (it keeps track of %d programs it "
+                     "started). Select fewer, or close some of those programs.\n\nNothing "
+                     "was opened.", (unsigned long)count, (unsigned long)room, MAX_CHILDREN);
+        files_log("Open of %lu items refused: room for %lu", (unsigned long)count,
+                  (unsigned long)room);
+        dialog_message("Too many to open", message);
+        return;
+    }
+    open_list_forget();
+    open_list = calloc(count, sizeof *open_list);
+    if (open_list == NULL) {
+        set_status("Not enough memory to open those.", true);
+        return;
+    }
+    open_list_agent = app.agent;
+    size_t programs = 0;
+    for (size_t k = 0; k < app.list.count && open_list_count < count; k++) {
+        const struct item *it = &app.list.items[k];
+        if (!it->selected)
+            continue;
+        struct open_entry *e = &open_list[open_list_count];
+        if (item_path(&app.list, it, e->path) < 0) {
+            open_list_forget();
+            dialog_message("Can't open", "The path of one of those items is too long. "
+                           "Nothing was opened.");
+            return;
+        }
+        e->kind = it->kind;
+        /* The gate, read now (not the view's mark): a program by its
+         * place, or a file of any name that holds one. */
+        if (it->kind == KIND_PROGRAM || (it->kind != KIND_FOLDER && is_program_file(e->path)))
+            programs++;
+        open_list_count++;
+    }
+    if (programs > 0) {
+        char what[96];
+        snprintf(what, sizeof what, "running programs (%lu of the selected items)",
+                 (unsigned long)programs);
+        if (agent_refused(what)) {
+            open_list_forget();
+            return;
+        }
+    }
+    if (open_list_count > OPEN_MANY_ASK) {
+        char message[DIALOG_TEXT_MAX];
+        snprintf(message, sizeof message, "This opens each of the %lu selected items: a "
+                 "window or a program for every one of them%s.",
+                 (unsigned long)open_list_count,
+                 programs > 0 ? ", and it runs the programs among them" : "");
+        char title[48];
+        snprintf(title, sizeof title, "Open %lu items?", (unsigned long)open_list_count);
+        dialog_ask_person(title, message, "Open all", "Cancel", open_many_answer);
+        return;
+    }
+    open_list_run();
+}
+
 /* Full screen, without the desktop (never headless). */
 bool files_standalone(void)
 {
@@ -1688,7 +1943,7 @@ bool files_standalone(void)
  * desktop (standalone, the console is the terminal). */
 bool terminal_possible(const char *folder)
 {
-    return folder[0] == '/' && !files_standalone();
+    return folder[0] == '/' && !files_standalone() && !app.root_task;   /* K539 */
 }
 
 void open_terminal(const char *folder)
@@ -1767,6 +2022,10 @@ void install_app(void)
  * (`--compress-list FILE`, which the window reads and deletes). */
 void kondensar_compress(void)
 {
+    if (app.root_task) {                /* before its list is written (K539) */
+        dialog_message("Can't compress", "Compress is " ROOT_TASK_NOT_HERE ".");
+        return;
+    }
     size_t count = 0;
     char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
     if (paths == NULL)
@@ -2089,6 +2348,11 @@ int main(int argc, char **argv)
                "                             check the copy/move/delete/Trash code in /tmp\n"
                "                             and the window's pictures\n");
         return 2;
+    }
+    app.root_task = process_is_root_task() != 0;
+    {
+        struct process_details me;
+        app.as_root = app.root_task || process_details(getpid(), &me) < 0 || me.uid == 0;
     }
     files_prefs = settings_open("files");   /* NULL: the built-in defaults */
     if (argc == 2) {
