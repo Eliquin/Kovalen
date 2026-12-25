@@ -6,12 +6,15 @@
  * PT_TLS), stdio, malloc, clocks and sleeping, random bytes, uname - and
  * exits 0 only if all of it holds ("random-wait", "random-wait-insecure":
  * only getrandom's wait for an unseeded generator, K466, K584;
- * "urandom-wait": the same for a read of /dev/urandom, K649). The kernel's test
+ * "urandom-wait": the same for a read of /dev/urandom, K649;
+ * "urandom-keep", "urandom-signal": what a read of it leaves behind in
+ * the kernel and how a signal ends a long one, K649's review). The kernel's test
  * (src/proc/musl_test.c) runs it and reads its exit code and output.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +112,74 @@ static int urandom_wait(void)
 	return 0;
 }
 
+/* "muslhello urandom-keep": 16 KiB of /dev/urandom in one read (one
+ * chunk of the kernel's pooled buffer), then only its FNV-1a hash on
+ * standard output - in a short write, which uses no pooled buffer: the
+ * kernel's test looks for those bytes still in the pool. */
+static int urandom_keep(void)
+{
+	static unsigned char r[16384];
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0);
+	CHECK(fd >= 0 && read(fd, r, sizeof r) == (ssize_t)sizeof r);
+	if (fd >= 0)
+		close(fd);
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (size_t i = 0; i < sizeof r; i++)
+		h = (h ^ r[i]) * 0x100000001b3ull;
+	if (failures != 0)
+		return 1;
+	printf("fnv %016llx\n", (unsigned long long)h);
+	return 0;
+}
+
+static volatile sig_atomic_t usr1_seen;
+
+static void on_usr1(int sig)
+{
+	(void)sig;
+	usr1_seen++;
+}
+
+/* "muslhello urandom-signal": reads of 8 MiB of /dev/urandom, again and
+ * again, while the kernel's test sends SIGUSR1 (no SA_RESTART). A signal
+ * that comes during a read ends it early with the bytes so far: at least
+ * one read must come back short. */
+static int urandom_signal(void)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = on_usr1;
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	size_t size = 8u << 20;
+	unsigned char *buffer = malloc(size);
+	CHECK(buffer != NULL);
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0);
+	if (buffer == NULL || fd < 0)
+		return 1;
+	printf("muslhello: reading\n");
+	fflush(stdout);
+	int shorter = 0, interrupted = 0;
+	for (int i = 0; i < 4000 && usr1_seen < 10; i++) {
+		ssize_t n = read(fd, buffer, size);
+		if (n > 0 && (size_t)n < size)
+			shorter++;
+		else if (n < 0 && errno == EINTR)
+			interrupted++;
+		else
+			CHECK(n == (ssize_t)size);
+	}
+	close(fd);
+	free(buffer);
+	printf("muslhello: %d signals, %d short reads, %d EINTR\n", (int)usr1_seen, shorter,
+	       interrupted);
+	CHECK(usr1_seen > 0);
+	CHECK(shorter > 0);
+	return failures != 0 ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "random-wait") == 0)
@@ -117,6 +188,10 @@ int main(int argc, char **argv)
 		return random_wait(GRND_INSECURE);
 	if (argc == 2 && strcmp(argv[1], "urandom-wait") == 0)
 		return urandom_wait();
+	if (argc == 2 && strcmp(argv[1], "urandom-keep") == 0)
+		return urandom_keep();
+	if (argc == 2 && strcmp(argv[1], "urandom-signal") == 0)
+		return urandom_signal();
 	printf("Hello from musl on Kovalen!\n");
 	fflush(stdout);
 	/* "quiet": the greeting alone - the start-up cost a benchmark compares

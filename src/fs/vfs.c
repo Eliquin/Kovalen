@@ -1393,6 +1393,8 @@ long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size
             return err;
     }
     __atomic_add_fetch(&file_system_reads, 1, __ATOMIC_RELAXED);
+    if (file->fs->ops->read_without_lock)
+        return file->fs->ops->read(file, offset, buffer, size);   /* (vfs.h) */
     mutex_lock(&file->fs->lock);
     long n = file->fs->ops->read(file, offset, buffer, size);
     mutex_unlock(&file->fs->lock);
@@ -1445,6 +1447,16 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
 
 long vfs_read(struct vfs_file *file, void *buffer, size_t size)
 {
+    /* A device's wait comes before the open file's lock (vfs.h: read_wait):
+     * held meanwhile, another reader or a seek of the same open file would
+     * wait for it in a mutex nobody can interrupt. (vfs_pread_direct asks
+     * again under it: at once, once the device is ready.) */
+    if (size > 0 && (file->flags & FILE_READ) && file->type != FILE_TYPE_DIR &&
+        file->fs->ops->read_wait != NULL) {
+        int err = file->fs->ops->read_wait(file);
+        if (err < 0)
+            return err;
+    }
     mutex_lock(&file->lock);
     long n = vfs_pread(file, file->position, buffer, size);
     if (n > 0)

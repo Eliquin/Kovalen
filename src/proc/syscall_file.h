@@ -5,7 +5,13 @@
 #ifndef PROC_SYSCALL_FILE_H
 #define PROC_SYSCALL_FILE_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+/* For the tests (K649): does a pooled bounce buffer start with `size`
+ * bytes whose FNV-1a hash is `want`? */
+bool syscall_file_pool_holds(uint64_t want, size_t size);
 
 #define FILE_SYSCALL(name) \
     int64_t name(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)

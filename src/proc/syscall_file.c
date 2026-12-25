@@ -22,6 +22,9 @@
 #include "lib/errno.h"
 #include "sync/spinlock.h"
 #include "proc/pipe.h"
+#include "lib/sha256.h"                 /* secure_zero */
+#include "arch/x86_64/percpu.h"         /* this_cpu_current */
+#include "sched/thread.h"
 
 #define BOUNCE_SIZE  (16u * 1024)          /* bytes moved per step             */
 #define IO_MAX       (64u << 20)           /* largest single read/write        */
@@ -46,6 +49,25 @@ static struct spinlock pool_lock = SPINLOCK_INIT("bounce pool");
 static void           *pool[POOL_BUFFERS];
 static unsigned        pool_count;
 
+/* For the tests (K649): does a pooled buffer start with `size` bytes
+ * whose FNV-1a hash is `want`? (Random bytes read through it must not.) */
+bool syscall_file_pool_holds(uint64_t want, size_t size)
+{
+    if (size > BOUNCE_SIZE)
+        return false;
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    for (unsigned i = 0; i < pool_count && !found; i++) {
+        const uint8_t *b = pool[i];
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t j = 0; j < size; j++)
+            h = (h ^ b[j]) * 0x100000001b3ull;
+        found = h == want;
+    }
+    spin_unlock_irqrestore(&pool_lock, flags);
+    return found;
+}
+
 static uint8_t *bounce_get(void)
 {
     uint64_t flags = spin_lock_irqsave(&pool_lock);
@@ -65,6 +87,24 @@ static void bounce_put(uint8_t *buffer)
     spin_unlock_irqrestore(&pool_lock, flags);
     if (!kept)
         kfree(buffer);
+}
+
+/* After a read's chunk has been copied out (or failed to be): random
+ * bytes are the reader's secret, so none stay behind in a pooled buffer
+ * or on the stack (as sys_random clears its own; K649). */
+static void forget_secret(const struct vfs_file *file, uint8_t *bounce, long n)
+{
+    if (file->secret_reads && n > 0)
+        secure_zero(bounce, (size_t)n);
+}
+
+/* Between chunks of a read of secret bytes (up to IO_MAX of them): a
+ * signal or a kill ends it with what is done so far, as Linux's
+ * /dev/urandom does. Other files keep their whole reads. */
+static bool reader_stopped(const struct vfs_file *file)
+{
+    struct thread *me = this_cpu_current();
+    return file->secret_reads && (me->signal_pending || me->stop_requested);
 }
 
 static struct process *self(void)
@@ -148,7 +188,9 @@ FILE_SYSCALL(sys_file_read)
             done = done ? done : n;
             break;
         }
-        if (n > 0 && copy_to_user((uint8_t *)a2 + done, bounce, (size_t)n) < 0) {
+        bool copied = n == 0 || copy_to_user((uint8_t *)a2 + done, bounce, (size_t)n) == 0;
+        forget_secret(file, bounce, n);
+        if (!copied) {
             /* The data was consumed but can't be delivered: put the
              * position back so it isn't silently lost. */
             vfs_seek(file, -n, SEEK_CUR);
@@ -158,6 +200,8 @@ FILE_SYSCALL(sys_file_read)
         done += n;
         if ((size_t)n < chunk)
             break;                          /* end of file */
+        if (reader_stopped(file))
+            break;
     }
     if (bounce != small)
         bounce_put(bounce);
@@ -536,7 +580,9 @@ static int64_t positional_io(uint64_t handle, uint64_t buffer, uint64_t size_ask
             n = vfs_pwrite(file, offset + (uint64_t)done, bounce, chunk);
         } else {
             n = vfs_pread(file, offset + (uint64_t)done, bounce, chunk);
-            if (n > 0 && copy_to_user((uint8_t *)buffer + done, bounce, (size_t)n) < 0) {
+            bool copied = n <= 0 || copy_to_user((uint8_t *)buffer + done, bounce, (size_t)n) == 0;
+            forget_secret(file, bounce, n);
+            if (!copied) {
                 done = done ? done : -EFAULT;
                 break;
             }
@@ -548,6 +594,8 @@ static int64_t positional_io(uint64_t handle, uint64_t buffer, uint64_t size_ask
         done += n;
         if ((size_t)n < chunk)
             break;                          /* end of file, or a short write */
+        if (!write && reader_stopped(file))
+            break;
     }
     if (bounce != small)
         bounce_put(bounce);

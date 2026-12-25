@@ -250,6 +250,102 @@ KTEST(dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock)
     KCHECK(random_ready());
 }
 
+/* K649 review, F1: two readers of ONE open /dev/urandom while the
+ * generator is unseeded. The first waits for the seed without holding the
+ * open file's lock, so the second waits for it too - in a wait a stop
+ * request ends (it used to sit in that lock, unkillable). */
+KTEST(dev_urandom_waiters_on_one_open_file_can_be_stopped)
+{
+    static struct urandom_reader first, second;
+    memset(&first, 0, sizeof first);
+    memset(&second, 0, sizeof second);
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open("/dev/urandom", FILE_READ, &f), 0);
+    first.file = second.file = f;
+
+    struct random_test_saved saved;
+    random_test_unready(&saved);
+    random_cpu_test_source before = random_set_cpu_test_source(never_a_cpu_word);
+    struct thread *t1 = thread_create("kt urandom first", urandom_reader_main, &first);
+    uint64_t end = timer_uptime_ms() + 2000;
+    while (t1 != NULL && !__atomic_load_n(&first.started, __ATOMIC_ACQUIRE) &&
+           timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    thread_sleep_ms(50);                  /* the first is in its wait */
+    struct thread *t2 = thread_create("kt urandom second", urandom_reader_main, &second);
+    end = timer_uptime_ms() + 2000;
+    while (t2 != NULL && !__atomic_load_n(&second.started, __ATOMIC_ACQUIRE) &&
+           timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    thread_sleep_ms(100);
+    bool second_stopped = false;
+    if (t2 != NULL) {
+        thread_interrupt(t2);
+        end = timer_uptime_ms() + 500;
+        while (!thread_finished(t2) && timer_uptime_ms() < end)
+            thread_sleep_ms(1);
+        second_stopped = thread_finished(t2);
+    }
+    bool first_waiting = t1 != NULL && !thread_finished(t1);
+    random_set_cpu_test_source(before);
+    random_test_restore(&saved);
+    if (t2 != NULL)
+        thread_join(t2);
+    if (t1 != NULL)
+        thread_join(t1);
+    vfs_close(f);
+
+    KCHECK(t1 != NULL && t2 != NULL);
+    KCHECK(second_stopped);
+    KCHECK_EQ(second.result, -EINTR);
+    KCHECK(first_waiting);
+    KCHECK_EQ(first.result, (long)sizeof first.bytes);
+}
+
+/* A reader of 256 KiB of /dev/urandom on a kernel thread. */
+static int big_reader_main(void *argument)
+{
+    struct urandom_reader *r = argument;
+    uint8_t *buffer = kmalloc(256 * 1024);
+    if (buffer == NULL) {
+        r->result = -ENOMEM;
+        return 0;
+    }
+    __atomic_store_n(&r->started, true, __ATOMIC_RELEASE);
+    r->result = vfs_read(r->file, buffer, 256 * 1024);
+    kfree(buffer);
+    return 0;
+}
+
+/* K649 review, F2: a read of /dev/urandom takes no devfs lock (its
+ * devices keep no state), so a long one never holds up /dev/null,
+ * /dev/zero or a lookup in /dev - here it finishes while the test holds
+ * that lock itself. */
+KTEST(dev_urandom_reads_without_the_devfs_lock)
+{
+    static struct urandom_reader r;
+    memset(&r, 0, sizeof r);
+    KCHECK(random_ready());
+    KCHECK_EQ(vfs_open("/dev/urandom", FILE_READ, &r.file), 0);
+    struct filesystem *dev = vfs_mounted_at("/dev");
+    if (dev == NULL)
+        vfs_close(r.file);
+    KCHECK(dev != NULL);
+    mutex_lock(&dev->lock);
+    struct thread *t = thread_create("kt urandom big", big_reader_main, &r);
+    bool done_under_lock = false;
+    uint64_t end = timer_uptime_ms() + 1000;
+    while (t != NULL && timer_uptime_ms() < end && !(done_under_lock = thread_finished(t)))
+        thread_sleep_ms(1);
+    mutex_unlock(&dev->lock);
+    if (t != NULL)
+        thread_join(t);
+    vfs_close(r.file);
+    KCHECK(t != NULL);
+    KCHECK(done_under_lock);
+    KCHECK_EQ(r.result, 256 * 1024);
+}
+
 KTEST(dev_shm_holds_shared_memory_by_name_for_everyone)
 {
     struct file_info info;

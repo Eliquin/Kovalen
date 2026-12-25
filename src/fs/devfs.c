@@ -24,7 +24,14 @@
  *                 gives unseeded bytes instead, and its /dev/random with
  *                 O_NONBLOCK says EAGAIN; Kovalen's files have no
  *                 non-blocking mode, so both always wait (on the Legion
- *                 RDSEED makes the generator ready at boot). Once ready,
+ *                 RDSEED makes the generator ready at boot). The wait
+ *                 also comes before the open file's own lock (vfs_read),
+ *                 so another user of the same open file is never stuck
+ *                 behind it. Reads take no devfs lock at all (its
+ *                 devices keep no state: fs_ops.read_without_lock), and
+ *                 the system call clears its buffers after copying the
+ *                 bytes out and ends a long read early at a signal or a
+ *                 kill (vfs_file.secret_reads). Once ready,
  *                 a read gives every byte asked for, up to
  *                 DEV_RANDOM_READ_MAX at a time, made RANDOM_PIECE bytes
  *                 per hold of the generator's lock (interrupts are off
@@ -152,6 +159,7 @@ static int devfs_open(struct filesystem *fs, const char *path, unsigned flags,
         return -EPERM;
     file->node = (void *)node;
     file->type = is_dir_node(node) ? FILE_TYPE_DIR : FILE_TYPE_DEVICE;
+    file->secret_reads = is_random_node(node);
     return 0;
 }
 
@@ -294,7 +302,7 @@ static void devfs_unmount(struct filesystem *fs)
 
 static const struct fs_ops devfs_ops = {
     .open = devfs_open, .close = devfs_close, .read = devfs_read,
-    .read_wait = devfs_read_wait,
+    .read_wait = devfs_read_wait, .read_without_lock = true,
     .write = devfs_write, .truncate = devfs_truncate, .readdir = devfs_readdir,
     .fstat = devfs_fstat, .stat = devfs_stat, .mkdir = devfs_name_op,
     .unlink = devfs_name_op, .rmdir = devfs_name_op, .rename = devfs_rename,
