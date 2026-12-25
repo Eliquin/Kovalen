@@ -1134,7 +1134,9 @@ static int start_up(void)
         printf("desktop: can't open the screen: %s\n", error_name(err));
         return err;
     }
-    desktop.input = input_open();
+    /* With the media keys (K541): the desktop handles them itself and
+     * never hands them to a window (on_key). */
+    desktop.input = input_open_flags(INPUT_OPEN_MEDIA_KEYS);
     if (desktop.input < 0) {
         gfx_display_close(&desktop.display);
         struct input_explain why;

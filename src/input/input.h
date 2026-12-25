@@ -36,6 +36,7 @@ struct input_client {
     int64_t            owner_pid;       /* the program it is for, 0: kernel */
     uint32_t           owner_agent;     /* its agent (docs/AGENTS.md), 0    */
     uint64_t           wakeups;         /* times its readers were woken     */
+    bool               media_keys;      /* gets codes >= KEY_COUNT (K541)   */
     struct wait_queue  waiters;
 };
 

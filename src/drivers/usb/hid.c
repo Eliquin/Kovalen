@@ -140,10 +140,21 @@ static void input_item(struct parser *p, uint32_t flags, struct hid_layout *out)
         } else if (page == PAGE_CONSUMER && p->size <= 16 &&
                    out->consumer_array_count < HID_MAX_CONSUMER_ARRAYS &&
                    (!out->consumer || out->consumer_id == p->id)) {
-            /* Media keys as a list of the usages down (K541). */
+            /* Media keys as a list of the usages down (K541): from a
+             * range, or indexes into listed usages (K541 review). */
+            size_t a = out->consumer_array_count++;
             note_consumer(out, p->id);
-            out->consumer_arrays[out->consumer_array_count++] =
+            out->consumer_arrays[a] =
                 field(p, start, (uint8_t)p->size, (uint16_t)p->count, (uint16_t)(first & 0xFFFF));
+            out->consumer_list_count[a] = 0;
+            if (!p->have_min) {
+                size_t n = p->usage_count < HID_MAX_CONSUMER_LIST ? p->usage_count
+                                                                   : HID_MAX_CONSUMER_LIST;
+                for (size_t k = 0; k < n; k++)
+                    out->consumer_list[a][k] = (p->usages[k] >> 16) == PAGE_CONSUMER
+                                               ? (uint16_t)(p->usages[k] & 0xFFFF) : 0;
+                out->consumer_list_count[a] = (uint8_t)n;
+            }
         }
         return;
     }
@@ -391,7 +402,13 @@ static void decode_consumer(const struct hid_layout *l, const uint8_t *report, s
             int32_t value = f->logical_min < 0 ? sign_extend(v, f->size) : (int32_t)v;
             /* In 64 bits, as the keyboard's arrays: both numbers are the
              * device's. 0 is "nothing pressed". */
-            int64_t usage = (int64_t)value - f->logical_min + f->usage_min;
+            int64_t index = (int64_t)value - f->logical_min;
+            int64_t usage;
+            if (l->consumer_list_count[a] > 0)          /* listed usages */
+                usage = index >= 0 && index < l->consumer_list_count[a]
+                        ? l->consumer_list[a][index] : 0;
+            else
+                usage = index + f->usage_min;
             if (usage > 0 && usage <= 0xFFFF)
                 add_media(r, (uint32_t)usage);
         }
@@ -513,8 +530,23 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
             bool was = false;
             for (size_t i = 0; i < state->media_count; i++)
                 was |= r.media[j] == state->media[i];
-            if (!was)
+            if (!was) {
                 input_report_key(r.media[j], true);
+                /* A volume key held repeats as a PS/2 one does. */
+                if (r.media[j] == KEY_VOLUME_UP || r.media[j] == KEY_VOLUME_DOWN) {
+                    uint32_t delay, interval;
+                    input_repeat_timing(&delay, &interval);
+                    state->media_repeat = r.media[j];
+                    state->media_repeat_at = timer_uptime_ms() + delay;
+                }
+            }
+        }
+        if (state->media_repeat != 0) {
+            bool held = false;
+            for (size_t j = 0; j < r.media_count; j++)
+                held |= r.media[j] == state->media_repeat;
+            if (!held)
+                state->media_repeat = 0;
         }
         memcpy(state->media, r.media, r.media_count * sizeof r.media[0]);
         state->media_count = r.media_count;
@@ -525,20 +557,29 @@ void hid_decode(const struct hid_layout *layout, struct hid_state *state,
 
 void hid_tick(struct hid_state *state)
 {
-    if (state->repeat_usage == 0)
-        return;
     uint64_t now = timer_uptime_ms();
-    if (now < state->repeat_at)
-        return;
-    input_report_key(hid_usage_to_key(state->repeat_usage), true);
     uint32_t delay, interval;
-    input_repeat_timing(&delay, &interval);
-    state->repeat_at = now + interval;
+    if (state->repeat_usage != 0 && now >= state->repeat_at) {
+        input_report_key(hid_usage_to_key(state->repeat_usage), true);
+        input_repeat_timing(&delay, &interval);
+        state->repeat_at = now + interval;
+    }
+    if (state->media_repeat != 0 && now >= state->media_repeat_at) {
+        input_report_key(state->media_repeat, true);
+        input_repeat_timing(&delay, &interval);
+        state->media_repeat_at = now + interval;
+    }
+}
+
+bool hid_repeating(const struct hid_state *state)
+{
+    return state->repeat_usage != 0 || state->media_repeat != 0;
 }
 
 void hid_release_all(struct hid_state *state)
 {
     state->repeat_usage = 0;
+    state->media_repeat = 0;
     for (size_t i = 0; i < state->key_count; i++)
         input_report_key(hid_usage_to_key(state->keys[i]), false);
     state->key_count = 0;

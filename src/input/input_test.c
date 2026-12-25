@@ -512,9 +512,16 @@ KTEST(input_hub_delivers_merges_and_limits)
 
     hub_body(ktest_ctx, client, ev);
 
-    /* The media keys (K541), past v1's KEY_COUNT, reach the program
-     * holding the input as keys that type nothing; a held one repeats
-     * like any key, and an unknown code past them is dropped. */
+    /* The media keys (K541), past v1's KEY_COUNT, never reach a reader
+     * that didn't ask (a v1 program may size a table by KEY_COUNT) ... */
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, true);
+    input_report_key(KEY_VOLUME_UP, false);
+    KCHECK_EQ(take_all(client, ev, 16), 0);
+    /* ... and reach one that opened with INPUT_OPEN_MEDIA_KEYS (the
+     * desktop) as keys that type nothing; a held one repeats like any
+     * key, and an unknown code past them is dropped. */
+    client->media_keys = true;
     input_report_key(KEY_VOLUME_UP, true);
     input_report_key(KEY_VOLUME_UP, true);
     input_report_key(KEY_VOLUME_UP, false);

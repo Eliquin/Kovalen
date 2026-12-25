@@ -136,6 +136,10 @@ enum input_event_type {
 /* SYS_INPUT_OPEN's flags. */
 #define INPUT_OPEN_SECURE 1u    /* the kernel's secure screen only: on top
                                  * of whoever has the input */
+#define INPUT_OPEN_MEDIA_KEYS 2u /* also deliver the media keys, codes from
+                                 * KEY_COUNT to KEY_CODE_END (K541): a v1
+                                 * program may size a table by KEY_COUNT,
+                                 * so only a reader that asks gets them */
 
 enum key_action {
     KEY_ACTION_RELEASE = 0,

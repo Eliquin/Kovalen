@@ -245,6 +245,10 @@ static void client_wake(struct input_client *client)
  */
 static void client_push(struct input_client *client, const struct input_event *event)
 {
+    /* The media keys (K541) only to a reader that opened with
+     * INPUT_OPEN_MEDIA_KEYS: v1 programs know codes below KEY_COUNT. */
+    if (event->type == INPUT_EVENT_KEY && event->key >= KEY_COUNT && !client->media_keys)
+        return;
     if (client->overflowed) {           /* wait until the reader caught up */
         dropped_event_count++;
         return;

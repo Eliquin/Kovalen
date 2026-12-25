@@ -2779,7 +2779,7 @@ static int xhci_thread(void *argument)
             sleep_ms = next_scan > now ? (uint32_t)(next_scan - now) : 1;
             for (size_t i = 0; i < MAX_DEVICES; i++)
                 for (size_t j = 0; x->devices[i].used && j < x->devices[i].hid_count; j++)
-                    if (x->devices[i].hid[j].state.repeat_usage != 0 && sleep_ms > 10)
+                    if (hid_repeating(&x->devices[i].hid[j].state) && sleep_ms > 10)
                         sleep_ms = 10;
         }
         mutex_unlock(&x->lock);

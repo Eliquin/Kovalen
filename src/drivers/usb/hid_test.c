@@ -8,6 +8,8 @@
 #include "drivers/usb/hid.h"
 #include "abi/input.h"
 #include "lib/string.h"
+#include "input/input.h"
+#include "mm/kheap.h"
 
 /* QEMU's usb-kbd (hw/usb/dev-hid.c): the standard boot-compatible one. */
 static const uint8_t keyboard_descriptor[] = {
@@ -237,6 +239,96 @@ KTEST(hid_parses_media_keys_as_bits)
     memset(big, 0xCD, sizeof big);
     hid_decode_report(&l, big, sizeof big, &r);
     KCHECK(r.has_media && r.media_count <= HID_MAX_MEDIA);
+}
+
+/* K541 review: a consumer array whose usages are LISTED (not a range),
+ * as some remotes and laptop keyboards describe it: a value is an index
+ * into the list (from the logical minimum), not an offset from the
+ * first usage. Here 2 is Mute, not the usage after Play/Pause. */
+static const uint8_t media_list_descriptor[] = {
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,             /* Consumer Control */
+    0x15, 0x01, 0x25, 0x04, 0x75, 0x08, 0x95, 0x01, /* logical 1..4, one byte */
+    0x09, 0xCD, 0x09, 0xE2, 0x09, 0xB5, 0x09, 0xE9, /* play/pause, mute, next, volume up */
+    0x81, 0x00,                                     /* Input (Data, Array) */
+    0xC0,
+};
+
+KTEST(hid_media_arrays_index_their_listed_usages)
+{
+    struct hid_layout l;
+    KCHECK(hid_parse(media_list_descriptor, sizeof media_list_descriptor, &l));
+    KCHECK(l.consumer && l.consumer_array_count == 1 && l.consumer_list_count[0] == 4);
+    static const struct { uint8_t value; uint16_t key; } cases[] = {
+        { 1, KEY_MEDIA_PLAY_PAUSE }, { 2, KEY_VOLUME_MUTE }, { 3, KEY_MEDIA_NEXT },
+        { 4, KEY_VOLUME_UP }, { 0, KEY_NONE }, { 5, KEY_NONE }, { 0xFF, KEY_NONE },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct hid_report_result r;
+        hid_decode_report(&l, &cases[i].value, 1, &r);
+        KCHECK(r.has_media);
+        if (cases[i].key == KEY_NONE)
+            KCHECK_EQ(r.media_count, 0);
+        else
+            KCHECK(r.media_count == 1 && r.media[0] == cases[i].key);
+    }
+}
+
+static long take_events(struct input_client *c, struct input_event *out, size_t max)
+{
+    long n = 0;
+    for (;;) {
+        long got = input_read(c, out + n, max - (size_t)n, 0, false);
+        if (got <= 0 || (n += got) >= (long)max)
+            return n;
+    }
+}
+
+/* K541 review: a held USB Volume Up repeats on the hub's timing, as a
+ * PS/2 one does; Mute doesn't. */
+KTEST(hid_volume_keys_repeat_when_held)
+{
+    struct input_client *client = kzalloc(sizeof *client);
+    struct input_event *ev = kmalloc(8 * sizeof *ev);
+    struct hid_layout *l = kzalloc(sizeof *l);
+    struct hid_state *state = kzalloc(sizeof *state);
+    KCHECK(client != NULL && ev != NULL && l != NULL && state != NULL);
+    if (client == NULL || ev == NULL || l == NULL || state == NULL)
+        goto out;
+    KCHECK(hid_parse(media_list_descriptor, sizeof media_list_descriptor, l));
+    input_reset_state();
+    input_client_init(client, "ktest-hid");
+    client->media_keys = true;
+    KCHECK_EQ(input_grab(client), 0);
+
+    const uint8_t up = 4, mute = 2, none = 0;
+    hid_decode(l, state, &up, 1);
+    KCHECK_EQ(state->media_repeat, KEY_VOLUME_UP);
+    KCHECK(hid_repeating(state));
+    state->media_repeat_at = 0;                     /* its time has come */
+    hid_tick(state);
+    hid_decode(l, state, &none, 1);
+    KCHECK(!hid_repeating(state));
+    hid_tick(state);                                /* released: nothing */
+    KCHECK_EQ(take_events(client, ev, 8), 3);
+    KCHECK(ev[0].key == KEY_VOLUME_UP && ev[0].action == KEY_ACTION_PRESS);
+    KCHECK(ev[1].key == KEY_VOLUME_UP && ev[1].action == KEY_ACTION_REPEAT);
+    KCHECK(ev[2].key == KEY_VOLUME_UP && ev[2].action == KEY_ACTION_RELEASE);
+
+    hid_decode(l, state, &mute, 1);
+    KCHECK(!hid_repeating(state));
+    state->media_repeat_at = 0;
+    hid_tick(state);
+    hid_release_all(state);
+    KCHECK_EQ(take_events(client, ev, 8), 2);
+    KCHECK(ev[0].key == KEY_VOLUME_MUTE && ev[0].action == KEY_ACTION_PRESS);
+    KCHECK(ev[1].key == KEY_VOLUME_MUTE && ev[1].action == KEY_ACTION_RELEASE);
+    input_release(client);
+out:
+    input_reset_state();
+    kfree(client);
+    kfree(ev);
+    kfree(l);
+    kfree(state);
 }
 
 KTEST(hid_rejects_bad_descriptors)
