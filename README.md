@@ -131,7 +131,7 @@ laptop.
   **Trash** in `~/.Trash` with Restore and Empty Trash (Shift+Delete
   deletes for good); **Undo** (Ctrl+Z) of the last renames, moves, copies,
   moves to the Trash and new items (an undo never deletes for good);
-  `files --json [FOLDER]` gives a folder as JSON for programs and agents; right-click menus everywhere, and a **Properties**
+  `files --json [FOLDER]` gives a folder as JSON for programs and agents (and `--trash`, `--starred`, `--recent`, `--search TEXT` the Trash with origins, the lists and a tree search); right-click menus everywhere, and a **Properties**
   window: size, dates, volume space, and the owner / group / everyone
   permissions, editable by the file's owner. An agent can drive every
   control through kui's meaning tree, but deleting, emptying the Trash,

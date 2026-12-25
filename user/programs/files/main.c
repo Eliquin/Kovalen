@@ -501,19 +501,15 @@ void remember_recent(const char *path)
     write_list("recent", "files", list, n);
 }
 
-/* What Recent shows: ours, then Notepad's own recent files (opened from
- * its File menu or saved there), each once. */
-static int load_recent_listing(struct listing *out)
+/* What Recent holds: ours (from `ours`), then Notepad's own recent files
+ * (opened from its File menu or saved there; its settings in `folder`),
+ * each once. At most 2 * RECENT_MAX paths in `paths`. */
+static size_t recent_paths(struct settings *ours, const char *folder,
+                           char (*paths)[FILE_PATH_MAX])
 {
-    if (lists_in_memory())
-        return listing_load_paths(out, TAG_RECENT, NULL, 0);
-    /* Off the stack (36 paths of 4 KiB); only ever used here, on the
-     * window's thread, and done with when this returns. */
-    static char paths[2 * RECENT_MAX][FILE_PATH_MAX];
-    static char theirs[RECENT_MAX][FILE_PATH_MAX];
-    settings_refresh(files_prefs);
-    size_t n = read_list(files_prefs, "recent", "files", paths, RECENT_MAX);
-    struct settings *notepad = settings_open("notepad");
+    static char theirs[RECENT_MAX][FILE_PATH_MAX];  /* 48 KiB: off the stack */
+    size_t n = read_list(ours, "recent", "files", paths, RECENT_MAX);
+    struct settings *notepad = settings_open_in(folder, "notepad");
     if (notepad != NULL) {
         size_t m = read_list(notepad, "recent", "files", theirs, RECENT_MAX);
         for (size_t i = 0; i < m && n < 2 * RECENT_MAX; i++) {
@@ -525,6 +521,38 @@ static int load_recent_listing(struct listing *out)
         }
         settings_close(notepad);
     }
+    return n;
+}
+
+_Static_assert(2 * RECENT_MAX <= FILES_SAVED_MAX && STARRED_MAX <= FILES_SAVED_MAX,
+               "json.c's buffer holds either list");
+
+size_t files_saved_paths(const char *folder, bool recent, char (*out)[FILE_PATH_MAX],
+                         size_t max)
+{
+    static char paths[2 * RECENT_MAX][FILE_PATH_MAX];
+    struct settings *ours = settings_open_in(folder, "files");
+    if (ours == NULL)
+        return 0;                       /* a bad folder, or no memory: none */
+    size_t n = recent ? recent_paths(ours, folder, paths)
+                      : read_list(ours, "starred", "items", paths, STARRED_MAX);
+    settings_close(ours);
+    size_t kept = n < max ? n : max;
+    for (size_t i = 0; i < kept; i++)
+        strlcpy(out[i], paths[i], FILE_PATH_MAX);
+    return kept;
+}
+
+/* What Recent shows (recent_paths). */
+static int load_recent_listing(struct listing *out)
+{
+    if (lists_in_memory())
+        return listing_load_paths(out, TAG_RECENT, NULL, 0);
+    /* Off the stack (36 paths of 4 KiB); only ever used here, on the
+     * window's thread, and done with when this returns. */
+    static char paths[2 * RECENT_MAX][FILE_PATH_MAX];
+    settings_refresh(files_prefs);
+    size_t n = recent_paths(files_prefs, SETTINGS_FOLDER, paths);
     const char *list[2 * RECENT_MAX];
     for (size_t i = 0; i < n; i++)
         list[i] = paths[i];
@@ -2055,7 +2083,8 @@ int main(int argc, char **argv)
                "       files --properties PATH  show (and change) what PATH is, its size,\n"
                "                             dates and permissions\n"
                "       files --json [FOLDER]     what FOLDER holds, as JSON (for programs\n"
-               "                             and agents)\n"
+               "                             and agents; --help for the Trash, Starred,\n"
+               "                             Recent and search)\n"
                "       files --selftest [--golden-out DIR]\n"
                "                             check the copy/move/delete/Trash code in /tmp\n"
                "                             and the window's pictures\n");

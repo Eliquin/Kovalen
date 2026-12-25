@@ -844,8 +844,16 @@ void files_scene_step(kui_app *a, uint64_t now_ms);
 void files_scene_close(kui_app *a);
 /* Files headless on a real folder (main.c): the window's self-test copies,
  * deletes and refuses in /tmp through it. Close it with files_scene_close. */
-/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window. */
+/* json.c: `files --json [FOLDER]` (and --help): a folder as JSON, no window;
+ * also the Trash, Starred, Recent and a search of a tree (K551). */
 int  files_json(int argc, char **argv);
+/* For json.c: the saved Starred (`recent` false) or Recent paths, as the
+ * window shows them, read from the settings in `folder` (/config, or a
+ * test's). At most `max` (the lists keep at most 32 and 24); 0 when the
+ * settings can't be opened. */
+#define FILES_SAVED_MAX 32
+size_t files_saved_paths(const char *folder, bool recent, char (*out)[FILE_PATH_MAX],
+                         size_t max);
 /* Copy or move `paths` into `dest`, as a drop does (commands.c). */
 void files_transfer_paths(const char *const *paths, size_t count, const char *dest, bool move);
 /* The message being handled came from an agent: say that `what` is the
