@@ -894,6 +894,10 @@ static void activate(int item)
         open_menu(item);
 }
 
+/* The key whose press opened the sign-in from the first stage, while it
+ * is held (0: none); key() drops its repeats. */
+static uint16_t held_from_first;
+
 static void first_key(const struct input_event *e)
 {
     bool shift = (e->modifiers & (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT)) != 0;
@@ -940,8 +944,13 @@ static void first_key(const struct input_event *e)
             view.focus = (view.focus + LOGIN_ITEMS - 1) % LOGIN_ITEMS;
             break;
         case KEY_ENTER: case KEY_KP_ENTER: case KEY_SPACE:
-            if (press)
+            if (press) {
                 activate(view.focus);
+                /* Held, that key repeats into the sign-in now open: its
+                 * repeats are dropped until it is let go (key()). */
+                if (stage == LOGIN_STAGE_SIGN_IN)
+                    held_from_first = e->key;
+            }
             break;
         default:
             break;                      /* dropped: no field takes it */
@@ -985,6 +994,16 @@ static void first_pointer(const struct input_event *e)
 
 static void key(const struct input_event *e)
 {
+    /* The Enter or Space that opened the sign-in, still held: its repeats
+     * would type spaces into the name or say "Type your user name."; they
+     * go nowhere until its release. */
+    if (held_from_first != 0 && e->key == held_from_first) {
+        if (e->action == KEY_ACTION_RELEASE)
+            held_from_first = 0;
+        if (e->action != KEY_ACTION_PRESS)
+            return;
+        held_from_first = 0;            /* pressed again: a new press */
+    }
     bool caps = (e->modifiers & MOD_CAPS_LOCK) != 0;
     if (caps != caps_lock) {
         caps_lock = caps;
@@ -1106,6 +1125,11 @@ enum login_stage login_screen_stage(void)
 const struct login_welcome *login_screen_view(void)
 {
     return &view;
+}
+
+const char *login_screen_said(void)
+{
+    return message;
 }
 
 size_t login_screen_typed(void)

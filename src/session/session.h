@@ -175,12 +175,10 @@ void session_test_unstoppable(int64_t pid);
 int64_t session_test_logout(void);
 /* Tests: the login screen's pid, as if sessionk had started it (0:
  * none); session_test_login_round: open (true) the login round's layout
- * record as login_screen_op does, or forget it; session_test_restore_
- * login_layout: what a login at the login screen does to the layout
- * (K770's tests). */
+ * record as login_screen_op does, or forget it (K770's tests; a login's
+ * restore is tested through session_test_login_commit). */
 void session_test_login_pid(int64_t pid);
 void session_test_login_round(bool open);
-void session_test_restore_login_layout(void);
 /* Tests: the desktop's pid, as if sessionk had started it (rootrun.c
  * checks the root dialog's parent against it); 0 forgets it. */
 void session_test_desktop_pid(int64_t pid);

@@ -105,6 +105,19 @@ uint32_t gfx_utf8_next(const char **p, const char *end);
 /* Write a character as UTF-8 into out[4]; returns its length (0 = invalid). */
 size_t gfx_utf8_encode(uint32_t codepoint, char out[4]);
 
+/*
+ * Text from outside (a Wi-Fi network's name, a message from another
+ * program) made safe to show and to quote: `in` (up to `length` bytes or
+ * its '\0') copied into out[size] ('\0'-ended, never cut inside a
+ * character), with every character that could hide or reorder what a
+ * person reads replaced by U+FFFD: invalid UTF-8, control characters
+ * (C0, DEL, C1), the bidirectional controls (U+061C, U+200E-200F,
+ * U+202A-202E, U+2066-2069) and the zero-width and invisible ones
+ * (U+200B-200D, U+2060-2064, U+FEFF). Returns how many were replaced.
+ * (K777: the login screen's network name; K778: more callers.)
+ */
+size_t gfx_text_safe(const char *in, size_t length, char *out, size_t size);
+
 /* ---------------------------------------------------------- measuring -- */
 
 /* Width in pixels of text on one line ('\n' and other controls take no

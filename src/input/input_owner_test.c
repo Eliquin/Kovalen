@@ -485,8 +485,8 @@ KTEST(input_layout_rule_lets_only_the_login_screen_switch_before_login)
 /* The same through the kernel's own check of a real process (the one
  * SET_LAYOUT and INPUT_EXPLAIN_SET_LAYOUT share): the session's login
  * screen may; another `nobody` program in front may not; the login
- * screen may not once someone is logged in. And a login puts the layout
- * back as it was when the login screen started. */
+ * screen may not once someone is logged in. And a login - also at the
+ * console - puts the layout back as it was when the login screen started. */
 KTEST(only_the_login_screen_may_switch_the_layout_while_nobody_is_logged_in)
 {
     if (session_user(NULL, 0, NULL))
@@ -533,16 +533,22 @@ KTEST(only_the_login_screen_may_switch_the_layout_while_nobody_is_logged_in)
     session_test_forget();
     session_test_login_pid(process_pid(login));
 
-    /* The round: the login screen switched to "de"; a login puts the
-     * layout back as it was when the round began. */
+    /* The round: the login screen switched the layout and died; the
+     * person logs in at the console instead (login_commit, the one place
+     * every login commits: K775). The layout comes back as it was when
+     * the round began, and the record is closed: a later login changes
+     * nothing. */
+    const char *other_layout = strcmp(before, "de") == 0 ? "fr" : "de";
+    session_test_login_pid(0);              /* the login screen is gone */
     session_test_login_round(true);
-    KCHECK_EQ(input_set_layout(strcmp(before, "de") == 0 ? "fr" : "de"), 0);
-    session_test_restore_login_layout();
+    KCHECK_EQ(input_set_layout(other_layout), 0);
+    KCHECK(session_test_login_commit("root", CRED_ROOT));
     KCHECK_STR_EQ(keymap_name(input_layout()), before);
-    /* Closed: a second login changes nothing. */
-    KCHECK_EQ(input_set_layout(strcmp(before, "de") == 0 ? "fr" : "de"), 0);
-    session_test_restore_login_layout();
-    KCHECK(strcmp(keymap_name(input_layout()), before) != 0);
+    session_test_forget();
+    KCHECK_EQ(input_set_layout(other_layout), 0);   /* the person's own, say */
+    KCHECK(session_test_login_commit("root", CRED_ROOT));
+    KCHECK_STR_EQ(keymap_name(input_layout()), other_layout);
+    session_test_forget();
 out:
     session_test_login_round(false);
     session_test_forget();

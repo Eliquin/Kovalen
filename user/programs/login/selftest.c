@@ -367,6 +367,38 @@ static void test_stages(bool root)
     tab(false);
     CHECK(v->focus == LOGIN_ITEM_POWER);
     tab(false);
+    /* Space held on Log in: its press opens the sign-in; its repeats
+     * must not type spaces into the name (nor Enter's say "Type your
+     * user name."): dropped until the key is let go, then it types. */
+    CHECK(v->focus == LOGIN_ITEM_LOG_IN);
+    static const uint16_t held_keys[] = { KEY_SPACE, KEY_ENTER };
+    for (int k = 0; k < 2; k++) {
+        struct input_event h;
+        memset(&h, 0, sizeof h);
+        h.type = INPUT_EVENT_KEY;
+        h.key = held_keys[k];
+        h.codepoint = held_keys[k] == KEY_SPACE ? ' ' : '\r';
+        h.action = KEY_ACTION_PRESS;
+        login_screen_key(&h);
+        CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+        h.action = KEY_ACTION_REPEAT;
+        for (int i = 0; i < 5; i++)
+            login_screen_key(&h);
+        CHECK(login_screen_typed() == 0);
+        CHECK(login_screen_stage() == LOGIN_STAGE_SIGN_IN);
+        CHECK(login_screen_said()[0] == '\0');
+        h.action = KEY_ACTION_RELEASE;
+        h.codepoint = 0;
+        login_screen_key(&h);
+        if (held_keys[k] == KEY_SPACE) {
+            press(KEY_SPACE, ' ');      /* let go and pressed again: it types */
+            CHECK(login_screen_typed() == 1);
+            press(KEY_ESCAPE, 0);       /* the name cleared */
+        }
+        press(KEY_ESCAPE, 0);           /* back to the first stage */
+        CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
+    }
+
     /* Enter on Log in: the sign-in, at an empty name; now keys go in. */
     CHECK(v->focus == LOGIN_ITEM_LOG_IN);
     press(KEY_ENTER, '\r');

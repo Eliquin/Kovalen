@@ -126,6 +126,45 @@ size_t gfx_utf8_encode(uint32_t c, char out[4])
     return 4;
 }
 
+/* Characters that change or hide what a person reads (gfx_text_safe). */
+static bool hides_text(uint32_t c)
+{
+    return c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x061C ||
+           (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+           (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF;
+}
+
+size_t gfx_text_safe(const char *in, size_t length, char *out, size_t size)
+{
+    if (size == 0)
+        return 0;
+    size_t n = 0;
+    while (n < length && in[n] != '\0')
+        n++;
+    const char *p = in, *end = in + n;
+    size_t used = 0, replaced = 0;
+    while (p < end) {
+        const char *was = p;
+        uint32_t c = gfx_utf8_next(&p, end);
+        /* U+FFFD itself, as written, is kept; one that stands for a bad
+         * byte counts as replaced. */
+        bool bad = (c == REPLACEMENT && !(p - was == 3 && (uint8_t)was[0] == 0xEF)) ||
+                   hides_text(c);
+        if (bad) {
+            c = REPLACEMENT;
+            replaced++;
+        }
+        char bytes[4];
+        size_t len = gfx_utf8_encode(c, bytes);
+        if (len == 0 || used + len >= size)
+            break;
+        for (size_t i = 0; i < len; i++)
+            out[used++] = bytes[i];
+    }
+    out[used] = '\0';
+    return replaced;
+}
+
 static size_t length_of(const char *text)
 {
     size_t n = 0;

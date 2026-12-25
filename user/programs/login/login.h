@@ -145,7 +145,10 @@ int             login_menu_row_at(const struct login_welcome *v, int32_t x, int3
 void            login_menu_row_text(const struct login_welcome *v, int row, char *out,
                                     size_t size);
 bool            login_menu_row_checked(const struct login_welcome *v, int row);
-/* The network menu's lines, in words (also the network item's name). */
+/* The network menu's lines, in words (also the network item's name). The
+ * network's name and the kernel's words in them are made safe first
+ * (gfx_text_safe, K777); LOGIN_WORDS_MAX holds the longest line whole. */
+#define LOGIN_WORDS_MAX 256
 void            login_network_words(const struct login_welcome *v, char *state, size_t state_size,
                                     char *detail, size_t detail_size);
 void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
@@ -217,6 +220,7 @@ void             login_screen_idle(uint64_t now);
 enum login_stage login_screen_stage(void);
 /* The first stage as it is now (its menu, focus, text size, contrast). */
 const struct login_welcome *login_screen_view(void);
+const char      *login_screen_said(void);    /* the sign-in's message line */
 size_t           login_screen_typed(void);
 uint64_t         login_screen_last_input(void);
 void             login_screen_end(void);

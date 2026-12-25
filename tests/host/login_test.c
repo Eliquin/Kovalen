@@ -137,6 +137,14 @@ static void save(const struct gfx_surface *s, const char *name)
 
 /* ------------------------------------------------------- first stage -- */
 
+static size_t count_newlines(const char *text)
+{
+    size_t n = 0;
+    for (; *text != '\0'; text++)
+        n += *text == '\n';
+    return n;
+}
+
 static void test_first_stage(void)
 {
     struct gfx_surface s;
@@ -223,7 +231,47 @@ static void test_first_stage(void)
     strcpy(v.net.ssid, "a\"b\\c\x01");
     v.menu = LOGIN_MENU_NETWORK;
     login_welcome_meaning(&v, tree, sizeof tree);
-    CHECK(strstr(tree, "name=\"Network: Connected to a\\\"b\\\\c\\x01 (Wi-Fi)\"") != NULL);
+    /* The control byte is shown as U+FFFD (K777), the quotes quoted. */
+    CHECK(strstr(tree, "name=\"Network: Connected to a\\\"b\\\\c\xEF\xBF\xBD (Wi-Fi)\"") != NULL);
+    /* A hostile name: bidi overrides and isolates, zero-width characters,
+     * a BOM, a C1 control, bad UTF-8 (a stray continuation, an overlong
+     * '/', a cut-off lead byte at the end). None of them reaches the
+     * screen's words or the meaning tree; each is a visible U+FFFD. */
+    static const char hostile[] = "\xE2\x80\xAE" "evil\xE2\x81\xA6x\xE2\x80\x8By\xEF\xBB\xBF"
+                                  "\xC2\x85\x80\xC0\xAFz\xE2\x80";
+    memset(v.net.ssid, 0, sizeof v.net.ssid);
+    memcpy(v.net.ssid, hostile, sizeof hostile);
+    char state[LOGIN_WORDS_MAX], detail[LOGIN_WORDS_MAX];
+    login_network_words(&v, state, sizeof state, detail, sizeof detail);
+    login_welcome_meaning(&v, tree, sizeof tree);
+    static const char *const banned[] = { "\xE2\x80\xAE", "\xE2\x81\xA6", "\xE2\x80\x8B",
+                                          "\xEF\xBB\xBF", "\xC2\x85", "\xC0\xAF" };
+    for (size_t i = 0; i < sizeof banned / sizeof banned[0]; i++) {
+        CHECK(strstr(state, banned[i]) == NULL);
+        CHECK(strstr(tree, banned[i]) == NULL);
+    }
+    CHECK(strstr(state, "Connected to \xEF\xBF\xBD" "evil\xEF\xBF\xBDx\xEF\xBF\xBDy\xEF\xBF\xBD"
+                        "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBDz") != NULL);
+    /* The whole tree is valid UTF-8 (every bad byte became U+FFFD). */
+    {
+        char check[sizeof tree];
+        CHECK(gfx_text_safe(tree, strlen(tree), check, sizeof check) ==
+              (size_t)0 + count_newlines(tree));
+    }
+    /* gfx_text_safe itself: never cuts a character, always ends; a real
+     * U+FFFD is kept and not counted; the empty and short cases. */
+    char small_out[5];
+    CHECK(gfx_text_safe("a\xE2\x82\xAC", 4, small_out, sizeof small_out) == 0);
+    CHECK(strcmp(small_out, "a\xE2\x82\xAC") == 0);        /* just fits */
+    CHECK(gfx_text_safe("abc\xE2\x82\xAC", 6, small_out, sizeof small_out) == 0);
+    CHECK(strcmp(small_out, "abc") == 0);               /* the euro sign didn't fit */
+    CHECK(gfx_text_safe("\xEF\xBF\xBD", 3, small_out, sizeof small_out) == 0);
+    CHECK(gfx_text_safe("\xFF", 1, small_out, sizeof small_out) == 1);
+    CHECK(strcmp(small_out, "\xEF\xBF\xBD") == 0);
+    CHECK(gfx_text_safe("abc", 3, small_out, 1) == 0 && small_out[0] == '\0');
+    CHECK(gfx_text_safe("", 0, small_out, sizeof small_out) == 0 && small_out[0] == '\0');
+    v.menu = LOGIN_MENU_NETWORK;
+    strcpy(v.net.ssid, "a\"b\\c\x01");
     char small[10];
     CHECK(login_welcome_meaning(&v, small, sizeof small) > sizeof small);
     CHECK(small[9] == '\0');

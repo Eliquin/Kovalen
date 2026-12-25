@@ -166,26 +166,34 @@ void login_network_words(const struct login_welcome *v, char *state, size_t stat
                      (a >> 16) & 255u, (a >> 8) & 255u, a & 255u);
         break;
     }
-    case LOGIN_NET_WIFI:
+    case LOGIN_NET_WIFI: {
+        /* A network's name is anyone's to choose, its bytes hostile:
+         * shown and quoted only after gfx_text_safe (no bidi or invisible
+         * characters, no bad UTF-8: K777). Each character can grow to 3
+         * bytes (U+FFFD for one bad byte). */
+        char ssid[sizeof v->net.ssid * 3], message[sizeof v->net.wifi_message * 3];
+        gfx_text_safe(v->net.ssid, sizeof v->net.ssid, ssid, sizeof ssid);
+        gfx_text_safe(v->net.wifi_message, sizeof v->net.wifi_message, message, sizeof message);
         if (v->net.wifi_connected && !v->net.wifi_busy) {
-            snprintf(state, state_size, "Connected to %s (Wi-Fi)", v->net.ssid);
+            snprintf(state, state_size, "Connected to %s (Wi-Fi)", ssid);
             snprintf(detail, detail_size, "Signal %u%%", v->net.quality > 100 ? 100u
                                                                            : v->net.quality);
         } else if (v->net.wifi_busy) {
             snprintf(state, state_size, "Connecting to %s (Wi-Fi)",
-                     v->net.ssid[0] != '\0' ? v->net.ssid : "a network");
-            strlcpy(detail, v->net.wifi_message, detail_size);
+                     ssid[0] != '\0' ? ssid : "a network");
+            strlcpy(detail, message, detail_size);
         } else {
             strlcpy(state, "Wi-Fi: not connected", state_size);
-            strlcpy(detail, v->net.wifi_message, detail_size);
+            strlcpy(detail, message, detail_size);
         }
         break;
+    }
     }
 }
 
 void login_item_name(const struct login_welcome *v, int item, char *out, size_t size)
 {
-    char a[96], b[96];
+    char a[LOGIN_WORDS_MAX], b[LOGIN_WORDS_MAX], all[LOGIN_WORDS_MAX + 16];
     switch (item) {
     case LOGIN_ITEM_LOG_IN:
         strlcpy(out, LOGIN_BUTTON_TEXT, size);
@@ -196,7 +204,10 @@ void login_item_name(const struct login_welcome *v, int item, char *out, size_t 
         return;
     case LOGIN_ITEM_NETWORK:
         login_network_words(v, a, sizeof a, b, sizeof b);
-        snprintf(out, size, "Network: %s", a);
+        /* Through gfx_text_safe once more: it never cuts a character in
+         * two when `out` is short (snprintf would). */
+        snprintf(all, sizeof all, "Network: %s", a);
+        gfx_text_safe(all, sizeof all, out, size);
         return;
     case LOGIN_ITEM_ACCESS:
         strlcpy(out, "Accessibility", size);
@@ -420,7 +431,7 @@ static void draw_menu(struct gfx_surface *s, const struct login_welcome *v,
     int32_t y = m.y + pad + px(v, MENU_HEAD) + login_menu_rows(v) * px(v, MENU_ROW);
     int32_t x = m.x + pad + 6, w = m.w - 2 * pad - 12;
     if (v->menu == LOGIN_MENU_NETWORK) {
-        char state[96], detail[96];
+        char state[LOGIN_WORDS_MAX], detail[LOGIN_WORDS_MAX];
         login_network_words(v, state, sizeof state, detail, sizeof detail);
         gfx_draw_text_in(s, f->body, gfx_rect_make(x, y, w, f->body->line_height), state,
                          GFX_ALIGN_LEFT, p->text);
@@ -490,7 +501,9 @@ static void add_name(struct out *o, const char *name)
 {
     add(o, " name=\"");
     size_t i = 0;
-    for (; name[i] != '\0' && i < 200; i++) {
+    /* At most 200 bytes, finishing the character the 200th byte is in
+     * (names are gfx_text_safe'd UTF-8: never cut one in two). */
+    for (; name[i] != '\0' && (i < 200 || ((unsigned char)name[i] & 0xC0) == 0x80); i++) {
         unsigned char c = (unsigned char)name[i];
         char one[8];
         if (c == '"' || c == '\\') {
@@ -580,7 +593,7 @@ size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t si
             add(&o, "\n");
         }
         if (v->menu == LOGIN_MENU_NETWORK) {
-            char state[96], detail[96];
+            char state[LOGIN_WORDS_MAX], detail[LOGIN_WORDS_MAX];
             login_network_words(v, state, sizeof state, detail, sizeof detail);
             add(&o, "    text");
             add_name(&o, state);

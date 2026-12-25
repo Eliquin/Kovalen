@@ -490,6 +490,8 @@ static bool console_forced_change(const char *name, const char *old_password)
  * can't be deleted, and in the rescue console's recovery it may not be
  * in the directory yet: not looked up.
  */
+static void restore_login_layout(void);
+
 static bool login_commit(const char *name, struct cred who)
 {
     mutex_lock(&login_gate);
@@ -510,6 +512,12 @@ static bool login_commit(const char *name, struct cred who)
         spin_unlock_irqrestore(&state_lock, flags);
     }
     mutex_unlock(&login_gate);
+    /* Every login commits here - the login screen's and the console's -
+     * so here the login round closes (K770, K775): a login screen that
+     * switched the layout and then died must not leave its layout to a
+     * console login, nor its stale record to the next graphical one. */
+    if (exists)
+        restore_login_layout();
     if (!exists && being_deleted) {
         klog_fail("Session: refused a login as '%s': the account is being deleted", name);
         security_event(SECURITY_EVENT_LOGIN_FAILED, UID_NOBODY, 0, name,
@@ -1297,8 +1305,9 @@ static int64_t login_screen_op(struct process *me)
     return handle;
 }
 
-/* Someone logged in at the login screen: the layout it may have switched
- * (K770) goes back to the one before, and the round is closed. */
+/* Someone logged in (login_commit: at the login screen or the console):
+ * the layout a login screen may have switched (K770) goes back to the one
+ * before the round's first login screen, and the round is closed. */
 static void restore_login_layout(void)
 {
     uint64_t flags = spin_lock_irqsave(&state_lock);
@@ -1360,7 +1369,6 @@ static int64_t login_result_op(void)
     }
     if (!login_commit(name, who))
         return 0;                       /* deleted meanwhile: no login (logged) */
-    restore_login_layout();
     security_event(SECURITY_EVENT_LOGIN_OK, who.uid, 0, name, "logged in at the login screen");
     session_begin();
     return 1;
@@ -1541,11 +1549,6 @@ void session_test_login_pid(int64_t pid)
     uint64_t flags = spin_lock_irqsave(&state_lock);
     login_pid = pid;
     spin_unlock_irqrestore(&state_lock, flags);
-}
-
-void session_test_restore_login_layout(void)
-{
-    restore_login_layout();
 }
 
 void session_test_login_round(bool open)
