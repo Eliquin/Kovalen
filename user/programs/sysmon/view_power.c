@@ -172,7 +172,10 @@ size_t power_backlight_rows(const struct snapshot *snap, struct info_row *rows, 
         ROW(rows, n, max, "Levels", KUI_C_DISABLED, "_BCL did not answer a list");
     }
     if (f->backlight_flags & HWINFO_BACKLIGHT_CURRENT)
-        ROW(rows, n, max, "Now (_BQC)", KUI_C_TEXT, "%u", f->backlight_current);
+        /* The kernel reads _BQC every 10 s: a level older than two reads
+         * is the last good one, kept while reads failed (K653). */
+        ROW(rows, n, max, "Now (_BQC)", KUI_C_TEXT, "%u%s", f->backlight_current,
+            f->backlight_age_ms > 20000 ? " (an older reading)" : "");
     else
         ROW(rows, n, max, "Now (_BQC)", KUI_C_DISABLED, "not reported by the firmware");
     ROW(rows, n, max, "The slider", KUI_C_TEXT_2, "sets the Intel GPU's backlight if it can, else "

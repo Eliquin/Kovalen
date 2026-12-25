@@ -140,9 +140,9 @@ size_t mic_apps(uint32_t viewer, struct audio_mic_app *out, size_t max,
     return count;
 }
 
-int mic_set(uint32_t uid, const char *subject, bool deny)
+int mic_set(uint32_t uid, const char *subject, bool deny, bool by_person)
 {
-    return devaccess_set(&mic, uid, subject, deny);
+    return devaccess_set(&mic, uid, subject, deny, by_person);
 }
 
 void mic_test_reset(bool keep)

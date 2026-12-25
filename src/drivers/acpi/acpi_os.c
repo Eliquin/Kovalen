@@ -53,6 +53,8 @@
 #include "lib/klog.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
+#include "test/ktest.h"
+#include "lib/panic.h"
 
 struct aml_counters aml_counters;
 
@@ -109,8 +111,31 @@ ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *ExistingTable,
 
 /* ---- memory ------------------------------------------------------------- */
 
+/* acpi_os_test_fail_allocations: the thread whose allocations fail, by
+ * id (0: none). One relaxed load per allocation otherwise. */
+static uint64_t alloc_fail_thread;
+
+void acpi_os_test_fail_allocations(bool on)
+{
+    /* Only for the KTESTs (K653 review): never on a running system. */
+    KASSERT(!on || ktest_is_running());
+    struct thread *self = thread_current();
+    __atomic_store_n(&alloc_fail_thread, on && self != NULL ? self->id : 0, __ATOMIC_RELAXED);
+}
+
+bool acpi_os_test_fail_allocations_left(void)
+{
+    return __atomic_exchange_n(&alloc_fail_thread, 0, __ATOMIC_RELAXED) != 0;
+}
+
 void *AcpiOsAllocate(ACPI_SIZE Size)
 {
+    uint64_t failing = __atomic_load_n(&alloc_fail_thread, __ATOMIC_RELAXED);
+    if (failing != 0 && !in_interrupt()) {
+        struct thread *self = thread_current();
+        if (self != NULL && self->id == failing)
+            return NULL;
+    }
     return kmalloc(Size == 0 ? 1 : Size);
 }
 

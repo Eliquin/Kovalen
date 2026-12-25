@@ -96,9 +96,12 @@ kernel (`src/drivers/audio/mic_access.c`):
   answer starts it over. One account has at most 2 questions waiting and
   keeps at most 16 answers, so it can't fill the tables another account's
   person needs; its quiet times are kept per account, so cycling through
-  subjects can't push anyone's wait out. The store's file is written at
-  most once a second (a thread writes the latest table), whatever a
-  program does.
+  subjects can't push anyone's wait out. The person's own changes (an
+  answer in the window, a change in Settings) are written to the store at
+  once, before the call returns (a safe save). A program denying itself
+  is written at most once a second (a thread writes the latest table),
+  however often it asks; a change that changes nothing is never written
+  (K669).
 - `AUDIO_MIC_ANSWER` is taken only from `/bin/portalk` of the boot image,
   started by the session's desktop, running as the person the question
   is for, not an agent - and only from **the** portalk the desktop named

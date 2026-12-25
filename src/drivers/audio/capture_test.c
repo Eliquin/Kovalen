@@ -161,14 +161,14 @@ KTEST(mic_rules_follow_the_persons_answers)
     /* Per account: the same app of another account is not allowed. */
     KCHECK_EQ(access_of(1001, "app:recorder", rule), AUDIO_MIC_ACCESS_NOT_ASKED);
     /* Settings: deny, then forget. */
-    KCHECK_EQ(mic_set(1000, "app:recorder", true), 0);
+    KCHECK_EQ(mic_set(1000, "app:recorder", true, true), 0);
     KCHECK_EQ(access_of(1000, "app:recorder", rule), AUDIO_MIC_ACCESS_DENIED);
     KCHECK(strstr(rule, "Settings") != NULL);
     KCHECK(!mic_allowed_now(1000, "app:recorder"));
-    KCHECK_EQ(mic_set(1000, "app:recorder", false), 0);
+    KCHECK_EQ(mic_set(1000, "app:recorder", false, true), 0);
     KCHECK_EQ(access_of(1000, "app:recorder", rule), AUDIO_MIC_ACCESS_NOT_ASKED);
-    KCHECK_EQ(mic_set(1000, "app:recorder", false), -ENOENT);
-    KCHECK_EQ(mic_set(1000, "nonsense", true), -EINVAL);
+    KCHECK_EQ(mic_set(1000, "app:recorder", false, true), -ENOENT);
+    KCHECK_EQ(mic_set(1000, "nonsense", true, true), -EINVAL);
     /* "Don't allow" is remembered too. */
     KCHECK_EQ(mic_ask(1000, "bin:tool", 43, "tool"), 0);
     KCHECK_EQ(mic_answer(question_for(1000, "bin:tool"), AUDIO_MIC_DENY, 0, NULL), 0);
@@ -418,7 +418,7 @@ KTEST(capture_checks_the_permission_and_a_revoke_ends_the_stream)
     KCHECK_EQ(read_frames(s, buffer, 480, 2), 1920);
     /* Settings takes it back: the stream ends at once; what it had is
      * still read, then -ECANCELED. */
-    KCHECK_EQ(mic_set(UID_USER, "app:captest", true), 0);
+    KCHECK_EQ(mic_set(UID_USER, "app:captest", true, true), 0);
     KCHECK_EQ(capture_stop_subject(UID_USER, "app:captest"), 1);
     KCHECK(!capture_in_use(UID_USER, "app:captest"));
     int64_t n;
@@ -694,12 +694,12 @@ KTEST(mic_one_account_cannot_fill_the_answers_of_another)
     KCHECK_EQ(mic_answer(question_for(1001, "app:recorder"), AUDIO_MIC_ALLOW, 0, NULL), 0);
     KCHECK(mic_allowed_now(1001, "app:recorder"));
     /* Denying what was never asked about: refused, no row. */
-    KCHECK_EQ(mic_set(1002, "app:never", true), -ENOENT);
+    KCHECK_EQ(mic_set(1002, "app:never", true, true), -ENOENT);
     struct audio_mic_app apps[2];
     KCHECK_EQ(mic_apps(1002, apps, 2, NULL), 0);
     /* Asked about (a question waits): it may be denied. */
     KCHECK_EQ(mic_ask(1002, "app:asking", 3, "asking"), 0);
-    KCHECK_EQ(mic_set(1002, "app:asking", true), 0);
+    KCHECK_EQ(mic_set(1002, "app:asking", true, true), 0);
     KCHECK_EQ(mic_apps(1002, apps, 2, NULL), 1);
     mic_test_reset(false);
 }
@@ -761,11 +761,29 @@ KTEST(mic_ask_budget_and_question_slots_are_per_account)
     mic_test_reset(false);
 }
 
-/* The store's writes are paced: a burst of changes is one or two writes,
- * and the last change still reaches the file. */
+/* The store's file as it is now: its rows into out, how many in *count. */
+static bool mic_file_rows(struct devaccess_entry *out, size_t max, size_t *count)
+{
+    void *data = NULL;
+    size_t size = 0;
+    *count = 0;
+    if (security_store_read(MIC_STORE_NAME, MIC_STORE_MAX, &data, &size) != 0)
+        return false;
+    bool ok = mic_parse(data, size, out, max, count) == 0;
+    kfree(data);
+    return ok;
+}
+
+/*
+ * WHEN IT IS WRITTEN (device_access.c; K669, the owner's choice of 25
+ * December 2026): the person's answer and the person's change in
+ * Settings are in the file when the call returns; a program denying
+ * itself again and again is paced (one change: at most one write, after
+ * the gap); a change that changes nothing is never written.
+ */
 static bool save_done(void) { return !mic_test_save_pending(); }
 
-KTEST(mic_store_writes_are_paced)
+KTEST(mic_store_writes_the_persons_changes_at_once_and_paces_a_programs)
 {
     mic_test_reset(true);
     char path[FILE_PATH_MAX];
@@ -774,31 +792,44 @@ KTEST(mic_store_writes_are_paced)
         mic_test_reset(false);
         return;
     }
-    KCHECK_EQ(mic_ask(1000, "app:paced", 1, "paced"), 0);
-    KCHECK_EQ(mic_answer(question_for(1000, "app:paced"), AUDIO_MIC_ALLOW, 0, NULL), 0);
-    KCHECK(wait_for(save_done, 5000));
-    thread_sleep_ms(1100);                      /* the gap after that write */
-    uint64_t before = mic_test_writes();
-    for (unsigned i = 0; i < 20; i++) {
-        KCHECK_EQ(mic_set(1000, "app:paced", true), 0);     /* the same, again and again */
-    }
-    uint64_t during = mic_test_writes() - before;
-    KCHECK(during <= 1);
-    KCHECK(wait_for(save_done, 5000));
-    KCHECK(mic_test_writes() - before <= 2);
-    /* The file has the last word. */
-    void *data = NULL;
-    size_t size = 0;
-    KCHECK_EQ(security_store_read(MIC_STORE_NAME, MIC_STORE_MAX, &data, &size), 0);
     struct devaccess_entry read[4];
     size_t count = 0;
-    KCHECK_EQ(mic_parse(data, size, read, 4, &count), 0);
+    /* The person's answer: written in the call, nothing left waiting. */
+    KCHECK_EQ(mic_ask(1000, "app:paced", 1, "paced"), 0);
+    uint64_t before = mic_test_writes();
+    KCHECK_EQ(mic_answer(question_for(1000, "app:paced"), AUDIO_MIC_ALLOW, 0, NULL), 0);
+    KCHECK_EQ(mic_test_writes() - before, 1);
+    KCHECK(!mic_test_save_pending());
+    KCHECK(mic_file_rows(read, 4, &count));
     KCHECK_EQ(count, 1);
-    KCHECK(count == 1 && !read[0].allowed && strcmp(read[0].subject, "app:paced") == 0);
-    kfree(data);
-    /* Leave the store's file as it was found: empty. */
-    KCHECK_EQ(mic_set(1000, "app:paced", false), 0);
+    KCHECK(count == 1 && read[0].allowed && strcmp(read[0].subject, "app:paced") == 0);
+
+    /* The program denies itself, 20 times in a row, right after that
+     * write: paced. One change, so one write at most, after the gap. */
+    before = mic_test_writes();
+    for (unsigned i = 0; i < 20; i++)
+        KCHECK_EQ(mic_set(1000, "app:paced", true, false), 0);
+    KCHECK(mic_test_writes() - before <= 1);
     KCHECK(wait_for(save_done, 5000));
+    KCHECK_EQ(mic_test_writes() - before, 1);
+    KCHECK(mic_file_rows(read, 4, &count));
+    KCHECK(count == 1 && !read[0].allowed && strcmp(read[0].subject, "app:paced") == 0);
+
+    /* Denied already: neither the person's deny nor the program's writes. */
+    before = mic_test_writes();
+    KCHECK_EQ(mic_set(1000, "app:paced", true, true), 0);
+    KCHECK_EQ(mic_set(1000, "app:paced", true, false), 0);
+    KCHECK(!mic_test_save_pending());
+    thread_sleep_ms(1100);                      /* a paced write would be done now */
+    KCHECK_EQ(mic_test_writes() - before, 0);
+
+    /* The person forgets it in Settings: in the file at once. Leaves the
+     * store's file as it was found: empty. */
+    KCHECK_EQ(mic_set(1000, "app:paced", false, true), 0);
+    KCHECK_EQ(mic_test_writes() - before, 1);
+    KCHECK(!mic_test_save_pending());
+    KCHECK(mic_file_rows(read, 4, &count));
+    KCHECK_EQ(count, 0);
     mic_test_reset(false);
 }
 
@@ -1044,7 +1075,7 @@ KTEST(capture_open_racing_a_revoke_never_keeps_a_stream)
             t[i] = thread_create("capture racer", race_opener, (void *)(intptr_t)i);
         thread_sleep_ms(5 + round % 7);
         /* The revoke, as AUDIO_MIC_SET does it: the table, then the streams. */
-        int revoked = mic_set(UID_USER, "app:racer", false);
+        int revoked = mic_set(UID_USER, "app:racer", false, true);
         (void)capture_stop_subject(UID_USER, "app:racer");
         if (revoked != 0)
             ktest_fail(ktest_ctx, __FILE__, __LINE__, "the revoke said %d", revoked);

@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include "test/ktest.h"
+#include "drivers/acpi/aml.h"
 #include "proc/cred.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/cpu.h"
@@ -76,6 +77,10 @@ static void check_left_clean(struct ktest_context *ctx)
         interrupts_enable();
         ktest_fail(ctx, __FILE__, __LINE__, "the test left interrupts disabled");
     }
+    /* A test that made its thread's ACPICA allocations fail and stopped
+     * before switching it off (K653 review). */
+    if (acpi_os_test_fail_allocations_left())
+        ktest_fail(ctx, __FILE__, __LINE__, "the test left ACPICA's allocations failing");
     /* Tests run as root; one that acts as `user` (perm_test.c) and stops
      * half-way must not make every later test a test of `user`. */
     struct cred now = cred_current();

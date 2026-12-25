@@ -122,6 +122,11 @@ static void eval(const char *path)
     case -ENOENT:
         out("acpi: no object %s\n", path);
         break;
+    case -ENOMEM:
+        /* Not always logged (finding the object can run short too, K653
+         * review), and it says nothing about the method. */
+        out("acpi: %s: ACPI is short of memory; try again\n", path);
+        break;
     default:
         out("acpi: %s failed (see 'log problems')\n", path);
         break;
@@ -224,7 +229,9 @@ static void backlight_firmware(void)
     else
         out("   Levels (_BCL):  not readable\n");
     if (fw->backlight_flags & HWINFO_BACKLIGHT_CURRENT)
-        out("   Now (_BQC):     %u\n", fw->backlight_current);
+        out("   Now (_BQC):     %u%s\n", fw->backlight_current,
+            /* Read every 10 s: older means the last reads failed (K653). */
+            fw->backlight_age_ms > 2 * THERMAL_BQC_EVERY_MS ? " (an older reading)" : "");
     else
         out("   Now (_BQC):     no answer (missing, or it failed)\n");
     static const char *const methods[] = { "_BCM", "_DOS", "_DOD", "_BQC" };
