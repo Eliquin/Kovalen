@@ -1118,14 +1118,7 @@ element that lets the wheel pass.
   (Music's drag grip on a queue row) stopped the list scrolling there.
   With the flag the wheel goes on to the scroll container around it; the
   element still gets its presses, drags and keys. `KUI_FLAGS_KNOWN` grew
-  to bit 15. K683 (25 December 2026) put it in the catalogue as
-  `wheel-passes`, the 66th property, on every element that takes `track`
-  (today the custom element): the inspector (`kui_inspect`) and a
-  designer's catalogue show it, and the day a layout file or a Lua script
-  can make a tracked element it reads and writes `wheel-passes="true"`
-  (`wheel_passes = true` in Lua) with nothing more to add. Until then a
-  file or a script is refused it by name, as it is refused `track`
-  (`<box> has no property "wheel-passes"`).
+  to bit 15. In the catalogue since 1.7 (`wheel-passes`, below).
 - **A list described again when it falls short.** `kui_list_open`
   works out the rows in sight from the last frame's size; after a
   resize, a scale change or wider tiles (more columns) the rows described
@@ -1137,6 +1130,25 @@ element that lets the wheel pass.
   ends in ` scroll=Y/MAX` (points; `0/0` when nothing scrolls), added at
   the end of the line as the tree's rules ask, so an agent knows whether
   the last item is in sight.
+Host checks in kui_core_test.c (`test_container_bar`: the near face and
+its partial repaint, the thumb dragged to the end with nothing chosen,
+the last tile in sight, the track paging back, a click left of the bar
+reaching the tile, a wider list described again, no bar when nothing
+scrolls, a modal dialog over it, the wheel passing and not passing).
+Music's self-test scrolls every view to its end at 100% and 150% by the
+wheel, the bar and the End key. `kui_version_minor()` is 6.
+
+**Built in 1.7 (25 December 2026, a debt pass):** additions an agent and
+a designer need; nothing a 1.6 program uses changed.
+
+- **`wheel-passes` in the catalogue** (K683). `KUI_WHEEL_PASSES` is the
+  66th property, on every element that takes `track` (today the custom
+  element): the inspector (`kui_inspect`) and a designer's catalogue show
+  it, and the day a layout file or a Lua script can make a tracked
+  element it reads and writes `wheel-passes="true"` (`wheel_passes =
+  true` in Lua) with nothing more to add. Until then a file or a script
+  is refused it by name, as it is refused `track` (`<box> has no
+  property "wheel-passes"`).
 - **An agent sets a spin box by value** (K566, 25 December 2026).
   `kui_act_value` takes a `KUI_SPINBOX` with a `.msg` as if the value
   were typed and Enter pressed: clamped to `.min`-`.max` (a time picker
@@ -1156,13 +1168,11 @@ element that lets the wheel pass.
   file), kui draws none there and the template decides. Built-in
   segments draw exactly as before, so no picture changed.
 
-Host checks in kui_core_test.c (`test_container_bar`: the near face and
-its partial repaint, the thumb dragged to the end with nothing chosen,
-the last tile in sight, the track paging back, a click left of the bar
-reaching the tile, a wider list described again, no bar when nothing
-scrolls, a modal dialog over it, the wheel passing and not passing).
-Music's self-test scrolls every view to its end at 100% and 150% by the
-wheel, the bar and the End key. `kui_version_minor()` is 6.
+Host checks in kui_core_test.c (`test_spin_box_value`, the sample's
+spin box set by an agent, `test_segment_template_owns_hairline`),
+kui_layout_test.c (`test_wheel_passes`) and kuilua_test.c. System
+Monitor's self-test sets its amber band through `kui_act_value`.
+`kui_version_minor()` is 7.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

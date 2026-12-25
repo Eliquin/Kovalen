@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 6             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 7             /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1518,7 +1518,7 @@ int kui_act(kui_ui *ui, kui_id id, enum kui_action action, enum kui_source sourc
 /* Set a slider (the one action with a value): as if the person moved it
  * to `value` (clamped to its range and step). Also a splitter's size, a
  * list's item, a calendar's date and a share bar's share (its place;
- * -ERANGE past its shares). K566 (kui 1.6): and a spin box's value, as if
+ * -ERANGE past its shares). K566 (kui 1.7): and a spin box's value, as if
  * typed and Enter pressed - clamped to .min-.max (a time picker's without
  * a range: 00:00-23:59, minutes) but, as typed text, not moved onto
  * .step; -ENOMEM when its edit state can't be made. 0; -ENOENT; -EPERM disabled; -ENOSYS not one
