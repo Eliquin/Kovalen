@@ -4,7 +4,7 @@
 // headers (`make kui-cs-binding`); never edited by hand. The host check
 // (`make kui-cs-binding-test`) fails when this file differs from what the
 // generator writes, so the binding always matches the catalogue.
-// kui 1.6: 62 elements (56 offered to a binding), 65 properties.
+// kui 1.6: 62 elements (56 offered to a binding), 66 properties.
 // </auto-generated>
 #nullable enable
 using System.Runtime.InteropServices;
