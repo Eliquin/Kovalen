@@ -13,7 +13,8 @@ the kernel additions of section 4.3, and the rest of the translation layer
 (section 5.5) - threads, signals, files and folders, pipes, poll and
 select, sockets, timers, posix_spawn, wait - checked by three test
 programs and by musl's own test suite, libc-test (section 8). Phase 3:
-`/dev` with `null`, `zero` and `shm` in the kernel (section 4.4);
+`/dev` with `null`, `zero` and `shm` in the kernel (section 4.4; `random`
+and `urandom` later, K649);
 eventfd, timerfd, signalfd, epoll, memfd_create and a small-mapping arena
 in the layer (section 5.6); Lua 5.4.7 built unchanged and run in QEMU;
 benchmarks against `user/lib` (section 8.2); a host fuzzer of the layer's
@@ -344,6 +345,7 @@ The shared time page (section 7.1) is not done, on Phase 3's numbers
 | Change | Where | KTEST |
 |---|---|---|
 | A fixed device folder at `/dev` (`devfs`): `null` (reads end at once, writes vanish), `zero` (reads give zeroes, writes vanish) - a new file type, `FILE_TYPE_DEVICE`, which is never run (not even by root) and never mapped - and `shm` | `fs/devfs.c`, `abi/file.h`, `proc/cred.c` | `dev_null_and_dev_zero_read_and_write_as_on_unix`, `dev_is_fixed_and_its_devices_are_neither_run_nor_mapped` |
+| `/dev/random` and `/dev/urandom` (K649): the kernel's generator, the same for both. A read waits until the generator is seeded, as `getrandom` does (never unseeded bytes; Linux's `urandom` would give them), outside devfs's lock (`fs_ops.read_wait`), and a signal or a kill ends the wait (EINTR); a read gives up to 1 MiB at a time. Mode 0444, writes refused (EACCES; EPERM for root): Linux mixes them into its pool, Kovalen seeds only from sources it vouches for. No non-blocking mode (Kovalen's files have none): `O_NONBLOCK` waits too | `fs/devfs.c`, `fs/vfs.c`, `lib/random.c` | `dev_random_and_urandom_give_the_generators_bytes_and_take_none`, `dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock`, `musl_reading_dev_urandom_waits_for_an_unseeded_generator` |
 | `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. Everywhere else an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
 
 Why in the kernel and not emulated by the layer: a child's standard

@@ -1,9 +1,13 @@
 /*
- * devfs_test.c - /dev (fs/devfs.c): /dev/null, /dev/zero and /dev/shm.
+ * devfs_test.c - /dev (fs/devfs.c): /dev/null, /dev/zero, /dev/random,
+ * /dev/urandom and /dev/shm.
  *
  * Checked: what the devices read and write, for root and for an ordinary
  * account; their type, mode and size; that /dev is fixed (nothing made,
- * removed or renamed there); that the listing shows the three; that a
+ * removed or renamed there); that the listing shows the five; that the
+ * random devices give the generator's bytes, refuse writes, and wait for
+ * an unseeded generator outside devfs's lock, a wait a stop request ends
+ * (K649); that a
  * device can't be run or mapped; and that /dev/shm is a sticky folder
  * where anyone makes shared memory by name that only its owner removes,
  * and files with no name at all (FILE_UNNAMED, memfd_create's; K246).
@@ -14,6 +18,9 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/random.h"
+#include "sched/thread.h"
+#include "drivers/timer.h"
 
 #define CRED_OTHER ((struct cred){ 1234, 1234, 0 })
 
@@ -70,7 +77,7 @@ KTEST(dev_is_fixed_and_its_devices_are_neither_run_nor_mapped)
     KCHECK_EQ(vfs_mkdir("/dev/d"), -EPERM);
     KCHECK(vfs_rename("/dev/null", "/tmp/null") < 0);
 
-    /* The listing: null, zero, shm. */
+    /* The listing: null, zero, shm, random, urandom. */
     KCHECK_EQ(vfs_open("/dev", FILE_READ | FILE_DIRECTORY, &f), 0);
     struct file_entry e;
     int seen = 0;
@@ -81,16 +88,166 @@ KTEST(dev_is_fixed_and_its_devices_are_neither_run_nor_mapped)
             seen |= 2;
         else if (strcmp(e.name, "shm") == 0 && e.type == FILE_TYPE_DIR)
             seen |= 4;
-        else
+        else if (strcmp(e.name, "random") == 0 && e.type == FILE_TYPE_DEVICE)
             seen |= 8;
+        else if (strcmp(e.name, "urandom") == 0 && e.type == FILE_TYPE_DEVICE)
+            seen |= 16;
+        else
+            seen |= 32;
     }
     vfs_close(f);
-    KCHECK_EQ(seen, 7);
+    KCHECK_EQ(seen, 31);
 
     /* A device is no program, and has no pages to map. */
     struct cred root = CRED_ROOT;
     KCHECK_EQ(vfs_stat("/dev/zero", &info), 0);
     KCHECK_EQ(cred_check(&root, &info, ACCESS_EXEC), -EACCES);
+}
+
+/* Read one random device as the current account: two reads differ and
+ * are not all zero, a read of more than DEV_RANDOM_READ_MAX (1 MiB) gives
+ * exactly that, and no open for writing is allowed (`write_refusal`:
+ * -EACCES by the mode for an account, -EPERM by devfs for root). */
+static void random_device(struct ktest_context *ktest_ctx, const char *path,
+                          int write_refusal)
+{
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(path, FILE_READ, &f), 0);
+    KCHECK_EQ(f->type, (uint32_t)FILE_TYPE_DEVICE);
+    uint8_t a[64], b[64], zero[64] = { 0 };
+    KCHECK_EQ(vfs_read(f, a, sizeof a), (long)sizeof a);
+    KCHECK_EQ(vfs_read(f, b, sizeof b), (long)sizeof b);
+    KCHECK(memcmp(a, b, sizeof a) != 0);
+    KCHECK(memcmp(a, zero, sizeof a) != 0);
+    KCHECK_EQ(vfs_read(f, a, 0), 0);
+    size_t big_size = (2u << 20) + 5;
+    uint8_t *big = kmalloc(big_size);
+    KCHECK(big != NULL);
+    memset(big, 0, big_size);
+    long got = vfs_read(f, big, big_size);
+    /* The last 4 KiB piece of the 1 MiB given is not all zero. */
+    bool tail_written = got == (long)(1u << 20) &&
+                        memcmp(big + (1u << 20) - sizeof zero, zero, sizeof zero) != 0;
+    bool past_untouched = got == (long)(1u << 20) && big[(1u << 20)] == 0 &&
+                          big[big_size - 1] == 0;
+    kfree(big);
+    vfs_close(f);
+    KCHECK_EQ(got, 1u << 20);
+    KCHECK(tail_written);
+    KCHECK(past_untouched);
+
+    KCHECK_EQ(vfs_open(path, FILE_WRITE, &f), write_refusal);
+    KCHECK_EQ(vfs_open(path, FILE_READ | FILE_WRITE, &f), write_refusal);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_TRUNCATE, &f), write_refusal);
+    KCHECK_EQ(vfs_open(path, FILE_WRITE | FILE_APPEND, &f), write_refusal);
+    struct file_info info;
+    KCHECK_EQ(vfs_stat(path, &info), 0);
+    KCHECK_EQ(info.type, (uint32_t)FILE_TYPE_DEVICE);
+    KCHECK_EQ(info.mode, 0444u);
+    KCHECK_EQ(info.uid, UID_ROOT);
+    KCHECK_EQ(info.size, 0u);
+}
+
+KTEST(dev_random_and_urandom_give_the_generators_bytes_and_take_none)
+{
+    KCHECK(random_ready());
+    random_device(ktest_ctx, "/dev/urandom", -EPERM);
+    random_device(ktest_ctx, "/dev/random", -EPERM);
+    struct cred old = cred_set_current(CRED_USER);
+    random_device(ktest_ctx, "/dev/urandom", -EACCES);
+    random_device(ktest_ctx, "/dev/random", -EACCES);
+    cred_set_current(old);
+    /* Their mode can't be changed to let writes in either. */
+    KCHECK(vfs_chmod("/dev/urandom", 0666) < 0);
+}
+
+/* A reader of /dev/urandom on a kernel thread (the file opened by the
+ * test): its result and the first bytes it read. */
+struct urandom_reader {
+    struct vfs_file *file;
+    volatile bool    started;
+    long             result;
+    uint8_t          bytes[32];
+};
+
+static int urandom_reader_main(void *argument)
+{
+    struct urandom_reader *r = argument;
+    __atomic_store_n(&r->started, true, __ATOMIC_RELEASE);
+    r->result = vfs_read(r->file, r->bytes, sizeof r->bytes);
+    return 0;
+}
+
+static bool never_a_cpu_word(uint64_t *out)
+{
+    (void)out;
+    return false;
+}
+
+/* K649: an unseeded generator. Two readers wait (no bytes made up); while
+ * they do, /dev/null and /dev/zero still answer at once (the wait holds
+ * no devfs lock); a stop request ends one wait with -EINTR; the other
+ * gets its bytes once the generator is ready. The generator is made not
+ * ready with a CPU source that always fails, so nothing seeds it behind
+ * the test's back; no KCHECK until it is given back (a generator left
+ * unready fails every later test that needs random bytes). */
+KTEST(dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock)
+{
+    static struct urandom_reader waiter, stopped;
+    memset(&waiter, 0, sizeof waiter);
+    memset(&stopped, 0, sizeof stopped);
+    KCHECK_EQ(vfs_open("/dev/urandom", FILE_READ, &waiter.file), 0);
+    int opened = vfs_open("/dev/random", FILE_READ, &stopped.file);
+    if (opened < 0)
+        vfs_close(waiter.file);
+    KCHECK_EQ(opened, 0);
+
+    struct random_test_saved saved;
+    random_test_unready(&saved);
+    random_cpu_test_source before = random_set_cpu_test_source(never_a_cpu_word);
+    struct thread *tw = thread_create("kt urandom waiter", urandom_reader_main, &waiter);
+    struct thread *ts = thread_create("kt urandom stopped", urandom_reader_main, &stopped);
+    uint64_t end = timer_uptime_ms() + 2000;
+    while ((tw != NULL && !__atomic_load_n(&waiter.started, __ATOMIC_ACQUIRE)) ||
+           (ts != NULL && !__atomic_load_n(&stopped.started, __ATOMIC_ACQUIRE))) {
+        if (timer_uptime_ms() > end)
+            break;
+        thread_sleep_ms(1);
+    }
+    thread_sleep_ms(300);
+    bool both_waiting = tw != NULL && ts != NULL && !thread_finished(tw) && !thread_finished(ts);
+    /* devfs answers meanwhile: its lock is free. */
+    uint64_t t0 = timer_uptime_ms();
+    struct vfs_file *z;
+    uint8_t zeros[16];
+    bool zero_answers = vfs_open("/dev/zero", FILE_READ, &z) == 0;
+    if (zero_answers) {
+        zero_answers = vfs_read(z, zeros, sizeof zeros) == (long)sizeof zeros;
+        vfs_close(z);
+    }
+    uint64_t zero_took = timer_uptime_ms() - t0;
+    if (ts != NULL)
+        thread_interrupt(ts);
+    if (ts != NULL)
+        thread_join(ts);
+    bool still_waiting = tw != NULL && !thread_finished(tw);
+    random_set_cpu_test_source(before);
+    random_test_restore(&saved);
+    if (tw != NULL)
+        thread_join(tw);
+    vfs_close(waiter.file);
+    vfs_close(stopped.file);
+
+    KCHECK(tw != NULL && ts != NULL);
+    KCHECK(both_waiting);
+    KCHECK(zero_answers);
+    KCHECK(zero_took < 100);
+    KCHECK_EQ(stopped.result, -EINTR);
+    KCHECK(still_waiting);                    /* the stop ended only its own wait */
+    KCHECK_EQ(waiter.result, (long)sizeof waiter.bytes);
+    uint8_t none[32] = { 0 };
+    KCHECK(memcmp(waiter.bytes, none, sizeof none) != 0);
+    KCHECK(random_ready());
 }
 
 KTEST(dev_shm_holds_shared_memory_by_name_for_everyone)

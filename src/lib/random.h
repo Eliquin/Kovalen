@@ -68,6 +68,15 @@ int  random_bytes_secure(void *out, size_t size, uint64_t timeout_ms);
 /* Has 256 bits of entropy gone into the generator? */
 bool random_ready(void);
 
+/* Wait, for as long as it takes, until the generator is READY: 0, or
+ * -EINTR when the thread is asked to stop or a signal arrives for it
+ * (an interruptible wait: a program blocked here can still be killed).
+ * For the random devices (fs/devfs.c, K649), which wait for the seed as
+ * getrandom does. Polls every RANDOM_WAIT_POLL_MS, folding in the events
+ * earned meanwhile, as random_bytes_secure does. May sleep. */
+#define RANDOM_WAIT_POLL_MS 10
+int  random_wait_ready(void);
+
 /* Fold the pool - with every event mixed in so far - into a new key now
  * (a reseed), as the person asked (SECURITY_RANDOM_FOLD). 0, or -EAGAIN
  * within RANDOM_FOLD_MIN_MS of the last one: folding again and again

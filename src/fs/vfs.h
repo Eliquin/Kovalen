@@ -82,6 +82,12 @@ struct fs_ops {
                  struct vfs_file *file);
     void (*close)(struct vfs_file *file);
     long (*read)(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
+    /* Optional: called before each `read`, WITHOUT the file system's lock,
+     * for a device that may have to wait before it can answer (devfs's
+     * random devices wait for the generator's seed, K649): a wait under
+     * the lock would hold every other file of the file system. 0 to go
+     * on to `read`, or an error that the read returns (-EINTR). */
+    int  (*read_wait)(struct vfs_file *file);
     long (*write)(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
     int  (*truncate)(struct vfs_file *file, uint64_t size);
     /* Next directory entry after *cookie (0 = start), skipping "." and

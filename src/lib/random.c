@@ -16,6 +16,7 @@
 #include "lib/klog.h"
 #include "lib/panic.h"
 #include "lib/errno.h"
+#include "arch/x86_64/cpu.h"                /* irq_save */
 #include "arch/x86_64/cpu_info.h"
 #include "boot/boot_info.h"
 #include "drivers/timer.h"
@@ -551,6 +552,22 @@ int random_bytes_secure(void *out, size_t size, uint64_t timeout_ms)
     }
     random_bytes(out, size);
     return 0;
+}
+
+int random_wait_ready(void)
+{
+    sched_assert_may_block();
+    for (;;) {
+        random_settle();                /* events may have made it ready */
+        if (random_ready())
+            return 0;
+        uint64_t flags = irq_save();
+        int result = wait_queue_wait_interruptible(NULL, NULL,
+                                                   timer_deadline_ms(RANDOM_WAIT_POLL_MS));
+        irq_restore(flags);
+        if (result == -EINTR)
+            return -EINTR;
+    }
 }
 
 void random_note_event(enum random_source source, uint64_t value)

@@ -173,6 +173,14 @@ KTEST(musl_getrandom_waits_for_an_unseeded_generator)
     ktest_run_waiting_for_randomness(ktest_ctx, insecure, 2);
 }
 
+/* K649: a read of /dev/urandom, as .NET's minipal does it, waits the same
+ * way: never unseeded bytes. */
+KTEST(musl_reading_dev_urandom_waits_for_an_unseeded_generator)
+{
+    const char *argv[] = { "muslhello", "urandom-wait" };
+    ktest_run_waiting_for_randomness(ktest_ctx, argv, 2);
+}
+
 /* Run a Phase 2 test program as `who` (spawn `flags`) with its output in
  * OUT; it must exit 0 and say "<name>: all checks passed". */
 static void run_checks_as(struct ktest_context *ktest_ctx, const char *name,

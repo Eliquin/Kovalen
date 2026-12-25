@@ -5,10 +5,12 @@
  * 1 promises - the start (arguments, the auxiliary vector, static TLS from
  * PT_TLS), stdio, malloc, clocks and sleeping, random bytes, uname - and
  * exits 0 only if all of it holds ("random-wait", "random-wait-insecure":
- * only getrandom's wait for an unseeded generator, K466, K584). The kernel's test
+ * only getrandom's wait for an unseeded generator, K466, K584;
+ * "urandom-wait": the same for a read of /dev/urandom, K649). The kernel's test
  * (src/proc/musl_test.c) runs it and reads its exit code and output.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,12 +68,55 @@ static int random_wait(unsigned flags)
 	return 0;
 }
 
+/* Read `size` bytes of `path` the way .NET's minipal reads /dev/urandom
+ * (src/native/minipal/random.c): open O_RDONLY | O_CLOEXEC, read until
+ * all are there, trying again on EINTR. 0, or -1 with errno. */
+static int read_device(const char *path, unsigned char *out, size_t size)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	size_t done = 0;
+	while (done < size) {
+		ssize_t n = read(fd, out + done, size - done);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			int saved = n < 0 ? errno : EIO;
+			close(fd);
+			errno = saved;
+			return -1;
+		}
+		done += (size_t)n;
+	}
+	close(fd);
+	return 0;
+}
+
+/* "muslhello urandom-wait" (K649): a read of /dev/urandom on a generator
+ * the kernel's test made not ready waits until it is ready, as getrandom
+ * does: never unseeded bytes. */
+static int urandom_wait(void)
+{
+	unsigned char r[32], zero[32] = { 0 };
+	printf("muslhello: waiting for the generator\n");
+	fflush(stdout);
+	CHECK(read_device("/dev/urandom", r, sizeof r) == 0);
+	CHECK(memcmp(r, zero, sizeof r) != 0);
+	if (failures != 0)
+		return 1;
+	printf("muslhello: urandom-wait passed\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "random-wait") == 0)
 		return random_wait(0);
 	if (argc == 2 && strcmp(argv[1], "random-wait-insecure") == 0)
 		return random_wait(GRND_INSECURE);
+	if (argc == 2 && strcmp(argv[1], "urandom-wait") == 0)
+		return urandom_wait();
 	printf("Hello from musl on Kovalen!\n");
 	fflush(stdout);
 	/* "quiet": the greeting alone - the start-up cost a benchmark compares
@@ -140,6 +185,13 @@ int main(int argc, char **argv)
 	CHECK(memcmp(r1, r2, sizeof r1) != 0);
 	/* GRND_RANDOM with GRND_INSECURE: EINVAL, as Linux (review of Rust step 1). */
 	CHECK(getrandom(r1, sizeof r1, GRND_RANDOM | GRND_INSECURE) == -1 && errno == EINVAL);
+	/* /dev/urandom and /dev/random (K649): the kernel's generator, as
+	 * ports such as .NET's minipal read it; nothing can be written. */
+	CHECK(read_device("/dev/urandom", r1, sizeof r1) == 0);
+	CHECK(read_device("/dev/random", r2, sizeof r2) == 0);
+	CHECK(memcmp(r1, r2, sizeof r1) != 0);
+	errno = 0;
+	CHECK(open("/dev/urandom", O_WRONLY) == -1 && errno == EACCES);
 
 	struct utsname u;
 	CHECK(uname(&u) == 0 && strcmp(u.sysname, "Kovalen") == 0);

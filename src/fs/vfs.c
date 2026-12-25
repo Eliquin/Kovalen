@@ -1387,6 +1387,11 @@ long vfs_pread_direct(struct vfs_file *file, uint64_t offset, void *buffer, size
         return -EISDIR;
     if (size == 0)
         return 0;
+    if (file->fs->ops->read_wait != NULL) {
+        int err = file->fs->ops->read_wait(file);   /* no lock held (vfs.h) */
+        if (err < 0)
+            return err;
+    }
     __atomic_add_fetch(&file_system_reads, 1, __ATOMIC_RELAXED);
     mutex_lock(&file->fs->lock);
     long n = file->fs->ops->read(file, offset, buffer, size);
