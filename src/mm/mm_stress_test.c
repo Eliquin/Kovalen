@@ -11,7 +11,8 @@
  *
  * Afterwards: every page and every heap block came back (exact counts
  * after kheap_trim and the batched flush; pages counted with the kernel
- * area's page tables, as leakcheck.h explains), no empty table is kept, and the page allocator and the heap pass their own
+ * area's page tables and the heap's large-block registry, as leakcheck.h
+ * explains), no empty table is kept, and the page allocator and the heap pass their own
  * consistency checks. With TEST_SMP=4 the threads really run at once.
  * `make test-one KTEST=mm_stress REPEAT=N` makes it a soak test.
  * (G1, from an outside review: "multi-CPU stress".)
@@ -198,12 +199,21 @@ struct mm_counts {
      * the live kernel blocks lie, and since freed blocks' addresses are
      * reused only after their batched flush (vmm.c, "DEFERRED FREES",
      * K355), a block someone else allocates meanwhile may land in a 2 MiB
-     * stretch that had no table before: memory in use, not lost. */
+     * stretch that had no table before: memory in use, not lost.
+     * And the heap's large-block registry (K590): kmalloc rebuilds that
+     * table when it fills up with live and deleted records, sized for the
+     * blocks live AT THAT MOMENT (registry_make_room) - in the middle of
+     * this test, with its threads' large blocks live, it can come out a
+     * page smaller or larger than it was before. That moved "free" by one
+     * page (a 3-page table rebuilt as 2: one page MORE free; in the second
+     * repetition of the mm, musl and Rust set it did so every time) with
+     * nothing lost, so its pages are counted with the free ones, as
+     * mem_snapshot_now does. */
     uint64_t pages;
     uint64_t live_blocks;
     uint64_t empty_tables;      /* emptied kernel tables still linked: 0 */
     /* For the diagnosis only (not compared). */
-    uint64_t free_pages, tables, deferred_pages, table_pages, slab_pages;
+    uint64_t free_pages, tables, deferred_pages, table_pages, slab_pages, registry_pages;
 };
 
 static void read_counts(struct mm_counts *c)
@@ -218,11 +228,12 @@ static void read_counts(struct mm_counts *c)
     kheap_get_stats(&h);
     vmm_get_stats(&v);
     c->free_pages = p.free_pages;
-    c->pages = p.free_pages + c->tables;
+    c->pages = p.free_pages + c->tables + h.registry_pages;
     c->live_blocks = h.live_allocations;
     c->deferred_pages = p.deferred_pages;
     c->table_pages = v.table_pages;
     c->slab_pages = h.slab_pages;
+    c->registry_pages = h.registry_pages;
 }
 
 static bool same_counts(const struct mm_counts *a, const struct mm_counts *b)
@@ -284,15 +295,16 @@ KTEST(mm_stress_four_threads_take_and_give_back_every_kind_of_memory)
     KCHECK_EQ(refused, 0);
     if (!same_counts(&after, &before))
         kprintf("\n    mm_stress: heap blocks %lu before, %lu after; free pages + kernel "
-                "tables %lu before, %lu after (free %lu/%lu, tables %lu/%lu, deferred "
-                "%lu/%lu, all page tables %lu/%lu, heap slab pages %lu/%lu)\n    ",
+                "tables + registry %lu before, %lu after (free %lu/%lu, tables %lu/%lu, deferred "
+                "%lu/%lu, all page tables %lu/%lu, heap slab pages %lu/%lu, large-block registry pages %lu/%lu)\n    ",
                 (unsigned long)before.live_blocks, (unsigned long)after.live_blocks,
                 (unsigned long)before.pages, (unsigned long)after.pages,
                 (unsigned long)before.free_pages, (unsigned long)after.free_pages,
                 (unsigned long)before.tables, (unsigned long)after.tables,
                 (unsigned long)before.deferred_pages, (unsigned long)after.deferred_pages,
                 (unsigned long)before.table_pages, (unsigned long)after.table_pages,
-                (unsigned long)before.slab_pages, (unsigned long)after.slab_pages);
+                (unsigned long)before.slab_pages, (unsigned long)after.slab_pages,
+                (unsigned long)before.registry_pages, (unsigned long)after.registry_pages);
     KCHECK_EQ(after.live_blocks, before.live_blocks);
     KCHECK_EQ(after.pages, before.pages);
     KCHECK_EQ(before.empty_tables, 0);   /* no empty table kept linked */
