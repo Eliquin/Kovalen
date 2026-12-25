@@ -79,13 +79,14 @@ static int current_layout(void)
     return -1;
 }
 
-static void refused(int err, const char *what)
+static void refused(int err, const char *what, uint32_t question)
 {
-    /* The kernel says which rule refused (K436); its words, when it
-     * still refuses for that reason. */
+    /* The kernel says which rule refused (K436; the layout has a rule of
+     * its own since K770, `question`); its words, when it still refuses
+     * for that reason. */
     struct input_explain why;
     const char *text = err == -EPERM || err == -EBUSY
-                     ? input_refusal(INPUT_EXPLAIN_CONFIGURE, err, &why) : NULL;
+                     ? input_refusal(question, err, &why) : NULL;
     if (text != NULL)
         app_toast(true, "The %s could not be changed: %s.", what, text);
     else if (err == -EPERM)
@@ -160,7 +161,7 @@ static void choose_layout(int value)
 {
     int err = input_set_layout(keyboard_layouts[value].name);
     if (err < 0) {
-        refused(err, "keyboard layout");
+        refused(err, "keyboard layout", INPUT_EXPLAIN_SET_LAYOUT);
         return;
     }
     if (app.desktop != NULL) {
@@ -180,7 +181,7 @@ static void set_repeat(uint32_t delay, uint32_t rate)
     want.repeat_rate = (uint16_t)rate;
     int err = input_config_set(&want);
     if (err < 0) {
-        refused(err, "key repeat");
+        refused(err, "key repeat", INPUT_EXPLAIN_CONFIGURE);
         return;
     }
     config = want;

@@ -144,6 +144,8 @@ expect mounted at /disk
 expect writes keep failing - the disk is read-only now
 expect screen lent to 'login'
 sleep 4
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2

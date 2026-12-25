@@ -39,8 +39,10 @@
  * Speed, left-handed buttons, scroll direction, key repeat and layout
  * belong to the person at the computer: root, and the FOREGROUND
  * program of the person logged in, may change them; with nobody logged
- * in, root only; nobody while the secure screen or a lock holds the
- * keyboard (input_may_configure; abi/input.h). Anyone may read them.
+ * in, root only - except that the session's own login screen may switch
+ * the LAYOUT then (K770: input_may_set_layout); nobody while the secure
+ * screen or a lock holds the keyboard (input_may_configure; abi/input.h).
+ * Anyone may read them.
  * The values are checked by the hub (input_config_valid), which also
  * limits how often the key repeat changes (-EAGAIN).
  *
@@ -52,6 +54,7 @@
  */
 #include "proc/syscall_input.h"
 #include "proc/process.h"
+#include "proc/accounts.h"
 #include "proc/object.h"
 #include "proc/uaccess.h"
 #include "session/session.h"
@@ -129,7 +132,8 @@ static const char *const reason_texts[] = {
     [INPUT_REASON_SECURE_OR_LOCKED] =
         "the secure screen or a locked session has the keyboard",
     [INPUT_REASON_NOBODY_LOGGED_IN] =
-        "nobody is logged in: only root may change the keyboard and mouse",
+        "nobody is logged in: only root may change the keyboard and mouse "
+        "(and the login screen the keyboard layout)",
     [INPUT_REASON_OTHER_ACCOUNT] =
         "only the person logged in, or root, may change the keyboard and mouse",
 };
@@ -318,6 +322,36 @@ int input_may_configure(const struct cred *who, bool foreground, uint32_t *reaso
     return 0;
 }
 
+int input_may_set_layout(const struct cred *who, bool foreground, bool login_screen,
+                         uint32_t *reason)
+{
+    uint32_t why;
+    int err = input_may_configure(who, foreground, &why);
+    /* The one addition (K770): only when the plain rule refused because
+     * nobody is logged in - never a -EBUSY (secure screen, lock) - and
+     * only for the session's login screen, as `nobody` (the account the
+     * session starts it with: a program that somehow had another account
+     * and the login screen's pid is not let in), and in the foreground. */
+    if (err == -EPERM && why == INPUT_REASON_NOBODY_LOGGED_IN && login_screen &&
+        who->uid == UID_NOBODY && who->agent == 0 && foreground) {
+        why = INPUT_REASON_ALLOWED;
+        err = 0;
+    }
+    if (reason != NULL)
+        *reason = why;
+    return err;
+}
+
+/* The layout rule for program `p` as it is now (sys_input_config's
+ * SET_LAYOUT and INPUT_EXPLAIN_SET_LAYOUT: one place, so the
+ * explanation can't drift from the call). */
+static int layout_check(struct process *p, uint32_t *reason)
+{
+    struct cred who = process_cred(p);
+    return input_may_set_layout(&who, process_in_foreground(p),
+                                session_is_login_screen(process_pid(p)), reason);
+}
+
 int input_explain_for(struct process *p, struct input_explain *io)
 {
     if (io->reserved != 0)
@@ -348,6 +382,9 @@ int input_explain_for(struct process *p, struct input_explain *io)
         result = input_may_configure(&who, process_in_foreground(p), &reason);
         break;
     }
+    case INPUT_EXPLAIN_SET_LAYOUT:
+        result = layout_check(p, &reason);
+        break;
     default:
         return -EINVAL;
     }
@@ -449,9 +486,7 @@ INPUT_SYSCALL(sys_input_config)
             return -EINVAL;
         if (n < 0)
             return n;
-        struct process *self = process_current();
-        struct cred me = process_cred(self);
-        int err = input_may_configure(&me, process_in_foreground(self), NULL);
+        int err = layout_check(process_current(), NULL);
         if (err < 0)
             return err;
         return input_set_layout(name);

@@ -69,6 +69,8 @@ cat > "$W/steps" <<STEPS
 expect Session: login screen started
 sleep 5
 screendump $W/login.ppm
+# The login screen's first stage: Enter opens the sign-in.
+key ret
 type root
 type toor
 sleep 2

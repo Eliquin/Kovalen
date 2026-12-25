@@ -25,7 +25,6 @@
 #include "gfx/font.h"
 #include "login.h"
 
-#define TEXT_DIM        gfx_rgb(0xC5, 0xC5, 0xC5)
 
 const char login_randomness_text[] =
     "Move the mouse and type freely for a while - it makes your keys unpredictable";
@@ -62,24 +61,31 @@ int32_t login_randomness_fill(uint32_t bits, uint32_t goal, int32_t width)
 }
 
 int32_t login_draw_randomness(struct gfx_surface *s, int32_t centre_x, int32_t y, int32_t width,
-                              const struct gfx_font *font, const struct login_randomness *r)
+                              const struct gfx_font *font, const struct login_randomness *r,
+                              const struct login_palette *p)
 {
+    /* The login screen's palette (high contrast too); NULL: the lock
+     * screen's colours, which are the normal palette's. */
+    struct login_palette normal;
+    if (p == NULL) {
+        login_palette_get(&normal, false);
+        p = &normal;
+    }
     if (!login_randomness_shown(r) || font == NULL)
         return y;
     int32_t text_w = gfx_text_width(font, login_randomness_text);
     int32_t box_w = text_w + 8 > width ? text_w + 8 : width;
     gfx_draw_text_in(s, font, gfx_rect_make(centre_x - box_w / 2, y, box_w, font->line_height),
-                     login_randomness_text, GFX_ALIGN_CENTER, TEXT_DIM);
+                     login_randomness_text, GFX_ALIGN_CENTER, p->text_dim);
     y += font->line_height + 8;
     /* The bar: a thin track, and the part credited so far (at least a dot
      * once anything is, so a start is seen). */
     struct gfx_rect track = gfx_rect_make(centre_x - width / 2, y, width, 4);
-    gfx_fill_round_rect(s, track, 2, gfx_rgba(255, 255, 255, 0x28));
+    gfx_fill_round_rect(s, track, 2, p->track);
     int32_t fill = login_randomness_fill(r->bits, r->goal, width);
     if (fill > 0 && fill < 4)
         fill = 4;
     if (fill > 0)
-        gfx_fill_round_rect(s, gfx_rect_make(track.x, y, fill, 4), 2,
-                            gfx_rgba(255, 255, 255, 0xB8));
+        gfx_fill_round_rect(s, gfx_rect_make(track.x, y, fill, 4), 2, p->track_fill);
     return y + 4;
 }

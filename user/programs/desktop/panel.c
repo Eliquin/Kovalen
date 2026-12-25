@@ -692,19 +692,10 @@ static void draw_icon(struct gfx_surface *s, const struct app_icon *icon, int32_
                     GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
 }
 
-/* The power symbol: a ring open at the top, and a stroke into it. */
+/* The power symbol (look/glyphs.c: shared with the login screen). */
 void draw_power_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
 {
-    const float r = 5.5f, from = -0.95f, to = 4.1f;     /* radians; the gap is at the top */
-    float px = cx + r * gfx_cos(from), py = cy + r * gfx_sin(from);
-    for (int i = 1; i <= 16; i++) {
-        float a = from + (to - from) * (float)i / 16.0f;
-        float x = cx + r * gfx_cos(a), y = cy + r * gfx_sin(a);
-        gfx_draw_line_smooth(s, px, py, x, y, 1.6f, color);
-        px = x;
-        py = y;
-    }
-    gfx_draw_line_smooth(s, cx, cy - 7.0f, cx, cy - 1.0f, 1.6f, color);
+    glyph_power(s, cx, cy, 1.0f, color);
 }
 
 static void draw_part_background(struct gfx_surface *s, enum part p)
