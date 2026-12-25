@@ -809,7 +809,7 @@ with painters (`track` for the pointer, `keys_msg` for keys).
 | Photos | (imgview) | **its title changed**; frames paced by the screen for its zoom (`wm_window_animate`, read here first as an "opening animation": the old Photos had none; 1.2's `kui_frames` paces the zoom again since TK7's end) |
 | Files | 10,600 | **drag and drop** of files out of the window and into it (`wm_drag_start`, `wm_drag_answer`); renaming in place (a field in an item); its title |
 | Notepad | 9,400 | **a document bigger than a text box holds**: kui's text controls keep at most 256 KiB, given by the program each frame; Notepad edits up to 1 GiB with its own model and 64 MiB of undo, wrapping, find and replace; its title |
-| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment keeps kui's hairline (K572); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
+| Paint | 9,800 | moved (23 December 2026): the canvas a custom element with `track`, raw keys and damaged rectangles (it scrolls itself); the ribbon on app templates; the chooser and drops through kui. Found: a templated segment kept kui's hairline (K572, fixed 25 December 2026: a template owns it); right- and middle-button drags came as kui 1.3; its scroll bars are kui 1.4's (`kui_scrollbar`) |
 | Terminal | 4,700 | **waking on its own handles** (the shell's output: `wm_wait_event_any` with extra handles); its title; its grid as a painter with keys; its scroll bar is kui 1.4's (`kui_scrollbar`) |
 | Kondensar | 1,400 | its title |
 | Keep your files (keepfiles) | 740 | moved (23 December 2026, TK7's end): reference pictures of its ten screens first, then kui; the window KUI_PERSON_ONLY, root's password in kui's system password box, the recovery key drawn by a painter (in no meaning tree) |
@@ -1149,6 +1149,12 @@ element that lets the wheel pass.
   a spin box (it said `step` before; "set" is kui_act_value) and, as
   before, `value=V/MIN-MAX`. System Monitor's amber band is set this
   way in its self-test.
+- **A templated segment owns its edges** (K572, 25 December 2026). The
+  hairline kui draws between two unchosen segments (DEFAULT_LOOK batch
+  5) belongs to the built-in look: when either segment of the pair is
+  drawn by the program's own template (`.template_id`, `template=` in a
+  file), kui draws none there and the template decides. Built-in
+  segments draw exactly as before, so no picture changed.
 
 Host checks in kui_core_test.c (`test_container_bar`: the near face and
 its partial repaint, the thumb dragged to the end with nothing chosen,

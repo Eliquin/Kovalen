@@ -6692,6 +6692,56 @@ static void test_asks_menu(void)
           back == KUI_SHORTCUT(0, KUI_KEY_INSERT), "Insert: a key with a name");
 }
 
+/* K572: a segment drawn by the program's own template gets no hairline
+ * from kui between two unchosen neighbours (the template owns its look);
+ * the built-in segments keep it, so the decided look and its pictures
+ * stay as they were. A template that sets no background leaves the
+ * track's ground, so a hairline would be the only difference at the
+ * boundary. */
+static void test_segment_template_owns_hairline(void)
+{
+    static const struct kui_part parts[] = {
+        { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+          .props = { .size = sizeof(struct kui_props), .height = KUI_FIXED(28),
+                     .pad = { .left = 14, .right = 14 } } },
+        { .kind = KUI_TEXT, .depth = 1, .source = KUI_SRC_LABEL,
+          .props = { .size = sizeof(struct kui_props), .width = KUI_GROW,
+                     .height = KUI_GROW, .text_align = KUI_CENTER } },
+    };
+    for (int mine = 0; mine <= 2; mine++) {      /* 0 built-in, 1 all mine, 2 only the first */
+        kui_ui *ui = new_ui();
+        uint32_t id = 0;
+        struct kui_template t = { .size = sizeof t, .name = "flat", .parts = parts,
+                                  .part_count = 2 };
+        CHECK(kui_template_add(ui, &t, &id) == 0, "the flat template");
+        kui_id root = kui_child_id(0, kui_key("kui-root"));
+        kui_id b = kui_child_id(kui_child_id(root, kui_key("seg")), kui_key("b"));
+        kui_begin(ui, 400, 80);
+        kui_segmented(ui, KUI_KEY("seg")) {
+            kui_segment(ui, "Alpha", KUI_KEY("a"), .msg = 1, .width = KUI_FIXED(100),
+                        .template_id = mine ? id : 0);
+            kui_segment(ui, "Beta", KUI_KEY("b"), .msg = 1, .width = KUI_FIXED(100),
+                        .template_id = mine == 1 ? id : 0);
+            kui_segment(ui, "Gamma", KUI_KEY("c"), .msg = 1, .width = KUI_FIXED(100),
+                        .checked = true, .template_id = mine == 1 ? id : 0);
+        }
+        CHECK(kui_end(ui) == 0, "segments %d", mine);
+        struct canvas cv;
+        canvas_init(&cv, 400, 80);
+        kui_paint(ui, &cv.s, true);
+        struct gfx_rect r = rect_of(ui, b);
+        int32_t y = r.y + r.h / 2;
+        uint32_t edge = cv.pixels[y * 400 + r.x], inside = cv.pixels[y * 400 + r.x + 4];
+        if (mine == 0)
+            CHECK(edge != inside, "built-in: the hairline between Alpha and Beta (%08x)", edge);
+        else
+            CHECK(edge == inside, "template %d: no hairline from kui (%08x, %08x)", mine, edge,
+                  inside);
+        free(cv.pixels);
+        kui_destroy(ui);
+    }
+}
+
 /* K566: kui_act_value on spin boxes: the spin box's own rules (typed
  * text is clamped, never moved onto .step), a time picker kept to a day,
  * and the refusals a slider has (disabled, no message, person-only). */
@@ -6752,6 +6802,7 @@ int main(int argc, char **argv)
     CHECK(kui_version() == KUI_VERSION, "version");
     CHECK(kui_version_minor() == KUI_VERSION_MINOR, "minor version");
     test_spin_box_value();
+    test_segment_template_owns_hairline();
     test_window_asks();
     test_several_windows();
     test_search_needs();
