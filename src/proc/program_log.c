@@ -69,12 +69,20 @@ bool program_log_take(struct program_log_bucket *b, uint64_t now_ms)
 
 /* Code points that must not be shown as they are: they change how the
  * rest of the line reads (the C1 controls, the separators, the
- * bidirectional marks and overrides). */
+ * bidirectional marks and overrides), or they show as nothing at all, so
+ * two names that look the same could differ (a thread name, a log line
+ * spoofed): the soft hyphen U+00AD, the Mongolian vowel separator
+ * U+180E, the zero-width space, non-joiner and joiner U+200B-U+200D, the
+ * word joiner and invisible operators U+2060-U+2064, and the zero-width
+ * no-break space U+FEFF. (An emoji built with the joiner shows as its
+ * parts and "???": readable, and never mistaken for something else.) */
 static bool unsafe_code_point(uint32_t cp)
 {
-    return (cp >= 0x80 && cp <= 0x9f) || cp == 0x061c || cp == 0x200e || cp == 0x200f ||
+    return (cp >= 0x80 && cp <= 0x9f) || cp == 0xad || cp == 0x061c || cp == 0x180e ||
+           (cp >= 0x200b && cp <= 0x200f) ||
            cp == 0x2028 || cp == 0x2029 || (cp >= 0x202a && cp <= 0x202e) ||
-           (cp >= 0x2066 && cp <= 0x2069);
+           (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0x2066 && cp <= 0x2069) ||
+           cp == 0xfeff;
 }
 
 size_t program_log_clean(char *text, size_t length)

@@ -75,6 +75,12 @@ hidden unsigned long long __kv_fd_get(long fd);
 /* A new descriptor (the lowest free one at or above `minimum`) for an
  * entry; -EMFILE when none is free. Takes a reference on the handle. */
 hidden int __kv_fd_install(unsigned long long entry, int minimum);
+/* Does a descriptor name Kovalen handle h already? */
+hidden int __kv_handle_named(int h);
+/* process.c: THREAD_SET_NAME / THREAD_GET_NAME (abi/thread.h, K587),
+ * Linux's negative errors; tid 0 is the calling thread. */
+hidden long __kv_thread_set_name(long tid, const char *name);
+hidden long __kv_thread_get_name(long tid, char *out, unsigned long size);
 /* arena.c: small private anonymous mappings cut from shared chunks. */
 #define ARENA_MAX_PAGES 32UL                    /* 128 KiB at most */
 hidden unsigned long __kv_arena_alloc(unsigned long length);

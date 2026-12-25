@@ -25,7 +25,8 @@
  *                        wake still reaches it (K464)
  *
  * Also the calls C libraries build pthreads on: THREAD_CREATE_EX and
- * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE.
+ * clear ids, THREAD_EXIT_RANGE, FUTEX_WAIT_NS with bitsets, FUTEX_REQUEUE,
+ * and thread names (THREAD_SET_NAME / THREAD_GET_NAME, K587).
  *
  * Helper modes, started by the checks themselves as child programs:
  *   blocked    threads blocked in every kind of wait; the parent kills it
@@ -98,6 +99,94 @@ static void check_basics_and_tls(void)
     CHECK(thread_self() > 0);
     /* A joined handle is closed. */
     CHECK(thread_join(threads[0], NULL) == -EBADF);
+}
+
+/* ------------------------------------------------ thread names -- */
+
+/* THREAD_SET_NAME / THREAD_GET_NAME (abi/thread.h, K587). */
+static volatile uint32_t named_go;
+static volatile int64_t named_id;
+
+static int named_worker(void *argument)
+{
+    (void)argument;
+    named_id = thread_self();
+    futex_wake((volatile uint32_t *)&named_id, 1);
+    while (named_go == 0)
+        futex_wait(&named_go, 0, 1000);
+    return 0;
+}
+
+static bool name_is(int64_t id, const char *expected)
+{
+    char name[THREAD_NAME_LENGTH_MAX + 1];
+    long n = thread_get_name(id, name, sizeof name);
+    if (n < 0 || strcmp(name, expected) != 0) {
+        printf("threadtest: thread %ld is named \"%s\" (%ld), not \"%s\"\n", (long)id,
+               n < 0 ? "" : name, n, expected);
+        return false;
+    }
+    return n == (long)strlen(expected);
+}
+
+static void check_thread_names(void)
+{
+    /* A thread starts with its program's name; the caller may rename
+     * itself, and "" gives the program's name back. */
+    CHECK(name_is(0, "threadtest"));
+    CHECK(thread_set_name(0, "tt-main") == 0);
+    CHECK(name_is(0, "tt-main"));
+    CHECK(name_is(thread_self(), "tt-main"));
+    CHECK(thread_set_name(0, "") == 0);
+    CHECK(name_is(0, "threadtest"));
+    /* 31 bytes fit; 32 are refused whole, nothing cut. */
+    char longest[THREAD_NAME_LENGTH_MAX + 2];
+    memset(longest, 'a', sizeof longest);
+    longest[THREAD_NAME_LENGTH_MAX] = '\0';
+    CHECK(thread_set_name(0, longest) == 0);
+    CHECK(name_is(0, longest));
+    longest[THREAD_NAME_LENGTH_MAX] = 'b';
+    longest[THREAD_NAME_LENGTH_MAX + 1] = '\0';
+    CHECK(thread_set_name(0, longest) == -ENAMETOOLONG);
+    CHECK(thread_get_name(0, longest, sizeof longest) == THREAD_NAME_LENGTH_MAX);
+    /* Shown to people: controls, broken UTF-8 and the marks that turn
+     * text around become '?'; good UTF-8 stays. */
+    CHECK(thread_set_name(0, "tt\x1b[2J\x7f\xff\xe2\x80\xae!") == 0);
+    CHECK(name_is(0, "tt?[2J????" "?!"));   /* split: no trigraph */
+    CHECK(thread_set_name(0, "tt-\xc3\xbc") == 0);
+    CHECK(name_is(0, "tt-\xc3\xbc"));
+    /* Nor what shows as nothing: "tt<zero-width space>-main" would look
+     * like "tt-main" in Task Manager. */
+    CHECK(thread_set_name(0, "tt\xe2\x80\x8b-main\xef\xbb\xbf") == 0);
+    CHECK(name_is(0, "tt?" "?" "?-main?" "??"));   /* split: no trigraph */
+    CHECK(thread_set_name(0, "tt-\xc3\xbc") == 0);   /* back, for below */
+    /* Bad pointers and sizes. */
+    CHECK(thread_set_name(0, (const char *)0x1000) == -EFAULT);
+    char small[4];
+    CHECK(thread_get_name(0, small, sizeof small) == -ERANGE);
+    CHECK(thread_get_name(0, (char *)0x1000, 32) == -EFAULT);
+    /* Another thread of ours, by its id. */
+    named_go = 0;
+    named_id = 0;
+    thread_t worker;
+    CHECK(thread_create(&worker, named_worker, NULL) == 0);
+    while (named_id == 0)
+        futex_wait((volatile uint32_t *)&named_id, 0, 100);
+    int64_t id = named_id;
+    CHECK(name_is(id, "threadtest"));
+    CHECK(thread_set_name(id, "tt-worker") == 0);
+    CHECK(name_is(id, "tt-worker"));
+    CHECK(name_is(0, "tt-\xc3\xbc"));         /* ours stayed */
+    named_go = 1;
+    futex_wake(&named_go, 1);
+    CHECK(thread_join(worker, NULL) == 0);
+    /* Ended, never ours (the kernel's first thread), no such thread:
+     * -ESRCH, and nothing is named. */
+    CHECK(thread_set_name(id, "tt-late") == -ESRCH);
+    CHECK(thread_get_name(id, small, sizeof small) == -ESRCH);
+    CHECK(thread_set_name(1, "tt-stolen") == -ESRCH);
+    CHECK(thread_set_name(0x3fffffff, "tt-nobody") == -ESRCH);
+    CHECK(thread_set_name(0, "") == 0);
 }
 
 /* ---------------------------------------------------- the locks -- */
@@ -1391,6 +1480,7 @@ int main(int argc, char **argv)
         check_futex_ns_and_bitset();
         check_futex_requeue();
         check_futex_requeue_timeout();
+        check_thread_names();
         printf("threadtest pthreadcalls: %d failure(s)\n", failures);
         return failures != 0;
     }
@@ -1412,6 +1502,7 @@ int main(int argc, char **argv)
     check_futex_ns_and_bitset();
     check_futex_requeue();
     check_futex_requeue_timeout();
+    check_thread_names();
     check_mutex();
     check_condvar();
     check_once();

@@ -44,30 +44,29 @@ struct rust_run {
     size_t size;
 };
 
-/* Run argv as a user, its standard output and error in OUT, for at most
- * `seconds`; a run that takes longer is killed (code -ETIMEDOUT). */
-static struct rust_run run_rust(const char *const *argv, size_t argc, uint32_t seconds)
+/* Start argv as a user, its standard output and error in OUT. */
+static int start_rust(const char *const *argv, size_t argc, struct process **out)
 {
-    struct rust_run r = { .code = -EIO };
     struct vfs_file *log = NULL;
     int err = vfs_open(OUT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &log);
-    if (err < 0) {
-        r.code = err;
-        return r;
-    }
+    if (err < 0)
+        return err;
     struct spawn_std std = { 0 };
     std.object[1] = &log->object;
     std.object[2] = &log->object;
     std.rights[1] = RIGHT_WRITE;
     std.rights[2] = RIGHT_WRITE;
     struct cred user = CRED_USER;
-    struct process *p = NULL;
-    err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &user, &std, &p);
+    err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &user, &std, out);
     vfs_close(log);
-    if (err < 0) {
-        r.code = err;
-        return r;
-    }
+    return err;
+}
+
+/* Wait for a started run for at most `seconds` (one that takes longer is
+ * killed: code -ETIMEDOUT) and read what it said. */
+static struct rust_run finish_rust(struct process *p, uint32_t seconds)
+{
+    struct rust_run r = { .code = -EIO };
     int code = 0;
     if (process_wait(p, &code, false, timer_deadline_ms((uint64_t)seconds * 1000)) < 0) {
         process_kill(p);
@@ -89,6 +88,19 @@ static struct rust_run run_rust(const char *const *argv, size_t argc, uint32_t s
     }
     vfs_unlink(OUT);
     return r;
+}
+
+/* Run argv as a user, its standard output and error in OUT, for at most
+ * `seconds`; a run that takes longer is killed (code -ETIMEDOUT). */
+static struct rust_run run_rust(const char *const *argv, size_t argc, uint32_t seconds)
+{
+    struct process *p = NULL;
+    int err = start_rust(argv, argc, &p);
+    if (err < 0) {
+        struct rust_run r = { .code = err };
+        return r;
+    }
+    return finish_rust(p, seconds);
 }
 
 static bool said(const struct rust_run *r, const char *words)
@@ -216,6 +228,65 @@ KTEST(rust_arguments_and_environment_arrive)
 {
     const char *argv[] = { "rusttests", "env", "alpha", "two words", "\xc3\xbcn\xc3\xaf" };
     run_part(ktest_ctx, argv, 5, 30);
+}
+
+/* K587: what std reads of the program itself. current_exe names the
+ * program's file (/proc/self/exe, answered by Kovalen's musl from
+ * AT_EXECFN), a backtrace names its functions, and thread names set the
+ * pthread and prctl ways reach the kernel: read here, in the kernel's
+ * own list, while the program waits for us. */
+#define SELF_READY "/tmp/rusttests-self.ready"
+#define SELF_GO    "/tmp/rusttests-self.go"
+
+static bool has_thread_named(char (*names)[THREAD_NAME_MAX], size_t n, const char *name)
+{
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(names[i], name) == 0)
+            return true;
+    return false;
+}
+
+KTEST(rust_finds_its_own_file_and_names_its_threads)
+{
+    vfs_unlink(SELF_READY);
+    vfs_unlink(SELF_GO);
+    const char *argv[] = { "rusttests", "self" };
+    struct process *p = NULL;
+    KCHECK_EQ(start_rust(argv, 2, &p), 0);
+    if (p == NULL)
+        return;
+    struct file_info info;
+    for (int i = 0; i < 3000 && vfs_stat(SELF_READY, &info) != 0 &&
+                    __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROCESS_ALIVE; i++)
+        thread_sleep_ms(10);
+    static char names[16][THREAD_NAME_MAX];
+    size_t n = process_thread_names(p, names, 16);
+    bool worker = has_thread_named(names, n, "rt-renamed");
+    bool main_thread = has_thread_named(names, n, "rt-main-thread-");
+    if (!worker || !main_thread) {
+        kprintf("rusttests self: %zu thread(s):", n);
+        for (size_t i = 0; i < n; i++)
+            kprintf(" \"%s\"", names[i]);
+        kprintf("\n");
+    }
+    KCHECK(worker);
+    KCHECK(main_thread);
+    struct vfs_file *go = NULL;
+    KCHECK_EQ(vfs_open(SELF_GO, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &go), 0);
+    if (go != NULL)
+        vfs_close(go);
+    struct rust_run r = finish_rust(p, 60);
+    char passed[] = "rusttests self: PASS (";
+    if (r.code != 0 || !said(&r, passed) || said(&r, "FAIL"))
+        show("self", &r);
+    else
+        show_notes(&r, passed);
+    KCHECK_EQ(r.code, 0);
+    KCHECK(said(&r, passed));
+    KCHECK(said(&r, "rusttests self: current_exe is \"/bin/rusttests\""));
+    kfree(r.text);
+    vfs_unlink(SELF_READY);
+    vfs_unlink(SELF_GO);
 }
 
 KTEST(rust_allocations_big_small_and_aligned_work)

@@ -364,6 +364,37 @@ good. Without `/dev/shm` it fails with ENOSYS rather than leave a file
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
 
+### 4.5 What a program reads of itself (K587)
+
+Kovalen has no `/proc`, and gets none: the layer answers the two things
+programs read there.
+
+- `readlink("/proc/self/exe")` (and `readlinkat`) gives the path the
+  kernel put in the program's auxiliary vector at its start
+  (`AT_EXECFN`: the file it was started from, resolved and absolute;
+  `src/proc/process.c`). Rust's `std::env::current_exe` and its
+  backtraces' symboliser read it. Nothing else under `/proc` exists.
+- Thread names are the kernel's (`SYS_THREAD`: `THREAD_SET_NAME`,
+  `THREAD_GET_NAME`, abi/thread.h): `prctl(PR_SET_NAME)` names the calling
+  thread (15 bytes, Linux's cut), and `pthread_setname_np` /
+  `pthread_getname_np` are Kovalen's own
+  (`user/musl/overlay/src/thread/`; musl's wrote and read
+  `/proc/self/task/N/comm` for other threads): any thread of the same
+  program, up to 31 bytes (ERANGE beyond; a buffer under 16 bytes is
+  ERANGE, as on Linux), another program's threads ESRCH. The kernel keeps
+  a name's controls, broken UTF-8 and direction marks as `?`, so a crash
+  report or thread list can't be forged with them. KTESTs:
+  `threadtest_passes_as_an_ordinary_user_and_as_root` and
+  `the_kernel_calls_pthreads_are_built_on_work` (threadtest's thread-name
+  checks), `rust_finds_its_own_file_and_names_its_threads`.
+
+One more Kovalen-own call, for the window bridge: `__kovalen_fd_adopt
+(handle, access, path)` makes a descriptor that owns a Kovalen handle the
+program was given rather than opened through the layer - the system file
+chooser's answer (`wm/wm_flat.h` KVW_EVENT_CHOSEN; Rust's
+kovalen-window turns it into a `std::fs::File`). A handle a descriptor
+names already is refused (EBADF), so nothing ends up with two owners.
+
 ### 4.5 Console modes (K235)
 
 Before this the console had one way of reading: each key's bytes as
@@ -1021,7 +1052,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pipe2` | **2 (done)** | `PIPE_CREATE` (O_NONBLOCK → `PIPE_SET_FLAGS`, O_CLOEXEC kept in the fd table) |
 | `poll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239) |
 | `ppoll` | **2 (done)** | `HANDLE_WAIT` on pipes and sockets (max 128); files and folders always ready; the console in 20 ms slices of `CONSOLE_READ` with a timeout (K239); the mask set atomically with the wait (`handle_wait_signals`) |
-| `prctl` | **2 (done)** | PR_SET_NAME/GET_NAME kept in user space; others EINVAL |
+| `prctl` | **2 (done)** | PR_SET_NAME (cut to 15 bytes) / PR_GET_NAME → `THREAD_SET_NAME` / `THREAD_GET_NAME` on the calling thread (K587); others EINVAL |
 | `pread64` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `preadv2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
@@ -1030,8 +1061,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `pwritev` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `pwritev2` | **2 (done)** | `SYS_FILE_PREAD` / `SYS_FILE_PWRITE`: at the offset, the position untouched (K237, done) |
 | `readahead` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
-| `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
-| `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink) |
+| `readlink` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` answered from `AT_EXECFN`, the program's path (K587) |
+| `readlinkat` | **2 (done)** | `SYS_LINK` (hard and symbolic links, readlink); `/proc/self/exe` as readlink |
 | `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
 | `recvmmsg` | **2 (done)** | one recvmsg after another |
 | `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |

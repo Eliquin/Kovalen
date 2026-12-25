@@ -32,7 +32,7 @@
 #define EISDIR   21     /* is a directory                                   */
 #define ENODEV   19     /* no such device                                   */
 #define EINVAL   22     /* invalid argument                                 */
-#define ENFILE   23     /* too many of that object in the whole system       */
+#define ENFILE   23     /* too many of that object in the whole system (the desktop's window table, wm/protocol.h) */
 #define EMFILE   24     /* too many open handles                            */
 #define ENOTTY   25     /* not the keyboard: input is a pipe or a file (a
                          * password is typed, never piped)                  */
@@ -70,7 +70,7 @@
 #define EHOSTUNREACH 113 /* nobody answers to that address                  */
 #define EALREADY 114    /* already in progress                              */
 #define EINPROGRESS 115 /* started; it completes later (non-blocking)       */
-#define EDQUOT   122    /* over a quota: an app's network cap (abi/net.h)   */
+#define EDQUOT   122    /* over a quota: an app's network cap (abi/net.h), a program's window budget (wm/protocol.h) */
 #define ESTALE   116    /* what was asked about changed meanwhile (look again) */
 #define ECANCELED 125   /* stopped because someone asked                    */
 #define ENOKEY   126    /* no key: the account can't open the encrypted homes yet */

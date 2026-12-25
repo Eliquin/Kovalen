@@ -1184,6 +1184,13 @@ int     thread_join_timeout(thread_t thread, int *exit_code, uint64_t timeout_ms
 int     thread_detach(thread_t thread);
 /* The calling thread's id: unique system-wide, > 0. */
 int64_t thread_self(void);
+/* Name thread `id` of this program (0: the calling one) - shown in crash
+ * reports and the kernel's thread lists; "" gives it the program's name
+ * back. At most THREAD_NAME_LENGTH_MAX bytes (-ENAMETOOLONG), -ESRCH for a
+ * thread that isn't this program's. thread_get_name: its name into `out`
+ * (-ERANGE: `size` too small); the length. (abi/thread.h, K587) */
+int     thread_set_name(int64_t id, const char *name);
+long    thread_get_name(int64_t id, char *out, size_t size);
 /* End the calling thread (the program, if it is the last thread). */
 __attribute__((noreturn)) void thread_exit(int code);
 /* Called by crt0 before main: the main thread's thread-local storage. */

@@ -87,7 +87,19 @@
 #define SNAP_EDGE           2       /* pointer this close to an edge: snap */
 
 #define MAX_CLIENTS         24      /* programs connected at once          */
-#define MAX_WINDOWS         48
+/* Every window of the session, the desktop's own dialogs included: room
+ * for a document editor's WM_WINDOWS_PER_PROGRAM and everyone else's.
+ * Each costs a struct window here (no pixels: those are the budget's,
+ * windows.c) and a turn in the per-frame walks over the stack. */
+#define MAX_WINDOWS         128
+_Static_assert(MAX_WINDOWS >= 2 * WM_WINDOWS_PER_PROGRAM, "one program can't take every window");
+/* Of those, slots only the system's own windows may take: the desktop's
+ * dialogs and the portal's (the file chooser, the root dialog). Programs
+ * filling the table (four of 32) must not keep the person from saving
+ * or from answering a question; a program's window past the rest is
+ * refused with -ENFILE. */
+#define WINDOWS_RESERVED    8
+_Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room for programs");
 #define MAX_CHILDREN        32      /* programs started from the desktop   */
 #define BACKLOG             32      /* messages waiting for a busy program */
 #define CLIENT_HUNG_MS      15000   /* reads nothing this long: cut off    */
@@ -220,6 +232,8 @@ struct client {
     bool     watching;                  /* WM_WATCH_WINDOWS is on          */
     uint32_t list_lost;                 /* change events dropped, not yet
                                            told (WM_EV_WINDOW_LIST_OVERFLOW) */
+    bool     budget_told;               /* its window budget's refusal is in
+                                           the log (once per program)      */
 };
 
 /* Every connected program (main.c); unused slots have used = false. */
@@ -340,6 +354,28 @@ void window_set_fullscreen(struct window *w, bool on);
 /* WM_SET_SIZE: the contents at width x height, held inside the screen;
  * nothing for a maximized, snapped or full-screen window. */
 void window_set_content_size(struct window *w, int32_t width, int32_t height);
+/* A program's window budget (WM_PROGRAM_SCREENS): the most pixels its
+ * window buffers may hold together, what c's hold now, and whether a
+ * window of width x height contents (`flags`: WM_FLAG_FLIP counts two
+ * frames; full_screen: the screen's size) fits - in place of `replacing`
+ * (its buffers given back), or as a new one (NULL). */
+uint64_t window_budget_pixels(void);
+uint64_t client_window_pixels(const struct client *c);
+/* And an account's (WM_ACCOUNT_SCREENS), across every program of that
+ * uid: the most, and what they hold now. The desktop's own windows and
+ * the portal's are not counted (nor checked). */
+uint64_t account_budget_pixels(void);
+uint64_t account_window_pixels(uint32_t uid);
+enum window_budget {
+    BUDGET_FITS,                        /* within both                     */
+    BUDGET_PROGRAM,                     /* past the program's own          */
+    BUDGET_ACCOUNT,                     /* past its account's              */
+};
+/* May c (NULL: the desktop) have one more window now? An ordinary
+ * program not when only the reserved slots are left (WINDOWS_RESERVED). */
+bool window_slot_free(const struct client *c);
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
+                          int32_t width, int32_t height, uint32_t flags, bool full_screen);
 /* The topmost shown window is full screen: no panel or taskbar now. */
 bool windows_bar_hidden(void);
 /* The window under (x, y), skipping minimized ones; NULL for none. */

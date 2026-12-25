@@ -182,7 +182,9 @@ struct wm_event {
  * Open a window of width x height pixels of contents. `flags` are
  * WM_FLAG_* (RESIZABLE; FLIP: whole frames, below); `icon` names a picture in /res for the taskbar ("image" for
  * /res/image.bmp), or NULL. Returns NULL with *error set on failure
- * (-ENOMEM, -EBUSY: full screen and the screen is taken...). Standalone,
+ * (-ENOMEM, -EBUSY: full screen and the screen is taken; -EMFILE: the
+ * program has WM_WINDOWS_PER_PROGRAM windows open; -EDQUOT: their
+ * pixels would pass its budget, WM_PROGRAM_SCREENS...). Standalone,
  * the window is the whole screen whatever size was asked; only one.
  */
 struct wm_window *wm_window_open(const char *title, int32_t width, int32_t height,

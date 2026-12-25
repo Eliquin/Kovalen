@@ -58,6 +58,21 @@ KTEST(a_program_log_line_is_one_safe_line)
     KCHECK_STR_EQ(b, "???");
     KCHECK_EQ(clean(b, sizeof b, "\xf0\x9f\x98\x80", 4), 4);           /* an emoji stays */
     KCHECK_STR_EQ(b, "\xf0\x9f\x98\x80");
+    /* What shows as nothing goes too: two names that look alike are
+     * alike (U+200B, U+200C, U+200D, U+2060, U+2064, U+FEFF, U+180E,
+     * U+00AD). Their neighbours stay. */
+    KCHECK_EQ(clean(b, sizeof b, "a\xe2\x80\x8b" "b", 5), 5);
+    KCHECK_STR_EQ(b, "a???b");
+    KCHECK_EQ(clean(b, sizeof b, "\xe2\x80\x8c\xe2\x80\x8d", 6), 6);
+    KCHECK_STR_EQ(b, "??????");
+    KCHECK_EQ(clean(b, sizeof b, "\xe2\x81\xa0\xe2\x81\xa4", 6), 6);
+    KCHECK_STR_EQ(b, "??????");
+    KCHECK_EQ(clean(b, sizeof b, "\xef\xbb\xbf" "x", 4), 4);
+    KCHECK_STR_EQ(b, "???x");
+    KCHECK_EQ(clean(b, sizeof b, "\xe1\xa0\x8e\xc2\xad", 5), 5);
+    KCHECK_STR_EQ(b, "?????");
+    KCHECK_EQ(clean(b, sizeof b, "\xe2\x80\x8a\xe2\x81\xa5\xef\xbb\xbe", 9), 9);
+    KCHECK_STR_EQ(b, "\xe2\x80\x8a\xe2\x81\xa5\xef\xbb\xbe"); /* U+200A, U+2065, U+FEFE */
 }
 
 KTEST(the_program_log_bucket_gives_a_burst_then_a_steady_rate)

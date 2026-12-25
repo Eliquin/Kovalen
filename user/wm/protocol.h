@@ -78,7 +78,43 @@
 #define WM_WINDOW_MIN_SIDE  64      /* smallest window contents               */
 #define WM_WINDOW_MAX_SIDE  4096    /* biggest (also never bigger than the screen) */
 #define WM_PRESENT_RECTS    14      /* rectangles per WM_PRESENT              */
-#define WM_WINDOWS_PER_PROGRAM 8
+/*
+ * A PROGRAM'S WINDOWS. At most WM_WINDOWS_PER_PROGRAM open at once
+ * (WM_CREATE answers -EMFILE beyond), and their buffers together hold at
+ * most WM_PROGRAM_SCREENS screens' worth of pixels - both frames of a
+ * WM_FLAG_FLIP window, and a resize's new buffer until the old one goes
+ * (-EDQUOT for a WM_CREATE beyond; a WM_SET_SIZE or WM_FULLSCREEN beyond
+ * is not carried out, and the desktop's log says so once per program).
+ * The buffers are shared memory the DESKTOP makes and maps, so their
+ * memory is the desktop's: the budget keeps one program from making it
+ * run out for everybody (8 screens was the most 8 maximized windows
+ * could hold before December 2026, when the count went from 8 to 32 for
+ * document editors: a window per document, dialogs, tool windows). What
+ * the person does with a frame - maximize, snap, an edge dragged - is
+ * never refused. A window's own cost apart from its pixels is small: a
+ * slot in the desktop's table (MAX_WINDOWS for the whole session) and
+ * in the library's. The table keeps a few slots for the system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog):
+ * when only those are left, a program's WM_CREATE is -ENFILE.
+ */
+#define WM_WINDOWS_PER_PROGRAM 32
+#define WM_PROGRAM_SCREENS  8
+/*
+ * AN ACCOUNT'S WINDOWS (owner, 25 December 2026). Every program of one
+ * account (the uid the kernel gives the desktop, never the program's
+ * word) shares a second budget: their buffers together at most
+ * WM_ACCOUNT_SCREENS screens' worth, counted the same way. A WM_CREATE
+ * past it is -EDQUOT too, and a WM_SET_SIZE or WM_FULLSCREEN past it is
+ * not carried out (the desktop's log says so once per account). Without
+ * it one account could hold a program's budget once per program it runs
+ * (the desktop takes 24). 12 screens: one program at its full 8 and room
+ * for the account's other apps beside it - four screens of ordinary
+ * windows is far more than a session uses (a full-screen 1920 x 1080
+ * window is 8 MB; 12 screens at that size, 95 MB). The system's own
+ * windows (the desktop's dialogs, the file chooser, the root dialog)
+ * count against no account.
+ */
+#define WM_ACCOUNT_SCREENS  12
 
 /* Window flags (WM_CREATE). Others are refused (-EINVAL). */
 #define WM_FLAG_RESIZABLE   (1u << 0)   /* the user may resize/maximize it   */
@@ -815,7 +851,10 @@ struct wm_ev_created {
 struct wm_ev_failed {
     struct wm_header header;
     uint32_t request;
-    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE...          */
+    int32_t  error;                 /* -EINVAL, -ENOMEM, -EMFILE, -EDQUOT
+                                       (the program's or its account's),
+                                       -ENFILE (the desktop's table is
+                                       full but for the system's own)...  */
 };
 
 /* Pointer coordinates (x, y) are relative to the window's contents;

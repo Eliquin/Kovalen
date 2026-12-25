@@ -63,6 +63,12 @@ static void handle_unref(int h)
 		KV1(SYS_HANDLE_CLOSE, h);
 }
 
+/* Does a descriptor name handle h already? (file.c, __kovalen_fd_adopt) */
+hidden int __kv_handle_named(int h)
+{
+	return (unsigned)h < KV_HANDLES && __atomic_load_n(&handle_refs[h], __ATOMIC_ACQUIRE) != 0;
+}
+
 /* One more / one less descriptor names what entry e names: a handle's
  * count, or a layer object's (events.c). */
 static void entry_ref(unsigned long long e)

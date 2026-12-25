@@ -373,6 +373,52 @@ static void terminate(char *field, size_t size)
     field[size - 1] = '\0';
 }
 
+/* A program asked for more window pixels than its budget allows: said
+ * in the log once per program (a program that keeps asking can't fill
+ * the log), with how much it holds. */
+/* Accounts whose budget's refusal is in the log already: once per
+ * account while the desktop runs. A ring: past ACCOUNTS_TOLD different
+ * accounts refused, the oldest may be logged again (bounded either way). */
+#define ACCOUNTS_TOLD 32
+static uint32_t accounts_told[ACCOUNTS_TOLD];
+static unsigned accounts_told_count, accounts_told_next;
+
+static bool account_told(uint32_t uid)
+{
+    for (unsigned i = 0; i < accounts_told_count; i++)
+        if (accounts_told[i] == uid)
+            return true;
+    accounts_told[accounts_told_next] = uid;
+    accounts_told_next = (accounts_told_next + 1) % ACCOUNTS_TOLD;
+    if (accounts_told_count < ACCOUNTS_TOLD)
+        accounts_told_count++;
+    return false;
+}
+
+/* A program's ask refused by a budget (windows.c): logged once per
+ * program for its own, once per account for its account's. */
+static void budget_refused(struct client *c, const char *what, enum window_budget verdict)
+{
+    if (verdict == BUDGET_ACCOUNT) {
+        if (account_told(c->uid))
+            return;
+        program_log(LOG_PROBLEM, "desktop: %s of %s (pid %ld) refused: the windows of account "
+                    "%u hold %llu of %llu pixels (%d screens; wm/protocol.h WM_ACCOUNT_SCREENS)",
+                    what, c->program, (long)c->pid, (unsigned)c->uid,
+                    (unsigned long long)account_window_pixels(c->uid),
+                    (unsigned long long)account_budget_pixels(), WM_ACCOUNT_SCREENS);
+        return;
+    }
+    if (c->budget_told)
+        return;
+    c->budget_told = true;
+    program_log(LOG_PROBLEM, "desktop: %s of %s (pid %ld) refused: its windows hold %llu of "
+                "%llu pixels (%d screens; wm/protocol.h WM_PROGRAM_SCREENS)",
+                what, c->program, (long)c->pid,
+                (unsigned long long)client_window_pixels(c),
+                (unsigned long long)window_budget_pixels(), WM_PROGRAM_SCREENS);
+}
+
 static void on_create(struct client *c, struct wm_create *m)
 {
     terminate(m->title, sizeof m->title);
@@ -385,6 +431,18 @@ static void on_create(struct client *c, struct wm_create *m)
     }
     if (c->windows >= WM_WINDOWS_PER_PROGRAM) {
         send_failed(c, m->request, -EMFILE);
+        return;
+    }
+    /* Its windows' pixels together (windows.c, the budget). */
+    enum window_budget verdict = window_budget_allows(c, NULL, m->width, m->height, m->flags,
+                                                      false);
+    if (verdict != BUDGET_FITS) {
+        budget_refused(c, "a new window", verdict);
+        send_failed(c, m->request, -EDQUOT);
+        return;
+    }
+    if (!window_slot_free(c)) {
+        send_failed(c, m->request, -ENFILE);    /* the session's table is full */
         return;
     }
     struct window *w = window_new(c, m->title, m->width, m->height, m->flags, m->icon);
@@ -500,8 +558,17 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         const struct wm_fullscreen *m = data;
         struct window *w = owned(c, h->window);
         /* Not while the root dialog is up (K484): nothing covers it. */
-        if (size == sizeof *m && w != NULL && (m->on == 0 || portal_root_window() == NULL))
-            window_set_fullscreen(w, m->on != 0);
+        if (size != sizeof *m || w == NULL || (m->on != 0 && portal_root_window() != NULL))
+            break;
+        /* The whole screen is the program's ask: within its budget. */
+        if (m->on != 0 && !w->fullscreen) {
+            enum window_budget verdict = window_budget_allows(c, w, 0, 0, w->flags, true);
+            if (verdict != BUDGET_FITS) {
+                budget_refused(c, "full screen", verdict);
+                break;
+            }
+        }
+        window_set_fullscreen(w, m->on != 0);
         break;
     }
     case WM_CHOOSE_PATH:
@@ -516,8 +583,15 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
     case WM_SET_SIZE: {
         const struct wm_set_size *m = data;
         struct window *w = owned(c, h->window);
-        if (size == sizeof *m && w != NULL)
-            window_set_content_size(w, m->width, m->height);
+        if (size != sizeof *m || w == NULL)
+            break;
+        enum window_budget verdict = window_budget_allows(c, w, m->width, m->height, w->flags,
+                                                          false);
+        if (verdict != BUDGET_FITS) {
+            budget_refused(c, "a bigger window", verdict);
+            break;
+        }
+        window_set_content_size(w, m->width, m->height);
         break;
     }
     case WM_MENUBAR: {

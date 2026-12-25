@@ -447,10 +447,150 @@ static void copy_title(char *dst, const char *src)
     dst[i] = '\0';
 }
 
+/* A program window's contents never get bigger than the screen allows,
+ * nor smaller than the protocol's least side: what window_new and
+ * WM_SET_SIZE make of an asked size. */
+static void contents_bounds(int32_t *width, int32_t *height)
+{
+    int32_t max_w = desktop.width - 2 * BORDER;
+    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
+    if (*width > max_w) *width = max_w;
+    if (*height > max_h) *height = max_h;
+    if (*width < WM_WINDOW_MIN_SIDE) *width = WM_WINDOW_MIN_SIDE;
+    if (*height < WM_WINDOW_MIN_SIDE) *height = WM_WINDOW_MIN_SIDE;
+}
+
+/*
+ * A PROGRAM'S WINDOW BUDGET (wm/protocol.h, WM_PROGRAM_SCREENS). A
+ * program's window buffers are shared memory the DESKTOP makes and maps,
+ * so their memory is the desktop's: without a bound, one program asking
+ * for many big windows would make the desktop run out for everybody. The
+ * bound is in pixels - every buffer of the program's windows together,
+ * both frames of a WM_FLAG_FLIP window and a resize's new buffer
+ * included - at most WM_PROGRAM_SCREENS screens' worth. It is checked
+ * where the PROGRAM asks for more (WM_CREATE, WM_SET_SIZE, WM_FULLSCREEN
+ * on); what the person does with the frame (maximize, snap, drag an edge)
+ * is never refused: they decide, and their own resizes are bounded by
+ * the screen anyway.
+ */
+static uint64_t window_pixels(const struct window *w)
+{
+    if (w->client == NULL)
+        return 0;
+    uint64_t one = 0;
+    if (w->shown_memory != NULL)
+        one += (uint64_t)w->shown.width * (uint64_t)w->shown.height;
+    if (w->next_memory != NULL)
+        one += (uint64_t)w->next.width * (uint64_t)w->next.height;
+    return one * frames_of(w);
+}
+
+uint64_t window_budget_pixels(void)
+{
+    return (uint64_t)WM_PROGRAM_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t client_window_pixels(const struct client *c)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].used && windows[i].client == c)
+            sum += window_pixels(&windows[i]);
+    return sum;
+}
+
+/*
+ * AN ACCOUNT'S BUDGET (wm/protocol.h, WM_ACCOUNT_SCREENS; owner, 25
+ * December 2026, K704). The program's budget alone lets one account run
+ * many programs (the desktop takes MAX_CLIENTS) and hold all their
+ * budgets at once. So every program of one uid also shares a second,
+ * larger budget. The uid is the kernel's (process_details at hello,
+ * main.c), never the program's word, and it is counted live from the
+ * window table like the program's, so a closed window or an ended
+ * program gives its pixels back at once and nothing can be left over.
+ * The system's own windows - the desktop's and the portal's (the file
+ * chooser, the root dialog) - are not counted and never refused by it,
+ * as with the kept slots.
+ */
+static bool system_client(const struct client *c)
+{
+    return c == NULL || portal_is_portal(c->pid);
+}
+
+uint64_t account_budget_pixels(void)
+{
+    return (uint64_t)WM_ACCOUNT_SCREENS * (uint64_t)desktop.width * (uint64_t)desktop.height;
+}
+
+uint64_t account_window_pixels(uint32_t uid)
+{
+    uint64_t sum = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        const struct window *w = &windows[i];
+        if (w->used && !system_client(w->client) && w->client->uid == uid)
+            sum += window_pixels(w);
+    }
+    return sum;
+}
+
+enum window_budget window_budget_allows(const struct client *c, const struct window *replacing,
+                                        int32_t width, int32_t height, uint32_t flags,
+                                        bool full_screen)
+{
+    if (full_screen) {
+        width = desktop.width;
+        height = desktop.height;
+    } else {
+        contents_bounds(&width, &height);
+    }
+    uint64_t frames = (flags & WM_FLAG_FLIP) ? 2 : 1;
+    uint64_t wanted = (uint64_t)width * (uint64_t)height * frames;
+    /* What the window gives up, and what it keeps beside the new buffer. */
+    uint64_t mine = 0, kept = 0;
+    if (replacing != NULL && replacing->client != NULL) {
+        /*
+         * The new buffer is made while the shown one is still mapped (it
+         * goes only when the program presents into the new one), so the
+         * window holds both at once. A resize already on its way becomes
+         * the shown buffer first (request_buffer sends one at a time), so
+         * the larger of the two is what stays beside the new one.
+         */
+        uint64_t shown = replacing->shown_memory != NULL
+            ? (uint64_t)replacing->shown.width * (uint64_t)replacing->shown.height * frames : 0;
+        uint64_t next = replacing->next_memory != NULL
+            ? (uint64_t)replacing->next.width * (uint64_t)replacing->next.height * frames : 0;
+        /* No bigger than it is: always allowed, even over a budget (the
+         * person maximized it); what it holds only goes down after. */
+        if (wanted <= shown)
+            return BUDGET_FITS;
+        mine = window_pixels(replacing);
+        kept = shown > next ? shown : next;
+    }
+    uint64_t used = client_window_pixels(c);
+    used = (used > mine ? used - mine : 0) + kept;
+    if (used + wanted > window_budget_pixels())
+        return BUDGET_PROGRAM;
+    if (system_client(c))
+        return BUDGET_FITS;
+    uint64_t account = account_window_pixels(c->uid);
+    account = (account > mine ? account - mine : 0) + kept;
+    if (account + wanted > account_budget_pixels())
+        return BUDGET_ACCOUNT;
+    return BUDGET_FITS;
+}
+
+bool window_slot_free(const struct client *c)
+{
+    int used = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        used += windows[i].used;
+    return used < (system_client(c) ? MAX_WINDOWS : MAX_WINDOWS - WINDOWS_RESERVED);
+}
+
 struct window *window_new(struct client *c, const char *title, int32_t width, int32_t height,
                           uint32_t flags, const char *icon)
 {
-    if (stack_count >= MAX_WINDOWS)
+    if (stack_count >= MAX_WINDOWS || !window_slot_free(c))
         return NULL;
     struct window *w = NULL;
     for (int i = 0; i < MAX_WINDOWS && w == NULL; i++)
@@ -478,12 +618,7 @@ struct window *window_new(struct client *c, const char *title, int32_t width, in
         w->icon = icon_get(w->app >= 0 ? apps[w->app].icon : "app");
 
     /* Never bigger than the screen allows. */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
 
     /* Where: dialogs in the middle; others cascade from the top left. */
     struct gfx_rect f = frame_around(w, 0, 0, width, height);
@@ -852,12 +987,7 @@ void window_set_content_size(struct window *w, int32_t width, int32_t height)
     if (w->client == NULL || w->maximized || w->snapped || w->fullscreen)
         return;
     /* The same bounds as a new window (window_new). */
-    int32_t max_w = desktop.width - 2 * BORDER;
-    int32_t max_h = desktop.work.h - TITLE_HEIGHT - BORDER;
-    if (width > max_w) width = max_w;
-    if (height > max_h) height = max_h;
-    if (width < WM_WINDOW_MIN_SIDE) width = WM_WINDOW_MIN_SIDE;
-    if (height < WM_WINDOW_MIN_SIDE) height = WM_WINDOW_MIN_SIDE;
+    contents_bounds(&width, &height);
     struct gfx_rect f = frame_around(w, w->frame.x, w->frame.y, width, height);
     /* Keep it on the screen: move it left or up if it now runs off. */
     if (f.x + f.w > desktop.width)

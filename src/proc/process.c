@@ -1537,6 +1537,69 @@ int process_set_priority(struct process *p, uint8_t priority)
     return result;
 }
 
+/*
+ * THREAD_SET_NAME / THREAD_GET_NAME (K587; abi/thread.h). The thread is
+ * looked up among p's own threads under process_lock, which keeps it
+ * there (a thread leaves its program's list under the same lock), so an
+ * id can never reach another program's thread, or a freed one.
+ *
+ * The readers of a name - crash reports (no lock: they must work with
+ * damaged structures), the scheduler's lists (its own lock), the wake-up
+ * list (process_lock) - copy the 32 bytes as text. Its last byte is '\0'
+ * from the thread's start (kzalloc, then strlcpy of at most 31 bytes) and
+ * is never written here, so a reader always finds the end of the text;
+ * the bytes before it are stored one by one, so a reader on another CPU
+ * may at worst see a mix of the old name and the new one for that moment:
+ * text, never a run past the field.
+ */
+int process_thread_name(struct process *p, uint64_t tid, const char *set, char *get)
+{
+    check_process(p);
+    KASSERT((set == NULL) != (get == NULL));
+    struct thread *self = thread_current();
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    struct thread *t = NULL;
+    if (tid == 0 || tid == self->id) {
+        t = self->process == p ? self : NULL;
+    } else {
+        list_for_each(node, &p->threads) {
+            struct thread *each = list_entry(node, struct thread, process_node);
+            if (each->id == tid && each->state != THREAD_DEAD)
+                t = each;
+        }
+    }
+    if (t != NULL) {
+        for (size_t i = 0; i + 1 < THREAD_NAME_MAX; i++) {
+            if (set != NULL)
+                __atomic_store_n(&t->name[i], set[i], __ATOMIC_RELAXED);
+            else
+                get[i] = __atomic_load_n(&t->name[i], __ATOMIC_RELAXED);
+        }
+        if (get != NULL)
+            get[THREAD_NAME_MAX - 1] = '\0';
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return t != NULL ? 0 : -ESRCH;
+}
+
+size_t process_thread_names(struct process *p, char (*out)[THREAD_NAME_MAX], size_t max)
+{
+    check_process(p);
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    list_for_each(node, &p->threads) {
+        struct thread *each = list_entry(node, struct thread, process_node);
+        if (each->state == THREAD_DEAD || n == max)
+            continue;
+        for (size_t i = 0; i + 1 < THREAD_NAME_MAX; i++)
+            out[n][i] = __atomic_load_n(&each->name[i], __ATOMIC_RELAXED);
+        out[n][THREAD_NAME_MAX - 1] = '\0';
+        n++;
+    }
+    spin_unlock_irqrestore(&process_lock, flags);
+    return n;
+}
+
 int process_set_suspended(struct process *p, bool suspended)
 {
     check_process(p);
