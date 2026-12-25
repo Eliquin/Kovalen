@@ -1096,7 +1096,8 @@ static void commands(kui_ui *ui)
         CMD_NEW_FOLDER, CMD_NEW_FILE, CMD_PASTE, CMD_REFRESH, CMD_SELECT_ALL,
         CMD_INVERT_SELECTION, CMD_COPY, CMD_CUT, CMD_RENAME, CMD_STAR, CMD_TRASH,
         CMD_DELETE, CMD_RESTORE, CMD_EMPTY_TRASH, CMD_OPEN, CMD_PROPERTIES, CMD_TERMINAL,
-        CMD_COPY_PATH, CMD_UNDO, CMD_REDO,
+        CMD_COPY_PATH, CMD_UNDO, CMD_REDO, CMD_CREATE_SHORTCUT, CMD_SHORTCUT_DESKTOP,
+        CMD_SHORTCUT_TARGET,
     };
     for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
         enum command c = list[i];

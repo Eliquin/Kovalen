@@ -2779,7 +2779,7 @@ static void test_pictures(void)
     static const struct { const char *name; uint64_t expected; } scenes[FILES_SCENE_COUNT] = {
         [FILES_SCENE_LIST]       = { "list", 0xf0092f0e2a8ab2baull },
         [FILES_SCENE_ICONS]      = { "icons", 0xe11dda355967a8b6ull },
-        [FILES_SCENE_MENU]       = { "menu", 0xf2deebf5f2cf93b7ull },
+        [FILES_SCENE_MENU]       = { "menu", 0xf023b239aeb123c5ull },
         [FILES_SCENE_COMPUTER]   = { "computer", 0x2996e4d523f3ba32ull },
         [FILES_SCENE_PROPERTIES] = { "properties", 0x5ef180534a839166ull },
     };
