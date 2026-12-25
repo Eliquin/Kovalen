@@ -277,7 +277,7 @@ static bool has_extension(const char *name, const char *const *list)
     if (dot == NULL)
         return false;
     for (; *list; list++)
-        if (name_compare(dot + 1, *list) == 0)
+        if (search_name_compare(dot + 1, *list) == 0)
             return true;
     return false;
 }

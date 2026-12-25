@@ -41,7 +41,7 @@ bool prefs_list_add(char list[][SEARCH_PLACE_MAX], size_t *count, size_t max, co
     while (n > 1 && clean[n - 1] == '/')
         clean[--n] = '\0';
     for (size_t i = 0; i < *count; i++)
-        if (name_compare(list[i], clean) == 0)
+        if (search_name_compare(list[i], clean) == 0)
             return false;
     if (*count >= max)
         return false;

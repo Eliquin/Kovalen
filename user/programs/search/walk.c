@@ -100,7 +100,7 @@ uint32_t index_options_hash(const struct index_options *o)
 static bool skipped(const struct index *ix, const char *path)
 {
     for (size_t i = 0; i < ix->options.skip_count; i++)
-        if (name_compare(ix->options.skip[i], path) == 0)
+        if (search_name_compare(ix->options.skip[i], path) == 0)
             return true;
     return false;
 }
@@ -111,7 +111,7 @@ static bool inside(const char *inner, const char *outer)
     if (strcmp(outer, "/") == 0)
         return true;
     size_t n = strlen(outer);
-    return name_compare(inner, outer) == 0 ||
+    return search_name_compare(inner, outer) == 0 ||
            (strncmp(inner, outer, n) == 0 && inner[n] == '/');
 }
 

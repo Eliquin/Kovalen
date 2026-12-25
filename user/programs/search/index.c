@@ -202,7 +202,7 @@ static inline uint32_t fold_byte(uint8_t c)
 
 /* The first four bytes of a name, folded, so that comparing the numbers
  * compares those letters (a shorter name has zeros: comes first, as
- * name_compare has it). */
+ * search_name_compare has it). */
 static uint64_t name_key(const char *name, uint32_t i)
 {
     uint32_t k = 0;
@@ -223,7 +223,7 @@ static inline int key_compare(const struct index *ix, uint64_t a, uint64_t b)
     /* Same first four letters - and no name ended inside them, or both
      * did at the same place (then they are equal). */
     if ((ka & 0xFF) != 0)
-        c = name_compare(index_name(ix, (uint32_t)a) + 4, index_name(ix, (uint32_t)b) + 4);
+        c = search_name_compare(index_name(ix, (uint32_t)a) + 4, index_name(ix, (uint32_t)b) + 4);
     if (c == 0)
         c = (uint32_t)a < (uint32_t)b ? -1 : (uint32_t)a > (uint32_t)b;  /* stable */
     return c;
@@ -305,7 +305,7 @@ static bool path_order(struct index *ix)
     for (size_t a = 1; a < sp; a++) {               /* few: insertion sort, backwards */
         uint32_t v = stack[a];
         size_t b = a;
-        while (b > 0 && name_compare(index_name(ix, stack[b - 1]), index_name(ix, v)) < 0) {
+        while (b > 0 && search_name_compare(index_name(ix, stack[b - 1]), index_name(ix, v)) < 0) {
             stack[b] = stack[b - 1];
             b--;
         }

@@ -206,7 +206,7 @@ bool wild_match(const char *pattern, const char *text);
  * true and [*start, *start + *length). */
 bool query_highlight(const struct query *q, const char *name, size_t *start, size_t *length);
 /* Case-insensitive comparison of names, as the list sorts them. */
-int  name_compare(const char *a, const char *b);
+int  search_name_compare(const char *a, const char *b);
 
 /* ---------------------------------------------------------- results -- */
 
