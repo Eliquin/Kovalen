@@ -262,7 +262,13 @@ def appconf_seeds():
             "net-yes": b"name = a\nversion = 1\nprogram = a\nnetwork = yes\n",
             "net-no": b'name = a\nversion = 1\nprogram = a\nnetwork = "no"\n',
             "net-bad": b"name = a\nversion = 1\nprogram = a\nnetwork = maybe\n",
-            "net-twice": b"name = a\nnetwork = no\nversion = 1\nprogram = a\nnetwork = yes\n"}
+            "net-twice": b"name = a\nnetwork = no\nversion = 1\nprogram = a\nnetwork = yes\n",
+            # Titles that look like another app's (K670 review): refused.
+            "title-c1": b"name = a\nversion = 1\nprogram = a\ntitle = Camera\xc2\x85\n",
+            "title-nbsp": b"name = a\nversion = 1\nprogram = a\ntitle = Camera\xc2\xa0\n",
+            "title-zwj": b"name = a\nversion = 1\nprogram = a\ntitle = Cam\xe2\x80\x8dera\n",
+            "title-utf8": b"name = a\nversion = 1\nprogram = a\ntitle = Caf\xc3\xa9\n"
+                          b"description = \xe2\x82\xac 5\n"}
 
 
 def musl_seeds():

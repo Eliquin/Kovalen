@@ -39,7 +39,7 @@ struct tray_item {
     bool                used;
     struct client      *client;
     uint32_t            id;
-    const struct icon  *icon;
+    const struct app_icon  *icon;
     char                tooltip[WM_TRAY_TIP_MAX];
     struct wm_tray_menu_item menu[WM_TRAY_MENU_ITEMS];
     int                 menu_count;

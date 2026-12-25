@@ -314,18 +314,11 @@ void volume_wheel(int steps)
 
 /* What the person calls program `row` and its icon: the Applications
  * entry that starts the same program ("Music"), else the program's own
- * name and an icon of that name (icon_get falls back to the generic one). */
+ * name and an icon of that name (icon_get falls back to the generic one).
+ * Settings > Sound names its rows with the same call (K681). */
 static const char *row_name(int row, const char **icon)
 {
-    const char *program = vol.programs[row].name;
-    for (int a = 0; a < app_count; a++)
-        if (apps[a].program != NULL && apps[a].argument == NULL &&
-            strcmp(apps[a].program, program) == 0) {
-            *icon = apps[a].icon != NULL ? apps[a].icon : program;
-            return apps[a].name;
-        }
-    *icon = program;
-    return program;
+    return app_catalog_program_name(&apps_installed, vol.programs[row].name, icon);
 }
 
 /* ------------------------------------------------------------- flyout -- */
@@ -493,7 +486,7 @@ static void draw_app_row(struct gfx_surface *s, int row)
     int32_t y = row_top(row);
     const char *icon_name = NULL;
     const char *name = row_name(row, &icon_name);
-    const struct icon *icon = icon_get(icon_name);
+    const struct app_icon *icon = icon_get(icon_name);
     gfx_blend(s, p.x + PAD, y + 4, &icon->small, gfx_surface_rect(&icon->small), 255);
     gfx_draw_text_in(s, desktop.font_small, gfx_rect_make(p.x + PAD + 22, y + 4, 170, 16), name,
                      GFX_ALIGN_LEFT, FLAT_TEXT);

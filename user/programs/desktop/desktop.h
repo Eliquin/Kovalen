@@ -70,6 +70,7 @@
 #include "system_prefs.h"
 #include "panel_items.h"
 #include "clipboard.h"
+#include "app_catalog.h"
 #include "wm/cursor.h"
 #include "fileops/fileops.h"      /* struct op_report (jobs.c) */
 
@@ -119,17 +120,9 @@ _Static_assert(WINDOWS_RESERVED < MAX_WINDOWS - WM_WINDOWS_PER_PROGRAM, "room fo
 
 /* ------------------------------------------------------------- icons -- */
 
-/* A picture from /res in the three sizes the desktop uses. */
-struct icon {
-    char               name[WM_ICON_MAX];
-    struct gfx_surface large;           /* 48: desktop, Start menu user    */
-    struct gfx_surface medium;          /* 32: taskbar, Start menu rows    */
-    struct gfx_surface small;           /* 16: title bars, lists           */
-};
-
 /* The icon called `name` (/res/NAME.bmp), loaded once and kept. Falls
  * back to the generic program icon; never NULL. */
-const struct icon *icon_get(const char *name);
+const struct app_icon *icon_get(const char *name);
 
 /* --------------------------------------------------------- programs -- */
 
@@ -150,6 +143,9 @@ struct app {
 #define APPS_CATALOG_MAX 64
 extern struct app apps[];
 extern int app_count;
+/* The installed apps as the catalog last read them (app_catalog.h): the
+ * flyout and the indicator name programs and subjects from it. */
+extern struct app_catalog apps_installed;
 /* Build it (main, before anything else uses it). */
 void apps_catalog_init(void);
 /* Look at the installed apps again; true if the catalog changed. */
@@ -271,7 +267,7 @@ struct window {
     const struct window_ops *ops;       /* the desktop's own windows only  */
     void               *data;
     char                title[WM_TITLE_MAX];
-    const struct icon  *icon;
+    const struct app_icon  *icon;
     uint32_t            flags;          /* WM_FLAG_*                       */
     int                 app;            /* apps[] index, or -1             */
 

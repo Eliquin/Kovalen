@@ -69,7 +69,11 @@ KTEST(threads_give_back_all_their_memory)
 {
     /* Warm up once, so caches inside the heap are already filled and
      * don't count as a "leak". */
-    thread_join(thread_create("warmup", return_double, NULL));
+    struct thread *warmup = thread_create("warmup", return_double, NULL);
+    KCHECK(warmup != NULL);           /* thread_join(NULL) would panic (K591) */
+    if (warmup == NULL)
+        return;
+    thread_join(warmup);
     /* Measured with mm/leakcheck.h: the number of free pages alone also
      * moves with how many kernel page tables the stacks' addresses happen
      * to need, which depends on what earlier tests left where. */

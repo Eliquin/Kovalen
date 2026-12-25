@@ -226,7 +226,7 @@ void taskbar_changed(void)
     damage(taskbar_rect());
 }
 
-static const struct icon *group_icon(const struct group *g)
+static const struct app_icon *group_icon(const struct group *g)
 {
     if (g->app >= 0)
         return icon_get(apps[g->app].icon);
@@ -378,7 +378,7 @@ static void draw_task_button(struct gfx_surface *s, int i)
                             gfx_rgba(255, 255, 255, active || hot ? 0xB0 : 0x70));
         gfx_draw_hline(s, frame.x + 3, frame.y + 1, frame.w - 6, gfx_rgba(255, 255, 255, 0x50));
     }
-    const struct icon *icon = group_icon(g);
+    const struct app_icon *icon = group_icon(g);
     int32_t ix = frame.x + (frame.w - 32) / 2, iy = frame.y + (frame.h - 32) / 2;
     if (i == pressed_group) {
         ix++;
@@ -695,7 +695,7 @@ static void switcher_draw(struct gfx_surface *s)
             else
                 draw_glass_hover(s, cell, false);
         }
-        const struct icon *icon = switch_list[i]->icon;
+        const struct app_icon *icon = switch_list[i]->icon;
         gfx_blend(s, cell.x + (cell.w - 48) / 2, cell.y + 15, &icon->large,
                   gfx_surface_rect(&icon->large), switch_list[i]->minimized ? 0x99 : 255);
     }

@@ -95,7 +95,7 @@ static struct gfx_rect toasts_area(void)
 
 static void draw_note(struct gfx_surface *s, const struct note *n, struct gfx_rect r)
 {
-    const struct icon *icon = icon_get(n->icon[0] != '\0' ? n->icon : "info");
+    const struct app_icon *icon = icon_get(n->icon[0] != '\0' ? n->icon : "info");
     gfx_blit_scaled(s, gfx_rect_make(r.x + 14, r.y + 14, 32, 32), &icon->medium,
                     gfx_surface_rect(&icon->medium), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     int32_t tx = r.x + 58, tw = r.w - 58 - 12;

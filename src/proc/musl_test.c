@@ -43,6 +43,8 @@
 #include "sched/thread.h"
 #include "proc/signal.h"
 #include "proc/musl_test.h"
+#include "proc/syscall_file.h"
+#include "abi/signal.h"
 
 #define OUT "/tmp/musl-test.out"
 
@@ -171,6 +173,98 @@ KTEST(musl_getrandom_waits_for_an_unseeded_generator)
     /* K584: GRND_INSECURE waits too (Linux never fails it). */
     const char *insecure[] = { "muslhello", "random-wait-insecure" };
     ktest_run_waiting_for_randomness(ktest_ctx, insecure, 2);
+}
+
+/* K649: a read of /dev/urandom, as .NET's minipal does it, waits the same
+ * way: never unseeded bytes. */
+KTEST(musl_reading_dev_urandom_waits_for_an_unseeded_generator)
+{
+    const char *argv[] = { "muslhello", "urandom-wait" };
+    ktest_run_waiting_for_randomness(ktest_ctx, argv, 2);
+}
+
+/* K649 review: a program's random bytes never stay behind in the file
+ * calls' pooled buffer once they are copied out. */
+KTEST(musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers)
+{
+    const char *argv[] = { "muslhello", "urandom-keep" };
+    struct cred user = CRED_USER;
+    int code = run(argv, 2, user, true);
+    void *data = NULL;
+    size_t size = 0;
+    int err = vfs_read_whole(OUT, 4096, &data, &size);
+    char text[64] = { 0 };
+    if (data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    kfree(data);
+    vfs_unlink(OUT);
+    KCHECK_EQ(code, 0);
+    KCHECK_EQ(err, 0);
+    KCHECK(strncmp(text, "fnv ", 4) == 0 && strlen(text) >= 20);
+    uint64_t want = 0;
+    for (int i = 4; i < 20; i++) {
+        char c = text[i];
+        uint64_t v = c >= '0' && c <= '9' ? (uint64_t)(c - '0') : (uint64_t)(c - 'a' + 10);
+        want = want << 4 | v;
+    }
+    KCHECK(!syscall_file_pool_holds(want, 16384));
+}
+
+/* K649 review: a long read of /dev/urandom ends early at a signal (with
+ * the bytes so far), never running on to its 64 MiB regardless. */
+KTEST(musl_a_signal_ends_a_long_read_of_dev_urandom)
+{
+    const char *argv[] = { "muslhello", "urandom-signal" };
+    struct cred user = CRED_USER;
+    struct vfs_file *log = NULL;
+    KCHECK_EQ(vfs_open(OUT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &log), 0);
+    struct spawn_std std = { 0 };
+    std.object[1] = &log->object;
+    std.object[2] = &log->object;
+    std.rights[1] = RIGHT_WRITE;
+    std.rights[2] = RIGHT_WRITE;
+    struct process *p;
+    int err = process_spawn_with(argv[0], argv, 2, NULL, "/", 0, &user, &std, &p);
+    vfs_close(log);
+    KCHECK_EQ(err, 0);
+    /* Its SIGUSR1 handler is in place once it says it reads (before that
+     * the signal would end it). */
+    bool reading = false;
+    uint64_t end = timer_uptime_ms() + 20000;
+    while (!reading && timer_uptime_ms() < end) {
+        void *data = NULL;
+        size_t size = 0;
+        if (vfs_read_whole(OUT, 4096, &data, &size) == 0 && data != NULL) {
+            char text[256] = { 0 };
+            memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+            reading = strstr(text, "muslhello: reading") != NULL;
+        }
+        kfree(data);
+        if (!reading)
+            thread_sleep_ms(10);
+    }
+    for (int i = 0; reading && i < 12; i++) {
+        signal_send_kernel(p, SIGUSR1, 0);
+        thread_sleep_ms(25);
+    }
+    int code = -99999;
+    if (process_wait(p, &code, false, timer_deadline_ms(60000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    void *data = NULL;
+    size_t size = 0;
+    char text[512] = { 0 };
+    if (vfs_read_whole(OUT, 4096, &data, &size) == 0 && data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    kfree(data);
+    vfs_unlink(OUT);
+    if (code != 0)
+        kprintf("muslhello said:\n%s\n", text);
+    KCHECK(reading);
+    KCHECK_EQ(code, 0);
 }
 
 /* Run a Phase 2 test program as `who` (spawn `flags`) with its output in

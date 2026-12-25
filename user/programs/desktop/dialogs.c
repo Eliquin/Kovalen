@@ -88,7 +88,7 @@ struct dialog {
     enum dialog_kind kind;
     char             title[64];
     char             text[400];         /* message, question, progress     */
-    const struct icon *icon;            /* shown left of the text          */
+    const struct app_icon *icon;            /* shown left of the text          */
     const char      *buttons[MAX_BUTTONS];
     int              button_count;
     bool             quiet;             /* closed by the desktop itself    */
@@ -358,7 +358,7 @@ static void view_footer(kui_ui *ui, const struct dialog *d, const char *note)
 }
 
 /* The icon at 32 points: the large picture once a point is 1.5 pixels. */
-static const struct gfx_surface *icon_picture(const struct dialog *d, const struct icon *icon)
+static const struct gfx_surface *icon_picture(const struct dialog *d, const struct app_icon *icon)
 {
     return d->scale >= 150 ? &icon->large : &icon->medium;
 }

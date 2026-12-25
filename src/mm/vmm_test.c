@@ -229,13 +229,31 @@ KTEST(vmm_alloc_rejects_impossible_sizes)
     KCHECK(vmm_alloc(1, VMM_WRITE | VMM_USER) == NULL);
 }
 
-KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
+/* Kernel address space in live use: blocks, and pages apart from freed
+ * blocks waiting for their batched flush ("DEFERRED FREES", vmm.c). The
+ * flush may run at any moment - the page allocator asks for one before it
+ * fails anyone, so draining memory runs it - and it lowers kva_used_pages
+ * by the deferred pages without anything being freed then. */
+struct kva_live {
+    uint64_t pages;
+    uint64_t blocks;
+};
+
+static struct kva_live kva_live_now(void)
 {
-    /* Use up almost all RAM, keep 8 pages free, then ask vmm_alloc for 64.
-     * It must fail AND give back the pages it had already taken. */
-    struct vmm_stats vbefore, vafter;
-    firewall_test_settle(5000);         /* no save of an earlier test's rule meanwhile */
-    vmm_get_stats(&vbefore);
+    struct vmm_stats stats;
+    vmm_get_stats(&stats);
+    return (struct kva_live){ stats.kva_used_pages - stats.kva_deferred_pages,
+                              stats.kva_allocations };
+}
+
+/* One try of vmm_alloc_rolls_back_when_memory_runs_out: use up almost all
+ * RAM, keep 8 pages free, ask vmm_alloc for 64. Gives every page back
+ * before returning. *live_same says whether the live address space was
+ * the same before and after the failed call. */
+static void alloc_with_memory_out(bool *failed, uint64_t *pages_kept, bool *live_same,
+                                  uint64_t *free_before_out)
+{
     /* (The page cache gives nothing back meanwhile: the counts are exact.) */
     pmm_shortage_handler saved = pmm_set_shortage_handler(NULL);
     uint64_t free_before = free_pages_now();
@@ -250,10 +268,13 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
     }
     uint64_t free_low = free_pages_now();
 
+    struct kva_live before = kva_live_now();
     void *mem = vmm_alloc(64, VMM_WRITE);
+    struct kva_live after = kva_live_now();
     uint64_t free_after_fail = free_pages_now();
-    vmm_get_stats(&vafter);
 
+    if (mem != NULL)
+        vmm_free(mem, 64);
     while (list != PHYS_NULL) {
         phys_addr_t next = *(phys_addr_t *)phys_to_virt(list);
         pmm_free_page(list);
@@ -261,13 +282,40 @@ KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
     }
     pmm_set_shortage_handler(saved);
 
-    KCHECK(mem == NULL);
-    /* Allowed difference: page tables created on the way stay allocated
-     * (kernel-half tables are kept), so at most a few pages. */
-    KCHECK(free_low - free_after_fail <= 2);
-    KCHECK_EQ(vafter.kva_used_pages, vbefore.kva_used_pages);
-    KCHECK_EQ(vafter.kva_allocations, vbefore.kva_allocations);
-    KCHECK(free_pages_now() + 2 >= free_before);
+    *failed = mem == NULL;
+    *pages_kept = free_low > free_after_fail ? free_low - free_after_fail : 0;
+    *live_same = after.pages == before.pages && after.blocks == before.blocks;
+    *free_before_out = free_before;
+}
+
+KTEST(vmm_alloc_rolls_back_when_memory_runs_out)
+{
+    /* vmm_alloc must fail AND give back the address space and pages it had
+     * already taken. Its address space is measured as LIVE use, around the
+     * call alone (K574: the whole-kernel counts before and after the drain
+     * moved with the flush the drain itself runs, 138 pages after boot).
+     * Another thread may still take or free a block during the call (a
+     * thread's stack); a failed rollback would leave 65 pages and a block
+     * taken on EVERY try, so up to 5 tries must give one exact match. */
+    firewall_test_settle(5000);         /* no save of an earlier test's rule meanwhile */
+    int tries = 0;
+    bool exact = false;
+    for (; tries < 5 && !exact; tries++) {
+        bool failed, live_same;
+        uint64_t pages_kept, free_before;
+        alloc_with_memory_out(&failed, &pages_kept, &live_same, &free_before);
+        KCHECK(failed);
+        /* Allowed difference: page tables created on the way stay
+         * allocated (kernel-half tables are kept), so at most a few pages. */
+        KCHECK(pages_kept <= 2);
+        KCHECK(free_pages_now() + 2 >= free_before);
+        if (!failed)
+            return;
+        exact = live_same;
+    }
+    if (tries > 1)
+        kprintf("(%d tries) ", tries);
+    KCHECK(exact);
 }
 
 /* ---------------------------------------------------------------------

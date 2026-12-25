@@ -672,7 +672,7 @@ static bool part_open(enum part p)
 /* ------------------------------------------------------------ drawing -- */
 
 /* A small icon (16 or more) scaled to `size`, faded by `opacity`. */
-static void draw_icon(struct gfx_surface *s, const struct icon *icon, int32_t x, int32_t y,
+static void draw_icon(struct gfx_surface *s, const struct app_icon *icon, int32_t x, int32_t y,
                       int32_t size, uint32_t opacity)
 {
     const struct gfx_surface *src = size <= 16 ? &icon->small : size <= 32 ? &icon->medium
@@ -1180,7 +1180,7 @@ static void wl_draw(struct gfx_surface *s)
         bool is_active = w != NULL && w == active && !w->minimized;
         if (i == wl.hover || i == wl.selected)
             draw_flat_hover(s, gfx_rect_make(r.x, r.y + 1, r.w, r.h - 2), 6, false);
-        const struct icon *icon = w != NULL ? w->icon : icon_get(apps[e->app].icon);
+        const struct app_icon *icon = w != NULL ? w->icon : icon_get(apps[e->app].icon);
         uint32_t opacity = w != NULL && w->minimized ? 0x99 : 255;
         if (wl.icons_only) {
             if (is_active)

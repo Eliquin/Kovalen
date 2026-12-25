@@ -82,6 +82,21 @@ struct fs_ops {
                  struct vfs_file *file);
     void (*close)(struct vfs_file *file);
     long (*read)(struct vfs_file *file, uint64_t offset, void *buffer, size_t size);
+    /* Optional: called before each `read`, WITHOUT the file system's lock
+     * and (from vfs_read) without the open file's own lock, for a device
+     * that may have to wait before it can answer (devfs's random devices
+     * wait for the generator's seed, K649): a wait under either lock
+     * would hold every other file of the file system, or every other
+     * user of the same open file (a sibling thread, a program it was
+     * handed to) in a wait nobody can kill. 0 to go on to `read`, or an
+     * error that the read returns (-EINTR). Called again before each
+     * `read`, so it must be cheap once the device is ready. */
+    int  (*read_wait)(struct vfs_file *file);
+    /* true: `read` touches nothing the file system's lock guards (devfs:
+     * its devices are fixed and keep no state), so vfs_pread_direct calls
+     * it without that lock - a long read of /dev/urandom then never holds
+     * up /dev/null, /dev/zero or a lookup in /dev (K649). */
+    bool read_without_lock;
     long (*write)(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
     int  (*truncate)(struct vfs_file *file, uint64_t size);
     /* Next directory entry after *cookie (0 = start), skipping "." and
@@ -226,6 +241,11 @@ struct vfs_file {
                                          * different nodes (NTFS: its record
                                          * number + 1); 0 = `node` says it.
                                          * See vfs_file_identity (fs/lock.h) */
+    bool               secret_reads;    /* what a read gives is secret (the
+                                         * random devices, K649): the system
+                                         * call clears its buffers after the
+                                         * copy, and stops a long read at a
+                                         * signal or a kill               */
     bool               private_listing; /* a listing of fs->private_dir:
                                          * others' entries are skipped    */
     uint32_t           locks;           /* file locks this open holds

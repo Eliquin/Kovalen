@@ -254,7 +254,7 @@ static void draw_row(struct gfx_surface *s, int i)
     if (hot)
         draw_selection(s, box);
     const char *name;
-    const struct icon *icon;
+    const struct app_icon *icon;
     if (row->kind == ROW_APP) {
         name = apps[row->index].name;
         icon = icon_get(apps[row->index].icon);
@@ -309,7 +309,7 @@ static void start_draw(struct gfx_surface *s)
 
     /* Right: the user picture, the name, the links. */
     struct gfx_rect c = right_column();
-    const struct icon *user = icon_get("user");
+    const struct app_icon *user = icon_get("user");
     struct gfx_rect pic = gfx_rect_make(c.x + (c.w - 58) / 2, c.y + 4, 58, 58);
     fill_round_gradient(s, pic, 4, gfx_rgba(255, 255, 255, 0x60), gfx_rgba(255, 255, 255, 0x20));
     gfx_draw_round_rect(s, pic, 4, 1, gfx_rgba(255, 255, 255, 0xA0));

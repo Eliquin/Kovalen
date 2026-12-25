@@ -197,8 +197,9 @@ write a second):
 
 - A program is allowed only by the person, by its subject ("app:NAME",
   "bin:NAME", "path:/its/path"). The first time it asks (CAMERA_ASK);
-  the desktop shows the system's question window, "\"cameraapp\" wants
-  to use the camera" with Allow (live after a second in front) and
+  the desktop shows the system's question window, "\"Camera\" wants
+  to use the camera" (named as the microphone's question names it:
+  docs/AUDIO.md, K670) with Allow (live after a second in front) and
   Don't allow. Root's programs need no question (root can read every
   picture on the disk anyway); the indicator still shows them.
 - **Agents never get the camera**: SYS_CAMERA is not in an agent's lot,

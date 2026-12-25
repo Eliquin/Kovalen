@@ -69,20 +69,15 @@ struct pill {
 static struct pill pills[2] = { { .camera = false }, { .camera = true } };
 static uint64_t next_poll;
 
-/* The name the pill shows: the subject the kernel verified ("app:NAME",
- * "bin:NAME", the last part of "path:/..."), never the entry's `name` -
- * argv[0], which whoever started the program chose. The kernel's own
- * streams (tests) say "kernel". */
-static const char *shown_name(const struct audio_capture_entry *e)
+/* The name the pill shows: from the subject the kernel verified, as the
+ * question window names it (app_catalog_subject_name: a system program's
+ * title, an installed app's title unless it is a built-in app's or
+ * another app's, else the installed name; the last part of a path; K670),
+ * never the entry's `name` - argv[0], which whoever started the program
+ * chose. The kernel's own streams (tests) say "kernel". */
+static void shown_name(const struct audio_capture_entry *e, char *out, size_t size)
 {
-    const char *s = e->subject;
-    if (strncmp(s, "app:", 4) == 0 || strncmp(s, "bin:", 4) == 0)
-        return s + 4;
-    if (strncmp(s, "path:", 5) == 0) {
-        const char *slash = strrchr(s + 5, '/');
-        return slash != NULL && slash[1] != '\0' ? slash + 1 : s + 5;
-    }
-    return s[0] != '\0' ? s : "A program";
+    app_catalog_subject_name(&apps_installed, e->subject, out, size);
 }
 
 static void describe(struct pill *p)
@@ -91,7 +86,8 @@ static void describe(struct pill *p)
         p->text[0] = '\0';
         return;
     }
-    const char *first = shown_name(&p->who[0]);
+    char first[64];
+    shown_name(&p->who[0], first, sizeof first);
     const char *what = p->camera ? "the camera" : "the microphone";
     /* In use now first (the kernel lists them first); then the ones that
      * just ended, said in the past tense. */

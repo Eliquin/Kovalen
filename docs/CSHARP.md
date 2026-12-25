@@ -124,15 +124,19 @@ and `kovalen_random_fill` there, minipal's own random code gone),
 deleting it if not.
 
 **The runtime's random bytes (K649).** .NET's minipal reads
-`/dev/urandom`; Kovalen has none (its strong source is the kernel's
-generator behind `getrandom`, K466). Its secure call then failed and its
+`/dev/urandom`; Kovalen had none then (its strong source is the kernel's
+generator behind `getrandom`, K466; `/dev/urandom` exists now, reading
+the same generator and waiting for its seed the same way, and
+`muslhello` reads it as minipal does). Its secure call then failed and its
 other call fell back to `lrand48` seeded with the time in seconds, so two
 programs started in the same second had the same string hash seed and the
 same `Random.Shared` sequence (the random kernel test caught it). The
 wrapper links `tools/kovalen_dotnet_random.c` ahead of `libaotminipal.a`
 instead of minipal's `random.c.o` - checked to define exactly the two
 functions replaced, or the link is refused: both read musl's `getrandom`,
-which waits until the kernel's generator is seeded.
+which waits until the kernel's generator is seeded. The replacement
+stays: it needs no file handle, and the link checks prove minipal's own
+code is gone.
 
 Kovalen.props relinks a program when the wrapper or either file changes.
 
@@ -488,9 +492,9 @@ ships must add .NET's `LICENSE.TXT` and `THIRD-PARTY-NOTICES.TXT` there
 - K648: the runtime's cookie stays writable (section 2.4); a kernel
   alternative (letting a program make one page of its own read-only data
   writable once) would need its own security design.
-- K649: Kovalen has no `/dev/urandom`; C# programs read `getrandom`
-  instead (section 2.4). Other ports that open `/dev/urandom` need the
-  same, or a device in `src/fs/devfs.c`.
+- K649 (done): `/dev/urandom` and `/dev/random` read the kernel's
+  generator (src/fs/devfs.c); C# programs still read `getrandom`
+  (section 2.4).
 - K650: a C# program's start-up time (section 8), not broken down yet.
 - K651: the GC's decommitted pieces never merge with their reservation;
   measured small (at most 76 regions in the soak), watched.

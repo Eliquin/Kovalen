@@ -32,6 +32,7 @@
 
 #include "kovalen.h"
 #include "kui/kui.h"
+#include "app_catalog.h"
 
 enum {
     MIC_MSG_ALLOW = 1,
@@ -58,7 +59,12 @@ _Static_assert(CAMERA_ALLOW == AUDIO_MIC_ALLOW && CAMERA_DENY == AUDIO_MIC_DENY 
 
 struct micask {
     bool     camera;                    /* the camera's question (kept by init) */
+    /* The installed apps, for the headline's name (kept by init; NULL:
+     * none, the installed name; app_catalog.h, K670). */
+    const struct app_catalog *catalog;
     struct audio_mic_question q;        /* what the kernel holds          */
+    char     name[64];                  /* the subject's shown name ("Recorder"):
+                                         * the headline's and the window title's */
     char     who[96];                   /* "\"recorder\" wants to use the mic..." */
     char     kind[96];                  /* what the subject means          */
     bool     armed;
@@ -72,5 +78,9 @@ struct micask {
 void micask_init(struct micask *m, const struct audio_mic_question *q);
 void micask_view(kui_ui *ui, const void *state, void *user);
 void micask_update(kui_app *app, void *state, const struct kui_msg *msg, void *user);
+
+/* The window's title ("Microphone - Recorder"): the subject's shown
+ * name, never the program's own. */
+void micask_window_title(const struct micask *m, char *out, size_t size);
 
 #endif
