@@ -568,6 +568,11 @@ static void mark(const struct kui_ui *ui, struct gfx_surface *s, const struct ku
         gfx_draw_line_smooth(s, cx - 6.0f * k, cy, cx + 6.0f * k, cy, 1.6f * k, v->color);
         gfx_draw_line_smooth(s, cx, cy - 6.0f * k, cx, cy + 6.0f * k, 1.6f * k, v->color);
         break;
+    case KUI_MARK_CLOCK:                /* a ring, hands at ten past twelve-ish */
+        gfx_draw_circle(s, cx, cy, 6.0f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx, cy, cx, cy - 3.8f * k, line, v->color);
+        gfx_draw_line_smooth(s, cx, cy, cx + 2.8f * k, cy + 1.6f * k, line, v->color);
+        break;
     default:
         break;
     }

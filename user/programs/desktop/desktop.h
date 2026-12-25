@@ -260,6 +260,9 @@ struct window_ops {
     void (*pointer)(struct window *w, const struct input_event *e);  /* local x, y */
     void (*key)(struct window *w, const struct input_event *e);
     void (*close)(struct window *w);            /* X clicked: free w->data */
+    /* Optional: does pressing at (x, y) of the contents move the window
+     * (a bare window's body, which has no title bar)? */
+    bool (*grab)(struct window *w, int32_t x, int32_t y);
 };
 
 struct window {
@@ -318,6 +321,14 @@ struct window {
      * go back to when it floats again. */
     bool                docked;
     struct gfx_rect     dock_restore;
+    /* A desktop window that draws its own edge (the Run box, dialogs.c):
+     * no frame; its contents are blended, so what is transparent in them
+     * is see-through and takes no clicks; a soft shadow under each of
+     * the bare_parts (contents' pixels, rounded by bare_radius). */
+    bool                bare;
+    struct gfx_rect     bare_parts[2];
+    int                 bare_part_count;
+    int32_t             bare_radius;
 };
 
 /* All windows, bottom to top (minimized ones too). */

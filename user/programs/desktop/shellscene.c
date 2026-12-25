@@ -61,7 +61,8 @@ static void body_draw(struct window *w)
 }
 static void body_pointer(struct window *w, const struct input_event *e) { (void)w; (void)e; }
 static void body_close(struct window *w) { (void)w; }
-static const struct window_ops body_ops = { body_draw, body_pointer, body_pointer, body_close };
+static const struct window_ops body_ops = { body_draw, body_pointer, body_pointer, body_close,
+                                            NULL };
 
 static struct window *scene_window(const char *title, const char *icon, int32_t x, int32_t y,
                                    int32_t w, int32_t h)

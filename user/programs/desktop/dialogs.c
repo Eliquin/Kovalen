@@ -41,14 +41,15 @@
 #include "desktop.h"
 #include "golden.h"
 #include "kui/kui.h"
+#include "fileops/fileops.h"
 
 #define MAX_BUTTONS     3
 #define MAX_DIALOGS     12              /* message boxes etc. open at once:
                                            room for the copies' progress
                                            boxes (icons.c) and messages   */
 #define PROGRESS_STEP   26              /* each progress box below the last */
-#define DIALOG_ELEMENTS 256             /* a dialog's kui elements (About,
-                                           the biggest, uses about 60)    */
+#define DIALOG_ELEMENTS 384             /* a dialog's kui elements (Run's
+                                           card, the biggest, about 220)  */
 #define DIALOG_TEXT     (16u * 1024u)   /* ... and its text per frame      */
 #define RUN_HISTORY_MAX 16              /* commands kept ([run] history)   */
 
@@ -61,6 +62,10 @@
 #define BUTTON_PT_H    30
 #define MESSAGE_PT_W   420
 #define RUN_PT_W       460
+#define RUN_RADIUS     10               /* the box's and the card's corners */
+#define RUN_GAP        6                /* between the box and the card    */
+#define RUN_BOX_PAD_Y  17               /* above and below the field       */
+#define RUN_BUTTON_W   84
 #define ABOUT_PT_W     480
 #define ABOUT_BANNER   84
 #define ABOUT_ROW      24
@@ -73,6 +78,7 @@ enum {
     MSG_COMMAND = 8,                    /* the Run box's field              */
     MSG_KEYS,                           /* keys no control used             */
     MSG_REFRESH,                        /* the state changed outside update */
+    MSG_PICK,                           /* a suggestion clicked (.value: row) */
 };
 
 /* The About box's facts: read when it opens, or the reference pictures'
@@ -102,7 +108,7 @@ struct dialog {
      * text size (up to 200 %; measure_lines): never less than the 100 %
      * look's. */
     struct {
-        int32_t caption, field, button, footer, row, title, motto, banner;
+        int32_t caption, field, button, footer, row, title, motto, banner, box, item;
     } sz;
     int              chosen;            /* a button pressed in update, acted
                                            on after the event (-1: none)    */
@@ -111,11 +117,20 @@ struct dialog {
     bool             focus_first;       /* give the first control the keys */
     bool             select_all;        /* ... and select the field's text */
     bool             had_keys;          /* was the active window           */
-    /* DIALOG_RUN */
+    /* DIALOG_RUN: a bare window (no frame), the box and, when open, the
+     * card of suggestions below it - or above it when there is no room
+     * below (run_layout). */
     char             command[TEXT_MAX];
-    char             typed[TEXT_MAX];   /* what was typed before Up        */
-    int              history_at;        /* -1: what was typed              */
-    char             error[200];        /* why it didn't start             */
+    char             error[200];        /* why it didn't start (in the card) */
+    bool             edited;            /* typed since it opened: filter   */
+    bool             list_open;
+    bool             list_above;        /* the card over the box           */
+    int              pick;              /* the highlighted row, -1 none    */
+    bool             pick_nearest;      /* opened by a key: the row by the box */
+    int32_t          card_pt;
+    bool             relayout;          /* the card opened, closed or changed */
+    bool             repaint;           /* the window's size changed       */
+    bool             reveal;            /* scroll the pick into sight      */
     /* DIALOG_ABOUT */
     struct about_facts facts;
     char             note[64];          /* "Copied." after Copy details    */
@@ -148,7 +163,7 @@ static struct dialog *dialog_new(enum dialog_kind kind)
             dialogs[i].hover = -1;
             dialogs[i].pressed = -1;
             dialogs[i].chosen = -1;
-            dialogs[i].history_at = -1;
+            dialogs[i].pick = -1;
             return &dialogs[i];
         }
     return NULL;
@@ -220,6 +235,333 @@ static void history_add(const char *command)
         keep--;
     if (err == 0)
         settings_save(desktop.settings);    /* a failure: only not kept */
+}
+
+/* ------------------------------------------------------ Run suggestions -- */
+
+/* The card under (or over) the Run box: the commands run before and the
+ * catalogue's apps while nothing is typed; while typing, what starts
+ * with it - commands run before, apps by program or name, /bin's
+ * programs, folders and files of a typed path. One Run box is open at a
+ * time (open_of), so the list is kept here, not in each dialog. */
+#define RUN_ROWS_MAX   40               /* the card's rows, headers too    */
+#define RUN_ROWS_SHOWN 10               /* in sight at once; more scroll   */
+#define RUN_RECENT     5                /* commands run before, untyped    */
+#define RUN_BIN_MAX    160              /* /bin's programs, read once      */
+#define RUN_SCAN_MAX   256              /* a folder's entries read per key */
+
+struct run_row {
+    bool header;                        /* a section's title, not a choice */
+    bool recent;                        /* run before: the clock mark      */
+    char text[TEXT_MAX];                /* the command, or the title       */
+    char note[48];                      /* "App", "Folder", "Task Manager" */
+    const struct app_icon *icon;
+};
+
+static struct {
+    struct run_row row[RUN_ROWS_MAX];
+    int count;
+    char bin[RUN_BIN_MAX][32];
+    int bin_count;
+    bool bin_read;
+} run;
+
+/* A candidate while typing, and how well it matches (lower: better). */
+struct run_candidate {
+    struct run_row row;
+    int score;
+};
+static struct run_candidate run_found[RUN_ROWS_MAX * 2];
+static int run_found_count;
+
+static char lower_ascii(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+
+/* Does `text` start with `prefix`, letter case aside? */
+static bool starts_with_ci(const char *text, const char *prefix)
+{
+    for (; *prefix != '\0'; text++, prefix++)
+        if (lower_ascii(*text) != lower_ascii(*prefix))
+            return false;
+    return true;
+}
+
+/* Does `text` hold `part` anywhere, letter case aside? */
+static bool contains_ci(const char *text, const char *part)
+{
+    if (*part == '\0')
+        return true;
+    for (; *text != '\0'; text++)
+        if (starts_with_ci(text, part))
+            return true;
+    return false;
+}
+
+/* The catalogue's app that starts `program` (a program of /bin, not one
+ * of the desktop's own windows), or -1. */
+static int run_app_of(const char *program)
+{
+    const char *named = strncmp(program, "/bin/", 5) == 0 ? program + 5 : program;
+    for (int i = 0; i < app_count; i++)
+        if (apps[i].program != NULL && apps[i].internal == NULL && apps[i].argument == NULL &&
+            strcmp(apps[i].program, named) == 0)
+            return i;
+    return -1;
+}
+
+/* What a lone absolute path is: KIND_FOLDER, another kind, or KIND_COUNT
+ * (not there). */
+static enum item_kind run_path_kind(const char *path)
+{
+    struct file_info info;
+    if (path[0] != '/' || file_stat(path, &info) < 0)
+        return KIND_COUNT;
+    if (info.type == FILE_TYPE_DIR)
+        return KIND_FOLDER;
+    char folder[FILE_PATH_MAX];
+    path_parent(path, folder);
+    return kind_for(folder, path_name(path), info.type);
+}
+
+/* The icon of what opens a file of `kind` at `path`. */
+static const struct app_icon *run_file_icon(const char *path, enum item_kind kind)
+{
+    char program[FILE_PATH_MAX];
+    open_program_for(path, kind, program);
+    int app = run_app_of(program);
+    return app >= 0 ? icon_get(apps[app].icon) : icon_get(kind_icon_name(kind));
+}
+
+/* A command run before, described: its icon and what it is ("App",
+ * "App + file", "Folder", "File", "Command"). */
+static void run_describe(const char *command, struct run_row *r)
+{
+    char words[TEXT_MAX];
+    const char *argv[PROGRAM_WORDS_MAX];
+    size_t argc = 0;
+    strlcpy(r->text, command, sizeof r->text);
+    strlcpy(words, command, sizeof words);
+    strlcpy(r->note, "Command", sizeof r->note);
+    r->icon = icon_get("app");
+    if (command_split(words, argv, &argc) < 0 || argc == 0)
+        return;
+    int app = run_app_of(argv[0]);
+    if (app >= 0) {
+        strlcpy(r->note, argc > 1 ? "App + file" : "App", sizeof r->note);
+        r->icon = icon_get(apps[app].icon);
+        return;
+    }
+    if (argc == 1 && argv[0][0] == '/') {
+        enum item_kind kind = run_path_kind(argv[0]);
+        if (kind == KIND_FOLDER) {
+            strlcpy(r->note, "Folder", sizeof r->note);
+            r->icon = icon_get("folder");
+        } else if (kind != KIND_COUNT) {
+            strlcpy(r->note, "File", sizeof r->note);
+            r->icon = run_file_icon(argv[0], kind);
+        }
+    }
+}
+
+static void run_header(const char *title)
+{
+    if (run.count >= RUN_ROWS_MAX)
+        return;
+    struct run_row *r = &run.row[run.count++];
+    memset(r, 0, sizeof *r);
+    r->header = true;
+    strlcpy(r->text, title, sizeof r->text);
+}
+
+/* Add a row unless the same command is already there. */
+static void run_add(const struct run_row *row)
+{
+    if (run.count >= RUN_ROWS_MAX)
+        return;
+    for (int i = 0; i < run.count; i++)
+        if (!run.row[i].header && strcmp(run.row[i].text, row->text) == 0)
+            return;
+    run.row[run.count++] = *row;
+}
+
+static void run_found_add(const char *text, const char *note, const struct app_icon *icon,
+                          bool recent, int score)
+{
+    if (run_found_count >= (int)(sizeof run_found / sizeof run_found[0]))
+        return;
+    for (int i = 0; i < run_found_count; i++)
+        if (strcmp(run_found[i].row.text, text) == 0) {
+            if (score < run_found[i].score)
+                run_found[i].score = score;     /* the better reason counts */
+            return;
+        }
+    struct run_candidate *c = &run_found[run_found_count++];
+    memset(c, 0, sizeof *c);
+    strlcpy(c->row.text, text, sizeof c->row.text);
+    strlcpy(c->row.note, note, sizeof c->row.note);
+    c->row.icon = icon;
+    c->row.recent = recent;
+    c->score = score;
+}
+
+/* /bin's programs, read once per Run box (a few dozen names). */
+static void run_read_bin(void)
+{
+    if (run.bin_read)
+        return;
+    run.bin_read = true;
+    run.bin_count = 0;
+    int h = file_open("/bin", FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return;                         /* no list of commands: apps only */
+    struct file_entry e;
+    for (int n = 0; n < RUN_SCAN_MAX && run.bin_count < RUN_BIN_MAX && dir_read(h, &e) == 1;
+         n++) {
+        e.name[sizeof e.name - 1] = '\0';
+        if (e.type != FILE_TYPE_FILE || e.name[0] == '.' ||
+            strlen(e.name) >= sizeof run.bin[0])
+            continue;
+        strlcpy(run.bin[run.bin_count++], e.name, sizeof run.bin[0]);
+    }
+    handle_close(h);
+}
+
+/* The folders and files of `folder` whose names start with `prefix`,
+ * each as folder + name; folders only when `folders_only`. */
+static void run_scan(const char *folder, const char *prefix, bool folders_only, int score)
+{
+    int h = file_open(folder, FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return;                         /* not a folder, or not ours: nothing */
+    struct file_entry e;
+    for (int n = 0; n < RUN_SCAN_MAX && dir_read(h, &e) == 1; n++) {
+        e.name[sizeof e.name - 1] = '\0';
+        if (e.name[0] == '\0' || strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0 ||
+            (e.attributes & FILE_ATTR_HIDDEN) || !starts_with_ci(e.name, prefix))
+            continue;
+        bool dir = e.type == FILE_TYPE_DIR;
+        if (folders_only && !dir)
+            continue;
+        char path[TEXT_MAX];
+        size_t len = strlen(folder);
+        bool slash = len > 0 && folder[len - 1] == '/';
+        if ((size_t)snprintf(path, sizeof path, "%s%s%s", folder, slash ? "" : "/", e.name) >=
+            sizeof path)
+            continue;                   /* too long for the field */
+        if (dir) {
+            run_found_add(path, "Folder", icon_get("folder"), false, score);
+        } else {
+            enum item_kind kind = kind_for(folder, e.name, e.type);
+            run_found_add(path, "File", run_file_icon(path, kind), false, score + 1);
+        }
+    }
+    handle_close(h);
+}
+
+/* The rows for what is in the field. `typed` is "" for the untyped list
+ * (the box just opened, or the field emptied). The best match, when
+ * there is one that starts with what was typed: its row index, else -1. */
+static int run_build(const char *typed)
+{
+    run.count = 0;
+    history_load();
+    while (*typed == ' ')
+        typed++;
+    if (*typed == '\0') {
+        if (history_count > 0)
+            run_header("Recent");
+        for (int i = 0; i < history_count && i < RUN_RECENT; i++) {
+            struct run_row r;
+            memset(&r, 0, sizeof r);
+            run_describe(history[i], &r);
+            r.recent = true;
+            run_add(&r);
+        }
+        run_header("Apps");
+        int before = run.count;
+        for (int i = 0; i < app_count; i++) {
+            /* a command-line app's program is the Terminal: not offered */
+            if (apps[i].program == NULL || apps[i].internal != NULL || apps[i].argument != NULL)
+                continue;
+            struct run_row r;
+            memset(&r, 0, sizeof r);
+            strlcpy(r.text, apps[i].program, sizeof r.text);
+            strlcpy(r.note, apps[i].name, sizeof r.note);
+            r.icon = icon_get(apps[i].icon);
+            run_add(&r);
+        }
+        if (run.count == before)
+            run.count--;                /* no apps: no empty section */
+        return -1;
+    }
+
+    run_found_count = 0;
+    bool words = strchr(typed, ' ') != NULL;
+    for (int i = 0; i < history_count; i++) {
+        bool start = starts_with_ci(history[i], typed);
+        if (!start && !contains_ci(history[i], typed))
+            continue;
+        struct run_row r;
+        memset(&r, 0, sizeof r);
+        run_describe(history[i], &r);
+        run_found_add(r.text, r.note, r.icon, true, start ? 0 : 20);
+    }
+    if (!words) {
+        for (int i = 0; i < app_count; i++) {
+            if (apps[i].program == NULL || apps[i].internal != NULL || apps[i].argument != NULL)
+                continue;
+            int score = starts_with_ci(apps[i].program, typed) ? 1
+                      : starts_with_ci(apps[i].name, typed)    ? 2
+                      : contains_ci(apps[i].name, typed)       ? 21
+                                                               : -1;
+            if (score >= 0)
+                run_found_add(apps[i].program, apps[i].name, icon_get(apps[i].icon), false,
+                              score);
+        }
+        if (typed[0] == '/') {
+            /* A path: what its folder holds that starts with the rest. */
+            char folder[TEXT_MAX];
+            strlcpy(folder, typed, sizeof folder);
+            char *slash = strrchr(folder, '/');
+            const char *rest = typed + (slash - folder) + 1;
+            slash[slash == folder ? 1 : 0] = '\0';  /* "/" stays "/" */
+            run_scan(folder, rest, false, 4);
+        } else {
+            run_read_bin();
+            for (int i = 0; i < run.bin_count; i++)
+                if (starts_with_ci(run.bin[i], typed) && run_app_of(run.bin[i]) < 0)
+                    run_found_add(run.bin[i], "Command", icon_get("app"), false, 3);
+            run_scan("/", typed, true, 5);      /* "t": /tmp */
+        }
+    }
+    /* Best first; equal ones in the order found (history: newest first). */
+    for (int i = 1; i < run_found_count; i++) {
+        struct run_candidate c = run_found[i];
+        int j = i - 1;
+        while (j >= 0 && run_found[j].score > c.score) {
+            run_found[j + 1] = run_found[j];
+            j--;
+        }
+        run_found[j + 1] = c;
+    }
+    if (run_found_count == 0)
+        return -1;
+    int best = -1, from = 0;
+    /* The best match is offered to Enter only when it is what was typed,
+     * completed: never a command that would drop words the person typed. */
+    if (starts_with_ci(run_found[0].row.text, typed)) {
+        run_header("Best match");
+        best = run.count;
+        run_add(&run_found[0].row);
+        from = 1;
+    }
+    if (from < run_found_count)
+        run_header("Apps and commands");
+    for (int i = from; i < run_found_count; i++)
+        run_add(&run_found[i].row);
+    return best;
 }
 
 /* "1 h 5 min", "3 min 12 s". */
@@ -376,41 +718,92 @@ static void view_message(kui_ui *ui, const struct dialog *d)
     view_footer(ui, d, NULL);
 }
 
+/* The box: the icon (holding it moves the box: dialog_grab), the field
+ * and the Run button. */
+static void view_run_box(kui_ui *ui, const struct dialog *d)
+{
+    kui_row(ui, KUI_KEY("box"), .width = KUI_GROW, .height = KUI_FIXED(d->sz.box), .gap = 12,
+            .pad = KUI_EDGES_XY(14, RUN_BOX_PAD_Y), .align_y = KUI_CENTER,
+            .background = KUI_TOKEN(KUI_C_DIALOG), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
+            .radius = RUN_RADIUS) {
+        kui_image(ui, KUI_KEY("icon"), .image = icon_picture(d, icon_get("run")),
+                  .width = KUI_FIXED(ICON_PT), .height = KUI_FIXED(ICON_PT));
+        kui_field(ui, d->command, KUI_KEY("command"), .msg = MSG_COMMAND,
+                  .placeholder = "Type a program, folder or file to open",
+                  .max_length = TEXT_MAX - 1, .width = KUI_GROW, .height = KUI_FIXED(d->sz.field),
+                  .name = "Program, folder or file to open",
+                  /* Only the person types what the person then starts:
+                   * an agent can't fill it in for an Enter. */
+                  .flags = KUI_PERSON_ONLY);
+        kui_button(ui, "Run", KUI_KEY("run"), .msg = MSG_BUTTON_0,
+                   .variant = KUI_BUTTON_PRIMARY, .width = KUI_FIXED(RUN_BUTTON_W),
+                   .height = KUI_FIXED(d->sz.field), .flags = KUI_PERSON_ONLY);
+    }
+}
+
+/* The card: why the last command didn't start, or the suggestions -
+ * section titles and rows of icon, command, what it is (and a clock for
+ * a command run before); the highlighted row in the accent. */
+static void view_run_card(kui_ui *ui, const struct dialog *d)
+{
+    kui_column(ui, KUI_KEY("card"), .width = KUI_GROW, .height = KUI_FIXED(d->card_pt),
+               .pad = KUI_EDGES_XY(6, 6), .background = KUI_TOKEN(KUI_C_FLYOUT),
+               .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = RUN_RADIUS) {
+        if (d->error[0] != '\0') {
+            kui_column(ui, KUI_KEY("why"), .width = KUI_GROW, .height = KUI_GROW,
+                       .pad = KUI_EDGES_XY(10, 6))
+                kui_text(ui, d->error, KUI_KEY("error"), .width = KUI_GROW, .height = KUI_GROW,
+                         .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_DANGER), .name = d->error);
+        } else {
+            kui_scroll(ui, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_GROW,
+                       .name = "Suggestions") {
+                for (int i = 0; i < run.count; i++) {
+                    const struct run_row *r = &run.row[i];
+                    if (r->header) {
+                        kui_row(ui, KUI_KEY_N("row", (uint64_t)i), .width = KUI_GROW,
+                                .height = KUI_FIXED(d->sz.item), .pad = KUI_EDGES_XY(12, 0),
+                                .align_y = KUI_END)
+                            kui_text(ui, r->text, KUI_KEY("title"), .width = KUI_GROW,
+                                     .height = KUI_FIXED(d->sz.caption),
+                                     .font = KUI_FONT(KUI_F_CAPTION),
+                                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+                        continue;
+                    }
+                    bool on = i == d->pick;
+                    struct kui_color ink = on ? KUI_TOKEN(KUI_C_ON_ACCENT) : KUI_TOKEN(KUI_C_TEXT);
+                    struct kui_color faint = on ? KUI_TOKEN(KUI_C_ON_ACCENT)
+                                                : KUI_TOKEN(KUI_C_TEXT_3);
+                    kui_item(ui, KUI_KEY_N("row", (uint64_t)i), .value = i, .msg = MSG_PICK,
+                             .checked = on, .width = KUI_GROW, .height = KUI_FIXED(d->sz.item),
+                             .gap = 12, .pad = KUI_EDGES_XY(12, 0), .align_y = KUI_CENTER,
+                             .radius = 6, .name = r->text,
+                             .background = on ? KUI_TOKEN(KUI_C_ACCENT) : (struct kui_color){ 0 },
+                             /* a click starts it: the person's alone */
+                             .flags = KUI_PERSON_ONLY) {
+                        kui_image(ui, KUI_KEY("icon"), .image = &r->icon->small,
+                                  .width = KUI_FIXED(16), .height = KUI_FIXED(16));
+                        kui_text(ui, r->text, KUI_KEY("text"), .width = KUI_GROW, .color = ink);
+                        kui_text(ui, r->note, KUI_KEY("note"), .font = KUI_FONT(KUI_F_CAPTION),
+                                 .color = faint);
+                        if (r->recent)
+                            kui_mark(ui, KUI_KEY("recent"), .mark = KUI_MARK_CLOCK,
+                                     .width = KUI_FIXED(16), .height = KUI_FIXED(16),
+                                     .color = faint, .name = "Run before");
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void view_run(kui_ui *ui, const struct dialog *d)
 {
-    kui_column(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW, .gap = 12,
-               .pad = KUI_EDGES_XY(PAD, PAD)) {
-        kui_row(ui, KUI_KEY("intro"), .width = KUI_GROW, .gap = ICON_GAP) {
-            kui_image(ui, KUI_KEY("icon"), .image = icon_picture(d, icon_get("run")),
-                      .width = KUI_FIXED(ICON_PT), .height = KUI_FIXED(ICON_PT));
-            kui_text(ui, "Type the name of a program, and Kovalen will start it for you. "
-                         "Add a file after it to open that file; put a name with spaces "
-                         "in quotes.", KUI_KEY("text"), .width = KUI_GROW,
-                     .height = KUI_FIXED(d->text_pt), .flags = KUI_WRAP);
-        }
-        kui_row(ui, KUI_KEY("open"), .width = KUI_GROW, .align_y = KUI_CENTER) {
-            /* The field lines up with the text above it. */
-            kui_text(ui, "Open:", KUI_KEY("label"), .width = KUI_FIXED(ICON_PT + ICON_GAP),
-                     .height = KUI_FIXED(d->sz.field));
-            kui_field(ui, d->command, KUI_KEY("command"), .msg = MSG_COMMAND,
-                      .placeholder = "e.g. imgview /res/wallpaper.png",
-                      .max_length = TEXT_MAX - 1, .width = KUI_GROW, .height = KUI_FIXED(d->sz.field),
-                      .name = "Program to start",
-                      /* Only the person types what the person then starts:
-                       * an agent can't fill it in for an Enter. */
-                      .flags = KUI_PERSON_ONLY);
-        }
-        if (d->error[0] != '\0')
-            kui_text(ui, d->error, KUI_KEY("error"), .width = KUI_GROW,
-                     .height = KUI_FIXED(d->sz.caption),
-                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_DANGER),
-                     .name = d->error);
-        else
-            kui_text(ui, history_count > 0 ? "Up and Down: the commands you ran before." : "",
-                     KUI_KEY("hint"), .width = KUI_GROW, .height = KUI_FIXED(d->sz.caption),
-                     .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
-    }
-    view_footer(ui, d, NULL);
+    bool card = d->card_pt > 0;
+    if (card && d->list_above)
+        view_run_card(ui, d);
+    view_run_box(ui, d);
+    if (card && !d->list_above)
+        view_run_card(ui, d);
 }
 
 static void view_about(kui_ui *ui, const struct dialog *d)
@@ -457,8 +850,11 @@ static void dialog_view(kui_ui *ui, const void *state, void *user)
     const struct dialog *d = state;
     int32_t w, h;
     kui_frame_points(ui, &w, &h);
+    /* The Run box is see-through round its box and card (a bare window). */
+    bool run_box = d->kind == DIALOG_RUN;
     kui_column(ui, KUI_KEY("dialog"), .width = KUI_FIXED(w), .height = KUI_FIXED(h),
-               .background = KUI_TOKEN(KUI_C_WINDOW)) {
+               .gap = run_box ? RUN_GAP : 0,
+               .background = run_box ? KUI_ARGB(0) : KUI_TOKEN(KUI_C_WINDOW)) {
         if (d->kind == DIALOG_RUN)
             view_run(ui, d);
         else if (d->kind == DIALOG_ABOUT)
@@ -469,6 +865,57 @@ static void dialog_view(kui_ui *ui, const void *state, void *user)
 }
 
 /* ------------------------------------------------------------- update -- */
+
+/* The next row that can be chosen from `from` going `step` (+1 down, -1
+ * up), or -1 past the end. */
+static int run_next_row(int from, int step)
+{
+    for (int i = from + step; i >= 0 && i < run.count; i += step)
+        if (!run.row[i].header)
+            return i;
+    return -1;
+}
+
+/* The suggestions for what is in the field now, the card opened. */
+static void run_refilter(struct dialog *d)
+{
+    int best = run_build(d->edited ? d->command : "");
+    d->pick = best;
+    d->error[0] = '\0';
+    d->list_open = run.count > 0;
+    d->relayout = true;
+    d->reveal = true;
+}
+
+/* Up or Down. The rows go top to bottom with the card below or above the
+ * box alike, so Down is the next row and Up the one before; from the
+ * field (no row), the key toward the card enters it at the row nearest
+ * the box, and leaving the card on that side gives the field back. */
+static void run_arrow(struct dialog *d, int step)
+{
+    if (!d->list_open) {
+        run_refilter(d);
+        d->pick = -1;
+        d->pick_nearest = d->list_open;     /* known once the side is (run_layout) */
+        return;
+    }
+    if (d->error[0] != '\0')
+        return;
+    int next;
+    if (d->pick < 0) {
+        bool toward = d->list_above ? step < 0 : step > 0;
+        if (!toward)
+            return;
+        next = d->list_above ? run_next_row(run.count, -1) : run_next_row(-1, 1);
+    } else {
+        next = run_next_row(d->pick, step);
+        bool by_box = d->list_above ? step > 0 : step < 0;
+        if (next < 0 && !by_box)
+            return;                     /* the far end: stay */
+    }
+    d->pick = next;
+    d->reveal = true;
+}
 
 static void dialog_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
@@ -495,34 +942,51 @@ static void dialog_update(kui_app *app, void *state, const struct kui_msg *m, vo
             return;                     /* person-only; refused by kui already */
         if (m->value == KUI_EDIT_SUBMIT) {
             d->chosen = 0;
-        } else {
-            d->error[0] = '\0';         /* typing again: the refusal is old */
-            d->history_at = -1;
+        } else if (d->kind == DIALOG_RUN) {
+            /* Typing filters the card; an emptied field closes it. */
+            d->edited = true;
+            const char *t = d->command;
+            while (*t == ' ')
+                t++;
+            if (*t == '\0') {
+                d->error[0] = '\0';
+                d->pick = -1;
+                d->list_open = false;
+                d->relayout = true;
+            } else {
+                run_refilter(d);
+            }
         }
         return;
     }
+    case MSG_PICK:
+        /* A suggestion clicked: it runs (person-only; checked again). */
+        if (d->kind != DIALOG_RUN || m->source == KUI_SOURCE_AGENT || m->value < 0 ||
+            m->value >= run.count || run.row[m->value].header)
+            return;
+        d->pick = (int)m->value;
+        d->chosen = 0;
+        return;
     case MSG_KEYS:
         if (m->what != KUI_WHAT_KEY)
             return;
         if (m->value == KUI_KEY_ESCAPE && m->last == 0) {
-            d->close_asked = true;
+            /* Run: Esc closes the card first, then the box. */
+            if (d->kind == DIALOG_RUN && d->list_open) {
+                d->list_open = false;
+                d->pick = -1;
+                d->error[0] = '\0';
+                d->relayout = true;
+            } else {
+                d->close_asked = true;
+            }
         } else if (m->value == KUI_KEY_ENTER && m->last == 0) {
             d->chosen = 0;              /* nothing focused took it */
         } else if (m->value == 'c' && m->last == KUI_MOD_CTRL && d->kind != DIALOG_RUN) {
             d->copy_asked = true;
         } else if (d->kind == DIALOG_RUN && m->last == 0 &&
                    (m->value == KUI_KEY_UP || m->value == KUI_KEY_DOWN)) {
-            /* The commands run before, newest first; Down past the newest
-             * gives back what was typed. */
-            int at = d->history_at + (m->value == KUI_KEY_UP ? 1 : -1);
-            if (at >= history_count || at < -1)
-                return;
-            if (d->history_at == -1)
-                strlcpy(d->typed, d->command, sizeof d->typed);
-            d->history_at = at;
-            strlcpy(d->command, at == -1 ? d->typed : history[at], sizeof d->command);
-            d->error[0] = '\0';
-            d->select_all = true;
+            run_arrow(d, m->value == KUI_KEY_UP ? -1 : 1);
         }
         return;
     case MSG_REFRESH:
@@ -600,6 +1064,21 @@ static void paint(struct dialog *d, bool all)
     if (!all)
         for (uint32_t i = 0; i < dmg->count && count < GFX_DAMAGE_MAX; i++)
             rects[count++] = dmg->rects[i];
+    if (d->kind == DIALOG_RUN) {
+        /* A bare window: what kui paints over is clear, not last frame's
+         * (round the box and card, the pixels stay see-through). */
+        if (all || count == 0 || dmg->count > count) {
+            gfx_reset_clip(&w->shown);
+            gfx_clear(&w->shown, 0);
+            all = true;
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                gfx_set_clip(&w->shown, rects[i]);
+                gfx_clear(&w->shown, 0);
+            }
+            gfx_reset_clip(&w->shown);
+        }
+    }
     kui_paint(ui, &w->shown, all);
     if (test.on)
         return;
@@ -624,12 +1103,97 @@ static kui_id element_id(const char *const *path, size_t count)
 static void dialog_close(struct window *w);
 static void act(struct dialog *d);
 
+/* Where the Run box's card may go: the work area (the self-test's own
+ * screen when there is none). */
+static struct gfx_rect run_area(void)
+{
+    if (test.on || desktop.work.w <= 0 || desktop.work.h <= 0)
+        return gfx_rect_make(0, 0, 1280, 800);
+    return desktop.work;
+}
+
+/* The Run box's window for its card: as tall as the box, or the box and
+ * the card - below the box when it fits there, else above it when there
+ * is more room above (fewer rows when neither has room for all). The box
+ * itself stays where it is on the screen. */
+static void run_layout(struct dialog *d)
+{
+    struct window *w = d->w;
+    kui_ui *ui = kui_app_ui(d->app);
+    int32_t box_px = kui_px(ui, d->sz.box), gap_px = kui_px(ui, RUN_GAP);
+    int32_t box_y = d->card_pt > 0 && d->list_above ? w->frame.y + w->frame.h - box_px
+                                                     : w->frame.y;
+    bool show = d->list_open && (d->error[0] != '\0' || run.count > 0);
+    int32_t card_pt = 0, want = 0;
+    bool above = false;
+    if (show) {
+        struct gfx_rect area = run_area();
+        int rows = d->error[0] != '\0' ? 2 : run.count < RUN_ROWS_SHOWN ? run.count
+                                                                        : RUN_ROWS_SHOWN;
+        card_pt = 12 + rows * d->sz.item;
+        want = gap_px + kui_px(ui, card_pt);
+        int32_t below = area.y + area.h - (box_y + box_px), over = box_y - area.y;
+        above = want > below && over > below;
+        int32_t room = above ? over : below;
+        while (want > room && rows > 1) {
+            rows--;
+            card_pt = 12 + rows * d->sz.item;
+            want = gap_px + kui_px(ui, card_pt);
+        }
+    }
+    int32_t height = box_px + want;
+    struct gfx_rect frame = gfx_rect_make(w->frame.x, above ? box_y - want : box_y,
+                                          w->shown.width, height);
+    if (height != w->shown.height) {
+        struct gfx_surface fresh;
+        if (gfx_surface_alloc(&fresh, w->shown.width, height) < 0) {
+            /* No memory for the bigger window: the box stays as it is. */
+            if (show) {
+                d->list_open = false;
+                d->pick = -1;
+            }
+            return;
+        }
+        gfx_surface_free(&w->shown);
+        w->shown = fresh;
+        d->repaint = true;
+    }
+    d->card_pt = card_pt;
+    d->list_above = above;
+    if (test.on)
+        w->frame = frame;
+    else
+        window_set_frame(w, frame);
+}
+
+/* The shadows under the Run box and its card (windows.c draws them). */
+static void run_parts(struct dialog *d)
+{
+    kui_ui *ui = kui_app_ui(d->app);
+    static const char *const box[] = { "box" }, *const card[] = { "card" };
+    d->w->bare_part_count = 0;
+    d->w->bare_radius = kui_px(ui, RUN_RADIUS);
+    struct gfx_rect r;
+    if (kui_rect_of(ui, element_id(box, 1), &r))
+        d->w->bare_parts[d->w->bare_part_count++] = r;
+    if (d->card_pt > 0 && kui_rect_of(ui, element_id(card, 1), &r))
+        d->w->bare_parts[d->w->bare_part_count++] = r;
+}
+
 /* Describe the frame again if the state changed, paint, then do what the
  * person chose (which may close the dialog: d is not used after). */
 static void settle(struct dialog *d)
 {
     if (d->app == NULL)
         return;
+    if (d->relayout) {
+        d->relayout = false;
+        run_layout(d);
+        if (d->pick_nearest) {
+            d->pick_nearest = false;
+            d->pick = d->list_above ? run_next_row(run.count, -1) : run_next_row(-1, 1);
+        }
+    }
     if (kui_app_frame(d->app, d->w->shown.width, d->w->shown.height) < 0) {
         /* Too many elements or no memory for this frame: the last one
          * stays (a dialog's view is fixed and small; not expected). */
@@ -638,9 +1202,9 @@ static void settle(struct dialog *d)
     kui_ui *ui = kui_app_ui(d->app);
     if (d->focus_first) {
         d->focus_first = false;
-        static const char *const field[] = { "body", "open", "command" };
+        static const char *const field[] = { "box", "command" };
         static const char *const button[] = { "footer", "button-0" };
-        kui_id id = d->kind == DIALOG_RUN ? element_id(field, 3) : element_id(button, 2);
+        kui_id id = d->kind == DIALOG_RUN ? element_id(field, 2) : element_id(button, 2);
         (void)kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM, 0);
     }
     if (d->select_all) {
@@ -651,7 +1215,19 @@ static void settle(struct dialog *d)
                                .modifiers = KUI_MOD_CTRL, .time_ms = uptime_ms() };
         kui_app_event(d->app, &e);
     }
-    paint(d, false);
+    if (d->kind == DIALOG_RUN) {
+        if (d->reveal) {
+            d->reveal = false;
+            static const char *const list[] = { "card", "list" };
+            if (d->pick >= 0 && d->card_pt > 0)
+                (void)kui_reveal(ui, kui_child_id(element_id(list, 2),
+                                                  kui_key_n("row", (uint64_t)d->pick)));
+        }
+        run_parts(d);
+    }
+    bool all = d->repaint;
+    d->repaint = false;
+    paint(d, all);
     act(d);
 }
 
@@ -810,12 +1386,29 @@ static void dialog_close(struct window *w)
     window_destroy(w);
 }
 
-/* Words of a Run command (program_launch's rules) - or why not. */
-static int run_command(const char *command)
+/* Start a Run command (program_launch's rules) - or why not. A lone
+ * absolute path is opened as Files and the desktop open it: a folder in
+ * Files, a file with what opens its kind (a program file runs). */
+static int run_command(const char *command, const char *const *argv, size_t argc)
 {
     if (test.on) {
         strlcpy(test.launched, command, sizeof test.launched);
         return test.launch_result;
+    }
+    if (argc == 1 && argv[0][0] == '/') {
+        enum item_kind kind = run_path_kind(argv[0]);
+        if (kind == KIND_FOLDER) {
+            const char *words[] = { "files", argv[0] };
+            return program_launch_argv("files", words, 2);
+        }
+        if (kind != KIND_COUNT) {
+            char program[FILE_PATH_MAX];
+            open_program_for(argv[0], kind, program);
+            if (strcmp(program, argv[0]) != 0) {
+                const char *words[] = { program, argv[0] };
+                return program_launch_argv(program, words, 2);
+            }
+        }
     }
     return program_launch(command);
 }
@@ -859,6 +1452,10 @@ static void act(struct dialog *d)
         return;
     }
     if (d->kind == DIALOG_RUN && i == 0) {
+        /* The highlighted suggestion, else what was typed. */
+        if (d->list_open && d->error[0] == '\0' && d->pick >= 0 && d->pick < run.count &&
+            !run.row[d->pick].header)
+            strlcpy(d->command, run.row[d->pick].text, sizeof d->command);
         char command[TEXT_MAX];
         strlcpy(command, d->command, sizeof command);
         /* Leading and trailing blanks are not part of it. */
@@ -877,7 +1474,7 @@ static void act(struct dialog *d)
         const char *argv[PROGRAM_WORDS_MAX];
         size_t argc = 0;
         int split = command_split(words, argv, &argc);
-        int err = split == 0 ? run_command(start) : split;
+        int err = split == 0 ? run_command(start, argv, argc) : split;
         if (err < 0) {
             if (split == -E2BIG)
                 snprintf(d->error, sizeof d->error, "Couldn't start it: at most %d words.",
@@ -889,6 +1486,10 @@ static void act(struct dialog *d)
             else
                 snprintf(d->error, sizeof d->error, "Couldn't start \"%.60s\": %s.", argv[0],
                          error_name(err));
+            /* Said in the card, which opens for it. */
+            d->list_open = true;
+            d->pick = -1;
+            d->relayout = true;
             d->select_all = true;
             refresh(d);
             return;
@@ -971,8 +1572,36 @@ static void dialog_draw(struct window *w)
     paint(d, true);
 }
 
+/* Holding the Run box's body - anywhere on the box but its field and
+ * button - moves it, as a title bar would. The card closes first, so it
+ * never hangs off the screen; the next key opens it again, below or above
+ * the box wherever it is then. */
+static bool dialog_grab(struct window *w, int32_t x, int32_t y)
+{
+    struct dialog *d = w->data;
+    if (d == NULL || d->kind != DIALOG_RUN || d->app == NULL)
+        return false;
+    kui_ui *ui = kui_app_ui(d->app);
+    static const char *const box[] = { "box" };
+    static const char *const field[] = { "box", "command" }, *const run_button[] = { "box", "run" };
+    struct gfx_rect r;
+    if (!kui_rect_of(ui, element_id(box, 1), &r) || !gfx_rect_contains(r, x, y))
+        return false;
+    if ((kui_rect_of(ui, element_id(field, 2), &r) && gfx_rect_contains(r, x, y)) ||
+        (kui_rect_of(ui, element_id(run_button, 2), &r) && gfx_rect_contains(r, x, y)))
+        return false;
+    if (d->list_open) {
+        d->list_open = false;
+        d->pick = -1;
+        d->error[0] = '\0';
+        d->relayout = true;
+        settle(d);
+    }
+    return true;
+}
+
 static const struct window_ops dialog_ops = { dialog_draw, dialog_pointer, dialog_key,
-                                              dialog_close };
+                                              dialog_close, dialog_grab };
 
 /* Time for every dialog: the caret's blink, and the keys lost when another
  * window became the active one. The ms until it wants to be called. */
@@ -985,6 +1614,12 @@ uint64_t dialogs_tick(void)
         if (!d->used || d->app == NULL || d->w == NULL)
             continue;
         bool now_active = active == d->w;
+        if (d->had_keys && !now_active && d->kind == DIALOG_RUN && d->list_open) {
+            /* Another window took the keys: the card closes, the box stays. */
+            d->list_open = false;
+            d->pick = -1;
+            d->relayout = true;
+        }
         if (d->had_keys && !now_active) {
             struct kui_event e = { .size = sizeof e, .kind = KUI_EV_FOCUS_LOST,
                                    .time_ms = desktop.now };
@@ -1050,6 +1685,8 @@ static void measure_lines(struct dialog *d)
     d->sz.title = 34 + grown(d, KUI_F_DISPLAY);
     d->sz.motto = 18 + body;
     d->sz.banner = ABOUT_BANNER + (d->sz.title - 34) + body;
+    d->sz.box = d->sz.field + 2 * RUN_BOX_PAD_Y;
+    d->sz.item = 34 + body;
 }
 
 /* The window's size in points for the dialog's contents. */
@@ -1058,14 +1695,9 @@ static void size_points(struct dialog *d, int32_t *width, int32_t *height)
     measure_lines(d);
     switch (d->kind) {
     case DIALOG_RUN:
+        /* The box alone; run_layout grows the window for the card. */
         *width = RUN_PT_W;
-        d->text_pt = text_points(d, KUI_F_BODY,
-                                 "Type the name of a program, and Kovalen will start it for you. "
-                                 "Add a file after it to open that file; put a name with spaces "
-                                 "in quotes.", RUN_PT_W - 2 * PAD - ICON_PT - ICON_GAP);
-        if (d->text_pt < ICON_PT)
-            d->text_pt = ICON_PT;
-        *height = 2 * PAD + d->text_pt + 12 + d->sz.field + 12 + d->sz.caption + 1 + d->sz.footer;
+        *height = d->sz.box;
         return;
     case DIALOG_ABOUT:
         *width = ABOUT_PT_W;
@@ -1131,13 +1763,26 @@ static struct window *dialog_show(struct dialog *d, const char *title, const cha
     }
 
     struct window *w;
+    bool bare = d->kind == DIALOG_RUN && d->app != NULL;
     if (test.on) {
         w = &test_windows[d - dialogs];
         memset(w, 0, sizeof *w);
+        if (bare) {
+            /* The self-test's screen is run_area's 1280 x 800. */
+            w->frame = gfx_rect_make(410, 300, width, height);
+            w->bare = true;
+        }
     } else {
         w = window_new(NULL, title, width, height, 0, icon);
         if (w == NULL)
             goto fail;
+        if (bare) {
+            /* No frame: the box draws its own edge (windows.c). */
+            struct gfx_rect c = window_content(w);
+            w->bare = true;
+            w->frame = c;
+            w->restore = c;
+        }
         if (d->progress) {
             /* Several copies run at once (K261): each box a step down and
              * right of the ones open, so none hides another. */
@@ -1238,9 +1883,8 @@ void run_dialog_open(void)
     struct dialog *d = dialog_new(DIALOG_RUN);
     if (d == NULL)
         return;
-    d->buttons[0] = "OK";
-    d->buttons[1] = "Cancel";
-    d->button_count = 2;
+    d->buttons[0] = "Run";              /* the box's own button (view_run_box) */
+    d->button_count = 1;
     /* The last command, chosen whole: Enter runs it again, typing
      * replaces it (as Windows' Run box). */
     history_load();
@@ -1560,15 +2204,21 @@ static void dialogs_checks(const char *root)
     CHECK(!power_question_open() && test.cancelled == cancelled + 1,
           "closed by the desktop: no cancel");
 
-    /* Run: typed and refused (the field keeps it, the reason shown);
-     * typing clears the reason; a start remembered at the top of the
-     * history; Up and Down through it; the next box opens with the last
-     * command. */
+    /* Run: typed and refused (the field keeps it, the reason shown in
+     * the card); typing clears the reason; a start remembered at the top
+     * of the history; the next box opens with the last command. */
     history_loaded = true;
     history_count = 0;
     run_dialog_open();
     d = last_open();
     CHECK(d != NULL && d->kind == DIALOG_RUN && d->command[0] == '\0', "the Run box opens empty");
+    kui_ui *rui = kui_app_ui(d->app);
+    int32_t box_px = kui_px(rui, d->sz.box);
+    CHECK(d->w->bare && d->card_pt == 0 && d->w->shown.height == box_px &&
+          d->w->bare_part_count == 1, "it opens as the box alone, a bare window (%d px)",
+          d->w->shown.height);
+    CHECK(d->w->frame.h == d->w->shown.height && d->w->frame.w == d->w->shown.width,
+          "no frame round it");
     send_text(d, "imgview /x.png");
     CHECK(strcmp(d->command, "imgview /x.png") == 0, "typing fills the command");
     test.launch_result = -ENOENT;
@@ -1577,10 +2227,12 @@ static void dialogs_checks(const char *root)
           "Enter starts it; refused, the box stays");
     CHECK(strcmp(d->error, "Couldn't start \"imgview\": not found.") == 0,
           "the reason is said (\"%s\")", d->error);
+    CHECK(d->list_open && d->card_pt > 0 && d->w->shown.height > box_px &&
+          d->w->bare_part_count == 2, "... in the card, which opens for it");
     send_text(d, "notepad");
     CHECK(d->error[0] == '\0' && strcmp(d->command, "notepad") == 0,
           "the text was chosen whole: typing replaces it and clears the reason");
-    send_text(d, "a b c d e f g h i");
+    send_text(d, " a b c d e f g h");
     send_key(d, KUI_KEY_ENTER, 0);
     CHECK(strcmp(d->error, "Couldn't start it: at most 8 words.") == 0,
           "nine words: refused before starting (\"%s\")", d->error);
@@ -1608,9 +2260,15 @@ static void dialogs_checks(const char *root)
         char empty[] = "   ";
         CHECK(command_split(empty, argv, &argc) == -ENOENT, "only blanks: no program");
     }
-    const char *field[] = { "body", "open", "command" };
-    CHECK(kui_act_text(kui_app_ui(d->app), element_id(field, 3), "rm", 2, KUI_SOURCE_AGENT, 7) ==
-              -EACCES, "an agent can't type the command");
+    const char *field[] = { "box", "command" };
+    CHECK(kui_act_text(rui, element_id(field, 2), "rm", 2, KUI_SOURCE_AGENT, 7) == -EACCES,
+          "an agent can't type the command");
+    const char *run_button[] = { "box", "run" };
+    CHECK(kui_act(rui, element_id(run_button, 2), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -EACCES,
+          "an agent can't press Run");
+    send_key(d, KUI_KEY_ESCAPE, 0);
+    CHECK(d->used && !d->list_open && d->card_pt == 0 && d->w->shown.height == box_px,
+          "Esc closes the card first: the box alone again");
     send_text(d, "x");
     test.launch_result = 0;
     send_key(d, KUI_KEY_ENTER, 0);
@@ -1619,28 +2277,143 @@ static void dialogs_checks(const char *root)
     run_dialog_open();
     d = last_open();
     CHECK(strcmp(d->command, "x") == 0, "the next Run box offers the last command");
-    send_text(d, "y");
-    test.launch_result = 0;
-    send_key(d, KUI_KEY_ENTER, 0);
+    send_key(d, KUI_KEY_ESCAPE, 0);
+    CHECK(!d->used, "Esc with no card closes the box");
+
+    /* The suggestions: Down opens the card under the box (room below),
+     * on the first row; Recent (the history, a clock on each), then the
+     * catalogue's apps; Up and Down walk it, Up from the first row gives
+     * the field back; Enter runs the highlighted row. */
+    history_count = 0;
+    history_add("sysmon");
+    history_add("notepad /tmp/notes.txt");
+    history_add("/tmp");
+    history_add("terminal");
     run_dialog_open();
     d = last_open();
-    send_text(d, "typed");
-    send_key(d, KUI_KEY_UP, 0);
-    CHECK(strcmp(d->command, "y") == 0, "Up: the newest command (\"%s\")", d->command);
-    send_key(d, KUI_KEY_UP, 0);
-    CHECK(strcmp(d->command, "x") == 0, "Up again: the one before");
-    send_key(d, KUI_KEY_UP, 0);
-    CHECK(strcmp(d->command, "x") == 0, "no older one: it stays");
+    rui = kui_app_ui(d->app);
+    int32_t top = d->w->frame.y;
+    send_key(d, KUI_KEY_DOWN, 0);
+    CHECK(d->list_open && !d->list_above && d->w->frame.y == top && d->pick == 1,
+          "Down: the card opens below, the first row highlighted (pick %d)", d->pick);
+    CHECK(run.count > 6 && run.row[0].header && strcmp(run.row[0].text, "Recent") == 0 &&
+          strcmp(run.row[1].text, "terminal") == 0 && run.row[1].recent &&
+          strcmp(run.row[1].note, "App") == 0 && strcmp(run.row[2].note, "Folder") == 0 &&
+          strcmp(run.row[3].note, "App + file") == 0 && run.row[5].header &&
+          strcmp(run.row[5].text, "Apps") == 0 && strcmp(run.row[6].text, "files") == 0 &&
+          strcmp(run.row[6].note, "Files") == 0,
+          "Recent (App, Folder, App + file) then Apps by program and name");
+    CHECK(d->card_pt == 12 + RUN_ROWS_SHOWN * d->sz.item && run.count > RUN_ROWS_SHOWN,
+          "ten rows in sight, the rest scroll");
     send_key(d, KUI_KEY_DOWN, 0);
     send_key(d, KUI_KEY_DOWN, 0);
-    CHECK(strcmp(d->command, "typed") == 0, "Down past the newest: what was typed");
-    const char *ok[] = { "footer", "button-0" };
-    CHECK(kui_act(kui_app_ui(d->app), element_id(ok, 2), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) ==
-              -EACCES, "an agent can't press Run's OK");
+    send_key(d, KUI_KEY_DOWN, 0);
+    send_key(d, KUI_KEY_DOWN, 0);
+    CHECK(d->pick == 6, "Down passes over a section's title (pick %d)", d->pick);
+    send_key(d, KUI_KEY_UP, 0);
+    CHECK(d->pick == 4, "... and so does Up");
+    for (int i = 0; i < 4; i++)
+        send_key(d, KUI_KEY_UP, 0);
+    CHECK(d->pick == -1 && d->list_open, "Up from the first row: the field again, the card open");
+    for (int i = 0; i < 60; i++)
+        send_key(d, KUI_KEY_DOWN, 0);
+    CHECK(d->pick == run.count - 1, "Down stops at the last row");
+    send_key(d, KUI_KEY_UP, 0);
+    send_key(d, KUI_KEY_ENTER, 0);
+    CHECK(!d->used && strcmp(test.launched, run.row[run.count - 2].text) == 0,
+          "Enter runs the highlighted row (%s)", test.launched);
+
+    /* Near the bottom of the screen: the card opens above, the box stays
+     * where it is, and the row nearest the box is highlighted. */
     run_dialog_open();
-    CHECK(last_open() == d, "a second Run box isn't made");
-    click_button(d, 1);
-    CHECK(!d->used, "Cancel closes it");
+    d = last_open();
+    rui = kui_app_ui(d->app);
+    box_px = kui_px(rui, d->sz.box);
+    d->w->frame.y = run_area().h - box_px - 10;
+    int32_t bottom = d->w->frame.y + box_px;
+    send_key(d, KUI_KEY_UP, 0);
+    CHECK(d->list_open && d->list_above && d->w->frame.y + d->w->frame.h == bottom &&
+          d->w->frame.y < bottom - box_px, "near the bottom: the card opens above the box");
+    CHECK(d->pick == run.count - 1, "... with the row nearest the box highlighted");
+    send_key(d, KUI_KEY_UP, 0);
+    CHECK(d->pick == run.count - 2, "Up walks away from the box");
+    send_key(d, KUI_KEY_DOWN, 0);
+    send_key(d, KUI_KEY_DOWN, 0);
+    CHECK(d->pick == -1, "Down past the row by the box: the field again");
+    send_key(d, KUI_KEY_ESCAPE, 0);
+    CHECK(!d->list_open && d->w->frame.y == bottom - box_px && d->w->frame.h == box_px,
+          "the card closed: the box where it was");
+
+    /* Typing filters: what starts with it, the best match first and
+     * highlighted; words after a program are never dropped for one. */
+    send_text(d, "termi");
+    CHECK(d->list_open && run.row[0].header && strcmp(run.row[0].text, "Best match") == 0 &&
+          strcmp(run.row[1].text, "terminal") == 0 && d->pick == 1,
+          "\"termi\": the best match is terminal, highlighted");
+    send_text(d, "nal /x");
+    CHECK(strcmp(d->command, "terminal /x") == 0 && d->pick == -1,
+          "words typed: no row is highlighted for Enter (pick %d)", d->pick);
+    /* Nothing suggests "terminal /x", so the card may already be shut:
+     * then one Esc closes the box (a second would reach a closed dialog). */
+    bool card = d->list_open;
+    send_key(d, KUI_KEY_ESCAPE, 0);
+    CHECK(d->used == card && !d->list_open, "Esc: the card first if open (%d), else the box", card);
+    if (d->used)
+        send_key(d, KUI_KEY_ESCAPE, 0);
+    CHECK(!d->used, "Esc again: the box closed");
+    run_dialog_open();
+    d = last_open();
+    rui = kui_app_ui(d->app);
+    send_text(d, "/t");
+    bool tmp = false;
+    for (int i = 0; i < run.count; i++)
+        tmp |= strcmp(run.row[i].text, "/tmp") == 0 && strcmp(run.row[i].note, "Folder") == 0;
+    CHECK(tmp, "a path: the folders that start with it");
+    send_text(d, "q");                  /* "/tq": nothing */
+    CHECK(!d->list_open || run.count == 0, "nothing matches: no card");
+
+    /* A click on a row runs it - the person's; an agent's is refused.
+     * (No card is open, so Esc would close the box: empty the field.) */
+    for (int i = 0; i < 3; i++)
+        send_key(d, KUI_KEY_BACKSPACE, 0);
+    CHECK(d->used && d->command[0] == 0 && !d->list_open, "the field emptied: no card");
+    send_key(d, KUI_KEY_DOWN, 0);
+    struct kui_msg pick = { .size = sizeof pick, .msg = MSG_PICK, .value = 2,
+                            .source = KUI_SOURCE_AGENT };
+    kui_app_deliver(d->app, &pick);
+    settle(d);
+    CHECK(d->used, "an agent's pick of a row is refused");
+    const char *list_path[] = { "card", "list" };
+    CHECK(kui_act(rui, kui_child_id(element_id(list_path, 2), kui_key_n("row", 2)),
+                  KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -EACCES,
+          "an agent can't press a row");
+
+    /* Holding the box's body moves it (not its field or button); the
+     * card closes for the move. */
+    struct gfx_rect icon_r, field_r;
+    const char *icon_path[] = { "box", "icon" };
+    CHECK(kui_rect_of(rui, element_id(icon_path, 2), &icon_r) &&
+          kui_rect_of(rui, element_id(field, 2), &field_r), "the box's parts have places");
+    CHECK(!dialog_grab(d->w, field_r.x + 4, field_r.y + 4), "the field doesn't move the box");
+    CHECK(dialog_grab(d->w, icon_r.x + 2, icon_r.y + 2) && !d->list_open && d->card_pt == 0,
+          "the icon does, and the card closes for it");
+    CHECK(dialog_grab(d->w, icon_r.x + icon_r.w + 4, 3), "... and so does the box's edge");
+    pick.source = KUI_SOURCE_PERSON;
+    send_key(d, KUI_KEY_DOWN, 0);
+    pick.value = -1;                    /* the /tmp row, wherever history put it */
+    for (int i = 0; i < run.count; i++)
+        if (!run.row[i].header && strcmp(run.row[i].text, "/tmp") == 0)
+            pick.value = i;
+    CHECK(pick.value > 0, "the /tmp row is suggested");
+    kui_app_deliver(d->app, &pick);
+    settle(d);
+    CHECK(!d->used && strcmp(test.launched, "/tmp") == 0,
+          "the person's click on a row runs it (%s)", test.launched);
+    run_dialog_open();
+    struct dialog *again = last_open();
+    run_dialog_open();
+    CHECK(last_open() == again, "a second Run box isn't made");
+    close_all();
     for (int i = 0; i < RUN_HISTORY_MAX + 3; i++) {
         char c[16];
         snprintf(c, sizeof c, "c%d", i);
@@ -1713,9 +2486,10 @@ static void dialogs_checks(const char *root)
     desktop.choices.text_size = 200;
     run_dialog_open();
     d = last_open();
-    CHECK(d != NULL && d->app != NULL && d->sz.field > 30 && d->sz.button > BUTTON_PT_H &&
-          d->sz.caption > 18, "at 200 %% the field, buttons and hint are taller (%d, %d, %d)",
-          d != NULL ? d->sz.field : 0, d != NULL ? d->sz.button : 0, d != NULL ? d->sz.caption : 0);
+    CHECK(d != NULL && d->app != NULL && d->sz.field > 30 && d->sz.box > 64 &&
+          d->sz.item > 34 && d->sz.caption > 18,
+          "at 200 %% the field, the box and the rows are taller (%d, %d, %d)",
+          d != NULL ? d->sz.field : 0, d != NULL ? d->sz.box : 0, d != NULL ? d->sz.item : 0);
     close_all();
     desktop.choices.text_size = 100;
     message_box("Theme", "Follows.", "info");
@@ -1732,7 +2506,8 @@ static void dialogs_checks(const char *root)
 /* Each dialog's picture (golden.h), with fixed facts. */
 struct dialog_picture { const char *name; uint64_t expected; };
 static const struct dialog_picture dialog_pictures[] = {
-    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0x3c767c7cd72e7840ull },
+    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0x0af2b187a4bc8c83ull }, { "run-list", 0x43b889a480d0c8e1ull }, { "run-above", 0xebb4e02657533d36ull },
+    { "run-typing", 0xce09b52980cc09cbull }, { "run-light", 0x81f9253660c6e2ddull }, { "run-contrast", 0xb1812340750c3ba6ull },
     { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0x7a7fbfa0d9ace4c3ull },
     { "message-light", 0x1917e95095b29ee3ull }, { "message-plain", 0xc5fd4d606e5c0425ull },
 };
@@ -1760,14 +2535,31 @@ static int dialogs_pictures(void)
             message_box("Run", "Couldn't start \"imgview\": not a valid program. The file "
                         "/bin/imgview is not a Kovalen program (its header is damaged); "
                         "install it again from its package.", "info");
-        } else if (strcmp(name, "run") == 0) {
+        } else if (strncmp(name, "run", 3) == 0) {
+            /* The box alone; the card below (Recent and Apps), above
+             * (near the bottom), filtered while typing; light; high
+             * contrast. */
+            if (strcmp(name, "run-light") == 0)
+                desktop.choices.dark = 0;
+            if (strcmp(name, "run-contrast") == 0)
+                desktop.choices.high_contrast = true;
             history_count = 0;
+            history_add("sysmon");
+            history_add("notepad /tmp/notes.txt");
+            history_add("/tmp");
+            history_add("terminal");
             run_dialog_open();
             struct dialog *d = last_open();
-            if (d != NULL && d->app != NULL) {
-                send_text(d, "imgview /res/wallpaper.png");
-                test.launch_result = -ENOENT;
-                send_key(d, KUI_KEY_ENTER, 0);
+            if (d != NULL && d->app != NULL && strcmp(name, "run") != 0) {
+                if (strcmp(name, "run-above") == 0)
+                    d->w->frame.y = run_area().h - kui_px(kui_app_ui(d->app), d->sz.box) - 10;
+                if (strcmp(name, "run-typing") == 0) {
+                    send_text(d, "termi");
+                } else {
+                    send_text(d, "x");          /* the last command replaced, then gone */
+                    send_key(d, KUI_KEY_BACKSPACE, 0);
+                    send_key(d, strcmp(name, "run-above") == 0 ? KUI_KEY_UP : KUI_KEY_DOWN, 0);
+                }
             }
         } else if (strcmp(name, "about") == 0) {
             about_open();
@@ -1803,6 +2595,8 @@ int dialogs_selftest(void)
     desktop.choices.dark = 1;           /* the pictures: the dark theme */
     desktop.width = 1920;
     desktop.height = 1080;
+    if (app_count == 0)
+        apps_catalog_init();            /* the Run box suggests the catalogue */
     char root[64];
     snprintf(root, sizeof root, "/tmp/desktop-dialogs-%lld", (long long)getpid());
     if (dir_create(root) == 0) {

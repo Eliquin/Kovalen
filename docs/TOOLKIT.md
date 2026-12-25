@@ -1244,7 +1244,10 @@ Also in 1.9, for Snip (docs/SNIP.md):
   `kui_app_snip_asked`.
 
 Neither is an element: only the program's own code reaches them.
-`kui_version_minor()` is 9.
+
+1.10 (25 December 2026, for the Run box's recent commands):
+**`KUI_MARK_CLOCK`** (16), a clock face, "clock" in the catalogue.
+`kui_version_minor()` is 10.
 
 **The additions this asks for**, each a later step's, none needed for the
 freeze:

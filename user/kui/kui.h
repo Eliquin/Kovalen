@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 9             /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 10            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -550,6 +550,7 @@ enum kui_mark {
     KUI_MARK_HALO,                      /* a 2-point ring, as big as fits (a
                                            chosen swatch)                     */
     KUI_MARK_PLUS,                      /* 1.1 (TK7): a + (a new tab)         */
+    KUI_MARK_CLOCK,                     /* 1.10: a clock face (a recent entry) */
     KUI_MARK_COUNT
 };
 

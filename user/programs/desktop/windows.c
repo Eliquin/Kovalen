@@ -87,11 +87,12 @@ static bool flat(void)
     return desktop.layout == LAYOUT_PANTHEON;
 }
 
-/* No frame at all: a full-screen window, and the docked on-screen
- * keyboard (vkeys.c), which spans the bottom of the screen. */
+/* No frame at all: a full-screen window, the docked on-screen keyboard
+ * (vkeys.c), which spans the bottom of the screen, and a bare window
+ * that draws its own edge (the Run box). */
 static bool frameless(const struct window *w)
 {
-    return w->fullscreen || w->docked;
+    return w->fullscreen || w->docked || w->bare;
 }
 
 static int32_t top_size(const struct window *w)
@@ -235,10 +236,20 @@ enum frame_part window_part_at(const struct window *w, int32_t x, int32_t y)
     return gfx_rect_contains(w->frame, x, y) ? PART_TITLE : PART_NONE;
 }
 
+/* A bare window's transparent pixels (its rounded corners, the gap
+ * between its parts) are not part of it: a click there goes through. */
+static bool see_through_at(const struct window *w, int32_t x, int32_t y)
+{
+    if (!w->bare || w->shown.pixels == NULL)
+        return false;
+    return (gfx_get_pixel(&w->shown, x - w->frame.x, y - w->frame.y) >> 24) == 0;
+}
+
 struct window *window_at(int32_t x, int32_t y)
 {
     for (int i = stack_count - 1; i >= 0; i--)
-        if (!stack[i]->minimized && gfx_rect_contains(hit_rect(stack[i]), x, y))
+        if (!stack[i]->minimized && gfx_rect_contains(hit_rect(stack[i]), x, y) &&
+            !see_through_at(stack[i], x, y))
             return stack[i];
     return NULL;
 }
@@ -1330,6 +1341,23 @@ void window_draw(struct gfx_surface *s, const struct window *w)
         return;
     if (gfx_rect_empty(gfx_rect_intersect(window_bounds(w), s->clip)))
         return;                         /* nothing of it in this repaint */
+    if (w->bare) {
+        /* Its own edge: a shadow under each part, then the contents
+         * blended (the corners and gaps are see-through). */
+        bool active = w == window_active();
+        for (int i = 0; i < w->bare_part_count && i < 2; i++) {
+            struct gfx_rect sh = w->bare_parts[i];
+            sh.x += w->frame.x;
+            sh.y += w->frame.y + SHADOW_OFFSET;
+            gfx_draw_shadow(s, sh, w->bare_radius, SHADOW_BLUR,
+                            gfx_rgba(0, 0, 0, active ? 0x90 : 0x58));
+        }
+        if (w->shown.pixels != NULL)
+            gfx_blend(s, w->frame.x, w->frame.y, &w->shown,
+                      gfx_rect_intersect(gfx_surface_rect(&w->shown),
+                                         gfx_rect_make(0, 0, w->frame.w, w->frame.h)), 255);
+        return;
+    }
     if (frameless(w)) {
         draw_contents(s, w, w->frame);  /* nothing round it */
         return;
@@ -1659,6 +1687,13 @@ bool windows_pointer(const struct input_event *e)
     bool any_down = (e->changed & e->buttons) != 0;
     if (any_down)
         window_activate(w);
+    /* A bare window's body moves it, as a title bar would (asked before
+     * the drag starts: the window may change its size as it answers). */
+    if (part == PART_CONTENT && left_down && w->ops != NULL && w->ops->grab != NULL) {
+        struct gfx_rect c = window_content(w);
+        if (w->ops->grab(w, x - c.x, y - c.y))
+            part = PART_TITLE;
+    }
     if (part == PART_CONTENT) {
         window_send_pointer(w, e);
         if (any_down) {

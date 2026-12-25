@@ -1902,6 +1902,31 @@ first target in the result; fixed, with a test), the Files self-test
 shortcut by an agent, rename, Enter, Delete shortcut) and the desktop's
 (the mark's pixels and bounds). Open: K799, K800.
 
+**The Run box redesigned (25 December 2026, wip/run-redesign; docs/RUN.md).**
+The owner sent Windows 11's Run box with its big list and asked for one in
+Kovalen's own look, small and narrow, the list opening up or down by where
+the box is; the mockups were approved as drawn. The box is a bare window
+(no frame, see-through corners, its own shadows: `struct window`'s
+`bare`) with the icon, the field ("Type a program, folder or file to
+open") and the accent Run button; the explanation, the hint and OK/Cancel
+are gone (Esc closes, Enter runs). Up or Down, or typing, opens the card of
+suggestions: Recent (the history, a clock mark - kui 1.10's
+`KUI_MARK_CLOCK` - and what each is: App, App + file, Folder, File,
+Command), then the catalogue's apps; while typing, the best match and
+"Apps and commands" (history, apps by program or name, /bin's commands,
+folders of "/", a typed path's folder). The card opens below the box, or
+above it when there is more room above; the box never moves for it. The
+best match is offered to Enter only when it completes what was typed (never
+a command that drops typed words). A lone absolute path opens: a folder in
+Files, a file with what opens its kind. Holding the box's body (not its
+field or button) moves it (the owner's ask, `window_ops.grab`); the card
+closes for the move. Agents: the field, the button and every row are
+person-only, as Run's OK was. Refusals are said in the card. The "Run ↵"
+button of the mockup reads "Run": the system font has no ↵ (U+21B5).
+Tests: the desktop's dialogs self-test (box, card below and above, keys,
+filter, path, agents, grab, 200 % text) and six reference pictures
+(compact, list, above, typing, light, high contrast).
+
 **File systems (owner's decision, December 2026).** Homes and settings
 move to **ext4**, inside the S8 encryption: Kovalen's owners and
 permissions without translation, a journal, files over 4 GB, and Linux's
