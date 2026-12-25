@@ -51,6 +51,7 @@
  */
 #include "calapp.h"
 #include "golden.h"
+#include "kui_textgrow.h"
 
 #define WINDOW_W_DEFAULT  940
 #define WINDOW_H_DEFAULT  640
@@ -524,8 +525,31 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
         int32_t today_w = button_w(ui, "Today");
         int32_t new_w = button_w(ui, "+ New event");
         int32_t search_w = w >= 900 ? 200 : w >= 760 ? 150 : 110;
-        int32_t tabs_x = w - 12 - new_w - 10 - search_w - 12 - 3 * 62;
+        /* The view tabs: 60 points, wider by what "Month" (the longest)
+         * grew at a bigger text size (K583: it was cut). */
+        int32_t tab_w = kui_text_grown(ui, KUI_F_BODY, "Month", 60);
         int32_t title_x = 12 + today_w + 6 + 64 + 8;
+        char title[80];
+        title_text(title, sizeof title);
+        if (kui_get_choices(ui)->text_size > 100) {
+            /* At a bigger text size the search box gives the month's
+             * name the room it needs, down to what its hint ("Search
+             * events") needs: the title says where the person is, the
+             * box keeps its words whole. At 100% nothing moves (K583). */
+            const struct gfx_font *tf = kui_theme_font(kui_get_theme(ui), KUI_F_TITLE, 100);
+            const struct gfx_font *bf = kui_theme_font(kui_get_theme(ui), KUI_F_BODY, 100);
+            if (tf != NULL && bf != NULL) {
+                int32_t want = gfx_text_width(tf, title) + 4;
+                int32_t room = w - 12 - new_w - 10 - search_w - 12 - 3 * (tab_w + 2) - 16 -
+                               title_x;
+                int32_t least = gfx_text_width(bf, "Search events") + 2 * 12;
+                int32_t spare = search_w > least ? search_w - least : 0;
+                int32_t give = want - room;
+                if (give > 0)
+                    search_w -= give < spare ? give : spare;
+            }
+        }
+        int32_t tabs_x = w - 12 - new_w - 10 - search_w - 12 - 3 * (tab_w + 2);
         int32_t title_w = tabs_x - 16 - title_x;
         kui_stack(ui, KUI_KEY("toolbar"), .width = KUI_GROW, .height = KUI_FIXED(TOOLBAR_H),
                   .background = KUI_TOKEN(KUI_C_TOOLBAR)) {
@@ -546,8 +570,6 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
                            .mark = KUI_MARK_CHEVRON_RIGHT, .name = "Later", .msg = MSG_NEXT,
                            .width = KUI_FIXED(30), .height = KUI_FIXED(LOOK_BUTTON_H));
                 kui_box(ui, .width = KUI_FIXED(10));
-                char title[80];
-                title_text(title, sizeof title);
                 kui_text(ui, title_w > 40 ? title : "", KUI_KEY("title"),
                          .width = KUI_FIXED(title_w > 0 ? title_w : 0),
                          .font = KUI_FONT(KUI_F_TITLE));
@@ -556,7 +578,7 @@ void calendar_view(kui_ui *ui, const void *state, void *user)
                 for (int v = 0; v < VIEW_COUNT; v++) {
                     kui_tab(ui, names[v], KUI_KEY_N("view", (uint64_t)v), .msg = MSG_VIEW + v,
                             .checked = app.view == (enum view)v && app.search[0] == '\0',
-                            .width = KUI_FIXED(60), .height = KUI_FIXED(LOOK_BUTTON_H),
+                            .width = KUI_FIXED(tab_w), .height = KUI_FIXED(LOOK_BUTTON_H),
                             .template_id = tab_template);
                     kui_box(ui, .width = KUI_FIXED(v < VIEW_COUNT - 1 ? 2 : 14));
                 }

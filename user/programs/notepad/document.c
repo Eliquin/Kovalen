@@ -151,7 +151,8 @@ void doc_mark_written(struct document *doc)
     doc->written_point = doc->undo_position;
     doc->written_lost = false;
     doc->written_eol = doc->eol;
-    doc->written_bom = doc->bom;
+    doc->written_encoding = doc->encoding;
+    doc->written_no_bom = doc->no_bom;
 }
 
 /* That save completed: the file holds the text as it was when written,
@@ -164,7 +165,9 @@ void doc_mark_saved_written(struct document *doc)
     }
     doc->save_point = doc->written_point;
     doc->save_point_lost = false;
-    doc->format_changed = doc->eol != doc->written_eol || doc->bom != doc->written_bom;
+    doc->format_changed = doc->eol != doc->written_eol ||
+                          doc->encoding != doc->written_encoding ||
+                          doc->no_bom != doc->written_no_bom;
 }
 
 bool doc_modified(const struct document *doc)
@@ -650,12 +653,35 @@ int doc_set_line_ending(struct document *doc, enum line_ending eol)
     return 0;
 }
 
-void doc_set_bom(struct document *doc, bool bom)
+void doc_set_encoding(struct document *doc, enum text_encoding encoding)
 {
-    if (doc->bom != bom) {
-        doc->bom = bom;
+    if ((unsigned)encoding < ENC_COUNT && (doc->encoding != encoding || doc->no_bom)) {
+        doc->encoding = encoding;
+        doc->no_bom = false;            /* chosen: written the usual way */
         doc->format_changed = true;
     }
+}
+
+void doc_encode_problem(const struct document *doc, char *out, size_t size)
+{
+    size_t at = doc->encode_bad < doc_length(doc) ? (size_t)doc->encode_bad : 0;
+    char bytes[8] = { 0 };
+    size_t n = 0;
+    for (; n < 4 && at + n < doc_length(doc); n++)
+        bytes[n] = (char)tb_byte(&doc->text, at + n);
+    size_t one;
+    uint32_t c = utf8_decode(bytes, n, &one);
+    char line[32];
+    snprintf(line, sizeof line, "%lu", (unsigned long)tb_line_of(&doc->text, at) + 1);
+    if (c == 0xFFFD && one == 1 && n > 0 && (uint8_t)bytes[0] >= 0x80)
+        snprintf(out, size, "line %s has a byte that isn't text (%02X)", line,
+                 (unsigned)(uint8_t)bytes[0]);
+    else if (c < 0x20 || one == 0)
+        snprintf(out, size, "line %s has a character it can't hold (U+%04lX)", line,
+                 (unsigned long)c);
+    else
+        snprintf(out, size, "line %s has \u201C%.*s\u201D (U+%04lX), which it can't hold",
+                 line, (int)one, bytes, (unsigned long)c);
 }
 
 int doc_backspace(struct document *doc)
@@ -762,11 +788,22 @@ void doc_replace_text(struct document *doc, struct text_buffer *text)
 uint64_t doc_file_size(const struct document *doc)
 {
     uint64_t size = doc_length(doc);
+    if (doc->encoding != ENC_UTF8 && doc->encoding != ENC_UTF8_BOM) {
+        /* Count the characters' bytes in that encoding, piece by piece
+         * (encoding_size takes pieces cut anywhere). */
+        size = 0;
+        for (size_t pos = 0, n; pos < doc_length(doc); pos += n) {
+            const char *p = tb_chunk(&doc->text, pos, &n);
+            if (n == 0)
+                break;
+            size += encoding_size(doc->encoding, p, n);
+        }
+    }
+    uint64_t unit = doc->encoding == ENC_UTF16LE || doc->encoding == ENC_UTF16BE ? 2 : 1;
     if (doc->eol == EOL_CRLF)         /* (a CR file: one '\r' per '\n') */
-        size += tb_lines(&doc->text) - 1;   /* a '\r' before each '\n' */
-    if (doc->bom)
-        size += 3;
-    return size;
+        size += unit * (tb_lines(&doc->text) - 1);  /* a '\r' before each '\n' */
+    uint8_t bom[3];
+    return size + (doc->no_bom ? 0 : encoding_bom(doc->encoding, bom));
 }
 
 const char *path_base_name(const char *path)

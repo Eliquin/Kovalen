@@ -1850,6 +1850,134 @@ static void test_window_scene(void)
  * two share the tag name "command"). */
 int command_run_capture(const char *const *argv, size_t argc, char *output, size_t size);
 
+/* K551: the other views of `files --json` - the Trash with each item's
+ * origin, Starred and Recent (from a settings folder of the test's own),
+ * a search of a tree - and the refusals of wrong calls. Keys are only
+ * added: the plain folder view says "view":"folder" and keeps the rest. */
+static void test_json_views(void)
+{
+    static char out[16384];
+    struct op_report r;
+    report_init(&r);
+    char trash[FILE_PATH_MAX];
+    strlcpy(trash, at("json-trash"), sizeof trash);
+    bool made = dir_create(at("jv")) == 0 && dir_create(at("jv/deep")) == 0 &&
+                dir_create(at("jv/deep/er")) == 0 &&
+                write_file(at("jv/Report one.txt"), "12345", 5) == 0 &&
+                write_file(at("jv/deep/er/old report.md"), "x", 1) == 0 &&
+                write_file(at("jv/deep/other.txt"), "y", 1) == 0 &&
+                write_file(at("jv/gone.txt"), "bye", 3) == 0;
+    CHECK(made, "make the JSON views' folders");
+    if (!made)
+        return;
+
+    /* The Trash: each item with the path it came from. */
+    char gone[FILE_PATH_MAX];
+    strlcpy(gone, at("jv/gone.txt"), sizeof gone);
+    CHECK(trash_put(trash, gone, NULL, 0, &r, NULL) == 0, "trash a file for the JSON");
+    const char *tr[] = { "files", "--json", "--trash", trash };
+    int code = command_run_capture(tr, 4, out, sizeof out);
+    char want[FILE_PATH_MAX + 32];
+    snprintf(want, sizeof want, "\"origin\":\"%s\"", gone);
+    CHECK(code == 0 && strstr(out, "\"view\":\"trash\"") != NULL &&
+          strstr(out, "{\"name\":\"gone.txt\",\"kind\":\"text\"") != NULL &&
+          strstr(out, want) != NULL && strstr(out, "\"files\":1,") != NULL,
+          "the Trash with its origin: %d %s", code, out);
+    /* A damaged note: origin null, the item still listed. */
+    char info[FILE_PATH_MAX];
+    snprintf(info, sizeof info, "%s/info/gone.txt.trashinfo", trash);
+    CHECK(write_file(info, "[Trash Info]\nPath=nowhere\n", 26) == 0, "damage the note");
+    code = command_run_capture(tr, 4, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"origin\":null") != NULL,
+          "a damaged note: origin null: %d %s", code, out);
+    /* A Trash folder that isn't there (given by name): an error, said. */
+    const char *no_trash[] = { "files", "--json", "--trash", at("no-such-trash") };
+    code = command_run_capture(no_trash, 4, out, sizeof out);
+    CHECK(code == 1 && strstr(out, "\"ok\":false") != NULL, "a missing Trash: %d %s", code,
+          out);
+
+    /* Starred and Recent from a settings folder of our own; Notepad's
+     * recent files come after Files' own, and a path that is gone is
+     * left out. */
+    char conf[FILE_PATH_MAX];
+    strlcpy(conf, at("json-settings"), sizeof conf);
+    CHECK(dir_create(conf) == 0, "the JSON settings folder");
+    char report[FILE_PATH_MAX], deep[FILE_PATH_MAX], other[FILE_PATH_MAX];
+    strlcpy(report, at("jv/Report one.txt"), sizeof report);
+    strlcpy(deep, at("jv/deep"), sizeof deep);
+    strlcpy(other, at("jv/deep/other.txt"), sizeof other);
+    struct settings *fs = settings_open_in(conf, "files");
+    struct settings *np = settings_open_in(conf, "notepad");
+    const char *starred_list[] = { deep, at("jv/never-was.txt") };
+    const char *recent_list[] = { report };
+    const char *notepad_list[] = { other, report };
+    CHECK(fs != NULL && np != NULL &&
+          settings_set_list(fs, "starred", "items", starred_list, 2) == 0 &&
+          settings_set_list(fs, "recent", "files", recent_list, 1) == 0 &&
+          settings_set_list(np, "recent", "files", notepad_list, 2) == 0 &&
+          settings_save(fs) == 0 && settings_save(np) == 0, "write the test's lists");
+    settings_close(fs);
+    settings_close(np);
+    const char *st[] = { "files", "--json", "--starred", "--settings", conf };
+    code = command_run_capture(st, 5, out, sizeof out);
+    snprintf(want, sizeof want, "\"path\":\"%s\"", deep);
+    CHECK(code == 0 && strstr(out, "\"view\":\"starred\",\"folder\":null") != NULL &&
+          strstr(out, "{\"name\":\"deep\",\"kind\":\"folder\"") != NULL &&
+          strstr(out, want) != NULL && strstr(out, "never-was") == NULL &&
+          strstr(out, "\"folders\":1,\"files\":0,") != NULL,
+          "Starred, a gone path left out: %d %s", code, out);
+    const char *rc[] = { "files", "--json", "--recent", "--settings", conf };
+    code = command_run_capture(rc, 5, out, sizeof out);
+    const char *first = strstr(out, "\"name\":\"Report one.txt\"");
+    const char *second = strstr(out, "\"name\":\"other.txt\"");
+    CHECK(code == 0 && strstr(out, "\"view\":\"recent\"") != NULL && first != NULL &&
+          second != NULL && first < second && strstr(out, "\"files\":2,") != NULL &&
+          strstr(first + 1, "\"name\":\"Report one.txt\"") == NULL,
+          "Recent: ours, then Notepad's, each once: %d %s", code, out);
+
+    /* A search of the tree: any case, into subfolders, with full paths
+     * and the walk's counts. */
+    const char *se[] = { "files", "--json", "--search", "REPORT", at("jv") };
+    code = command_run_capture(se, 5, out, sizeof out);
+    snprintf(want, sizeof want, "\"path\":\"%s\"", at("jv/deep/er/old report.md"));
+    CHECK(code == 0 && strstr(out, "\"view\":\"search\"") != NULL &&
+          strstr(out, "\"query\":\"REPORT\"") != NULL &&
+          strstr(out, "\"name\":\"Report one.txt\"") != NULL && strstr(out, want) != NULL &&
+          strstr(out, "other.txt") == NULL && strstr(out, "\"files\":2,") != NULL &&
+          strstr(out, "\"searched\":3,\"unreadable\":0,\"truncated\":false") != NULL,
+          "search: two matches in three folders: %d %s", code, out);
+    const char *se_none[] = { "files", "--json", "--search", "zzz-nothing", at("jv") };
+    code = command_run_capture(se_none, 5, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"items\":[]") != NULL, "search: no match: %d %s", code,
+          out);
+    const char *se_missing[] = { "files", "--json", "--search", "x", at("jv/not-there") };
+    code = command_run_capture(se_missing, 5, out, sizeof out);
+    CHECK(code == 1 && strstr(out, "\"errno\":2") != NULL, "search of nothing: %d %s", code,
+          out);
+
+    /* The plain view keeps its keys and adds "view". */
+    const char *plain[] = { "files", "--json", at("jv") };
+    code = command_run_capture(plain, 3, out, sizeof out);
+    CHECK(code == 0 && strstr(out, "\"view\":\"folder\",\"folder\":") != NULL &&
+          strstr(out, "\"volume\":{") != NULL && strstr(out, "\"path\"") == NULL,
+          "the folder view: %d %s", code, out);
+
+    /* Wrong calls: refused, the JSON says so. */
+    static const char *const wrong[][6] = {
+        { "files", "--json", "--trash", "--recent" },
+        { "files", "--json", "--search" },
+        { "files", "--json", "--settings", "/config" },
+        { "files", "--json", "--recent", "/tmp" },
+        { "files", "--json", "--bogus" },
+    };
+    static const size_t wrong_argc[] = { 4, 3, 4, 4, 3 };
+    for (size_t i = 0; i < sizeof wrong_argc / sizeof wrong_argc[0]; i++) {
+        code = command_run_capture(wrong[i], wrong_argc[i], out, sizeof out);
+        CHECK(code == 2 && strstr(out, "\"ok\":false") != NULL, "wrong call %lu refused: %d %s",
+              (unsigned long)i, code, out);
+    }
+}
+
 /* `files --json`: what an agent reads instead of the window. Run as a
  * program (as an agent would), its output captured: the folder's items
  * with hostile names escaped, a missing folder said, wrong calls refused. */
@@ -1895,6 +2023,9 @@ static void test_json(void)
     const char *help[] = { "files", "--help" };
     code = command_run_capture(help, 2, out, sizeof out);
     CHECK(code == 0 && strstr(out, "files --json [FOLDER]") != NULL, "--help: %d %s", code, out);
+    CHECK(strstr(out, "--trash") != NULL && strstr(out, "--search") != NULL,
+          "--help names the other views: %s", out);
+    test_json_views();
 }
 
 static void test_window_files(void)

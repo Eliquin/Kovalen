@@ -6,9 +6,17 @@
  * gap buffer (tb_adopt) - no second copy. Before that, a few things are
  * worked out from the bytes:
  *
- *   - A UTF-8 "byte order mark" (EF BB BF) at the very start is taken off
- *     and remembered, and written back when saving. Windows tools like to
- *     add one; showing it as a strange first character would be wrong.
+ *   - THE ENCODING (encoding.c, K559). A byte order mark at the very
+ *     start - UTF-8's EF BB BF, UTF-16's FF FE or FE FF - is taken off and
+ *     remembered, and written back when saving. Without one the file is
+ *     UTF-8, unless every sign says UTF-16 (encoding_detect is strict:
+ *     a guess that is wrong would show nonsense), or it isn't UTF-8 and
+ *     holds no UTF-8 character at all: an old Windows file, Windows-1252.
+ *     A UTF-16 or Windows-1252 file is turned into UTF-8 for editing (a
+ *     new block; the file's own is freed) and back into its encoding
+ *     when saved - byte for byte as it was, encoding.h says how. A file
+ *     with a UTF-16 byte order mark and an odd length is not UTF-16:
+ *     it is opened as it is, bytes unchanged.
  *   - LINE ENDINGS. If every '\n' is preceded by '\r' (a Windows file),
  *     the '\r's are removed and put back when saving: the editor works
  *     with '\n' only. If every line ends in a lone '\r' (a classic Mac
@@ -20,8 +28,9 @@
  *     It is opened READ-ONLY with a warning: typing into a binary file is
  *     almost always a mistake. Its bytes are kept exactly, so "Save as"
  *     still writes an identical copy.
- *   - Bytes that aren't valid UTF-8 (an old Latin-1 file, say) are shown
- *     as replacement characters, with a warning - but kept as they are.
+ *   - Bytes that aren't valid UTF-8 (a damaged file, a lone UTF-16
+ *     surrogate) are shown as replacement characters, with a warning -
+ *     but kept as they are.
  *   - A file Notepad may read but not write (read-only, or on a read-only
  *     disk) opens normally, marked so: Save then goes to "Save as".
  *
@@ -69,6 +78,7 @@ const char *np_error_text(int error)
     case EINVAL:        return "That is not a valid file name.";
     case EXDEV:         return "The file can't be moved between disks.";
     case EMFILE:        return "Too many files are open.";
+    case EILSEQ:        return "The text has characters the chosen encoding can't hold.";
     default:            return error_name(error < 0 ? error : -error);
     }
 }
@@ -301,12 +311,36 @@ int doc_load_handle(struct document *doc, int handle, const char *path, char *de
         return err;
     }
 
-    /* The byte order mark. */
-    bool bom = length >= 3 && (uint8_t)data[0] == 0xEF && (uint8_t)data[1] == 0xBB &&
-               (uint8_t)data[2] == 0xBF;
-    if (bom) {
-        memmove(data, data + 3, length - 3);
-        length -= 3;
+    /* The encoding and its byte order mark. */
+    size_t bom = 0;
+    enum text_encoding encoding = encoding_detect((const uint8_t *)data, length, &bom);
+    if (encoding == ENC_UTF8 || encoding == ENC_UTF8_BOM) {
+        memmove(data, data + bom, length - bom);
+        length -= bom;
+    } else {
+        /* Into UTF-8, in a block of its own with room for the gap. */
+        size_t most = encoding_decoded_max(encoding, length - bom);
+        size_t room = most + most / 8 + 4096;
+        char *text = most <= 3 * limit ? np_malloc(room) : NULL;
+        if (text == NULL) {
+            free(data);
+            snprintf(detail, detail_size, "Notepad can't open %s. %s", path_base_name(path),
+                     np_error_text(-ENOMEM));
+            return -ENOMEM;
+        }
+        long decoded = encoding_decode(encoding, (const uint8_t *)data + bom, length - bom,
+                                       text);
+        if (decoded < 0) {
+            /* A UTF-16 byte order mark on an odd length: not UTF-16.
+             * Taken as it is (UTF-8 rules: every byte kept). */
+            free(text);
+            encoding = ENC_UTF8;
+        } else {
+            free(data);
+            data = text;
+            length = (size_t)decoded;
+            capacity = room;
+        }
     }
 
     /* One pass to learn about the bytes, then the line endings. */
@@ -343,7 +377,8 @@ int doc_load_handle(struct document *doc, int handle, const char *path, char *de
     doc_replace_text(doc, &text);
     strlcpy(doc->path, path, sizeof doc->path);
     doc->eol = eol;
-    doc->bom = bom;
+    doc->encoding = encoding;
+    doc->no_bom = (encoding == ENC_UTF16LE || encoding == ENC_UTF16BE) && bom == 0;
     doc->binary = c.nuls > 0;
     doc->read_only = c.nuls > 0;
     doc->invalid_utf8 = c.invalid;
@@ -356,6 +391,11 @@ int doc_load_handle(struct document *doc, int handle, const char *path, char *de
                  "%s does not look like a text file (it contains NUL bytes). It was opened "
                  "read-only, so it can't be damaged by accident; \"Save as\" still writes an "
                  "exact copy.", path_base_name(path));
+    else if (c.invalid > 0 && (encoding == ENC_UTF16LE || encoding == ENC_UTF16BE))
+        snprintf(detail, detail_size,
+                 "%s contains 16-bit values that are not UTF-16 text (a surrogate without its "
+                 "partner), shown as \xEF\xBF\xBD. They are kept unchanged when saving.",
+                 path_base_name(path));
     else if (c.invalid > 0)
         snprintf(detail, detail_size,
                  "%s contains %lu byte%s that %s not valid UTF-8 text, shown as \xEF\xBF\xBD. "
@@ -386,18 +426,49 @@ static int write_all(int handle, const char *data, size_t length)
     return 0;
 }
 
+/* The bytes of `n` going out, in the document's encoding (through
+ * `enc`); -EILSEQ, with doc->encode_bad set, at text it can't hold. */
+static int write_encoded(struct document *doc, int handle, struct text_encoder *enc,
+                         const char *p, size_t n)
+{
+    static uint8_t out[2 * 16 * 1024 + 4];
+    while (n > 0) {
+        size_t take = n < 16 * 1024 ? n : 16 * 1024;
+        uint64_t bad = 0;
+        long put = encoder_put(enc, p, take, out, &bad);
+        if (put < 0) {
+            doc->encode_bad = bad;
+            return -EILSEQ;
+        }
+        int err = write_all(handle, (const char *)out, (size_t)put);
+        if (err < 0)
+            return err;
+        p += take;
+        n -= take;
+    }
+    return 0;
+}
+
 /*
- * The document's bytes as they go into the file: BOM, then the text with
- * "\r\n" (CRLF) or '\r' (CR) for each '\n'. Runs without a line break are
- * written as they are; converted text goes through a fixed staging block,
- * so saving needs no memory however big the text is.
+ * The document's bytes as they go into the file: the byte order mark,
+ * then the text with "\r\n" (CRLF) or '\r' (CR) for each '\n', in its
+ * encoding. UTF-8 runs without a line break are written as they are;
+ * converted text goes through fixed staging blocks, so saving needs no
+ * memory however big the text is. The encoder counts the bytes it was
+ * given, so a place it can't write is found back in the text by taking
+ * the '\r's added before it away.
  */
-int doc_write_contents(const struct document *doc, int handle)
+int doc_write_contents(struct document *doc, int handle)
 {
     static char staging[64 * 1024];
     int err = 0;
-    if (doc->bom)
-        err = write_all(handle, "\xEF\xBB\xBF", 3);
+    uint8_t bom[3];
+    size_t bom_size = doc->no_bom ? 0 : encoding_bom(doc->encoding, bom);
+    if (bom_size > 0)
+        err = write_all(handle, (const char *)bom, bom_size);
+    struct text_encoder enc;
+    encoder_start(&enc, doc->encoding);
+    bool plain = doc->encoding == ENC_UTF8 || doc->encoding == ENC_UTF8_BOM;
     size_t pos = 0, length = doc_length(doc);
     bool convert = doc->eol == EOL_CRLF || doc->eol == EOL_CR;
     while (err == 0 && pos < length) {
@@ -408,7 +479,9 @@ int doc_write_contents(const struct document *doc, int handle)
         if (n > 1024 * 1024)
             n = 1024 * 1024;            /* one write call need not be huge */
         if (!convert) {
-            err = write_all(handle, p, n);
+            /* The encoder is given the text itself: its offsets are
+             * the text's. */
+            err = plain ? write_all(handle, p, n) : write_encoded(doc, handle, &enc, p, n);
             pos += n;
             continue;
         }
@@ -428,8 +501,37 @@ int doc_write_contents(const struct document *doc, int handle)
                 staging[used++] = '\n';
             i++;
         }
-        err = write_all(handle, staging, used);
+        if (plain) {
+            err = write_all(handle, staging, used);
+        } else {
+            uint64_t before = enc.offset;
+            err = write_encoded(doc, handle, &enc, staging, used);
+            if (err == -EILSEQ) {
+                /* Back to the text's offset. A character cut at the last
+                 * block's end began before this block (no line break in
+                 * it, so one byte for one); in this block, every '\n'
+                 * before the bad place is one we added (CRLF: the text's
+                 * '\n' became "\r\n"; CR adds nothing). */
+                if (doc->encode_bad < before) {
+                    doc->encode_bad = pos - (size_t)(before - doc->encode_bad);
+                } else {
+                    size_t into = (size_t)(doc->encode_bad - before), made = 0;
+                    for (size_t k = 0; k < into && doc->eol == EOL_CRLF; k++)
+                        made += staging[k] == '\n';
+                    doc->encode_bad = pos + into - made;
+                }
+            }
+        }
         pos += i;
+    }
+    if (err == 0 && !plain) {
+        uint64_t bad = 0;
+        if (encoder_finish(&enc, NULL, &bad) < 0) {
+            /* A character cut short at the very end (no line break in
+             * it): as many bytes before the text's end. */
+            doc->encode_bad = length - (size_t)(enc.offset - bad);
+            err = -EILSEQ;
+        }
     }
     return err;
 }
@@ -457,8 +559,16 @@ int doc_save(struct document *doc, const char *path, char *detail, size_t detail
         err = -ENOSPC;                  /* self-test: "the disk is full" */
     if (err < 0) {
         file_save_abort(&save);
-        snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
-                 name, np_error_text(err));
+        if (err == -EILSEQ) {
+            char where[160];
+            doc_encode_problem(doc, where, sizeof where);
+            snprintf(detail, detail_size, "Notepad can't save %s as %s: %s. Choose another "
+                     "encoding in the Format menu (UTF-8 holds everything). The file was not "
+                     "changed.", name, encoding_name(doc->encoding), where);
+        } else {
+            snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
+                     name, np_error_text(err));
+        }
         return err;
     }
     /* 2. and 3. Synced, then in the old file's place in one step (with

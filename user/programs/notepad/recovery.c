@@ -18,12 +18,15 @@
  *
  * THE FORMAT is a few header lines, an empty line, then the text exactly
  * as the editor holds it (lines ending in '\n'; the file's own line
- * ending and byte order mark are in the header):
+ * ending, byte order mark and encoding - enum text_encoding, K559 - are
+ * in the header; a file from before K559 has no encoding line, and its
+ * bom line says UTF-8 with or without the mark):
  *
  *     KOVALEN-NOTEPAD-RECOVERY 1
  *     path=/disk/notes.txt
  *     eol=1
  *     bom=0
+ *     encoding=0
  *     saved=1765123456
  *     length=12345
  *
@@ -103,8 +106,11 @@ int recovery_job_start(struct recovery_job *job, const struct document *doc, con
     int64_t now = 0;
     unix_time(&now);
     char header[HEADER_MAX];
-    int n = snprintf(header, sizeof header, MAGIC "path=%s\neol=%d\nbom=%d\nsaved=%ld\n"
-                     "length=%lu\n\n", doc->path, (int)doc->eol, doc->bom ? 1 : 0, (long)now,
+    int n = snprintf(header, sizeof header, MAGIC "path=%s\neol=%d\nbom=%d\nencoding=%d\n"
+                     "saved=%ld\nlength=%lu\n\n", doc->path, (int)doc->eol,
+                     doc->encoding == ENC_UTF8_BOM ||
+                         ((doc->encoding == ENC_UTF16LE || doc->encoding == ENC_UTF16BE) &&
+                          !doc->no_bom) ? 1 : 0, (int)doc->encoding, (long)now,
                      (unsigned long)doc_length(doc));
     err = n > 0 && (size_t)n < sizeof header ? write_all(job->handle, header, (size_t)n)
                                              : -ENAMETOOLONG;
@@ -225,7 +231,7 @@ static int64_t parse_number(const char *s, bool *ok)
 /* Read and check a recovery file's header. On success *text_offset is
  * where the text starts, and eol / bom are filled. */
 static int read_header(int handle, struct recovery_info *out, size_t *text_offset,
-                       enum line_ending *eol, bool *bom)
+                       enum line_ending *eol, enum text_encoding *encoding, bool *no_bom)
 {
     char header[HEADER_MAX];
     long n = file_read(handle, header, sizeof header);
@@ -247,6 +253,13 @@ static int read_header(int handle, struct recovery_info *out, size_t *text_offse
     if (!header_value(&p, end, "bom", number, sizeof number))
         return -EINVAL;
     int64_t b = parse_number(number, &ok2);
+    int64_t enc = b == 1 ? ENC_UTF8_BOM : ENC_UTF8;
+    if (header_value(&p, end, "encoding", number, sizeof number)) {
+        bool ok;
+        enc = parse_number(number, &ok);
+        if (!ok || enc < 0 || enc >= ENC_COUNT)
+            return -EINVAL;
+    }
     if (!header_value(&p, end, "saved", number, sizeof number))
         return -EINVAL;
     out->saved = parse_number(number, &ok3);
@@ -258,7 +271,9 @@ static int read_header(int handle, struct recovery_info *out, size_t *text_offse
         return -EINVAL;
     *text_offset = (size_t)(p + 1 - header);
     *eol = (enum line_ending)e;
-    *bom = b == 1;
+    *encoding = (enum text_encoding)enc;
+    /* For UTF-16 the bom line says whether the file had its mark. */
+    *no_bom = (enc == ENC_UTF16LE || enc == ENC_UTF16BE) && b == 0;
     return 0;
 }
 
@@ -274,8 +289,9 @@ int recovery_read_info(const char *file, struct recovery_info *out)
         return handle;
     size_t offset;
     enum line_ending eol;
-    bool bom;
-    err = read_header(handle, out, &offset, &eol, &bom);
+    enum text_encoding encoding;
+    bool no_bom;
+    err = read_header(handle, out, &offset, &eol, &encoding, &no_bom);
     handle_close(handle);
     if (err < 0)
         return err;
@@ -293,14 +309,15 @@ int recovery_load(struct document *doc, const char *file, char *detail, size_t d
     int handle = -1;
     size_t offset = 0;
     enum line_ending eol = EOL_LF;
-    bool bom = false;
+    enum text_encoding encoding = ENC_UTF8;
+    bool no_bom = false;
     if (err == 0) {
         handle = file_open(file, FILE_READ);
         if (handle < 0)
             err = handle;
     }
     if (err == 0)
-        err = read_header(handle, &info, &offset, &eol, &bom);
+        err = read_header(handle, &info, &offset, &eol, &encoding, &no_bom);
     char *data = NULL;
     size_t length = (size_t)info.length, capacity = length + length / 8 + 4096;
     if (err == 0 && file_seek(handle, (int64_t)offset, SEEK_SET) < 0)
@@ -335,7 +352,8 @@ int recovery_load(struct document *doc, const char *file, char *detail, size_t d
     doc_replace_text(doc, &text);
     strlcpy(doc->path, info.path, sizeof doc->path);
     doc->eol = eol;
-    doc->bom = bom;
+    doc->encoding = encoding;
+    doc->no_bom = no_bom;
     doc->invalid_utf8 = 0;
     /* It is not what is on the disk: modified until saved. */
     doc->save_point_lost = true;

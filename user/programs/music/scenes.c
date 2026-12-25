@@ -312,6 +312,20 @@ int music_scene(int which, struct gfx_surface *out)
         app.selected = scene_row_titled("Harbour Lights");
         dialog_properties(app.selected);
         break;
+    case MUSIC_SCENE_SONGS_TEXT_150: {
+        /* what the runner does when the person's text size is 150% */
+        struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+        k.text_size = 150;
+        int f = kui_app_follow(a, &k, kui_system_theme(k.dark));
+        if (f < 0) {
+            scene_close(a);
+            free(pixels);
+            memset(out, 0, sizeof *out);
+            return f;
+        }
+        app.selected = scene_row_titled("Ferry at Dawn");
+        break;
+    }
     default:
         dialog_folders();
         break;

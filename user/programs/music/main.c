@@ -999,7 +999,7 @@ void music_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         case MSG_WIDTH:
             if (m->what == KUI_WHAT_SIZE) {
                 app.main_w = points(m->value);
-                app.window_w = app.main_w + SIDE_W;
+                app.window_w = app.main_w + (app.side_w > 0 ? app.side_w : SIDE_W);
             }
             break;
         case MSG_HEIGHT:

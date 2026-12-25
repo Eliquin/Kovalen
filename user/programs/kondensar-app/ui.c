@@ -24,6 +24,7 @@
  * element, so a screen reader or an agent sees the same window.
  */
 #include "kzapp.h"
+#include "kui_textgrow.h"
 
 #define SHEET_W     520
 #define CREATE_W    580
@@ -89,7 +90,20 @@ void level_text(const struct create_form *c, char *out, size_t size)
                  c->level == 0 ? " (store)" : c->level == 9 ? " (smallest)" : "");
 }
 
-/* The width of `text` in font f at 100% (points). */
+/* The Size, Packed and Modified columns: NUMBER_W and DATE_W at 100%
+ * text, wider by what their words grow at a bigger text size (K583:
+ * at 150% they ran together). Worked out once a view (kz_view). */
+static int32_t number_w = NUMBER_W, date_w = DATE_W;
+
+static void column_widths(kui_ui *ui)
+{
+    char date[40];
+    format_date(1798761540, date, sizeof date);    /* 31 December 2026, 23:59 */
+    number_w = kui_text_grown(ui, KUI_F_BODY, "1023.9 MB", NUMBER_W);
+    date_w = kui_text_grown(ui, KUI_F_BODY, date, DATE_W);
+}
+
+/* The width of `text` in font f at the window's text size (points). */
 static int32_t text_w(kui_ui *ui, enum kui_font_token f, const char *text)
 {
     return gfx_text_width(kui_theme_font(kui_get_theme(ui), f, 100), text);
@@ -147,14 +161,14 @@ static void header(kui_ui *ui, bool show_date)
                 .pad = { .left = 12, .right = 12 + LOOK_SCROLLBAR_SIZE }) {
             kui_text(ui, "Name", .width = KUI_GROW, .height = KUI_GROW,
                      .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_3));
-            kui_text(ui, "Size", .width = KUI_FIXED(NUMBER_W), .height = KUI_GROW,
+            kui_text(ui, "Size", .width = KUI_FIXED(number_w), .height = KUI_GROW,
                      .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
                      .color = KUI_TOKEN(KUI_C_TEXT_3));
-            kui_text(ui, "Packed", .width = KUI_FIXED(NUMBER_W), .height = KUI_GROW,
+            kui_text(ui, "Packed", .width = KUI_FIXED(number_w), .height = KUI_GROW,
                      .text_align = KUI_END, .font = KUI_FONT(KUI_F_CAPTION),
                      .color = KUI_TOKEN(KUI_C_TEXT_3));
             if (show_date)
-                kui_text(ui, "Modified", .width = KUI_FIXED(DATE_W), .height = KUI_GROW,
+                kui_text(ui, "Modified", .width = KUI_FIXED(date_w), .height = KUI_GROW,
                          .pad = { .left = 20 }, .font = KUI_FONT(KUI_F_CAPTION),
                          .color = KUI_TOKEN(KUI_C_TEXT_3));
         }
@@ -278,14 +292,14 @@ static void tree_list(kui_ui *ui, bool show_date)
                 kui_text(ui, name, KUI_KEY("name"), .width = KUI_GROW, .height = KUI_GROW,
                          .pad = { .right = 8 },
                          .color = KUI_TOKEN(warn ? KUI_C_WARNING : KUI_C_TEXT));
-                kui_text(ui, size, KUI_KEY("size"), .width = KUI_FIXED(NUMBER_W),
+                kui_text(ui, size, KUI_KEY("size"), .width = KUI_FIXED(number_w),
                          .height = KUI_GROW, .text_align = KUI_END,
                          .color = KUI_TOKEN(KUI_C_TEXT_2));
-                kui_text(ui, packed, KUI_KEY("packed"), .width = KUI_FIXED(NUMBER_W),
+                kui_text(ui, packed, KUI_KEY("packed"), .width = KUI_FIXED(number_w),
                          .height = KUI_GROW, .text_align = KUI_END,
                          .color = KUI_TOKEN(KUI_C_TEXT_3));
                 if (show_date)
-                    kui_text(ui, date, KUI_KEY("date"), .width = KUI_FIXED(DATE_W),
+                    kui_text(ui, date, KUI_KEY("date"), .width = KUI_FIXED(date_w),
                              .height = KUI_GROW, .text_align = KUI_END,
                              .color = KUI_TOKEN(KUI_C_TEXT_3));
             }
@@ -614,7 +628,8 @@ void kz_view(kui_ui *ui, const void *state, void *user)
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'q'));
     kui_command(ui, KUI_KEY("close"), .name = "Close the window", .msg = MSG_CLOSE,
                 .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, 'w'));
-    bool show_date = w >= 640;
+    column_widths(ui);
+    bool show_date = w >= 640 + (number_w - NUMBER_W) * 2 + (date_w - DATE_W);
     kui_column(ui, KUI_KEY("kondensar"), .width = KUI_FIXED(w), .height = KUI_FIXED(h),
                .background = KUI_TOKEN(KUI_C_WINDOW)) {
         tool_bar(ui);

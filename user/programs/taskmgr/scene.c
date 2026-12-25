@@ -332,6 +332,7 @@ int taskmgr_scene(int which, struct gfx_surface *out)
     switch (which) {
     case TASKMGR_SCENE_PROCESSES:
     case TASKMGR_SCENE_CONTRAST:
+    case TASKMGR_SCENE_TEXT_150:
         app.selected_pid = 107;         /* notepad */
         break;
     case TASKMGR_SCENE_MENU:
@@ -370,10 +371,14 @@ int taskmgr_scene(int which, struct gfx_surface *out)
         return r;
     }
     kui_ui *ui = kui_app_ui(a);
-    if (which == TASKMGR_SCENE_CONTRAST) {
-        /* what the runner does when the desktop says high contrast is on */
+    if (which == TASKMGR_SCENE_CONTRAST || which == TASKMGR_SCENE_TEXT_150) {
+        /* what the runner does when the desktop says high contrast is
+         * on, or the text size is 150% */
         struct kui_choices k = *kui_get_choices(ui);
-        k.high_contrast = true;
+        if (which == TASKMGR_SCENE_CONTRAST)
+            k.high_contrast = true;
+        else
+            k.text_size = 150;
         int f = kui_app_follow(a, &k, NULL);    /* the scale, or -errno */
         if (f < 0) {
             scene_close(a);

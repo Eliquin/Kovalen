@@ -1618,7 +1618,11 @@ bool command_enabled(enum command c)
     case CMD_EOL_LF:
     case CMD_EOL_CRLF:
     case CMD_EOL_CR:
-    case CMD_BOM:
+    case CMD_ENC_UTF8:
+    case CMD_ENC_UTF8_BOM:
+    case CMD_ENC_UTF16LE:
+    case CMD_ENC_UTF16BE:
+    case CMD_ENC_CP1252:
     case CMD_TIME_DATE: return !doc->read_only;
     case CMD_ZOOM_IN:  return app.text_size < zoom_sizes[ZOOM_STEPS - 1];
     case CMD_ZOOM_OUT: return app.text_size > zoom_sizes[0];
@@ -1639,7 +1643,11 @@ bool command_checked(enum command c)
     case CMD_EOL_LF:      return doc->eol == EOL_LF;
     case CMD_EOL_CRLF:    return doc->eol == EOL_CRLF;
     case CMD_EOL_CR:      return doc->eol == EOL_CR;
-    case CMD_BOM:         return doc->bom;
+    case CMD_ENC_UTF8:
+    case CMD_ENC_UTF8_BOM:
+    case CMD_ENC_UTF16LE:
+    case CMD_ENC_UTF16BE:
+    case CMD_ENC_CP1252:  return doc->encoding == (enum text_encoding)(c - CMD_ENC_UTF8);
     case CMD_AUTO_INDENT: return app.auto_indent;
     case CMD_SPACES:      return app.insert_spaces;
     default:              return false;
@@ -1749,8 +1757,15 @@ static void execute(enum command command, const struct kui_msg *m)
         changed(first, last, err, true);
         break;
     }
-    case CMD_BOM:
-        doc_set_bom(&app.doc, !app.doc.bom);
+    case CMD_ENC_UTF8:
+    case CMD_ENC_UTF8_BOM:
+    case CMD_ENC_UTF16LE:
+    case CMD_ENC_UTF16BE:
+    case CMD_ENC_CP1252:
+        /* The text stays as it is; the next save writes it this way
+         * (refused, with the place, if the encoding can't hold it). */
+        doc_set_encoding(&app.doc, (enum text_encoding)(command - CMD_ENC_UTF8));
+        view_damage_all(&app.view);
         break;
     case CMD_AUTO_INDENT:
         app.auto_indent = !app.auto_indent;
@@ -2478,8 +2493,17 @@ static void saved(const struct kui_msg *m)
     int err = saving_error < 0 ? saving_error : m->value < 0 ? (int)m->value : 0;
     if (err < 0) {
         char detail[400];
-        snprintf(detail, sizeof detail, "Notepad can't save %s. %s The file was not changed.",
-                 path_base_name(saving_path), np_error_text(err));
+        if (err == -EILSEQ && saving_error == -EILSEQ) {
+            char where[160];
+            doc_encode_problem(&app.doc, where, sizeof where);
+            snprintf(detail, sizeof detail, "Notepad can't save %s as %s: %s. Choose another "
+                     "encoding in the Format menu (UTF-8 holds everything). The file was not "
+                     "changed.", path_base_name(saving_path), encoding_name(app.doc.encoding),
+                     where);
+        } else {
+            snprintf(detail, sizeof detail, "Notepad can't save %s. %s The file was not "
+                     "changed.", path_base_name(saving_path), np_error_text(err));
+        }
         set_status("", false);
         save_failed(err, detail);
         return;

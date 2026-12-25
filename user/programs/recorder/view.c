@@ -271,16 +271,18 @@ static void chosen(struct recorder *r, const struct kui_msg *m)
     if (r->choose_mode == WM_CHOOSE_OPEN) {
         r->choose_request = 0;
         int err = rec_load_file(r, handle, path);
-        handle_close(handle);
+        if (err < 0)
+            handle_close(handle);       /* on success the sound keeps it */
         if (err == 0)
             r->chosen = -1;             /* not one of the list's */
         else if (err != -EINVAL)
             rec_notice(r, true, "%s can't be opened: %s.", path, error_name(err));
         return;
     }
-    /* Save as: the whole sound into the temporary file we were given,
-     * closed, then put in place (or thrown away if writing failed). */
-    int err = rec_write_wav(&r->sound, handle);
+    /* Save as: the chosen file, byte for byte (nothing converted or
+     * lost), into the temporary file we were given, closed, then put in
+     * place (or thrown away if writing failed). */
+    int err = rec_copy_sound(&r->sound, handle);
     handle_close(handle);
     int finish = r->app != NULL ? kui_save_finish(r->app, r->choose_request, err == 0) : 0;
     if (err < 0 || finish < 0) {

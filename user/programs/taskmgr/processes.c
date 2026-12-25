@@ -535,7 +535,8 @@ void processes_view(kui_ui *ui)
     int32_t rows_h = app.body_h - TOTALS_H - HEADER_H - FOOTER_H;
     bool scrollable = rows_h < (int32_t)app.view_count * ROW_H;
     int32_t room = app.body_w - (scrollable ? SCROLL_ROOM : 0);
-    columns_layout(app.columns, room > 0 ? room : 0, widths);
+    columns_layout_sized(app.columns, room > 0 ? room : 0, kui_get_choices(ui)->text_size,
+                         widths);
     struct clock_now now;
     clock_read(&now);
     kui_column(ui, KUI_KEY("processes"), .width = KUI_GROW, .height = KUI_GROW) {

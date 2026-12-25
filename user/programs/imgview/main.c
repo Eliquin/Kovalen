@@ -1537,6 +1537,16 @@ int photos_scene(int which, bool dark, struct gfx_surface *out)
         command_delete();
     if (which == PHOTOS_SCENE_MENUBAR)     /* the menu bar is on by default */
         scene_poke(a, PM_MENU_TITLE, KUI_WHAT_PRESS, 1, ui_menu_title_id(2));
+    if (which == PHOTOS_SCENE_TEXT_150) {
+        /* what the runner does when the person's text size is 150% */
+        struct kui_choices k = *kui_get_choices(kui_app_ui(a));
+        k.text_size = 150;
+        r = kui_app_follow(a, &k, kui_system_theme(dark));
+        if (r < 0) {
+            photos_scene_close(a);
+            return r;
+        }
+    }
     if (which == PHOTOS_SCENE_SLIDESHOW) {
         scene_poke(a, PM_COMMAND, KUI_WHAT_PRESS, CMD_SLIDESHOW, 0);
         app.toast[0] = '\0';

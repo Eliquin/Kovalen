@@ -408,17 +408,33 @@ size_t columns_to_words(uint32_t shown, const char **words, size_t max)
 
 void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COUNT])
 {
+    columns_layout_sized(shown, available, 100, widths);
+}
+
+/* A column's width at `text_size` per cent: its text grows with it
+ * (K583: 150% text cut the numbers); 100 is the width as listed. */
+static int32_t column_width(int c, uint32_t text_size)
+{
+    return (int32_t)(((int64_t)column_info[c].width * text_size + 50) / 100);
+}
+
+void columns_layout_sized(uint32_t shown, int32_t available, uint32_t text_size,
+                          int32_t widths[COLUMN_COUNT])
+{
+    text_size = text_size < 100 ? 100 : text_size > 200 ? 200 : text_size;
+    int32_t name_min = (int32_t)(NAME_MIN_WIDTH * text_size / 100);
+    int32_t name_max = (int32_t)(NAME_MAX_WIDTH * text_size / 100);
     shown |= COLUMN_BIT(COLUMN_NAME);
     bool on[COLUMN_COUNT];
     int32_t fixed = 0;
     for (int c = 0; c < COLUMN_COUNT; c++) {
         on[c] = (shown & COLUMN_BIT(c)) != 0;
         if (on[c])
-            fixed += column_info[c].width;
+            fixed += column_width(c, text_size);
         widths[c] = 0;
     }
     /* Too narrow: leave out the lowest priority column, again and again. */
-    while (available - fixed < NAME_MIN_WIDTH) {
+    while (available - fixed < name_min) {
         int drop = -1;
         for (int c = 1; c < COLUMN_COUNT; c++)
             if (on[c] && (drop < 0 || column_info[c].priority < column_info[drop].priority))
@@ -426,7 +442,7 @@ void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COU
         if (drop < 0)
             break;                      /* only Name left */
         on[drop] = false;
-        fixed -= column_info[drop].width;
+        fixed -= column_width(drop, text_size);
     }
     /* Name takes what is left, up to its maximum; beyond that the others
      * share the extra in proportion to their widths, so a wide window
@@ -435,9 +451,9 @@ void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COU
     if (name_w < 0)
         name_w = 0;
     int32_t extra = 0;
-    if (name_w > NAME_MAX_WIDTH && fixed > 0) {
-        extra = name_w - NAME_MAX_WIDTH;
-        name_w = NAME_MAX_WIDTH;
+    if (name_w > name_max && fixed > 0) {
+        extra = name_w - name_max;
+        name_w = name_max;
     }
     int32_t given = 0;
     int last = COLUMN_NAME;
@@ -447,9 +463,9 @@ void columns_layout(uint32_t shown, int32_t available, int32_t widths[COLUMN_COU
         if (c == COLUMN_NAME) {
             widths[c] = name_w;
         } else {
-            int32_t share = fixed > 0 ? (int32_t)((int64_t)extra * column_info[c].width / fixed)
-                                      : 0;
-            widths[c] = column_info[c].width + share;
+            int32_t own = column_width(c, text_size);
+            int32_t share = fixed > 0 ? (int32_t)((int64_t)extra * own / fixed) : 0;
+            widths[c] = own + share;
             given += share;
         }
         last = c;

@@ -189,10 +189,29 @@ manner of Windows 11's: record, pause, stop with a live level meter and
 the time; the recordings listed newest first (from `~/Recordings`, made
 when missing) with their lengths; play with a position slider; rename,
 delete (asks first), Save as (the system file chooser; the file is put
-in place only when written whole), Open (any 8/16/24-bit PCM WAV, 8-48
-kHz, mono or stereo). Recordings are 48 kHz 16-bit mono WAV, saved with
-a safe save (docs/SAFE_SAVING.md) as "Recording N". At most 30 minutes
-are kept in memory (K665: longer ones streamed to disk).
+in place only when written whole, a copy of the file byte for byte),
+Open (PCM WAV of 8, 16, 24 or 32 bits, IEEE floating-point WAV of 32 or
+64 bits, WAVE_FORMAT_EXTENSIBLE with either, mono or stereo, 8-48 kHz -
+and 88.2, 96, 176.4 or 192 kHz files, played at a half or a quarter of
+their rate, below). Recordings are 48 kHz 16-bit mono WAV, saved with
+a safe save (docs/SAFE_SAVING.md) as "Recording N". A file is
+played from the disk as it plays, a block at a time, never read whole.
+
+- **Long recordings (K665).** A take goes to the disk as it is made, at
+  most 12 hours (what a WAV file's 32-bit sizes can say): into the safe
+  save's temporary file next to "Recording N.wav", its header given the
+  sizes so far and the file synced every 10 seconds. Stop cuts it to
+  whole frames, writes the final sizes, syncs and renames it; a failure
+  there keeps the file (chosen, playable, Save as works) and says so. A
+  full disk stops the take and keeps what was written whole, with a
+  message. A crash or power cut leaves the temporary file playable up
+  to its last sync; the next start finishes such a file - only when its
+  Recorder is no longer running and its header is the Recorder's own -
+  as "Recording N" (or "Recording N (recovered)" if the name was taken)
+  and says so; one shorter than a header is deleted, anything else is
+  left alone. Record with nothing recorded leaves no file. Without a
+  recordings folder the take goes to /tmp and waits for Save as (/tmp
+  is not kept over a restart).
 
 - **Permission.** The first Record asks; the window says "Waiting for
   your answer" until the person answers in the system's window, then
@@ -204,11 +223,33 @@ are kept in memory (K665: longer ones streamed to disk).
   tree (status, time, position). An agent may play, pause, open and list;
   Record, Rename and Delete are the person's (KUI_PERSON_ONLY), and the
   kernel refuses an agent the microphone in any case.
-- **The WAV reader** (`wav.c`) is strict: RIFF sizes checked against the
-  file, chunks bounded, one `fmt ` before `data`, PCM only (WAVE_FORMAT_
-  EXTENSIBLE with the PCM sub-format), block size and byte rate must
-  agree, at most 512 MiB of data. It has a host test
-  (`tests/host/wav_test.c`) and a fuzzer (`tools/fuzz/wav`).
+- **The WAV reader** (`user/lib/wav.c`, `wav.h`; K666) is shared by
+  the Recorder and Music. The format chunk's reader is one for both:
+  tags 1 (PCM), 3 (IEEE float) and 0xFFFE (WAVE_FORMAT_EXTENSIBLE, its
+  whole sub-format GUID checked), the container width from the block
+  size, the valid bits no wider than it, at most 8 channels and 4-192
+  kHz; and so is the sample reader (every format to Q23, floats clipped
+  at four times full scale, NaN as silence). The Recorder's walk over
+  the chunks is strict (RIFF sizes checked against the file, chunks
+  bounded, one `fmt ` before `data`, block size and byte rate must agree,
+  the header within 64 KiB); Music's stays lenient and streaming, as a
+  player's should. It has a host test (`tests/host/wav_test.c`) and a
+  fuzzer (`tools/fuzz/wav`). Refusals say why in words: "only mono and
+  stereo files play here", "the sound is compressed (only PCM and
+  floating-point WAV play)", or the rates that play.
+- **Playing 96 kHz files.** The sound path takes 8-48 kHz (abi/audio.h),
+  so a faster file is played at a half (88.2 and 96 kHz, any even rate
+  up to 96 kHz) or a quarter (176.4 and 192 kHz, any rate up to 192 kHz
+  divisible by 4); other rates above 48 kHz are refused with the rates
+  that play. Dropping samples alone would fold everything above 24 kHz
+  back into the hearing range, so each output sample is a windowed-sinc
+  low-pass first (`wav_decimate`): Kaiser window, beta 7.86, 63 taps for
+  a half and 127 for a quarter, coefficients in Q30 (the tables in
+  wav.c). Flat to 0.001 dB up to 20 kHz, at least 80 dB down from 28 kHz
+  (for 96 kHz; the host test measures both on sines). The filter has no
+  memory between blocks - each output sample reads only the input around
+  it - so seeking is exact and a block costs a read of 63 extra frames.
+  The rest of the file's quality is kept: Save as copies it unchanged.
 - **Tests.** `recorder --selftest` runs everything with a fake
   microphone and speaker on the real file system, plus the golden
   pictures (dark, light, 150%, high contrast, recording); the KTEST

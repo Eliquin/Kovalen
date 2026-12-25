@@ -1,5 +1,6 @@
-# tools/fuzz/wav/fuzz.mk - host-side fuzzing of the Recorder's WAV reader
-# (user/programs/recorder/wav.c: a file the person opens is outside data).
+# tools/fuzz/wav/fuzz.mk - host-side fuzzing of the system's WAV reader
+# (user/lib/wav.c, the Recorder's and Music's: a file the person opens is
+# outside data).
 # Included by the GNUmakefile after the storage fuzzers, whose FUZZ_*
 # settings and tools/fuzz/driver.c it uses.
 #
@@ -12,12 +13,12 @@
 
 FUZZ_WAV_SRC := tools/fuzz/wav
 
-$(FUZZ_DIR)/fuzz-wav: $(FUZZ_WAV_SRC)/fuzz_wav.c user/programs/recorder/wav.c \
-                      user/programs/recorder/wav.h $(FUZZ_DIR)/obj/driver.o $(FUZZ_WAV_SRC)/fuzz.mk
+$(FUZZ_DIR)/fuzz-wav: $(FUZZ_WAV_SRC)/fuzz_wav.c user/lib/wav.c \
+                      user/include/wav.h $(FUZZ_DIR)/obj/driver.o $(FUZZ_WAV_SRC)/fuzz.mk
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@"
-	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DWAV_HOST -Iuser/programs/recorder \
-	    $(FUZZ_WAV_SRC)/fuzz_wav.c user/programs/recorder/wav.c $(FUZZ_DIR)/obj/driver.o -o $@
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -DWAV_HOST -Iuser/include \
+	    $(FUZZ_WAV_SRC)/fuzz_wav.c user/lib/wav.c $(FUZZ_DIR)/obj/driver.o -o $@
 
 $(FUZZ_DIR)/seeds-wav/.done: $(FUZZ_WAV_SRC)/make_seeds.py $(FUZZ_WAV_SRC)/fuzz.mk
 	@echo "  GEN  $(FUZZ_DIR)/seeds-wav"

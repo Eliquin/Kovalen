@@ -455,7 +455,9 @@ int  photos_scene_fill(struct folder *f, int current);
  * in the dark or the light theme, into *out (allocated here; free it).
  * 0 or -errno. */
 enum { PHOTOS_SCENE_PHOTO, PHOTOS_SCENE_INFO, PHOTOS_SCENE_GRID, PHOTOS_SCENE_MENU,
-       PHOTOS_SCENE_DELETE, PHOTOS_SCENE_MENUBAR, PHOTOS_SCENE_SLIDESHOW, PHOTOS_SCENE_COUNT };
+       PHOTOS_SCENE_DELETE, PHOTOS_SCENE_MENUBAR, PHOTOS_SCENE_SLIDESHOW,
+       PHOTOS_SCENE_TEXT_150,           /* the photo at 150% text (K583)    */
+       PHOTOS_SCENE_COUNT };
 int  photos_scene(int which, bool dark, struct gfx_surface *out);
 
 /* ============================================================== app == */
