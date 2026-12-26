@@ -186,3 +186,55 @@ but only files that are unchanged since the job.
   offload, reflinks): none of Kovalen's file systems has it.
 - Writing to NTFS: it stays read-only by rule.
 - Copies across the network: not until there is a network file system.
+
+## 10. The independent review (26 December 2026), and what changed
+
+A fresh agent reviewed sections 1-9 and journal.c/policy.c against the
+code. Each finding was checked against the code; all were true. Each
+row below changes the design as written above. Where it disagrees with
+an earlier section, this section wins. Rows that need a kernel change
+go to the owner first (section 11).
+
+| # | Finding | The fix (now the design) |
+|---|---|---|
+| C1 | A move could delete its source before the copy's rename was on the disk | The order for every file of a move: data synced -> renamed -> the destination folder synced -> `done` in the journal, synced -> verified -> the source deleted -> `moved` in the journal. A `.kpart` whose source is gone is never deleted: it is offered to the person |
+| C2 | A resume could take any file of the same size and time as "ours" | Ownership is proved by name, not by time: a `try ID` record is synced before each rename, and only a name the job tried can be found as its own. A move never deletes a source on a "found" file without comparing checksums |
+| C3 | An agent's job would run with the person's full rights (transferk is not the agent) | An agent's job runs in a worker started as that agent (`AGENT_SPAWN`), so the kernel judges every path against the agent's grants. The kernel must also say who sent a request: its port messages get the sender's uid and agent id (kernel request K1) |
+| C4 | A journal anyone can write would be carried out as an order | Journals live in transferk's own guarded folder (like the security store's guard), never in `~/.config`. The `job` record names who asked (the person or an agent). A resumed job's requester is checked again; a resumed delete job asks the person first |
+| C5 | Same-folder copies, and `Readme`/`README` copied to FAT/exFAT, conflict with the job's own files; with Replace or a move, data is lost | Nothing the job made itself is ever replaced. A copy into its own folder is named "x - Copy" as today. For a case-blind destination the walk folds names, and a pair that would collide is set aside as "the same name on this disk" before anything is copied |
+| I1 | `.NAME.kpart` breaks on long names and collides between jobs | The temporary name is `.kt-JOB-ID.kpart` (fixed length), opened with FILE_CREATE \| FILE_EXCLUSIVE |
+| I2 | FAT keeps times in 2 s steps (1980-2107), so a copy's time never matches an odd-second source | Times are compared at the destination's precision (2 s on FAT, as robocopy /FFT does). A time that can't be set is a warning, not a failure. Ownership comes from C2, not from times |
+| I3 | A pulled stick would set thousands of files aside one by one, or retry each for 21 s | After any error, the job's source and destination roots are probed (stat, `fs_info`, and the volume's identity kept in the job record). A root gone, read-only, or another volume pauses the whole job. A breaker pauses it after 8 destination failures in a row. A job never resumes onto a different volume |
+| I4 | Writes a stick took just before a drop can be lost (K711) | After a drop on the destination, the files done in the minute before it are compared by checksum (their sources still exist) |
+| I5 | Replace follows a link at the destination, and lstat-then-replace races | A link at the destination is never replaced through: it is removed, then the new file is renamed into place. Each decision keeps the size and time it was made on, and they are checked again just before the replace. Kernel requests K2 (a no-follow replace) and K3 (a confined lookup for user space, like the kernel's `vfs_open_beneath`) |
+| I6 | "Replace all similar" would also replace newer files | A choice for many files is applied as a rule, judged file by file with a fresh lstat ("replace the older ones" replaces only older ones) |
+| I7 | A file that changes while it is copied would be moved anyway | Size and time before and after each file. If they changed, the file is tried again; a move never deletes such a source |
+| I8 | TR4 would put Files' moves on transferk before verify exists (TR5) | Verify moves into TR1/TR2. Until it is there, cross-volume moves keep today's behaviour |
+| I9 | Any program could publish the port name `transferk` first; a port message holds 256 bytes | The name is reserved for the program started from /bin/transferk by sessionk. Requests too big for a message travel in shared memory or an attached handle. The engine never waits on a slow client |
+| I10 | Each FAT rename costs one or two whole-device syncs | Measured in TR1. If it is the bottleneck, FAT gets a batched rename (all new entries, one barrier, then the old ones freed) |
+| I11 | A big file restarts from 0 after an interruption | A big file's `.kpart` is kept with a synced offset in the journal. On resume its tail is checked against the source, and the copy goes on from there (as robocopy /Z and rsync --partial do) |
+
+Minor points, now part of the design:
+- **Memory:** only running jobs are in memory. Compaction is streamed, and a journal's size is capped.
+- **Pre-checks during the walk:** free space, FAT's 4 GiB limit, the length of destination paths, and names FAT can't hold (`:*?"<>|`, a trailing dot or space; "Rename" becomes a choice for them).
+- **Undo for Replace:** the replaced file goes to the Trash (an owner choice, section 11).
+- **A Trash op** is added to the job ops.
+- **Logout:** transferk pauses its jobs cleanly within logout's 3 s.
+- **One owner thread:** one thread owns a job's state; other threads send it requests.
+- **Verify** reads past the block cache as well as the page cache.
+- **"Same disk"** means the physical disk of either the source or the destination.
+- **Hard links** inside a job are kept as hard links where the destination allows them.
+- **Unicode:** names are compared byte for byte (no normalisation; this is written down so it is a known rule).
+
+## 11. Kernel changes and choices for the owner
+
+The fixes above need four small kernel changes. None goes in without the
+owner's yes:
+
+- **K1:** port messages carry the sender's uid and agent id.
+- **K2:** `SYS_FILE_REPLACE` gets a no-follow flag.
+- **K3:** a confined lookup for user space.
+- **K4:** the verify read-back from the disk itself (the open point in
+  section 4).
+
+The owner also decides whether a replaced file goes to the Trash.
