@@ -796,7 +796,10 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     unlock(s);
 }
 
-static void send_progress(struct ts_service *s, struct ts_job *job)
+/* The job's progress to the watchers: to those of every change, and to
+ * those of state changes when its state changed - or, `only` not NULL,
+ * to that one client (a watch just turned on). */
+static void send_progress(struct ts_service *s, struct ts_job *job, struct ts_client *only)
 {
     struct tx_progress p = {
         .header = { .type = TX_EV_PROGRESS, .version = TX_VERSION },
@@ -814,12 +817,21 @@ static void send_progress(struct ts_service *s, struct ts_job *job)
     p.current = job->state == TX_RUNNING ? job->prog.current : TJ_NONE;
     p.current_size = p.current != TJ_NONE ? job->prog.current_size : 0;
     p.current_done = p.current != TJ_NONE ? job->prog.bytes_done - job->prog.current_base : 0;
+    if (only != NULL) {
+        unlock(s);
+        send_to(s, only, &p, sizeof p, -1);
+        return;
+    }
     job->sent_gen = job->gen;
     unlock(s);
+    bool state_changed = job->sent_state != job->state;
     job->sent_state = job->state;
-    for (int i = 0; i < TX_CLIENTS_MAX; i++)
-        if (s->clients[i].used && s->clients[i].watching)
-            send_to(s, &s->clients[i], &p, sizeof p, -1);
+    for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+        struct ts_client *c = &s->clients[i];
+        if (c->used && (c->watching == TX_WATCH_ALL ||
+                        (c->watching == TX_WATCH_STATES && state_changed)))
+            send_to(s, c, &p, sizeof p, -1);
+    }
 }
 
 /* --------------------------------------------------------- requests -- */
@@ -1487,12 +1499,18 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
     if (h.type == TX_WATCH) {
         struct tx_watch m;
         memcpy(&m, msg, sizeof m);
-        if (m.on > 1 || m.reserved != 0) {
-            refuse(s, c, h.request, -EINVAL, TX_RULE_BAD_MESSAGE, "Watch is 0 or 1.");
+        if (m.on > TX_WATCH_MODE_MAX || m.reserved != 0) {
+            refuse(s, c, h.request, -EINVAL, TX_RULE_BAD_MESSAGE, "Watch is 0, 1 or 2.");
             goto out;
         }
-        c->watching = m.on == 1;
-        reply(s, c, h.request, 0, 0, 0, 0, TX_RULE_NONE, NULL, -1);
+        c->watching = (uint8_t)m.on;
+        /* Where things stand first, then the answer: the watcher knows
+         * every job once the answer comes. (send_to may drop c: then
+         * the rest finds it unused.) */
+        for (uint32_t i = 0; i < s->job_count && m.on != TX_WATCH_OFF && c->used; i++)
+            send_progress(s, s->jobs[i], c);
+        if (c->used)
+            reply(s, c, h.request, 0, 0, 0, 0, TX_RULE_NONE, NULL, -1);
         goto out;
     }
     if (h.type == TX_DECIDE || h.type == TX_DECIDE_ALL) {
@@ -1591,7 +1609,7 @@ void ts_tick(struct ts_service *s)
         bool news = job->gen != job->sent_gen;
         unlock(s);
         if (job->state != job->sent_state || (news && due))
-            send_progress(s, job);
+            send_progress(s, job, NULL);
     }
     if (due)
         s->last_tick_ms = now;

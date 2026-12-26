@@ -86,7 +86,7 @@ struct ts_client {
     bool     used;
     int64_t  pid;
     int      port;                      /* SEND to the program's port      */
-    bool     watching;
+    uint8_t  watching;                  /* enum tx_watch_mode               */
 };
 
 struct ts_service {

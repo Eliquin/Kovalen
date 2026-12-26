@@ -41,7 +41,7 @@ static void defaults(void)
     CHECK(panel_items_valid(&p));
     zone_is(&p, PANEL_START, "apps windows");
     zone_is(&p, PANEL_CENTRE, "clock");
-    zone_is(&p, PANEL_END, "tray keyboard power battery network volume bell desktop");
+    zone_is(&p, PANEL_END, "tray keyboard power battery network volume transfers bell desktop");
     zone_is(&p, PANEL_ZONES, "");
     for (int i = 0; i < PANEL_ITEM_COUNT; i++) {
         CHECK(panel_items_shown(&p, i));
@@ -57,12 +57,14 @@ static void forgiving(void)
 {
     struct panel_items p;
     /* Unknown names skipped, a name twice counts once, commas and tabs
-     * separate, items named nowhere go to their own zone's end. */
+     * separate, items named nowhere go to their own zone, before the
+     * first item that follows them there by default (else at its end). */
     panel_items_read(&p, "  clock,,apps\twidget-from-2030 apps ", "", "bell volume", "tray apps nothing");
     CHECK(panel_items_valid(&p));
     zone_is(&p, PANEL_START, "clock apps windows");
     zone_is(&p, PANEL_CENTRE, "");
-    zone_is(&p, PANEL_END, "bell volume tray keyboard power battery network desktop");
+    zone_is(&p, PANEL_END,
+            "transfers bell tray keyboard power battery network volume desktop");
     /* Applications can't be hidden, whatever the file says. */
     zone_is(&p, PANEL_ZONES, "tray");
     CHECK(panel_items_shown(&p, PANEL_ITEM_APPS));
@@ -72,7 +74,19 @@ static void forgiving(void)
     panel_items_read(&p, NULL, "apps", "apps clock", NULL);
     zone_is(&p, PANEL_START, "apps windows");
     zone_is(&p, PANEL_CENTRE, "");
-    zone_is(&p, PANEL_END, "clock tray keyboard power battery network volume bell desktop");
+    zone_is(&p, PANEL_END,
+            "clock tray keyboard power battery network volume transfers bell desktop");
+    /* A panel saved before TR3 gets Transfers before the bell, not after
+     * the desktop strip at the far end; with the bell moved away, before
+     * the next one that follows (the strip). */
+    panel_items_read(&p, "apps windows", "clock",
+                     "tray keyboard power battery network volume bell desktop", "");
+    zone_is(&p, PANEL_END, "tray keyboard power battery network volume transfers bell desktop");
+    panel_items_read(&p, "apps windows bell", "clock",
+                     "tray keyboard power battery network volume desktop", "");
+    zone_is(&p, PANEL_START, "apps windows bell");
+    zone_is(&p, PANEL_END, "tray keyboard power battery network volume transfers desktop");
+    CHECK(panel_items_valid(&p));
 }
 
 static void edits(void)
@@ -81,9 +95,9 @@ static void edits(void)
     panel_items_default(&p);
     CHECK(panel_items_move(&p, PANEL_ITEM_CLOCK, PANEL_END, 0) == 0);
     zone_is(&p, PANEL_CENTRE, "");
-    zone_is(&p, PANEL_END, "clock tray keyboard power battery network volume bell desktop");
+    zone_is(&p, PANEL_END, "clock tray keyboard power battery network volume transfers bell desktop");
     CHECK(panel_items_move(&p, PANEL_ITEM_CLOCK, PANEL_END, 99) == 0);
-    zone_is(&p, PANEL_END, "tray keyboard power battery network volume bell desktop clock");
+    zone_is(&p, PANEL_END, "tray keyboard power battery network volume transfers bell desktop clock");
     CHECK(panel_items_move(&p, PANEL_ITEM_BELL, PANEL_START, -1) == 0);
     zone_is(&p, PANEL_START, "apps windows bell");
     CHECK(panel_items_move(&p, PANEL_ITEM_WINDOWS, PANEL_START, 0) == 0);

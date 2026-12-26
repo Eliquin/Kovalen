@@ -1135,6 +1135,19 @@ void magnify_state(struct magnify_state *out);
 bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
 uint64_t transfers_tick(void);
 void     transfers_stop(void);
+/* The panel's Transfers item (TR3): the port transferk's events come to
+ * (-1 none; the main loop waits on it and calls transfers_read when it is
+ * readable), how many jobs are active (queued, running, paused, waiting),
+ * whether one waits for the person, and the window (to the front if we
+ * started it and it is open, else started). */
+int      transfers_port(void);
+void     transfers_read(void);
+uint32_t transfers_active(void);
+bool     transfers_waiting(void);
+void     transfers_open_window(void);
+/* The shell scene only: show `active` jobs (the first waiting for the
+ * person if `waiting`); 0 shows none again. */
+void     transfers_scene(uint32_t active, bool waiting);
 
 /* SNIP (snip.c; wm/protocol.h). WM_SNIP from Snip starts a capture: after
  * its delay the scene is frozen (compose_scene while snip_freezing, which

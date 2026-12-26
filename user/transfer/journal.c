@@ -397,8 +397,11 @@ static void move_state(struct tj_job *j, struct tj_item *it, uint8_t to)
 
 int tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags)
 {
+    /* (BY_YOU says who skipped: alone it means nothing - refused, also
+     * on replay, so a journal can't plant an "Undo" on a copied file.) */
     if (id >= j->count || j->items[id].state != TJ_WAITING || flags == 0 ||
-        (flags & ~TJ_DONE_KNOWN) != 0)
+        (flags & ~TJ_DONE_KNOWN) != 0 ||
+        ((flags & TJ_DONE_BY_YOU) != 0 && (flags & TJ_DONE_SKIPPED) == 0))
         return -EINVAL;
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_DONE);

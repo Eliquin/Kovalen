@@ -16,8 +16,20 @@
  * can't take the desktop's time. Its jobs are safe meanwhile (the
  * engine's journal, docs/TRANSFERS.md section 5): the new one resumes
  * them.
+ *
+ * THE PANEL'S TRANSFERS ITEM (TR3, docs/TRANSFERS.md section 13): the
+ * desktop is also a watcher of transferk, in TX_WATCH_STATES mode, on a
+ * port of its own (never the desktop's: transferk's events can't crowd
+ * out the windows' messages). It never waits for transferk: HELLO and
+ * WATCH go out, and what comes back is read when that port is readable
+ * (the main loop's one handle_wait). Turning the watch on sends every
+ * job's state first, then the answer; on the answer, jobs not heard of
+ * again are forgotten (a job removed from the list sends nothing). While
+ * jobs are active the watch is turned on again every RESEED_MS, so an
+ * event lost to a full port is put right within that time.
  */
 #include "desktop.h"
+#include "transfer/protocol.h"
 
 #define BACKOFF_FIRST_MS    1000
 #define BACKOFF_MAX_MS      60000
@@ -32,6 +44,177 @@ static struct {
     uint64_t backoff;
     bool     missing;                   /* no /bin/transferk: never started */
 } tk = { .port = -1, .backoff = BACKOFF_FIRST_MS };
+
+/* The jobs as transferk last told them (the panel item's state). */
+#define RESEED_MS           30000
+static struct {
+    int      port;                      /* ours: transferk's events, -1     */
+    bool     asked;                     /* HELLO and WATCH sent             */
+    bool     refused;                   /* HELLO refused: not until restart */
+    uint32_t next_request, seed_request, seed_gen;
+    uint64_t next_seed;
+    struct { uint64_t job; uint8_t state; uint32_t gen; } jobs[TX_JOBS_MAX];
+    uint32_t count;
+    int64_t  window_pid;                /* the Transfers window we started  */
+} tw = { .port = -1 };
+
+static void forget_jobs(void)
+{
+    if (tw.port >= 0)
+        handle_close(tw.port);
+    tw.port = -1;
+    tw.asked = tw.refused = false;
+    tw.count = 0;
+    panel_changed();
+}
+
+static void ask_states(void)
+{
+    struct tx_watch w = {
+        .header = { .type = TX_WATCH, .version = TX_VERSION, .request = ++tw.next_request },
+        .on = TX_WATCH_STATES,
+    };
+    if (port_send(tk.port, &w, sizeof w, NO_HANDLE, 0) < 0)
+        return;                         /* (busy: the next reseed asks) */
+    tw.seed_request = w.header.request;
+    tw.seed_gen++;
+}
+
+/* transferk's port is known: say hello and watch, without waiting. */
+static void watch_transferk(void)
+{
+    if (tw.asked || tk.port < 0)
+        return;
+    if (tw.port < 0) {
+        tw.port = port_create();
+        if (tw.port < 0) {
+            program_log(LOG_PROBLEM, "desktop: no port for transfers: %s",
+                        error_name(tw.port));
+            tw.port = -1;
+            return;
+        }
+    }
+    struct tx_header h = { .type = TX_HELLO, .version = TX_VERSION,
+                           .request = ++tw.next_request };
+    int err = port_send(tk.port, &h, sizeof h, tw.port, RIGHT_SEND);
+    if (err < 0) {
+        program_log(LOG_PROBLEM, "desktop: can't reach transferk: %s", error_name(err));
+        return;                         /* again on the next tick */
+    }
+    tw.asked = true;
+    ask_states();
+    tw.next_seed = desktop.now + RESEED_MS;
+}
+
+static void job_told(const struct tx_progress *p)
+{
+    for (uint32_t i = 0; i < tw.count; i++)
+        if (tw.jobs[i].job == p->job) {
+            tw.jobs[i].state = p->state;
+            tw.jobs[i].gen = tw.seed_gen;
+            return;
+        }
+    if (tw.count < TX_JOBS_MAX)
+        tw.jobs[tw.count++] = (typeof(tw.jobs[0])){ p->job, p->state, tw.seed_gen };
+}
+
+int transfers_port(void)
+{
+    return tw.port;
+}
+
+void transfers_read(void)
+{
+    bool changed = false;
+    for (int n = 0; n < 256; n++) {     /* (the rest on the next wake) */
+        uint8_t data[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long size = port_receive(tw.port, data, sizeof data, &info, 0);
+        if (size < 0)
+            break;
+        if (info.handle >= 0)
+            handle_close(info.handle);  /* nothing we asked for has one */
+        struct tx_header h;
+        if ((size_t)size < sizeof h)
+            continue;
+        memcpy(&h, data, sizeof h);
+        if (h.version != TX_VERSION)
+            continue;
+        if (h.type == TX_EV_PROGRESS && size == (long)sizeof(struct tx_progress)) {
+            struct tx_progress p;
+            memcpy(&p, data, sizeof p);
+            if (p.state < TX_QUEUED || p.state > TX_FAILED)
+                continue;               /* (hostile or newer: not shown) */
+            job_told(&p);
+            changed = true;
+        } else if (h.type == TX_EV_REPLY && size == (long)sizeof(struct tx_reply)) {
+            struct tx_reply r;
+            memcpy(&r, data, sizeof r);
+            if (r.status < 0 && !tw.refused) {
+                tw.refused = true;
+                program_log(LOG_PROBLEM, "desktop: transferk refused the panel (%s)",
+                            error_name(r.status));
+            }
+            if (r.status == 0 && h.request == tw.seed_request) {
+                /* Every job was told before this: the rest are gone. */
+                uint32_t kept = 0;
+                for (uint32_t i = 0; i < tw.count; i++)
+                    if (tw.jobs[i].gen == tw.seed_gen)
+                        tw.jobs[kept++] = tw.jobs[i];
+                changed |= kept != tw.count;
+                tw.count = kept;
+            }
+        }
+    }
+    if (changed)
+        panel_changed();
+}
+
+static bool active(uint8_t state)
+{
+    return state == TX_QUEUED || state == TX_RUNNING || state == TX_PAUSED ||
+           state == TX_WAITING;
+}
+
+uint32_t transfers_active(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < tw.count; i++)
+        n += active(tw.jobs[i].state);
+    return n;
+}
+
+bool transfers_waiting(void)
+{
+    for (uint32_t i = 0; i < tw.count; i++)
+        if (tw.jobs[i].state == TX_WAITING)
+            return true;
+    return false;
+}
+
+void transfers_scene(uint32_t active, bool waiting)
+{
+    tw.count = 0;
+    for (uint32_t i = 0; i < active && i < TX_JOBS_MAX; i++)
+        tw.jobs[tw.count++] = (typeof(tw.jobs[0])){
+            1000 + i, waiting && i == 0 ? TX_WAITING : TX_RUNNING, tw.seed_gen };
+    panel_changed();
+}
+
+void transfers_open_window(void)
+{
+    /* The window we started, if it is still there: to the front. */
+    struct client *c = tw.window_pid != 0 ? client_of(tw.window_pid) : NULL;
+    if (c != NULL)
+        for (int i = stack_count - 1; i >= 0; i--)
+            if (stack[i]->client == c) {
+                window_activate(stack[i]);
+                return;
+            }
+    const char *argv[] = { "transfers" };
+    int64_t pid = program_launch_argv_pid("transfers", argv, 1);
+    tw.window_pid = pid > 0 ? pid : 0;
+}
 
 static void start_transferk(void)
 {
@@ -64,8 +247,16 @@ uint64_t transfers_tick(void)
     if (tk.pid != 0) {
         int code;
         int64_t got = wait_child_no_hang(tk.pid, &code);
-        if (got == -EAGAIN)
-            return 1000;                /* still running: look again in 1 s */
+        if (got == -EAGAIN) {
+            /* Still running: the panel's watch (sent once its port is
+             * known; again every RESEED_MS while jobs are active). */
+            watch_transferk();
+            if (tw.asked && transfers_active() > 0 && desktop.now >= tw.next_seed) {
+                ask_states();
+                tw.next_seed = desktop.now + RESEED_MS;
+            }
+            return 1000;                /* look again in 1 s */
+        }
         /* It ended: its port is no good now. */
         program_log(LOG_PROBLEM, "desktop: %s ended (%d)", WM_TRANSFER_PROGRAM,
                     got < 0 ? (int)got : code);
@@ -73,6 +264,7 @@ uint64_t transfers_tick(void)
             handle_close(tk.port);
         tk.port = -1;
         tk.pid = 0;
+        forget_jobs();                  /* the new one tells them again */
         if (desktop.now - tk.started_at >= RAN_LONG_MS)
             tk.backoff = BACKOFF_FIRST_MS;
         tk.next_start = desktop.now + (desktop.now - tk.started_at >= RAN_LONG_MS
@@ -111,6 +303,8 @@ bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
                 handle_close(tk.port);
             tk.port = handle;
             tk.version = m->version;
+            forget_jobs();              /* a new port: watch it afresh */
+            watch_transferk();
             return true;
         }
         /* Without a port, from our transferk: its "still here?" (it
@@ -137,6 +331,7 @@ bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
  * journals and resume with the next session. */
 void transfers_stop(void)
 {
+    forget_jobs();
     if (tk.port >= 0)
         handle_close(tk.port);
     tk.port = -1;

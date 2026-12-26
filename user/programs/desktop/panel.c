@@ -54,9 +54,10 @@
 #define PILL_BACKGROUND     (look.panel_pill)
 
 enum part { PART_NOTHING, PART_APPS, PART_WINDOWS, PART_CLOCK, PART_TRAY, PART_KEYBOARD,
-            PART_POWER, PART_BATTERY, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP };
+            PART_POWER, PART_BATTERY, PART_NETWORK, PART_VOLUME, PART_BELL, PART_DESKTOP,
+            PART_TRANSFERS };
 #define PART_FIRST  PART_APPS
-#define PART_LAST   PART_DESKTOP
+#define PART_LAST   PART_TRANSFERS
 #define DESKTOP_W   12          /* the show-desktop strip              */
 #define GLYPH_W     30          /* the glyph buttons on the right      */
 #define BATTERY_W   34          /* the battery: a little wider          */
@@ -304,6 +305,7 @@ static void clock_text(char *out, size_t size)
 /* --- the items (shell stage 2): where each sits, from [panel] in
  * desktop.conf (panel_items.h). The parts are the items, one to one. */
 _Static_assert(PART_APPS == PANEL_ITEM_APPS + 1 && PART_DESKTOP == PANEL_ITEM_DESKTOP + 1 &&
+               PART_TRANSFERS == PANEL_ITEM_TRANSFERS + 1 &&
                PART_LAST - PART_FIRST + 1 == PANEL_ITEM_COUNT, "a part per panel item");
 
 static struct panel_items arrangement;
@@ -447,6 +449,9 @@ static int32_t part_width(enum part p)
     case PART_VOLUME:   return volume_icon_shown() ? GLYPH_W : 0;
     case PART_BELL:     return GLYPH_W;
     case PART_DESKTOP:  return DESKTOP_W;
+    /* TR3: only while copies, moves or deletes are active (so a panel
+     * with none looks as before) */
+    case PART_TRANSFERS: return transfers_active() > 0 ? GLYPH_W : 0;
     default:            return 0;
     }
 }
@@ -690,6 +695,27 @@ static void draw_icon(struct gfx_surface *s, const struct app_icon *icon, int32_
     }
     gfx_blit_scaled(s, gfx_rect_make(x, y, size, size), src, gfx_surface_rect(src),
                     GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+}
+
+/* Transfers (TR3): two arrows, one each way; the badge in the corner is
+ * how many jobs are active (9+ shows 9), amber while one waits for the
+ * person, the accent otherwise. */
+static void draw_transfers_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color)
+{
+    float x0 = cx - 6.0f, x1 = cx + 5.0f;
+    gfx_draw_line_smooth(s, x0, cy - 3.0f, x1, cy - 3.0f, 1.5f, color);
+    gfx_draw_line_smooth(s, x1 - 3.0f, cy - 6.0f, x1, cy - 3.0f, 1.5f, color);
+    gfx_draw_line_smooth(s, x0, cy + 3.5f, x1, cy + 3.5f, 1.5f, color);
+    gfx_draw_line_smooth(s, x0 + 3.0f, cy + 6.5f, x0, cy + 3.5f, 1.5f, color);
+    uint32_t n = transfers_active();
+    if (n == 0)
+        return;
+    uint32_t badge = transfers_waiting() ? gfx_rgb(0xF0, 0xB4, 0x3C) : FLAT_ACCENT;
+    float bx = cx + 7.0f, by = cy - 7.0f;
+    gfx_fill_circle(s, bx, by, 5.5f, badge);
+    char digit[2] = { (char)('0' + (n > 9 ? 9 : n)), '\0' };
+    struct gfx_rect r = gfx_rect_make((int32_t)(bx - 5.5f), (int32_t)(by - 6.5f), 11, 12);
+    gfx_draw_text_in(s, desktop.font_small, r, digit, GFX_ALIGN_CENTER, gfx_rgb(0x10, 0x10, 0x10));
 }
 
 /* The power symbol (look/glyphs.c: shared with the login screen). */
@@ -969,6 +995,9 @@ void panel_draw(struct gfx_surface *s)
         if (notify_unseen() > 0)
             gfx_fill_circle(s, CX(bl) + 5.5f, CY(bl) - 5.5f, 2.8f, gfx_rgb(0xFF, 0x5A, 0x4A));
     }
+    struct gfx_rect xr = part_rect(PART_TRANSFERS);
+    if (!gfx_rect_empty(xr))
+        draw_transfers_glyph(s, CX(xr), CY(xr), FLAT_TEXT);
     struct gfx_rect kr = keyboard_rect();
     if (!gfx_rect_empty(kr)) {
         int32_t bw = gfx_text_width(desktop.font_small, layout_code()) + 12;
@@ -1436,6 +1465,7 @@ static void activate_part(enum part p)
     case PART_NETWORK: net_flyout_toggle(network_rect()); break;
     case PART_VOLUME:  volume_flyout_toggle(volume_rect()); break;
     case PART_DESKTOP: windows_show_desktop(); break;
+    case PART_TRANSFERS: transfers_open_window(); break;
     default:           break;
     }
     damage(panel_rect());
@@ -1444,7 +1474,7 @@ static void activate_part(enum part p)
 /* The panel's parts by their stable names (the shell scene, and the
  * item list of the panel's settings to come): "apps", "windows",
  * "clock", "keyboard", "tray", "power", "battery", "bell", "network",
- * "volume", "desktop". False for an unknown name. */
+ * "volume", "desktop", "transfers". False for an unknown name. */
 bool panel_open_part(const char *name)
 {
     int item = panel_item_find(name, strlen(name));

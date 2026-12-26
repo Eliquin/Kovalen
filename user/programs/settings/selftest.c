@@ -1463,7 +1463,7 @@ static void test_pictures(void)
         [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xc1facc5f3883c3d4ull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x4db651b7f73fa49aull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
-        [SETTINGS_SCENE_PANEL]         = { "panel", 0x3466ef8d8cd71e2cull },
+        [SETTINGS_SCENE_PANEL]         = { "panel", 0x6e4defd27dbb70ecull },
         [SETTINGS_SCENE_ACCESSIBILITY_CONTRAST] = { "accessibility-contrast", 0x85b61674215f31a8ull },
     };
     for (int i = 0; i < SETTINGS_SCENE_COUNT; i++) {

@@ -49,6 +49,8 @@ static const struct app_catalog_builtin builtins[] = {
     { "search", "Search", "Find any file or folder by name, as you type", "search", false, NULL, APP_CATEGORY_SYSTEM },
     { "kondensar-app", "Kondensar", "Open, extract, test and create zip, tar, tar.gz and gz "
       "archives", "archive", false, NULL, APP_CATEGORY_ACCESSORIES },
+    { "transfers", "Transfers", "Copies, moves and deletes: pause, cancel, skip or stop a file, "
+      "and what is done", "transfers", false, NULL, APP_CATEGORY_SYSTEM },
 };
 #define BUILTIN_COUNT (sizeof builtins / sizeof builtins[0])
 

@@ -71,7 +71,9 @@ enum tx_request {
     TX_FORGET,          /* struct tx_job_ref: a job that ended leaves the
                            list (its journal is removed)                 */
     TX_WATCH,           /* struct tx_watch: TX_EV_PROGRESS for every job's
-                           change, at most TX_PROGRESS_HZ a second a job */
+                           change, at most TX_PROGRESS_HZ a second a job
+                           (or its state changes only); on: every job's
+                           progress once first                          */
     TX_GOODBYE,         /* struct tx_header: the program is done; its
                            place goes at once. No answer.               */
     TX_FILES,           /* struct tx_files (job, from, filter): the job's
@@ -140,9 +142,20 @@ struct tx_decide {
     uint16_t reserved;
 };
 
+/* TX_WATCH's modes. Turning it on first sends every job's progress once
+ * (then the answer), so a watcher starts from what is, not from nothing. */
+enum tx_watch_mode {
+    TX_WATCH_OFF = 0,
+    TX_WATCH_ALL = 1,               /* every change, TX_PROGRESS_HZ a job */
+    TX_WATCH_STATES = 2,            /* a job's state changes only (the
+                                       desktop's panel: no wake-ups per
+                                       progress step)                    */
+    TX_WATCH_MODE_MAX = TX_WATCH_STATES,
+};
+
 struct tx_watch {
     struct tx_header header;
-    uint32_t on;                    /* 1: tell me; 0: stop               */
+    uint32_t on;                    /* enum tx_watch_mode                */
     uint32_t reserved;
 };
 

@@ -889,6 +889,31 @@ int shell_scene(void)
     struct panel_items usual;
     panel_items_default(&usual);
     panel_items_use(&usual);
+    /* TR3: the Transfers item, only while jobs are active - two
+     * running (the badge in the accent), then three with one waiting
+     * for the person (amber) - before the bell. */
+    desktop.choices.dark = 1;
+    shell_look_refresh();
+    static const struct { const char *name; uint32_t active; bool waiting; uint64_t expected; }
+        transfer_shots[] = {
+        { "shell-transfers", 2, false, 0x0c9278b123581916ull },
+        { "shell-transfers-waiting", 3, true, 0xe3d2fbdda3d0f1ddull },
+    };
+    for (size_t i = 0; i < sizeof transfer_shots / sizeof transfer_shots[0]; i++) {
+        popup_close();
+        transfers_scene(transfer_shots[i].active, transfer_shots[i].waiting);
+        if (transfers_active() != transfer_shots[i].active ||
+            transfers_waiting() != transfer_shots[i].waiting) {
+            printf("desktop shell scene: the Transfers item miscounts its jobs\n");
+            failures++;
+        }
+        gfx_reset_clip(&screen);
+        compose_scene(&screen);
+        if (golden_check("desktop", transfer_shots[i].name, &screen,
+                         transfer_shots[i].expected) < 0)
+            failures++;
+    }
+    transfers_scene(0, false);
     static const struct {
         const char *name, *part, *edge;
         int32_t size;

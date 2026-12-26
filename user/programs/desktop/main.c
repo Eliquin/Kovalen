@@ -1667,9 +1667,9 @@ int main(int argc, char **argv)
         }
 
         /* Sleep until something happens. */
-        struct handle_wait items[3 + MAX_CLIENTS];
-        int owner[3 + MAX_CLIENTS];
-        int64_t owner_pid[3 + MAX_CLIENTS];
+        struct handle_wait items[4 + MAX_CLIENTS];
+        int owner[4 + MAX_CLIENTS];
+        int64_t owner_pid[4 + MAX_CLIENTS];
         size_t count = 0;
         items[count++] = (struct handle_wait){ .handle = desktop.input, .wanted = HANDLE_READABLE };
         items[count++] = (struct handle_wait){ .handle = desktop.display.handle, .wanted = 0 };
@@ -1680,6 +1680,13 @@ int main(int argc, char **argv)
                 owner_pid[count] = clients[i].pid;
                 items[count++] = (struct handle_wait){ .handle = clients[i].port, .wanted = 0 };
             }
+        size_t clients_end = count;
+        /* transferk's events for the panel (transfers.c), after the
+         * clients: not a client's port, never doomed. */
+        int transfer_port = transfers_port();
+        if (transfer_port >= 0)
+            items[count++] = (struct handle_wait){ .handle = transfer_port,
+                                                   .wanted = HANDLE_READABLE };
         long ready = handle_wait(items, count, timeout);
         if (ready < 0 && ready != -ETIMEDOUT) {
             if (ready == -EINTR)
@@ -1698,7 +1705,10 @@ int main(int argc, char **argv)
         /* read_messages() above may have ended a client and given its
          * slot (and even the same handle number) to a NEW one: only the
          * client we waited on may be doomed for that port's hang-up. */
-        for (size_t i = 3; i < count; i++) {
+        if (transfer_port >= 0 && (items[clients_end].ready & HANDLE_READABLE) &&
+            transfers_port() == transfer_port)
+            transfers_read();
+        for (size_t i = 3; i < clients_end; i++) {
             struct client *c = &clients[owner[i]];
             if ((items[i].ready & (HANDLE_HUNG_UP | HANDLE_INVALID)) && c->used &&
                 c->port == items[i].handle && c->pid == owner_pid[i])

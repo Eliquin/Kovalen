@@ -243,7 +243,7 @@ static void test_hostile(void)
     refuse(buf, 6);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndone 0 128\n", head);
     refuse(buf, 5);
-    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 9 0 0 0\n", head);
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 10 0 0 0\n", head);   /* TJ_REASON_MAX + 1 */
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
@@ -359,7 +359,7 @@ static void test_policy(void)
     CHECK(tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_SKIP));
     CHECK(!tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_RETRY));
     CHECK(!tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_KEEP_BOTH));
-    CHECK(!tp_decision_allowed(9, TJ_DIR, 0, TJ_DECIDE_SKIP));
+    CHECK(!tp_decision_allowed(TJ_REASON_MAX + 1, TJ_DIR, 0, TJ_DECIDE_SKIP));
     CHECK(tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE_OLDER));
     CHECK(!tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_LINK, TJ_DECIDE_REPLACE_OLDER));
 

@@ -1,0 +1,406 @@
+/*
+ * view.c - the Transfers window on the toolkit (kui): what it shows
+ * (tw_view) and what each control does (tw_update). transfers.h has the
+ * picture and the rules; model.c talks to transferk.
+ *
+ * Every control has a key, so its id is stable for agents and for the
+ * self-test. The texts that carry the state (a job's title and numbers, a
+ * file's state) have no .name of their own: the meaning tree names them
+ * by what they show, so an agent reads the words the person sees. Every
+ * button that changes a job or a file is KUI_PERSON_ONLY.
+ *
+ * THE FILE LIST is a kui list of the chosen filter's rows: kui says which
+ * rows are in sight, the view writes that into the state's want_first /
+ * want_count (the one thing the view changes: through `user`, which is
+ * the state), and the next tick reads exactly those rows from transferk.
+ * A row not read yet shows as "..." for that moment.
+ */
+#include "transfers.h"
+#include "transfer/policy.h"
+
+#define SIDE_W      220
+#define ROW_H       38
+#define COL_SIZE    84
+#define COL_STATE   190
+#define COL_ACTIONS 200
+#define BUTTON_H    28
+
+static const char *const section_titles[TW_SECTIONS] = {
+    "Running", "Waiting for you", "Queued", "History",
+};
+
+static void side_view(kui_ui *ui, struct transfers *t)
+{
+    kui_column(ui, KUI_KEY("side"), .width = KUI_FIXED(SIDE_W), .height = KUI_GROW,
+               .background = KUI_TOKEN(KUI_C_SIDEBAR), .pad = KUI_EDGES(8), .gap = 2) {
+        kui_text(ui, "Transfers", KUI_KEY("title"), .font = KUI_FONT(KUI_F_SUBTITLE),
+                 .pad = KUI_EDGES(8));
+        static char labels[TW_SECTIONS][48];
+        for (int s = 0; s < TW_SECTIONS; s++) {
+            uint32_t n = tw_section_count(t, (enum tw_section)s);
+            if (n > 0)
+                snprintf(labels[s], sizeof labels[s], "%s \xC2\xB7 %u", section_titles[s], n);
+            else
+                snprintf(labels[s], sizeof labels[s], "%s", section_titles[s]);
+            kui_nav(ui, labels[s], KUI_KEY_N("section", (uint64_t)s), .msg = MSG_SECTION_FIRST + (uint32_t)s, .checked = t->section == (enum tw_section)s, .width = KUI_GROW,
+                    .name = section_titles[s]);
+        }
+        kui_separator(ui);
+        uint32_t n = tw_section_count(t, t->section);
+        if (n == 0 && t->connected)     /* (no return inside a kui block) */
+            kui_text(ui, "Nothing here.", KUI_KEY("none"), .pad = KUI_EDGES(8),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        static char titles[TX_JOBS_MAX][TX_NAME_MAX + 8], status[TX_JOBS_MAX][TX_TEXT_MAX];
+        for (uint32_t i = 0; i < n && i < TX_JOBS_MAX; i++) {
+            const struct tx_job_record *job = tw_section_job(t, t->section, i);
+            snprintf(titles[i], sizeof titles[i], "%s", job->title);
+            tw_job_status(job, status[i], sizeof status[i]);
+            kui_nav(ui, titles[i], KUI_KEY_N("job", job->job), .msg = MSG_JOB_FIRST + i, .detail = status[i], .checked = job->job == t->chosen,
+                    .width = KUI_GROW, .tooltip = job->agent != 0 ? "Asked by an agent" : NULL);
+        }
+    }
+}
+
+static void card(kui_ui *ui, uint64_t key, const char *label, const char *value)
+{
+    kui_card(ui, .key = key, .width = KUI_GROW, .gap = 2) {
+        kui_text(ui, label, KUI_KEY("label"), .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+        kui_text(ui, value, KUI_KEY("value"), .font = KUI_FONT(KUI_F_SUBTITLE));
+    }
+}
+
+static void head_view(kui_ui *ui, struct transfers *t, const struct tx_job_record *job)
+{
+    static char title[96], line[TX_NAME_MAX + TJ_PATH_MAX + 64];
+    tw_job_title(job, title, sizeof title);
+    tw_job_line(job, line, sizeof line);
+    enum tw_section s = tw_section_of(job);
+    kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .gap = 8, .align_y = KUI_CENTER) {
+        kui_column(ui, KUI_KEY("words"), .width = KUI_GROW, .gap = 2) {
+            kui_text(ui, title, KUI_KEY("job-title"), .font = KUI_FONT(KUI_F_TITLE),
+                     .width = KUI_GROW);
+            kui_text(ui, line, KUI_KEY("job-line"), .width = KUI_GROW,
+                     .color = KUI_TOKEN(job->agent != 0 ? KUI_C_AGENT : KUI_C_TEXT_3));
+        }
+        if (s == TW_HISTORY) {
+            kui_button(ui, "Remove from history", KUI_KEY("forget"), .msg = MSG_FORGET,
+                       .width = KUI_FIT, .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
+                       .tooltip = "Its record goes; the files stay as they are");
+        } else {
+            if (s != TW_WAITING)
+                kui_button(ui, job->state == TX_PAUSED ? "Resume" : "Pause", KUI_KEY("pause"),
+                           .msg = MSG_PAUSE, .width = KUI_FIT, .height = KUI_FIXED(32),
+                           .flags = KUI_PERSON_ONLY,
+                           .tooltip = "Pause it between two pieces of a file; it goes on "
+                                      "where it was");
+            kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_CANCEL, .width = KUI_FIT,
+                       .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
+                       .tooltip = "Stop the job; what is done stays done");
+        }
+    }
+    uint64_t total = job->bytes_total, done = job->bytes_done;
+    if (total == 0) {
+        total = job->items_total;
+        done = job->items_done;
+    }
+    int32_t permille = total > 0 ? (int32_t)(done >= total ? 1000 : done * 1000 / total) : 0;
+    kui_progress(ui, KUI_KEY("progress"), .name = "Done", .min = 0, .max = 1000,
+                 .value = permille, .width = KUI_GROW, .height = KUI_FIXED(6));
+    static char speed[32], left[48], items[64], size[64], a[24], b[24];
+    if (job->state == TX_RUNNING && job->bytes_per_s > 0) {
+        tw_size_text(job->bytes_per_s, a, sizeof a);
+        snprintf(speed, sizeof speed, "%s/s", a);
+    } else {
+        snprintf(speed, sizeof speed, "\xE2\x80\x94");
+    }
+    tw_time_left(job, left, sizeof left);
+    snprintf(items, sizeof items, "%u of %u", job->items_done, job->items_total);
+    tw_size_text(job->bytes_done, a, sizeof a);
+    tw_size_text(job->bytes_total, b, sizeof b);
+    snprintf(size, sizeof size, "%s of %s", a, b);
+    kui_row(ui, KUI_KEY("stats"), .width = KUI_GROW, .gap = 8) {
+        card(ui, kui_key("speed"), "Speed", speed);
+        card(ui, kui_key("left"), "Time left", left);
+        card(ui, kui_key("items"), "Items", items);
+        card(ui, kui_key("size"), "Size", size);
+    }
+    if (job->state == TX_PAUSED && job->text[0] != '\0')
+        kui_text(ui, job->text, KUI_KEY("why"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .color = KUI_TOKEN(job->pause_error != 0 ? KUI_C_WARNING : KUI_C_TEXT_2));
+    if (t->notice[0] != '\0')
+        kui_infobar(ui, kui_key("notice"), t->notice_error ? KUI_C_WARNING : KUI_C_ACCENT,
+                    t->notice, MSG_NOTICE_CLOSE);
+}
+
+/* The waiting files by reason, each with its decisions for all of them. */
+static void groups_view(kui_ui *ui, const struct transfers *t)
+{
+    static char texts[TJ_REASON_MAX + 1][96];
+    static char words[TJ_REASON_MAX + 1][4][32];
+    for (uint32_t g = 0; g < t->group_count; g++) {
+        const struct tw_group *grp = &t->groups[g];
+        tw_group_text(grp, texts[g], sizeof texts[g]);
+        if (t->groups_more && g + 1 == t->group_count) {
+            size_t n = strlen(texts[g]);
+            snprintf(texts[g] + n, sizeof texts[g] - n, " (and more)");
+        }
+        kui_card(ui, .key = kui_key_n("group", g), .width = KUI_GROW) {
+            kui_row(ui, KUI_KEY("in"), .width = KUI_GROW, .gap = 8, .align_y = KUI_CENTER) {
+                kui_text(ui, texts[g], KUI_KEY("text"), .width = KUI_GROW,
+                         .color = KUI_TOKEN(KUI_C_WARNING));
+                const uint8_t *order = tw_decision_order(grp->reason);
+                int k = 0;
+                for (size_t i = 0; i < TW_DECISIONS; i++) {
+                    if (!tp_decision_allowed((enum tj_reason)grp->reason, grp->kind, grp->kind,
+                                             (enum tj_decision)order[i]))
+                        continue;
+                    snprintf(words[g][k], sizeof words[g][k], "%s for all",
+                             tw_decision_word(order[i]));
+                    kui_button(ui, words[g][k], KUI_KEY_N("all", order[i]),
+                               .msg = MSG_DECIDE_ALL, .value = (int32_t)(g << 4 | order[i]),
+                               .width = KUI_FIT, .height = KUI_FIXED(BUTTON_H),
+                               .flags = KUI_PERSON_ONLY);
+                    k++;
+                }
+            }
+        }
+    }
+}
+
+static void row_buttons(kui_ui *ui, const struct tx_file_record *f, uint32_t row)
+{
+    if (f->kind == TJ_DIR)
+        return;
+    struct { const char *word; uint32_t msg; uint8_t what; const char *tip; } b[3];
+    int n = 0;
+    if (f->state == TJ_WAITING && f->current) {
+        b[n++] = (typeof(b[0])){ "Stop", MSG_FILE_ACT, TX_FILE_STOP,
+                                 "Stop this file; its partial copy goes. Retry it later." };
+        b[n++] = (typeof(b[0])){ "Skip", MSG_FILE_ACT, TX_FILE_SKIP,
+                                 "Leave this file out; the others go on" };
+    } else if (f->state == TJ_WAITING) {
+        b[n++] = (typeof(b[0])){ "Skip", MSG_FILE_ACT, TX_FILE_SKIP,
+                                 "Leave this file out; the others go on" };
+        if (!f->later)
+            b[n++] = (typeof(b[0])){ "Last", MSG_FILE_ACT, TX_FILE_LAST,
+                                     "Copy this one after all the others" };
+    } else if (f->state == TJ_ASIDE) {
+        uint8_t d[2];
+        int k = tw_row_decisions(f, d, 2);
+        for (int i = 0; i < k; i++)
+            b[n++] = (typeof(b[0])){ tw_decision_word(d[i]), MSG_DECIDE, d[i], NULL };
+    } else if (f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)) {
+        b[n++] = (typeof(b[0])){ "Undo", MSG_FILE_ACT, TX_FILE_UNDO,
+                                 "Take the skip back: it is copied after all" };
+    }
+    for (int i = 0; i < n; i++)
+        kui_button(ui, b[i].word, KUI_KEY_N("act", b[i].msg << 8 | b[i].what), .msg = b[i].msg,
+                   .value = (int32_t)(row << 4 | b[i].what), .width = KUI_FIT,
+                   .height = KUI_FIXED(BUTTON_H), .flags = KUI_PERSON_ONLY,
+                   .tooltip = b[i].tip);
+}
+
+static void files_view(kui_ui *ui, struct transfers *t, const struct tx_job_record *job)
+{
+    if (tw_section_of(job) == TW_HISTORY || t->rows_ended) {
+        static char summary[256];
+        int n = snprintf(summary, sizeof summary,
+                         "A job that has ended keeps only its summary: %u of %u items done",
+                         job->items_done, job->items_total);
+        if (job->kept_sources > 0 && n > 0 && (size_t)n < sizeof summary)
+            n += snprintf(summary + n, sizeof summary - (size_t)n,
+                          "; %u sources kept where they were", job->kept_sources);
+        if (job->warnings > 0 && n > 0 && (size_t)n < sizeof summary)
+            n += snprintf(summary + n, sizeof summary - (size_t)n,
+                          "; times or permissions not kept %u times", job->warnings);
+        if (n > 0 && (size_t)n < sizeof summary)
+            snprintf(summary + n, sizeof summary - (size_t)n, ".");
+        kui_text(ui, summary, KUI_KEY("summary"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .color = KUI_TOKEN(KUI_C_TEXT_2));
+        if (job->text[0] != '\0')
+            kui_text(ui, job->text, KUI_KEY("summary-why"), .width = KUI_GROW,
+                     .flags = KUI_WRAP, .color = KUI_TOKEN(KUI_C_WARNING));
+        return;
+    }
+    static char aside_label[32];
+    if (t->head.aside > 0)
+        snprintf(aside_label, sizeof aside_label, "Set aside \xC2\xB7 %u", t->head.aside);
+    else
+        snprintf(aside_label, sizeof aside_label, "Set aside");
+    kui_row(ui, KUI_KEY("files-head"), .width = KUI_GROW, .gap = 8, .align_y = KUI_CENTER) {
+        kui_text(ui, "Files", KUI_KEY("files-title"), .font = KUI_FONT(KUI_F_STRONG),
+                 .width = KUI_GROW);
+        kui_segmented(ui, .key = kui_key("filter"), .name = "Show") {
+            const char *labels[] = { "All", "Left to do", aside_label };
+            for (int i = 0; i <= TX_FILTER_MAX; i++)
+                kui_segment(ui, labels[i], KUI_KEY_N("f", (uint64_t)i),
+                            .checked = t->filter == i, .msg = MSG_FILTER_FIRST + (uint32_t)i);
+        }
+    }
+    kui_row(ui, KUI_KEY("heads"), .width = KUI_GROW, .height = KUI_SIZED(KUI_S_HEADER_HEIGHT),
+            .pad = { .left = 8, .right = 20 }) {
+        kui_header(ui, "Name", KUI_KEY("h-name"), .width = KUI_GROW, .height = KUI_GROW,
+                   .flags = KUI_DISABLED);
+        kui_header(ui, "Size", KUI_KEY("h-size"), .width = KUI_FIXED(COL_SIZE),
+                   .height = KUI_GROW, .flags = KUI_DISABLED, .text_align = KUI_END);
+        kui_header(ui, "State", KUI_KEY("h-state"), .width = KUI_FIXED(COL_STATE),
+                   .height = KUI_GROW, .flags = KUI_DISABLED, .pad = { .left = 12 });
+        kui_header(ui, "", KUI_KEY("h-act"), .width = KUI_FIXED(COL_ACTIONS),
+                   .height = KUI_GROW, .flags = KUI_DISABLED);
+    }
+    kui_separator(ui);
+    uint32_t total = t->filter == TX_FILTER_LEFT ? t->head.left
+                   : t->filter == TX_FILTER_ASIDE ? t->head.aside : t->head.all;
+    if (total == 0) {
+        kui_text(ui, t->filter == TX_FILTER_ASIDE ? "Nothing set aside."
+                     : t->filter == TX_FILTER_LEFT ? "Nothing left to do." : "No files yet.",
+                 KUI_KEY("no-files"), .pad = KUI_EDGES(8), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        return;
+    }
+    struct kui_range in;
+    kui_list(ui, in, KUI_KEY("files"), .name = "Files", .count = total, .value = -1,
+             .msg = MSG_ROWS, .item_height = ROW_H, .width = KUI_GROW, .height = KUI_GROW) {
+        t->want_first = in.first;
+        t->want_count = in.count;
+        static char sizes[TW_ROWS_MAX][24], states[TW_ROWS_MAX][64];
+        for (uint32_t i = in.first; i < in.first + in.count; i++) {
+            uint32_t k = (i - in.first) % TW_ROWS_MAX;
+            const struct tx_file_record *f = tw_row(t, i);
+            kui_item(ui, KUI_KEY_N("row", i), .value = (int32_t)i, .align_y = KUI_CENTER,
+                     .name = f != NULL ? f->name : "...") {
+                kui_row(ui, KUI_KEY("cells"), .width = KUI_GROW, .height = KUI_GROW,
+                        .align_y = KUI_CENTER, .pad = { .left = 8, .right = 8 }) {
+                    /* (The file being copied has its bar; no row colour of
+                     * its own: it would fight the selection and high
+                     * contrast's text.) */
+                    if (f == NULL) {
+                        kui_text(ui, "...", KUI_KEY("wait"), .width = KUI_GROW,
+                                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+                        continue;
+                    }
+                    kui_text(ui, f->name, KUI_KEY("name"), .width = KUI_GROW,
+
+                             .color = KUI_TOKEN(f->kind == TJ_DIR ? KUI_C_TEXT_2 : KUI_C_TEXT));
+                    if (f->kind == TJ_FILE)
+                        tw_size_text(f->size, sizes[k], sizeof sizes[k]);
+                    else
+                        snprintf(sizes[k], sizeof sizes[k], "%s",
+                                 f->kind == TJ_DIR ? "folder" : "link");
+                    kui_text(ui, sizes[k], KUI_KEY("size"), .width = KUI_FIXED(COL_SIZE),
+                             .text_align = KUI_END, .color = KUI_TOKEN(KUI_C_TEXT_2));
+                    enum tw_tone tone = tw_file_state(t, f, states[k], sizeof states[k]);
+                    enum kui_color_token ink = tone == TW_TONE_GOOD ? KUI_C_GOOD
+                                             : tone == TW_TONE_WARN ? KUI_C_WARNING
+                                             : tone == TW_TONE_QUIET ? KUI_C_TEXT_3 : KUI_C_TEXT;
+                    kui_column(ui, KUI_KEY("state"), .width = KUI_FIXED(COL_STATE), .gap = 3,
+                               .pad = { .left = 12 }) {
+                        kui_text(ui, states[k], KUI_KEY("words"), .width = KUI_GROW,
+ .color = KUI_TOKEN(ink));
+                        if (f->current && job->current == f->item && job->current_size > 0)
+                            kui_progress(ui, KUI_KEY("bar"), .name = "This file", .min = 0,
+                                         .max = 1000,
+                                         .value = (int32_t)(job->current_done >= job->current_size
+                                                    ? 1000
+                                                    : job->current_done * 1000 /
+                                                          job->current_size),
+                                         .width = KUI_FIXED(COL_STATE - 24),
+                                         .height = KUI_FIXED(4));
+                    }
+                    kui_row(ui, KUI_KEY("acts"), .width = KUI_FIXED(COL_ACTIONS), .gap = 6,
+                            .align_y = KUI_CENTER)
+                        row_buttons(ui, f, i);
+                }
+            }
+        }
+    }
+}
+
+static void main_view(kui_ui *ui, struct transfers *t)
+{
+    kui_column(ui, KUI_KEY("main"), .width = KUI_GROW, .height = KUI_GROW,
+               .pad = KUI_EDGES(16), .gap = 12) {
+        if (!t->connected) {
+            kui_empty(ui, "Transfers", t->problem, KUI_KEY("offline"), .width = KUI_GROW,
+                      .height = KUI_GROW);
+            continue;
+        }
+        const struct tx_job_record *job = tw_chosen(t);
+        if (job == NULL) {
+            kui_empty(ui, t->count == 0 ? "No transfers" : "Nothing here",
+                      "Copies, moves and deletes from Files, the desktop and the transfer "
+                      "command show here while they run, and in History after.",
+                      KUI_KEY("nothing"), .width = KUI_GROW, .height = KUI_GROW);
+            continue;
+        }
+        head_view(ui, t, job);
+        groups_view(ui, t);
+        files_view(ui, t, job);
+    }
+}
+
+void tw_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    struct transfers *t = user;         /* (the same: the view notes the rows in sight) */
+    kui_row(ui, KUI_KEY("root"), .width = KUI_GROW, .height = KUI_GROW,
+            .background = KUI_TOKEN(KUI_C_WINDOW)) {
+        side_view(ui, t);
+        main_view(ui, t);
+    }
+}
+
+void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)user;
+    struct transfers *t = state;
+    uint32_t row = (uint32_t)m->value >> 4;
+    uint8_t what = (uint8_t)(m->value & 15);
+    if (m->msg >= MSG_SECTION_FIRST && m->msg < MSG_SECTION_FIRST + TW_SECTIONS) {
+        tw_choose_section(t, (enum tw_section)(m->msg - MSG_SECTION_FIRST));
+        tw_tick(t, true);
+        return;
+    }
+    if (m->msg >= MSG_FILTER_FIRST && m->msg <= MSG_FILTER_FIRST + TX_FILTER_MAX) {
+        tw_set_filter(t, (uint8_t)(m->msg - MSG_FILTER_FIRST));
+        tw_tick(t, true);
+        return;
+    }
+    if (m->msg >= MSG_JOB_FIRST && m->msg <= MSG_JOB_LAST) {
+        const struct tx_job_record *job =
+            tw_section_job(t, t->section, m->msg - MSG_JOB_FIRST);
+        if (job != NULL) {
+            tw_choose_job(t, job->job);
+            tw_tick(t, true);
+        }
+        return;
+    }
+    switch (m->msg) {
+    case MSG_PAUSE:        tw_pause_resume(t); break;
+    case MSG_CANCEL:       tw_cancel(t); break;
+    case MSG_FORGET:       tw_forget(t); break;
+    case MSG_FILE_ACT:     tw_file_act(t, row, what); break;
+    case MSG_DECIDE:       tw_decide(t, row, what); break;
+    case MSG_DECIDE_ALL:   tw_decide_all(t, row, what); break;
+    case MSG_NOTICE_CLOSE: t->notice[0] = '\0'; break;
+    case MSG_SERVICE:
+        tw_tick(t, false);
+        if (t->app != NULL && t->watch_handle >= 0)
+            kui_watch(t->app, t->watch_handle, MSG_SERVICE);    /* wait again */
+        break;
+    case MSG_TICK: {
+        int before = t->watch_handle;
+        tw_tick(t, false);
+        if (t->app != NULL && t->watch_handle >= 0 && t->watch_handle != before)
+            kui_watch(t->app, t->watch_handle, MSG_SERVICE);    /* (re)connected */
+        break;
+    }
+    case MSG_CLOSE:
+        if (t->app != NULL)
+            kui_quit(t->app, 0);
+        break;
+    default:
+        break;
+    }
+}

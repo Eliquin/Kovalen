@@ -581,7 +581,7 @@ static void test_who_may_ask(void)
     CHECK(ask(&p, &unknown, sizeof unknown, -1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
     struct tx_header wrong = { .type = TX_LIST, .version = 2 };
     CHECK(ask(&p, &wrong, sizeof wrong, -1) == -EINVAL);
-    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 2 };
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = TX_WATCH_MODE_MAX + 1 };
     CHECK(ask(&p, &w, sizeof w, -1) == -EINVAL);
     uint8_t tiny[3] = { 0 };
     refused = s.refused;
@@ -1205,6 +1205,78 @@ static void gate(const char *path)
     __atomic_store_n(&gate_path, path, __ATOMIC_RELEASE);
 }
 
+/* TX_WATCH_STATES (the desktop's panel): turning it on sends every job
+ * once, before the answer; then only state changes come - no event per
+ * progress step. A mode past the last is refused. */
+static void test_watch_states(void)
+{
+    svc_world();
+    put_dir("/a/w");
+    put_big("/a/w/big.bin", 1 << 20);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    gate("w/big");
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/w", &job) == 0);
+    wait_gate();
+    for (int i = 0; i < 3; i++) {       /* its state "running" is told */
+        now += 300;
+        ts_tick(&s);
+    }
+    struct prog d = program(&s, ME, 0, PID + 1);
+    CHECK(hello(&d) == 0);
+    struct tx_watch w = { .header = { .type = TX_WATCH, .version = TX_VERSION, .request = 77 },
+                          .on = TX_WATCH_STATES };
+    ts_message(&s, &w, sizeof w, &d.who, -1);
+    struct port *q = port_of(d.port);
+    CHECK(q->count == 2);
+    if (q->count == 2) {
+        struct tx_progress pr;
+        struct tx_reply r;
+        CHECK(q->inbox[0].size == sizeof pr && q->inbox[1].size == sizeof r);
+        memcpy(&pr, q->inbox[0].data, sizeof pr);
+        memcpy(&r, q->inbox[1].data, sizeof r);
+        CHECK(pr.header.type == TX_EV_PROGRESS && pr.job == job && pr.state == TX_RUNNING);
+        CHECK(r.header.type == TX_EV_REPLY && r.header.request == 77 && r.status == 0);
+    }
+    q->count = 0;
+    /* Progress steps: nothing for the states watcher. */
+    for (int i = 0; i < 10; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    CHECK(port_of(d.port)->count == 0);
+    /* It finishes: that it hears. */
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    now += 300;
+    ts_tick(&s);
+    q = port_of(d.port);
+    int finished = 0, others = 0;
+    for (int k = 0; k < q->count; k++) {
+        struct tx_progress pr;
+        if (q->inbox[k].size != sizeof pr)
+            continue;
+        memcpy(&pr, q->inbox[k].data, sizeof pr);
+        if (pr.header.type != TX_EV_PROGRESS)
+            continue;
+        if (pr.state == TX_FINISHED)
+            finished++;
+        else
+            others++;
+    }
+    CHECK(finished == 1 && others == 0);
+    q->count = 0;
+    w.on = TX_WATCH_MODE_MAX + 1;
+    CHECK(ask(&d, &w, sizeof w, -1) == -EINVAL);
+    ts_stop(&s);
+    answer(&p, 0);
+    answer(&d, 0);
+    CHECK(shms_open() == 0);
+}
+
 static void test_per_file_buttons(void)
 {
     svc_world();
@@ -1498,6 +1570,7 @@ int main(void)
     test_decisions_bounded_and_kept();
     test_per_file_buttons();
     test_files_pages();
+    test_watch_states();
     fs_reset();
     os_reset();
     if (failures != 0) {
