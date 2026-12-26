@@ -1380,6 +1380,53 @@ KTEST(a_usb_camera_whose_first_transfer_is_refused_tries_the_other_trb_forms)
     fake_xhci_stop(&f, x);
 }
 
+/* K715, the Legion (26 December 2026): every form was refused on the 3 x
+ * 1020 setting and the stream ended with nothing delivered. The camera
+ * then keeps to one-transaction settings (uvc.c, ONE TRANSACTION ONLY):
+ * the next start streams a smaller YUY2 picture on the 1024-byte
+ * setting, and the report says so. */
+KTEST(a_usb_camera_refused_on_a_multi_transaction_setting_falls_back_to_one)
+{
+    camera_test_switch_persist(false);
+    struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_who who;
+    camera_who_of(NULL, &who);
+    struct camera_config want = { 0 };
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    KCHECK_EQ(v.td_bytes, 3060u);                   /* 640x480 YUY2: 3 x 1020 */
+    /* Refused four times in a row (each form, then the last one again):
+     * the stream ends with nothing delivered. */
+    for (int i = 0; i < 4 && v.active; i++) {
+        xhci_test_fake_set_endpoint(x, v.dci, 4);
+        KCHECK_EQ(xhci_test_fake_iso(x, 0, 5, NULL, 0), 0);
+        xhci_test_fake_turn(x);
+        xhci_test_fake_video(x, &v);
+    }
+    KCHECK(!v.active);
+    KCHECK(report_has("one transaction a service interval only"));
+    KCHECK(report_has("Kovalen shows YUY2 320x240"));
+    kobject_put(s);
+    s = NULL;
+
+    /* The next start: one transaction, the smaller picture. */
+    KCHECK_EQ(camera_open(&who, &want, &s), 0);
+    xhci_test_fake_video(x, &v);
+    KCHECK(v.active);
+    KCHECK_EQ(v.td_bytes, 1024u);
+    kobject_put(s);
+    fake_xhci_stop(&f, x);
+}
+
 KTEST(a_usb_camera_stream_goes_on_after_transfer_errors_and_a_trb_error)
 {
     struct dma_stats before, during, after;

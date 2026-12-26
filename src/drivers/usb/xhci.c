@@ -811,14 +811,14 @@ static void video_queue_all(struct xhci *x, struct usb_device *d)
 /* The stream can't go on (see WHEN THINGS GO WRONG): no transfer is
  * queued again, uvc.c is told. Its endpoint is stopped and dropped by
  * usbv_stream_stop; its pages stay with the device (STREAM PAGES). */
-static void video_give_up(struct usb_device *d, const char *why)
+static void video_give_up(struct usb_device *d, const char *why, bool refused)
 {
     struct video_stream *s = &d->stream;
     s->active = false;
     s->needs_restart = false;
     strlcpy(video_stats(d)->ended, why, sizeof video_stats(d)->ended);
     if (s->sink.failed != NULL)
-        s->sink.failed(s->sink.context, why);
+        s->sink.failed(s->sink.context, why, refused);
 }
 
 /* Transfer `i` is over (its bytes delivered, or lost): queue it again. */
@@ -975,7 +975,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
          * the device is in trouble (USB 2.0 section 8.5.5). */
         char why[72];
         ksnprintf(why, sizeof why, "the stream's endpoint failed (code %u, STALL)", code);
-        video_give_up(d, why);
+        video_give_up(d, why, false);
         return;
     }
     switch (code) {
@@ -1005,7 +1005,7 @@ static void video_event(struct xhci *x, struct usb_device *d, const struct trb *
         char why[72];
         ksnprintf(why, sizeof why, "more than %u bad intervals in a second (last code %u)",
                   VIDEO_ERRORS_PER_SECOND, code);
-        video_give_up(d, why);
+        video_give_up(d, why, false);
         return;
     }
     if (!s->active)
@@ -2015,7 +2015,7 @@ static void recover_video(struct xhci *x)
             char why[72];
             ksnprintf(why, sizeof why, "the stream's endpoint failed %u times in %u s (code %u)",
                       s->restarts, VIDEO_RESTART_WINDOW_MS / 1000, s->restart_code);
-            video_give_up(d, why);
+            video_give_up(d, why, s->restart_code == CC_TRB_ERROR && !s->ever_good);
             continue;
         }
         uint32_t state = endpoint_state(x, d, s->dci);
