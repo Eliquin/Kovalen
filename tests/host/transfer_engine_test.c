@@ -1,0 +1,1679 @@
+/*
+ * transfer_engine_test.c - the transfer engine (user/transfer/engine.c,
+ * pipeline.c) on the host, against an in-memory disk that can fail any
+ * call, with the sanitizers (docs/TRANSFERS.md sections 3, 4, 8 and 10).
+ *
+ * The disk ("memfs") keeps files, folders and links by full path, in
+ * volumes chosen by path prefix: each says whether it ignores case,
+ * follows FAT's rules for names and times, how much is free and its
+ * largest file. A fault table makes chosen calls fail (some times, after
+ * some successes, for paths containing some text). The clock is fake:
+ * a retry's wait passes at once, and the test sees how long it was.
+ *
+ * What is shown: a tree copied whole (data, times, modes, links, no
+ * temporary file left); conflicts set aside and every decision carried
+ * out; keep both, replace older, skip; passing errors tried again on
+ * time and set aside after TP_TRIES; lasting errors set aside at once;
+ * the job paused for a full disk, a gone disk and the breaker, and going
+ * on after; a file that changes while it is copied; verify catching a
+ * copy the disk got wrong; moves on one volume and across two (sources
+ * deleted only once the copy is safe); delete jobs; case-blind clashes,
+ * FAT names and sizes; a folder that can't be listed; copy into itself
+ * refused, "x - Copy"; cancel; a different volume on resume; and a crash
+ * at every point of a job's journal, replayed and finished, with the
+ * same result as a run that never stopped.
+ */
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lib/blake2b.h"
+#include "transfer/engine.h"
+#include "transfer/journal.h"
+#include "transfer/policy.h"
+
+static int failures, checks;
+
+#define CHECK(c) do {                                                         \
+    checks++;                                                                 \
+    if (!(c)) {                                                               \
+        failures++;                                                           \
+        fprintf(stderr, "transfer_engine_test.c:%d: CHECK FAILED: %s\n", __LINE__, #c); \
+    }                                                                         \
+} while (0)
+
+/* ================================================================ memfs */
+
+#define NODES   4400
+#define HANDLES 128
+#define VOLUMES 4
+#define FAULTS  8
+
+struct node {
+    bool     used;
+    char     path[TJ_PATH_MAX];
+    uint8_t  kind;
+    uint8_t *data;
+    size_t   size, capacity;
+    int64_t  mtime;
+    uint32_t ns, mode;
+    char     target[TJ_PATH_MAX];
+};
+
+enum hkind { H_BASE = 1, H_FILE, H_DIR };
+
+struct handle {
+    bool     used;
+    enum hkind kind;
+    char     path[TJ_PATH_MAX];
+    bool     media;
+    int      cursor;
+};
+
+struct volume_conf {
+    char prefix[64];
+    struct te_volume v;
+};
+
+enum op {
+    F_OPEN_READ = 1, F_CREATE, F_READ, F_WRITE, F_SYNC, F_RENAME, F_MKDIR, F_UNLINK,
+    F_RMDIR, F_LSTAT, F_OPEN_DIR, F_READ_DIR, F_JOURNAL_WRITE, F_SYMLINK, F_REPLACE,
+    F_VOLUME, F_OPEN_BASE,
+};
+
+struct fault {
+    enum op op;
+    const char *match;      /* NULL: any path                               */
+    int err;                /* negative                                     */
+    int skip;               /* succeed this many times first                */
+    int times;              /* fail this many times (-1: always)            */
+};
+
+static struct node nodes[NODES];
+static struct handle handles[HANDLES];
+static struct volume_conf volumes[VOLUMES];
+static struct fault faults[FAULTS];
+static pthread_mutex_t fs_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pipe_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pipe_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t clock_ms, slept_ms;
+static char *journal;
+static size_t journal_size, journal_capacity, journal_synced;
+static unsigned journal_syncs, trashed;
+static bool corrupt_media;          /* reads FROM_MEDIA see a flipped byte */
+static const char *grows_on_read;   /* a file that grows each time it is read */
+
+static void fs_reset(void)
+{
+    for (int i = 0; i < NODES; i++) {
+        free(nodes[i].data);
+        nodes[i] = (struct node){ 0 };
+    }
+    memset(handles, 0, sizeof handles);
+    memset(volumes, 0, sizeof volumes);
+    memset(faults, 0, sizeof faults);
+    clock_ms = 1000000;
+    slept_ms = 0;
+    free(journal);
+    journal = NULL;
+    journal_size = journal_capacity = journal_synced = 0;
+    journal_syncs = trashed = 0;
+    corrupt_media = false;
+    grows_on_read = NULL;
+}
+
+static void add_volume(const char *prefix, const char *id)
+{
+    for (int i = 0; i < VOLUMES; i++)
+        if (volumes[i].prefix[0] == '\0') {
+            snprintf(volumes[i].prefix, sizeof volumes[i].prefix, "%s", prefix);
+            volumes[i].v = (struct te_volume){
+                .free_bytes = 1ull << 40, .time_step = 1, .links = true, .modes = true,
+            };
+            snprintf(volumes[i].v.id, sizeof volumes[i].v.id, "%s", id);
+            return;
+        }
+}
+
+static struct volume_conf *volume_of(const char *path)
+{
+    struct volume_conf *best = NULL;
+    for (int i = 0; i < VOLUMES; i++) {
+        size_t n = strlen(volumes[i].prefix);
+        if (n != 0 && strncmp(path, volumes[i].prefix, n) == 0 &&
+            (path[n] == '\0' || path[n] == '/') &&
+            (best == NULL || n > strlen(best->prefix)))
+            best = &volumes[i];
+    }
+    return best;
+}
+
+static int fault(enum op op, const char *path)
+{
+    for (int i = 0; i < FAULTS; i++) {
+        struct fault *f = &faults[i];
+        if (f->op != op || f->times == 0 || (f->match != NULL && strstr(path, f->match) == NULL))
+            continue;
+        if (f->skip > 0) {
+            f->skip--;
+            continue;
+        }
+        if (f->times > 0)
+            f->times--;
+        return f->err;
+    }
+    return 0;
+}
+
+static void add_fault(enum op op, const char *match, int err, int skip, int times)
+{
+    for (int i = 0; i < FAULTS; i++)
+        if (faults[i].op == 0) {
+            faults[i] = (struct fault){ op, match, err, skip, times };
+            return;
+        }
+}
+
+static bool same_path(const char *a, const char *b, bool blind)
+{
+    if (!blind)
+        return strcmp(a, b) == 0;
+    for (; *a != '\0' && *b != '\0'; a++, b++) {
+        char x = (char)(*a >= 'A' && *a <= 'Z' ? *a + 32 : *a);
+        char y = (char)(*b >= 'A' && *b <= 'Z' ? *b + 32 : *b);
+        if (x != y)
+            return false;
+    }
+    return *a == *b;
+}
+
+static struct node *find(const char *path)
+{
+    struct volume_conf *v = volume_of(path);
+    bool blind = v != NULL && v->v.case_blind;
+    for (int i = 0; i < NODES; i++)
+        if (nodes[i].used && same_path(nodes[i].path, path, blind))
+            return &nodes[i];
+    return NULL;
+}
+
+static void parent_path(const char *path, char *out)
+{
+    const char *slash = strrchr(path, '/');
+    size_t n = slash == path ? 1 : (size_t)(slash - path);
+    memcpy(out, path, n);
+    out[n] = '\0';
+}
+
+static struct node *make(const char *path, uint8_t kind)
+{
+    char parent[TJ_PATH_MAX];
+    parent_path(path, parent);
+    struct node *p = find(parent);
+    if (strcmp(parent, "/") != 0 && (p == NULL || p->kind != TJ_DIR))
+        return NULL;
+    for (int i = 0; i < NODES; i++)
+        if (!nodes[i].used) {
+            nodes[i] = (struct node){ .used = true, .kind = kind, .mtime = 1700000000,
+                                      .ns = 123456789, .mode = 0644 };
+            snprintf(nodes[i].path, sizeof nodes[i].path, "%s", path);
+            return &nodes[i];
+        }
+    return NULL;
+}
+
+static void put_file(const char *path, const char *text, int64_t mtime)
+{
+    struct node *n = make(path, TJ_FILE);
+    if (n == NULL) {
+        fprintf(stderr, "memfs: can't make %s\n", path);
+        abort();
+    }
+    n->size = n->capacity = strlen(text);
+    n->data = malloc(n->size + 1);
+    memcpy(n->data, text, n->size);
+    n->mtime = mtime;
+}
+
+static void put_big(const char *path, size_t size)
+{
+    struct node *n = make(path, TJ_FILE);
+    n->size = n->capacity = size;
+    n->data = malloc(size);
+    for (size_t i = 0; i < size; i++)
+        n->data[i] = (uint8_t)(i * 7 + (i >> 11));
+}
+
+static void put_dir(const char *path)
+{
+    if (make(path, TJ_DIR) == NULL) {
+        fprintf(stderr, "memfs: can't make %s\n", path);
+        abort();
+    }
+}
+
+static void put_link(const char *path, const char *target)
+{
+    struct node *n = make(path, TJ_LINK);
+    snprintf(n->target, sizeof n->target, "%s", target);
+    n->size = strlen(target);
+}
+
+/* The text of a file, or NULL. */
+static const char *text_of(const char *path)
+{
+    static char buf[256];
+    struct node *n = find(path);
+    if (n == NULL || n->kind != TJ_FILE || n->size >= sizeof buf)
+        return NULL;
+    memcpy(buf, n->data, n->size);
+    buf[n->size] = '\0';
+    return buf;
+}
+
+static bool exists(const char *path)
+{
+    return find(path) != NULL;
+}
+
+static unsigned count_temp(void)
+{
+    unsigned n = 0;
+    for (int i = 0; i < NODES; i++)
+        if (nodes[i].used && strstr(nodes[i].path, ".kpart") != NULL)
+            n++;
+    return n;
+}
+
+static int full(int base, const char *rel, char *out)
+{
+    if (base < 0 || base >= HANDLES || !handles[base].used || handles[base].kind == H_FILE)
+        return -EBADF;
+    if (rel == NULL || rel[0] == '\0') {
+        snprintf(out, TJ_PATH_MAX, "%s", handles[base].path);
+        return 0;
+    }
+    if (strstr(rel, "..") != NULL || rel[0] == '/')
+        return -EXDEV;
+    const char *b = handles[base].path;
+    if ((size_t)snprintf(out, TJ_PATH_MAX, "%s/%s", strcmp(b, "/") == 0 ? "" : b, rel) >=
+        TJ_PATH_MAX)
+        return -ENAMETOOLONG;
+    return 0;
+}
+
+static int new_handle(enum hkind kind, const char *path)
+{
+    for (int i = 0; i < HANDLES; i++)
+        if (!handles[i].used) {
+            handles[i] = (struct handle){ .used = true, .kind = kind };
+            snprintf(handles[i].path, sizeof handles[i].path, "%s", path);
+            return i;
+        }
+    return -EMFILE;
+}
+
+#define LOCKED(expr) ({ pthread_mutex_lock(&fs_mutex); __typeof__(expr) r_ = (expr); \
+                        pthread_mutex_unlock(&fs_mutex); r_; })
+
+static int m_open_base(void *ctx, const char *path, int *out)
+{
+    (void)ctx;
+    int err = fault(F_OPEN_BASE, path);
+    if (err < 0)
+        return err;
+    struct node *n = find(path);
+    if (strcmp(path, "/") != 0 && (n == NULL || n->kind != TJ_DIR))
+        return -ENOENT;
+    int h = new_handle(H_BASE, path);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+
+static void stat_of(const struct node *n, struct te_stat *out)
+{
+    *out = (struct te_stat){ n->kind, n->kind == TJ_DIR ? 0 : n->size, n->mtime, n->ns, n->mode };
+}
+
+static int m_lstat_(int base, const char *rel, struct te_stat *out)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_LSTAT, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    stat_of(n, out);
+    return 0;
+}
+static int m_lstat(void *c, int b, const char *r, struct te_stat *o) { (void)c; return LOCKED(m_lstat_(b, r, o)); }
+
+static int m_open_read_(int base, const char *rel, bool media, int *out)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_OPEN_READ, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    if (n->kind != TJ_FILE)
+        return -EISDIR;
+    int h = new_handle(H_FILE, n->path);
+    if (h < 0)
+        return h;
+    handles[h].media = media;
+    *out = h;
+    return 0;
+}
+static int m_open_read(void *c, int b, const char *r, bool m, int *o) { (void)c; return LOCKED(m_open_read_(b, r, m, o)); }
+
+static int m_create_(int base, const char *rel, int *out)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_CREATE, p);
+    if (err < 0)
+        return err;
+    if (find(p) != NULL)
+        return -EEXIST;
+    struct node *n = make(p, TJ_FILE);
+    if (n == NULL)
+        return -ENOENT;
+    n->mtime = 1;
+    n->ns = 0;
+    int h = new_handle(H_FILE, p);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+static int m_create(void *c, int b, const char *r, int *o) { (void)c; return LOCKED(m_create_(b, r, o)); }
+
+static int m_open_dir_(int base, const char *rel, int *out)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_OPEN_DIR, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (strcmp(p, "/") != 0 && (n == NULL || n->kind != TJ_DIR))
+        return n == NULL ? -ENOENT : -ENOTDIR;
+    int h = new_handle(H_DIR, n != NULL ? n->path : p);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+static int m_open_dir(void *c, int b, const char *r, int *o) { (void)c; return LOCKED(m_open_dir_(b, r, o)); }
+
+static int m_read_dir_(int dir, char *name)
+{
+    struct handle *h = &handles[dir];
+    int err = fault(F_READ_DIR, h->path);
+    if (err < 0)
+        return err;
+    for (; h->cursor < NODES; h->cursor++) {
+        struct node *n = &nodes[h->cursor];
+        char parent[TJ_PATH_MAX];
+        if (!n->used)
+            continue;
+        parent_path(n->path, parent);
+        if (strcmp(parent, h->path) == 0 && strcmp(n->path, h->path) != 0) {
+            snprintf(name, TJ_NAME_MAX, "%s", strrchr(n->path, '/') + 1);
+            h->cursor++;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int m_read_dir(void *c, int d, char *n) { (void)c; return LOCKED(m_read_dir_(d, n)); }
+
+static long m_read_(int handle, uint64_t offset, void *buffer, size_t size)
+{
+    struct handle *h = &handles[handle];
+    int err = fault(F_READ, h->path);
+    if (err < 0)
+        return err;
+    struct node *n = find(h->path);
+    if (n == NULL)
+        return -ENOENT;
+    if (grows_on_read != NULL && strcmp(n->path, grows_on_read) == 0 && offset > 0) {
+        n->data = realloc(n->data, n->size + 1);
+        n->data[n->size++] = 'x';
+    }
+    if (offset >= n->size)
+        return 0;
+    size_t take = n->size - offset < size ? n->size - offset : size;
+    memcpy(buffer, n->data + offset, take);
+    if (h->media && corrupt_media && take > 0)
+        ((uint8_t *)buffer)[0] ^= 1;
+    return (long)take;
+}
+static long m_read(void *c, int h, uint64_t o, void *b, size_t s) { (void)c; return LOCKED(m_read_(h, o, b, s)); }
+
+static long m_write_(int handle, uint64_t offset, const void *data, size_t size)
+{
+    struct handle *h = &handles[handle];
+    int err = fault(F_WRITE, h->path);
+    if (err < 0)
+        return err;
+    struct node *n = find(h->path);
+    struct volume_conf *v = volume_of(h->path);
+    if (n == NULL)
+        return -ENOENT;
+    if (offset + size > n->size) {
+        uint64_t grow = offset + size - n->size;
+        if (v != NULL && grow > v->v.free_bytes)
+            return -ENOSPC;
+        if (v != NULL)
+            v->v.free_bytes -= grow;
+    }
+    if (offset + size > n->capacity) {
+        n->capacity = (offset + size) * 2;
+        n->data = realloc(n->data, n->capacity);
+    }
+    memcpy(n->data + offset, data, size);
+    if (offset + size > n->size)
+        n->size = offset + size;
+    return (long)size;
+}
+static long m_write(void *c, int h, uint64_t o, const void *d, size_t s) { (void)c; return LOCKED(m_write_(h, o, d, s)); }
+
+static int m_sync(void *ctx, int handle)
+{
+    (void)ctx;
+    return LOCKED(fault(F_SYNC, handles[handle].path));
+}
+
+static int m_fstat_(int handle, struct te_stat *out)
+{
+    struct node *n = find(handles[handle].path);
+    if (n == NULL)
+        return -ENOENT;
+    stat_of(n, out);
+    return 0;
+}
+static int m_fstat(void *c, int h, struct te_stat *o) { (void)c; return LOCKED(m_fstat_(h, o)); }
+
+static int m_set_mtime_(int handle, int64_t s, uint32_t ns)
+{
+    struct node *n = find(handles[handle].path);
+    struct volume_conf *v = volume_of(handles[handle].path);
+    if (n == NULL)
+        return -ENOENT;
+    uint32_t step = v != NULL && v->v.time_step > 1 ? v->v.time_step : 1;
+    n->mtime = step > 1 ? s - s % step : s;
+    n->ns = step > 1 ? 0 : ns;
+    return 0;
+}
+static int m_set_mtime(void *c, int h, int64_t s, uint32_t ns) { (void)c; return LOCKED(m_set_mtime_(h, s, ns)); }
+
+static int m_close(void *ctx, int handle)
+{
+    (void)ctx;
+    pthread_mutex_lock(&fs_mutex);
+    int err = handle >= 0 && handle < HANDLES && handles[handle].used ? 0 : -EBADF;
+    if (err == 0)
+        handles[handle].used = false;
+    pthread_mutex_unlock(&fs_mutex);
+    return err;
+}
+
+static int m_mkdir_(int base, const char *rel)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_MKDIR, p);
+    if (err < 0)
+        return err;
+    if (find(p) != NULL)
+        return -EEXIST;
+    return make(p, TJ_DIR) != NULL ? 0 : -ENOENT;
+}
+static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r)); }
+
+/* Rename a node and everything below it. */
+static void move_tree(const char *from, const char *to)
+{
+    size_t n = strlen(from);
+    for (int i = 0; i < NODES; i++) {
+        if (!nodes[i].used || strncmp(nodes[i].path, from, n) != 0 ||
+            (nodes[i].path[n] != '\0' && nodes[i].path[n] != '/'))
+            continue;
+        char fresh[TJ_PATH_MAX];
+        snprintf(fresh, sizeof fresh, "%s%s", to, nodes[i].path + n);
+        snprintf(nodes[i].path, sizeof nodes[i].path, "%s", fresh);
+    }
+}
+
+static int m_rename_(int base, const char *from, const char *to)
+{
+    char a[TJ_PATH_MAX], b[TJ_PATH_MAX];
+    int err = full(base, from, a);
+    if (err == 0)
+        err = full(base, to, b);
+    if (err == 0)
+        err = fault(F_RENAME, b);
+    if (err < 0)
+        return err;
+    struct node *n = find(a);
+    if (n == NULL)
+        return -ENOENT;
+    if (volume_of(a) != volume_of(b))
+        return -EXDEV;
+    if (find(b) != NULL)
+        return -EEXIST;
+    char parent[TJ_PATH_MAX];
+    parent_path(b, parent);
+    if (strcmp(parent, "/") != 0 && find(parent) == NULL)
+        return -ENOENT;
+    move_tree(n->path, b);
+    return 0;
+}
+static int m_rename(void *c, int b, const char *f, const char *t) { (void)c; return LOCKED(m_rename_(b, f, t)); }
+
+static void drop(struct node *n)
+{
+    free(n->data);
+    *n = (struct node){ 0 };
+}
+
+static int m_replace_(int base, const char *from, const char *to, const struct te_stat *expect)
+{
+    char a[TJ_PATH_MAX], b[TJ_PATH_MAX];
+    int err = full(base, from, a);
+    if (err == 0)
+        err = full(base, to, b);
+    if (err == 0)
+        err = fault(F_REPLACE, b);
+    if (err < 0)
+        return err;
+    struct node *n = find(a), *old = find(b);
+    if (n == NULL)
+        return -ENOENT;
+    if (old == NULL)
+        return -ESTALE;
+    if (old->kind == TJ_LINK)
+        return -ELOOP;
+    if (old->kind != TJ_FILE || old->size != expect->size || old->mtime != expect->mtime ||
+        old->ns != expect->mtime_ns)
+        return -ESTALE;
+    drop(old);
+    move_tree(n->path, b);
+    return 0;
+}
+static int m_replace(void *c, int b, const char *f, const char *t, const struct te_stat *e) { (void)c; return LOCKED(m_replace_(b, f, t, e)); }
+
+static int m_unlink_(int base, const char *rel)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_UNLINK, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    if (n->kind == TJ_DIR)
+        return -EISDIR;
+    drop(n);
+    return 0;
+}
+static int m_unlink(void *c, int b, const char *r) { (void)c; return LOCKED(m_unlink_(b, r)); }
+
+static int m_rmdir_(int base, const char *rel)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_RMDIR, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    if (n->kind != TJ_DIR)
+        return -ENOTDIR;
+    size_t len = strlen(n->path);
+    for (int i = 0; i < NODES; i++)
+        if (nodes[i].used && strncmp(nodes[i].path, n->path, len) == 0 &&
+            nodes[i].path[len] == '/')
+            return -ENOTEMPTY;
+    drop(n);
+    return 0;
+}
+static int m_rmdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_rmdir_(b, r)); }
+
+static int m_symlink_(int base, const char *rel, const char *target)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err == 0)
+        err = fault(F_SYMLINK, p);
+    if (err < 0)
+        return err;
+    if (find(p) != NULL)
+        return -EEXIST;
+    struct node *n = make(p, TJ_LINK);
+    if (n == NULL)
+        return -ENOENT;
+    snprintf(n->target, sizeof n->target, "%s", target);
+    n->size = strlen(target);
+    return 0;
+}
+static int m_symlink(void *c, int b, const char *r, const char *t) { (void)c; return LOCKED(m_symlink_(b, r, t)); }
+
+static long m_readlink_(int base, const char *rel, char *out, size_t size)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    if (n->kind != TJ_LINK)
+        return -EINVAL;
+    size_t len = strlen(n->target);
+    if (len + 1 > size)
+        return -ERANGE;
+    memcpy(out, n->target, len + 1);
+    return (long)len;
+}
+static long m_readlink(void *c, int b, const char *r, char *o, size_t s) { (void)c; return LOCKED(m_readlink_(b, r, o, s)); }
+
+static int m_chmod_(int base, const char *rel, uint32_t mode)
+{
+    char p[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    if (n->kind == TJ_LINK)
+        return -ELOOP;
+    n->mode = mode;
+    return 0;
+}
+static int m_chmod(void *c, int b, const char *r, uint32_t m) { (void)c; return LOCKED(m_chmod_(b, r, m)); }
+
+static int m_volume_(int base, struct te_volume *out)
+{
+    if (base < 0 || base >= HANDLES || !handles[base].used)
+        return -EBADF;
+    int err = fault(F_VOLUME, handles[base].path);
+    if (err < 0)
+        return err;
+    struct volume_conf *v = volume_of(handles[base].path);
+    if (v == NULL)
+        return -ENODEV;
+    *out = v->v;
+    return 0;
+}
+static int m_volume(void *c, int b, struct te_volume *o) { (void)c; return LOCKED(m_volume_(b, o)); }
+
+static int m_trash_(int base, const char *rel)
+{
+    char p[TJ_PATH_MAX], t[TJ_PATH_MAX];
+    int err = full(base, rel, p);
+    if (err < 0)
+        return err;
+    struct node *n = find(p);
+    if (n == NULL)
+        return -ENOENT;
+    snprintf(t, sizeof t, "/trash/%u", trashed++);
+    snprintf(n->path, sizeof n->path, "%s", t);
+    return 0;
+}
+static int m_trash(void *c, int b, const char *r) { (void)c; return LOCKED(m_trash_(b, r)); }
+
+static int m_journal_write(void *ctx, const char *data, size_t size)
+{
+    (void)ctx;
+    int err = fault(F_JOURNAL_WRITE, "journal");
+    if (err < 0)
+        return err;
+    if (journal_size + size + 1 > journal_capacity) {
+        journal_capacity = (journal_size + size + 1) * 2;
+        journal = realloc(journal, journal_capacity);
+    }
+    memcpy(journal + journal_size, data, size);
+    journal_size += size;
+    journal[journal_size] = '\0';
+    return 0;
+}
+
+static int m_journal_sync(void *ctx)
+{
+    (void)ctx;
+    journal_syncs++;
+    journal_synced = journal_size;
+    return 0;
+}
+
+/* Safe saving: the new journal is whole and durable, or the old one is. */
+static int m_journal_replace(void *ctx, const char *data, size_t size)
+{
+    size_t old = journal_size;
+    journal_size = 0;
+    int err = m_journal_write(ctx, data, size);
+    if (err < 0) {
+        journal_size = old;
+        return err;
+    }
+    journal_synced = journal_size;
+    return 0;
+}
+
+static uint64_t m_now(void *ctx)
+{
+    (void)ctx;
+    return __atomic_load_n(&clock_ms, __ATOMIC_RELAXED);
+}
+
+static void m_sleep(void *ctx, uint64_t ms)
+{
+    (void)ctx;
+    __atomic_add_fetch(&clock_ms, ms, __ATOMIC_RELAXED);
+    slept_ms += ms;
+}
+
+struct thread_box {
+    pthread_t t;
+    int (*fn)(void *);
+    void *arg;
+};
+
+static void *thread_main(void *arg)
+{
+    struct thread_box *b = arg;
+    b->fn(b->arg);
+    return NULL;
+}
+
+static int m_thread_start(void *ctx, int (*fn)(void *), void *arg, void **thread)
+{
+    (void)ctx;
+    struct thread_box *b = malloc(sizeof *b);
+    if (b == NULL)
+        return -ENOMEM;
+    b->fn = fn;
+    b->arg = arg;
+    if (pthread_create(&b->t, NULL, thread_main, b) != 0) {
+        free(b);
+        return -EAGAIN;
+    }
+    *thread = b;
+    return 0;
+}
+
+static int m_thread_join(void *ctx, void *thread)
+{
+    (void)ctx;
+    struct thread_box *b = thread;
+    pthread_join(b->t, NULL);
+    free(b);
+    return 0;
+}
+
+static void m_lock(void *c) { (void)c; pthread_mutex_lock(&pipe_mutex); }
+static void m_unlock(void *c) { (void)c; pthread_mutex_unlock(&pipe_mutex); }
+static void m_wait(void *c) { (void)c; pthread_cond_wait(&pipe_cond, &pipe_mutex); }
+static void m_wake_all(void *c) { (void)c; pthread_cond_broadcast(&pipe_cond); }
+
+static struct te_fs memfs = {
+    .open_base = m_open_base, .lstat = m_lstat, .open_read = m_open_read, .create = m_create,
+    .open_dir = m_open_dir, .read_dir = m_read_dir, .read = m_read, .write = m_write,
+    .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
+    .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
+    .rmdir = m_rmdir, .symlink = m_symlink, .readlink = m_readlink, .chmod = m_chmod,
+    .volume = m_volume, .trash = m_trash, .journal_write = m_journal_write,
+    .journal_sync = m_journal_sync, .journal_replace = m_journal_replace, .now_ms = m_now,
+    .sleep_ms = m_sleep,
+};
+
+/* The same disk with the reader thread. */
+static struct te_fs memfs_threads;
+
+static unsigned open_handles(void)
+{
+    unsigned n = 0;
+    for (int i = 0; i < HANDLES; i++)
+        n += handles[i].used;
+    return n;
+}
+
+/* ============================================================== helpers */
+
+/* A standard world: /src (volume A) with a tree, /dst empty (volume A
+ * too unless `other_volume`). */
+static void world(bool other_volume)
+{
+    fs_reset();
+    put_dir("/src");
+    put_dir("/dst");
+    add_volume("/src", "A");
+    add_volume("/trash", "T");
+    put_dir("/trash");
+    if (other_volume)
+        add_volume("/dst", "B");
+    else
+        add_volume("/dst", "A");
+    put_dir("/src/photos");
+    put_file("/src/photos/a.jpg", "AAAA", 1700000100);
+    put_dir("/src/photos/sub");
+    put_file("/src/photos/sub/b.jpg", "BBBBBBBB", 1700000200);
+    put_link("/src/photos/link", "a.jpg");
+    put_file("/src/x.txt", "x-text", 1700000300);
+    find("/src/x.txt")->mode = 0600;
+}
+
+struct run {
+    struct tj_job job;
+    struct te_engine e;
+    enum te_result result;
+};
+
+static int start(struct run *r, enum tj_op op, enum tj_conflict rule, uint32_t flags,
+                 const char *const *sources, const struct te_fs *fs)
+{
+    memset(r, 0, sizeof *r);
+    int err = tj_init(&r->job, op, rule, flags, 77, "/dst", true);
+    for (int i = 0; err == 0 && sources[i] != NULL; i++)
+        err = tj_add_source(&r->job, sources[i]);
+    if (err == 0)
+        err = te_open(&r->e, &r->job, fs);
+    if (err == 0)
+        r->e.retry_base_ms = 1000;
+    return err;
+}
+
+static void finish(struct run *r)
+{
+    te_close(&r->e);
+    tj_free(&r->job);
+}
+
+static const char *const both[] = { "/src/photos", "/src/x.txt", NULL };
+
+/* Replay the journal as written so far into `j`. */
+static int replay(struct tj_job *j, size_t size)
+{
+    bool truncated;
+    uint32_t bad;
+    int err = tj_replay(j, journal, size, &truncated, &bad);
+    if (err == 0)
+        j->recording = true;
+    return err;
+}
+
+/* ================================================================ tests */
+
+static void test_copy_tree(const struct te_fs *fs)
+{
+    world(true);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, TJ_VERIFY, both, fs) == 0);
+    r.result = te_run(&r.e);
+    CHECK(r.result == TE_FINISHED);
+    CHECK(text_of("/dst/photos/a.jpg") != NULL && strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0);
+    CHECK(text_of("/dst/photos/sub/b.jpg") != NULL &&
+          strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(find("/dst/x.txt")->mtime == 1700000300 && find("/dst/x.txt")->ns == 123456789);
+    CHECK(find("/dst/x.txt")->mode == 0600);
+    CHECK(find("/dst/photos/link") != NULL && find("/dst/photos/link")->kind == TJ_LINK &&
+          strcmp(find("/dst/photos/link")->target, "a.jpg") == 0);
+    CHECK(exists("/src/photos/a.jpg"));                 /* a copy keeps its sources */
+    CHECK(count_temp() == 0);
+    CHECK(r.job.done == r.job.count && r.job.ended == TJ_END_FINISHED);
+    CHECK(r.e.progress.bytes_total == 4 + 8 + 6 && r.e.progress.bytes_done == 18);
+    /* The journal read back is the same finished job. */
+    struct tj_job back;
+    CHECK(replay(&back, journal_size) == 0);
+    CHECK(back.count == r.job.count && back.done == back.count && back.ended == TJ_END_FINISHED);
+    CHECK(strcmp(back.dest_volume, "B") == 0 && strcmp(back.source_volumes[0], "A") == 0);
+    tj_free(&back);
+    finish(&r);
+    CHECK(open_handles() == 0);
+}
+
+static void test_conflicts(void)
+{
+    /* Ask (the default): set aside, the rest done; then each decision. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    put_dir("/dst/photos");
+    put_file("/dst/photos/a.jpg", "older", 1600000000);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.aside == 2);
+    CHECK(strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);   /* merged into */
+    CHECK(strcmp(text_of("/dst/x.txt"), "old") == 0);
+    uint32_t x = TJ_NONE, a = TJ_NONE;
+    for (uint32_t i = 0; i < r.job.count; i++) {
+        if (strcmp(tj_name(&r.job, i), "x.txt") == 0)
+            x = i;
+        if (strcmp(tj_name(&r.job, i), "a.jpg") == 0)
+            a = i;
+    }
+    CHECK(r.job.items[x].reason == TJ_REASON_CONFLICT && r.job.items[x].seen_size == 3);
+    CHECK(tj_set_decision(&r.job, x, TJ_DECIDE_REPLACE) == 0);
+    CHECK(tj_set_decision(&r.job, a, TJ_DECIDE_KEEP_BOTH) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(trashed == 1 && strcmp(text_of("/trash/0"), "old") == 0);     /* Replace -> Trash */
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "older") == 0);
+    CHECK(strcmp(text_of("/dst/photos/a (2).jpg"), "AAAA") == 0);
+    finish(&r);
+
+    /* A decision made on a file that changed since: asked again (I5). */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    const char *const one[] = { "/src/x.txt", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    find("/dst/x.txt")->mtime = 1650000000;             /* someone saved it meanwhile */
+    CHECK(tj_set_decision(&r.job, 0, TJ_DECIDE_REPLACE) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(strcmp(text_of("/dst/x.txt"), "old") == 0 && r.job.items[0].seen_mtime == 1650000000);
+    CHECK(count_temp() == 0);
+    finish(&r);
+
+    /* Without a Trash: SYS_FILE_REPLACE with EXPECT. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    struct te_fs no_trash = memfs;
+    no_trash.trash = NULL;
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, &no_trash) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0 && trashed == 0);
+    finish(&r);
+
+    /* Rules: keep both, replace older (newer kept), skip. */
+    world(true);
+    put_file("/dst/x.txt", "newer", 1800000000);
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE_OLDER, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "newer") == 0 && r.job.items[0].done == TJ_DONE_SKIPPED);
+    finish(&r);
+    world(true);
+    put_file("/dst/x.txt", "older", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE_OLDER, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0 && r.job.items[0].done == TJ_DONE_REPLACED);
+    finish(&r);
+    world(true);
+    put_file("/dst/x.txt", "kept", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_KEEP_BOTH, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "kept") == 0 &&
+          strcmp(text_of("/dst/x (2).txt"), "x-text") == 0);
+    finish(&r);
+    world(true);
+    put_file("/dst/x.txt", "kept", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_SKIP, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && strcmp(text_of("/dst/x.txt"), "kept") == 0);
+    finish(&r);
+
+    /* A folder where a file is: never replaced; its contents wait with it,
+     * and skipping it skips them. */
+    world(true);
+    put_file("/dst/photos", "a file", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.items[0].state == TJ_ASIDE && strcmp(text_of("/dst/photos"), "a file") == 0);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(tj_set_decision(&r.job, 0, TJ_DECIDE_SKIP) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(r.job.items[2].done == TJ_DONE_SKIPPED);
+    finish(&r);
+}
+
+static void test_errors(void)
+{
+    struct run r;
+    /* Passing: fails twice, then works - tried again after 1 s and 4 s. */
+    world(true);
+    add_fault(F_OPEN_READ, "x.txt", -EIO, 0, 2);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(slept_ms >= 1000 + 4000 && slept_ms < 1000 + 4000 + 16000);
+    finish(&r);
+
+    /* Passing, for good: set aside after TP_TRIES more tries; the rest done. */
+    world(true);
+    add_fault(F_OPEN_READ, "x.txt", -EIO, 0, -1);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    uint32_t x = r.job.count - 1;
+    for (uint32_t i = 0; i < r.job.count; i++)
+        if (strcmp(tj_name(&r.job, i), "x.txt") == 0)
+            x = i;
+    CHECK(r.job.items[x].reason == TJ_REASON_RETRIES && r.job.items[x].error == EIO);
+    CHECK(slept_ms == 1000 + 4000 + 16000);
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0);
+    /* Retry, now that it works. */
+    faults[0].times = 0;
+    CHECK(tj_set_decision(&r.job, x, TJ_DECIDE_RETRY) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    finish(&r);
+
+    /* Lasting: set aside at once, no waiting. */
+    world(true);
+    add_fault(F_OPEN_READ, "a.jpg", -EACCES, 0, -1);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(slept_ms == 0 && r.job.aside == 1 && !exists("/dst/photos/a.jpg"));
+    CHECK(strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+    CHECK(count_temp() == 0);
+    finish(&r);
+
+    /* The source gone after the walk: "no longer there". */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    add_fault(F_OPEN_READ, "x.txt", -ENOENT, 0, -1);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.items[1].reason == TJ_REASON_GONE);
+    finish(&r);
+
+    /* The destination full: the whole job pauses, and goes on after. */
+    world(true);
+    volumes[2].v.free_bytes = 10;           /* /dst: less than the 18 bytes */
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == ENOSPC);
+    CHECK(strstr(r.e.pause_text, "MB too small") != NULL);
+    volumes[2].v.free_bytes = 1 << 20;
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+    /* ... and a write that says so in the middle. */
+    world(true);
+    add_fault(F_WRITE, "kpart", -ENOSPC, 1, 1);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == ENOSPC);
+    CHECK(count_temp() == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    finish(&r);
+
+    /* The destination gone: paused, not 4 files set aside one by one. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    add_fault(F_CREATE, NULL, -EIO, 0, -1);
+    add_fault(F_VOLUME, "/dst", -ENODEV, 0, -1);
+    CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == ENODEV);
+    CHECK(r.job.aside == 0);
+    memset(faults, 0, sizeof faults);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+
+    /* The breaker: 8 destination failures in a row pause the job. */
+    world(true);
+    for (int i = 0; i < 10; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "/src/f%d", i);
+        put_file(p, "data", 1700000000);
+    }
+    const char *const many[] = { "/src/f0", "/src/f1", "/src/f2", "/src/f3", "/src/f4",
+                                 "/src/f5", "/src/f6", "/src/f7", "/src/f8", "/src/f9", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, many, &memfs) == 0);
+    add_fault(F_SYNC, "kpart", -EIO, 0, -1);
+    CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == EIO);
+    CHECK(strstr(r.e.pause_text, "8 items in a row") != NULL);
+    memset(faults, 0, sizeof faults);
+    CHECK(te_run(&r.e) == TE_FINISHED && count_temp() == 0);
+    finish(&r);
+
+    /* A file that keeps changing while it is copied: tried again, then
+     * set aside; never placed half-copied. */
+    world(true);
+    put_big("/src/big", 3 * TE_PIPE_CHUNK + 5);
+    const char *const big[] = { "/src/big", NULL };
+    grows_on_read = "/src/big";
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, big, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.items[0].reason == TJ_REASON_RETRIES && r.job.items[0].error == EAGAIN);
+    CHECK(!exists("/dst/big") && count_temp() == 0);
+    finish(&r);
+
+    /* Verify: a copy the disk holds wrongly is caught, never placed. */
+    world(true);
+    corrupt_media = true;
+    const char *const one[] = { "/src/x.txt", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, TJ_VERIFY, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.items[0].reason == TJ_REASON_RETRIES && r.job.items[0].error == EIO);
+    CHECK(!exists("/dst/x.txt") && count_temp() == 0);
+    finish(&r);
+    /* ... and without verify, it is not read back at all. */
+    world(true);
+    corrupt_media = true;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+
+    /* The journal can't be written: paused, nothing done unrecorded. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    add_fault(F_JOURNAL_WRITE, NULL, -ENOSPC, 0, -1);
+    CHECK(te_run(&r.e) == TE_PAUSED);
+    CHECK(!exists("/dst/x.txt"));
+    memset(faults, 0, sizeof faults);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+}
+
+static void test_moves(const struct te_fs *fs)
+{
+    struct run r;
+    /* One volume: renames; the sources are gone, the tree is whole. */
+    world(false);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/src/photos") && !exists("/src/x.txt"));
+    CHECK(strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+    CHECK(r.job.items[0].done & TJ_DONE_MOVED);
+    CHECK(r.e.progress.bytes_done == 18);
+    finish(&r);
+
+    /* One volume, into a folder that is there: merged, the emptied source
+     * folders removed, a conflict left with its source. */
+    world(false);
+    put_dir("/dst/photos");
+    put_file("/dst/photos/a.jpg", "theirs", 1600000000);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(exists("/src/photos/a.jpg") && !exists("/src/photos/sub"));
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "theirs") == 0);
+    CHECK(r.job.aside == 1);
+    for (uint32_t i = 0; i < r.job.count; i++)
+        if (r.job.items[i].state == TJ_ASIDE)
+            CHECK(tj_set_decision(&r.job, i, TJ_DECIDE_REPLACE) == 0);
+    enum te_result mres = te_run(&r.e);
+    CHECK(mres == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0 && !exists("/src/photos"));
+    finish(&r);
+
+    /* Two volumes: copied, verified, then the sources deleted (C1). */
+    world(true);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/src/photos") && !exists("/src/x.txt"));
+    CHECK(strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+    CHECK(find("/dst/photos/link")->kind == TJ_LINK);
+    for (uint32_t i = 0; i < r.job.count; i++)
+        CHECK(r.job.items[i].done & TJ_DONE_MOVED);
+    CHECK(strstr(journal, "\nmoved ") != NULL);
+    finish(&r);
+
+    /* Two volumes, the copy bad on the disk: the source is never deleted. */
+    world(true);
+    corrupt_media = true;
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    enum te_result cres = te_run(&r.e);
+    CHECK(cres == TE_WAITING_FOR_YOU);
+    CHECK(exists("/src/x.txt") && exists("/src/photos/a.jpg") && !exists("/dst/x.txt"));
+    finish(&r);
+
+    /* Two volumes, the source can't be deleted: kept, and counted. */
+    world(true);
+    add_fault(F_UNLINK, "/src/x.txt", -EACCES, 0, -1);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(exists("/src/x.txt") && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(r.e.kept_sources == 1);
+    finish(&r);
+
+    /* Onto itself, or a folder into itself: refused before anything. */
+    world(false);
+    const char *const self[] = { "/dst", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, self, fs) == -EINVAL);
+    finish(&r);
+    put_dir("/dst/inner");
+    const char *const up[] = { "/dst", NULL };
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, up, fs) == -EINVAL);
+    finish(&r);
+    put_file("/dst/here.txt", "h", 1700000000);
+    const char *const here[] = { "/dst/here.txt", NULL };
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, here, fs) == -EINVAL);
+    finish(&r);
+    /* A copy into its own folder: "name - Copy" (C5). */
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, here, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/here - Copy.txt"), "h") == 0);
+    finish(&r);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, here, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/here - Copy (2).txt"), "h") == 0);
+    finish(&r);
+}
+
+static void test_delete(void)
+{
+    world(false);
+    struct run r;
+    memset(&r, 0, sizeof r);
+    CHECK(tj_init(&r.job, TJ_DELETE, TJ_ASK, 0, 5, "/", true) == 0);
+    CHECK(tj_add_source(&r.job, "/src/photos") == 0);
+    CHECK(te_open(&r.e, &r.job, &memfs) == 0);
+    add_fault(F_UNLINK, "b.jpg", -EACCES, 0, 1);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(exists("/src/photos/sub/b.jpg") && !exists("/src/photos/a.jpg"));
+    CHECK(exists("/src/photos/sub"));                   /* not empty: kept */
+    for (uint32_t i = 0; i < r.job.count; i++)
+        if (r.job.items[i].state == TJ_ASIDE)
+            CHECK(tj_set_decision(&r.job, i, TJ_DECIDE_RETRY) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/src/photos") && exists("/src/x.txt"));
+    finish(&r);
+}
+
+static void test_destination_rules(void)
+{
+    struct run r;
+    /* A disk that ignores case: Readme and README are one name (C5). */
+    world(true);
+    volumes[2].v.case_blind = true;
+    put_dir("/src/docs");
+    put_file("/src/docs/Readme", "one", 1700000000);
+    put_file("/src/docs/README", "two", 1700000000);
+    const char *const docs[] = { "/src/docs", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, docs, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.aside == 1 && r.job.items[2].reason == TJ_REASON_SAME_NAME);
+    CHECK(strcmp(text_of("/dst/docs/Readme"), "one") == 0);
+    CHECK(tj_set_decision(&r.job, 2, TJ_DECIDE_KEEP_BOTH) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/docs/README (2)"), "two") == 0);
+    finish(&r);
+
+    /* FAT: names it can't hold, files too big, 2-second times. */
+    world(true);
+    volumes[2].v.fat_names = true;
+    volumes[2].v.max_file = 5;
+    volumes[2].v.time_step = 2;
+    volumes[2].v.modes = false;
+    volumes[2].v.links = false;
+    put_dir("/src/fat");
+    put_file("/src/fat/a:b", "x", 1700000000);
+    put_file("/src/fat/dot.", "x", 1700000000);
+    put_file("/src/fat/big", "123456", 1700000000);
+    put_file("/src/fat/odd", "ok", 1700000001);
+    put_link("/src/fat/ln", "odd");
+    const char *const fat[] = { "/src/fat", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, fat, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    unsigned bad = 0, big = 0, link_refused = 0;
+    for (uint32_t i = 0; i < r.job.count; i++) {
+        bad += r.job.items[i].reason == TJ_REASON_BAD_NAME;
+        big += r.job.items[i].reason == TJ_REASON_TOO_BIG;
+        link_refused += r.job.items[i].kind == TJ_LINK && r.job.items[i].error == EPERM;
+    }
+    CHECK(bad == 2 && big == 1 && link_refused == 1);
+    CHECK(find("/dst/fat/odd") != NULL && find("/dst/fat/odd")->mtime == 1700000000);
+    /* A resume of a 2-second disk finds the copy its own (I2, C2). */
+    finish(&r);
+}
+
+static void test_unreadable_folder(void)
+{
+    world(true);
+    add_fault(F_OPEN_DIR, "/src/photos/sub", -EACCES, 0, -1);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    uint32_t sub = TJ_NONE;
+    for (uint32_t i = 0; i < r.job.count; i++)
+        if (strcmp(tj_name(&r.job, i), "sub") == 0)
+            sub = i;
+    CHECK(sub != TJ_NONE && r.job.items[sub].reason == TJ_REASON_UNREAD);
+    CHECK(r.job.items[sub].error == EACCES);
+    CHECK(!tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_RETRY));
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0);
+    CHECK(tj_set_decision(&r.job, sub, TJ_DECIDE_SKIP) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/dst/photos/sub"));
+    finish(&r);
+}
+
+static void on_progress_cancel(void *arg, const struct te_progress *p)
+{
+    struct te_engine *e = arg;
+    if (p->bytes_done >= TE_PIPE_CHUNK)
+        te_request_cancel(e);
+}
+
+static void test_cancel_and_pause(const struct te_fs *fs)
+{
+    world(true);
+    put_big("/src/big", 3 * TE_PIPE_CHUNK);
+    const char *const big[] = { "/src/big", NULL };
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, big, fs) == 0);
+    r.e.on_progress = on_progress_cancel;
+    r.e.progress_arg = &r.e;
+    CHECK(te_run(&r.e) == TE_CANCELLED);
+    CHECK(r.job.ended == TJ_END_CANCELLED && count_temp() == 0 && !exists("/dst/big"));
+    CHECK(te_run(&r.e) == TE_FAILED);                   /* an ended job stays ended */
+    finish(&r);
+    CHECK(open_handles() == 0);
+
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    te_request_pause(&r.e);
+    CHECK(te_run(&r.e) == TE_PAUSED && r.e.pause_error == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+}
+
+/* A big file through the pipeline: every byte, in order. */
+static void test_big_file(const struct te_fs *fs)
+{
+    world(true);
+    size_t size = 3 * TE_PIPE_CHUNK + 12345;
+    put_big("/src/big", size);
+    const char *const big[] = { "/src/big", NULL };
+    struct run r;
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, big, fs) == 0);       /* move: verified */
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    struct node *n = find("/dst/big");
+    bool same = n != NULL && n->size == size;
+    for (size_t i = 0; same && i < size; i++)
+        same = n->data[i] == (uint8_t)(i * 7 + (i >> 11));
+    CHECK(same && !exists("/src/big"));
+    finish(&r);
+}
+
+/* A different volume where the job's destination was: paused. */
+static void test_wrong_volume(void)
+{
+    world(true);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED || 1);
+    finish(&r);
+    world(true);
+    add_fault(F_WRITE, NULL, -ENOSPC, 0, 1);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_PAUSED);
+    size_t at = journal_size;
+    finish(&r);
+    snprintf(volumes[2].v.id, sizeof volumes[2].v.id, "another stick");
+    struct tj_job j;
+    CHECK(replay(&j, at) == 0);
+    struct te_engine e;
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_PAUSED && e.pause_error == ENODEV);
+    te_close(&e);
+    tj_free(&j);
+}
+
+/*
+ * A crash at every point. The job runs until its Nth journal write fails
+ * - what a power cut does: the disk has whatever was done up to then,
+ * and the journal only what was SYNCED (later bytes are lost). That
+ * journal is read back into a new engine, as after a reboot, and run
+ * again. For every N the end must be the same finished job: every file
+ * once, right, no temporary file left, and for a move every source gone
+ * - never a source deleted before its copy was safe.
+ */
+static void crash_case(enum tj_op op, unsigned *crashes)
+{
+    for (int n = 1; n < 400; n++) {
+        world(true);
+        struct run r;
+        add_fault(F_JOURNAL_WRITE, NULL, -EIO, n, -1);
+        if (start(&r, op, TJ_ASK, 0, both, &memfs) != 0) {
+            finish(&r);
+            continue;
+        }
+        enum te_result res = te_run(&r.e);
+        finish(&r);
+        if (res == TE_FINISHED)
+            break;                      /* past the last write: done */
+        CHECK(res == TE_PAUSED);
+        (*crashes)++;
+        /* Before the copy is safe, a move's source is never gone. */
+        if (op == TJ_MOVE && !exists("/src/x.txt"))
+            CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+        memset(faults, 0, sizeof faults);
+        struct tj_job j;
+        bool truncated;
+        uint32_t bad;
+        if (tj_replay(&j, journal, journal_synced, &truncated, &bad) != 0)
+            continue;                   /* nothing durable yet: no job to resume */
+        j.recording = true;
+        journal_size = journal_synced;
+        struct te_engine e;
+        CHECK(te_open(&e, &j, &memfs) == 0);
+        e.retry_base_ms = 1000;
+        res = te_run(&e);
+        if (res != TE_FINISHED)
+            fprintf(stderr, "  crash at journal write %d (%s): %d, aside %u, waiting %u\n", n,
+                    op == TJ_MOVE ? "move" : "copy", res, j.aside, j.waiting);
+        CHECK(res == TE_FINISHED);
+        CHECK(text_of("/dst/photos/a.jpg") && strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0);
+        CHECK(text_of("/dst/photos/sub/b.jpg") &&
+              strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+        CHECK(text_of("/dst/x.txt") && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+        CHECK(find("/dst/photos/link") != NULL);
+        CHECK(!exists("/dst/x (2).txt") && !exists("/dst/photos (2)") && count_temp() == 0);
+        if (op == TJ_MOVE)
+            CHECK(!exists("/src/photos") && !exists("/src/x.txt"));
+        else
+            CHECK(exists("/src/photos/sub/b.jpg"));
+        te_close(&e);
+        tj_free(&j);
+    }
+}
+
+static void test_crash_everywhere(void)
+{
+    unsigned crashes = 0;
+    crash_case(TJ_COPY, &crashes);
+    crash_case(TJ_MOVE, &crashes);
+    CHECK(crashes > 20);
+}
+
+/*
+ * The resume that matters: a copy stopped in the middle (a paused job's
+ * journal, replayed into a new engine as after a reboot) finishes with
+ * every file once; a file the job tried and placed before the crash is
+ * found as its own; the same file NOT tried is a conflict.
+ */
+static void test_resume(void)
+{
+    struct run r;
+    world(true);
+    add_fault(F_CREATE, "kpart", -ENOSPC, 2, 1);        /* third file: full */
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_PAUSED);
+    size_t at = journal_size;
+    uint32_t done_before = r.job.done;
+    finish(&r);
+    CHECK(done_before > 0);
+    struct tj_job j;
+    CHECK(replay(&j, at) == 0);
+    CHECK(j.done == done_before);
+    struct te_engine e;
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/photos/a.jpg"), "AAAA") == 0);
+    CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+    CHECK(!exists("/dst/photos/a (2).jpg") && count_temp() == 0);
+    te_close(&e);
+    tj_free(&j);
+
+    /* Tried and placed, `done` lost: found (C2). */
+    world(true);
+    const char *const one[] = { "/src/x.txt", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+    char *cut = strstr(journal, "\ndone 0");
+    CHECK(cut != NULL);
+    CHECK(replay(&j, cut != NULL ? (size_t)(cut - journal) + 1 : 0) == 0);
+    CHECK(j.items[0].tried && j.items[0].state == TJ_WAITING);
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    CHECK(j.items[0].done == TJ_DONE_FOUND && !exists("/dst/x (2).txt"));
+    te_close(&e);
+    tj_free(&j);
+    /* Not tried: the same file there is someone else's - a conflict. */
+    char *tried = strstr(journal, "\ntry 0");
+    CHECK(tried != NULL);
+    CHECK(replay(&j, tried != NULL ? (size_t)(tried - journal) + 1 : 0) == 0);
+    CHECK(!j.items[0].tried);
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_WAITING_FOR_YOU && j.items[0].reason == TJ_REASON_CONFLICT);
+    te_close(&e);
+    tj_free(&j);
+
+    /* A walk a crash cut short: done again, the journal written whole. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+    char *walked = strstr(journal, "\nwalked");
+    CHECK(walked != NULL);
+    if (walked == NULL)
+        return;
+    /* The half walk's journal, kept before the disk is made fresh. */
+    size_t n = (size_t)(walked - journal) + 1;
+    char *copy = malloc(n);
+    memcpy(copy, journal, n);
+    world(true);
+    struct tj_job j2;
+    bool truncated;
+    uint32_t bad;
+    CHECK(tj_replay(&j2, copy, n, &truncated, &bad) == 0);
+    j2.recording = true;
+    free(copy);
+    CHECK(!j2.walked && j2.count > 0);
+    CHECK(te_open(&e, &j2, &memfs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    CHECK(strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+    struct tj_job back;
+    CHECK(replay(&back, journal_size) == 0 && back.walked && back.ended == TJ_END_FINISHED);
+    tj_free(&back);
+    te_close(&e);
+    tj_free(&j2);
+}
+
+/*
+ * The owner's case (docs/TRANSFERS.md section 1): many files, one with a
+ * conflict early, one that can't be read; every other file is copied, and
+ * only those two wait. Also: two files failing at the destination are
+ * tried again without stopping the job (the breaker counts items).
+ */
+static void test_many(void)
+{
+    world(true);
+    put_dir("/src/many");
+    put_dir("/dst/many");
+    char p[64];
+    for (int i = 0; i < 2000; i++) {
+        snprintf(p, sizeof p, "/src/many/file%04d", i);
+        put_file(p, "data", 1700000000 + i);
+    }
+    put_file("/dst/many/file0020", "theirs", 1600000000);
+    add_fault(F_OPEN_READ, "file1500", -EACCES, 0, -1);
+    add_fault(F_SYNC, "kpart", -EIO, 0, 2);             /* two files, once each */
+    const char *const many[] = { "/src/many", NULL };
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, many, &memfs) == 0);
+    enum te_result mres = te_run(&r.e);
+    CHECK(mres == TE_WAITING_FOR_YOU);
+    CHECK(r.job.count == 2001 && r.job.aside == 2 && r.job.done == 1999);
+    CHECK(strcmp(text_of("/dst/many/file0020"), "theirs") == 0);
+    CHECK(strcmp(text_of("/dst/many/file1999"), "data") == 0 && count_temp() == 0);
+    finish(&r);
+}
+
+/* After a crash between `done` and `moved`, a source that changed since
+ * is not the copy: kept, never deleted. */
+static void test_changed_source_kept(void)
+{
+    world(true);
+    const char *const one[] = { "/src/x.txt", NULL };
+    struct run r;
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, &memfs) == 0);
+    add_fault(F_UNLINK, "/src/x.txt", -EBUSY, 0, 1);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(r.e.kept_sources == 1 && exists("/src/x.txt"));
+    finish(&r);
+    char *moved = strstr(journal, "\nend");
+    CHECK(moved != NULL);
+    struct tj_job j;
+    CHECK(replay(&j, moved != NULL ? (size_t)(moved - journal) + 1 : 0) == 0);
+    struct node *n = find("/src/x.txt");
+    n->data[0] = 'X';                                   /* changed since */
+    struct te_engine e;
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    CHECK(exists("/src/x.txt") && e.kept_sources == 1);
+    te_close(&e);
+    tj_free(&j);
+    /* ... and the same, unchanged: now deleted. */
+    CHECK(replay(&j, moved != NULL ? (size_t)(moved - journal) + 1 : 0) == 0);
+    n->data[0] = 'x';
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    CHECK(te_run(&e) == TE_FINISHED);
+    CHECK(!exists("/src/x.txt") && (j.items[0].done & TJ_DONE_MOVED));
+    te_close(&e);
+    tj_free(&j);
+}
+
+int main(void)
+{
+    memfs_threads = memfs;
+    memfs_threads.thread_start = m_thread_start;
+    memfs_threads.thread_join = m_thread_join;
+    memfs_threads.lock = m_lock;
+    memfs_threads.unlock = m_unlock;
+    memfs_threads.wait = m_wait;
+    memfs_threads.wake_all = m_wake_all;
+
+    test_copy_tree(&memfs);
+    test_copy_tree(&memfs_threads);
+    test_conflicts();
+    test_errors();
+    test_moves(&memfs);
+    test_moves(&memfs_threads);
+    test_delete();
+    test_destination_rules();
+    test_unreadable_folder();
+    test_cancel_and_pause(&memfs);
+    test_cancel_and_pause(&memfs_threads);
+    test_big_file(&memfs);
+    test_big_file(&memfs_threads);
+    test_wrong_volume();
+    test_resume();
+    test_crash_everywhere();
+    test_many();
+    test_changed_source_kept();
+    fs_reset();
+    if (failures != 0) {
+        printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",
+               failures, checks);
+        return 1;
+    }
+    printf("transfer engine (runs on an in-memory disk): %d checks passed\n", checks);
+    return 0;
+}

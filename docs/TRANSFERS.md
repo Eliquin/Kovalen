@@ -78,8 +78,9 @@ match (and, for a verified job, its checksum). A file that was being
 copied is started again. The journal is hostile input when it is read
 back (bounds, limits, a fuzzer).
 
-**No half file under a real name.** A file is written as `.NAME.kpart`
-in its destination folder. Only after its data is on the disk is it
+**No half file under a real name.** A file is written as
+`.kt-JOB-ITEM.kpart` in its destination folder (a name only this job
+makes, so a stale one from a crash is known as its own and removed). Only after its data is on the disk is it
 renamed to its real name. The kernel's rename never replaces (-EEXIST),
 so a name taken in the meantime becomes a conflict, never an overwrite.
 "Replace" is the one place that replaces: it uses `SYS_FILE_REPLACE`,
@@ -113,7 +114,38 @@ The read-back must come from the disk itself, not from Kovalen's caches
 **Cancel and undo.** Cancelling a job asks whether to keep what is done
 or to remove what this job made. The history keeps enough to undo a
 finished job: a copy's new files are removed, and a move is moved back,
-but only files that are unchanged since the job.
+but only files that are unchanged since the job. (TR1's engine stops
+cleanly on cancel and leaves no `.kpart` behind; the "remove what was
+made" choice and undo come with transferk, TR2.)
+
+**How the engine is built (TR1; `user/transfer/engine.h`).** The engine
+is a library that never calls the system directly: every file call goes
+through a table of functions (`struct te_fs`) that works relative to
+open folder handles. On Kovalen the table is built on the confined calls
+(K3), `FILE_FROM_MEDIA` (K4) and threads; in the host test it is an
+in-memory disk that can fail any call. So every rule below is tested on
+the host with ASan and UBSan, including a crash at every journal write
+followed by a resume. Rules that the tests settled:
+- An error is tried again only if it can pass (EIO, EAGAIN, EBUSY,
+  ETIMEDOUT, ENOMEM, ESTALE): after 1, 4 and 16 seconds, while the other
+  files go on; then the file is set aside. Other errors set it aside at
+  once. A full or gone destination pauses the whole job.
+- The breaker pauses the job after 8 different files failed at the
+  destination with no success between. A file tried again counts once,
+  so two files with a passing error don't stop a job.
+- A decision "Skip" always wins, whatever the reason the file waited
+  for (also a folder that could not be listed: its only choice).
+- A move across volumes deletes a source only after the copy is synced,
+  its folder synced, `done` synced, and the source unchanged since the
+  copy. After a crash between `done` and `moved`, the source is deleted
+  only if it is the same as the copy (the same checksum, the copy read
+  from the disk; the same target for a link); otherwise it is kept and
+  counted.
+- After a crash, a file at the destination is the job's own only if the
+  journal says the job tried that name (`try`) and it has the same size
+  and time (C2); for a move it is also compared by checksum.
+- Device files and other special files are not copied; they are
+  counted and shown.
 
 ## 5. Who uses it, and how
 
@@ -168,6 +200,15 @@ but only files that are unchanged since the job.
 
 - Host tests for the engine: the journal, deferral, the conflict rules,
   retry timing, the pipeline. They build with ASan and UBSan.
+  `make transfer-host-test` (journal and rules) and
+  `make transfer-engine-host-test` (the engine on an in-memory disk:
+  copies, moves on one volume and across two, deletes, every decision,
+  retries and their timing, pauses for a full or gone disk and the
+  breaker, a file changing while copied, verify catching a bad copy,
+  case-blind and FAT names, a folder that can't be listed, cancel, the
+  reader thread, 2,000 files with a conflict at file 20, and a crash at
+  every journal write of a copy and of a move, each resumed to the same
+  end).
 - KTESTs and fault injection:
   - pull the USB stick in the middle, and see it come back and resume;
   - fill the disk;

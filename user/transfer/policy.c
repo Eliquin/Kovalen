@@ -145,6 +145,7 @@ bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
         return decision == TJ_DECIDE_KEEP_BOTH || decision == TJ_DECIDE_SKIP;
     case TJ_REASON_TOO_BIG:
     case TJ_REASON_BAD_NAME:
+    case TJ_REASON_UNREAD:
         return decision == TJ_DECIDE_SKIP;
     case TJ_REASON_NONE:
         break;
@@ -186,6 +187,10 @@ void tp_reason_text(enum tj_reason reason, int error, const char *(*error_words)
         return;
     case TJ_REASON_GONE:
         snprintf(out, size, "It is no longer there.");
+        return;
+    case TJ_REASON_UNREAD:
+        snprintf(out, size, "This folder couldn't be read (%s), so what is in it was not "
+                            "copied. Skip it, or copy it again later.", words);
         return;
     case TJ_REASON_NONE:
         break;

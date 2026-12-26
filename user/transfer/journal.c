@@ -407,6 +407,19 @@ int tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags)
     return 0;
 }
 
+int tj_set_moved(struct tj_job *j, uint32_t id)
+{
+    if (j->op != TJ_MOVE || id >= j->count || j->items[id].state != TJ_DONE ||
+        (j->items[id].done & TJ_DONE_MOVED))
+        return -EINVAL;
+    j->items[id].done |= TJ_DONE_MOVED;
+    struct line l = { .size = 0 };
+    put_word(&l, "moved");
+    put_u64(&l, id);
+    emit(j, &l);
+    return 0;
+}
+
 int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error,
                  uint64_t seen_size, int64_t seen_mtime)
 {
@@ -779,6 +792,11 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_DONE_KNOWN, &b))
             return -EINVAL;
         return tj_set_done(j, (uint32_t)a, (uint32_t)b);
+    }
+    if (strcmp(w[0], "moved") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
+            return -EINVAL;
+        return tj_set_moved(j, (uint32_t)a);
     }
     if (strcmp(w[0], "aside") == 0) {
         if (n != 6 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||

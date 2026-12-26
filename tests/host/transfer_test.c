@@ -243,7 +243,7 @@ static void test_hostile(void)
     refuse(buf, 6);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndone 0 128\n", head);
     refuse(buf, 5);
-    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 8 0 0 0\n", head);
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 9 0 0 0\n", head);
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
@@ -356,6 +356,10 @@ static void test_policy(void)
     CHECK(tp_decision_allowed(TJ_REASON_SAME_NAME, TJ_FILE, TJ_FILE, TJ_DECIDE_KEEP_BOTH));
     CHECK(!tp_decision_allowed(TJ_REASON_SAME_NAME, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE));
     CHECK(!tp_decision_allowed(TJ_REASON_BAD_NAME, TJ_FILE, 0, TJ_DECIDE_RETRY));
+    CHECK(tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_SKIP));
+    CHECK(!tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_RETRY));
+    CHECK(!tp_decision_allowed(TJ_REASON_UNREAD, TJ_DIR, 0, TJ_DECIDE_KEEP_BOTH));
+    CHECK(!tp_decision_allowed(9, TJ_DIR, 0, TJ_DECIDE_SKIP));
     CHECK(tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE_OLDER));
     CHECK(!tp_decision_allowed(TJ_REASON_CONFLICT, TJ_FILE, TJ_LINK, TJ_DECIDE_REPLACE_OLDER));
 
@@ -410,6 +414,46 @@ static void test_big(void)
     tj_free(&j);
 }
 
+/* A move's two steps (docs/TRANSFERS.md C1): done, then moved once the
+ * source is gone - written, read back, and refused out of order. */
+static void test_moved(void)
+{
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, 0, 9, "/dst", true) == 0);
+    CHECK(tj_add_source(&j, "/src/a") == 0);
+    uint32_t a;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_FILE, 3, 5, "a", &a) == 0);
+    CHECK(tj_set_walked(&j) == 0);
+    CHECK(tj_set_moved(&j, a) == -EINVAL);                  /* not done yet */
+    CHECK(tj_set_done(&j, a, TJ_DONE_CREATED) == 0);
+    CHECK(tj_set_moved(&j, a) == 0);
+    CHECK(j.items[a].done == (TJ_DONE_CREATED | TJ_DONE_MOVED));
+    CHECK(tj_set_moved(&j, a) == -EINVAL);                  /* twice */
+    CHECK(tj_set_moved(&j, 7) == -EINVAL);
+    CHECK(strstr(j.out.data, "\nmoved 0\n") != NULL);
+    struct tj_job r;
+    bool truncated;
+    uint32_t bad;
+    CHECK(tj_replay(&r, j.out.data, j.out.size, &truncated, &bad) == 0);
+    CHECK(r.items[0].done == (TJ_DONE_CREATED | TJ_DONE_MOVED));
+    tj_free(&r);
+    /* "moved" for an item not done, or in a copy job: refused. */
+    const char *bad_copy = "KTJ 1\njob 1 0 0 1 /d\nsrc /s/a\nitem 4294967295 0 1 1 1 a\n"
+                           "walked\ndone 0 1\nmoved 0\n";
+    CHECK(tj_replay(&r, bad_copy, strlen(bad_copy), &truncated, &bad) == -EINVAL && bad == 7);
+    const char *bad_order = "KTJ 1\njob 2 0 0 1 /d\nsrc /s/a\nitem 4294967295 0 1 1 1 a\n"
+                            "walked\nmoved 0\n";
+    CHECK(tj_replay(&r, bad_order, strlen(bad_order), &truncated, &bad) == -EINVAL && bad == 6);
+    struct tj_job c;
+    CHECK(tj_init(&c, TJ_COPY, TJ_ASK, 0, 9, "/dst", false) == 0);
+    CHECK(tj_add_source(&c, "/src/a") == 0);
+    CHECK(tj_add_item(&c, TJ_NONE, 0, TJ_FILE, 3, 5, "a", &a) == 0);
+    CHECK(tj_set_done(&c, a, TJ_DONE_CREATED) == 0);
+    CHECK(tj_set_moved(&c, a) == -EINVAL);                  /* not a move */
+    tj_free(&c);
+    tj_free(&j);
+}
+
 int main(void)
 {
     test_paths();
@@ -418,6 +462,7 @@ int main(void)
     test_hostile();
     test_policy();
     test_big();
+    test_moved();
     if (failures != 0) {
         printf("transfer engine (journal, rules): %d of %d checks FAILED\n", failures, checks);
         return 1;

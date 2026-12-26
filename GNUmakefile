@@ -144,6 +144,7 @@ USER_LIB_OBJECTS := $(patsubst user/lib/%.c,build/user/lib/%.o,$(wildcard user/l
                     build/user/lib/keymap.o \
                     build/user/lib/time.o build/user/lib/dns.o build/user/lib/sha256.o \
                     build/user/lib/sha1.o build/user/lib/aes.o build/user/lib/crc32.o \
+                    build/user/lib/blake2b.o \
                     build/user/lib/version_text.o build/user/lib/log_chain.o \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/lib/kondensar/*.c)) \
                     $(patsubst user/%.c,build/user/%.o,$(wildcard user/gfx/*.c user/gfx/fonts/*.c)) \
@@ -1092,6 +1093,24 @@ build/host/transfer_test: tests/host/transfer_test.c user/transfer/journal.c \
 transfer-host-test: build/host/transfer_test
 	@printf '==> host check: '; build/host/transfer_test
 host-tests: transfer-host-test
+
+# The transfer engine itself (engine.c, pipeline.c) on an in-memory disk
+# that fails on demand: every rule of docs/TRANSFERS.md sections 3, 4 and
+# 10, with and without the reader thread, and a crash at every journal
+# write followed by a resume.
+TRANSFER_ENGINE_SOURCES := user/transfer/engine.c user/transfer/pipeline.c \
+                           user/transfer/journal.c user/transfer/policy.c src/lib/blake2b.c
+build/host/transfer_engine_test: tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) \
+                                 user/transfer/engine.h user/transfer/journal.h \
+                                 user/transfer/policy.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Isrc -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
+	    $(HOST_SANITIZE) -pthread tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) -o $@
+.PHONY: transfer-engine-host-test
+transfer-engine-host-test: build/host/transfer_engine_test
+	@printf '==> host check: '; build/host/transfer_engine_test
+host-tests: transfer-engine-host-test
 
 # app.conf (user/lib/appconf.c) with the sanitizers: the keys, their
 # defaults and refusals, and the `category` line the Open > menu reads.

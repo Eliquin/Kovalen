@@ -43,6 +43,10 @@
  *                                          conflict, what was at the name then
  *   decide ID DECISION                     the person's choice for it
  *   name ID NAME                           its name at the destination changed
+ *   moved ID                               a move's item, done earlier: its source
+ *                                          is now deleted (docs/TRANSFERS.md C1:
+ *                                          done, synced, verified, then the
+ *                                          source goes, then this)
  *   end STATE                              the job ended (finished / cancelled)
  *
  * Text (paths and names) is escaped: every byte below '!' (space and
@@ -119,7 +123,11 @@ enum tj_reason {
                                          * on this disk (Readme / README on a
                                          * disk that ignores case)          */
     TJ_REASON_BAD_NAME = 7,             /* the destination can't hold the name */
-    TJ_REASON_MAX = 7,
+    TJ_REASON_UNREAD = 8,               /* a folder the walk couldn't list: its
+                                         * contents are not in the job, so it
+                                         * can only be skipped (run the job
+                                         * again for them)                  */
+    TJ_REASON_MAX = 8,
 };
 
 /* The person's choice for an item set aside. */
@@ -207,6 +215,10 @@ int  tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind k
                  uint64_t size, int64_t mtime, const char *name, uint32_t *id_out);
 int  tj_set_walked(struct tj_job *j);
 int  tj_set_done(struct tj_job *j, uint32_t id, uint32_t flags);
+/* A move's item that is done (not moved by one rename) has lost its
+ * source: TJ_DONE_MOVED is added. -EINVAL if the job isn't a move, the
+ * item isn't done, or it is moved already. */
+int  tj_set_moved(struct tj_job *j, uint32_t id);
 int  tj_set_who(struct tj_job *j, uint32_t uid, uint32_t agent);
 /* `index` a source's, or TJ_NONE for the destination; `text` printable,
  * shorter than TJ_VOLUME_MAX. */
