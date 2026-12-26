@@ -351,6 +351,16 @@ static void test_init_calls(void)
     CHECK(init_log(INIT_LOG_INFO, long_line) == -EINVAL, "a line that is too long");
     CHECK(syscall4(SYS_INIT, INIT_LOG, INIT_LOG_INFO, 8, 4) == -EFAULT, "a bad line pointer");
     CHECK(init_power(77) == -EINVAL, "INIT_POWER 77");
+    /* K462: the rest of SYS_INIT's refusals, as process 1. None of them
+     * reaches the action (a power request, the rescue console). */
+    CHECK(syscall2(SYS_INIT, 0, 0) == -EINVAL, "SYS_INIT operation 0");
+    CHECK(syscall2(SYS_INIT, 99, 0) == -EINVAL, "an unknown SYS_INIT op as process 1");
+    CHECK(syscall2(SYS_INIT, INIT_POWER, ((uint64_t)1 << 32) | POWER_OFF) == -EINVAL,
+          "INIT_POWER with high bits set");
+    CHECK(syscall3(SYS_INIT, INIT_RESCUE, "why", 0) == -EINVAL, "INIT_RESCUE with no reason");
+    CHECK(syscall3(SYS_INIT, INIT_RESCUE, "why", INIT_RESCUE_REASON_MAX + 1) == -EINVAL,
+          "INIT_RESCUE with a reason too long");
+    CHECK(syscall3(SYS_INIT, INIT_RESCUE, 8, 3) == -EFAULT, "INIT_RESCUE's reason in page 0");
 
     char options[512];
     long length = init_boot_options(options, sizeof options);

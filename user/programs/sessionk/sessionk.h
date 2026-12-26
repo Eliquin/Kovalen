@@ -97,5 +97,9 @@ enum sessionk_login_verdict sessionk_login_ended(struct sessionk_login *l, bool 
                                                  uint64_t now);
 
 int sessionk_selftest(void);
+/* SYS_SESSION's refusals, asked as the session manager (K462: the
+ * reserved rule for a call only sessionk may make); nothing it asks
+ * changes the session. Exit 0: all held. */
+int sessionk_check_calls(void);
 
 #endif

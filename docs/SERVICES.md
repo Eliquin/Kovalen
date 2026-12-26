@@ -358,7 +358,7 @@ page edits the file.
   state machine (time is given to it, so restart pauses and deadlines are
   tested without waiting); `src/proc/service_cli_test.c` for the
   `service` command and the `init` port's permission rules.
-- Phase C: `sessionk --selftest` (its policy), `securityk` replaced by
+- Phase C: `sessionk --selftest` (its policy) and `sessionk --check-calls` (SYS_SESSION's refusals as the session manager, K462), `securityk` replaced by
   `initk` after a hang or a crash
   (`security_service_that_hangs_or_crashes_is_stopped_and_replaced`),
   and `src/session/session_test.c`: only the session manager may use

@@ -239,6 +239,22 @@ static void body(struct ktest_context *ktest_ctx)
     KCHECK_EQ(keepfiles_start(&req, &root), -EACCES);
     info_as(&root, &k);
     KCHECK_EQ(k.state, DISK_KEEP_FREE);
+    /* K462, the reserved rule: a reserved word, an undefined use_existing
+     * or a size off the partition alignment is refused before anything
+     * else (with the wrong password, so a missed check can't start the
+     * setup; the line above is the control: -EACCES, not -EINVAL). */
+    req.reserved = 1;
+    KCHECK_EQ(keepfiles_start(&req, &root), -EINVAL);
+    req.reserved = 0;
+    req.use_existing = 2;
+    KCHECK_EQ(keepfiles_start(&req, &root), -EINVAL);
+    req.use_existing = 0;
+    req.sectors = 1;
+    KCHECK_EQ(keepfiles_start(&req, &root), -EINVAL);
+    req.sectors = 0;
+    KCHECK_EQ(keepfiles_start(&req, &root), -EACCES);
+    info_as(&root, &k);
+    KCHECK_EQ(k.state, DISK_KEEP_FREE);
 
     /* The setup: a partition after the boot partitions, the encrypted
      * homes in it. */
