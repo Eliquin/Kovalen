@@ -373,7 +373,7 @@ KTEST(dev_shm_holds_shared_memory_by_name_for_everyone)
     cred_set_current(old);
 
     /* There, a name goes while the file is open; the file lives on
-     * until its last open. Elsewhere (/tmp) an open file stays busy. */
+     * until its last open. The same in /tmp (K760). */
     KCHECK_EQ(vfs_open("/dev/shm/kt-anon", FILE_READ | FILE_WRITE | FILE_CREATE, &f), 0);
     KCHECK_EQ(vfs_write(f, "kept", 4), 4);
     KCHECK_EQ(vfs_unlink("/dev/shm/kt-anon"), 0);
@@ -389,10 +389,28 @@ KTEST(dev_shm_holds_shared_memory_by_name_for_everyone)
     KCHECK_EQ(vfs_unlink("/dev/shm/kt-anon"), 0);
     vfs_close(f);
 
-    KCHECK_EQ(vfs_open("/tmp/kt-busy", FILE_WRITE | FILE_CREATE, &f), 0);
-    KCHECK_EQ(vfs_unlink("/tmp/kt-busy"), -EBUSY);
-    vfs_close(f);
+    /* K760: /tmp too - .NET's anonymous memory makes a file there and
+     * removes its name at once. An open folder still can't go. */
+    KCHECK_EQ(vfs_open("/tmp/kt-busy", FILE_READ | FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, "temp", 4), 4);
     KCHECK_EQ(vfs_unlink("/tmp/kt-busy"), 0);
+    KCHECK_EQ(vfs_stat("/tmp/kt-busy", &info), -ENOENT);
+    KCHECK_EQ(vfs_write(f, "file", 4), 4);
+    char tmp_back[8] = { 0 };
+    KCHECK_EQ(vfs_seek(f, 0, SEEK_SET), 0);
+    KCHECK_EQ(vfs_read(f, tmp_back, 8), 8);
+    KCHECK(memcmp(tmp_back, "tempfile", 8) == 0);
+    KCHECK_EQ(vfs_open("/tmp/kt-busy", FILE_READ | FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE,
+                       &again), 0);         /* the name is free */
+    vfs_close(again);
+    KCHECK_EQ(vfs_unlink("/tmp/kt-busy"), 0);
+    vfs_close(f);                           /* the nameless one goes */
+    KCHECK_EQ(vfs_mkdir("/tmp/kt-busy-dir"), 0);
+    struct vfs_file *dir;
+    KCHECK_EQ(vfs_open("/tmp/kt-busy-dir", FILE_READ, &dir), 0);
+    KCHECK_EQ(vfs_rmdir("/tmp/kt-busy-dir"), -EBUSY);
+    vfs_close(dir);
+    KCHECK_EQ(vfs_rmdir("/tmp/kt-busy-dir"), 0);
 }
 
 /* Count the names in the folder `path` (for "nothing new appeared"). */

@@ -346,7 +346,7 @@ The shared time page (section 7.1) is not done, on Phase 3's numbers
 |---|---|---|
 | A fixed device folder at `/dev` (`devfs`): `null` (reads end at once, writes vanish), `zero` (reads give zeroes, writes vanish) - a new file type, `FILE_TYPE_DEVICE`, which is never run (not even by root) and never mapped - and `shm` | `fs/devfs.c`, `abi/file.h`, `proc/cred.c` | `dev_null_and_dev_zero_read_and_write_as_on_unix`, `dev_is_fixed_and_its_devices_are_neither_run_nor_mapped` |
 | `/dev/random` and `/dev/urandom` (K649): the kernel's generator, the same for both. A read waits until the generator is seeded, as `getrandom` does (never unseeded bytes; Linux's `urandom` would give them), outside devfs's lock and the open file's own (`fs_ops.read_wait`), and a signal or a kill ends the wait (EINTR); a read gives up to 1 MiB at a time, takes no devfs lock (`fs_ops.read_without_lock`), and a long `read`/`pread` ends early at a signal or a kill with the bytes so far; the system call clears its buffers after the copy. Mode 0444, writes refused (EACCES; EPERM for root): Linux mixes them into its pool, Kovalen seeds only from sources it vouches for. No non-blocking mode (Kovalen's files have none): `O_NONBLOCK` waits too | `fs/devfs.c`, `fs/vfs.c`, `lib/random.c`, `proc/syscall_file.c` | `dev_random_and_urandom_give_the_generators_bytes_and_take_none`, `dev_urandom_waits_for_an_unseeded_generator_outside_the_devfs_lock`, `musl_reading_dev_urandom_waits_for_an_unseeded_generator`, `dev_urandom_waiters_on_one_open_file_can_be_stopped`, `dev_urandom_reads_without_the_devfs_lock`, `musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers`, `musl_a_signal_ends_a_long_read_of_dev_urandom` |
-| `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. Everywhere else an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
+| `/dev/shm`: shared memory by name - a ramfs (mode 01777, like `/tmp`) where a file may be removed while it is open or mapped (POSIX's rule, `ramfs_unlink_open`); it lives on, nameless, until its last handle or mapping goes. `/tmp` follows the same rule (K760: .NET's anonymous `MemoryMappedFile` makes a file there and unnames it at once); in the other RAM folders (`/`, homes in memory) and on disks an open file is still busy (EBUSY) | `fs/ramfs.c`, `fs/vfs.c` | `dev_shm_holds_shared_memory_by_name_for_everyone` |
 
 Why in the kernel and not emulated by the layer: a child's standard
 streams are kernel handles, so `posix_spawn` with "stdin from
@@ -359,9 +359,10 @@ path can share a frame buffer by name. No new system call was needed.
 `memfd_create` is a file in `/dev/shm` made with no name at all
 (`FILE_UNNAMED`, abi/file.h; K246; section 5.6). `tmpfile()` is one
 too (user/musl/overlay/src/stdio/tmpfile.c, K654): musl's own made
-`/tmp/tmpfile_XXXXXX` and unlinked it while open, which Kovalen refuses
-outside `/dev/shm`, so every temporary file stayed in `/tmp`, in RAM, for
-good. Without `/dev/shm` it fails with ENOSYS rather than leave a file
+`/tmp/tmpfile_XXXXXX` and unlinked it while open, which Kovalen refused
+outside `/dev/shm` until K760, so every temporary file stayed in `/tmp`,
+in RAM, for good (a nameless file is still the better way: no name is
+ever seen). Without `/dev/shm` it fails with ENOSYS rather than leave a file
 (`muslfiles` checks that it works and leaves no name).
 `/dev` itself is fixed: nothing can be made, removed or renamed in it
 (EPERM), and its devices' modes cannot be changed.
@@ -1096,8 +1097,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `listen` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `lstat` | **2 (done)** | `FILE_STAT` → struct stat; st_ino a hash of the path (K236); one call, `FILE_TIMES` STAT/FSTAT: the details and the times with nanoseconds from one walk of the path (a kernel without it: two calls); symbolic links not followed |
 | `mincore` | **2 (done)** | ENOSYS |
-| `mkdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
-| `mkdirat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
+| `mkdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); removing an open file works in `/tmp` and `/dev/shm` (it lives on, nameless, until its last handle), other ramfs folders refuse it (EBUSY), and an open folder is always busy |
+| `mkdirat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); removing an open file works in `/tmp` and `/dev/shm` (it lives on, nameless, until its last handle), other ramfs folders refuse it (EBUSY), and an open folder is always busy |
 | `mlock` | **2 (done)** | 0: Kovalen never pages memory out |
 | `mlock2` | **2 (done)** | 0: Kovalen never pages memory out |
 | `mlockall` | **2 (done)** | 0: Kovalen never pages memory out |
@@ -1127,10 +1128,10 @@ dispatcher, so a program calling it directly gets the same answers.
 | `recvfrom` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; MSG_PEEK/MSG_OOB EOPNOTSUPP; UDP through `SOCKET_RECV_DATAGRAM`: MSG_TRUNC returns a cut datagram's whole length (G7; EOPNOTSUPP on TCP) |
 | `recvmmsg` | **2 (done)** | one recvmsg after another |
 | `recvmsg` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT (iovecs gathered; no ancillary data); MSG_TRUNC in `msg_flags` for a cut datagram (G7) |
-| `rename` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
-| `renameat` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); ramfs refuses replacing an open file (EBUSY) |
+| `rename` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); replacing an open file works in `/tmp` and `/dev/shm`, other ramfs folders refuse it (EBUSY) |
+| `renameat` | **2 (done)** | `RENAME`, and over an existing file (FAT, exFAT and ramfs refuse the name) `FILE_REPLACE`, as Linux replaces it (K321); a file over a folder EISDIR, a folder over a file ENOTDIR; folder over folder and links on either side still EEXIST (paths resolved against dirfd's path); replacing an open file works in `/tmp` and `/dev/shm`, other ramfs folders refuse it (EBUSY) |
 | `renameat2` | **2 (done)** | as renameat; RENAME_NOREPLACE EEXIST if the name is there (looked at first, not atomic); RENAME_EXCHANGE/RENAME_WHITEOUT EINVAL |
-| `rmdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
+| `rmdir` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); removing an open file works in `/tmp` and `/dev/shm` (it lives on, nameless, until its last handle), other ramfs folders refuse it (EBUSY), and an open folder is always busy |
 | `rt_sigaction` | **2 (done)** | `SIGNAL_ACTION` with the layer's trampoline: Linux siginfo and ucontext built and read back (signal.c); SIGCANCEL without SA_RESTART |
 | `rt_sigpending` | **2 (done)** | signal.c: `SIGNAL_PENDING` / `SIGNAL_SUSPEND` |
 | `rt_sigqueueinfo` | **2 (done)** | `SIGNAL_SEND_VALUE`: `si_value` and `SI_QUEUE` delivered, `si_pid`/`si_uid` from the kernel (K238) |
@@ -1183,8 +1184,8 @@ dispatcher, so a program calling it directly gets the same answers.
 | `rt_tgsigqueueinfo` | **2 (done)** | `SIGNAL_SEND_THREAD_VALUE` to a thread of this program, as `rt_sigqueueinfo` (K238) |
 | `truncate` | **2 (done)** | `FILE_TRUNCATE` (opened by path) |
 | `umask` | **2 (done)** | kept in user space, applied to the mode of `FILE_OPEN` / `DIR_CREATE` |
-| `unlink` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
-| `unlinkat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); ramfs refuses removing an open file (EBUSY) |
+| `unlink` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); removing an open file works in `/tmp` and `/dev/shm` (it lives on, nameless, until its last handle), other ramfs folders refuse it (EBUSY), and an open folder is always busy |
+| `unlinkat` | **2 (done)** | `FILE_DELETE`, `DIR_CREATE`/`DIR_DELETE`, `RENAME` (paths resolved against dirfd's path); removing an open file works in `/tmp` and `/dev/shm` (it lives on, nameless, until its last handle), other ramfs folders refuse it (EBUSY), and an open folder is always busy |
 | `utimensat` | **2 (done)** | `FILE_TIMES` SET / FSET (abi/file.h, FILE TIMES; K236): UTIME_NOW and UTIME_OMIT; a NULL path is the descriptor's file (futimens: FSET, which needs a descriptor opened to write; a folder's by its path); AT_SYMLINK_NOFOLLOW on a link is EOPNOTSUPP; the access time is never moved by reads |
 | `utimes` | **2 (done)** | `FILE_TIMES` SET, as utimensat (K236) |
 | `vmsplice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |

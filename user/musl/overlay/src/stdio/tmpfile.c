@@ -2,12 +2,12 @@
  * tmpfile.c - Kovalen's tmpfile(): a file with no name, gone when closed.
  *
  * musl's own makes /tmp/tmpfile_XXXXXX and unlinks it at once, leaving
- * the open file nameless - POSIX's way. Kovalen refuses to delete a file
- * that is open (EBUSY) everywhere but /dev/shm (docs/MUSL.md), so every
- * tmpfile() stayed in /tmp, in RAM, for good: the kernel tests' libc-test
- * left 18 of them there (K654). Here the file is made without a name in
- * the first place, as memfd_create does (FILE_UNNAMED in /dev/shm, a
- * ramfs: what a temporary file is anyway); its last close frees it.
+ * the open file nameless - POSIX's way. Kovalen refused that in /tmp
+ * until K760, so every tmpfile() stayed there, in RAM, for good: the
+ * kernel tests' libc-test left 18 of them (K654). Here the file is made
+ * without a name in the first place, as memfd_create does (FILE_UNNAMED
+ * in /dev/shm, a ramfs: what a temporary file is anyway); its last close
+ * frees it.
  * Without /dev/shm tmpfile fails (ENOSYS) rather than leave a file
  * behind.
  */

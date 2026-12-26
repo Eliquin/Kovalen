@@ -318,10 +318,8 @@ internal static class MappedTests
             }
 
             // Anonymous memory (no file, no name): .NET makes a file in
-            // the temporary folder and removes its name while it is open,
-            // which Kovalen's RAM file system refuses (EBUSY; K760). It
-            // must fail with an exception; the file it leaves is removed
-            // here (a 32-hex-digit name that wasn't there before).
+            // the temporary folder and removes its name while it is open.
+            // /tmp allows that (K760): it works, and leaves nothing behind.
             string temp = Path.GetTempPath();
             var before = Directory.GetFiles(temp).ToHashSet();
             var anon = T.Throws(() =>
@@ -332,13 +330,10 @@ internal static class MappedTests
                 if (view.ReadInt64(12345) != 0x1122334455667788L)
                     throw new InvalidDataException("the anonymous mapping lost a write");
             });
-            T.Check(anon == null || anon is IOException,
-                    $"an anonymous mapping works or is refused with IOException ({anon?.GetType().Name}: {anon?.Message})");
-            if (anon != null)
-                T.Note($"an anonymous mapping is refused: {anon.Message} (K760)");
-            foreach (var left in Directory.GetFiles(temp).Where(f => !before.Contains(f)))
-                if (Path.GetFileName(left).Length == 32 && Path.GetFileName(left).All(Uri.IsHexDigit))
-                    File.Delete(left);
+            T.Check(anon == null,
+                    $"an anonymous mapping works ({anon?.GetType().Name}: {anon?.Message})");
+            T.Check(Directory.GetFiles(temp).All(f => before.Contains(f)),
+                    "the anonymous mapping left no file in the temporary folder");
 
             // A named one needs shm_open between processes: Kovalen keeps
             // those to one program, and .NET refuses names on Unix anyway.

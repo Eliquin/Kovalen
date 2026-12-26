@@ -273,8 +273,9 @@ of libssl was found" and ends the program with SIGABRT's code
 (`cstests crypto-refused` checks it); secure random bytes come from
 musl's `getrandom` (cstests' `SystemRandom`), TLS from kv_tls through a
 binding of the program's own (K644); an anonymous `MemoryMappedFile`
-(.NET makes a temporary file and removes its name while open, which the
-RAM file system refuses: an `IOException`, K760); named pipes and
+works since K760 (.NET makes a temporary file in /tmp and removes its
+name while open; the file lives on, nameless, until the mapping goes:
+cstests checks the write and that nothing is left behind); named pipes and
 Unix-domain sockets (Kovalen has no AF_UNIX: a `SocketException` or
 `IOException`); named mappings (.NET refuses them on Unix);
 `FileSystemWatcher` (no inotify: turning it on throws, and it raises no

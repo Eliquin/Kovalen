@@ -3067,7 +3067,13 @@ void vfs_init(void)
     struct filesystem *shm = ramfs_create(UID_ROOT, GID_ROOT, 01777);
     if (root == NULL || tmp == NULL || bin == NULL || res == NULL || dev == NULL || shm == NULL)
         panic("vfs_init: out of memory");
+    /* In both, a name may go while its file is open or mapped (POSIX's
+     * rule): the file lives on, nameless, until its last handle. A
+     * program's temporary file made and unnamed at once (tmpfile's old
+     * way, .NET's anonymous MemoryMappedFile) works in /tmp (K760). The
+     * file's pages still count against the ramfs's limits. */
     ramfs_unlink_open(shm);
+    ramfs_unlink_open(tmp);
     if (vfs_mount("/", root) < 0 || vfs_mkdir("/bin") < 0 || vfs_mkdir("/res") < 0 ||
         vfs_mkdir("/tmp") < 0 || vfs_mount("/bin", bin) < 0 || vfs_mount("/res", res) < 0 ||
         vfs_mount("/tmp", tmp) < 0 || vfs_mkdir("/dev") < 0 || vfs_mount("/dev", dev) < 0 ||
