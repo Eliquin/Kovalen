@@ -455,7 +455,28 @@ static void test_beneath(void)
     /* Arguments: a bad op, unused arguments not 0, no such handle, a
      * handle not open for reading, bad pointers. */
     EXPECT(syscall5(SYS_FILE_BENEATH, 0, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
-    EXPECT(syscall5(SYS_FILE_BENEATH, 8, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, 11, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    /* Links and modes (where the file system has them). */
+    char text[64];
+    if (unix_names) {
+        EXPECT(file_symlink_beneath(base, "d/ln", "x"), 0);
+        EXPECT(file_readlink_beneath(base, "d/ln", text, sizeof text), 1);
+        EXPECT(strcmp(text, "x"), 0);
+        EXPECT(file_readlink_beneath(base, "d/ln", text, 1), -ERANGE);
+        EXPECT(file_chmod_beneath(base, "d/ln", 0600), -ELOOP);
+        EXPECT(file_chmod_beneath(base, "d/x", 0600), 0);
+        EXPECT(file_delete_beneath(base, "d/ln"), 0);
+    }
+    EXPECT(file_symlink_beneath(base, "../ln", "x"), -EXDEV);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_SYMLINK, (uint64_t)base, (uint64_t)"d/l", 0, 0),
+           -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_READLINK, (uint64_t)base, (uint64_t)"d/l",
+                    (uint64_t)text, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_CHMOD, (uint64_t)base, (uint64_t)"d/x",
+                    0x10000, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_CHMOD, (uint64_t)base, (uint64_t)"d/x", 0600,
+                    1), -EINVAL);
+    EXPECT(file_symlink_beneath(base, "d/l", (const char *)8), -EFAULT);
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_MKDIR, (uint64_t)base, (uint64_t)"e", 1, 0),
            -EINVAL);
     EXPECT(syscall5(SYS_FILE_BENEATH, FILE_BENEATH_RENAME, (uint64_t)base, (uint64_t)"d/x",

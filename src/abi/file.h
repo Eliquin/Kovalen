@@ -169,6 +169,11 @@ struct file_replace_expect {
  *   REPLACE  a = const char *to, b = struct file_replace_expect * or 0:
  *            SYS_FILE_REPLACE with FILE_REPLACE_NOFOLLOW (and EXPECT when
  *            b is given)                                  -> 0
+ *   SYMLINK  a = const char *target (any text, as SYS_FILE_SYMLINK), b = 0:
+ *            a new link at `path`                         -> 0
+ *   READLINK a = char *out, b = its size: the link's target and its '\0'
+ *            (-ERANGE if it doesn't fit; as LINK_READ)    -> the length
+ *   CHMOD    a = the FILE_MODE_* bits, b = 0 (a link: -ELOOP) -> 0
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
@@ -178,6 +183,9 @@ struct file_replace_expect {
 #define FILE_BENEATH_RMDIR    5u
 #define FILE_BENEATH_RENAME   6u
 #define FILE_BENEATH_REPLACE  7u
+#define FILE_BENEATH_SYMLINK  8u
+#define FILE_BENEATH_READLINK 9u
+#define FILE_BENEATH_CHMOD    10u
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of

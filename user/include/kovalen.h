@@ -319,6 +319,12 @@ static inline int file_rename_beneath(int base, const char *from, const char *to
 static inline int file_replace_beneath(int base, const char *from, const char *to,
                                        const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_REPLACE, base, from, (uintptr_t)to, (uintptr_t)expect); }
+static inline int file_symlink_beneath(int base, const char *path, const char *target)
+{ return KV_BENEATH(FILE_BENEATH_SYMLINK, base, path, (uintptr_t)target, 0); }
+static inline long file_readlink_beneath(int base, const char *path, char *out, size_t size)
+{ return KV_BENEATH(FILE_BENEATH_READLINK, base, path, (uintptr_t)out, size); }
+static inline int file_chmod_beneath(int base, const char *path, uint32_t mode)
+{ return KV_BENEATH(FILE_BENEATH_CHMOD, base, path, mode, 0); }
 static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
                                   const struct file_replace_expect *expect)
 { return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }

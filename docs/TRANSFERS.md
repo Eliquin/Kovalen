@@ -259,6 +259,10 @@ The owner also decides whether a replaced file goes to the Trash.
   `vfs_rename_beneath`). Each name is checked again under the volume's
   lock. A replace never follows a link at the target. The engine opens
   the destination folder once and does all its work below it.
+  Three more ops followed for the engine (SYMLINK, READLINK, CHMOD), so
+  that a link is copied as a link and a file's permissions are kept
+  without a path call that could be redirected. chmod never follows a
+  link at the last part (-ELOOP).
 - **K4** (`FILE_FROM_MEDIA`, abi/file.h): an open for reading only whose
   reads skip the page cache, and whose file DATA comes from the disk itself
   (`block_read_file_data`, block.h). FAT, exFAT and ext4 call it at their

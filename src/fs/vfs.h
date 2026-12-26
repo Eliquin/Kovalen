@@ -344,6 +344,15 @@ int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
  * (FILE_REPLACE_NOFOLLOW); `expect` (replace only) as FILE_REPLACE_EXPECT.
  * Each name is checked again under the volume's lock with the change.
  * The base itself, on either side: -EBUSY (K3, docs/TRANSFERS.md). */
+/* K3's links and modes (the transfer engine copies a link as a link and
+ * a file's permissions): make a link `path` -> `target`, read the target
+ * of the link `path` (into FILE_PATH_MAX bytes; the length, as
+ * vfs_readlink), set the mode of `path` - each below `base`, its last
+ * part never followed (chmod on a link: -ELOOP). The checks are
+ * vfs_symlink's, vfs_readlink's and vfs_chmod's. */
+int  vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target);
+int  vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out);
+int  vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode);
 int  vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
                         bool replace, const struct file_replace_expect *expect);
 /* For the tests: `fn(arg)` runs inside every confined lookup between its

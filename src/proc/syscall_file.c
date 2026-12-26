@@ -435,13 +435,16 @@ FILE_SYSCALL(sys_file_replace)
  * a3 the path below it, a4/a5 per op. */
 FILE_SYSCALL(sys_file_beneath)
 {
-    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_REPLACE)
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_CHMOD)
         return -EINVAL;
     uint32_t op = (uint32_t)a1;
     /* What each op takes; the rest must be 0. */
     bool takes_a = op == FILE_BENEATH_OPEN || op == FILE_BENEATH_STAT ||
-                   op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE;
-    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_REPLACE;
+                   op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
+                   op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
+                   op == FILE_BENEATH_CHMOD;
+    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_REPLACE ||
+                   op == FILE_BENEATH_READLINK;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
     if (op == FILE_BENEATH_OPEN &&
@@ -449,6 +452,9 @@ FILE_SYSCALL(sys_file_beneath)
          !(a4 & (FILE_READ | FILE_WRITE))))
         return -EINVAL;
     if (op == FILE_BENEATH_STAT && a5 > 1)
+        return -EINVAL;
+    if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
+        (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
         return -EINVAL;
     struct file_replace_expect expect;
     if (op == FILE_BENEATH_REPLACE && a5 != 0 &&
@@ -459,6 +465,11 @@ FILE_SYSCALL(sys_file_beneath)
     int err = path == NULL || to == NULL ? -ENOMEM : user_path_raw(a3, path);
     if (err == 0 && (op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE))
         err = user_path_raw(a4, to);
+    /* A link's target is kept as text, exactly (as LINK_SYMLINK). */
+    if (err == 0 && op == FILE_BENEATH_SYMLINK) {
+        long length = copy_string_from_user(to, (const char *)a4, FILE_PATH_MAX);
+        err = length < 0 ? (int)length : length == 0 ? -EINVAL : 0;
+    }
     struct vfs_file *base = NULL;
     struct kobject *object = NULL;
     if (err == 0)
@@ -495,6 +506,15 @@ FILE_SYSCALL(sys_file_beneath)
         case FILE_BENEATH_REPLACE:
             result = vfs_rename_beneath(base, path, to, true, a5 != 0 ? &expect : NULL);
             break;
+        case FILE_BENEATH_SYMLINK: result = vfs_symlink_beneath(base, path, to); break;
+        case FILE_BENEATH_READLINK:
+            result = vfs_readlink_beneath(base, path, to);
+            if (result >= 0 && (uint64_t)result + 1 > a5)
+                result = -ERANGE;
+            if (result >= 0 && copy_to_user((void *)a4, to, (size_t)result + 1) < 0)
+                result = -EFAULT;
+            break;
+        case FILE_BENEATH_CHMOD:   result = vfs_chmod_beneath(base, path, (uint32_t)a4); break;
         }
         kobject_put(object);
     }

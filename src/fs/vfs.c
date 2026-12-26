@@ -3136,6 +3136,92 @@ int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
     return err;
 }
 
+/* The walk, lock and check every one-name beneath call shares: `path`
+ * below `base` (never followed), then `fn` under the volume's lock with
+ * the name checked again (beneath_check_locked) and, for a change, the
+ * volume writable and the security store guarded. */
+struct beneath_call {
+    int (*fn)(struct filesystem *fs, const char *relative, const struct cred *c, void *arg);
+    void *arg;
+    bool writes;
+};
+
+static int beneath_name_call(struct vfs_file *base, const char *path,
+                             const struct beneath_call *call)
+{
+    struct beneath *b = kmalloc(sizeof *b);
+    char *global = kmalloc(FILE_PATH_MAX);
+    int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
+    struct filesystem *fs;
+    const char *relative;
+    if (err == 0)
+        err = resolve(global, &fs, &relative);
+    if (err == 0) {
+        struct cred cred = cred_current();
+        if (call->writes && fs->read_only) {
+            err = -EROFS;
+        } else {
+            mutex_lock(&fs->lock);
+            err = beneath_check_locked(fs, relative, b);
+            if (err == 0 && call->writes)
+                err = security_store_guard(fs, relative);
+            if (err == 0)
+                err = call->fn(fs, relative, &cred, call->arg);
+            mutex_unlock(&fs->lock);
+        }
+        release(fs);
+    }
+    kfree(global);
+    kfree(b);
+    return err;
+}
+
+static int symlink_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                              void *target)
+{
+    if (*relative == '\0')
+        return -EEXIST;
+    if (fs->ops->symlink == NULL)
+        return -EPERM;
+    int err = cred_is_root(c) ? 0 : check_create(fs, relative, c);
+    return err < 0 ? err : fs->ops->symlink(fs, relative, target);
+}
+
+int vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target)
+{
+    if (target == NULL || target[0] == '\0' || strnlen(target, FILE_PATH_MAX) >= FILE_PATH_MAX)
+        return -EINVAL;
+    struct beneath_call call = { symlink_beneath_fn, (void *)target, true };
+    return beneath_name_call(base, path, &call);
+}
+
+static int readlink_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                               void *out)
+{
+    return readlink_locked(fs, relative, c, out);
+}
+
+int vfs_readlink_beneath(struct vfs_file *base, const char *path, char *out)
+{
+    struct beneath_call call = { readlink_beneath_fn, out, false };
+    return beneath_name_call(base, path, &call);
+}
+
+static int chmod_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                            void *mode)
+{
+    /* The last part is not followed: a link there is -ELOOP (chmod_locked). */
+    return chmod_locked(fs, relative, *(const uint32_t *)mode, c);
+}
+
+int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
+{
+    if (mode & ~FILE_MODE_BITS)
+        return -EINVAL;
+    struct beneath_call call = { chmod_beneath_fn, &mode, true };
+    return beneath_name_call(base, path, &call);
+}
+
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
 static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
                                const struct replace_opts *replace, bool *busy_retry)

@@ -429,6 +429,52 @@ struct swapper {
 /* K3 (docs/TRANSFERS.md section 11): folders made, renames and replaces
  * with both names beneath the base - what the transfer engine does at a
  * destination - and every way out refused, leaving no trace. */
+/* The links and modes the transfer engine needs (K3's SYMLINK, READLINK,
+ * CHMOD): inside yes, never out, never through a link at the last part. */
+KTEST(beneath_makes_links_and_sets_modes_only_inside)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    char text[FILE_PATH_MAX];
+    struct file_info info;
+    /* A link, its target kept as text (even one pointing out: it is only
+     * text until someone follows it, and the engine never does). */
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln", "../outside"), 0);
+    KCHECK_EQ(vfs_readlink_beneath(base, "ln", text), 10);
+    KCHECK(strcmp(text, "../outside") == 0);
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln", "x"), -EEXIST);
+    KCHECK_EQ(vfs_symlink_beneath(base, "sub/ln2", "deep"), 0);
+    KCHECK_EQ(vfs_readlink_beneath(base, "sub/ln2", text), 4);
+    /* Never out: by "..", an absolute path, or a link on the way. */
+    KCHECK_EQ(vfs_symlink_beneath(base, "../escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_symlink_beneath(base, V "/escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_symlink_beneath(base, "up/escaped", "x"), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/escaped", &info), -ENOENT);
+    KCHECK_EQ(vfs_readlink_beneath(base, "up/decoy", text), -EXDEV);
+    /* readlink of a file is -EINVAL, as readlink. */
+    KCHECK_EQ(vfs_readlink_beneath(base, "file", text), -EINVAL);
+    KCHECK_EQ(vfs_symlink_beneath(base, "ln3", ""), -EINVAL);
+    /* Modes: a file inside, yes; a link at the last part is not followed
+     * (the file outside keeps its mode); out: no. */
+    KCHECK_EQ(vfs_chmod_beneath(base, "file", 0600), 0);
+    KCHECK_EQ(vfs_stat(BOX "/file", &info), 0);
+    KCHECK_EQ(info.mode & 0777, 0600u);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    uint32_t outside_mode = info.mode;
+    KCHECK_EQ(vfs_chmod_beneath(base, "up2", 0777), -ELOOP);
+    KCHECK_EQ(vfs_chmod_beneath(base, "../outside", 0777), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.mode, outside_mode);
+    KCHECK_EQ(vfs_chmod_beneath(base, "file", 0x10000), -EINVAL);
+    KCHECK_EQ(vfs_unlink_beneath(base, "ln"), 0);
+    KCHECK_EQ(vfs_unlink_beneath(base, "sub/ln2"), 0);
+    teardown(base);
+}
+
 KTEST(beneath_makes_folders_and_renames_only_inside)
 {
     struct vfs_file *base = NULL;
