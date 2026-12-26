@@ -25,7 +25,9 @@
  *   - a disk that never comes back is lost after the time-out, as before
  *     K710 (its waiting writes fail, it is unregistered); a disk with
  *     another serial number meanwhile is simply a new disk;
- *   - the USB string descriptor parser the serial numbers come from.
+ *   - the USB string descriptor parser the serial numbers come from;
+ *   - the disk manager neither reads a disk that is away nor starts a job
+ *     on it: it would wait with the storage lock held (K712).
  */
 #include "test/ktest.h"
 #include "drivers/usb/msc.h"
@@ -37,6 +39,7 @@
 #include "fs/fat.h"
 #include "fs/ext4.h"
 #include "fs/storage.h"
+#include "fs/diskman.h"
 #include "session/vault.h"
 #include "abi/file.h"
 #include "abi/disk.h"
@@ -47,6 +50,7 @@
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/format.h"
+#include "lib/kprintf.h"
 
 #define MIB_SECTORS     2048u
 #define FAT_DIR         "/tmp/ktreat_fat"
@@ -766,6 +770,86 @@ KTEST(a_usb_disk_that_does_not_come_back_in_time_is_lost_as_before)
     if (s->r.f != NULL) {
         s->r.f->gone = true;
         done = wait_flag(&s->r.f->done, 15000) && done;
+    }
+    if (done) {
+        fake_free(s->r.f);
+        if (s->r.backing != NULL)
+            ramdisk_destroy(s->r.backing);
+        kfree(s);
+    }
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* K712: describing a disk that is away, and a job on it, answer at once
+ * instead of waiting for it (with the storage lock held) until it comes
+ * back or is lost. The cache is emptied first, so its table would have to
+ * be read from the disk. */
+struct scene4 {
+    struct raw r;
+    struct disk_layout layout;
+    struct disk_job job;
+    uint64_t describe_ms, job_ms;
+    int described, started;
+};
+
+static int away_disk_answers_at_once(struct scene4 *s)
+{
+    /* raw_disk leaves a dirty block: a disk with nothing unwritten is
+     * simply unplugged, only one with unwritten data is waited for. */
+    CHECK(raw_disk(&s->r, "ktreatw", "KT-0004") == 0);
+    fake_reset(s->r.f, 0);
+    CHECK(wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS));
+    block_cache_drop_clean();
+    uint64_t t0 = timer_uptime_ms();
+    s->described = diskman_describe(s->r.dev->name, &s->layout);
+    s->describe_ms = timer_uptime_ms() - t0;
+    CHECK(s->described == 0);
+    CHECK(s->layout.info.flags & DISK_WAITING);
+    CHECK(!(s->layout.info.flags & DISK_EDITABLE));
+    struct disk_request rq;
+    memset(&rq, 0, sizeof rq);
+    rq.op = DISK_OP_DELETE;
+    strlcpy(rq.disk, s->r.dev->name, sizeof rq.disk);
+    rq.number = 1;
+    rq.expect_start = MIB_SECTORS;
+    rq.expect_sectors = 4 * MIB_SECTORS;
+    t0 = timer_uptime_ms();
+    s->started = diskman_run(&rq, &s->job);
+    s->job_ms = timer_uptime_ms() - t0;
+    CHECK(s->job.state == DISK_JOB_FAILED);
+    CHECK(s->job.result == -EAGAIN);
+    CHECK(strstr(s->job.message, "waiting for it to come back") != NULL);
+    /* Both well before the 5 s a read would have waited. */
+    CHECK(s->describe_ms < 1000);
+    CHECK(s->job_ms < 2000);
+    CHECK(msc_test_state(s->r.dev) == MSC_TEST_WAITING);       /* still away */
+    CHECK(wait_state(s->r.dev, MSC_TEST_LOST, 3 * WAIT_MS));
+    return 0;
+}
+
+KTEST(a_usb_disk_that_is_away_is_described_and_refused_at_once)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(5000);
+    struct scene4 *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    if (s == NULL) {
+        msc_test_set_reattach_ms(old_ms);
+        return;
+    }
+    int line = away_disk_answers_at_once(s);
+    kprintf("    described in %lu ms (%d), job refused in %lu ms (%d): %s\n",
+            (unsigned long)s->describe_ms, s->described, (unsigned long)s->job_ms, s->started,
+            s->job.message);
+    bool done = true;
+    if (s->r.dev != NULL)
+        wait_state(s->r.dev, MSC_TEST_LOST, 3 * WAIT_MS);
+    block_put(s->r.dev);
+    msc_test_set_reattach_ms(0);
+    if (s->r.f != NULL) {
+        s->r.f->gone = true;
+        done = wait_flag(&s->r.f->done, 15000);
     }
     if (done) {
         fake_free(s->r.f);
