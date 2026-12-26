@@ -8,6 +8,7 @@
  * failed. These tests make the same situation small: clean blocks in the
  * cache, free RAM held down to just above ramfs's reserve, then a write
  * into /tmp that only fits if the cache gives its blocks back.
+ * Also the buffer pools (K741): added once, emptied on request.
  */
 #include <stdint.h>
 #include "mm/reclaim.h"
@@ -294,4 +295,28 @@ KTEST(block_reclaim_keeps_blocks_hit_lately)
     KCHECK_EQ(after.hits, before.hits + 1);         /* still in the cache */
     KCHECK_EQ(after.misses, before.misses);
     KCHECK(right);
+}
+
+/* ------------------------------------------------ buffer pools (K741) -- */
+
+static unsigned test_pool_calls;
+
+/* Stays added for the rest of the boot (pools are never removed): it
+ * frees nothing, so it says 0 - a shortage must not believe it got
+ * pages from it. */
+static size_t test_pool_give_back(void)
+{
+    test_pool_calls++;
+    return 0;
+}
+
+KTEST(reclaim_empties_each_buffer_pool_once_per_call)
+{
+    test_pool_calls = 0;
+    KCHECK_EQ(reclaim_add_pool(test_pool_give_back), 0);
+    KCHECK_EQ(reclaim_add_pool(test_pool_give_back), 0);    /* known: no 2nd slot */
+    reclaim_pools();
+    KCHECK_EQ(test_pool_calls, 1);
+    reclaim_clean_memory(SIZE_MAX, RECLAIM_TRY);    /* asks the pools last */
+    KCHECK_EQ(test_pool_calls, 2);
 }

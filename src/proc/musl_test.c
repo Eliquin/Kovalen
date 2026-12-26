@@ -207,6 +207,10 @@ KTEST(musl_dev_urandom_bytes_leave_nothing_in_the_kernels_buffers)
         uint64_t v = c >= '0' && c <= '9' ? (uint64_t)(c - '0') : (uint64_t)(c - 'a' + 10);
         want = want << 4 | v;
     }
+    /* The buffer the read went through is back in the pool (nothing
+     * here empties it: K741's reclaim_pools runs at the leak counts and
+     * when RAM is short), so the check below looks at real memory. */
+    KCHECK(syscall_file_pool_holds(0xcbf29ce484222325ull, 0));
     KCHECK(!syscall_file_pool_holds(want, 16384));
 }
 

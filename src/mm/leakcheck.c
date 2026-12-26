@@ -3,6 +3,7 @@
  */
 #include <stdint.h>
 #include "mm/leakcheck.h"
+#include "mm/reclaim.h"
 #include "mm/pmm.h"
 #include "mm/kheap.h"
 #include "mm/vmm.h"
@@ -84,6 +85,10 @@ static void snapshot_counts(struct mem_snapshot *out)
      * later mem_settle on this count waits out, never the other way. */
     out->threads = sched_thread_descriptors();
     page_cache_drop_idle(NULL, NULL, NULL);
+    /* Buffers kept for reuse (reclaim.h, POOLS; K741): a pool an earlier
+     * test - or this one - filled would otherwise make the counts depend
+     * on which tests ran before. Emptied before the heap is trimmed. */
+    reclaim_pools();
     kheap_trim();
     /* Freed kernel blocks waiting for their batched flush (leakcheck.h,
      * 8.): flushed now, so a flush between the counts below cannot move

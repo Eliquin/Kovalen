@@ -19,8 +19,16 @@
  *
  * ORDER: the page cache's clean pages first (idle caches' pages, then
  * pages nobody maps; mapped ones too only with RECLAIM_MAY_WAIT), then the
- * block cache's clean blocks, least recently used first. Dirty data is
- * never dropped and never written from here (that would wait for a disk).
+ * block cache's clean blocks, least recently used first, then the
+ * buffer POOLS (below). Dirty data is never dropped and never written
+ * from here (that would wait for a disk).
+ *
+ * POOLS (K741). A few places keep freed buffers for the next caller
+ * instead of handing them back (the file calls' 16 KiB bounce buffers,
+ * proc/syscall_file.c: allocating one maps pages). They hold no data
+ * anyone needs, so they are given back too when RAM is short, and the
+ * leak tests empty them before each count (mm/leakcheck.c): a pool that
+ * one test filled must not count as another test's leak.
  */
 #ifndef MM_RECLAIM_H
 #define MM_RECLAIM_H
@@ -47,6 +55,20 @@ size_t reclaim_clean_memory(size_t want, enum reclaim_how how);
 /* How many pages reclaim_clean_memory could give back right now (a
  * snapshot: pages in use at this moment are counted too). */
 size_t reclaim_clean_pages(void);
+
+/* A pool's "give everything back" function: frees what the pool keeps
+ * and returns how many pages that was (roughly: large heap blocks round
+ * up). Thread context; it may take a spinlock but must not sleep. */
+typedef size_t (*reclaim_pool_fn)(void);
+
+/* Add a pool (once per pool; later calls with the same function do
+ * nothing). Returns 0, or -ENOSPC beyond RECLAIM_POOLS_MAX - a build
+ * error in practice, asserted by the tests. */
+#define RECLAIM_POOLS_MAX 8
+int reclaim_add_pool(reclaim_pool_fn give_back);
+
+/* Empty every pool; returns the pages given back. */
+size_t reclaim_pools(void);
 
 /* Make reclaim_clean_memory(RECLAIM_TRY) the page allocator's shortage
  * handler (pmm_set_shortage_handler). Once, at boot, after block_init. */

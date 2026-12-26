@@ -365,9 +365,14 @@ KTEST(desktop_windows_and_frames_give_back_all_kernel_memory)
     KCHECK(mem_settle(idle.threads, 10000, &before));
     KCHECK_EQ(leak_round(), 0);
     tcp_end_time_wait_for_tests();
-    KCHECK(mem_settle_like(&before, 10000, &after));
+    /* The block cache is left out (leakcheck.h, 9.; K741): the desktop
+     * reads its settings and icons, and the log keeper writes, through
+     * the system disk's block cache - 3 blocks more than before were
+     * seen with 4 CPUs. Each block is a clean copy, given back on
+     * demand; no leak of the desktop's. */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
     KCHECK(after.threads <= before.threads); /* fewer: an earlier test's thread ended; no leak */
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(after.empty_kernel_tables, 0);
 }

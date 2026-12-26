@@ -18,6 +18,9 @@
 #include "fs/vfs.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
+#include "mm/reclaim.h"
+#include "mm/pmm.h"
+#include "lib/panic.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "sync/spinlock.h"
@@ -41,6 +44,8 @@
  *  - large ones reuse buffers from a small pool, which fills itself the
  *    first time several are in use at once and then stays (64 KiB at
  *    most). Only beyond that does a transfer fall back to kmalloc.
+ * The pool is given back when RAM runs short and before each leak
+ * test's count (mm/reclaim.h, POOLS; K741): pool_give_back.
  */
 #define SMALL_IO      256
 #define POOL_BUFFERS  4
@@ -68,12 +73,41 @@ bool syscall_file_pool_holds(uint64_t want, size_t size)
     return found;
 }
 
+/* Free every pooled buffer (reclaim.h, POOLS). A buffer in use now
+ * comes back through bounce_put and may be kept again. Bounce buffers
+ * may have held a reader's random bytes, but those are wiped after each
+ * chunk (forget_secret), so freeing them as they are is safe. */
+static size_t pool_give_back(void)
+{
+    void *taken[POOL_BUFFERS];
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    unsigned count = pool_count;
+    for (unsigned i = 0; i < count; i++)
+        taken[i] = pool[i];
+    pool_count = 0;
+    spin_unlock_irqrestore(&pool_lock, flags);
+    for (unsigned i = 0; i < count; i++)
+        kfree(taken[i]);
+    return count * (BOUNCE_SIZE / PAGE_SIZE);
+}
+
 static uint8_t *bounce_get(void)
 {
     uint64_t flags = spin_lock_irqsave(&pool_lock);
     void *buffer = pool_count > 0 ? pool[--pool_count] : NULL;
     spin_unlock_irqrestore(&pool_lock, flags);
-    return buffer != NULL ? buffer : kmalloc(BOUNCE_SIZE);
+    if (buffer != NULL)
+        return buffer;
+    /* The first buffer made: the pool is known to reclaim from now on
+     * (a no-op after the first time). Two pools exist in the whole
+     * kernel against RECLAIM_POOLS_MAX: a failure is a build mistake. */
+    static bool added;
+    if (!__atomic_load_n(&added, __ATOMIC_ACQUIRE)) {
+        int err = reclaim_add_pool(pool_give_back);
+        KASSERT(err == 0);
+        __atomic_store_n(&added, true, __ATOMIC_RELEASE);
+    }
+    return kmalloc(BOUNCE_SIZE);
 }
 
 static void bounce_put(uint8_t *buffer)

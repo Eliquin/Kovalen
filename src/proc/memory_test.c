@@ -461,9 +461,13 @@ KTEST(a_shared_object_destroyed_under_its_futex_sleepers_frees_cleanly)
     KCHECK_EQ(a_code, 0);                   /* each sleeper: -ETIMEDOUT */
     KCHECK_EQ(futex_waiters(), waiters_before);
     KCHECK_EQ(shm_total_pages(), shm_before);
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    /* The block cache is left out (leakcheck.h, 9.; K741): this test does
+     * no disk work, but the log keeper writes earlier tests' reports to
+     * the system disk meanwhile - 3 blocks came into the cache during it
+     * when it ran after the other memory tests. */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /* ------------------------------------------ the page cache, kernel side -- */
@@ -672,9 +676,13 @@ KTEST(page_caches_made_found_and_dropped_from_four_threads_stay_right)
     KCHECK_EQ(race.bad, 0);
     KCHECK_EQ(race.errors, 0);
     KCHECK_EQ(page_cache_count(), caches);
-    KCHECK(mem_settle_like(&before, 10000, &after));
-    KCHECK_EQ(after.comparable_pages, before.comparable_pages);
-    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+    /* The block cache is left out (leakcheck.h, 9.; K741): the file is in
+     * /tmp (RAM), but the log keeper writes earlier tests' reports to the
+     * system disk meanwhile - 3 blocks came into the cache during it with
+     * 4 CPUs, after the other memory tests. */
+    KCHECK(mem_settle_like_apart_from_disk_cache(&before, 10000, &after));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
 }
 
 /* When RAM runs short, clean cache pages are given back for programs'
