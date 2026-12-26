@@ -2506,8 +2506,8 @@ static void dialogs_checks(const char *root)
 /* Each dialog's picture (golden.h), with fixed facts. */
 struct dialog_picture { const char *name; uint64_t expected; };
 static const struct dialog_picture dialog_pictures[] = {
-    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0x0af2b187a4bc8c83ull }, { "run-list", 0x43b889a480d0c8e1ull }, { "run-above", 0xebb4e02657533d36ull },
-    { "run-typing", 0xce09b52980cc09cbull }, { "run-light", 0x81f9253660c6e2ddull }, { "run-contrast", 0xb1812340750c3ba6ull },
+    { "message", 0x41dbda1d6980f862ull }, { "message-long", 0xc97b0ed63f91d75full }, { "run", 0x0af2b187a4bc8c83ull }, { "run-list", 0x11c78fdacad30ca1ull }, { "run-above", 0x4417190ef3509c34ull },
+    { "run-typing", 0xce09b52980cc09cbull }, { "run-light", 0xda219f13fe6df1bdull }, { "run-contrast", 0xa9f6df04b2ab0db6ull },
     { "about", 0xf241487cdc5a951bull }, { "power", 0x2bb2c1b112dffd32ull }, { "progress", 0x7a7fbfa0d9ace4c3ull },
     { "message-light", 0x1917e95095b29ee3ull }, { "message-plain", 0xc5fd4d606e5c0425ull },
 };

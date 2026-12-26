@@ -150,8 +150,9 @@ static void test_big_file(void)
     EXPECT(file_delete("big.bin"), 0);
 }
 
-/* The volume under test lets the names of open files go (ramfs: /tmp,
- * K760), so renaming or deleting an open file works there. */
+/* The volume under test lets the names of open files go, so renaming or
+ * deleting an open file works there. None does today: Kovalen's lock
+ * files rely on an open file's name staying (K760, reopened). */
 static bool unix_names;
 
 static void test_directories(void)
@@ -206,8 +207,7 @@ static void test_directories(void)
     EXPECT(file_stat("sub/nothing", &info), -ENOENT);
 
     /* Rename and move. An open file can't be renamed or deleted on FAT
-     * and exFAT; in /tmp (ramfs, K760) its name may go, Unix's rule: it
-     * is renamed there and back. */
+     * and exFAT, nor in RAM (K760: the lock files rely on it). */
     int h = file_open("sub/one.txt", FILE_READ);
     if (unix_names) {
         EXPECT(file_rename("sub/one.txt", "sub/open.txt"), 0);
@@ -516,7 +516,7 @@ static void test_in(const char *base)
     }
     printf("filetest: testing in %s (%s, %lu KiB free)\n", base, fs.type,
            (unsigned long)(fs.free_bytes / 1024));
-    unix_names = strcmp(fs.type, "ramfs") == 0;
+    unix_names = false;                 /* (every file system today, K760) */
     EXPECT(getcwd(start, sizeof start) > 0, 1);
     snprintf(path, sizeof path, "%s/filetest.tmp", base);
     EXPECT(dir_create(path), 0);
