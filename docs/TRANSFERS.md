@@ -147,6 +147,15 @@ followed by a resume. Rules that the tests settled:
 - Device files and other special files are not copied; they are
   counted and shown.
 
+On Kovalen the table is `user/transfer/engine_kovalen.c`: every name
+goes through SYS_FILE_BENEATH (K3; DETAILS gives the times to the
+nanosecond that EXPECT compares), Replace is SYS_FILE_REPLACE with
+NOFOLLOW and EXPECT (K2), the verify read-back opens the copy with
+FILE_FROM_MEDIA (K4). A job's bases are opened once, as folders and
+without following a link. The kernel test
+`transfer_engine_works_on_ram_and_fat` runs `transfertest` on the RAM
+file system and the FAT32 test disk.
+
 ## 5. Who uses it, and how
 
 - **Files and the desktop** hand every paste, drop, delete and Trash

@@ -435,15 +435,17 @@ FILE_SYSCALL(sys_file_replace)
  * a3 the path below it, a4/a5 per op. */
 FILE_SYSCALL(sys_file_beneath)
 {
-    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_CHMOD)
+    if (a1 < FILE_BENEATH_OPEN || a1 > FILE_BENEATH_DETAILS)
         return -EINVAL;
     uint32_t op = (uint32_t)a1;
     /* What each op takes; the rest must be 0. */
     bool takes_a = op == FILE_BENEATH_OPEN || op == FILE_BENEATH_STAT ||
+                   op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
                    op == FILE_BENEATH_CHMOD;
-    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_REPLACE ||
+    bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
+                   op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_READLINK;
     if ((!takes_a && a4 != 0) || (!takes_b && a5 != 0))
         return -EINVAL;
@@ -451,7 +453,7 @@ FILE_SYSCALL(sys_file_beneath)
         (a4 > UINT32_MAX || (a4 & ~(uint64_t)(FILE_OPEN_FLAGS & ~FILE_UNNAMED)) ||
          !(a4 & (FILE_READ | FILE_WRITE))))
         return -EINVAL;
-    if (op == FILE_BENEATH_STAT && a5 > 1)
+    if ((op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS) && a5 > 1)
         return -EINVAL;
     if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
         (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)))
@@ -496,6 +498,13 @@ FILE_SYSCALL(sys_file_beneath)
             struct file_info info;
             result = vfs_stat_beneath(base, path, a5 == 1, &info);
             if (result == 0 && copy_to_user((void *)a4, &info, sizeof info) < 0)
+                result = -EFAULT;
+            break;
+        }
+        case FILE_BENEATH_DETAILS: {
+            struct file_details details;
+            result = vfs_details_beneath(base, path, a5 == 1, &details);
+            if (result == 0 && copy_to_user((void *)a4, &details, sizeof details) < 0)
                 result = -EFAULT;
             break;
         }

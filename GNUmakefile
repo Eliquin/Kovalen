@@ -268,7 +268,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # files it was given, so an entry with no file costs nothing.
 TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
                       maptest memtest nettest permtest pipetest sectest settingstest \
-                      signaltest sockettest syscalltest termtest threadtest wmtest \
+                      signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
                       $(ABI_V1_PROGRAMS) $(filter-out $(MUSL_SHIPPED),$(MUSL_PROGRAMS))
 USER_PROGRAMS := $(filter-out $(TEST_ONLY_PROGRAMS),$(PROGRAMS))
 

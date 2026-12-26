@@ -308,6 +308,9 @@ static inline int file_open_beneath(int base, const char *path, unsigned flags)
 static inline int file_stat_beneath(int base, const char *path, bool follow,
                                     struct file_info *out)
 { return KV_BENEATH(FILE_BENEATH_STAT, base, path, (uintptr_t)out, follow ? 1 : 0); }
+static inline int file_details_beneath(int base, const char *path, bool follow,
+                                       struct file_details *out)
+{ return KV_BENEATH(FILE_BENEATH_DETAILS, base, path, (uintptr_t)out, follow ? 1 : 0); }
 static inline int dir_create_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, 0, 0); }
 static inline int file_delete_beneath(int base, const char *path)

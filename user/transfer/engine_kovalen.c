@@ -1,0 +1,445 @@
+/*
+ * engine_kovalen.c - the transfer engine's disk side on Kovalen (the
+ * table of functions in engine.h, `struct te_fs`).
+ *
+ * Every name the engine gives is below a folder opened once (te_open's
+ * bases), and every call here is the kernel's confined form of it (K3,
+ * abi/file.h FILE_BENEATH_*): the last part of a name is never followed,
+ * and nothing ever leaves the base, whatever a link or a rename done
+ * meanwhile by someone else says. The checks that only the kernel can
+ * make without a race are made there: a rename never replaces (-EEXIST);
+ * Replace is atomic and refuses a link or a file changed since the
+ * person decided (K2, NOFOLLOW and EXPECT); the read-back of a verify
+ * comes from the disk, around every cache (K4, FILE_FROM_MEDIA).
+ *
+ * The rest is plain: reads and writes at an offset (a seek, then the
+ * call; each handle is used by one thread only), the times through
+ * SYS_FILE_TIMES on the handle, the volume from SYS_FS_INFO, threads,
+ * a mutex and a condition for the reader thread's ring, and the journal
+ * as a file appended to, synced, and replaced whole by safe saving.
+ *
+ * Not in the host build (the engine's host test has its own disk).
+ */
+#ifndef TRANSFER_HOST
+#include "kovalen.h"
+#include "fileops/fileops.h"
+#include "transfer/engine_kovalen.h"
+
+/* ------------------------------------------------------------ helpers -- */
+
+static struct te_kovalen *self_of(void *ctx)
+{
+    return ctx;
+}
+
+/* The engine's handles are the kernel's; -1 is never given out. */
+
+static uint8_t kind_of(uint32_t type)
+{
+    switch (type) {
+    case FILE_TYPE_FILE: return TJ_FILE;
+    case FILE_TYPE_DIR:  return TJ_DIR;
+    case FILE_TYPE_LINK: return TJ_LINK;
+    default:             return 0;              /* a device etc.: not copied */
+    }
+}
+
+static void stat_from(const struct file_details *d, struct te_stat *out)
+{
+    *out = (struct te_stat){
+        .kind = kind_of(d->info.type),
+        .size = d->info.type == FILE_TYPE_DIR ? 0 : d->info.size,
+        .mtime = d->times.modified,
+        .mtime_ns = d->times.modified_ns,
+        .mode = d->info.mode & FILE_MODE_BITS,
+    };
+}
+
+/* The path a base was opened by (for SYS_FS_INFO and the Trash, which
+ * take paths). */
+static const char *base_path(struct te_kovalen *k, int base)
+{
+    for (uint32_t i = 0; i < k->bases; i++)
+        if (k->base[i].handle == base)
+            return k->base[i].path;
+    return NULL;
+}
+
+/* ----------------------------------------------------------- the calls -- */
+
+static int kv_open_base(void *ctx, const char *abs_path, int *out)
+{
+    struct te_kovalen *k = self_of(ctx);
+    size_t n = strlen(abs_path);
+    if (abs_path[0] != '/' || n >= FILE_PATH_MAX)
+        return -EINVAL;
+    if (k->bases == k->base_capacity) {
+        uint32_t grown = k->base_capacity ? k->base_capacity * 2 : 8;
+        struct te_kovalen_base *bigger = realloc(k->base, grown * sizeof *bigger);
+        if (bigger == NULL)
+            return -ENOMEM;
+        k->base = bigger;
+        k->base_capacity = grown;
+    }
+    char *copy = malloc(n + 1);
+    if (copy == NULL)
+        return -ENOMEM;
+    memcpy(copy, abs_path, n + 1);
+    /* A folder, read only (the confined calls need FILE_READ), and not
+     * a link in its last part: the person chose this very folder. */
+    int h = file_open(abs_path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    if (h < 0) {
+        free(copy);
+        return h;
+    }
+    k->base[k->bases++] = (struct te_kovalen_base){ h, copy };
+    *out = h;
+    return 0;
+}
+
+static int kv_lstat(void *ctx, int base, const char *rel, struct te_stat *out)
+{
+    (void)ctx;
+    struct file_details d;
+    int err = file_details_beneath(base, rel, false, &d);
+    if (err == 0)
+        stat_from(&d, out);
+    return err;
+}
+
+static int kv_open_read(void *ctx, int base, const char *rel, bool from_media, int *out)
+{
+    (void)ctx;
+    int h = file_open_beneath(base, rel, FILE_READ | FILE_NOFOLLOW |
+                                         (from_media ? FILE_FROM_MEDIA : 0));
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+
+static int kv_create(void *ctx, int base, const char *rel, int *out)
+{
+    (void)ctx;
+    int h = file_open_beneath(base, rel, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE |
+                                         FILE_NOFOLLOW);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+
+static int kv_open_dir(void *ctx, int base, const char *rel, int *out)
+{
+    (void)ctx;
+    /* "." names the base itself (abi/file.h BENEATH). */
+    int h = file_open_beneath(base, rel != NULL ? rel : ".",
+                              FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    if (h < 0)
+        return h;
+    *out = h;
+    return 0;
+}
+
+static int kv_read_dir(void *ctx, int dir, char name[TJ_NAME_MAX])
+{
+    (void)ctx;
+    struct file_entry entry;
+    for (;;) {
+        int r = dir_read(dir, &entry);
+        if (r <= 0)
+            return r;
+        if (strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0)
+            continue;
+        size_t n = strnlen(entry.name, sizeof entry.name);
+        if (n == 0 || n >= TJ_NAME_MAX)
+            return -ENAMETOOLONG;
+        memcpy(name, entry.name, n);
+        name[n] = '\0';
+        return 1;
+    }
+}
+
+static long kv_read(void *ctx, int handle, uint64_t offset, void *buffer, size_t size)
+{
+    (void)ctx;
+    if (offset > INT64_MAX)
+        return -EINVAL;
+    int64_t at = file_seek(handle, (int64_t)offset, SEEK_SET);
+    if (at < 0)
+        return (long)at;
+    return file_read(handle, buffer, size);
+}
+
+static long kv_write(void *ctx, int handle, uint64_t offset, const void *data, size_t size)
+{
+    (void)ctx;
+    if (offset > INT64_MAX)
+        return -EINVAL;
+    int64_t at = file_seek(handle, (int64_t)offset, SEEK_SET);
+    if (at < 0)
+        return (long)at;
+    return file_write(handle, data, size);
+}
+
+static int kv_sync(void *ctx, int handle)
+{
+    (void)ctx;
+    return file_sync(handle);
+}
+
+static int kv_fstat(void *ctx, int handle, struct te_stat *out)
+{
+    (void)ctx;
+    struct file_details d;
+    int err = (int)syscall4(SYS_FILE_TIMES, FILE_TIMES_FSTAT, (uint64_t)handle, &d, 0);
+    if (err == 0)
+        stat_from(&d, out);
+    return err;
+}
+
+static int kv_set_mtime(void *ctx, int handle, int64_t seconds, uint32_t ns)
+{
+    (void)ctx;
+    struct file_times t = { .modified = seconds, .modified_ns = ns,
+                            .accessed_ns = FILE_TIME_OMIT };
+    return (int)syscall4(SYS_FILE_TIMES, FILE_TIMES_FSET, (uint64_t)handle, &t, 0);
+}
+
+static int kv_close(void *ctx, int handle)
+{
+    (void)ctx;
+    return handle_close(handle);
+}
+
+static int kv_mkdir(void *ctx, int base, const char *rel)
+{
+    (void)ctx;
+    return dir_create_beneath(base, rel);
+}
+
+static int kv_rename(void *ctx, int base, const char *from, const char *to)
+{
+    (void)ctx;
+    return file_rename_beneath(base, from, to);
+}
+
+static int kv_replace(void *ctx, int base, const char *from, const char *to,
+                      const struct te_stat *expect)
+{
+    (void)ctx;
+    struct file_replace_expect x = { .size = expect->size, .modified = expect->mtime,
+                                     .modified_ns = expect->mtime_ns };
+    return file_replace_beneath(base, from, to, &x);
+}
+
+static int kv_unlink(void *ctx, int base, const char *rel)
+{
+    (void)ctx;
+    return file_delete_beneath(base, rel);
+}
+
+static int kv_rmdir(void *ctx, int base, const char *rel)
+{
+    (void)ctx;
+    return dir_delete_beneath(base, rel);
+}
+
+static int kv_symlink(void *ctx, int base, const char *rel, const char *target)
+{
+    (void)ctx;
+    return file_symlink_beneath(base, rel, target);
+}
+
+static long kv_readlink(void *ctx, int base, const char *rel, char *out, size_t size)
+{
+    (void)ctx;
+    return file_readlink_beneath(base, rel, out, size);
+}
+
+static int kv_chmod(void *ctx, int base, const char *rel, uint32_t mode)
+{
+    (void)ctx;
+    return file_chmod_beneath(base, rel, mode & FILE_MODE_BITS);
+}
+
+/*
+ * What the volume under `base` can keep. The file system's type decides
+ * the rules (docs/TRANSFERS.md section 10, C5): FAT32 and exFAT ignore
+ * case, refuse : * ? " < > | \ and a dot or space at the end, keep no
+ * links and no permissions; FAT32's files end below 4 GiB and its times
+ * step by 2 seconds. Its identity is the disk, the type, the label and
+ * the size: enough to tell a different stick in the same port.
+ */
+static int kv_volume(void *ctx, int base, struct te_volume *out)
+{
+    struct te_kovalen *k = self_of(ctx);
+    const char *path = base_path(k, base);
+    if (path == NULL)
+        return -EBADF;
+    struct fs_info info;
+    int err = fs_info(path, &info);
+    if (err < 0)
+        return err;
+    char type[sizeof info.type + 1], label[sizeof info.label + 1], device[sizeof info.device + 1];
+    snprintf(type, sizeof type, "%.*s", (int)sizeof info.type, info.type);
+    snprintf(label, sizeof label, "%.*s", (int)sizeof info.label, info.label);
+    snprintf(device, sizeof device, "%.*s", (int)sizeof info.device, info.device);
+    bool fat32 = strcmp(type, "fat32") == 0 || strcmp(type, "fat") == 0;
+    bool exfat = strcmp(type, "exfat") == 0;
+    *out = (struct te_volume){
+        .free_bytes = info.free_bytes,
+        .max_file = fat32 ? 0xFFFFFFFFull : 0,
+        .time_step = fat32 ? 2 : 1,
+        .case_blind = fat32 || exfat,
+        .links = !(fat32 || exfat),
+        .modes = !(fat32 || exfat),
+        .fat_names = fat32 || exfat,
+        .read_only = info.read_only != 0,
+    };
+    snprintf(out->id, sizeof out->id, "%s:%s:%s:%lu", device[0] ? device : "ram", type, label,
+             (unsigned long)info.total_bytes);
+    return 0;
+}
+
+/* The Trash takes a path; the engine has just looked at this very name
+ * (place(): the size and time the person decided on). */
+static int kv_trash(void *ctx, int base, const char *rel)
+{
+    struct te_kovalen *k = self_of(ctx);
+    const char *root = base_path(k, base);
+    if (root == NULL || k->trash[0] == '\0')
+        return -ENOSYS;
+    char path[FILE_PATH_MAX];
+    if ((size_t)snprintf(path, sizeof path, "%s/%s", strcmp(root, "/") == 0 ? "" : root, rel) >=
+        sizeof path)
+        return -ENAMETOOLONG;
+    struct op_report report = { 0 };
+    int err = trash_put(k->trash, path, NULL, 0, &report, NULL);
+    return err;
+}
+
+/* ------------------------------------------------------------ journal -- */
+
+static int kv_journal_write(void *ctx, const char *data, size_t size)
+{
+    struct te_kovalen *k = self_of(ctx);
+    if (k->journal < 0) {
+        k->journal = file_open(k->journal_path, FILE_WRITE | FILE_CREATE | FILE_APPEND |
+                                                FILE_NOFOLLOW);
+        if (k->journal < 0) {
+            int err = k->journal;
+            k->journal = -1;
+            return err;
+        }
+    }
+    while (size > 0) {
+        long n = file_write(k->journal, data, size);
+        if (n < 0)
+            return (int)n;
+        if (n == 0)
+            return -EIO;
+        data += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int kv_journal_sync(void *ctx)
+{
+    struct te_kovalen *k = self_of(ctx);
+    return k->journal < 0 ? 0 : file_sync(k->journal);
+}
+
+/* Safe saving (docs/SAFE_SAVING.md): the whole new journal, or the old. */
+static int kv_journal_replace(void *ctx, const char *data, size_t size)
+{
+    struct te_kovalen *k = self_of(ctx);
+    if (k->journal >= 0) {
+        handle_close(k->journal);
+        k->journal = -1;
+    }
+    return file_save_atomic(k->journal_path, data, size);
+}
+
+/* ----------------------------------------------- time, threads, locks -- */
+
+static uint64_t kv_now(void *ctx)
+{
+    (void)ctx;
+    return uptime_ms();
+}
+
+static void kv_sleep(void *ctx, uint64_t ms)
+{
+    (void)ctx;
+    sleep_ms(ms);
+}
+
+static int kv_thread_start(void *ctx, int (*fn)(void *), void *arg, void **thread)
+{
+    (void)ctx;
+    thread_t t;
+    int err = thread_create(&t, fn, arg);
+    if (err < 0)
+        return err;
+    *thread = (void *)(intptr_t)t;
+    return 0;
+}
+
+static int kv_thread_join(void *ctx, void *thread)
+{
+    (void)ctx;
+    int code = 0;
+    return thread_join((thread_t)(intptr_t)thread, &code);
+}
+
+static void kv_lock(void *ctx) { mutex_lock(&self_of(ctx)->lock); }
+static void kv_unlock(void *ctx) { mutex_unlock(&self_of(ctx)->lock); }
+static void kv_wait(void *ctx) { cond_wait(&self_of(ctx)->cond, &self_of(ctx)->lock); }
+static void kv_wake_all(void *ctx) { cond_broadcast(&self_of(ctx)->cond); }
+
+/* ------------------------------------------------------------- set up -- */
+
+int te_kovalen_init(struct te_kovalen *k, const char *journal_path, const char *trash)
+{
+    memset(k, 0, sizeof *k);
+    k->journal = -1;
+    if (journal_path == NULL || journal_path[0] != '/' ||
+        strlen(journal_path) >= sizeof k->journal_path)
+        return -EINVAL;
+    if (trash != NULL && strlen(trash) >= sizeof k->trash)
+        return -ENAMETOOLONG;
+    snprintf(k->journal_path, sizeof k->journal_path, "%s", journal_path);
+    if (trash != NULL)
+        snprintf(k->trash, sizeof k->trash, "%s", trash);
+    k->fs = (struct te_fs){
+        .ctx = k,
+        .open_base = kv_open_base, .lstat = kv_lstat, .open_read = kv_open_read,
+        .create = kv_create, .open_dir = kv_open_dir, .read_dir = kv_read_dir,
+        .read = kv_read, .write = kv_write, .sync = kv_sync, .fstat = kv_fstat,
+        .set_mtime = kv_set_mtime, .close = kv_close, .mkdir = kv_mkdir,
+        .rename = kv_rename, .replace = kv_replace, .unlink = kv_unlink, .rmdir = kv_rmdir,
+        .symlink = kv_symlink, .readlink = kv_readlink, .chmod = kv_chmod,
+        .volume = kv_volume, .trash = trash != NULL ? kv_trash : NULL,
+        .journal_write = kv_journal_write, .journal_sync = kv_journal_sync,
+        .journal_replace = kv_journal_replace, .now_ms = kv_now, .sleep_ms = kv_sleep,
+        .thread_start = kv_thread_start, .thread_join = kv_thread_join,
+        .lock = kv_lock, .unlock = kv_unlock, .wait = kv_wait, .wake_all = kv_wake_all,
+    };
+    return 0;
+}
+
+/* The bases te_close left: te_close closes the handles, this the rest. */
+void te_kovalen_free(struct te_kovalen *k)
+{
+    for (uint32_t i = 0; i < k->bases; i++)
+        free(k->base[i].path);
+    free(k->base);
+    k->base = NULL;
+    k->bases = k->base_capacity = 0;
+    if (k->journal >= 0)
+        handle_close(k->journal);
+    k->journal = -1;
+}
+#endif

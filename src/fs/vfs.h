@@ -313,6 +313,10 @@ int  vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
                       struct vfs_file **out);
 int  vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
                       struct file_info *out);
+/* The same with every time to the nanosecond (struct file_details, as
+ * FILE_TIMES_STAT gives them): what a copy compares a file by. */
+int  vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
+                         struct file_details *out);
 /*
  * PLACES, for an agent's folder grants (security/agents.c): where a path
  * really is - the file system and the path inside it, links followed,

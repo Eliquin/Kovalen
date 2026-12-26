@@ -158,7 +158,8 @@ struct file_replace_expect {
 /*
  * BENEATH (SYS_FILE_BENEATH, K3): what to do with `path` below the folder
  * handle `base` (opened with FILE_READ). The last part of `path` is never
- * followed, except by OPEN without FILE_NOFOLLOW and STAT with b = 1.
+ * followed, except by OPEN without FILE_NOFOLLOW and STAT or DETAILS with
+ * b = 1.
  *   OPEN     a = FILE_* open flags (not FILE_UNNAMED)       -> a handle
  *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
  *   MKDIR    a = b = 0                                     -> 0
@@ -174,6 +175,8 @@ struct file_replace_expect {
  *   READLINK a = char *out, b = its size: the link's target and its '\0'
  *            (-ERANGE if it doesn't fit; as LINK_READ)    -> the length
  *   CHMOD    a = the FILE_MODE_* bits, b = 0 (a link: -ELOOP) -> 0
+ *   DETAILS  a = struct file_details *, b = 1 follow / 0 not: STAT with
+ *            every time to the nanosecond (as FILE_TIMES_STAT) -> 0
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
@@ -186,6 +189,7 @@ struct file_replace_expect {
 #define FILE_BENEATH_SYMLINK  8u
 #define FILE_BENEATH_READLINK 9u
 #define FILE_BENEATH_CHMOD    10u
+#define FILE_BENEATH_DETAILS  11u
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of

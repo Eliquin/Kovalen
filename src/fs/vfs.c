@@ -3005,8 +3005,10 @@ int vfs_open_beneath(struct vfs_file *base, const char *path, unsigned flags,
     return err;
 }
 
-int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
-                     struct file_info *out)
+/* One of `info` (the details alone) or `details` (with every time, to
+ * the nanosecond, as FILE_TIMES_STAT) is filled in. */
+static int stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                        struct file_info *info, struct file_details *details)
 {
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
@@ -3020,13 +3022,27 @@ int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
         mutex_lock(&fs->lock);
         err = beneath_check_locked(fs, relative, b);
         if (err == 0)
-            err = stat_locked(fs, relative, &cred, out);
+            err = stat_locked(fs, relative, &cred, details != NULL ? &details->info : info);
+        if (err == 0 && details != NULL)
+            err = details_times_locked(fs, relative, NULL, details);
         mutex_unlock(&fs->lock);
         release(fs);
     }
     kfree(global);
     kfree(b);
     return err;
+}
+
+int vfs_stat_beneath(struct vfs_file *base, const char *path, bool follow,
+                     struct file_info *out)
+{
+    return stat_beneath(base, path, follow, out, NULL);
+}
+
+int vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
+                        struct file_details *out)
+{
+    return stat_beneath(base, path, follow, NULL, out);
 }
 
 /*

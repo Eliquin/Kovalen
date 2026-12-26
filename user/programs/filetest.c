@@ -455,7 +455,7 @@ static void test_beneath(void)
     /* Arguments: a bad op, unused arguments not 0, no such handle, a
      * handle not open for reading, bad pointers. */
     EXPECT(syscall5(SYS_FILE_BENEATH, 0, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
-    EXPECT(syscall5(SYS_FILE_BENEATH, 11, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
+    EXPECT(syscall5(SYS_FILE_BENEATH, 12, (uint64_t)base, (uint64_t)"d", 0, 0), -EINVAL);
     /* Links and modes (where the file system has them). */
     char text[64];
     if (unix_names) {

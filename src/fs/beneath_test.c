@@ -230,6 +230,22 @@ KTEST(beneath_allows_what_stays_inside)
     KCHECK_EQ(info.type, FILE_TYPE_LINK);
     KCHECK_EQ(vfs_open_beneath(base, "in", FILE_READ | FILE_NOFOLLOW, &d), -ELOOP);
 
+    /* The details: the same, with the times to the nanosecond (what a
+     * copy compares a file by, and what EXPECT checks). */
+    struct file_details details;
+    struct file_times set = { .modified = 1700000000, .modified_ns = 123456789,
+                              .accessed_ns = FILE_TIME_OMIT };
+    KCHECK_EQ(vfs_set_times(BOX "/sub/deep", true, &set), 0);
+    KCHECK_EQ(vfs_details_beneath(base, "in", true, &details), 0);
+    KCHECK_EQ(details.info.type, FILE_TYPE_FILE);
+    KCHECK_EQ(details.info.size, 4);
+    KCHECK_EQ(details.times.modified, 1700000000);
+    KCHECK_EQ(details.times.modified_ns, 123456789);
+    KCHECK_EQ(vfs_details_beneath(base, "in", false, &details), 0);
+    KCHECK_EQ(details.info.type, FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_details_beneath(base, "../x", false, &details), -EXDEV);
+    KCHECK_EQ(vfs_details_beneath(base, "nothing", false, &details), -ENOENT);
+
     /* Creating: a new name, and through a dangling link (its target). */
     KCHECK_EQ(vfs_open_beneath(base, "sub/made", FILE_WRITE | FILE_CREATE, &d), 0);
     vfs_close(d);
