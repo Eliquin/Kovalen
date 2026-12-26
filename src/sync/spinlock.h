@@ -72,6 +72,13 @@ struct spinlock {
                                  * before it is let go, read by another
                                  * CPU's deadlock report - so atomically */
     const char       *name;     /* for error messages                       */
+    const void       *taken_at; /* where the holder took it (a code address
+                                 * in the function that took it; K527): read
+                                 * by a waiter for the longest-wait record.
+                                 * Written right after `holder`, never
+                                 * cleared - a waiter that reads it in the
+                                 * moment between a hand-over and the new
+                                 * holder's store sees the last holder's */
 };
 
 #define SPINLOCK_INIT(lock_name) { .locked = 0, .holder = 0, .name = (lock_name) }
@@ -81,6 +88,22 @@ static inline void spin_set_holder(struct spinlock *lock, uint32_t holder)
 {
     __atomic_store_n(&lock->holder, holder, __ATOMIC_RELAXED);
 }
+
+/* The address of this instruction, in the function the inline code was
+ * expanded into: one `lea`, no memory access (K527, `taken_at`). */
+#define SPIN_HERE()                                                          \
+    ({                                                                       \
+        const void *here_;                                                   \
+        __asm__("lea 0(%%rip), %0" : "=r"(here_));                           \
+        here_;                                                               \
+    })
+
+/* Record the new holder: its CPU and where it took the lock. */
+#define spin_set_taker(lock)                                                 \
+    do {                                                                     \
+        spin_set_holder((lock), this_cpu_index() + 1);                       \
+        __atomic_store_n(&(lock)->taken_at, SPIN_HERE(), __ATOMIC_RELAXED);  \
+    } while (0)
 
 /* Why a wait was judged stuck (spinlock.c, HOW LONG IS "STUCK"?). */
 enum spin_stuck_why {
@@ -119,8 +142,9 @@ bool spinlock_timeout_parse(const char *text, uint32_t *seconds);
 uint32_t spinlock_watchdog_configure(const char *value);
 uint32_t spinlock_timeout_seconds(void);
 
-/* The slow path: wait until the lock is ours (spinlock.c). */
-void spin_lock_contended(struct spinlock *lock);
+/* The slow path: wait until the lock is ours (spinlock.c). Not inlined:
+ * its return address names the code that waited (K527). */
+__attribute__((noinline)) void spin_lock_contended(struct spinlock *lock);
 
 /*
  * Take the lock WITHOUT touching the preemption counter. Only for code
@@ -139,7 +163,7 @@ static inline void raw_spin_lock(struct spinlock *lock)
      */
     if (__builtin_expect(__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0, 0))
         spin_lock_contended(lock);
-    spin_set_holder(lock, this_cpu_index() + 1);
+    spin_set_taker(lock);
 }
 
 static inline void raw_spin_unlock(struct spinlock *lock)
@@ -163,7 +187,7 @@ static inline bool spin_trylock(struct spinlock *lock)
      * exchange that is bound to fail. */
     if (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED) == 0 &&
         __atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) == 0) {
-        spin_set_holder(lock, this_cpu_index() + 1);
+        spin_set_taker(lock);
         return true;
     }
     preempt_enable();

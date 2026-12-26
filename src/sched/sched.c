@@ -300,7 +300,7 @@ static bool rq_trylock(struct run_queue *rq)
 {
     if (__atomic_load_n(&rq->lock.locked, __ATOMIC_RELAXED) == 0 &&
         __atomic_exchange_n(&rq->lock.locked, 1, __ATOMIC_ACQUIRE) == 0) {
-        spin_set_holder(&rq->lock, this_cpu_index() + 1);
+        spin_set_taker(&rq->lock);
         return true;
     }
     return false;

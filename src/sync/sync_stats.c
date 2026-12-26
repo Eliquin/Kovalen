@@ -4,8 +4,12 @@
  * and semaphore.c, on their slow paths.
  */
 #include "sync/sync_stats.h"
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/percpu.h"
 #include "drivers/timer.h"
+#include "lib/elf_symbols.h"
+#include "lib/kprintf.h"
+#include "lib/panic.h"
 #include "lib/string.h"
 
 uint64_t sync_tsc_to_ns(uint64_t counts, uint64_t hz)
@@ -52,6 +56,80 @@ void sync_stats_get(struct sync_stats *out)
     out->mutex_spin_ns_max = sync_tsc_to_ns(out->total.mutex_spin_tsc_max, out->tsc_hz);
 }
 
+/* The longest spinlock wait (sync_stats.h, K527). `writing` keeps two
+ * writers apart (taken with interrupts off, so an interrupt on the same
+ * CPU can't spin on its own CPU's flag); `seq` is odd while one writes. */
+static struct sync_spin_longest longest;
+static uint32_t longest_writing;
+static uint64_t longest_seq;
+
+void sync_note_spin_wait(const char *lock_name, uint64_t wait_tsc, const void *waiter_at,
+                         uint32_t holder, const void *holder_at)
+{
+    if (wait_tsc <= __atomic_load_n(&longest.wait_tsc, __ATOMIC_RELAXED))
+        return;                             /* the common case: no record */
+    uint64_t flags = irq_save();
+    /* Another CPU writing a record: let it; if ours is longer, the next
+     * long wait will be compared with its record anyway. Losing a near
+     * tie is harmless; waiting here, inside a lock's slow path, is not. */
+    if (__atomic_exchange_n(&longest_writing, 1, __ATOMIC_ACQUIRE) == 0) {
+        if (wait_tsc > longest.wait_tsc) {
+            __atomic_add_fetch(&longest_seq, 1, __ATOMIC_RELEASE);     /* odd */
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            longest.lock_name = lock_name;
+            longest.waiter_at = waiter_at;
+            longest.holder_at = holder_at;
+            longest.waiter_cpu = this_cpu_index();
+            longest.holder_cpu = holder;
+            __atomic_store_n(&longest.wait_tsc, wait_tsc, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&longest_seq, 1, __ATOMIC_RELEASE);     /* even */
+        }
+        __atomic_store_n(&longest_writing, 0, __ATOMIC_RELEASE);
+    }
+    irq_restore(flags);
+}
+
+void sync_spin_longest_get(struct sync_spin_longest *out)
+{
+    for (int attempt = 0;; attempt++) {
+        uint64_t seq = __atomic_load_n(&longest_seq, __ATOMIC_ACQUIRE);
+        if ((seq & 1) == 0) {
+            out->wait_tsc = __atomic_load_n(&longest.wait_tsc, __ATOMIC_RELAXED);
+            out->lock_name = __atomic_load_n(&longest.lock_name, __ATOMIC_RELAXED);
+            out->waiter_at = __atomic_load_n(&longest.waiter_at, __ATOMIC_RELAXED);
+            out->holder_at = __atomic_load_n(&longest.holder_at, __ATOMIC_RELAXED);
+            out->waiter_cpu = __atomic_load_n(&longest.waiter_cpu, __ATOMIC_RELAXED);
+            out->holder_cpu = __atomic_load_n(&longest.holder_cpu, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&longest_seq, __ATOMIC_RELAXED) == seq)
+                break;
+        }
+        /* A writer is in the middle (a few stores, interrupts off): a
+         * reader retries; it can't starve, records are rare. */
+        KASSERT(attempt < 1000000);
+        cpu_relax();
+    }
+    out->wait_ns = sync_tsc_to_ns(out->wait_tsc, timer_tsc_hz());
+}
+
+void sync_spin_longest_reset(void)
+{
+    uint64_t flags = irq_save();
+    while (__atomic_exchange_n(&longest_writing, 1, __ATOMIC_ACQUIRE) != 0)
+        cpu_relax();
+    __atomic_add_fetch(&longest_seq, 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    longest.lock_name = NULL;
+    longest.waiter_at = NULL;
+    longest.holder_at = NULL;
+    longest.waiter_cpu = 0;
+    longest.holder_cpu = 0;
+    __atomic_store_n(&longest.wait_tsc, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&longest_seq, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&longest_writing, 0, __ATOMIC_RELEASE);
+    irq_restore(flags);
+}
+
 static uint64_t minus(uint64_t now, uint64_t then)
 {
     return now >= then ? now - then : 0;
@@ -77,8 +155,24 @@ void sync_stats_print(void (*print)(const char *format, ...), const struct sync_
     uint64_t spin_wait = minus(now.spin_wait_ns, b->spin_wait_ns);
     print("Lock contention %s(sync/sync_stats.h; waits timed 1 in %u; longest: since "
           "boot):\n", since != NULL ? "in this run " : "since boot ", SYNC_TIME_EVERY);
-    print("  spinlocks:  %lu contended, waited %lu %s on average, longest %lu\n", spin,
+    print("  spinlocks:  %lu contended, waited %lu %s on average, longest timed %lu\n", spin,
           mean(spin_wait, spin_timed), unit, now.spin_wait_ns_max);
+    struct sync_spin_longest l;
+    sync_spin_longest_get(&l);
+    if (l.wait_tsc != 0) {
+        char waiter[96], held[96];
+        elf_symbol_format(NULL, 0, (uint64_t)(uintptr_t)l.waiter_at, waiter, sizeof waiter);
+        if (l.holder_at != NULL)
+            elf_symbol_format(NULL, 0, (uint64_t)(uintptr_t)l.holder_at, held, sizeof held);
+        else
+            strlcpy(held, "?", sizeof held);
+        char holder_cpu[16] = "?";
+        if (l.holder_cpu != 0)
+            ksnprintf(holder_cpu, sizeof holder_cpu, "%u", l.holder_cpu - 1);
+        print("  longest spinlock wait (any): %lu %s on \"%s\": CPU %u waited in %s; "
+              "CPU %s held it, taken in %s\n", l.wait_ns, unit,
+              l.lock_name != NULL ? l.lock_name : "?", l.waiter_cpu, waiter, holder_cpu, held);
+    }
 
     uint64_t taken = minus(n->mutex_spin_taken, o->mutex_spin_taken);
     uint64_t timed = minus(n->mutex_spin_timed, o->mutex_spin_timed);

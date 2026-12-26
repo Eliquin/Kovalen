@@ -3,6 +3,7 @@
  * (The fast path is in spinlock.h, as inline code.)
  */
 #include "sync/spinlock.h"
+#include "sync/sync_stats.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/tsc.h"
 #include "drivers/timer.h"
@@ -46,6 +47,11 @@
 #define SINGLE_CPU_SPIN_LIMIT   (1ull << 24)
 #define MULTI_CPU_SPINS_PER_5_S (1ull << 34)
 #define CHECK_EVERY             (1u << 12)  /* look at the clock this often */
+/* An untimed wait still spinning after this many looks is timed from here
+ * for the longest-wait record (K527): two TSC reads, only for waits that
+ * already spun a while, and they start being timed early enough that the
+ * record is close (4096 spins could be milliseconds under an emulator). */
+#define LONG_FROM_SPINS         64u
 _Static_assert((CHECK_EVERY & (CHECK_EVERY - 1)) == 0,
                "CHECK_EVERY must be a power of two (spins & (CHECK_EVERY - 1))");
 
@@ -67,6 +73,13 @@ void spin_lock_contended(struct spinlock *lock)
     bool timed = this_cpu_read_u64(sync.spin_contended) % SYNC_TIME_EVERY == 0;
     this_cpu_add_u64(sync.spin_contended, 1);
     uint64_t tsc_start = timed ? tsc_read_raw() : 0;
+    /* For the longest-wait record (K527): who held it when we began, and
+     * where they took it. An untimed wait is timed from its
+     * LONG_FROM_SPINS-th spin, so every wait longer than that is a
+     * candidate, not one in SYNC_TIME_EVERY; it is then a little short. */
+    uint32_t holder = __atomic_load_n(&lock->holder, __ATOMIC_RELAXED);
+    const void *taken_at = __atomic_load_n(&lock->taken_at, __ATOMIC_RELAXED);
+    uint64_t long_from = 0;
     do {
         /* Spin on a plain read until it LOOKS free, then retry the
          * exchange. Cheaper for the caches than exchanging in a loop. */
@@ -74,6 +87,8 @@ void spin_lock_contended(struct spinlock *lock)
             cpu_relax();
             smp_service_requests();         /* see "SEVERAL CPUS" in spinlock.h */
             spins++;
+            if (spins == LONG_FROM_SPINS && !timed)
+                long_from = tsc_read_raw();
             if ((spins & (CHECK_EVERY - 1)) != 0)
                 continue;
             uint64_t now = timer_uptime_ms();
@@ -94,12 +109,15 @@ void spin_lock_contended(struct spinlock *lock)
                 spinlock_stuck(lock, waited, spins, SPIN_STUCK_SPINS);
         }
     } while (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE) != 0);
+    if (!timed && long_from == 0)
+        return;                             /* short and untimed: done */
+    uint64_t waited_tsc = tsc_read_raw() - (timed ? tsc_start : long_from);
     if (timed) {
-        uint64_t waited_tsc = tsc_read_raw() - tsc_start;
         this_cpu_add_u64(sync.spin_timed, 1);
         this_cpu_add_u64(sync.spin_wait_tsc, waited_tsc);
         this_cpu_max_u64(sync.spin_wait_tsc_max, waited_tsc);
     }
+    sync_note_spin_wait(lock->name, waited_tsc, __builtin_return_address(0), holder, taken_at);
 }
 
 /* ------------------------------------------------------------ the option -- */

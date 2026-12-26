@@ -89,6 +89,43 @@ struct sync_stats {
 
 void sync_stats_get(struct sync_stats *out);
 
+/*
+ * THE LONGEST SPINLOCK WAIT since boot (K527), with what made it: the
+ * lock's name, where the waiter waited (a code address in the function
+ * that called spin_lock), the CPU that held it when the wait began and
+ * where that holder had taken it (struct spinlock's `taken_at`). The
+ * Legion once showed a 4.35 ms wait with no clue whose; this names the
+ * holder's code, which is what to fix or move out of the lock.
+ *
+ * Every wait longer than LONG_FROM_SPINS spins (spinlock.c) is a
+ * candidate, timed from that point (a little short), plus the timed ones
+ * in full.
+ * The holder is sampled as the wait begins: with several holders in turn
+ * (the lock is not fair) the first is named. Holds themselves are not
+ * timed (an rdtsc on every lock and unlock); the longest wait's holder is
+ * the long hold to look at.
+ *
+ * sync_note_spin_wait: the slow path's report (a new record is rare: a
+ * relaxed compare first, then a writer flag with interrupts off and a
+ * sequence count, so a reader never sees half of one).
+ * sync_spin_longest_get: a copy, consistent (retried while it changes);
+ * wait_ns in ns where the TSC rate is known (else TSC counts).
+ * sync_spin_longest_reset: for tests only, to start from nothing.
+ */
+struct sync_spin_longest {
+    uint64_t    wait_tsc;           /* 0: no wait recorded yet              */
+    uint64_t    wait_ns;
+    const char *lock_name;
+    const void *waiter_at;
+    const void *holder_at;          /* NULL: not known                       */
+    uint32_t    waiter_cpu;
+    uint32_t    holder_cpu;         /* CPU index + 1 (0: not recorded)       */
+};
+void sync_note_spin_wait(const char *lock_name, uint64_t wait_tsc, const void *waiter_at,
+                         uint32_t holder, const void *holder_at);
+void sync_spin_longest_get(struct sync_spin_longest *out);
+void sync_spin_longest_reset(void);
+
 /* TSC counts to ns at `hz` (0: returned unchanged), without overflow
  * (timer_muldiv). */
 uint64_t sync_tsc_to_ns(uint64_t counts, uint64_t hz);

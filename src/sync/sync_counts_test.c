@@ -9,6 +9,10 @@
  *   semaphore_timeouts_are_counted_apart_from_waits_for_a_permit
  *        a timed down that runs out counts as a timeout, not as a wait;
  *        one that sleeps and then gets a permit counts as a wait
+ *   the_longest_spinlock_wait_names_the_lock_the_waiter_and_the_holder
+ *        K527: a thread holds a lock 8 ms while this one waits for it on
+ *        another CPU; the record names the lock, both functions and the
+ *        holder's CPU, and `cpus locks` prints it
  */
 #include "test/ktest.h"
 #include "sync/futex.h"
@@ -16,7 +20,12 @@
 #include "sync/sync_stats.h"
 #include "sched/thread.h"
 #include "drivers/timer.h"
+#include "arch/x86_64/smp.h"
+#include "lib/elf_symbols.h"
+#include "lib/format.h"
+#include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "lib/string.h"
 
 #define OPS(...) ((const int[]){ __VA_ARGS__ }), sizeof((const int[]){ __VA_ARGS__ }) / sizeof(int)
 
@@ -83,4 +92,121 @@ KTEST(semaphore_timeouts_are_counted_apart_from_waits_for_a_permit)
     sync_stats_get(&s2);
     KCHECK(s2.total.sem_waits >= s1.total.sem_waits + 1);
     KCHECK(s2.total.sem_wait_ns_max >= 20000000ull);
+}
+
+/* ---------------------------------------------- the longest wait (K527) -- */
+
+static struct spinlock longest_lock = SPINLOCK_INIT("ktest longest wait");
+static volatile uint32_t longest_held;      /* the holder has it            */
+static volatile uint32_t longest_waiting;   /* the waiter is about to spin  */
+static volatile uint32_t longest_holder_cpu;
+static volatile uint32_t longest_waiter_cpu;
+
+/* Hold the lock until the waiter is spinning (it may share our CPU and
+ * then can't run: give up after 200 ms), then 8 ms more. */
+static __attribute__((noinline)) void k527_hold_it(void)
+{
+    spin_lock(&longest_lock);
+    longest_holder_cpu = this_cpu_index();
+    __atomic_store_n(&longest_held, 1, __ATOMIC_RELEASE);
+    uint64_t start = timer_uptime_ms();
+    while (!__atomic_load_n(&longest_waiting, __ATOMIC_ACQUIRE) &&
+           timer_uptime_ms() - start < 200)
+        cpu_relax();
+    uint64_t then = timer_uptime_ms();
+    while (timer_uptime_ms() - then < 8)
+        cpu_relax();
+    spin_unlock(&longest_lock);
+}
+
+static int k527_holder(void *unused)
+{
+    (void)unused;
+    k527_hold_it();
+    return 0;
+}
+
+static __attribute__((noinline)) void k527_wait_for_it(void)
+{
+    preempt_disable();      /* stay on this CPU between the note and the wait */
+    longest_waiter_cpu = this_cpu_index();
+    __atomic_store_n(&longest_waiting, 1, __ATOMIC_RELEASE);
+    spin_lock(&longest_lock);
+    spin_unlock(&longest_lock);
+    preempt_enable();
+}
+
+static char k527_printed[1024];
+static size_t k527_printed_len;
+static void k527_collect(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    if (k527_printed_len < sizeof k527_printed)
+        k527_printed_len += kvsnprintf(k527_printed + k527_printed_len,
+                                       sizeof k527_printed - k527_printed_len, format, args);
+    va_end(args);
+    if (k527_printed_len >= sizeof k527_printed)
+        k527_printed_len = sizeof k527_printed - 1;
+}
+
+KTEST(the_longest_spinlock_wait_names_the_lock_the_waiter_and_the_holder)
+{
+    if (!smp_active()) {
+        kprintf("    (one CPU: a spinlock can't be waited for across CPUs; nothing to check)\n");
+        return;
+    }
+    bool apart = false;
+    for (int attempt = 0; attempt < 8 && !apart; attempt++) {
+        sync_spin_longest_reset();
+        longest_held = 0;
+        longest_waiting = 0;
+        struct thread *t = thread_create("ktest k527 holder", k527_holder, NULL);
+        KCHECK(t != NULL);
+        if (t == NULL)
+            return;
+        uint64_t start = timer_uptime_ms();
+        while (!__atomic_load_n(&longest_held, __ATOMIC_ACQUIRE) &&
+               timer_uptime_ms() - start < 2000)
+            thread_yield();
+        KCHECK(longest_held);
+        k527_wait_for_it();
+        thread_join(t);
+        apart = longest_holder_cpu != longest_waiter_cpu;
+    }
+    if (!apart) {
+        kprintf("    (holder and waiter always shared a CPU; nothing to check)\n");
+        return;
+    }
+    struct sync_spin_longest l;
+    sync_spin_longest_get(&l);
+    KCHECK(l.wait_tsc != 0);
+    KCHECK(l.lock_name != NULL && strcmp(l.lock_name, "ktest longest wait") == 0);
+    /* 8 ms held after the waiter began; timed from its first clock look,
+     * so a little less, and other CPUs' longer waits would be another
+     * lock (checked above). */
+    KCHECK(timer_tsc_hz() == 0 || l.wait_ns >= 5000000ull);
+    KCHECK_EQ(l.waiter_cpu, longest_waiter_cpu);
+    KCHECK_EQ(l.holder_cpu, longest_holder_cpu + 1);
+    char where[96];
+    elf_symbol_format(NULL, 0, (uint64_t)(uintptr_t)l.waiter_at, where, sizeof where);
+    kprintf("    waiter at %s\n", where);
+    KCHECK(strstr(where, "k527_wait_for_it") != NULL);
+    elf_symbol_format(NULL, 0, (uint64_t)(uintptr_t)l.holder_at, where, sizeof where);
+    kprintf("    holder took it at %s\n", where);
+    KCHECK(strstr(where, "k527_hold_it") != NULL);
+
+    k527_printed_len = 0;
+    k527_printed[0] = '\0';
+    sync_stats_print(k527_collect, NULL);
+    KCHECK(strstr(k527_printed, "longest spinlock wait (any)") != NULL);
+    KCHECK(strstr(k527_printed, "\"ktest longest wait\"") != NULL);
+    KCHECK(strstr(k527_printed, "k527_hold_it") != NULL);
+
+    /* A shorter wait afterwards doesn't replace the record. */
+    uint64_t before = l.wait_tsc;
+    sync_note_spin_wait("ktest shorter", before / 2, NULL, 0, NULL);
+    sync_spin_longest_get(&l);
+    KCHECK_EQ(l.wait_tsc, before);
+    KCHECK(strcmp(l.lock_name, "ktest longest wait") == 0);
 }
