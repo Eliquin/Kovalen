@@ -510,6 +510,56 @@ static struct net_wifi_bss bss(const char *ssid, int dbm, uint8_t flags, uint32_
     return b;
 }
 
+/* K778: a network's name is whatever bytes an access point sends. The
+ * Wi-Fi page shows and names it only after gfx_text_safe: a right-to-left
+ * override, a zero-width space or a bad byte never reaches the screen or
+ * the meaning tree; the rest of the name does. */
+static void test_wifi_hostile_names(void)
+{
+    fonts_init();
+    app.screen_w = 1280;
+    app.screen_h = 800;
+    struct net_wifi_status st;
+    memset(&st, 0, sizeof st);
+    st.state = NET_WIFI_CONNECTED;
+    st.flags = NET_WIFI_FLAG_SCANNING;          /* no scan of its own */
+    strlcpy(st.ssid, "Cafe\xE2\x80\xAEnepO", sizeof st.ssid);
+    strlcpy(st.device, "test", sizeof st.device);
+    struct net_wifi_bss list[2] = {
+        bss("Cafe\xE2\x80\xAEnepO", -40, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_WPA2_PSK),
+        bss("Lib\xE2\x80\x8Brary\xFF", -60, NET_WIFI_BSS_SUPPORTED, NET_WIFI_SEC_OPEN),
+    };
+    struct net_wifi_known saved;
+    memset(&saved, 0, sizeof saved);
+    strlcpy(saved.ssid, "Home\xEF\xBB\xBFNet", sizeof saved.ssid);
+    saved.ssid_len = (uint32_t)strlen(saved.ssid);
+    wifi_test_feed(&st, list, 2, &saved, 1);
+    kui_app *a = NULL;
+    int r = settings_headless_start("network/wifi", 900, 3000, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0)
+        r = settings_headless_settle(a, 900, 3000, 4);
+    CHECK_EQ(r, 0);
+    static char text[64 * 1024];
+    size_t n = r == 0 ? kui_meaning(kui_app_ui(a), text, sizeof text) : 0;
+    CHECK(n > 0 && n < sizeof text);
+    if (n > 0 && n < sizeof text) {
+        CHECK(strstr(text, "\xE2\x80\xAE") == NULL && strstr(text, "\\u202e") == NULL);
+        CHECK(strstr(text, "\xE2\x80\x8B") == NULL && strstr(text, "\\u200b") == NULL);
+        CHECK(strstr(text, "\xEF\xBB\xBF") == NULL && strstr(text, "\\xff") == NULL);
+        CHECK(strstr(text, "Cafe\xEF\xBF\xBDnepO") != NULL);     /* the rest is kept */
+        CHECK(strstr(text, "Lib\xEF\xBF\xBDrary\xEF\xBF\xBD") != NULL);
+        CHECK(strstr(text, "Home\xEF\xBF\xBDNet") != NULL);
+    }
+    if (a != NULL) {
+        const struct page *page = categories[category_find("network/wifi")].page;
+        if (page->leave != NULL)
+            page->leave();
+        settings_headless_end(a);
+    }
+    wifi_test_feed(NULL, NULL, 0, NULL, 0);
+}
+
 static void test_wifi(void)
 {
     CHECK_EQ(wifi_bars(-40), 4);
@@ -1464,6 +1514,7 @@ int selftest_run(void)
     test_system_prefs();
     test_keyboard_clock_prefs();
     test_wifi();
+    test_wifi_hostile_names();
     test_shell_text();
     test_real_shell_prompt();
     test_info();

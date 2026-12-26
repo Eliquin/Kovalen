@@ -118,6 +118,15 @@ size_t gfx_utf8_encode(uint32_t codepoint, char out[4]);
  */
 size_t gfx_text_safe(const char *in, size_t length, char *out, size_t size);
 
+/* Room for gfx_text_safe's result of `bytes` input bytes, never cut:
+ * each byte becomes at most 3 (a bad one, U+FFFD), plus the '\0'. */
+#define GFX_TEXT_SAFE_SIZE(bytes) (3 * (bytes) + 1)
+
+/* True for a character gfx_text_safe replaces (controls, bidirectional
+ * and invisible ones); for code that escapes them instead (kui's
+ * meaning tree, K778). */
+bool gfx_text_hides(uint32_t codepoint);
+
 /* ---------------------------------------------------------- measuring -- */
 
 /* Width in pixels of text on one line ('\n' and other controls take no

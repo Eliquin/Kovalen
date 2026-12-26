@@ -600,6 +600,22 @@ static void test_meaning(void)
           memcmp(small, text, 15) == 0, "a short buffer");
     CHECK(kui_meaning(ui, NULL, 0) == n, "a NULL buffer");
     kui_destroy(ui);
+
+    /* K778: outside text (a Wi-Fi name) can hide or reorder what is read.
+     * Bidirectional and invisible characters and C1 controls show as
+     * \uXXXX, a byte that isn't UTF-8 as \xNN; a real U+FFFD, accents
+     * and other scripts stay as they are. */
+    ui = new_ui();
+    kui_begin(ui, 200, 100);
+    kui_text(ui, "a\xE2\x80\xAE" "b\xE2\x80\x8B" "c\xFF" "d\xC2\x85" "e\xC3\xA9"
+                 "\xEF\xBF\xBD" "\xE2\x81\xA6" "f\xEF\xBB\xBF" "\xE2\x82" "g\xD0\x96",
+             KUI_KEY("t"));
+    CHECK(kui_end(ui) == 0, "meaning frame refused");
+    n = kui_meaning(ui, text, sizeof text);
+    const char *want = "name=\"a\\u202eb\\u200bc\\xffd\\u0085e\xC3\xA9\xEF\xBF\xBD\\u2066"
+                       "f\\ufeff\\xe2\\x82g\xD0\x96\"";
+    CHECK(strstr(text, want) != NULL, "hidden characters:\n%s\nwanted %s", text, want);
+    kui_destroy(ui);
 }
 
 /* -------------------------------------------------------------- golden -- */

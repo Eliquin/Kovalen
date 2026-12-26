@@ -647,6 +647,10 @@ void part_row_open_picture(kui_ui *ui, const char *label, const char *detail,
 /* For the selftest (K681): Settings > Sound shows these programs and a
  * sound device, not the computer's (NULL: the computer's again). */
 void sound_test_programs(const struct audio_program *list, size_t count);
+/* The selftest's Wi-Fi (K778): the page shows this status, scan list and
+ * saved networks instead of the kernel's; NULL status: the kernel's again. */
+void wifi_test_feed(const struct net_wifi_status *status, const struct net_wifi_bss *list,
+                    int count, const struct net_wifi_known *saved, int saved_count);
 void part_close(kui_ui *ui);
 /* A line between two rows of a card. */
 void part_line(kui_ui *ui);
