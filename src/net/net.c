@@ -1078,7 +1078,7 @@ int64_t net_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         return wifi_syscall(op, a1, a2, a3);
     if (op >= NET_FW_STATUS && op <= 63)
         return firewall_syscall(op, a1, a2, a3);
-    if (op >= NET_REPORT && op <= NET_CONN_LOG)
+    if (op >= NET_REPORT && op <= NET_CONN_LOG2)
         return netaccess_syscall(op, a1, a2, a3);
     if (op >= NET_GUARD_FIRST && op <= NET_GUARD_LAST)     /* G7b (fwguard.h) */
         return fwguard_syscall(op, a1, a2);

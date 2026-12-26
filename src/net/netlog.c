@@ -1,8 +1,11 @@
 /*
  * netlog.c - every program's connections (netlog.h says what and why).
  *
- * THE RING: the last NET_CONN_LOG_MAX connections that ended, oldest
- * overwritten first, under ring_lock. netlog_socket_gone may run with
+ * THE RING: the last NET_CONN_LOG_MAX records of connections that ended,
+ * oldest overwritten first, under ring_lock. Kept in version 2's form
+ * with whom they are for (K409): a socket's own record for both
+ * versions, or - for an unconnected UDP socket with peers - its version 1
+ * record and then its peers' records for version 2 only. netlog_socket_gone may run with
  * inet_lock held (a socket's last reference often goes in
  * sock_table_remove), so the order is inet_lock -> ring_lock, and
  * netlog_collect takes them one after the other, never nested the other
@@ -29,10 +32,30 @@
 #include "lib/errno.h"
 #include "abi/net.h"
 
+enum { FOR_BOTH, FOR_V1, FOR_V2 };     /* which versions show a ring record */
+struct ring_entry {
+    struct net_conn_record_v2 r;
+    uint8_t shown_to;                   /* FOR_*                             */
+};
+
 static struct spinlock ring_lock = SPINLOCK_INIT("connection log");
-static struct net_conn_record ring[NET_CONN_LOG_MAX];  /* under ring_lock */
+static struct ring_entry ring[NET_CONN_LOG_MAX];       /* under ring_lock */
 static size_t ring_next, ring_count;
 static uint64_t written;
+
+/* K409: an unconnected UDP socket's peers (netlog.h). */
+struct peer_use {
+    uint32_t address;
+    uint16_t port;
+    uint64_t bytes_in, bytes_out, datagrams_in, datagrams_out;
+    uint64_t first_ms, last_ms;         /* 0: none yet (others only)         */
+};
+struct netlog_peers {
+    uint32_t count;                     /* kept apart, <= NET_CONN_PEERS_MAX */
+    uint32_t last;                      /* the one found last                */
+    struct peer_use peer[NET_CONN_PEERS_MAX];
+    struct peer_use others;             /* every peer past them               */
+};
 
 _Static_assert(NETLOG_PROGRAM_MAX == sizeof(((struct net_conn_record *)0)->program),
                "the tag's program name fits the record's");
@@ -408,10 +431,87 @@ static void last_peer(const struct sock *s, uint32_t *address, uint16_t *port)
     }
 }
 
-/* A record of `s` as it is now; end_ms 0 for one still open. */
-static void describe(const struct sock *s, uint64_t end_ms, struct net_conn_record *r)
+void netlog_udp_datagram(struct sock *s, uint32_t address, uint16_t port, size_t bytes, bool in)
 {
-    memset(r, 0, sizeof *r);
+    struct netlog_tag *t = &s->log;
+    if (t->born_ms == 0)
+        return;                                 /* the kernel's own */
+    if (in)
+        t->datagrams_in++;
+    else
+        t->datagrams_out++;
+    if (s->connected)
+        return;                                 /* one peer: the socket's record */
+    struct netlog_peers *p = t->peers;
+    if (p == NULL) {
+        if (t->peers_untracked)
+            return;
+        if (!sock_charge(sizeof *p)) {
+            t->peers_untracked = true;
+            return;
+        }
+        p = kzalloc(sizeof *p);
+        if (p == NULL) {
+            sock_uncharge(sizeof *p);
+            t->peers_untracked = true;
+            return;
+        }
+        t->peers = p;
+    }
+    struct peer_use *u = NULL;
+    if (p->count > 0 && p->peer[p->last].address == address && p->peer[p->last].port == port) {
+        u = &p->peer[p->last];                  /* the common case: one compare */
+    } else {
+        for (uint32_t i = 0; i < p->count; i++) {
+            if (p->peer[i].address == address && p->peer[i].port == port) {
+                u = &p->peer[i];
+                p->last = i;
+                break;
+            }
+        }
+        if (u == NULL && p->count < NET_CONN_PEERS_MAX) {
+            u = &p->peer[p->count];
+            u->address = address;
+            u->port = port;
+            p->last = p->count++;
+        } else if (u == NULL) {
+            u = &p->others;                     /* a flood costs nothing more */
+        }
+    }
+    uint64_t now = timer_uptime_ms() | 1;
+    if (u->first_ms == 0)
+        u->first_ms = now;
+    u->last_ms = now;
+    if (in) {
+        u->bytes_in += bytes;
+        u->datagrams_in++;
+    } else {
+        u->bytes_out += bytes;
+        u->datagrams_out++;
+    }
+}
+
+/* Does `s` show as one record per peer (version 2)? Lock held, or the
+ * socket no longer in the table. */
+static bool has_peers(const struct sock *s)
+{
+    const struct netlog_peers *p = s->log.peers;
+    return s->type == SOCKET_DATAGRAM && !s->connected && p != NULL &&
+           (p->count > 0 || p->others.first_ms != 0);
+}
+
+static void set_loopback(struct net_conn_record *r)
+{
+    r->flags &= ~NET_CONN_LOOPBACK;
+    if ((r->remote_address >> 24) == 127 || (r->local_address >> 24) == 127)
+        r->flags |= NET_CONN_LOOPBACK;
+}
+
+/* A record of `s` as it is now; end_ms 0 for one still open. */
+static void describe(const struct sock *s, uint64_t end_ms, struct net_conn_record_v2 *r2)
+{
+    memset(r2, 0, sizeof *r2);
+    struct net_conn_record *r = &r2->c;
     r->pid = s->log.pid;
     r->uid = s->uid;
     r->protocol = s->type == SOCKET_STREAM ? NET_FW_PROTO_TCP : NET_FW_PROTO_UDP;
@@ -425,8 +525,7 @@ static void describe(const struct sock *s, uint64_t end_ms, struct net_conn_reco
         r->flags |= NET_CONN_UNCONNECTED;
         last_peer(s, &r->remote_address, &r->remote_port);
     }
-    if ((r->remote_address >> 24) == 127 || (r->local_address >> 24) == 127)
-        r->flags |= NET_CONN_LOOPBACK;
+    set_loopback(r);
     r->bytes_in = s->bytes_received;
     r->bytes_out = s->bytes_sent;
     r->start_ms = s->log.born_ms;
@@ -437,21 +536,70 @@ static void describe(const struct sock *s, uint64_t end_ms, struct net_conn_reco
     r->program[sizeof r->program - 1] = '\0';
     memcpy(r->app, s->log.app, NETLOG_APP_MAX);
     r->app[sizeof r->app - 1] = '\0';
+    if (s->type == SOCKET_DATAGRAM) {
+        r2->datagrams_in = s->log.datagrams_in;
+        r2->datagrams_out = s->log.datagrams_out;
+        if (s->log.peers_untracked)
+            r->flags |= NET_CONN_PEERS_UNTRACKED;
+    }
+}
+
+/* One peer of `s` (or, `others`, every peer past the kept ones). */
+static void describe_peer(const struct sock *s, const struct peer_use *u, bool others,
+                          uint64_t end_ms, struct net_conn_record_v2 *r2)
+{
+    describe(s, end_ms, r2);
+    struct net_conn_record *r = &r2->c;
+    r->flags |= others ? NET_CONN_OTHER_PEERS : NET_CONN_PEER;
+    r->remote_address = others ? 0 : u->address;
+    r->remote_port = others ? 0 : u->port;
+    set_loopback(r);
+    r->bytes_in = u->bytes_in;
+    r->bytes_out = u->bytes_out;
+    r2->datagrams_in = u->datagrams_in;
+    r2->datagrams_out = u->datagrams_out;
+    r->start_ms = u->first_ms;
+    r2->last_ms = u->last_ms;
+}
+
+static void ring_push(const struct net_conn_record_v2 *r, uint8_t shown_to)
+{
+    uint64_t flags = spin_lock_irqsave(&ring_lock);
+    ring[ring_next].r = *r;
+    ring[ring_next].shown_to = shown_to;
+    ring_next = (ring_next + 1) % NET_CONN_LOG_MAX;
+    if (ring_count < NET_CONN_LOG_MAX)
+        ring_count++;
+    written++;
+    spin_unlock_irqrestore(&ring_lock, flags);
 }
 
 void netlog_socket_gone(struct sock *s)
 {
     if (s->log.born_ms == 0)
         return;                                 /* the kernel's own */
-    struct net_conn_record r;
-    describe(s, timer_uptime_ms() | 1, &r);
-    uint64_t flags = spin_lock_irqsave(&ring_lock);
-    ring[ring_next] = r;
-    ring_next = (ring_next + 1) % NET_CONN_LOG_MAX;
-    if (ring_count < NET_CONN_LOG_MAX)
-        ring_count++;
-    written++;
-    spin_unlock_irqrestore(&ring_lock, flags);
+    uint64_t end = timer_uptime_ms() | 1;
+    struct net_conn_record_v2 r;
+    describe(s, end, &r);
+    bool peers = has_peers(s);
+    ring_push(&r, peers ? FOR_V1 : FOR_BOTH);
+    struct netlog_peers *p = s->log.peers;
+    if (peers) {
+        /* One at a time: the ring's lock is held for one copy each. */
+        for (uint32_t i = 0; i < p->count; i++) {
+            describe_peer(s, &p->peer[i], false, end, &r);
+            ring_push(&r, FOR_V2);
+        }
+        if (p->others.first_ms != 0) {
+            describe_peer(s, &p->others, true, end, &r);
+            ring_push(&r, FOR_V2);
+        }
+    }
+    if (p != NULL) {
+        s->log.peers = NULL;
+        kfree(p);
+        sock_uncharge(sizeof *p);
+    }
 }
 
 uint64_t netlog_test_written(void)
@@ -462,15 +610,26 @@ uint64_t netlog_test_written(void)
     return n;
 }
 
-long netlog_collect(struct net_conn_record *out, size_t max)
+/* Record `at` of the caller's list, in its version, if it fits. */
+static void emit(void *out, size_t at, size_t max, int version, const struct net_conn_record_v2 *r)
+{
+    if (at >= max)
+        return;
+    if (version == 2)
+        ((struct net_conn_record_v2 *)out)[at] = *r;
+    else
+        ((struct net_conn_record *)out)[at] = r->c;
+}
+
+long netlog_collect(void *out, size_t max, int version)
 {
     struct cred me = cred_current();
     bool root = cred_is_root(&me);
     size_t total = 0;
     /* The ended ones, oldest first: a copy of the ring taken under its
-     * lock (records are 144 bytes; NET_CONN_LOG_MAX of them on the heap,
-     * never on the kernel stack). */
-    struct net_conn_record *copy = kmalloc(sizeof ring);
+     * lock (NET_CONN_LOG_MAX entries on the heap, never on the kernel
+     * stack). */
+    struct ring_entry *copy = kmalloc(sizeof ring);
     if (copy == NULL)
         return -ENOMEM;
     uint64_t flags = spin_lock_irqsave(&ring_lock);
@@ -479,12 +638,11 @@ long netlog_collect(struct net_conn_record *out, size_t max)
     for (size_t i = 0; i < count; i++)
         copy[i] = ring[(first + i) % NET_CONN_LOG_MAX];
     spin_unlock_irqrestore(&ring_lock, flags);
+    uint8_t hidden = version == 2 ? FOR_V1 : FOR_V2;
     for (size_t i = 0; i < count; i++) {
-        if (!root && copy[i].uid != me.uid)
+        if ((!root && copy[i].r.c.uid != me.uid) || copy[i].shown_to == hidden)
             continue;
-        if (total < max)
-            out[total] = copy[i];
-        total++;
+        emit(out, total++, max, version, &copy[i].r);
     }
     kfree(copy);
     /* Then the open ones, from the socket table. A program's socket is in
@@ -494,9 +652,24 @@ long netlog_collect(struct net_conn_record *out, size_t max)
         struct sock *s = list_entry(node, struct sock, node);
         if (s->log.born_ms == 0 || (!root && s->uid != me.uid))
             continue;
+        struct net_conn_record_v2 r;
+        if (version == 2 && has_peers(s)) {
+            const struct netlog_peers *p = s->log.peers;
+            for (uint32_t i = 0; i < p->count; i++) {
+                if (total < max)
+                    describe_peer(s, &p->peer[i], false, 0, &r);
+                emit(out, total++, max, version, &r);
+            }
+            if (p->others.first_ms != 0) {
+                if (total < max)
+                    describe_peer(s, &p->others, true, 0, &r);
+                emit(out, total++, max, version, &r);
+            }
+            continue;
+        }
         if (total < max)
-            describe(s, 0, &out[total]);
-        total++;
+            describe(s, 0, &r);
+        emit(out, total++, max, version, &r);
     }
     spin_unlock_irqrestore(&inet_lock, flags);
     return (long)total;

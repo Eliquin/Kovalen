@@ -192,7 +192,19 @@
  *       those still open. Protocol, both ends, bytes each way, start and
  *       end, the program and its app. Root sees every account's; others
  *       only their own account's (as the power kit's per-program energy).
- *       Writes up to `max`; returns how many there are to see.
+ *       Writes up to `max`; returns how many there are to see. Version 1:
+ *       one record a socket - an unconnected UDP socket names only the
+ *       last peer it sent to (NET_CONN_UNCONNECTED); see NET_CONN_LOG2.
+ *   SYS_NET(NET_CONN_LOG2, struct net_conn_record_v2 *out, size_t max) -> n
+ *       The same, version 2 (K409): an unconnected UDP socket is one
+ *       record per peer it exchanged datagrams with (NET_CONN_PEER: that
+ *       peer's bytes and datagrams, its first and last datagram), at most
+ *       NET_CONN_PEERS_MAX a socket, then one NET_CONN_OTHER_PEERS record
+ *       counting every further peer together. Every record also has its
+ *       datagram counts and its last activity. The ring of ended ones
+ *       holds NET_CONN_LOG_MAX records of either kind (a socket with many
+ *       peers pushes older ones out), and the kernel writes at most
+ *       NET_CONN_LOG2_WRITE_MAX of them in one call.
  *
  * THE GUARD AND EACH APP'S USE (96-103; G7b): the firewall's scan and
  * flood guard, each app's bytes and its cap - at the end of this file.
@@ -251,6 +263,7 @@
 #define NET_REPORT          80u
 #define NET_OFF             81u
 #define NET_CONN_LOG        82u
+#define NET_CONN_LOG2       83u
 
 #define NET_ADAPTERS_MAX        4       /* adapters the kernel drives, at most */
 #define NET_NAME_MAX            48      /* "Intel 82540EM (e1000)" + '\0'     */
@@ -1348,6 +1361,17 @@ _Static_assert(__builtin_offsetof(struct net_report, guard_blocked_now) == NET_R
 #define NET_CONN_UNCONNECTED    (1u << 2)   /* UDP without a fixed peer: the
                                                remote end is the last it sent to */
 #define NET_CONN_LOOPBACK       (1u << 3)   /* to this machine itself          */
+/* Version 2 only (NET_CONN_LOG2, K409): */
+#define NET_CONN_PEER           (1u << 4)   /* one peer of an unconnected UDP
+                                               socket: the counts are its own */
+#define NET_CONN_OTHER_PEERS    (1u << 5)   /* every peer past the first
+                                               NET_CONN_PEERS_MAX, together
+                                               (remote end 0)                 */
+#define NET_CONN_PEERS_UNTRACKED (1u << 6)  /* its peers could not be kept
+                                               apart (no memory): one record,
+                                               the whole socket's counts      */
+#define NET_CONN_PEERS_MAX      64      /* peers kept apart per socket        */
+#define NET_CONN_LOG2_WRITE_MAX 2048    /* records written in one call        */
 
 struct net_conn_record {
     int64_t  pid;               /* the program that had it                    */
@@ -1363,6 +1387,17 @@ struct net_conn_record {
     char     app[40];           /* its installed app, "" for a system program */
 };
 _Static_assert(sizeof(struct net_conn_record) == 144, "struct net_conn_record is ABI");
+
+/* Version 2 (NET_CONN_LOG2): version 1's record, then the datagrams (a
+ * UDP socket's, or its peer's). A peer record's start_ms is its first
+ * datagram and last_ms its last; last_ms is 0 on the other records. */
+struct net_conn_record_v2 {
+    struct net_conn_record c;
+    uint64_t datagrams_in, datagrams_out;       /* UDP; 0 for TCP             */
+    uint64_t last_ms;
+    uint32_t reserved2[2];                      /* 0                          */
+};
+_Static_assert(sizeof(struct net_conn_record_v2) == 176, "struct net_conn_record_v2 is ABI");
 
 /* ---- G7b: the scan and flood guard, and each app's network use ----------
  *

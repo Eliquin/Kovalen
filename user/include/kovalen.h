@@ -682,6 +682,9 @@ static inline int net_set_off(bool off)
 /* The connection log: up to `max` records; how many there are to see. */
 static inline int net_conn_log(struct net_conn_record *out, size_t max)
 { return (int)syscall3(SYS_NET, NET_CONN_LOG, out, max); }
+/* K409: version 2, one record per peer of an unconnected UDP socket. */
+static inline int net_conn_log2(struct net_conn_record_v2 *out, size_t max)
+{ return (int)syscall3(SYS_NET, NET_CONN_LOG2, out, max); }
 /* G7b, the firewall's guard: the sources blocked now (newest first; up to
  * `max`; how many there are), its counters, and lifting a block (root;
  * address 0: all). */
