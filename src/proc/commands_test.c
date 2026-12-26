@@ -101,6 +101,7 @@ SELFTEST(profile)
 SELFTEST(selftest)
 SELFTEST(umount)
 SELFTEST(users)
+SELFTEST(transfer)
 
 KTEST(every_command_takes_help_and_refuses_what_it_does_not_take)
 {

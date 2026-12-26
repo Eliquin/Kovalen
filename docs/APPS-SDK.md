@@ -229,8 +229,9 @@ This builds what a musl app links against, then writes
   (docs/MUSL.md).
 * The bridge, `libkovalen-musl.a`: windows, drawing, sound and settings
   for a musl program (docs/MUSL.md section 3.1), Kovalen UI (`kui/kui.h`,
-  docs/TOOLKIT.md) and the reference-picture check (`golden.h`) for an
-  app's self-test.
+  docs/TOOLKIT.md), the reference-picture check (`golden.h`) for an
+  app's self-test, and the transfer client (`transfer/client.h`,
+  `transfer/batch.h`; below).
 * FFmpeg's and dav1d's static libraries (docs/MUSL.md section 8.5).
   `tools/fetch_ffmpeg.sh` and `tools/fetch_dav1d.sh` fetch them into
   `external/` and check their checksums.
@@ -270,6 +271,33 @@ can depend on it. An app that links FFmpeg statically must carry
 FFmpeg's licence and a note saying where the exact source is and how to
 relink it (LGPL 2.1, section 6). The Video Player's `SOURCE.txt.in` is
 the model for that note.
+
+**Copies, moves and deletes** go through transferk, the session's
+transfer service (docs/TRANSFERS.md), as Files and the desktop do: the
+job survives a power cut, a file that fails is set aside with its reason
+while the rest goes on, and the person sees, pauses, stops and decides
+it in the Transfers window. `transfer/client.h` is the protocol's calls
+(`tc_connect`, `tc_job_new`, `tc_list`, `tc_files`, `tc_control`,
+`tc_wait`; each tc_client is one connection, one per thread);
+`transfer/batch.h` takes any list of items, splits it into transferk's
+jobs, follows them and says where every item went (`tb_run`), and names
+a copy so nothing waits (`tb_free_name`). Both are in the bridge:
+
+```c
+#include "transfer/batch.h"
+struct tc_client c;
+if (tc_connect(&c) == 0) {               /* through the desktop          */
+    struct tb_item it = { .source = "/home/me/a.txt", .dest = "/disk",
+                          .op = TJ_COPY, .conflict = TJ_ASK };
+    struct tb_batch b = { .items = &it, .count = 1 };
+    tb_run(&c, &b);                      /* b.waiting: set aside for you */
+    tc_close(&c);
+}
+```
+
+An app may only ask; transferk and the kernel decide (an agent's jobs
+wait for TR6's grants, docs/TRANSFERS.md section 6). The `transfer`
+command is the same from the shell.
 
 An app that links `KV_TLS_LIBS` carries Mbed TLS's licence
 (`MBEDTLS_LICENSE`, Apache-2.0) in its package. It gets TLS 1.2/1.3 with

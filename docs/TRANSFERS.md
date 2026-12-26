@@ -195,9 +195,12 @@ file system and the FAT32 test disk.
   badge for jobs that wait. The look is decided with the owner from drawn
   options, side by side, before it is built.
 - **Commands.** `transfer copy|move|delete ... [--verify] [--conflicts=...]`
-  queues a job and, with `--wait`, follows it to the end. `transfer list`
-  and `transfer show ID` print the state, also as JSON (`--json`). `cp`
-  and `mv` stay simple, plain commands that copy themselves.
+  queues a job and, with `--wait`, follows it to the end (Ctrl+C cancels
+  it); `delete --trash` moves to the Trash. `transfer list` and
+  `transfer show [--files] ID` print the state, also as JSON (`--json`);
+  `transfer pause|resume|cancel ID` act on a job. `cp` and `mv` stay
+  simple, plain commands that copy themselves (they also work in the
+  rescue console, where there is no session and so no transferk).
 - **Apps** use a small client library (`user/transfer/client.h`, TR2;
   in the SDK with TR4): start a job, watch it, decide, pause, cancel.
   The same calls are bound for Lua, C# and Rust like kui's.
@@ -824,4 +827,26 @@ folder's selection.
    "x - Copy", a move, no transferk), Files' self-test on the library.
 5. The `transfer` command (`copy|move|delete|list|show`, `--wait`,
    `--json`, `--verify`, `--conflicts=`), and the client library in the
-   app SDK.
+   app SDK. **Done** (26 December 2026). `user/commands/transfer.c`:
+   `copy`, `move`, `delete [--trash]` through the batch library (without
+   `--wait` the jobs are handed over and the command returns, with
+   `--wait` followed, a progress line in a terminal, Ctrl+C cancelling
+   the job); `list`, `show [--files] ID` (what waits, with its reason in
+   words; every file with `--files`) and `pause|resume|cancel ID`. A name
+   that is taken follows `--conflicts=` or else the person's setting.
+   Options that don't fit the action are refused (exit 2), not ignored;
+   paths are checked first (a missing source, a destination that isn't a
+   folder, a folder into itself, a move into its own folder); refusals
+   come back with transferk's words. `--json` gives jobs, files, reasons
+   and each item's result (`landed`). The batch library gained
+   `queue_only` and `on_job` for this. The SDK: the bridge
+   (`libkovalen-musl.a`) now holds `transfer/client.c`, `batch.c` and
+   fileops' `path.c` and `free_name.c` (free_destination moved out of
+   fileops.c, so the bridge needs nothing more of fileops);
+   docs/APPS-SDK.md section 2 shows the use. Tests: the command's
+   self-test against a transferk of its own (copy, keep-both, ask
+   waiting with `show`, `show --json --files`, `list --json`, cancel and
+   cancel twice refused, a queued copy landing, move, delete, Trash, the
+   wrong paths and options, no transferk), KTESTs on 1 and 4 CPUs; a
+   musl program calling `tc_connect`, `tb_run` and `tb_free_name` links
+   against the bridge (checked by hand).

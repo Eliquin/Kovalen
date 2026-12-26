@@ -150,6 +150,13 @@ static int run_job(struct tc_client *c, struct tb_batch *b, struct tb_item **at,
     for (uint32_t k = 0; k < n; k++)
         at[k]->asked = true;
     b->last_job = f.id;
+    b->jobs++;
+    if (b->on_job != NULL)
+        b->on_job(b->arg, f.id, at, n);
+    if (b->queue_only) {
+        c->on_progress = NULL;
+        return 0;
+    }
     struct tx_job_record rec;
     err = follow_job(c, &f, &rec);
     c->on_progress = NULL;

@@ -105,7 +105,10 @@ $(MUSL_SPECS): user/musl/musl.mk $(MUSL_OBJ)/config.mak
 # window client (user/wm), the drawing library (user/gfx and its built-in
 # fonts), the look and the one-line field (user/look), and the pieces of
 # user/lib they and a media program need (sound helpers, clipboard,
-# settings, safe saving, program_log) - compiled a second time, with the
+# settings, safe saving, program_log), and the transfer client and batch
+# library (user/transfer client.c, batch.c and fileops' path.c and
+# free_name.c under it: TR4, an app's copies through transferk) -
+# compiled a second time, with the
 # musl wrapper against musl's headers. kovalen.h then leaves the C
 # library's part to musl (KOVALEN_MUSL); its system call wrappers are the
 # same, so handles, ports, shared memory and sound streams behave exactly
@@ -123,6 +126,8 @@ KOVALEN_MUSL_CFLAGS  := -std=gnu11 -DKOVALEN_MUSL -idirafter $(abspath src) \
 KOVALEN_MUSL_LIBS    := $(abspath $(KOVALEN_MUSL_LIB)) -lm
 KOVALEN_MUSL_SOURCES := $(sort $(wildcard user/wm/*.c user/gfx/*.c user/gfx/fonts/*.c \
                                           user/look/*.c user/kui/*.c)) user/kui/run/kovalen.c \
+                        user/transfer/client.c user/transfer/batch.c user/fileops/path.c \
+                        user/fileops/free_name.c \
                         $(addprefix user/lib/,audio.c clipboard.c util.c settings.c \
                                               settings_format.c system_prefs.c safesave.c sockets.c golden.c \
                                               dns_client.c)

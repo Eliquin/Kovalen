@@ -27,6 +27,11 @@
  * on. tb_run stops early only when transferk stops answering, or when
  * `cancelled` says so (the job followed is cancelled first).
  *
+ * With `queue_only` each job is handed to transferk and not followed:
+ * tb_run returns once all are queued (the `transfer` command without
+ * --wait); the items' `done` stays false and only `asked`, `jobs` and
+ * on_job say what happened.
+ *
  * The caller's thread does all of it (it blocks: a program runs it on a
  * worker). One tc_client per batch; tb_run sets its on_progress while it
  * runs and clears it at the end.
@@ -65,7 +70,10 @@ struct tb_batch {
                                  uint64_t before_bytes, uint32_t before_items);
     bool          (*cancelled)(void *arg);              /* asked to stop?  */
     void          (*note)(void *arg, const char *what, const char *why);
+    /* Each job transferk took, with the items it holds (at[0..n-1]). */
+    void          (*on_job)(void *arg, uint64_t job, struct tb_item *const *at, uint32_t n);
     void           *arg;
+    bool            queue_only;         /* hand the jobs over, don't follow */
 
     /* Out: the sums of every job. */
     uint64_t        bytes;              /* copied                           */
@@ -81,6 +89,7 @@ struct tb_batch {
     char            paused_why[TX_TEXT_MAX];    /* the person)             */
     bool            was_cancelled;
     uint64_t        last_job;           /* transferk's id of the last job   */
+    uint32_t        jobs;               /* jobs transferk took              */
 };
 
 /* Run the batch (see above). 0, -ECANCELED when cancelled, -ENOMEM, or
