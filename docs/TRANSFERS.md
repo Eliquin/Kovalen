@@ -198,7 +198,9 @@ file system and the FAT32 test disk.
   queues a job and, with `--wait`, follows it to the end (Ctrl+C cancels
   it); `delete --trash` moves to the Trash. `transfer list` and
   `transfer show [--files] ID` print the state, also as JSON (`--json`);
-  `transfer pause|resume|cancel ID` act on a job. `cp` and `mv` stay
+  `transfer pause|resume|cancel ID` act on a job; `transfer cancel
+  --remove ID`, `transfer undo [--wait] ID` and `transfer sums ID` came
+  in TR5 (section 15). `cp` and `mv` stay
   simple, plain commands that copy themselves (they also work in the
   rescue console, where there is no session and so no transferk).
 - **Apps** use a small client library (`user/transfer/client.h`, TR2;
@@ -1012,6 +1014,9 @@ service.c queues):
   put-back as made, so a transferk restart between the two makes it
   once, at the next start. If the Restore can't be queued, the undo
   says the old files are still in the Trash.
+- `TX_LEFT` (an ended undo, an item cursor) pages what it left as it
+  was, each with where it is, its kind and reason (`tx_item_record`);
+  `tx_job_record.items_left` counts them (step 3).
 - `TX_SUMS` (a job id, an item cursor) pages an ended job's checksums
   (`tx_sum_record`: item, BLAKE2b-512, path below the destination), 32
   a call, from the journal; one job's are cached until another is asked
@@ -1050,6 +1055,30 @@ missing listed, with progress and pause like any other job.
    it accepts. In-OS transfer tests on 1 and 4 CPUs.
 3. The Transfers window and the `transfer` command: Undo, the cancel
    choice, Save checksums, `transfer undo`, `transfer sums`.
+   Done, with the owner's choices (26 December 2026): Cancel asks (Keep
+   what is done / Remove what it made / Go on); Undo first says what
+   will happen and waits for "Undo copy" (or move) or Keep; Save
+   checksums uses the system Save dialog, opened in the job's
+   destination with "<title>.b2sum" suggested. An ended undo lists what
+   it left and why (`TX_LEFT`, new: an ended job keeps only its summary,
+   so the list is read from its journal; `items_left` in the job record
+   counts them). Undo jobs read "Undoing 9 items" / "Undone: 9 items",
+   "Undoes job 8"; an undone job says "undone by job N". The command:
+   `transfer undo [--wait] ID` (with --wait it follows the undo and the
+   put-back, lists what was left and exits 1 if anything was; Ctrl+C
+   stops following, never the undo: an undo cut in half can't be undone
+   again), `transfer cancel --remove ID`, `transfer sums ID` (a b2sum
+   list on standard output; --json gives item, path and hash), and
+   `list`/`show` say undoable, undone by, undoes. The b2sum lines are
+   user/transfer/sumlist.c (escaped as GNU b2sum does for a backslash,
+   newline or carriage return); checked against GNU `b2sum -c` on the
+   host, escaped names included. Tests: host (lines, TX_LEFT and the
+   count across a restart), the window's self-test (157 checks: the
+   questions, nothing sent before a choice, agents refused, the left
+   list, the list written across pages, a failed write, none), the
+   command's self-test (sums match BLAKE2b, an undo leaving a changed
+   copy exits 1 and lists it, undo twice refused, cancel --remove of an
+   ended job, a delete has no undo or sums); five mutations caught.
 4. Checking against a list: `TJ_CHECK`, the window's "Check a folder",
    `transfer check`.
 5. A fresh review.

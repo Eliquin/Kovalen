@@ -104,7 +104,12 @@ enum tx_request {
                            Answer: count, `next` the item to ask from
                            next (0: no more), attach:
                            shm of struct tx_sum_record[count] (TR5)     */
-    TX_REQUEST_LAST = TX_SUMS,
+    TX_LEFT,            /* struct tx_job_ref (job, from): what an ended
+                           undo left as it was (changed, gone, a name
+                           taken), from item `from` on. Answer: count,
+                           `next` as TX_SUMS, attach: shm of struct
+                           tx_item_record[count] (path: where it is)   */
+    TX_REQUEST_LAST = TX_LEFT,
 };
 
 /* transferk -> program. */
@@ -299,7 +304,8 @@ struct tx_job_record {
     char     text[TX_TEXT_MAX];     /* why it paused or failed, or ""    */
     char     dest[TJ_PATH_MAX];
     uint32_t current;               /* as in struct tx_progress (TR3)    */
-    uint32_t reserved2;
+    uint32_t items_left;            /* an ended undo: items it left as they
+                                     * were (TR5; TX_LEFT lists them)    */
     uint64_t current_size, current_done;
     uint64_t undoes;                /* an undo: the job it undoes (TR5)  */
     uint64_t undone_by;             /* undone: its (first) undo job      */

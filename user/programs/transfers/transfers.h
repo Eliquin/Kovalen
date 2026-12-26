@@ -39,6 +39,15 @@
  *   view.c      the window (kui): view and update
  *   selftest.c  `transfers --selftest`, with golden pictures
  *
+ * UNDO AND CHECKSUMS (TR5; the owner's choices, 26 December 2026).
+ * Cancel asks: Keep what is done, Remove what it made (cancel, then undo)
+ * or Go on. An ended job that can be undone has Undo, which first says
+ * what will happen (a copy's copies are deleted, the originals stay; a
+ * file changed since is left) and waits for Undo or Keep. An ended undo
+ * lists what it left as it was, and why. Save checksums writes the job's
+ * checksums as a b2sum list through the system's Save dialog, which
+ * opens in the job's destination with "<title>.b2sum" suggested.
+ *
  * AGENTS. Every control is named, and the state is honest in the meaning
  * tree (each job's state and numbers, each file's state in words). An
  * agent may look; every button that changes a job or a file is the
@@ -76,6 +85,13 @@ enum {
     MSG_NOTICE_CLOSE,
     MSG_KEYS,
     MSG_CLOSE,
+    MSG_ASK_CANCEL,         /* Cancel: ask how (TR5)                        */
+    MSG_CANCEL_REMOVE,      /* cancel, then undo what it made               */
+    MSG_ASK_UNDO,           /* Undo: say what happens first                 */
+    MSG_UNDO,
+    MSG_ASK_CLOSE,          /* Go on / Keep: nothing done                   */
+    MSG_SAVE_SUMS,          /* Save checksums: the Save dialog              */
+    MSG_CHOOSER,            /* its answers (KUI_WHAT_CHOSEN, _SAVED)        */
     /* A nav item or a segment sends 1, not its .value: each has a
      * message of its own. */
     MSG_SECTION_FIRST = 0x100,                       /* + enum tw_section */
@@ -107,6 +123,10 @@ struct tw_io {
                        struct tx_reply *reply);
     int  (*file_act)(void *user, uint64_t job, uint32_t item, uint8_t action,
                      struct tx_reply *reply);
+    int  (*sums)(void *user, uint64_t job, uint32_t from, struct tx_sum_record **sums,
+                 uint32_t *count, uint32_t *next, struct tx_reply *reply);       /* TR5 */
+    int  (*left)(void *user, uint64_t job, uint32_t from, struct tx_item_record **items,
+                 uint32_t *count, uint32_t *next, struct tx_reply *reply);       /* TR5 */
     uint64_t (*now_ms)(void *user);
     void *user;
 };
@@ -117,6 +137,11 @@ struct tw_group {
     uint8_t  kind;                          /* of the first such file        */
     uint32_t count;
 };
+
+#define TW_LEFT_MAX 64                  /* an undo's left files shown       */
+
+/* A question under the header, waiting for the person (TR5). */
+enum tw_ask { TW_ASK_NONE, TW_ASK_CANCEL, TW_ASK_UNDO };
 
 struct transfers {
     struct tw_io io;
@@ -139,6 +164,18 @@ struct transfers {
     struct tw_group groups[TJ_REASON_MAX + 1];
     uint32_t group_count;
     bool     groups_more;                   /* more than TW_GROUP_PAGES pages  */
+    /* TR5: the question asked (about job ask_job), and what the chosen
+     * ended undo left (read once per job: an ended job doesn't change). */
+    enum tw_ask ask;
+    uint64_t ask_job;
+    struct tx_item_record left[TW_LEFT_MAX];
+    uint32_t left_count;
+    bool     left_more;
+    uint64_t left_job;                      /* whose; 0 none read          */
+    uint32_t save_request;                  /* the Save dialog's; 0 none   */
+    uint64_t save_job;
+    int      save_lines;                    /* written, until it is in place */
+    char     save_path[TJ_PATH_MAX];
     /* Notices: what a refusal said, word for word. */
     char     notice[200];
     bool     notice_error;
@@ -165,6 +202,24 @@ void tw_set_filter(struct transfers *t, uint8_t filter);
  * the notice (its words and which rule). 0 or the request's error. */
 int  tw_pause_resume(struct transfers *t);
 int  tw_cancel(struct transfers *t);
+/* TR5. tw_ask asks `what` about the chosen job (nothing sent); tw_cancel_
+ * remove cancels it and undoes what it made; tw_undo undoes an ended job.
+ * Each closes the question. */
+void tw_ask(struct transfers *t, enum tw_ask what);
+int  tw_cancel_remove(struct transfers *t);
+int  tw_undo(struct transfers *t);
+/* The question's words (what will happen), for the chosen job. */
+void tw_ask_text(const struct transfers *t, char *out, size_t size);
+/* Whether the chosen job offers Undo, and Save checksums. */
+bool tw_can_undo(const struct tx_job_record *job);
+bool tw_has_sums(const struct tx_job_record *job);
+/* Job `job`'s checksums as a b2sum list, through `write` (0 or a negative
+ * errno; called with up to 16 KiB at a time): how many lines, or a
+ * negative errno (the refusal becomes the notice). */
+int  tw_write_sums(struct transfers *t, uint64_t job,
+                   int (*write)(void *ctx, const void *data, size_t size), void *ctx);
+/* The name Save suggests: "<title>.b2sum", the title made a file name. */
+void tw_sums_name(const struct tx_job_record *job, char *out, size_t size);
 int  tw_forget(struct transfers *t);
 int  tw_file_act(struct transfers *t, uint32_t row, uint8_t action);
 int  tw_decide(struct transfers *t, uint32_t row, uint8_t decision);

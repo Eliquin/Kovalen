@@ -20,6 +20,7 @@
  */
 #include "transfers.h"
 #include "transfer/policy.h"
+#include "transfer/sumlist.h"
 
 static uint64_t now_ms(struct transfers *t)
 {
@@ -296,10 +297,49 @@ static bool read_groups(struct transfers *t)
     return true;
 }
 
+/* TX_LEFT (TR5): what the chosen ended undo left as it was, read once
+ * (an ended job doesn't change), at most TW_LEFT_MAX. */
+static bool read_left(struct transfers *t)
+{
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job == NULL || job->undoes == 0 || job->items_left == 0 ||
+        tw_section_of(job) != TW_HISTORY || t->left_job == job->job)
+        return true;
+    t->left_count = 0;
+    t->left_more = false;
+    uint32_t from = 0;
+    do {
+        struct tx_item_record *items = NULL;
+        uint32_t count = 0, next = 0;
+        struct tx_reply r;
+        int err = t->io.left(t->io.user, job->job, from, &items, &count, &next, &r);
+        if (err < 0) {
+            free(items);
+            if (err == -ENOENT || err == -EINVAL || err == -ENOMEM)
+                return true;            /* (asked again at the next look) */
+            lost(t, err);
+            return false;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            if (t->left_count == TW_LEFT_MAX) {
+                t->left_more = true;
+                break;
+            }
+            t->left[t->left_count] = items[i];
+            t->left[t->left_count].path[sizeof items[i].path - 1] = '\0';
+            t->left_count++;
+        }
+        free(items);
+        from = t->left_more ? 0 : next;
+    } while (from != 0);
+    t->left_job = job->job;
+    return true;
+}
+
 static void refresh(struct transfers *t)
 {
-    if (read_jobs(t) && read_rows(t))
-        read_groups(t);
+    if (read_jobs(t) && read_rows(t) && read_groups(t))
+        read_left(t);
     bool busy = false;
     for (uint32_t i = 0; i < t->count; i++)
         busy |= t->jobs[i].state == TX_RUNNING;
@@ -377,12 +417,159 @@ int tw_pause_resume(struct transfers *t)
 
 int tw_cancel(struct transfers *t)
 {
+    t->ask = TW_ASK_NONE;
     const struct tx_job_record *job = tw_chosen(t);
     if (job == NULL)
         return -ENOENT;
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, TX_CANCEL, job->job, &r);
     return after(t, err, &r, "Cancel");
+}
+
+/* ------------------------------------------------------- undo (TR5) -- */
+
+static void count_text(uint64_t n, char *out, size_t size);
+static const char *verb(uint8_t op, uint32_t flags, int form);
+
+bool tw_can_undo(const struct tx_job_record *job)
+{
+    return job != NULL && (job->history & TX_HISTORY_UNDOABLE) && job->undone_by == 0;
+}
+
+bool tw_has_sums(const struct tx_job_record *job)
+{
+    /* A copy reads every file it places; a move across disks too (one on
+     * one disk is a rename and has none: transferk then says so). */
+    return job != NULL && tw_section_of(job) == TW_HISTORY && job->undoes == 0 &&
+           job->items_done > 0 &&
+           (job->op == TJ_COPY ||
+            (job->op == TJ_MOVE && !(job->flags & (TJ_TRASH | TJ_RESTORE))));
+}
+
+void tw_ask(struct transfers *t, enum tw_ask what)
+{
+    const struct tx_job_record *job = tw_chosen(t);
+    t->ask = job != NULL ? what : TW_ASK_NONE;
+    t->ask_job = job != NULL ? job->job : 0;
+}
+
+int tw_cancel_remove(struct transfers *t)
+{
+    t->ask = TW_ASK_NONE;
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job == NULL)
+        return -ENOENT;
+    struct tx_reply r = { 0 };
+    int err = t->io.control(t->io.user, TX_CANCEL_REMOVE, job->job, &r);
+    return after(t, err, &r, "Cancel and remove");
+}
+
+int tw_undo(struct transfers *t)
+{
+    t->ask = TW_ASK_NONE;
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job == NULL)
+        return -ENOENT;
+    struct tx_reply r = { 0 };
+    int err = t->io.control(t->io.user, TX_UNDO, job->job, &r);
+    if (err == 0)
+        tw_notice(t, false, "Undoing it: the undo is job %llu, in Running.",
+                  (unsigned long long)r.job);
+    if (err < 0)
+        refused(t, err, &r, "Undo");
+    if (t->connected)
+        refresh(t);
+    return err;
+}
+
+void tw_ask_text(const struct transfers *t, char *out, size_t size)
+{
+    const struct tx_job_record *job = tw_chosen(t);
+    out[0] = '\0';
+    if (job == NULL || t->ask == TW_ASK_NONE || t->ask_job != job->job)
+        return;
+    char n[24];
+    count_text(job->items_done, n, sizeof n);
+    const char *items = job->items_done == 1 ? "item" : "items";
+    if (t->ask == TW_ASK_CANCEL) {
+        snprintf(out, size, "Cancel this %s? What is done can stay, or what it made so far "
+                            "can be removed (a file changed since is left).",
+                 verb(job->op, job->flags, 1));
+    } else if (job->op == TJ_COPY) {
+        snprintf(out, size, "Undo this copy? The %s %s it made are deleted; the originals "
+                            "stay where they are. A copy you changed since is left as it is, "
+                            "and a file it replaced comes back from the Trash.", n, items);
+    } else if (job->flags & TJ_TRASH) {
+        snprintf(out, size, "Undo this Move to Trash? The %s %s go back to where they were. "
+                            "One whose name is taken there now is left in the Trash.", n, items);
+    } else {
+        snprintf(out, size, "Undo this move? The %s %s go back to where they came from. One "
+                            "you changed since, or whose old name is taken now, is left where "
+                            "it is.", n, items);
+    }
+}
+
+void tw_sums_name(const struct tx_job_record *job, char *out, size_t size)
+{
+    /* The title as a name: no slashes or control characters, not empty. */
+    size_t n = 0;
+    for (const char *p = job->title; *p != '\0' && n + 7 < size && n < 64; p++)
+        out[n++] = (*p == '/' || (unsigned char)*p < 0x20) ? '_' : *p;
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.'))
+        n--;
+    if (n == 0 || (n == 1 && out[0] == '.') || (n == 2 && out[0] == '.' && out[1] == '.'))
+        n = (size_t)snprintf(out, size, "checksums");
+    snprintf(out + n, size - n, ".b2sum");
+}
+
+int tw_write_sums(struct transfers *t, uint64_t job,
+                  int (*write)(void *ctx, const void *data, size_t size), void *ctx)
+{
+    enum { CHUNK = 16384 };
+    _Static_assert(TL_LINE_MAX < CHUNK, "a line fits in the buffer");
+    char *buf = malloc(CHUNK);
+    if (buf == NULL)
+        return -ENOMEM;
+    size_t used = 0;
+    uint32_t from = 0;
+    int lines = 0, err = 0;
+    do {
+        struct tx_sum_record *sums = NULL;
+        uint32_t count = 0, next = 0;
+        struct tx_reply r;
+        err = t->io.sums(t->io.user, job, from, &sums, &count, &next, &r);
+        if (err < 0) {
+            refused(t, err, &r, "Save checksums");
+            break;
+        }
+        for (uint32_t i = 0; i < count && err == 0; i++) {
+            char line[TL_LINE_MAX];
+            sums[i].path[sizeof sums[i].path - 1] = '\0';
+            int n = tl_line(sums[i].sum, sums[i].path, line, sizeof line);
+            if (n < 0)
+                continue;
+            if (used + (size_t)n > CHUNK) {
+                err = write(ctx, buf, used);
+                used = 0;
+            }
+            if (err == 0) {
+                memcpy(buf + used, line, (size_t)n);   /* (a line fits: TL_LINE_MAX < CHUNK) */
+                used += (size_t)n;
+                lines++;
+            }
+        }
+        free(sums);
+        from = next;
+    } while (from != 0 && err == 0);
+    if (err == 0 && used > 0)
+        err = write(ctx, buf, used);
+    free(buf);
+    if (err == 0 && lines == 0) {
+        tw_notice(t, true, "This job has no checksums: a move on one disk renames, and reads "
+                           "no file.");
+        return -ENOENT;
+    }
+    return err < 0 ? err : lines;
 }
 
 int tw_forget(struct transfers *t)
@@ -468,14 +655,24 @@ void tw_size_text(uint64_t bytes, char *out, size_t size)
                  (unsigned long long)(tenths % 10), units[unit]);
 }
 
-static const char *verb(uint8_t op, int form)   /* 0 ing, 1 plain, 2 done */
+/* 0 ing, 1 plain, 2 done. An undo says so (TR5): removing a copy, moving
+ * back and restoring are all "undo" to the person; the put-back after an
+ * undo of a copy is a Restore of an undo's ("Putting back"). */
+static const char *verb(uint8_t op, uint32_t flags, int form)
 {
-    static const char *const words[3][3] = {
+    static const char *const words[6][3] = {
         { "Copying", "copy", "Copied" },
         { "Moving", "move", "Moved" },
         { "Deleting", "delete", "Deleted" },
+        { "Restoring", "restore", "Restored" },
+        { "Undoing", "undo", "Undone:" },
+        { "Putting back", "put back", "Put back" },
     };
     int o = op == TJ_MOVE ? 1 : op == TJ_DELETE ? 2 : 0;
+    if (op == TJ_MOVE && (flags & TJ_RESTORE))
+        o = (flags & TJ_UNDO) ? 5 : 3;
+    else if (flags & TJ_UNDO)
+        o = 4;
     return words[o][form];
 }
 
@@ -486,26 +683,26 @@ void tw_job_title(const struct tx_job_record *job, char *out, size_t size)
     const char *items = job->items_total == 1 ? "item" : "items";
     switch (job->state) {
     case TX_RUNNING:
-        snprintf(out, size, "%s %s %s", verb(job->op, 0), n, items);
+        snprintf(out, size, "%s %s %s", verb(job->op, job->flags, 0), n, items);
         break;
     case TX_QUEUED:
-        snprintf(out, size, "Waiting to %s %s %s", verb(job->op, 1), n, items);
+        snprintf(out, size, "Waiting to %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
     case TX_PAUSED:
-        snprintf(out, size, "Paused: %s %s %s", verb(job->op, 1), n, items);
+        snprintf(out, size, "Paused: %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
     case TX_WAITING:
         snprintf(out, size, "%u %s wait%s for you", job->items_aside,
                  job->items_aside == 1 ? "file" : "files", job->items_aside == 1 ? "s" : "");
         break;
     case TX_FINISHED:
-        snprintf(out, size, "%s %s %s", verb(job->op, 2), n, items);
+        snprintf(out, size, "%s %s %s", verb(job->op, job->flags, 2), n, items);
         break;
     case TX_CANCELLED:
-        snprintf(out, size, "Cancelled: %s %s %s", verb(job->op, 1), n, items);
+        snprintf(out, size, "Cancelled: %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
     default:
-        snprintf(out, size, "Failed: %s %s %s", verb(job->op, 1), n, items);
+        snprintf(out, size, "Failed: %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
     }
 }
@@ -513,7 +710,10 @@ void tw_job_title(const struct tx_job_record *job, char *out, size_t size)
 void tw_job_line(const struct tx_job_record *job, char *out, size_t size)
 {
     int n;
-    if (job->op == TJ_DELETE)
+    if (job->undoes != 0)
+        n = snprintf(out, size, "Undoes job %llu \xC2\xB7 %s", (unsigned long long)job->undoes,
+                     job->title);
+    else if (job->op == TJ_DELETE)
         n = snprintf(out, size, "%s", job->title);
     else
         n = snprintf(out, size, "From %s to %s", job->title, job->dest);
@@ -522,7 +722,10 @@ void tw_job_line(const struct tx_job_record *job, char *out, size_t size)
     if ((job->flags & TJ_VERIFY) && job->op != TJ_DELETE)
         n += snprintf(out + n, size - (size_t)n, " \xC2\xB7 verify on");
     if (n >= 0 && (size_t)n < size && job->agent != 0)
-        snprintf(out + n, size - (size_t)n, " \xC2\xB7 asked by an agent");
+        n += snprintf(out + n, size - (size_t)n, " \xC2\xB7 asked by an agent");
+    if (n >= 0 && (size_t)n < size && job->undone_by != 0)
+        snprintf(out + n, size - (size_t)n, " \xC2\xB7 undone by job %llu",
+                 (unsigned long long)job->undone_by);
 }
 
 static uint32_t percent(uint64_t done, uint64_t total)
@@ -535,6 +738,14 @@ static uint32_t percent(uint64_t done, uint64_t total)
 
 void tw_job_status(const struct tx_job_record *job, char *out, size_t size)
 {
+    if (job->history & TX_HISTORY_REMOVE) {
+        snprintf(out, size, "cancelling, then removing");
+        return;
+    }
+    if (job->undone_by != 0) {
+        snprintf(out, size, "undone");
+        return;
+    }
     switch (job->state) {
     case TX_RUNNING:
         snprintf(out, size, "%u%%", percent(job->bytes_done, job->bytes_total));
@@ -594,6 +805,9 @@ static const char *reason_short(uint8_t reason, int error)
     case TJ_REASON_SAME_NAME: return "two get one name";
     case TJ_REASON_BAD_NAME:  return "name not allowed there";
     case TJ_REASON_UNREAD:    return "folder couldn't be read";
+    case TJ_REASON_STOPPED:   return "stopped by you";
+    case TJ_REASON_CHANGED:   return "changed since the job";
+    case TJ_REASON_NOT_EMPTY: return "holds things the job didn't make";
     default:                  return "waits for you";
     }
 }
@@ -603,14 +817,15 @@ enum tw_tone tw_file_state(const struct transfers *t, const struct tx_file_recor
 {
     const struct tx_job_record *job = tw_chosen(t);
     uint8_t op = job != NULL ? job->op : TJ_COPY;
+    uint32_t flags = job != NULL ? job->flags : 0;
     switch (f->state) {
     case TJ_WAITING:
         if (f->current) {
             if (job != NULL && job->current == f->item && job->current_size > 0)
-                snprintf(out, size, "%s \xC2\xB7 %u%%", verb(op, 0),
+                snprintf(out, size, "%s \xC2\xB7 %u%%", verb(op, flags, 0),
                          percent(job->current_done, job->current_size));
             else
-                snprintf(out, size, "%s", verb(op, 0));
+                snprintf(out, size, "%s", verb(op, flags, 0));
             return TW_TONE_PLAIN;
         }
         snprintf(out, size, f->later ? "Last in the queue" : "In the queue");
@@ -629,6 +844,11 @@ enum tw_tone tw_file_state(const struct transfers *t, const struct tx_file_recor
         snprintf(out, size, "Skipped by you");
         return TW_TONE_QUIET;
     }
+    if ((flags & TJ_UNDO) && (f->done & TJ_DONE_SKIPPED) && f->reason != TJ_REASON_NONE) {
+        /* An undo left it as it was (TR5): the person should know. */
+        snprintf(out, size, "Left: %s", reason_short(f->reason, f->error));
+        return TW_TONE_WARN;
+    }
     if (f->done & TJ_DONE_SKIPPED) {
         snprintf(out, size, "Skipped");
         return TW_TONE_QUIET;
@@ -638,13 +858,13 @@ enum tw_tone tw_file_state(const struct transfers *t, const struct tx_file_recor
     else if (f->done & TJ_DONE_MOVED)
         snprintf(out, size, "Moved");
     else if (f->done & TJ_DONE_REPLACED)
-        snprintf(out, size, "%s, replaced", verb(op, 2));
+        snprintf(out, size, "%s, replaced", verb(op, flags, 2));
     else if (f->done & TJ_DONE_FOUND)
         snprintf(out, size, "Already there");
     else if (f->kind == TJ_DIR && (f->done & TJ_DONE_MERGED))
         snprintf(out, size, "Merged");
     else
-        snprintf(out, size, "%s%s", verb(op, 2),
+        snprintf(out, size, "%s%s", verb(op, flags, 2),
                  job != NULL && (job->flags & TJ_VERIFY) && f->kind == TJ_FILE ? ", verified"
                                                                                : "");
     return TW_TONE_GOOD;

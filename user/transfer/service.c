@@ -82,6 +82,7 @@ struct ts_job {
     int32_t  pause_error;
     char     text[TX_TEXT_MAX];
     uint32_t kept, warnings, specials;
+    uint32_t left;                      /* an ended undo: items left (TR5)  */
     /* The thread. `running` and `worker_done` under the lock. */
     void    *thread;
     bool     running, worker_done;
@@ -815,6 +816,16 @@ static const char *make_undo(struct ts_service *s, struct ts_job *job, uint64_t 
  * job had replaced, now that their replacements have gone (TR5): a
  * Restore per folder. The undo's own `undone` record says it was done,
  * so a restart in between does it (once). */
+/* An ended undo's items it left as they were (its `left` records). */
+static uint32_t left_count(const struct tj_job *j)
+{
+    uint32_t n = 0;
+    if (j->flags & TJ_UNDO)
+        for (uint32_t id = 0; id < j->count; id++)
+            n += j->items[id].state == TJ_DONE && j->items[id].reason != TJ_REASON_NONE;
+    return n;
+}
+
 static void put_back(struct ts_service *s, struct ts_job *job, struct tj_job *j)
 {
     if (!(j->flags & TJ_UNDO) || (j->flags & TJ_RESTORE) || j->undone_by != 0 ||
@@ -860,6 +871,7 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
         job->fs = NULL;
     }
     if (job->job_live) {
+        job->left = left_count(&job->job);
         put_back(s, job, &job->job);
         tops_keep(job);
     }
@@ -1142,6 +1154,7 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     r->source_count = job->source_count;
     r->agent = job->agent;
     r->kept_sources = job->kept;
+    r->items_left = job->left;
     r->warnings = job->warnings;
     r->specials = job->specials;
     r->history = history_of(job);
@@ -1477,15 +1490,15 @@ static void do_items(struct ts_service *s, struct ts_client *c, const struct tx_
     s->os->close(s->os->ctx, h);
 }
 
-/* TX_SUMS (TR5): an ended job's checksums, a page from item `from` on. */
-static void do_sums(struct ts_service *s, struct ts_client *c, const struct tx_job_ref *m,
-                    struct ts_job *job)
+/* An ended job's journal, read back (TX_SUMS, TX_LEFT): one job's is
+ * kept until another is asked for or the job goes. NULL: refused. */
+static const struct tj_job *ended_journal(struct ts_service *s, struct ts_client *c,
+                                          uint32_t rq, struct ts_job *job, const char *not_yet)
 {
-    uint32_t rq = m->header.request;
     settle(s, job);
     if (!ended(job)) {
-        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "The checksums come when the job has ended.");
-        return;
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, not_yet);
+        return NULL;
     }
     if (s->sums_job != job->id) {
         if (s->sums_job != 0)
@@ -1502,11 +1515,22 @@ static void do_sums(struct ts_service *s, struct ts_client *c, const struct tx_j
         }
         if (err < 0) {
             refuse(s, c, rq, err, TX_RULE_NONE, "The job's record can't be read.");
-            return;
+            return NULL;
         }
         s->sums_job = job->id;
     }
-    const struct tj_job *j = &s->sums;
+    return &s->sums;
+}
+
+/* TX_SUMS (TR5): an ended job's checksums, a page from item `from` on. */
+static void do_sums(struct ts_service *s, struct ts_client *c, const struct tx_job_ref *m,
+                    struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    const struct tj_job *j =
+        ended_journal(s, c, rq, job, "The checksums come when the job has ended.");
+    if (j == NULL)
+        return;
     struct tx_sum_record *out = calloc(TX_SUMS_PER_CALL, sizeof *out);
     if (out == NULL) {
         refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
@@ -1528,6 +1552,51 @@ static void do_sums(struct ts_service *s, struct ts_client *c, const struct tx_j
     /* (the next item with a sum, if any: else 0, "no more") */
     while (id < j->count && tj_sum(j, id) == NULL)
         id++;
+    int h = share(s, out, (size_t)n * sizeof *out);
+    free(out);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    reply(s, c, rq, 0, n, job->id, id < j->count ? id : 0, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+/* TX_LEFT (TR5): what an ended undo left as it was, a page from item
+ * `from` on, each with where it is (its source path in the undo). */
+static void do_left(struct ts_service *s, struct ts_client *c, const struct tx_job_ref *m,
+                    struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    if (!(job->flags & TJ_UNDO)) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_UNDO, "Only an undo leaves files as they are.");
+        return;
+    }
+    const struct tj_job *j =
+        ended_journal(s, c, rq, job, "What it left is listed when the undo has ended.");
+    if (j == NULL)
+        return;
+    struct tx_item_record *out = calloc(TX_ITEMS_PER_CALL, sizeof *out);
+    if (out == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+#define LEFT(id) (j->items[id].state == TJ_DONE && j->items[id].reason != TJ_REASON_NONE)
+    uint32_t n = 0, id = m->from;
+    for (; id < j->count && n < TX_ITEMS_PER_CALL; id++) {
+        const struct tj_item *it = &j->items[id];
+        if (!LEFT(id))
+            continue;
+        out[n] = (struct tx_item_record){ .item = id, .reason = it->reason, .kind = it->kind,
+                                          .error = it->error, .size = it->size,
+                                          .mtime = it->mtime };
+        if (tj_source_path(j, id, out[n].path, sizeof out[n].path) < 0)
+            copy_text(out[n].path, sizeof out[n].path, tj_name(j, id));
+        n++;
+    }
+    while (id < j->count && !LEFT(id))
+        id++;
+#undef LEFT
     int h = share(s, out, (size_t)n * sizeof *out);
     free(out);
     if (h < 0) {
@@ -1981,7 +2050,8 @@ static size_t size_of(uint16_t type)
     case TX_FORGET:
     case TX_UNDO:
     case TX_CANCEL_REMOVE:
-    case TX_SUMS:       return sizeof(struct tx_job_ref);
+    case TX_SUMS:
+    case TX_LEFT:       return sizeof(struct tx_job_ref);
     case TX_DECIDE:
     case TX_DECIDE_ALL: return sizeof(struct tx_decide);
     case TX_WATCH:      return sizeof(struct tx_watch);
@@ -1994,7 +2064,8 @@ static size_t size_of(uint16_t type)
 static bool reads_only(uint16_t type)
 {
     return type == TX_HELLO || type == TX_LIST || type == TX_ITEMS || type == TX_PATHS ||
-           type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES || type == TX_SUMS;
+           type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES || type == TX_SUMS ||
+           type == TX_LEFT;
 }
 
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
@@ -2199,6 +2270,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         do_items(s, c, &m, job);
     else if (h.type == TX_SUMS)
         do_sums(s, c, &m, job);
+    else if (h.type == TX_LEFT)
+        do_left(s, c, &m, job);
     else if (h.type == TX_PATHS)
         do_paths(s, c, h.request, job);
     else
@@ -2356,6 +2429,7 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
         job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
         /* An undo that ended before a restart took its put-back (TR5):
          * done now; its `undone` record says when it was done already. */
+        job->left = left_count(&job->job);
         put_back(s, job, &job->job);
         tops_keep(job);
         tj_free(&job->job);

@@ -278,7 +278,7 @@ job survives a power cut, a file that fails is set aside with its reason
 while the rest goes on, and the person sees, pauses, stops and decides
 it in the Transfers window. `transfer/client.h` is the protocol's calls
 (`tc_connect`, `tc_job_new`, `tc_list`, `tc_files`, `tc_control` - also
-`TX_UNDO` and `TX_CANCEL_REMOVE` - `tc_sums`, `tc_wait`; each tc_client
+`TX_UNDO` and `TX_CANCEL_REMOVE` - `tc_sums`, `tc_left`, `tc_wait`; each tc_client
 is one connection, one per thread);
 `transfer/batch.h` takes any list of items, splits it into transferk's
 jobs, follows them and says where every item went (`tb_run`), and names

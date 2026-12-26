@@ -1085,13 +1085,14 @@ host-tests: shortcut-host-test
 # with the sanitizers: the job and its paths, records written and read
 # back, journals cut by a power cut or made hostile, every rule.
 build/host/transfer_test: tests/host/transfer_test.c user/transfer/journal.c \
-                          user/transfer/policy.c user/transfer/journal.h \
+                          user/transfer/policy.c user/transfer/sumlist.c user/transfer/sumlist.h \
+                          user/transfer/journal.h \
                           user/transfer/policy.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \
 	    $(HOST_SANITIZE) tests/host/transfer_test.c user/transfer/journal.c \
-	    user/transfer/policy.c -o $@
+	    user/transfer/policy.c user/transfer/sumlist.c -o $@
 .PHONY: transfer-host-test
 transfer-host-test: build/host/transfer_test
 	@printf '==> host check: '; build/host/transfer_test

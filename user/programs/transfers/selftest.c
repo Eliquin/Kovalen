@@ -22,6 +22,7 @@
 #include "transfers.h"
 #include "golden.h"
 #include "gfx/system.h"
+#include "transfer/sumlist.h"
 
 static int checks, failures;
 
@@ -50,7 +51,7 @@ static struct fake {
     int      connects, disconnects;
     int      poll_answer;               /* events, or < 0: the port went   */
     uint64_t now;
-    struct tx_job_record jobs[4];
+    struct tx_job_record jobs[6];
     uint32_t count;
     struct tx_file_record files[FAKE_FILES];      /* of jobs[0]            */
     uint32_t files_count;
@@ -65,6 +66,9 @@ static struct fake {
     int      acts;
     int      refuse;                    /* the next button: this error      */
     uint8_t  refuse_rule;
+    /* TR5: the checksums (two a page) and what an undo left. */
+    uint32_t sums_count;
+    int      left_calls, sums_calls;
 } fake;
 
 static void fake_reset(void)
@@ -227,6 +231,50 @@ static int f_file_act(void *user, uint64_t job, uint32_t item, uint8_t action,
     return button(reply);
 }
 
+static int f_sums(void *user, uint64_t job, uint32_t from, struct tx_sum_record **sums,
+                  uint32_t *count, uint32_t *next, struct tx_reply *reply)
+{
+    (void)user;
+    (void)job;
+    memset(reply, 0, sizeof *reply);
+    fake.sums_calls++;
+    *count = 0;
+    *next = 0;
+    *sums = calloc(2, sizeof **sums);
+    if (*sums == NULL)
+        return -ENOMEM;
+    for (uint32_t i = from; i < fake.sums_count && *count < 2; i++) {
+        struct tx_sum_record *s = &(*sums)[(*count)++];
+        s->item = i;
+        memset(s->sum, (int)(0x10 + i), sizeof s->sum);
+        snprintf(s->path, sizeof s->path, "Photos/%u.jpg", i);
+        *next = i + 1 < fake.sums_count ? i + 1 : 0;
+    }
+    return 0;
+}
+
+static int f_left(void *user, uint64_t job, uint32_t from, struct tx_item_record **items,
+                  uint32_t *count, uint32_t *next, struct tx_reply *reply)
+{
+    (void)user;
+    (void)job;
+    (void)from;
+    memset(reply, 0, sizeof *reply);
+    fake.left_calls++;
+    *next = 0;
+    *count = 2;
+    *items = calloc(2, sizeof **items);
+    if (*items == NULL)
+        return -ENOMEM;
+    (*items)[0] = (struct tx_item_record){ .item = 3, .reason = TJ_REASON_CHANGED,
+                                           .kind = TJ_FILE };
+    strlcpy((*items)[0].path, "/disk/usb0/Photos/beach.jpg", sizeof (*items)[0].path);
+    (*items)[1] = (struct tx_item_record){ .item = 1, .reason = TJ_REASON_NOT_EMPTY,
+                                           .kind = TJ_DIR };
+    strlcpy((*items)[1].path, "/disk/usb0/Photos", sizeof (*items)[1].path);
+    return 0;
+}
+
 static uint64_t f_now(void *user)
 {
     (void)user;
@@ -236,7 +284,8 @@ static uint64_t f_now(void *user)
 static const struct tw_io fake_io = {
     .connect = f_connect, .disconnect = f_disconnect, .poll = f_poll, .list = f_list,
     .files = f_files, .items = f_items, .control = f_control, .decide = f_decide,
-    .decide_all = f_decide_all, .file_act = f_file_act, .now_ms = f_now,
+    .decide_all = f_decide_all, .file_act = f_file_act, .sums = f_sums, .left = f_left,
+    .now_ms = f_now,
 };
 
 /* ------------------------------------------------------------ the world -- */
@@ -671,6 +720,196 @@ static void picture(const char *name, struct transfers *t, const struct kui_choi
     gfx_surface_free(&s);
 }
 
+/* TR5: Undo asks first and says what happens; Cancel asks Keep or Remove;
+ * an ended undo lists what it left; Save checksums writes a b2sum list. */
+struct mem { char data[4096]; size_t size; int fail; };
+
+static int mem_write(void *ctx, const void *data, size_t size)
+{
+    struct mem *m = ctx;
+    if (m->fail < 0)
+        return m->fail;
+    if (m->size + size > sizeof m->data)
+        return -ENOSPC;
+    memcpy(m->data + m->size, data, size);
+    m->size += size;
+    return 0;
+}
+
+static void undo_world(void)
+{
+    world();
+    struct tx_job_record *j = &fake.jobs[3];          /* a finished copy  */
+    j->op = TJ_COPY;
+    j->agent = 0;
+    j->history = TX_HISTORY_UNDOABLE;
+    strlcpy(j->title, "Photos", sizeof j->title);
+    strlcpy(j->dest, "/disk/usb0", sizeof j->dest);
+    j = &fake.jobs[4];                                 /* an ended undo    */
+    j->job = 20;
+    j->op = TJ_DELETE;
+    j->flags = TJ_UNDO;
+    j->state = TX_FINISHED;
+    j->history = TX_HISTORY_UNDO;
+    j->undoes = 8;
+    j->items_total = 9;
+    j->items_done = 9;
+    j->items_left = 2;
+    strlcpy(j->title, "Photos", sizeof j->title);
+    j = &fake.jobs[5];                                 /* the one it undid */
+    j->job = 8;
+    j->op = TJ_COPY;
+    j->state = TX_FINISHED;
+    j->history = TX_HISTORY_UNDONE;
+    j->undone_by = 20;
+    j->items_total = 9;
+    j->items_done = 9;
+    strlcpy(j->title, "Photos", sizeof j->title);
+    strlcpy(j->dest, "/disk/usb0", sizeof j->dest);
+    fake.count = 6;
+}
+
+/* Choose a job as a person does: its section, then it, in the sidebar. */
+static void choose(kui_ui *ui, kui_app *a, enum tw_section s, uint64_t job)
+{
+    static const char *const side[] = { "root", "side" };
+    kui_id id = id_of(side, 2);
+    CHECK(kui_act(ui, kui_child_id(id, kui_key_n("section", (uint64_t)s)), KUI_ACT_PRESS,
+                  KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(kui_act(ui, kui_child_id(id, kui_key_n("job", job)), KUI_ACT_PRESS,
+                  KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+}
+
+static void test_undo(void)
+{
+    char s[512];
+    undo_world();
+    /* Words. */
+    CHECK(tw_can_undo(&fake.jobs[3]) && tw_has_sums(&fake.jobs[3]));
+    CHECK(!tw_can_undo(&fake.jobs[5]) && !tw_can_undo(&fake.jobs[4]) && !tw_has_sums(&fake.jobs[4]));
+    CHECK(!tw_has_sums(&fake.jobs[0]));                 /* (running)       */
+    tw_job_title(&fake.jobs[4], s, sizeof s);
+    CHECK_STR(s, "Undone: 9 items");
+    tw_job_line(&fake.jobs[4], s, sizeof s);
+    CHECK_STR(s, "Undoes job 8 \xC2\xB7 Photos");
+    tw_job_status(&fake.jobs[5], s, sizeof s);
+    CHECK_STR(s, "undone");
+    tw_sums_name(&fake.jobs[3], s, sizeof s);
+    CHECK_STR(s, "Photos.b2sum");
+    struct tx_job_record odd = { .job = 1 };
+    strlcpy(odd.title, "a/b\n", sizeof odd.title);
+    tw_sums_name(&odd, s, sizeof s);
+    CHECK_STR(s, "a_b_.b2sum");
+    strlcpy(odd.title, "..", sizeof odd.title);
+    tw_sums_name(&odd, s, sizeof s);
+    CHECK_STR(s, "checksums.b2sum");
+
+    static struct transfers t;
+    tw_init(&t, &fake_io);
+    struct kui_app_def def = { .size = sizeof def, .state = &t, .user = &t, .view = tw_view,
+                               .update = tw_update };
+    kui_app *a = NULL;
+    CHECK(kui_app_create(&def, &a) == 0);
+    if (a == NULL)
+        return;
+    tw_tick(&t, true);
+    kui_ui *ui = kui_app_ui(a);
+    char meaning[16384];
+    static const char *const cancel[] = { "root", "main", "head", "cancel" };
+    static const char *const keep[] = { "root", "main", "ask", "ask-buttons", "ask-keep" };
+    static const char *const remove[] = { "root", "main", "ask", "ask-buttons", "ask-remove" };
+    static const char *const go_on[] = { "root", "main", "ask", "ask-buttons", "ask-close" };
+    static const char *const undo[] = { "root", "main", "head", "undo" };
+    static const char *const do_undo[] = { "root", "main", "ask", "ask-buttons", "ask-undo" };
+
+    /* Cancel asks; nothing is sent until a choice. */
+    tw_choose_job(&t, 11);
+    step(a);
+    int acts = fake.acts;
+    CHECK(kui_act(ui, id_of(cancel, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(fake.acts == acts && strstr(meaning, "Cancel this copy?") != NULL);
+    CHECK(kui_act(ui, id_of(remove, 5), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
+    CHECK(kui_act(ui, id_of(go_on, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.acts == acts && t.ask == TW_ASK_NONE);
+    CHECK(kui_act(ui, id_of(cancel, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(kui_act(ui, id_of(remove, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.control_type == TX_CANCEL_REMOVE && fake.act_job == 11 && t.ask == TW_ASK_NONE);
+    CHECK(kui_act(ui, id_of(cancel, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(kui_act(ui, id_of(keep, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.control_type == TX_CANCEL && fake.act_job == 11);
+
+    /* Undo says what happens first; Keep sends nothing; Undo copy undoes. */
+    choose(ui, a, TW_HISTORY, 9);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "Save checksums") != NULL);
+    acts = fake.acts;
+    CHECK(kui_act(ui, id_of(undo, 4), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
+    CHECK(kui_act(ui, id_of(undo, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(fake.acts == acts && strstr(meaning, "Undo this copy? The 7 items it made are "
+                                               "deleted") != NULL);
+    CHECK(kui_act(ui, id_of(go_on, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.acts == acts);
+    CHECK(kui_act(ui, id_of(undo, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(kui_act(ui, id_of(do_undo, 5), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
+    CHECK(kui_act(ui, id_of(do_undo, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.control_type == TX_UNDO && fake.act_job == 9);
+    /* The question closes if another job is chosen (it was about that one). */
+    CHECK(kui_act(ui, id_of(undo, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    choose(ui, a, TW_HISTORY, 8);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "Undo this") == NULL);       /* (8 is undone)   */
+
+    /* An ended undo: what it left, read once. */
+    choose(ui, a, TW_HISTORY, 20);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(fake.left_calls == 1 && t.left_count == 2);
+    CHECK(strstr(meaning, "Left as they were: 2") != NULL &&
+          strstr(meaning, "/disk/usb0/Photos/beach.jpg") != NULL &&
+          strstr(meaning, "changed since the job") != NULL &&
+          strstr(meaning, "holds things the job didn't make") != NULL);
+
+    /* Checksums: b2sum lines across pages; a failed write; none at all. */
+    struct mem m = { .size = 0 };
+    fake.sums_count = 3;
+    CHECK(tw_write_sums(&t, 9, mem_write, &m) == 3 && fake.sums_calls == 2);
+    static char want[3 * TL_LINE_MAX];
+    size_t wanted = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        uint8_t sum[TJ_SUM_SIZE];
+        char path[32], line[TL_LINE_MAX];
+        memset(sum, (int)(0x10 + i), sizeof sum);
+        snprintf(path, sizeof path, "Photos/%u.jpg", i);
+        CHECK(tl_line(sum, path, line, sizeof line) > 0);
+        size_t n = strlen(line);
+        memcpy(want + wanted, line, n);
+        wanted += n;
+    }
+    CHECK(m.size == wanted && memcmp(m.data, want, m.size) == 0);
+    struct mem bad = { .fail = -EIO };
+    CHECK(tw_write_sums(&t, 9, mem_write, &bad) == -EIO);
+    fake.sums_count = 0;
+    struct mem none = { .size = 0 };
+    CHECK(tw_write_sums(&t, 9, mem_write, &none) == -ENOENT && none.size == 0 &&
+          strstr(t.notice, "no checksums") != NULL);
+    kui_app_destroy(a);
+    tw_free(&t);
+}
+
 static void test_pictures(void)
 {
     static struct transfers t;
@@ -705,6 +944,7 @@ int tw_selftest(void)
     test_words();
     test_model();
     test_window();
+    test_undo();
     test_pictures();
     printf("transfers selftest: %d checks, %d failed\n", checks, failures);
     return failures > 255 ? 255 : failures;

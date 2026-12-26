@@ -2246,6 +2246,43 @@ static void test_undo_in_service(void)
     CHECK(reaches(&p, again, TX_FINISHED));
     CHECK(job_ref(&p, TX_CANCEL_REMOVE, again, 0) == 0 && last.count == 1);
     CHECK(reaches(&p, last.job, TX_FINISHED) && !exists("/b/dst/src"));
+
+    /* What an undo left as it was: counted in its record, and listed
+     * with where it is and why (a file changed since; its folder). */
+    uint64_t later;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &later) == 0);
+    CHECK(reaches(&p, later, TX_FINISHED));
+    CHECK(job_ref(&p, TX_LEFT, later, 0) == -EINVAL && last.rule == TX_RULE_UNDO);
+    memcpy(find("/b/dst/src/one.txt")->data, "ONE", 3);
+    CHECK(job_ref(&p, TX_UNDO, later, 0) == 0);
+    uint64_t lu = last.job;
+    CHECK(reaches(&p, lu, TX_FINISHED));
+    CHECK(state_of(&p, lu, &r) == TX_FINISHED && r.items_left == 2);
+    CHECK(text_is("/b/dst/src/one.txt", "ONE") && !exists("/b/dst/src/two.txt"));
+    CHECK(job_ref(&p, TX_LEFT, lu, 0) == 0 && last.count == 2 && last.next == 0 &&
+          last_attach >= 0);
+    if (last_attach >= 0 && last.count == 2) {
+        struct tx_item_record left[2];
+        memcpy(left, shms[last_attach - 1000].data, sizeof left);
+        bool file = false, folder = false;
+        for (int i = 0; i < 2; i++) {
+            file |= strcmp(left[i].path, "/b/dst/src/one.txt") == 0 &&
+                    left[i].reason == TJ_REASON_CHANGED;
+            folder |= strcmp(left[i].path, "/b/dst/src") == 0 &&
+                      left[i].reason == TJ_REASON_NOT_EMPTY && left[i].kind == TJ_DIR;
+        }
+        CHECK(file && folder);
+    }
+    struct prog looker = program(&s, ME, 7, PID + 2);
+    CHECK(hello(&looker) == 0);
+    CHECK(job_ref(&looker, TX_LEFT, lu, 0) == 0);               /* (reading is fine) */
+    ts_stop(&s);
+    /* ... and after a restart (the journal again). */
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, lu, &r) == TX_FINISHED && r.items_left == 2);
+    CHECK(job_ref(&p, TX_LEFT, lu, 1) == 0 && last.count >= 1);
     ts_stop(&s);
     answer(&p, 0);
     answer(&agent, 0);

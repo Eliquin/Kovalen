@@ -8,6 +8,9 @@
  *   transfer list
  *   transfer show [--files] ID
  *   transfer pause|resume|cancel ID
+ *   transfer cancel --remove ID
+ *   transfer undo [--wait] ID
+ *   transfer sums ID
  *
  * The work is transferk's, the same engine and queue Files and the
  * desktop use: a copy survives a power cut and is picked up again at the
@@ -37,6 +40,18 @@
  * A delete of things in the Trash's files folder is an erase from the
  * Trash (TJ_TRASH, as Files does), so their notes of where they came from
  * go too (TR4 review).
+ *
+ * UNDO (TR5; docs/TRANSFERS.md section 15). `transfer undo ID` asks
+ * transferk to undo an ended job: what a copy made goes, a move goes back,
+ * a Move to Trash is restored. A file that changed since the job is left
+ * as it is and listed (the owner's answer), never overwritten or
+ * deleted; with --wait the command follows the undo to its end, lists
+ * what it left and exits 1 if it left anything. Ctrl+C then only stops
+ * following: an undo cut in half can't be undone again, so it goes on.
+ * `transfer cancel --remove ID` cancels a job and then undoes it.
+ * `transfer sums ID` prints an ended job's checksums as a b2sum list
+ * (user/transfer/sumlist.h): `transfer sums 12 > list` and, in the job's
+ * destination folder, `b2sum -c list` checks the copies anywhere.
  */
 #include "command.h"
 #include "fileops/fileops.h"
@@ -45,6 +60,8 @@
 #include "transfer/batch.h"
 #include "transfer/client.h"
 #include "transfer/policy.h"
+#include "transfer/sumlist.h"
+#include "lib/blake2b.h"
 
 static struct command c = {
     .name = "transfer",
@@ -53,7 +70,10 @@ static struct command c = {
              "       transfer delete [--wait] [--trash] PATH...\n"
              "       transfer list\n"
              "       transfer show [--files] ID\n"
-             "       transfer pause|resume|cancel ID",
+             "       transfer pause|resume|cancel ID\n"
+             "       transfer cancel --remove ID\n"
+             "       transfer undo [--wait] ID\n"
+             "       transfer sums ID",
     .about = "Copies, moves and deletes through the transfer service (transferk): the\n"
              "same queue as Files and the Transfers window. A file that fails is set\n"
              "aside with its reason and the rest goes on; a copy survives a power cut.\n"
@@ -65,13 +85,16 @@ static struct command c = {
              "                  replace, skip. Default: your setting (Settings >\n"
              "                  Storage, \"When a name is taken\")\n"
              "  --trash         delete: into the Trash instead of for good\n"
-             "  --files         show: every file of the job, not only those waiting",
+             "  --files         show: every file of the job, not only those waiting\n"
+             "  --remove        cancel: then undo what the job made\n"
+             "undo takes an ended job back (a changed file is left as it is, and\n"
+             "listed); sums prints its checksums as a b2sum list (b2sum -c checks it).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
 
 /* The options, as typed. */
 static struct {
-    bool wait, verify, trash, files;
+    bool wait, verify, trash, files, remove;
     int  conflicts;                     /* enum tj_conflict, -1: the setting */
     const char *service;                /* --service=NAME, NULL: the session's */
     const char *trash_at;               /* --trash-at=DIR (tests), NULL: home's */
@@ -143,6 +166,9 @@ static const char *reason_word(unsigned reason)
     case TJ_REASON_SAME_NAME: return "same-name";
     case TJ_REASON_BAD_NAME:  return "bad-name";
     case TJ_REASON_UNREAD:    return "unread";
+    case TJ_REASON_STOPPED:   return "stopped";
+    case TJ_REASON_CHANGED:   return "changed";
+    case TJ_REASON_NOT_EMPTY: return "not-empty";
     default:                  return "?";
     }
 }
@@ -158,7 +184,7 @@ static const char *file_state_word(unsigned state)
 }
 
 static const char *const done_words[] = {
-    "created", "replaced", "skipped", "merged", "moved", "found",
+    "created", "replaced", "skipped", "merged", "moved", "found", "deleted", "by-you",
 };
 
 /* Strictly a job id: digits only, not 0. */
@@ -230,6 +256,11 @@ static void json_record(const char *key, const struct tx_job_record *r)
     json_uint(&c, "warnings", r->warnings);
     json_uint(&c, "agent", r->agent);
     json_string(&c, "why", r->text);
+    json_bool(&c, "undoable", (r->history & TX_HISTORY_UNDOABLE) != 0);
+    json_uint(&c, "undone_by", r->undone_by);   /* 0: not undone       */
+    json_uint(&c, "undoes", r->undoes);         /* 0: not an undo      */
+    json_bool(&c, "remove_after_cancel", (r->history & TX_HISTORY_REMOVE) != 0);
+    json_uint(&c, "items_left", r->items_left);
     json_end_object(&c);
 }
 
@@ -289,6 +320,10 @@ static void do_list(struct tc_client *client)
                 command_print(&c, ", %u wait for you", r->items_aside);
             if (r->text[0] != '\0')
                 command_print(&c, " - %s", r->text);
+            if (r->undoes != 0)
+                command_print(&c, " (undoes job %llu)", (unsigned long long)r->undoes);
+            if (r->undone_by != 0)
+                command_print(&c, " (undone by job %llu)", (unsigned long long)r->undone_by);
             command_print(&c, "\n");
         }
     }
@@ -451,6 +486,55 @@ static void show_files(struct tc_client *client, uint64_t job)
     free(all);
 }
 
+/* What an ended undo left as it was (TX_LEFT), each with where it is and
+ * why: the person decides what to do with them. How many it listed. */
+static uint32_t show_left(struct tc_client *client, uint64_t job)
+{
+    uint32_t from = 0, shown = 0;
+    if (c.json)
+        json_array(&c, "left");
+    do {
+        struct tx_item_record *items = NULL;
+        uint32_t count = 0, next = 0;
+        struct tx_reply r;
+        int err = tc_left(client, job, from, &items, &count, &next, &r);
+        if (err < 0) {
+            refused("can't read what the undo left", err, &r);
+            break;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            char why[160];
+            tp_reason_text(items[i].reason, items[i].error, error_name, why, sizeof why);
+            if (c.json) {
+                json_object(&c, NULL);
+                json_uint(&c, "item", items[i].item);
+                json_string(&c, "path", items[i].path);
+                json_string(&c, "kind", kind_word(items[i].kind));
+                json_string(&c, "reason", reason_word(items[i].reason));
+                json_int(&c, "errno", items[i].error);
+                json_string(&c, "why", why);
+                json_end_object(&c);
+            } else {
+                if (shown == 0)
+                    command_print(&c, "Left as they were:\n");
+                command_print(&c, "  %s%s - %s\n", items[i].path,
+                              items[i].kind == TJ_DIR ? "/" : "", why);
+            }
+            shown++;
+        }
+        free(items);
+        from = next;
+    } while (from != 0);
+    if (c.json)
+        json_end_array(&c);
+    return shown;
+}
+
+static bool ended_state(unsigned state)
+{
+    return state == TX_FINISHED || state == TX_CANCELLED || state == TX_FAILED;
+}
+
 static void do_show(struct tc_client *client, uint64_t job)
 {
     struct tx_job_record *recs = NULL;
@@ -492,23 +576,37 @@ static void do_show(struct tc_client *client, uint64_t job)
             command_print(&c, "  Waiting for you: %u\n", r->items_aside);
         if (r->agent != 0)
             command_print(&c, "  Asked by agent %u\n", r->agent);
+        if (r->undoes != 0)
+            command_print(&c, "  Undoes job %llu\n", (unsigned long long)r->undoes);
+        if (r->undone_by != 0)
+            command_print(&c, "  Undone by job %llu\n", (unsigned long long)r->undone_by);
+        else if (r->history & TX_HISTORY_UNDOABLE)
+            command_print(&c, "  Can be undone: transfer undo %llu\n",
+                          (unsigned long long)r->job);
+        if (r->history & TX_HISTORY_REMOVE)
+            command_print(&c, "  Cancelling; then what it made is removed\n");
     }
     bool waiting = r->items_aside > 0;
+    bool left = r->undoes != 0 && ended_state(r->state) && r->items_left > 0;
     free(recs);
     if (opt.files)
         show_files(client, job);
     else if (waiting || c.json)
         show_waiting(client, job);
+    if (left)
+        show_left(client, job);
 }
 
 static void do_control(struct tc_client *client, const char *action, uint64_t job)
 {
     uint16_t type = strcmp(action, "pause") == 0    ? TX_PAUSE
                     : strcmp(action, "resume") == 0 ? TX_RESUME
+                    : opt.remove                    ? TX_CANCEL_REMOVE
                                                     : TX_CANCEL;
     const char *done = type == TX_PAUSE ? "Paused" : type == TX_RESUME ? "Resumed" : "Cancelled";
     if (c.preview) {
-        command_print(&c, "Would %s job %llu.\n", action, (unsigned long long)job);
+        command_print(&c, "Would %s job %llu%s.\n", action, (unsigned long long)job,
+                      opt.remove ? " and then undo what it made" : "");
         return;
     }
     struct tx_reply r;
@@ -521,10 +619,194 @@ static void do_control(struct tc_client *client, const char *action, uint64_t jo
     }
     if (c.json) {
         json_uint(&c, "job", job);
-        json_string(&c, "result", action);
+        json_string(&c, "result", opt.remove ? "cancel-and-remove" : action);
+        if (type == TX_CANCEL_REMOVE && r.count > 0)
+            json_uint(&c, "undo", r.job);       /* it had ended: undone now */
+    } else if (type == TX_CANCEL_REMOVE && r.count > 0) {
+        command_print(&c, "Job %llu had ended: undoing it (job %llu).\n",
+                      (unsigned long long)job, (unsigned long long)r.job);
+    } else if (type == TX_CANCEL_REMOVE) {
+        command_print(&c, "Cancelling job %llu; then what it made is removed "
+                          "(transfer list shows the undo).\n", (unsigned long long)job);
     } else {
         command_print(&c, "%s job %llu.\n", done, (unsigned long long)job);
     }
+}
+
+/* ------------------------------------------------------ undo and sums -- */
+
+/* Follow an undo to its end: the jobs that undo `job` and, after an undo
+ * of a copy, the one that puts the replaced files back (it undoes the
+ * undo). Ctrl+C stops following, not the undo. True if it ended. */
+#define FOLLOW_MAX 64
+static bool follow_undo(struct tc_client *client, uint64_t job, uint64_t *ids, uint32_t *n)
+{
+    struct tx_reply r;
+    if (tc_watch(client, true, &r) < 0)
+        r.count = 0;                    /* (no events: it reads every second) */
+    ids[0] = job;
+    *n = 1;
+    for (;;) {
+        struct tx_job_record *recs = NULL;
+        uint32_t count = 0;
+        if (fetch_jobs(client, &recs, &count) < 0)
+            return false;
+        bool open = false;
+        /* (an undo of an undo appears after it: a few rounds over the
+         * list take in the whole chain) */
+        for (int round = 0; round < 3; round++)
+            for (uint32_t i = 0; i < count; i++)
+                for (uint32_t k = 0; k < *n && *n < FOLLOW_MAX; k++)
+                    if (recs[i].undoes == ids[k] && recs[i].job != ids[k]) {
+                        bool known = false;
+                        for (uint32_t m = 0; m < *n; m++)
+                            known |= ids[m] == recs[i].job;
+                        if (!known)
+                            ids[(*n)++] = recs[i].job;
+                        break;
+                    }
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t k = 1; k < *n; k++)
+                if (recs[i].job == ids[k] && !ended_state(recs[i].state) &&
+                    recs[i].state != TX_WAITING)
+                    open = true;
+        free(recs);
+        if (!open && *n > 1)
+            return true;
+        if (interrupted) {
+            command_error(&c, 0, "stopped following; the undo goes on (transfer list shows it)");
+            return false;
+        }
+        int err = tc_wait(client, 1000);
+        if (err < 0 && err != -ETIMEDOUT && err != -EINTR)
+            return false;
+    }
+}
+
+static void do_undo(struct tc_client *client, uint64_t job)
+{
+    if (c.preview) {
+        command_print(&c, "Would undo job %llu.\n", (unsigned long long)job);
+        return;
+    }
+    struct tx_reply r;
+    int err = tc_control(client, TX_UNDO, job, &r);
+    if (err < 0) {
+        char what[48];
+        snprintf(what, sizeof what, "can't undo job %llu", (unsigned long long)job);
+        refused(what, err, &r);
+        return;
+    }
+    if (!opt.wait) {
+        if (c.json) {
+            json_uint(&c, "job", job);
+            json_uint(&c, "undo", r.job);
+            json_uint(&c, "undo_jobs", r.count);
+        } else {
+            command_print(&c, "Undoing job %llu (job %llu%s); transfer show %llu says what it "
+                              "left.\n", (unsigned long long)job, (unsigned long long)r.job,
+                          r.count > 1 ? " and more" : "", (unsigned long long)r.job);
+        }
+        return;
+    }
+    if (signal_handle(SIGINT, on_interrupt, 0) < 0)
+        command_error(&c, 0, "Ctrl+C can't be caught: it stops the command");
+    uint64_t ids[FOLLOW_MAX];
+    uint32_t n = 0;
+    bool ended = follow_undo(client, job, ids, &n);
+    struct tx_job_record *recs = NULL;
+    uint32_t count = 0;
+    if (fetch_jobs(client, &recs, &count) < 0)
+        return;
+    uint32_t left = 0;
+    if (c.json) {
+        json_uint(&c, "job", job);
+        json_bool(&c, "ended", ended);
+        json_array(&c, "undo_jobs");
+    }
+    for (uint32_t k = 1; k < n; k++)
+        for (uint32_t i = 0; i < count; i++) {
+            const struct tx_job_record *u = &recs[i];
+            if (u->job != ids[k])
+                continue;
+            if (c.json) {
+                json_object(&c, NULL);
+                json_uint(&c, "job", u->job);
+                json_uint(&c, "undoes", u->undoes);
+                json_string(&c, "op", op_word(u->op, u->flags));
+                json_string(&c, "state", state_word(u->state));
+                json_uint(&c, "items_done", u->items_done);
+                json_uint(&c, "items_left", u->items_left);
+                json_uint(&c, "items_waiting", u->items_aside);
+            } else if (u->undoes == job) {
+                command_print(&c, "Job %llu undid job %llu: %s, %u of %u items.\n",
+                              (unsigned long long)u->job, (unsigned long long)job,
+                              state_word(u->state), u->items_done, u->items_total);
+            } else {
+                command_print(&c, "Job %llu put back what job %llu had replaced: %s, %u of %u "
+                                  "items.\n", (unsigned long long)u->job,
+                              (unsigned long long)job, state_word(u->state), u->items_done,
+                              u->items_total);
+            }
+            if (ended_state(u->state) && u->items_left > 0)
+                left += show_left(client, u->job);
+            if (u->state == TX_WAITING && !c.json)
+                command_print(&c, "  %u wait for you in Transfers.\n", u->items_aside);
+            if (c.json)
+                json_end_object(&c);
+        }
+    if (c.json)
+        json_end_array(&c);
+    free(recs);
+    if (left > 0)
+        command_error(&c, 0, "%u item%s left as %s: not everything was undone", left,
+                      left == 1 ? "" : "s", left == 1 ? "it was" : "they were");
+}
+
+/* An ended job's checksums as a b2sum list, on standard output. */
+static void do_sums(struct tc_client *client, uint64_t job)
+{
+    uint32_t from = 0, lines = 0;
+    if (c.json)
+        json_array(&c, "sums");
+    do {
+        struct tx_sum_record *sums = NULL;
+        uint32_t count = 0, next = 0;
+        struct tx_reply r;
+        int err = tc_sums(client, job, from, &sums, &count, &next, &r);
+        if (err < 0) {
+            char what[48];
+            snprintf(what, sizeof what, "no checksums of job %llu", (unsigned long long)job);
+            refused(what, err, &r);
+            break;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            char line[TL_LINE_MAX];
+            int n = tl_line(sums[i].sum, sums[i].path, line, sizeof line);
+            if (n < 0)
+                continue;               /* (a path transferk can't send) */
+            if (c.json) {
+                char hex[2 * TJ_SUM_SIZE + 1];
+                for (int b = 0; b < TJ_SUM_SIZE; b++)
+                    snprintf(hex + 2 * b, 3, "%02x", sums[i].sum[b]);
+                json_object(&c, NULL);
+                json_uint(&c, "item", sums[i].item);
+                json_string(&c, "path", sums[i].path);
+                json_string(&c, "blake2b", hex);
+                json_end_object(&c);
+            } else {
+                command_print(&c, "%s", line);
+            }
+            lines++;
+        }
+        free(sums);
+        from = next;
+    } while (from != 0);
+    if (c.json)
+        json_end_array(&c);
+    else if (lines == 0 && c.status == 0)
+        command_error(&c, -ENOENT, "job %llu has no checksums (a delete, or a move by "
+                                   "renaming, reads no file)", (unsigned long long)job);
 }
 
 /* --------------------------------------------- copy, move and delete -- */
@@ -950,6 +1232,88 @@ static int ctrl_c_cancels(const char *dir, const char *name, const char *service
     return failures;
 }
 
+/* TR5: a copy's checksums as a b2sum list; its undo leaves a file
+ * changed since, says so and exits 1; undone once only; cancel --remove
+ * on an ended job undoes it; a delete for good can't be undone. */
+static int undo_and_sums(const char *dir, const char *service)
+{
+    int failures = 0;
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], y[FILE_PATH_MAX];
+    char dx[FILE_PATH_MAX], dy[FILE_PATH_MAX], idw[24], out[4096], want[TL_LINE_MAX];
+    snprintf(src, sizeof src, "%s/u-src", dir);
+    snprintf(dst, sizeof dst, "%s/u-dst", dir);
+    snprintf(x, sizeof x, "%s/x.txt", src);
+    snprintf(y, sizeof y, "%s/y.txt", src);
+    snprintf(dx, sizeof dx, "%s/x.txt", dst);
+    snprintf(dy, sizeof dy, "%s/y.txt", dst);
+    COMMAND_CHECK(failures, dir_create(src) == 0 && dir_create(dst) == 0 &&
+                            file_save_atomic(x, "xx", 2) == 0 &&
+                            file_save_atomic(y, "yyy", 3) == 0, "undo: make the files");
+    const char *copy[] = { "transfer", service, "--json", "copy", "--wait", x, y, dst };
+    COMMAND_CHECK(failures, command_run_capture(copy, 8, out, sizeof out) == 0 &&
+                            exists(dx) && exists(dy), "undo: the copy");
+    uint64_t job = job_in(out);
+    snprintf(idw, sizeof idw, "%llu", (unsigned long long)job);
+
+    /* Its checksums: b2sum lines, BLAKE2b-512 of what was copied. */
+    const char *sums[] = { "transfer", service, "sums", idw };
+    uint8_t sum[TJ_SUM_SIZE];
+    blake2b("xx", 2, sum);
+    COMMAND_CHECK(failures, tl_line(sum, "x.txt", want, sizeof want) > 0 &&
+                            command_run_capture(sums, 4, out, sizeof out) == 0 &&
+                            command_contains(out, want), "sums: a b2sum line per file");
+    const char *sums_json[] = { "transfer", service, "--json", "sums", idw };
+    COMMAND_CHECK(failures, command_run_capture(sums_json, 5, out, sizeof out) == 0 &&
+                            command_contains(out, "\"path\":\"y.txt\"") &&
+                            command_contains(out, "\"blake2b\":\""), "sums --json");
+
+    /* The person changes one copy; the undo leaves it, says so, exit 1. */
+    COMMAND_CHECK(failures, file_save_atomic(dx, "XX!", 3) == 0, "undo: change a copy");
+    const char *show[] = { "transfer", service, "show", idw };
+    COMMAND_CHECK(failures, command_run_capture(show, 4, out, sizeof out) == 0 &&
+                            command_contains(out, "Can be undone"), "show: can be undone");
+    const char *undo[] = { "transfer", service, "undo", "--wait", idw };
+    COMMAND_CHECK(failures, command_run_capture(undo, 5, out, sizeof out) == 1 &&
+                            command_contains(out, "undid job") &&
+                            command_contains(out, "Left as they were") &&
+                            command_contains(out, dx) && command_contains(out, "changed") &&
+                            exists(dx) && !exists(dy) && exists(x) && exists(y),
+                  "undo --wait: the changed copy left and listed, exit 1");
+    COMMAND_CHECK(failures, command_run_capture(show, 4, out, sizeof out) == 0 &&
+                            command_contains(out, "Undone by job"), "show: undone");
+    COMMAND_CHECK(failures, command_run_capture(undo, 5, out, sizeof out) == 1 &&
+                            command_contains(out, "already"), "undo twice: refused");
+
+    /* cancel --remove of an ended job: its undo. */
+    const char *again[] = { "transfer", service, "--json", "copy", "--wait", y, dst };
+    COMMAND_CHECK(failures, command_run_capture(again, 7, out, sizeof out) == 0 && exists(dy),
+                  "copy again");
+    snprintf(idw, sizeof idw, "%llu", (unsigned long long)job_in(out));
+    const char *remove[] = { "transfer", service, "cancel", "--remove", idw };
+    COMMAND_CHECK(failures, command_run_capture(remove, 5, out, sizeof out) == 0 &&
+                            command_contains(out, "had ended: undoing it"),
+                  "cancel --remove of an ended job undoes it");
+    for (int i = 0; i < 100 && exists(dy); i++)
+        sleep_ms(50);
+    COMMAND_CHECK(failures, !exists(dy) && exists(y), "... and the copy goes");
+
+    /* A delete for good: no undo, no checksums; --remove only with cancel. */
+    const char *del[] = { "transfer", service, "--json", "delete", "--wait", dx };
+    COMMAND_CHECK(failures, command_run_capture(del, 6, out, sizeof out) == 0 && !exists(dx),
+                  "delete");
+    snprintf(idw, sizeof idw, "%llu", (unsigned long long)job_in(out));
+    const char *undo_del[] = { "transfer", service, "undo", idw };
+    COMMAND_CHECK(failures, command_run_capture(undo_del, 4, out, sizeof out) == 1 &&
+                            command_contains(out, "for good"), "a delete can't be undone");
+    const char *sums_del[] = { "transfer", service, "sums", idw };
+    COMMAND_CHECK(failures, command_run_capture(sums_del, 4, out, sizeof out) == 1 &&
+                            command_contains(out, "no checksums"), "a delete has no sums");
+    const char *misplaced[] = { "transfer", "pause", "--remove", idw };
+    COMMAND_CHECK(failures, command_run_capture(misplaced, 4, out, sizeof out) == 2,
+                  "--remove is for cancel");
+    return failures;
+}
+
 static int selftest(void)
 {
     int failures = 0;
@@ -1086,6 +1450,7 @@ static int selftest(void)
         const char *erase[] = { "transfer", service, trash_at, "delete", "--wait", path };
         COMMAND_CHECK(failures, command_run_capture(erase, 6, out, sizeof out) == 0 &&
                                 !exists(path) && !exists(note), "an erase from the Trash");
+        failures += undo_and_sums(dir, service);
         /* Wrong paths: said, the job not made. */
         snprintf(path, sizeof path, "%s/nothing", dir);
         const char *gone[] = { "transfer", service, "copy", path, dst };
@@ -1135,6 +1500,8 @@ int main(int argc, char **argv)
             opt.trash = true;
         } else if (options && strcmp(w, "--files") == 0) {
             opt.files = true;
+        } else if (options && strcmp(w, "--remove") == 0) {
+            opt.remove = true;
         } else if (options && strncmp(w, "--conflicts=", 12) == 0) {
             opt.conflicts = -1;
             for (unsigned k = 0; k < CONFLICT_WORDS; k++)
@@ -1159,22 +1526,28 @@ int main(int argc, char **argv)
     if (count == 0) {
         free(words);
         return command_usage(&c, "say what to do: copy, move, delete, list, show, pause, "
-                             "resume or cancel");
+                             "resume, cancel, undo or sums");
     }
     const char *action = words[0];
     bool work = strcmp(action, "copy") == 0 || strcmp(action, "move") == 0 ||
                 strcmp(action, "delete") == 0;
     bool control = strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0 ||
                    strcmp(action, "cancel") == 0;
-    bool reading = strcmp(action, "list") == 0 || strcmp(action, "show") == 0;
+    bool reading = strcmp(action, "list") == 0 || strcmp(action, "show") == 0 ||
+                   strcmp(action, "sums") == 0;
+    bool undo = strcmp(action, "undo") == 0;
     /* Options that make no sense for the action are refused, not ignored. */
     if (opt.trash_at != NULL && opt.service == NULL) {
         free(words);
         return command_usage(&c, "--trash-at goes with --service (for tests)");
     }
     const char *misplaced = NULL;
-    if (!work && (opt.wait || opt.conflicts >= 0))
-        misplaced = opt.wait ? "--wait" : "--conflicts";
+    if (!work && opt.conflicts >= 0)
+        misplaced = "--conflicts";
+    else if (!work && !undo && opt.wait)
+        misplaced = "--wait";
+    else if (opt.remove && strcmp(action, "cancel") != 0)
+        misplaced = "--remove";
     else if (opt.verify && strcmp(action, "copy") != 0)
         misplaced = "--verify";
     else if (opt.trash && strcmp(action, "delete") != 0)
@@ -1188,7 +1561,7 @@ int main(int argc, char **argv)
         return command_usage(&c, "%s isn't for %s", misplaced, action);
     }
     uint64_t job = 0;
-    if (!work && !control && !reading) {
+    if (!work && !control && !reading && !undo) {
         free(words);
         return command_usage(&c, "no action \"%s\"", action);
     }
@@ -1196,7 +1569,8 @@ int main(int argc, char **argv)
         free(words);
         return command_usage(&c, "list takes no more words");
     }
-    if ((control || strcmp(action, "show") == 0) && (count != 2 || !parse_id(words[1], &job))) {
+    if ((control || undo || strcmp(action, "show") == 0 || strcmp(action, "sums") == 0) &&
+        (count != 2 || !parse_id(words[1], &job))) {
         free(words);
         return command_usage(&c, "%s needs one job number (transfer list shows them)", action);
     }
@@ -1213,6 +1587,8 @@ int main(int argc, char **argv)
         do_work(action, words + 1, count - 1);
     } else if (control && c.preview) {
         do_control(NULL, action, job);
+    } else if (undo && c.preview) {
+        do_undo(NULL, job);
     } else {
         struct tc_client client;
         if (connect(&client) == 0) {
@@ -1220,6 +1596,10 @@ int main(int argc, char **argv)
                 do_list(&client);
             else if (strcmp(action, "show") == 0)
                 do_show(&client, job);
+            else if (strcmp(action, "sums") == 0)
+                do_sums(&client, job);
+            else if (undo)
+                do_undo(&client, job);
             else
                 do_control(&client, action, job);
             tc_close(&client);

@@ -11,6 +11,7 @@
 #include <string.h>
 #include "transfer/journal.h"
 #include "transfer/policy.h"
+#include "transfer/sumlist.h"
 
 static int failures, checks;
 
@@ -642,8 +643,36 @@ static void test_sums_and_undo(void)
     }
 }
 
+/* TR5: b2sum lines (sumlist.c), plain and escaped as GNU b2sum does. */
+static void test_sum_lines(void)
+{
+    uint8_t sum[TJ_SUM_SIZE];
+    for (int i = 0; i < TJ_SUM_SIZE; i++)
+        sum[i] = (uint8_t)(i * 17);
+    char hex[2 * TJ_SUM_SIZE + 1];
+    for (int i = 0; i < TJ_SUM_SIZE; i++)
+        snprintf(hex + 2 * i, 3, "%02x", sum[i]);
+    char line[TL_LINE_MAX], want[TL_LINE_MAX];
+    snprintf(want, sizeof want, "%s  photos/a b.jpg\n", hex);
+    CHECK(tl_line(sum, "photos/a b.jpg", line, sizeof line) == (int)strlen(want) &&
+          strcmp(line, want) == 0);
+    snprintf(want, sizeof want, "\\%s  a\\\\b\\nc\\rd\n", hex);
+    CHECK(tl_line(sum, "a\\b\nc\rd", line, sizeof line) == (int)strlen(want) &&
+          strcmp(line, want) == 0);
+    /* Limits: empty, too small (by one), the longest escaped path fits. */
+    CHECK(tl_line(sum, "", line, sizeof line) == -EINVAL);
+    size_t need = strlen("x") + 2 * TJ_SUM_SIZE + 3;
+    CHECK(tl_line(sum, "x", line, need) == -ENAMETOOLONG);
+    CHECK(tl_line(sum, "x", line, need + 1) == (int)need);
+    char worst[TJ_PATH_MAX];
+    memset(worst, '\n', sizeof worst - 1);
+    worst[sizeof worst - 1] = '\0';
+    CHECK(tl_line(sum, worst, line, sizeof line) > 0);
+}
+
 int main(void)
 {
+    test_sum_lines();
     test_paths();
     test_rules();
     test_round_trip();
