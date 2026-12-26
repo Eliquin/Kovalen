@@ -554,6 +554,9 @@ you, Queued, History) with the chosen section's jobs under them; on the
 right the chosen job's numbers, its Pause and Cancel, the set-aside
 files grouped by reason with a decision "for all", and the job's files,
 each with its own state and buttons. **The other files always go on.**
+The owner approved the window as built (26 December 2026), with one
+change from the drawing: the chosen section's jobs are listed in the
+sidebar, under the sections.
 
 **Per file** (the owner's words, 26 December 2026):
 
