@@ -113,18 +113,35 @@ struct tx_job_new {
     uint8_t  op;                    /* enum tj_op                        */
     uint8_t  conflict;              /* enum tj_conflict (the rule)       */
     uint16_t reserved;
-    uint32_t flags;                 /* TJ_VERIFY                         */
+    uint32_t flags;                 /* TJ_VERIFY, TJ_TRASH, TJ_RESTORE   */
 };
 
 /* Paths in shared memory: `count` sources after the destination, each a
  * NUL-ended absolute path (TJ_PATH_MAX at most with its NUL), `bytes`
  * bytes of text in all, straight after this header. For a delete the
- * destination is "". */
+ * destination is "".
+ *
+ * The Trash (TR4; docs/TRANSFERS.md 14), only ever the person's own:
+ *   TJ_TRASH on a move: the destination is "" (transferk puts the items
+ *     in the person's Trash, a note for each); the sources aren't in it.
+ *   TJ_RESTORE on a move: every source is directly in the Trash; after
+ *     the sources come `count` names, each one's name at the destination
+ *     ("" its own). A destination that has gone is made again.
+ *   TJ_TRASH on a delete: every source is directly in the Trash (Empty
+ *     Trash); the notes go with them.
+ * Anything else: -EINVAL, TX_RULE_TRASH; no Trash at all: -ENOENT,
+ * TX_RULE_TRASH. */
 struct tx_paths {
     uint32_t count;                 /* sources                           */
     uint32_t bytes;                 /* text after the header             */
 };
-#define TX_PATHS_MAX_BYTES  (sizeof(struct tx_paths) + (TJ_SOURCES_MAX + 1u) * TJ_PATH_MAX)
+/* A job's sources come from at most this many folders: each folder holds
+ * open handles while the job runs, and a program has 128 (struct
+ * te_engine's base_owner). Files and the desktop give one folder's
+ * selection; the client library splits a longer list by folder. */
+#define TX_SOURCE_FOLDERS_MAX  8
+#define TX_PATHS_MAX_BYTES  (sizeof(struct tx_paths) + (TJ_SOURCES_MAX + 1u) * TJ_PATH_MAX + \
+                             TJ_SOURCES_MAX * TJ_NAME_MAX)
 
 struct tx_job_ref {
     struct tx_header header;
@@ -189,6 +206,12 @@ enum tx_rule {
     TX_RULE_NOT_ALLOWED,            /* that decision isn't offered for
                                        this file                         */
     TX_RULE_NO_HELLO,               /* TX_HELLO first                    */
+    TX_RULE_TRASH,                  /* the Trash: only the person's own,
+                                       as struct tx_paths says (TR4)     */
+    TX_RULE_FOLDERS,                /* sources from more than
+                                       TX_SOURCE_FOLDERS_MAX folders: one
+                                       job per folder (TR4)              */
+    TX_RULE_LAST = TX_RULE_FOLDERS,
 };
 
 /* A job's state, as transferk shows it. */
@@ -259,7 +282,13 @@ enum tx_filter {
     TX_FILTER_LEFT = 1,             /* still to do (TJ_WAITING)          */
     TX_FILTER_ASIDE = 2,            /* set aside: waiting for you, or
                                        skipped by you (Undo takes it back) */
-    TX_FILTER_MAX = 2,
+    TX_FILTER_TOPS = 3,             /* the items the job was given, each
+                                       `name` its name at the destination
+                                       (a kept-both name too) and `top`
+                                       its source; also after the job has
+                                       ended (Undo, TR4). The head counts
+                                       only these.                       */
+    TX_FILTER_MAX = 3,
 };
 #define TX_FILES_PER_CALL   256
 
@@ -281,6 +310,7 @@ struct tx_files_head {
 struct tx_file_record {
     uint32_t item;
     uint32_t parent;                /* its folder's item, TJ_NONE at the top */
+    uint32_t top;                   /* the source it came from (its index) */
     uint8_t  state;                 /* enum tj_state                     */
     uint8_t  kind;                  /* enum tj_kind                      */
     uint8_t  done;                  /* TJ_DONE_* (state TJ_DONE)         */

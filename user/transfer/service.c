@@ -58,6 +58,10 @@ struct ts_file {
     int16_t  error;
     uint8_t  later;                     /* sent to the end (main thread)   */
     uint8_t  seen;                      /* filled in                       */
+    uint32_t top;                       /* its source                      */
+    uint32_t dest;                      /* a top item's name at the
+                                         * destination, if not `name`
+                                         * (UINT32_MAX)                     */
 };
 
 struct ts_job {
@@ -101,6 +105,13 @@ struct ts_job {
     uint32_t files_count, files_cap, files_seen, files_left, files_aside;
     char    *names;
     uint32_t names_used, names_cap;
+    /* The top items as the job ended (TX_FILTER_TOPS after the end: the
+     * mirror is gone then). Main thread; `tops_lost`: out of memory. */
+    struct ts_file *tops;
+    uint32_t *top_ids;
+    uint32_t tops_count;
+    char    *top_names;
+    bool     tops_lost;
     bool     engine_ready;              /* under the lock: te_open done, the
                                          * engine may be asked (te_request_*) */
     bool     listed;                    /* under the lock: the walk is done,
@@ -171,10 +182,33 @@ static bool file_aside(const struct ts_file *f)
                        (f->state == TJ_DONE && f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)));
 }
 
+/* Under the lock: `text` into the mirror's names; *at its offset. */
+static bool names_add_locked(struct ts_job *job, const char *text, uint32_t *at)
+{
+    size_t n = strlen(text) + 1;
+    if (job->names_used + n > job->names_cap) {
+        size_t want = job->names_cap ? job->names_cap : 4096;
+        while (job->names_used + n > want)
+            want *= 2;
+        if (want > UINT32_MAX)
+            return false;
+        char *bigger = realloc(job->names, want);
+        if (bigger == NULL)
+            return false;
+        job->names = bigger;
+        job->names_cap = (uint32_t)want;
+    }
+    memcpy(job->names + job->names_used, text, n);
+    *at = job->names_used;
+    job->names_used += (uint32_t)n;
+    return true;
+}
+
 /* Under the lock: item `id` of the files mirror as `now` (its name from
- * `name` the first time). False: out of memory (the mirror is lost). */
+ * `name` the first time; `dest`, a top item's name at the destination,
+ * or NULL). False: out of memory (the mirror is lost). */
 static bool files_put_locked(struct ts_job *job, uint32_t id, const struct ts_file *now,
-                             const char *name)
+                             const char *name, const char *dest)
 {
     if (id >= job->files_cap) {
         uint32_t want = job->files_cap ? job->files_cap : 256;
@@ -189,25 +223,25 @@ static bool files_put_locked(struct ts_job *job, uint32_t id, const struct ts_fi
     while (job->files_count <= id)
         memset(&job->files[job->files_count++], 0, sizeof job->files[0]);
     struct ts_file *f = &job->files[id];
+    /* A top item's name at the destination: a new one (a name kept
+     * twice, "x (2)") is added; the same one again isn't. */
+    uint32_t dest_at = UINT32_MAX;
+    if (f->seen && f->dest != UINT32_MAX)
+        dest_at = f->dest;
+    if (dest != NULL) {
+        const char *was = f->seen ? job->names + (dest_at != UINT32_MAX ? dest_at : f->name)
+                                  : name;
+        if (strcmp(was, dest) != 0 && !names_add_locked(job, dest, &dest_at))
+            return false;
+    }
     if (!f->seen) {
-        size_t n = strlen(name) + 1;
-        if (job->names_used + n > job->names_cap) {
-            size_t want = job->names_cap ? job->names_cap : 4096;
-            while (job->names_used + n > want)
-                want *= 2;
-            if (want > UINT32_MAX)
-                return false;
-            char *bigger = realloc(job->names, want);
-            if (bigger == NULL)
-                return false;
-            job->names = bigger;
-            job->names_cap = (uint32_t)want;
-        }
-        memcpy(job->names + job->names_used, name, n);
+        uint32_t at;
+        if (!names_add_locked(job, name, &at))
+            return false;
         struct ts_file fresh = *now;
-        fresh.name = job->names_used;
+        fresh.name = at;
         fresh.later = 0;
-        job->names_used += (uint32_t)n;
+        fresh.dest = dest_at;
         job->files_seen++;
         *f = fresh;
     } else {
@@ -218,6 +252,7 @@ static bool files_put_locked(struct ts_job *job, uint32_t id, const struct ts_fi
         *f = *now;
         f->name = keep_name;
         f->later = keep_later;
+        f->dest = dest_at;
     }
     f->seen = 1;
     job->files_left += file_left(f);
@@ -253,7 +288,7 @@ static void mirror_change(void *arg, uint32_t id)
     const struct tj_item *it = &job->job.items[id];
     struct ts_file file = {
         .size = it->size, .parent = it->parent, .state = it->state, .kind = it->kind,
-        .done = it->done, .reason = it->reason, .error = (int16_t)it->error,
+        .done = it->done, .reason = it->reason, .error = (int16_t)it->error, .top = it->top,
     };
     const char *name = tj_name(&job->job, id);
     struct tx_item_record rec = { 0 };
@@ -271,7 +306,8 @@ static void mirror_change(void *arg, uint32_t id)
             copy_text(rec.path, sizeof rec.path, tj_name(&job->job, id));
     }
     lock(s);
-    if (!files_put_locked(job, id, &file, name)) {
+    if (!files_put_locked(job, id, &file, name,
+                          it->parent == TJ_NONE ? tj_dest_name(&job->job, id) : NULL)) {
         job->mirror_lost = true;
         unlock(s);
         return;
@@ -333,6 +369,61 @@ static void mirror_rebuild(struct ts_job *job)
     unlock(job->svc);
     for (uint32_t id = 0; id < job->job.count; id++)
         mirror_change(job, id);
+}
+
+/* The job's top items as they are now, kept for TX_FILTER_TOPS after the
+ * job has ended (its mirror is freed then). Main thread, while it owns
+ * `job->job` (no worker runs it): at the end, and for a job read back
+ * already ended. */
+static void tops_keep(struct ts_job *job)
+{
+    const struct tj_job *j = &job->job;
+    uint32_t count = 0;
+    size_t bytes = 0;
+    for (uint32_t id = 0; id < j->count; id++)
+        if (j->items[id].parent == TJ_NONE) {
+            count++;
+            bytes += strlen(tj_dest_name(j, id)) + 1;
+        }
+    struct ts_file *tops = count ? calloc(count, sizeof *tops) : NULL;
+    uint32_t *ids = count ? calloc(count, sizeof *ids) : NULL;
+    char *names = count && bytes <= UINT32_MAX ? malloc(bytes) : NULL;
+    bool lost = count != 0 && (tops == NULL || ids == NULL || names == NULL);
+    if (lost) {
+        free(tops);
+        free(ids);
+        free(names);
+        tops = NULL;
+        ids = NULL;
+        names = NULL;
+        count = 0;
+    }
+    uint32_t n = 0, at = 0;
+    for (uint32_t id = 0; !lost && id < j->count; id++) {
+        const struct tj_item *it = &j->items[id];
+        if (it->parent != TJ_NONE)
+            continue;
+        const char *name = tj_dest_name(j, id);
+        size_t len = strlen(name) + 1;
+        memcpy(names + at, name, len);
+        tops[n] = (struct ts_file){
+            .size = it->size, .parent = TJ_NONE, .name = at, .state = it->state,
+            .kind = it->kind, .done = it->done, .reason = it->reason,
+            .error = (int16_t)it->error, .seen = 1, .top = it->top, .dest = UINT32_MAX,
+        };
+        ids[n++] = id;
+        at += (uint32_t)len;
+    }
+    lock(job->svc);
+    free(job->tops);
+    free(job->top_ids);
+    free(job->top_names);
+    job->tops = tops;
+    job->top_ids = ids;
+    job->top_names = names;
+    job->tops_count = count;
+    job->tops_lost = lost;
+    unlock(job->svc);
 }
 
 /* ---------------------------------------------------- job callbacks -- */
@@ -445,6 +536,9 @@ static void job_free(struct ts_service *s, struct ts_job *job)
     free(job->inbox);
     free(job->files);
     free(job->names);
+    free(job->tops);
+    free(job->top_ids);
+    free(job->top_names);
     free(job->sources);
     free(job);
 }
@@ -556,6 +650,8 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
         job->fs_owner = NULL;
         job->fs = NULL;
     }
+    if (job->job_live)
+        tops_keep(job);
     lock(s);
     mirror_clear_locked(job);
     free(job->inbox);
@@ -854,6 +950,70 @@ static bool send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
 
 /* --------------------------------------------------------- requests -- */
 
+/* How many folders the sources are in, counted up to one past
+ * TX_SOURCE_FOLDERS_MAX (no more is needed). */
+static uint32_t source_folders(const char *const *sources, uint32_t count)
+{
+    const char *seen[TX_SOURCE_FOLDERS_MAX + 1];
+    size_t seen_len[TX_SOURCE_FOLDERS_MAX + 1];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count && n <= TX_SOURCE_FOLDERS_MAX; i++) {
+        const char *slash = strrchr(sources[i], '/');
+        size_t len = slash != NULL ? (size_t)(slash - sources[i]) : 0;
+        bool known = false;
+        for (uint32_t k = n; k-- > 0 && !known;)
+            known = seen_len[k] == len && strncmp(seen[k], sources[i], len) == 0;
+        if (!known) {
+            seen[n] = sources[i];
+            seen_len[n++] = len;
+        }
+    }
+    return n;
+}
+
+/* Is `path` directly in `folder`? */
+static bool directly_in(const char *path, const char *folder)
+{
+    size_t n = strlen(folder);
+    return strncmp(path, folder, n) == 0 && path[n] == '/' && path[n + 1] != '\0' &&
+           strchr(path + n + 1, '/') == NULL;
+}
+
+/* TJ_TRASH and TJ_RESTORE only ever touch the person's own Trash (struct
+ * tx_paths), so a program can't use them to put notes elsewhere or to
+ * move things out of a folder that isn't the Trash as a "restore". NULL,
+ * or why not (the reply's words). */
+static const char *trash_rules(const struct ts_service *s, const struct tx_job_new *m,
+                               const char *dest, const char *const *sources,
+                               const char *const *names, uint32_t count)
+{
+    uint32_t flags = m->flags & (TJ_TRASH | TJ_RESTORE);
+    if (flags == 0)
+        return NULL;
+    if (flags == (TJ_TRASH | TJ_RESTORE) || (m->op == TJ_COPY) ||
+        ((flags & TJ_RESTORE) && m->op != TJ_MOVE))
+        return "That isn't a Trash job: Move to Trash, Restore or Empty Trash.";
+    if (m->op == TJ_MOVE && m->conflict != TJ_KEEP_BOTH)
+        return "The Trash keeps both names: its moves use \"keep both\".";
+    for (uint32_t i = 0; i < count; i++) {
+        bool inside = directly_in(sources[i], s->trash_files);
+        if ((flags & TJ_TRASH) && m->op == TJ_MOVE) {
+            if (at_or_below(sources[i], s->trash_root) || at_or_below(s->trash_root, sources[i]))
+                return "That is the Trash, or already in it.";
+        } else if (!inside) {
+            return "Only items in your Trash can be restored or deleted from it.";
+        }
+    }
+    if (flags & TJ_RESTORE) {
+        if (at_or_below(dest, s->trash_root))
+            return "Items can't be restored into the Trash.";
+        for (uint32_t i = 0; i < count; i++)
+            if (names[i][0] != '\0' && !tj_name_ok(names[i]))
+                return "A name to restore as isn't a plain file name.";
+    }
+    return NULL;
+}
+
 static void do_job_new(struct ts_service *s, struct ts_client *c, const struct tx_job_new *m,
                        int attach)
 {
@@ -886,8 +1046,11 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         return;
     }
     const char *p = text + sizeof head, *end = p + head.bytes;
-    const char *paths[TJ_SOURCES_MAX + 1];
-    for (uint32_t i = 0; i <= head.count; i++) {
+    /* The destination, the sources, and a Restore's names after them. */
+    bool restore = (m->flags & TJ_RESTORE) != 0;
+    static const char *paths[2 * TJ_SOURCES_MAX + 1];    /* (main thread only) */
+    uint32_t strings = restore ? 2 * head.count + 1 : head.count + 1;
+    for (uint32_t i = 0; i < strings; i++) {
         const char *nul = memchr(p, '\0', (size_t)(end - p));
         if (nul == NULL || (size_t)(nul - p) >= TJ_PATH_MAX) {
             free(text);
@@ -897,11 +1060,30 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         paths[i] = p;
         p = nul + 1;
     }
-    const char *dest = m->op == TJ_DELETE ? "/" : paths[0];
-    if ((m->op == TJ_DELETE && paths[0][0] != '\0') ||
-        (m->op != TJ_DELETE && !tj_path_ok(dest))) {
+    const char *const *names = restore ? paths + 1 + head.count : NULL;
+    bool to_trash = m->op == TJ_MOVE && (m->flags & TJ_TRASH);
+    const char *dest = m->op == TJ_DELETE ? "/" : to_trash ? s->trash_files : paths[0];
+    if ((m->flags & (TJ_TRASH | TJ_RESTORE)) && s->trash_files[0] == '\0') {
+        free(text);
+        refuse(s, c, rq, -ENOENT, TX_RULE_TRASH, "This account has no Trash.");
+        return;
+    }
+    if (((m->op == TJ_DELETE || to_trash) && paths[0][0] != '\0') ||
+        (m->op != TJ_DELETE && !to_trash && !tj_path_ok(dest))) {
         free(text);
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_PATH, "The destination isn't a clean, whole path.");
+        return;
+    }
+    if (source_folders(paths + 1, head.count) > TX_SOURCE_FOLDERS_MAX) {
+        free(text);
+        refuse(s, c, rq, -E2BIG, TX_RULE_FOLDERS,
+               "A job's items come from at most 8 folders: start one job per folder.");
+        return;
+    }
+    const char *trash_problem = trash_rules(s, m, dest, paths + 1, names, head.count);
+    if (trash_problem != NULL) {
+        free(text);
+        refuse(s, c, rq, -EINVAL, TX_RULE_TRASH, trash_problem);
         return;
     }
     for (uint32_t i = 1; i <= head.count; i++) {
@@ -940,6 +1122,9 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         err = tj_set_who(&job->job, s->uid, 0);
     for (uint32_t i = 1; err == 0 && i <= head.count; i++)
         err = tj_add_source(&job->job, paths[i]);
+    for (uint32_t i = 0; err == 0 && names != NULL && i < head.count; i++)
+        if (names[i][0] != '\0')
+            err = tj_set_source_name(&job->job, i, names[i]);
     free(text);
     if (err == 0)
         err = job_describe(s, job);
@@ -1178,8 +1363,15 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
         return;
     }
     settle(s, job);
-    if (ended(job) || !job->job_live) {
-        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "A job that has ended keeps only its summary.");
+    bool tops = m->filter == TX_FILTER_TOPS;
+    bool kept = ended(job) || !job->job_live;    /* only the kept top items */
+    if (kept && !tops) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW,
+               "A job that has ended keeps only its summary and the items it was given.");
+        return;
+    }
+    if (kept && job->tops_lost) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory: the job's items weren't kept.");
         return;
     }
     size_t size = sizeof(struct tx_files_head) + TX_FILES_PER_CALL * sizeof(struct tx_file_record);
@@ -1193,37 +1385,54 @@ static void do_files(struct ts_service *s, struct ts_client *c, const struct tx_
     uint32_t next = 0;
     lock(s);
     uint32_t now = job->engine_ready ? te_item_now(&job->e) : TJ_NONE;
-    head.all = job->files_seen;
-    head.left = job->files_left;
-    head.aside = job->files_aside;
+    if (!tops) {
+        head.all = job->files_seen;
+        head.left = job->files_left;
+        head.aside = job->files_aside;
+    }
     /* Rows by their index in the filtered list: a scan from the top (a
      * million items is a few milliseconds; the window asks for the rows
-     * in sight, a few times a second at most). */
+     * in sight, a few times a second at most). An ended job's top items
+     * come from what was kept. */
+    const struct ts_file *list = kept ? job->tops : job->files;
+    const char *names = kept ? job->top_names : job->names;
+    uint32_t total = kept ? job->tops_count : job->files_count;
     uint32_t row = 0;
-    for (uint32_t id = 0; id < job->files_count; id++) {
-        const struct ts_file *f = &job->files[id];
-        if (!f->seen || (m->filter == TX_FILTER_LEFT && !file_left(f)) ||
+    for (uint32_t i = 0; i < total; i++) {
+        const struct ts_file *f = &list[i];
+        uint32_t id = kept ? job->top_ids[i] : i;
+        if (!f->seen || (tops && f->parent != TJ_NONE) ||
+            (m->filter == TX_FILTER_LEFT && !file_left(f)) ||
             (m->filter == TX_FILTER_ASIDE && !file_aside(f)))
             continue;
-        if (row++ < m->from)
+        if (tops) {
+            head.all++;
+            head.left += file_left(f);
+            head.aside += file_aside(f);
+        }
+        if (row++ < m->from || (next != 0 && tops))
             continue;
         if (head.count == TX_FILES_PER_CALL) {
             next = row - 1;             /* (> 0: at least one came before) */
+            if (tops)
+                continue;               /* (counting the rest)             */
             break;
         }
         struct tx_file_record *o = &out[head.count++];
         memset(o, 0, sizeof *o);
         o->item = id;
         o->parent = f->parent;
+        o->top = f->top;
         o->state = f->state;
         o->kind = f->kind;
         o->done = f->done;
         o->reason = f->reason;
         o->error = f->error;
         o->later = f->later && f->state == TJ_WAITING;
-        o->current = id == now;
+        o->current = !kept && id == now;
         o->size = f->size;
-        copy_text(o->name, sizeof o->name, job->names + f->name);
+        copy_text(o->name, sizeof o->name,
+                  names + (tops && f->dest != UINT32_MAX ? f->dest : f->name));
     }
     unlock(s);
     memcpy(buf, &head, sizeof head);
@@ -1703,6 +1912,7 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
         if (paused)
             s->os->mark_paused(s->os->ctx, id, false);
         job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        tops_keep(job);
         tj_free(&job->job);
         job->job_live = false;
     } else {
@@ -1727,11 +1937,25 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
     return 0;
 }
 
-int ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid)
+int ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid, const char *trash_files)
 {
     memset(s, 0, sizeof *s);
     s->os = os;
     s->uid = uid;
+    /* The Trash's files folder ("" or NULL: none) and the Trash above it
+     * (its notes are there too: nothing goes into it but by the rules). */
+    if (trash_files != NULL && trash_files[0] != '\0') {
+        if (!tj_path_ok(trash_files) || strcmp(trash_files, "/") == 0 ||
+            strlen(trash_files) >= sizeof s->trash_files)
+            return -EINVAL;
+        copy_text(s->trash_files, sizeof s->trash_files, trash_files);
+        copy_text(s->trash_root, sizeof s->trash_root, trash_files);
+        char *slash = strrchr(s->trash_root, '/');
+        if (slash == s->trash_root)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    }
     s->next_id = 1;
     uint64_t ids[TX_JOBS_MAX];
     bool paused[TX_JOBS_MAX];

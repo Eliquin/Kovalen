@@ -445,6 +445,8 @@ static void test_model(void)
     CHECK(tw_row(&t, 0)->item == 6 && tw_row(&t, 1)->item == 7 && tw_row(&t, 2) == NULL);
     tw_set_filter(&t, 9);                           /* no such filter: ignored */
     CHECK(t.filter == TX_FILTER_ASIDE);
+    tw_set_filter(&t, TX_FILTER_TOPS);              /* Files' Undo filter: not here */
+    CHECK(t.filter == TX_FILTER_ASIDE);
     tw_set_filter(&t, TX_FILTER_ALL);
     /* The rows in sight: a long list read from the first row in sight. */
     while (fake.files_count < FAKE_FILES)

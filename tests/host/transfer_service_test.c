@@ -20,6 +20,9 @@
  *   - a program that went is dropped; the 33rd program is refused.
  */
 #define TRANSFER_FUZZ                   /* the engine test's main left out */
+#ifndef TRANSFER_SERVICE_FUZZ
+#define TRANSFER_TRASH_HELPERS          /* its Trash helpers kept (TR4)    */
+#endif
 #include "transfer_engine_test.c"
 #include "transfer/service.h"
 
@@ -546,7 +549,7 @@ static void test_who_may_ask(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
 
     /* No hello: nowhere to answer, nothing served. */
     struct prog p = program(&s, ME, 0, PID);
@@ -630,7 +633,7 @@ static void test_job_new_checks(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = TJ_COPY, .conflict = TJ_ASK };
@@ -722,7 +725,7 @@ static void test_conflict_decided(void)
     put_dir("/a/dst/src");
     put_file("/a/dst/src/two.txt", "old", 50);
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 1 };
@@ -790,7 +793,7 @@ static void test_pause_resume_cancel(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     /* Made without a tick in between, then paused while still queued. */
@@ -826,7 +829,7 @@ static void test_pause_resume_cancel(void)
     ts_stop(&s);
 
     /* A restart: the cancelled job is listed as ended. */
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     CHECK(state_of(&p, third, NULL) == TX_CANCELLED);
@@ -841,7 +844,7 @@ static void test_restart_resumes(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     /* (Before a job runs: the in-memory disk isn't for two threads.) */
@@ -895,7 +898,7 @@ static void test_restart_resumes(void)
     f->paused = true;
     tj_free(&held);
 
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     CHECK(s.refused == 3);              /* the three bad ones, left alone */
     CHECK(jfile(50, false) != NULL && jfile(51, false) != NULL);
     CHECK(s.next_id == e + 1);
@@ -937,7 +940,7 @@ static void test_two_disks_and_progress(void)
     put_dir("/b/src");
     put_big("/b/src/big.bin", 1 << 20);
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     struct tx_watch w = { .header = { .type = TX_WATCH }, .on = 1 };
@@ -980,7 +983,7 @@ static void test_ended_jobs_pruned(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     int made = 0;
@@ -1046,7 +1049,7 @@ static void test_hostile_journals_at_start(void)
     f->size = strlen(f->data);
 
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     CHECK(s.refused == 5);
     CHECK(s.job_count == 1);
     CHECK(s.next_id == 41);
@@ -1083,7 +1086,7 @@ static void test_programs_come_and_go(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog gone[TX_CLIENTS_MAX];
     for (int i = 0; i < TX_CLIENTS_MAX; i++) {
         gone[i] = program(&s, ME, 0, 1000 + i);
@@ -1120,7 +1123,7 @@ static void test_pause_while_opening(void)
 {
     svc_world();
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     /* Twice: held before te_open starts (it sets the engine up afresh,
@@ -1231,7 +1234,7 @@ static void test_file_act_waits_for_the_walk(void)
     CHECK(tj_add_item(&j, d, 0, TJ_FILE, 3, 100, "one.txt", &one) == 0);
     plant(5, &j, true);                         /* (no "walked": cut short) */
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0 && s.job_count == 1);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0 && s.job_count == 1);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     CHECK(state_of(&p, 5, NULL) == TX_PAUSED);
@@ -1253,7 +1256,7 @@ static void test_watch_states(void)
     put_dir("/a/w");
     put_big("/a/w/big.bin", 1 << 20);
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     gate("w/big");
@@ -1359,7 +1362,7 @@ static void test_per_file_buttons(void)
     svc_world();
     put_file("/a/src/three.txt", "three", 100);
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     struct prog agent = program(&s, ME, 9, PID + 1);
     CHECK(hello(&p) == 0 && hello(&agent) == 0);
@@ -1391,7 +1394,7 @@ static void test_per_file_buttons(void)
     CHECK(file_act(&p, job, first, TX_FILE_LAST) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(file_act(&p, job, 999, TX_FILE_SKIP) == -ENOENT && last.rule == TX_RULE_NO_JOB);
     CHECK(file_act(&p, job, first, 9) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
-    CHECK(files(&p, job, 0, 3) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
+    CHECK(files(&p, job, 0, TX_FILTER_MAX + 1) == -EINVAL && last.rule == TX_RULE_BAD_MESSAGE);
     /* Stop the first file, skip one still to do; send the other to the
      * end (it is the only one left, so it simply runs). */
     CHECK(file_act(&p, job, first, TX_FILE_STOP) == 0);
@@ -1473,7 +1476,7 @@ static void test_per_file_buttons(void)
     CHECK(!exists(skipped_path));
     ts_stop(&s);
     answer(&p, 0);
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     CHECK(state_of(&p, job3, NULL) == TX_PAUSED);
@@ -1522,7 +1525,7 @@ static void test_files_pages(void)
         put_file(path, "x", 1);
     }
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
     gate("many/");
@@ -1562,7 +1565,7 @@ static void test_decisions_bounded_and_kept(void)
     put_dir("/a/src/zz");
     put_file("/a/src/zz/held.txt", "z", 1);
     struct ts_service s;
-    CHECK(ts_init(&s, &fake_os, ME) == 0);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
 
@@ -1632,6 +1635,279 @@ static void test_decisions_bounded_and_kept(void)
 }
 
 #ifndef TRANSFER_SERVICE_FUZZ
+/* ------------------------------------------------- the Trash (TR4) -- */
+
+/* A job of `count` sources with `flags`, laid out as tc_job_new_named
+ * does: the destination, the sources, then `names` if given. `strings`
+ * cuts the list short (a hostile program); 0: all of them. */
+static int trash_job(struct prog *p, uint8_t op, uint8_t conflict, uint32_t flags,
+                     const char *dest, const char *const *src, const char *const *names,
+                     uint32_t count, uint32_t strings, uint64_t *job)
+{
+    static char buf[1 << 16];
+    struct tx_paths head = { .count = count };
+    size_t used = sizeof head;
+    uint32_t put = 0, want = strings ? strings : 1 + count + (names ? count : 0);
+    if (put++ < want)
+        used += (size_t)snprintf(buf + used, sizeof buf - used, "%s", dest) + 1;
+    for (uint32_t i = 0; i < count && put++ < want; i++)
+        used += (size_t)snprintf(buf + used, sizeof buf - used, "%s", src[i]) + 1;
+    for (uint32_t i = 0; names != NULL && i < count && put++ < want; i++)
+        used += (size_t)snprintf(buf + used, sizeof buf - used, "%s", names[i]) + 1;
+    head.bytes = (uint32_t)(used - sizeof head);
+    memcpy(buf, &head, sizeof head);
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = op, .conflict = conflict,
+                            .flags = flags };
+    int err = ask(p, &m, sizeof m, new_shm(buf, used));
+    if (getenv("TX_DEBUG") != NULL && err != 0)
+        fprintf(stderr, "trash_job: %d rule %u \"%s\"\n", err, last.rule, last.text);
+    if (job != NULL)
+        *job = last.job;
+    return err;
+}
+
+/* The engine test's Trash world, the fake system fresh (no answer's
+ * handle left from an earlier test). */
+static void trash_svc_world(void)
+{
+    trash_world(false);
+    os_reset();
+    last_attach = -1;
+}
+
+/* Refused with the Trash's rule? */
+static bool trash_refused(int err)
+{
+    return err == -EINVAL && last.rule == TX_RULE_TRASH;
+}
+
+static void test_trash_rules_in_service(void)
+{
+    trash_svc_world();
+    struct ts_service s;
+    /* The Trash must be a clean path, not "/". */
+    CHECK(ts_init(&s, &fake_os, ME, "dst/files") == -EINVAL);
+    CHECK(ts_init(&s, &fake_os, ME, "/") == -EINVAL);
+    CHECK(ts_init(&s, &fake_os, ME, "/dst/files/") == -EINVAL);
+    /* No Trash at all: every Trash job refused, others go on. */
+    CHECK(ts_init(&s, &fake_os, ME, NULL) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    const char *one[] = { "/src/x.txt" };
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", one, NULL, 1, 0, NULL) == -ENOENT &&
+          last.rule == TX_RULE_TRASH);
+    ts_stop(&s);
+
+    os_reset();
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    CHECK(strcmp(s.trash_root, "/dst") == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    const char *in_trash[] = { TRASH_FILES "/a.jpg" };
+    const char *deep[] = { TRASH_FILES "/sub/b.jpg" };
+    const char *trash_itself[] = { "/dst" };
+    const char *notes[] = { NOTES };
+    const char *ok_name[] = { "" };
+    /* Move to Trash: the destination is "" (the person's Trash). */
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "/src", one, NULL, 1, 0, NULL) ==
+              -EINVAL && last.rule == TX_RULE_BAD_PATH);
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, one, NULL, 1, 0, NULL) ==
+              -EINVAL && last.rule == TX_RULE_BAD_PATH);
+    /* Only the three Trash jobs, and their moves keep both names. */
+    CHECK(trash_refused(trash_job(&p, TJ_COPY, TJ_KEEP_BOTH, TJ_TRASH, "/src", one, NULL, 1, 0,
+                                  NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH | TJ_RESTORE, "", one,
+                                  ok_name, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_RESTORE, "", in_trash, ok_name, 1,
+                                  0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_ASK, TJ_TRASH, "", one, NULL, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_REPLACE, TJ_RESTORE, "/src", in_trash,
+                                  ok_name, 1, 0, NULL)));
+    /* Nothing of the Trash goes into it again, nor the Trash itself. */
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", in_trash, NULL, 1,
+                                  0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", notes, NULL, 1, 0,
+                                  NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", trash_itself, NULL,
+                                  1, 0, NULL)));
+    /* Restore and Empty Trash: only what is directly in the Trash. */
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", one, ok_name,
+                                  1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", deep, ok_name,
+                                  1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", notes, ok_name,
+                                  1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_TRASH, "", one, NULL, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_TRASH, "", deep, NULL, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_TRASH, "", trash_itself, NULL, 1, 0,
+                                  NULL)));
+    /* Not back into the Trash; plain names only. */
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, NOTES, in_trash,
+                                  ok_name, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/dst", in_trash,
+                                  ok_name, 1, 0, NULL)));
+    const char *bad_names[][1] = { { "a/b" }, { ".." }, { "." } };
+    for (int i = 0; i < 3; i++)
+        CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash,
+                                      bad_names[i], 1, 0, NULL)));
+    /* A Restore's names missing: the list is malformed. */
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src", in_trash, ok_name, 1, 2,
+                    NULL) == -EINVAL && last.rule == TX_RULE_BAD_PATH);
+    CHECK(s.job_count == 0);            /* nothing refused was made         */
+    ts_stop(&s);
+}
+
+/* TOPS of `job` into files_got; the names in order, "|"-joined. */
+static const char *tops_of(struct prog *p, uint64_t job)
+{
+    static char joined[4096];
+    joined[0] = '\0';
+    if (files(p, job, 0, TX_FILTER_TOPS) != 0)
+        return "(refused)";
+    for (uint32_t i = 0; i < files_head.count; i++) {
+        char one[TJ_NAME_MAX + 16];
+        snprintf(one, sizeof one, "%s%u:%s", i ? "|" : "", files_got[i].top, files_got[i].name);
+        strncat(joined, one, sizeof joined - strlen(joined) - 1);
+        if (files_got[i].parent != TJ_NONE)
+            return "(not a top item)";
+    }
+    return joined;
+}
+
+static void test_trash_jobs_in_service(void)
+{
+    trash_svc_world();
+    put_file(TRASH_FILES "/a.jpg", "older", 1);     /* the name is taken      */
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+
+    /* Move to Trash: two items, one under a kept-both name. The kept top
+     * items answer after the end; the full list doesn't. */
+    const char *two[] = { "/src/photos/a.jpg", "/src/photos/sub" };
+    uint64_t job;
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", two, NULL, 2, 0, &job) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(exists(TRASH_FILES "/a (2).jpg") && exists(TRASH_FILES "/sub/b.jpg"));
+    CHECK(!exists("/src/photos/a.jpg") && !exists("/src/photos/sub"));
+    CHECK(note_says("a (2).jpg", "/src/photos/a.jpg") && note_says("sub", "/src/photos/sub"));
+    CHECK(strcmp(tops_of(&p, job), "0:a (2).jpg|1:sub") == 0);
+    CHECK(files_head.all == 2 && files_head.left == 0 && last.next == 0);
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+
+    /* Restore under the old name into a folder that has gone since: it
+     * is made again; the note goes once the item has left the Trash. */
+    const char *back[] = { TRASH_FILES "/a (2).jpg" };
+    const char *as[] = { "a.jpg" };
+    uint64_t restore;
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src/gone/deeper", back, as, 1, 0,
+                    &restore) == 0);
+    CHECK(reaches(&p, restore, TX_FINISHED));
+    CHECK(exists("/src/gone/deeper/a.jpg") && !exists(TRASH_FILES "/a (2).jpg"));
+    CHECK(!noted("a (2).jpg"));
+    CHECK(strcmp(tops_of(&p, restore), "0:a.jpg") == 0);
+    /* A file in the way of the folder: the job pauses with its reason
+     * (as any job whose folders can't be opened); nothing moves. */
+    const char *sub[] = { TRASH_FILES "/sub" };
+    const char *own[] = { "" };
+    uint64_t blocked;
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/src/x.txt/deeper", sub, own, 1, 0,
+                    &blocked) == 0);
+    CHECK(reaches(&p, blocked, TX_PAUSED));
+    struct tx_job_record rec;
+    CHECK(state_of(&p, blocked, &rec) == TX_PAUSED && rec.pause_error == ENOTDIR);
+    CHECK(exists(TRASH_FILES "/sub") && noted("sub"));
+    CHECK(control(&p, TX_CANCEL, blocked) == 0 && reaches(&p, blocked, TX_CANCELLED));
+
+    /* Empty Trash: the items with their notes, and an orphan note. */
+    put_file(NOTES "/ghost.trashinfo", "Path=/nowhere", 1);
+    const char *all[] = { TRASH_FILES "/sub", TRASH_FILES "/a.jpg" };
+    uint64_t empty;
+    CHECK(trash_job(&p, TJ_DELETE, TJ_ASK, TJ_TRASH, "", all, NULL, 2, 0, &empty) == 0);
+    CHECK(reaches(&p, empty, TX_FINISHED));
+    CHECK(!exists(TRASH_FILES "/sub") && !exists(TRASH_FILES "/a.jpg"));
+    CHECK(!noted("sub") && !exists(NOTES "/ghost.trashinfo"));
+
+    /* After a restart the ended jobs' top items are read back. */
+    ts_stop(&s);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(strcmp(tops_of(&p, job), "0:a (2).jpg|1:sub") == 0);
+    CHECK(strcmp(tops_of(&p, restore), "0:a.jpg") == 0);
+    ts_stop(&s);
+}
+
+/* TX_FILTER_TOPS while the job runs (the mirror's names at the
+ * destination, a kept-both one too), and paged. */
+static void test_tops_live_and_paged(void)
+{
+    trash_svc_world();
+    put_file("/dst/a.jpg", "there", 1);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* a.jpg is kept twice; the second source is gone, so the job waits
+     * for the person with its top items still in the mirror. */
+    const char *two[] = { "/src/photos/a.jpg", "/src/missing" };
+    uint64_t job;
+    CHECK(trash_job(&p, TJ_COPY, TJ_KEEP_BOTH, 0, "/dst", two, NULL, 2, 0, &job) == 0);
+    CHECK(reaches(&p, job, TX_WAITING));
+    CHECK(strcmp(tops_of(&p, job), "0:a (2).jpg|1:missing") == 0);
+    CHECK(files_head.all == 2 && files_head.aside == 1);
+    CHECK(files(&p, job, 0, TX_FILTER_ALL) == 0 && files_head.all == 2);
+    CHECK(control(&p, TX_CANCEL, job) == 0 && reaches(&p, job, TX_CANCELLED));
+    CHECK(strcmp(tops_of(&p, job), "0:a (2).jpg|1:missing") == 0);
+
+    /* 300 top items: two pages, the counts of all of them on each. */
+    put_dir("/src/many");
+    static char names[300][32];
+    const char *many[300];
+    for (int i = 0; i < 300; i++) {
+        snprintf(names[i], sizeof names[i], "/src/many/f%03d", i);
+        put_file(names[i], "x", 1);
+        many[i] = names[i];
+    }
+    CHECK(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/dst", many, NULL, 300, 0, &job) == 0);
+    /* (300 sources in one folder share its handles: the in-memory disk,
+     * like a Kovalen program, has 128.) */
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(files(&p, job, 0, TX_FILTER_TOPS) == 0 && files_head.count == TX_FILES_PER_CALL &&
+          files_head.all == 300 && last.next == TX_FILES_PER_CALL);
+    CHECK(strcmp(files_got[0].name, "f000") == 0 && files_got[0].top == 0);
+    CHECK(files(&p, job, last.next, TX_FILTER_TOPS) == 0 &&
+          files_head.count == 300 - TX_FILES_PER_CALL && files_head.all == 300 &&
+          last.next == 0 && files_got[0].top == TX_FILES_PER_CALL &&
+          strcmp(files_got[300 - TX_FILES_PER_CALL - 1].name, "f299") == 0);
+
+    /* Sources from 8 folders, mixed, moved on one disk (each folder's
+     * rename plan shared by its sources): fine. From 9: refused. */
+    static char spread[9][48];
+    const char *nine[9];
+    for (int i = 0; i < 9; i++) {
+        char dir[24];
+        snprintf(dir, sizeof dir, "/src/d%d", i);
+        put_dir(dir);
+        snprintf(spread[i], sizeof spread[i], "%s/f%d", dir, i);
+        put_file(spread[i], "y", 1);
+        nine[i] = spread[i];
+    }
+    const char *mixed[] = { nine[0], nine[1], "/src/many/f000", nine[2], nine[3], nine[4],
+                            nine[5], "/src/many/f001", nine[6] };
+    put_dir("/src/out");
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, 0, "/src/out", mixed, NULL, 9, 0, &job) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(exists("/src/out/f0") && exists("/src/out/f6") && exists("/src/out/f000") &&
+          exists("/src/out/f001") && !exists(nine[0]) && !exists(nine[6]) &&
+          !exists("/src/many/f001"));
+    CHECK(strcmp(tops_of(&p, job), "0:f0|1:f1|2:f000|3:f2|4:f3|5:f4|6:f5|7:f001|8:f6") == 0);
+    CHECK(trash_job(&p, TJ_COPY, TJ_KEEP_BOTH, 0, "/dst", nine, NULL, 9, 0, NULL) == -E2BIG &&
+          last.rule == TX_RULE_FOLDERS);
+    ts_stop(&s);
+}
+
 int main(void)
 {
     test_who_may_ask();
@@ -1649,6 +1925,9 @@ int main(void)
     test_files_pages();
     test_watch_states();
     test_file_act_waits_for_the_walk();
+    test_trash_rules_in_service();
+    test_trash_jobs_in_service();
+    test_tops_live_and_paged();
     fs_reset();
     os_reset();
     if (failures != 0) {

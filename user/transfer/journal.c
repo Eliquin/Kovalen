@@ -535,6 +535,7 @@ int tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name)
     put_u64(&l, id);
     put_text(&l, name);
     emit(j, &l);
+    changed(j, id);                     /* (its owner shows the new name)   */
     return 0;
 }
 

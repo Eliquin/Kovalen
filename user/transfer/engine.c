@@ -557,6 +557,8 @@ static void close_bases(struct te_engine *e)
     const struct te_fs *fs = e->fs;
     uint32_t n = e->job != NULL ? e->job->source_count : 0;
     for (uint32_t i = 0; i < n; i++) {
+        if (e->base_owner != NULL && e->base_owner[i] != i)
+            continue;                   /* shared: its owner closes them    */
         if (e->src_base != NULL && e->src_base[i] >= 0)
             fs->close(fs->ctx, e->src_base[i]);
         if (e->move_base != NULL && e->move_base[i] >= 0)
@@ -572,6 +574,7 @@ void te_close(struct te_engine *e)
         close_bases(e);
     free(e->src_base);
     free(e->move_base);
+    free(e->base_owner);
     free(e->move_from);
     free(e->move_to);
     free(e->same_volume);
@@ -584,6 +587,49 @@ void te_close(struct te_engine *e)
     memset(e, 0, sizeof *e);
     e->dest_base = -1;
     e->item_now = TJ_NONE;
+}
+
+/* Make `path` and every folder above it that is missing (a Restore's
+ * destination). From the deepest folder there, one level at a time; one
+ * made meanwhile by someone else is fine. 0, or the first error. */
+static int make_folders(const struct te_fs *fs, const char *path)
+{
+    char at[TJ_PATH_MAX];
+    copy_text(at, sizeof at, path);
+    int base = -1, err;
+    while ((err = fs->open_base(fs->ctx, at, &base)) == -ENOENT) {
+        if (strcmp(at, "/") == 0)
+            return -ENOENT;
+        parent_of(at, at, sizeof at);
+    }
+    if (err < 0)
+        return err;
+    if (strcmp(at, path) == 0) {
+        fs->close(fs->ctx, base);
+        return 0;                       /* there already                    */
+    }
+    char rel[TJ_PATH_MAX];
+    copy_text(rel, sizeof rel, path + (strcmp(at, "/") == 0 ? 1 : strlen(at) + 1));
+    for (char *slash = rel;; slash++) {
+        bool last = *slash == '\0';
+        if (*slash != '/' && !last)
+            continue;
+        *slash = '\0';
+        err = fs->mkdir(fs->ctx, base, rel);
+        if (err == -EEXIST) {
+            /* There already: a folder (made meanwhile), or a file in
+             * the way, which is said as such. */
+            struct te_stat st;
+            err = fs->lstat(fs->ctx, base, rel, &st);
+            if (err == 0 && st.kind != TJ_DIR)
+                err = -ENOTDIR;
+        }
+        if (err < 0 || last)
+            break;
+        *slash = '/';
+    }
+    fs->close(fs->ctx, base);
+    return err;
 }
 
 int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
@@ -634,13 +680,15 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     }
     e->src_base = malloc(n * sizeof *e->src_base);
     e->move_base = malloc(n * sizeof *e->move_base);
+    e->base_owner = malloc(n * sizeof *e->base_owner);
     e->move_from = malloc(n * sizeof *e->move_from);
     e->move_to = malloc(n * sizeof *e->move_to);
     e->same_volume = malloc(n * sizeof *e->same_volume);
     e->src_vol = calloc(n, sizeof *e->src_vol);
     e->buffers = malloc((size_t)TE_PIPE_SLOTS * TE_PIPE_CHUNK);
     int err = 0;
-    if (e->src_base == NULL || e->move_base == NULL || e->move_from == NULL ||
+    if (e->src_base == NULL || e->move_base == NULL || e->base_owner == NULL ||
+        e->move_from == NULL ||
         e->move_to == NULL || e->same_volume == NULL || e->src_vol == NULL ||
         e->buffers == NULL)
         err = -ENOMEM;
@@ -649,15 +697,56 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
             e->src_base[i] = -1;
         if (e->move_base != NULL)
             e->move_base[i] = -1;
+        if (e->base_owner != NULL)
+            e->base_owner[i] = i;
+        if (e->move_from != NULL)
+            e->move_from[i][0] = '\0';
+        if (e->move_to != NULL)
+            e->move_to[i][0] = '\0';
     }
+    /* A Restore goes back where the items came from, even if that
+     * folder has gone since: it is made again (docs/TRANSFERS.md 14). */
+    if (err == 0 && (job->flags & TJ_RESTORE))
+        err = make_folders(fs, job->dest);
     if (err == 0 && job->op != TJ_DELETE) {
         err = fs->open_base(fs->ctx, job->dest, &e->dest_base);
         if (err == 0)
             err = open_volume(e, e->dest_base, TJ_NONE, job->dest_volume, &e->dest_vol);
     }
+    /* The owners of the folders seen so far (sources come mostly from
+     * one folder: the last one is tried first). */
+    uint32_t *owners = err == 0 ? malloc(n * sizeof *owners) : NULL;
+    uint32_t owner_count = 0;
+    if (err == 0 && owners == NULL)
+        err = -ENOMEM;
     for (uint32_t i = 0; err == 0 && i < n; i++) {
         char parent[TJ_PATH_MAX];
         parent_of(job->sources[i], parent, sizeof parent);
+        uint32_t k = UINT32_MAX;
+        for (uint32_t o = owner_count; o-- > 0;) {
+            char other[TJ_PATH_MAX];
+            parent_of(job->sources[owners[o]], other, sizeof other);
+            if (strcmp(other, parent) == 0) {
+                k = owners[o];
+                break;
+            }
+        }
+        if (k != UINT32_MAX) {
+            /* Its folder's handles, volume and rename plan: the owner's. */
+            e->base_owner[i] = k;
+            e->src_base[i] = e->src_base[k];
+            e->move_base[i] = e->move_base[k];
+            e->src_vol[i] = e->src_vol[k];
+            e->same_volume[i] = e->same_volume[k];
+            memcpy(e->move_from[i], e->move_from[k], TJ_PATH_MAX);
+            memcpy(e->move_to[i], e->move_to[k], TJ_PATH_MAX);
+            if (job->source_volumes[i][0] == '\0')
+                err = tj_set_volume(job, i, e->src_vol[i].id);
+            else if (strcmp(job->source_volumes[i], e->src_vol[i].id) != 0)
+                e->wrong_volume = true;
+            continue;
+        }
+        owners[owner_count++] = i;
         err = fs->open_base(fs->ctx, parent, &e->src_base[i]);
         if (err == 0)
             err = open_volume(e, e->src_base[i], i, job->source_volumes[i], &e->src_vol[i]);
@@ -677,6 +766,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
                 e->same_volume[i] = true;       /* else: copy and delete  */
         }
     }
+    free(owners);
     if (err == 0 && job->cut) {
         /* The last line was cut by a power cut: the journal is written
          * whole, so nothing is ever appended to half a line. */

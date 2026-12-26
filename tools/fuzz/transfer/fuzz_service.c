@@ -52,7 +52,7 @@ static void check_inbox(struct port *q, bool may_be_served)
             memcpy(&r, m->data, sizeof r);
             MUST(r.status <= 0);
             MUST(memchr(r.text, '\0', sizeof r.text) != NULL);
-            MUST(r.rule <= TX_RULE_NO_HELLO);
+            MUST(r.rule <= TX_RULE_LAST);
             if (!may_be_served)
                 MUST(r.status < 0);
             MUST(r.status == 0 || m->attach < 0);   /* nothing shared with a refusal */
@@ -105,6 +105,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     put_file("/b/src/x.txt", "x", 1);
     put_dir("/a/dst/src");
     put_file("/a/dst/src/two.txt", "old", 5);           /* a conflict */
+    put_dir("/dst");                                    /* the Trash (TR4) */
+    put_dir(TRASH_FILES);
+    put_dir(NOTES);
+    put_file(TRASH_FILES "/old.txt", "old", 5);
     before_count = 0;
     for (int i = 0; i < NODES; i++)
         if (nodes[i].used) {
@@ -136,7 +140,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
     }
     static struct ts_service s;
-    MUST(ts_init(&s, &fake_os, ME) == 0);
+    MUST(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     bool planted_ran = s.job_count > 0;
     uint64_t first_id = s.next_id;          /* past every planted number */
     struct prog progs[4] = {

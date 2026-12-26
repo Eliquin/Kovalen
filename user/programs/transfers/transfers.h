@@ -59,6 +59,9 @@
 #define TW_GROUP_PAGES    16                /* TX_ITEMS pages read for the groups */
 
 #define TW_SECTIONS_MAX 4
+/* The window's file filters: All, Left to do, Set aside (TX_FILTER_TOPS,
+ * the job's own items, is for Files' Undo, not shown here). */
+#define TW_FILTER_LAST  TX_FILTER_ASIDE
 
 enum {
     MSG_PAUSE = 1,              /* pause or resume the chosen job               */
@@ -77,7 +80,7 @@ enum {
      * message of its own. */
     MSG_SECTION_FIRST = 0x100,                       /* + enum tw_section */
     MSG_FILTER_FIRST = MSG_SECTION_FIRST + TW_SECTIONS_MAX,  /* + filter */
-    MSG_JOB_FIRST = MSG_FILTER_FIRST + TX_FILTER_MAX + 1,    /* + index  */
+    MSG_JOB_FIRST = MSG_FILTER_FIRST + TW_FILTER_LAST + 1,   /* + index  */
     MSG_JOB_LAST = MSG_JOB_FIRST + TX_JOBS_MAX - 1,
 };
 

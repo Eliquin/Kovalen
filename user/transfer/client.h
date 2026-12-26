@@ -44,6 +44,14 @@ void tc_close(struct tc_client *c);
 int  tc_job_new(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,
                 const char *dest, const char *const *sources, uint32_t count,
                 uint64_t *job, struct tx_reply *reply);
+/* The same, with `names`: a Restore's name for each source at the
+ * destination ("" its own; required with TJ_RESTORE, else NULL). Move to
+ * Trash: TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, `dest` NULL (the person's
+ * Trash). Empty Trash: TJ_DELETE with TJ_TRASH (struct tx_paths). (TR4) */
+int  tc_job_new_named(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,
+                      const char *dest, const char *const *sources,
+                      const char *const *names, uint32_t count, uint64_t *job,
+                      struct tx_reply *reply);
 /* Every job; *records malloc'd (free it), *count of them. */
 int  tc_list(struct tc_client *c, struct tx_job_record **records, uint32_t *count,
              struct tx_reply *reply);

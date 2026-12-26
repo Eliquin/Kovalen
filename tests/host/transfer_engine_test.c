@@ -2416,8 +2416,10 @@ static void test_per_file_actions(const struct te_fs *fs)
 
 /* The fuzzer and its seed maker include this file for the in-memory
  * disk, without the tests' main. */
-#ifndef TRANSFER_FUZZ
 /* ====================================================== the Trash (TR4) */
+/* Its helpers are shared with the service test (which defines
+ * TRANSFER_TRASH_HELPERS); the fuzzers leave them out. */
+#if !defined(TRANSFER_FUZZ) || defined(TRANSFER_TRASH_HELPERS)
 
 /* Is there a file at `path` holding `want`? (False, not a crash, if not.) */
 static bool text_is(const char *path, const char *want)
@@ -2467,6 +2469,9 @@ static void trash_world(bool other_volume)
     put_dir(NOTES);
 }
 
+#endif
+
+#ifndef TRANSFER_FUZZ
 static void test_trash_rules(void)
 {
     struct tj_job j;

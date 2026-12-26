@@ -176,6 +176,9 @@ struct te_engine {
      * moves within it), and each source's path below it. */
     int dest_base;
     int *src_base, *move_base;
+    /* Sources in one folder share its handles (a program has 128): the
+     * first source of each folder owns them, the rest point at it. */
+    uint32_t *base_owner;
     char (*move_from)[TJ_PATH_MAX];         /* a source, below move_base    */
     char (*move_to)[TJ_PATH_MAX];           /* the destination, below it ("" = itself) */
     bool *same_volume;                      /* per source: a move is a rename */

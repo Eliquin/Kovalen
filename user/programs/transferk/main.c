@@ -442,6 +442,8 @@ static bool same_text(const char *path, const char *text)
 static struct tx_reply last_reply;
 static struct tx_progress last_progress;
 static bool have_progress;
+static bool pump_keep_attach;           /* keep a reply's memory: pump_attach */
+static int pump_attach = -1;
 
 /* Receive what the service sent the "program", serving the service
  * meanwhile, until a reply to `request` (or progress, request 0). */
@@ -456,12 +458,16 @@ static bool pump(struct ts_service *s, int svc, int me, uint32_t request, uint64
         long n = port_receive(me, buf, sizeof buf, &info, 20);
         if (n < (long)sizeof(struct tx_header))
             continue;
-        if (info.handle >= 0)
-            handle_close(info.handle);
         struct tx_header h;
         memcpy(&h, buf, sizeof h);
+        bool keep = pump_keep_attach && h.type == TX_EV_REPLY && h.request == request &&
+                    n == sizeof last_reply;
+        if (info.handle >= 0 && !keep)
+            handle_close(info.handle);
         if (h.type == TX_EV_REPLY && n == sizeof last_reply) {
             memcpy(&last_reply, buf, sizeof last_reply);
+            if (keep)
+                pump_attach = info.handle;
             if (h.request == request)
                 return true;
         } else if (h.type == TX_EV_PROGRESS && n == sizeof last_progress) {
@@ -472,6 +478,88 @@ static bool pump(struct ts_service *s, int svc, int me, uint32_t request, uint64
         }
     }
     return false;
+}
+
+/* The self-test's raw job: `count` sources and, for a Restore, their
+ * names, laid out as tc_job_new_named does. The reply's status. */
+static int selftest_job(struct ts_service *s, int svc, int mine, uint32_t request, uint8_t op,
+                        uint8_t conflict, uint32_t flags, const char *dest,
+                        const char *const *sources, const char *const *names, uint32_t count,
+                        uint64_t *job)
+{
+    static char text[4096];
+    struct tx_paths head = { .count = count };
+    size_t used = sizeof head;
+    used += (size_t)snprintf(text + used, sizeof text - used, "%s", dest) + 1;
+    for (uint32_t i = 0; i < count && used < sizeof text; i++)
+        used += (size_t)snprintf(text + used, sizeof text - used, "%s", sources[i]) + 1;
+    for (uint32_t i = 0; names != NULL && i < count && used < sizeof text; i++)
+        used += (size_t)snprintf(text + used, sizeof text - used, "%s", names[i]) + 1;
+    if (used >= sizeof text)
+        return -E2BIG;
+    head.bytes = (uint32_t)(used - sizeof head);
+    memcpy(text, &head, sizeof head);
+    int shm = -1;
+    if (os_share(NULL, text, used, &shm) < 0)
+        return -ENOMEM;
+    struct tx_job_new jn = { .header = { .type = TX_JOB_NEW, .version = TX_VERSION,
+                                         .request = request },
+                             .op = op, .conflict = conflict, .flags = flags };
+    int err = port_send(svc, &jn, sizeof jn, shm, RIGHT_READ);
+    handle_close(shm);
+    if (err < 0 || !pump(s, svc, mine, request, 2000))
+        return err < 0 ? err : -ETIMEDOUT;
+    if (last_reply.status != 0)
+        printf("transferk selftest: job refused: %d, rule %u, \"%s\"\n", last_reply.status,
+               last_reply.rule, last_reply.text);
+    *job = last_reply.job;
+    return last_reply.status;
+}
+
+/* Wait (pumping) until progress says `job` reached `state`. */
+static bool selftest_reaches(struct ts_service *s, int svc, int mine, uint64_t job, uint8_t state)
+{
+    for (int i = 0; i < 200; i++)
+        if (pump(s, svc, mine, 0, 50) && last_progress.job == job && last_progress.state == state)
+            return true;
+    return false;
+}
+
+/* TX_FILTER_TOPS of `job`: "top:name|..." into `out` ("" if refused). */
+static void selftest_tops(struct ts_service *s, int svc, int mine, uint32_t request,
+                          uint64_t job, char *out, size_t size)
+{
+    out[0] = '\0';
+    struct tx_files m = { .header = { .type = TX_FILES, .version = TX_VERSION,
+                                      .request = request },
+                          .job = job, .filter = TX_FILTER_TOPS };
+    if (port_send(svc, &m, sizeof m, NO_HANDLE, 0) < 0)
+        return;
+    pump_keep_attach = true;
+    bool answered = pump(s, svc, mine, request, 2000);
+    pump_keep_attach = false;
+    int h = pump_attach;
+    pump_attach = -1;
+    if (!answered || last_reply.status != 0 || h < 0) {
+        if (h >= 0)
+            handle_close(h);
+        return;
+    }
+    int err;
+    const uint8_t *map = shm_map(h, MAP_READ, &err);
+    if (map != NULL) {
+        struct tx_files_head head;
+        memcpy(&head, map, sizeof head);
+        for (uint32_t i = 0; i < head.count && i < 16; i++) {
+            struct tx_file_record r;
+            memcpy(&r, map + sizeof head + i * sizeof r, sizeof r);
+            r.name[sizeof r.name - 1] = '\0';
+            size_t used = strlen(out);
+            snprintf(out + used, size - used, "%s%u:%s", i ? "|" : "", r.top, r.name);
+        }
+        memory_unmap((void *)map);
+    }
+    handle_close(h);
 }
 
 static int selftest(void)
@@ -494,12 +582,17 @@ static int selftest(void)
     snprintf(p, sizeof p, "%s/src/b.txt", dst);
     CHECK(write_file(p, "old") == 0, "the conflict");
     CHECK(set_up(cfg) == 0, "set up");
-    st.trash[0] = '\0';                 /* nothing of the person's touched */
+    /* A Trash of its own, in the test's folder: nothing of the person's
+     * is touched. */
+    char trash[FILE_PATH_MAX], trash_files[FILE_PATH_MAX];
+    snprintf(trash, sizeof trash, "%s/Trash", root);
+    CHECK(trash_prepare(trash) == 0 && trash_files_folder(trash, trash_files) == 0, "a Trash");
+    snprintf(st.trash, sizeof st.trash, "%s", trash);
 
     struct account_entry me;
     CHECK(identity(&me) == 0, "identity");
     struct ts_service s;
-    CHECK(ts_init(&s, &the_os, me.uid) == 0, "ts_init");
+    CHECK(ts_init(&s, &the_os, me.uid, trash_files) == 0, "ts_init");
     int svc = port_create(), mine = port_create();
     CHECK(svc >= 0 && mine >= 0, "ports");
 
@@ -579,6 +672,51 @@ static int selftest(void)
     struct file_info info;
     CHECK(file_stat(p, &info) == -ENOENT, "its journal is gone");
 
+    /* The Trash (TR4): Move to Trash, its note; the top item's name read
+     * back after the end; Restore under another name into a folder that
+     * isn't there; Empty Trash; a "restore" from outside it refused. */
+    char t[FILE_PATH_MAX], in_trash[FILE_PATH_MAX], origin[FILE_PATH_MAX], tops[256];
+    snprintf(t, sizeof t, "%s/t.txt", src);
+    CHECK(write_file(t, "tee") == 0, "t.txt");
+    const char *one[] = { t };
+    uint64_t tj = 0;
+    CHECK(selftest_job(&s, svc, mine, 20, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", one, NULL, 1,
+                       &tj) == 0, "Move to Trash made");
+    CHECK(selftest_reaches(&s, svc, mine, tj, TX_FINISHED), "Move to Trash finished");
+    snprintf(in_trash, sizeof in_trash, "%s/t.txt", trash_files);
+    CHECK(same_text(in_trash, "tee") && file_stat(t, &info) == -ENOENT, "t.txt in the Trash");
+    CHECK(trash_origin(trash, "t.txt", origin) == 0 && strcmp(origin, t) == 0, "its note");
+    selftest_tops(&s, svc, mine, 21, tj, tops, sizeof tops);
+    CHECK(strcmp(tops, "0:t.txt") == 0, "its name read back after the end");
+
+    char again[FILE_PATH_MAX];
+    snprintf(again, sizeof again, "%s/gone/again", root);
+    const char *back[] = { in_trash };
+    const char *as[] = { "t2.txt" };
+    CHECK(selftest_job(&s, svc, mine, 22, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, again, back, as, 1,
+                       &tj) == 0, "Restore made");
+    CHECK(selftest_reaches(&s, svc, mine, tj, TX_FINISHED), "Restore finished");
+    snprintf(p, sizeof p, "%s/t2.txt", again);
+    CHECK(same_text(p, "tee") && file_stat(in_trash, &info) == -ENOENT, "restored as t2.txt");
+    CHECK(trash_origin(trash, "t.txt", origin) < 0, "its note gone");
+
+    CHECK(selftest_job(&s, svc, mine, 23, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", (const char *[]){ p },
+                       NULL, 1, &tj) == 0 && selftest_reaches(&s, svc, mine, tj, TX_FINISHED),
+          "back to the Trash");
+    snprintf(in_trash, sizeof in_trash, "%s/t2.txt", trash_files);
+    const char *left[] = { in_trash };
+    CHECK(selftest_job(&s, svc, mine, 24, TJ_DELETE, TJ_ASK, TJ_TRASH, "", left, NULL, 1,
+                       &tj) == 0 && selftest_reaches(&s, svc, mine, tj, TX_FINISHED),
+          "Empty Trash");
+    CHECK(trash_count(trash) == 0 && trash_origin(trash, "t2.txt", origin) < 0,
+          "the Trash empty, notes and all");
+    snprintf(p, sizeof p, "%s/a.txt", src);
+    const char *outside[] = { p };
+    const char *own[] = { "" };
+    CHECK(selftest_job(&s, svc, mine, 25, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, dst, outside, own,
+                       1, &tj) == -EINVAL && last_reply.rule == TX_RULE_TRASH,
+          "a restore from outside the Trash refused");
+
     ts_stop(&s);
     handle_close(svc);
     handle_close(mine);
@@ -629,7 +767,10 @@ int main(int argc, char **argv)
         return 1;
     }
     static struct ts_service s;
-    err = ts_init(&s, &the_os, me.uid);
+    char trash_files[FILE_PATH_MAX] = "";
+    if (st.trash[0] != '\0' && trash_files_folder(st.trash, trash_files) < 0)
+        trash_files[0] = '\0';         /* (the Trash jobs are refused)     */
+    err = ts_init(&s, &the_os, me.uid, trash_files);
     if (err < 0) {
         program_log(LOG_PROBLEM, "transferk: can't read %s: %s", st.dir, error_name(err));
         return 1;

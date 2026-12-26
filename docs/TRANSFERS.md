@@ -704,21 +704,61 @@ handling instead of a second engine:
   Trash): after each top item is deleted its note is removed; at the end
   notes without their file are swept.
 
-transferk accepts these flags only with the person's own Trash (a
-`TJ_TRASH` move's destination, a `TJ_RESTORE` move's sources and a
-`TJ_TRASH` delete's sources must be in it), so a program can't use them
-to write notes elsewhere.
+transferk accepts these flags only with the person's own Trash, so a
+program can't use them to write notes elsewhere or to pass a move out of
+some other folder off as a "restore" (`trash_rules` in service.c; struct
+tx_paths in protocol.h):
+
+- a `TJ_TRASH` move gives the destination as `""` and transferk puts in
+  the person's Trash; no source may be the Trash, in it, or above it;
+- a `TJ_RESTORE` move's sources are each directly in the Trash's
+  `files/`, its destination is not in the Trash, and each name to
+  restore as (after the sources in the shared paths: `count` names, ""
+  for its own) is a plain file name;
+- a `TJ_TRASH` delete's sources are each directly in `files/`;
+- only these three: not a copy, not both flags, the moves with "keep
+  both". Anything else is refused with `TX_RULE_TRASH` and the reason in
+  words; an account without a Trash gets `-ENOENT`, `TX_RULE_TRASH`.
+
+transferk learns the Trash at start (`ts_init`'s `trash_files`, from
+trash.c's `trash_folder`); the folder above `files/` (with `info/`) is
+"the Trash" for these rules.
 
 **What Files needs back.** Undo needs each pasted or trashed item's final
-name: `TX_FILES` gains `TX_FILTER_TOPS` (the job's top items, each
-record's name its name at the destination).
+name: `TX_FILES` gains `TX_FILTER_TOPS`: the job's top items, each
+record's `name` its name at the destination (a kept-both "x (2)" too)
+and `top` the source it came from. It answers while the job runs (the
+mirror keeps a top item's destination name when it differs) and after
+it has ended: at the end the top items are kept (`tops_keep`, at most
+4,096, in a compact list), and for a job read back already ended they
+are taken from its journal, so Undo works after a restart of transferk
+too. The other filters still answer only while the job runs.
+
+**Folder handles.** The engine held two open folder handles per source
+(its folder, and for a move on one volume the folder above it and the
+destination). A Kovalen program has 128 handles, so a paste of a few
+hundred selected files would have failed with `EMFILE`. Now sources in
+one folder share their folder's handles and rename plan (`base_owner`),
+and a job's sources may come from at most `TX_SOURCE_FOLDERS_MAX` (8)
+folders (more: `-E2BIG`, `TX_RULE_FOLDERS`; the client library splits a
+longer list by folder in step 5). Files and the desktop always give one
+folder's selection.
 
 **The steps** (each with tests; a fresh review at the end):
 
 1. The engine and the journal: the flags, `as`, the notes (host tests
    with crashes at every step; the Kovalen backend; KTEST).
 2. transferk and the protocol: the flags' rules, the person's Trash,
-   Restore's folders, `TX_FILTER_TOPS`; client calls.
+   Restore's folders, `TX_FILTER_TOPS`; client calls. **Done**
+   (26 December 2026): the rules above; Restore makes the folders it
+   goes back to (one by one from the deepest that is there; a file in
+   the way pauses the job with `ENOTDIR`); `tc_job_new_named`; shared
+   folder handles. Tests: service host test 482 checks (each Trash rule,
+   the three jobs end to end with their notes, the top items live, after
+   the end, after a restart and paged, 300 sources in one folder, 8
+   folders mixed, 9 refused; each fix failing its test when switched
+   off), the service fuzzer with a Trash seed and the Trash in its
+   world, transferk's self-test running the three jobs on Kovalen.
 3. Files on transferk: its jobs.c replaced; the status bar follows the
    job; "N wait for you" opens the Transfers window; Undo from the top
    items; its self-test against a real transferk in the KTEST.

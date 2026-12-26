@@ -233,7 +233,7 @@ static void files_view(kui_ui *ui, struct transfers *t, const struct tx_job_reco
                  .width = KUI_GROW);
         kui_segmented(ui, .key = kui_key("filter"), .name = "Show") {
             const char *labels[] = { "All", "Left to do", aside_label };
-            for (int i = 0; i <= TX_FILTER_MAX; i++)
+            for (int i = 0; i <= TW_FILTER_LAST; i++)
                 kui_segment(ui, labels[i], KUI_KEY_N("f", (uint64_t)i),
                             .checked = t->filter == i, .msg = MSG_FILTER_FIRST + (uint32_t)i);
         }
@@ -362,7 +362,7 @@ void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         tw_tick(t, true);
         return;
     }
-    if (m->msg >= MSG_FILTER_FIRST && m->msg <= MSG_FILTER_FIRST + TX_FILTER_MAX) {
+    if (m->msg >= MSG_FILTER_FIRST && m->msg <= MSG_FILTER_FIRST + TW_FILTER_LAST) {
         tw_set_filter(t, (uint8_t)(m->msg - MSG_FILTER_FIRST));
         tw_tick(t, true);
         return;

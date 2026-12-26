@@ -99,11 +99,15 @@ struct ts_service {
     uint64_t last_tick_ms;
     /* Counters, for the self-test and `transfer status`. */
     uint64_t refused, served;
+    /* The person's Trash: its files folder and the folder above (TR4). */
+    char     trash_files[TJ_PATH_MAX], trash_root[TJ_PATH_MAX];
 };
 
-/* Ready the service for account `uid`: reads the kept journals, resumes
- * the jobs that hadn't ended (those the person paused stay paused). */
-int  ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid);
+/* Ready the service for account `uid`, whose Trash keeps its items in
+ * `trash_files` (NULL or "": no Trash; the Trash jobs are refused): reads
+ * the kept journals, resumes the jobs that hadn't ended (those the person
+ * paused stay paused). -EINVAL: `trash_files` isn't a clean path. */
+int  ts_init(struct ts_service *s, const struct ts_os *os, uint32_t uid, const char *trash_files);
 /* One message from a program, `attach` its attached handle or -1 (the
  * service closes it). */
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,

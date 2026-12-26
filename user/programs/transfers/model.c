@@ -44,7 +44,9 @@ static void refused(struct transfers *t, int err, const struct tx_reply *r, cons
         [TX_RULE_INTO_ITSELF] = "into itself", [TX_RULE_TOO_MANY] = "too many",
         [TX_RULE_NO_JOB] = "no such job or file", [TX_RULE_NOT_NOW] = "not now",
         [TX_RULE_NOT_ALLOWED] = "not offered", [TX_RULE_NO_HELLO] = "not connected",
+        [TX_RULE_TRASH] = "your Trash only", [TX_RULE_FOLDERS] = "one job per folder",
     };
+    _Static_assert(sizeof rules / sizeof rules[0] == TX_RULE_LAST + 1, "a rule without a name");
     const char *rule = r->rule < sizeof rules / sizeof rules[0] ? rules[r->rule] : NULL;
     if (r->text[0] != '\0' && rule != NULL)
         tw_notice(t, true, "%s: %s (rule: %s)", what, r->text, rule);
@@ -126,7 +128,7 @@ void tw_choose_job(struct transfers *t, uint64_t id)
 
 void tw_set_filter(struct transfers *t, uint8_t filter)
 {
-    if (filter > TX_FILTER_MAX || filter == t->filter)
+    if (filter > TW_FILTER_LAST || filter == t->filter)
         return;
     t->filter = filter;
     t->rows_first = t->rows_count = t->want_first = 0;

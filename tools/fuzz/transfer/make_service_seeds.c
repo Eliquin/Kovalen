@@ -91,8 +91,18 @@ static void watch(uint8_t who)
 }
 
 /* TX_JOB_NEW with its paths in shared memory ([n] then n*4 bytes). */
+static void job_new_named(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
+                          const char *dest, const char *src, const char *name);
+
 static void job_new(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
                     const char *dest, const char *src)
+{
+    job_new_named(who, op, conflict, flags, dest, src, NULL);
+}
+
+/* The same, with a Restore's name after the source (TR4). */
+static void job_new_named(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
+                          const char *dest, const char *src, const char *name)
 {
     struct tx_job_new m = { .header = { .type = TX_JOB_NEW, .version = TX_VERSION,
                                         .request = 6 },
@@ -103,6 +113,8 @@ static void job_new(uint8_t who, uint8_t op, uint8_t conflict, uint32_t flags,
     size_t at = sizeof head;
     at += (size_t)snprintf((char *)paths + at, sizeof paths - at, "%s", dest) + 1;
     at += (size_t)snprintf((char *)paths + at, sizeof paths - at, "%s", src) + 1;
+    if (name != NULL)
+        at += (size_t)snprintf((char *)paths + at, sizeof paths - at, "%s", name) + 1;
     head.bytes = (uint32_t)(at - sizeof head);
     memcpy(paths, &head, sizeof head);
     size_t words = (at + 3) / 4;
@@ -221,6 +233,23 @@ int main(int argc, char **argv)
     tj_free(&b);
     tj_free(&c);
     tj_free(&d);
+
+    /* The Trash (TR4): Move to Trash, its top items, Restore under
+     * another name into a folder that isn't there, Empty Trash; a
+     * "restore" from outside the Trash. */
+    hello(0);
+    watch(0);
+    job_new(0, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", "/b/src/x.txt");
+    ticks(6);
+    files(0, 1, 0, TX_FILTER_TOPS);
+    job_new_named(0, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/b/gone/again", "/dst/files/old.txt",
+                  "new.txt");
+    ticks(6);
+    files(0, 2, 0, TX_FILTER_TOPS);
+    job_new(0, TJ_DELETE, TJ_ASK, TJ_TRASH, "", "/dst/files/x.txt");
+    job_new_named(0, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, "/a/dst", "/a/src", "");
+    ticks(6);
+    save(dir);
 
     /* The per-file buttons (TR3): list, skip, last, stop, undo, filters,
      * an agent's try, a job read back. */

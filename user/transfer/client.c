@@ -233,13 +233,20 @@ int tc_job_new(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags
                const char *dest, const char *const *sources, uint32_t count,
                uint64_t *job, struct tx_reply *reply)
 {
-    if (count == 0 || count > TJ_SOURCES_MAX)
+    return tc_job_new_named(c, op, conflict, flags, dest, sources, NULL, count, job, reply);
+}
+
+int tc_job_new_named(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags,
+                     const char *dest, const char *const *sources, const char *const *names,
+                     uint32_t count, uint64_t *job, struct tx_reply *reply)
+{
+    if (count == 0 || count > TJ_SOURCES_MAX || (names != NULL) != ((flags & TJ_RESTORE) != 0))
         return -EINVAL;
     if (dest == NULL)
         dest = "";
     size_t bytes = strlen(dest) + 1;
     for (uint32_t i = 0; i < count; i++)
-        bytes += strlen(sources[i]) + 1;
+        bytes += strlen(sources[i]) + 1 + (names != NULL ? strlen(names[i]) + 1 : 0);
     size_t total = sizeof(struct tx_paths) + bytes;
     if (total > TX_PATHS_MAX_BYTES)
         return -E2BIG;
@@ -260,6 +267,11 @@ int tc_job_new(struct tc_client *c, uint8_t op, uint8_t conflict, uint32_t flags
     for (uint32_t i = 0; i < count; i++) {
         size_t n = strlen(sources[i]) + 1;
         memcpy(p, sources[i], n);
+        p += n;
+    }
+    for (uint32_t i = 0; names != NULL && i < count; i++) {
+        size_t n = strlen(names[i]) + 1;
+        memcpy(p, names[i], n);
         p += n;
     }
     memory_unmap(map);
