@@ -120,6 +120,14 @@ static int real_left(void *user, uint64_t job, uint32_t from, struct tx_item_rec
     return tc_left(&client, job, from, items, count, next, reply);
 }
 
+static int real_check(void *user, const char *list, const char *folder, uint64_t *job,
+                      struct tx_reply *reply)
+{
+    (void)user;
+    const char *src[] = { folder };
+    return tc_job_new(&client, TJ_CHECK, TJ_ASK, 0, list, src, 1, job, reply);
+}
+
 static uint64_t real_now_ms(void *user)
 {
     (void)user;
@@ -130,7 +138,7 @@ const struct tw_io tw_real_io = {
     .connect = real_connect, .disconnect = real_disconnect, .poll = real_poll,
     .list = real_list, .files = real_files, .items = real_items, .control = real_control,
     .decide = real_decide, .decide_all = real_decide_all, .file_act = real_file_act,
-    .sums = real_sums, .left = real_left, .now_ms = real_now_ms,
+    .sums = real_sums, .left = real_left, .check = real_check, .now_ms = real_now_ms,
 };
 
 static int setup(kui_app *app, void *user)

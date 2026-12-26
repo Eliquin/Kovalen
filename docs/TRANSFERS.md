@@ -1032,8 +1032,8 @@ again (the window offers it, step 3).
 **Checksum lists.** "Save checksums" writes an ended job's sums as a
 b2sum list beside the copy (or where the person chooses); `transfer sums
 ID` prints one. Checking a folder against a list is a job of its own
-(`TJ_CHECK`): each file read from the disk, the ones that differ or are
-missing listed, with progress and pause like any other job.
+(`TJ_CHECK`, step 4 below): each file read from the disk, the ones that
+differ or are missing listed, with progress and pause like any other job.
 
 **The steps** (each with tests; a fresh review at the end):
 
@@ -1081,5 +1081,51 @@ missing listed, with progress and pause like any other job.
    ended job, a delete has no undo or sums); five mutations caught.
 4. Checking against a list: `TJ_CHECK`, the window's "Check a folder",
    `transfer check`.
+   Done (decisions made while the owner was away, 26 December 2026, as
+   fits the rest): a check is a job of its own, op `TJ_CHECK`, whose
+   one source is the folder and whose destination is the list file; it
+   takes no flags, no rule and no names, and is never undoable (it
+   changes nothing; `TX_UNDO` and cancel-and-remove are refused with
+   "A check changes nothing"). The list may sit inside the folder it
+   checks (the into-itself rule is for writes). The engine reads the
+   list in chunks, line by line (a line at most 1024 bytes), in GNU
+   b2sum's forms: `HEX  NAME`, `HEX *NAME`, the tagged `BLAKE2b (NAME)
+   = HEX` (or `BLAKE2b-512`), the escaped form with a leading
+   backslash, Windows line ends, a leading `./`. The list is strict: a
+   line it can't read, a name that leaves the folder (`..`, absolute),
+   another BLAKE2b length, a file named twice with different sums or a
+   name used for a file and a folder pause the job with "Line N of the
+   checksum list ..." - a list that is half read would report files as
+   missing that were never looked for. The same line twice is fine. A
+   list without files, a missing list or folder, or a file given as the
+   folder pause it too. Each file is then read from the disk (never a
+   cache) with progress and pause: a match is done ("as the list
+   says"), a different sum (or a folder where the list has a file) is
+   left with the new reason `TJ_REASON_DIFFERS`, a missing file left
+   with `TJ_REASON_GONE`; a read error is set aside like any job's
+   (Retry / Skip). What it left is `TX_LEFT`'s list, as for an undo.
+   The window: "Check a folder..." sits in History's sidebar (the
+   Running look and its golden images stay as approved), opens the
+   system Open dialog for a `.b2sum` list and checks the list's folder
+   (the way `b2sum -c` reads names beside the list); the job reads
+   "Checking photos against the list photos.b2sum", its files "As the
+   list says", "Not as the list says" or "Missing", and the ended job
+   lists those that weren't. The command: `transfer check [--wait] LIST
+   [FOLDER]` (FOLDER defaults to the list's folder; --preview; with
+   --wait it prints "Checked F against L: X of Y items as the list
+   says", lists the others and exits 1 if any differ, are missing or
+   wait; Ctrl+C cancels the check, which changes nothing). Tests: host
+   (the parser's forms and hostile lines, the journal's check rules and
+   hostile check journals, the engine on memfs and with threads: rules,
+   results, replay, a refused read set aside and retried, bad, too long
+   and contradictory lines, no files, a crash at every journal write;
+   the service: rules, refusals, `TX_LEFT`, a restart, a bad list), the
+   window's self-test (the button, the Open dialog, the job line, the
+   left list) and the command's (a wrong line exits 1 listing it, a
+   right list exits 0, a missing folder, usage), a new fuzzer
+   `fuzz-transfer-sumlist` (each line parsed and round-tripped, the
+   whole a check job's list on the in-memory disk: it ends, closes
+   every handle and changes nothing), the journal fuzzer with check
+   rules; fourteen mutations caught.
 5. A fresh review.
 

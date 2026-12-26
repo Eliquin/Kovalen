@@ -215,7 +215,7 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
             uint64_t id, const char *dest, bool record)
 {
     memset(j, 0, sizeof *j);
-    if (op < TJ_COPY || op > TJ_DELETE || (unsigned)conflict > TJ_SKIP ||
+    if (op < TJ_COPY || op > TJ_CHECK || (unsigned)conflict > TJ_SKIP ||
         (flags & ~TJ_FLAGS_KNOWN) != 0 || strlen(dest) >= TJ_PATH_MAX || !tj_path_ok(dest))
         return -EINVAL;
     /* The Trash flags: the Trash only on a move or a delete, Restore only
@@ -232,6 +232,10 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
         return -EINVAL;
     if ((flags & (TJ_TRASH | TJ_RESTORE)) && op == TJ_MOVE && conflict != TJ_KEEP_BOTH &&
         !((flags & TJ_RESTORE) && (flags & TJ_UNDO)))
+        return -EINVAL;
+    /* A check reads only: no flags, nothing to decide on a name, and its
+     * `dest` is the list, a file (never "/"). */
+    if (op == TJ_CHECK && (flags != 0 || conflict != TJ_ASK || dest[1] == '\0'))
         return -EINVAL;
     j->op = (uint8_t)op;
     j->conflict = (uint8_t)conflict;
@@ -285,6 +289,8 @@ int tj_add_source(struct tj_job *j, const char *path)
         return -EINVAL;                 /* sources come first               */
     if (j->source_count >= TJ_SOURCES_MAX)
         return -E2BIG;
+    if (j->op == TJ_CHECK && j->source_count >= 1)
+        return -EINVAL;                 /* a check has one folder           */
     if (j->source_count == j->source_capacity) {
         uint32_t want = j->source_capacity == 0 ? 8 : j->source_capacity * 2;
         if (want > TJ_SOURCES_MAX)
@@ -463,7 +469,8 @@ int tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int error
                  uint64_t seen_size, int64_t seen_mtime)
 {
     if (id >= j->count || j->items[id].state != TJ_WAITING || reason < TJ_REASON_CONFLICT ||
-        reason > TJ_REASON_MAX || error < 0 || error > ERROR_MAX || seen_size > INT64_MAX)
+        reason > TJ_REASON_MAX || reason == TJ_REASON_DIFFERS || error < 0 ||
+        error > ERROR_MAX || seen_size > INT64_MAX)
         return -EINVAL;
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_ASIDE);
@@ -522,7 +529,8 @@ int tj_unskip(struct tj_job *j, uint32_t id)
 
 int tj_set_source_name(struct tj_job *j, uint32_t index, const char *name)
 {
-    if (j->op == TJ_DELETE || j->count > 0 || j->walked || index >= j->source_count ||
+    if (j->op == TJ_DELETE || j->op == TJ_CHECK || j->count > 0 || j->walked ||
+        index >= j->source_count ||
         !tj_name_ok(name) || j->source_as[index][0] != '\0')
         return -EINVAL;
     memcpy(j->source_as[index], name, strlen(name) + 1);
@@ -689,8 +697,13 @@ const char *tj_old_name(const struct tj_job *j, uint32_t id)
 
 int tj_set_left(struct tj_job *j, uint32_t id, enum tj_reason reason, int error)
 {
-    if (!(j->flags & TJ_UNDO) || id >= j->count || j->items[id].state != TJ_WAITING ||
-        reason < TJ_REASON_CONFLICT || reason > TJ_REASON_MAX || error < 0 || error > ERROR_MAX)
+    /* An undo's (anything it left) or a check's (a file not as the list
+     * says, or missing): DIFFERS is a check's alone. */
+    bool check = j->op == TJ_CHECK;
+    if ((!(j->flags & TJ_UNDO) && !check) || id >= j->count ||
+        j->items[id].state != TJ_WAITING || reason < TJ_REASON_CONFLICT ||
+        reason > TJ_REASON_MAX || (reason == TJ_REASON_DIFFERS && !check) || error < 0 ||
+        error > ERROR_MAX)
         return -EINVAL;
     struct tj_item *it = &j->items[id];
     move_state(j, it, TJ_DONE);
@@ -1026,7 +1039,7 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
     if (number == 1)
         return n == 2 && strcmp(w[0], "KTJ") == 0 && strcmp(w[1], "1") == 0 ? 0 : -EINVAL;
     if (number == 2) {
-        if (n != 6 || strcmp(w[0], "job") != 0 || !read_u64(w[1], TJ_DELETE, &a) ||
+        if (n != 6 || strcmp(w[0], "job") != 0 || !read_u64(w[1], TJ_CHECK, &a) ||
             !read_u64(w[2], TJ_SKIP, &b) || !read_u64(w[3], TJ_FLAGS_KNOWN, &c) ||
             !read_u64(w[4], UINT64_MAX, &d) || !read_text(w[5], text, sizeof text))
             return -EINVAL;

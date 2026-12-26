@@ -11,7 +11,8 @@
  * sources and the destination are clean absolute paths; every item's
  * parent comes before it and is a folder of the same source; names are
  * clean single names; kinds, states, reasons, decisions and done flags
- * are known values; the counts match the items. And writing the job out
+ * are known values; the counts match the items; a check (TJ_CHECK) has
+ * no options and one folder, and only a check has files that differ. And writing the job out
  * whole and reading that back gives the same job.
  */
 #include <stdint.h>
@@ -25,7 +26,12 @@
 
 static void check_job(const struct tj_job *j)
 {
-    MUST(j->op >= TJ_COPY && j->op <= TJ_DELETE);
+    MUST(j->op >= TJ_COPY && j->op <= TJ_CHECK);
+    /* A check (TR5 step 4): no flags, nothing to decide, one folder, a
+     * list that is a file. */
+    if (j->op == TJ_CHECK)
+        MUST(j->flags == 0 && j->conflict == TJ_ASK && j->source_count <= 1 &&
+             j->dest[1] != '\0');
     MUST(j->conflict <= TJ_SKIP);
     MUST((j->flags & ~TJ_FLAGS_KNOWN) == 0);
     MUST(j->op == TJ_DELETE || tj_path_ok(j->dest));
@@ -49,9 +55,12 @@ static void check_job(const struct tj_job *j)
         switch (it->state) {
         case TJ_WAITING: waiting++; break;
         case TJ_DONE:    done++; break;
-        case TJ_ASIDE:   aside++; MUST(it->reason >= 1 && it->reason <= TJ_REASON_MAX); break;
+        case TJ_ASIDE:   aside++; MUST(it->reason >= 1 && it->reason <= TJ_REASON_MAX &&
+                                       it->reason != TJ_REASON_DIFFERS); break;
         default:         abort();
         }
+        if (it->reason == TJ_REASON_DIFFERS)
+            MUST(j->op == TJ_CHECK);    /* a check's result alone */
         char path[TJ_PATH_MAX];
         if (tj_source_path(j, id, path, sizeof path) == 0)
             MUST(tj_path_ok(path));

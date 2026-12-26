@@ -816,11 +816,12 @@ static const char *make_undo(struct ts_service *s, struct ts_job *job, uint64_t 
  * job had replaced, now that their replacements have gone (TR5): a
  * Restore per folder. The undo's own `undone` record says it was done,
  * so a restart in between does it (once). */
-/* An ended undo's items it left as they were (its `left` records). */
+/* An ended undo's items it left as they were, or a check's files not as
+ * its list says (their `left` records). */
 static uint32_t left_count(const struct tj_job *j)
 {
     uint32_t n = 0;
-    if (j->flags & TJ_UNDO)
+    if ((j->flags & TJ_UNDO) || j->op == TJ_CHECK)
         for (uint32_t id = 0; id < j->count; id++)
             n += j->items[id].state == TJ_DONE && j->items[id].reason != TJ_REASON_NONE;
     return n;
@@ -1135,7 +1136,7 @@ static uint8_t history_of(const struct ts_job *job)
     else if (job->undone_by != 0)
         h |= TX_HISTORY_UNDONE;
     if (!undo && job->undone_by == 0 && ended(job) && job->op != TJ_DELETE &&
-        !(job->flags & TJ_RESTORE))
+        job->op != TJ_CHECK && !(job->flags & TJ_RESTORE))
         h |= TX_HISTORY_UNDOABLE;
     if (job->remove_after)
         h |= TX_HISTORY_REMOVE;
@@ -1289,7 +1290,7 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
                        int attach)
 {
     uint32_t rq = m->header.request;
-    if (m->op < TJ_COPY || m->op > TJ_DELETE || m->conflict > TJ_SKIP ||
+    if (m->op < TJ_COPY || m->op > TJ_CHECK || m->conflict > TJ_SKIP ||
         (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0 || m->named > 1 ||
         (m->named && m->op == TJ_DELETE) || (!m->named && (m->flags & TJ_RESTORE))) {
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
@@ -1299,6 +1300,12 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
      * program asks with TX_UNDO, never builds one. */
     if (m->flags & TJ_UNDO) {
         refuse(s, c, rq, -EINVAL, TX_RULE_UNDO, "Undo jobs are made by asking to undo a job.");
+        return;
+    }
+    /* A check (TR5) reads one folder against one list, and decides
+     * nothing: no options. */
+    if (m->op == TJ_CHECK && (m->flags != 0 || m->conflict != TJ_ASK || m->named)) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "A check takes no options.");
         return;
     }
     if (attach < 0) {
@@ -1318,7 +1325,8 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
     }
     memcpy(&head, text, sizeof head);
     size_t avail = (size_t)got - sizeof head;
-    if (head.count == 0 || head.count > TJ_SOURCES_MAX || head.bytes > avail) {
+    if (head.count == 0 || head.count > TJ_SOURCES_MAX || head.bytes > avail ||
+        (m->op == TJ_CHECK && head.count != 1)) {
         free(text);
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "The list of paths is malformed.");
         return;
@@ -1352,7 +1360,8 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         return;
     }
     if (((m->op == TJ_DELETE || to_trash) && paths[0][0] != '\0') ||
-        (m->op != TJ_DELETE && !to_trash && !tj_path_ok(dest))) {
+        (m->op != TJ_DELETE && !to_trash && !tj_path_ok(dest)) ||
+        (m->op == TJ_CHECK && dest[1] == '\0')) {
         free(text);
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_PATH, "The destination isn't a clean, whole path.");
         return;
@@ -1369,8 +1378,9 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         refuse(s, c, rq, -EINVAL, TX_RULE_TRASH, trash_problem);
         return;
     }
+    /* (A check's list may well be in the folder it checks.) */
     for (uint32_t i = 1; i <= head.count; i++) {
-        if (m->op != TJ_DELETE && at_or_below(dest, paths[i])) {
+        if (m->op != TJ_DELETE && m->op != TJ_CHECK && at_or_below(dest, paths[i])) {
             free(text);
             refuse(s, c, rq, -EINVAL, TX_RULE_INTO_ITSELF,
                    "A folder can't go into itself.");
@@ -1568,12 +1578,13 @@ static void do_left(struct ts_service *s, struct ts_client *c, const struct tx_j
                     struct ts_job *job)
 {
     uint32_t rq = m->header.request;
-    if (!(job->flags & TJ_UNDO)) {
-        refuse(s, c, rq, -EINVAL, TX_RULE_UNDO, "Only an undo leaves files as they are.");
+    if (!(job->flags & TJ_UNDO) && job->op != TJ_CHECK) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_UNDO,
+               "Only an undo or a check lists files it left as they were.");
         return;
     }
     const struct tj_job *j =
-        ended_journal(s, c, rq, job, "What it left is listed when the undo has ended.");
+        ended_journal(s, c, rq, job, "What it left is listed when the job has ended.");
     if (j == NULL)
         return;
     struct tx_item_record *out = calloc(TX_ITEMS_PER_CALL, sizeof *out);
@@ -1992,6 +2003,11 @@ static void do_control(struct ts_service *s, struct ts_client *c, uint16_t type,
         break;
     case TX_UNDO:
     case TX_CANCEL_REMOVE: {
+        if (job->op == TJ_CHECK) {
+            refuse(s, c, rq, -EINVAL, TX_RULE_UNDO,
+                   "A check changes nothing: there is nothing to undo or remove.");
+            return;
+        }
         if (type == TX_CANCEL_REMOVE && !ended(job)) {
             /* Cancel now; the undo follows when it has stopped (job_ended). */
             lock(s);
@@ -2368,8 +2384,9 @@ static bool journal_rules_ok(const struct ts_service *s, const struct tj_job *j)
     if (trash_rules(s, &m, j->dest, sources, names, n) != NULL)
         return false;
     for (uint32_t i = 0; i < n; i++)
-        if (j->op != TJ_DELETE && !to_trash && at_or_below(j->dest, sources[i]))
-            return false;
+        if (j->op != TJ_DELETE && j->op != TJ_CHECK && !to_trash &&
+            at_or_below(j->dest, sources[i]))
+            return false;                   /* (a check's list may be inside) */
     return true;
 }
 

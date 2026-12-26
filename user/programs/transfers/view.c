@@ -47,6 +47,11 @@ static void side_view(kui_ui *ui, struct transfers *t)
                     .name = section_titles[s]);
         }
         kui_separator(ui);
+        if (t->section == TW_HISTORY && t->connected)
+            kui_button(ui, "Check a folder\xE2\x80\xA6", KUI_KEY("check"), .msg = MSG_CHECK,
+                       .width = KUI_GROW, .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
+                       .tooltip = "Read a folder's files against a b2sum list, such as "
+                                  "Save checksums writes");
         uint32_t n = tw_section_count(t, t->section);
         if (n == 0 && t->connected)     /* (no return inside a kui block) */
             kui_text(ui, "Nothing here.", KUI_KEY("none"), .pad = KUI_EDGES(8),
@@ -250,18 +255,24 @@ static void row_buttons(kui_ui *ui, const struct tx_file_record *f, uint32_t row
  * why: the person decides what to do with them. */
 static void left_view(kui_ui *ui, const struct transfers *t, const struct tx_job_record *job)
 {
-    if (job->undoes == 0 || job->items_left == 0 || t->left_job != job->job)
+    bool check = job->op == TJ_CHECK;
+    if ((job->undoes == 0 && !check) || job->items_left == 0 || t->left_job != job->job)
         return;
     static char head[96], more[96], why[TW_LEFT_MAX][64];
-    snprintf(head, sizeof head, "Left as %s: %u", job->items_left == 1 ? "it was" : "they were",
-             job->items_left);
+    if (check)
+        snprintf(head, sizeof head, "Not as the list says: %u", job->items_left);
+    else
+        snprintf(head, sizeof head, "Left as %s: %u",
+                 job->items_left == 1 ? "it was" : "they were", job->items_left);
     kui_card(ui, .key = kui_key("left"), .width = KUI_GROW, .gap = 4) {
         kui_text(ui, head, KUI_KEY("left-title"), .font = KUI_FONT(KUI_F_STRONG),
                  .color = KUI_TOKEN(KUI_C_WARNING));
         for (uint32_t i = 0; i < t->left_count; i++) {
             const struct tx_item_record *it = &t->left[i];
             snprintf(why[i], sizeof why[i], "%s",
-                     it->reason == TJ_REASON_CHANGED     ? "changed since the job"
+                     it->reason == TJ_REASON_DIFFERS     ? "its checksum differs"
+                     : check && it->reason == TJ_REASON_GONE ? "missing"
+                     : it->reason == TJ_REASON_CHANGED   ? "changed since the job"
                      : it->reason == TJ_REASON_NOT_EMPTY ? "holds things the job didn't make"
                      : it->reason == TJ_REASON_GONE      ? "no longer there"
                      : it->reason == TJ_REASON_CONFLICT  ? "its old name is taken"
@@ -430,6 +441,42 @@ void tw_view(kui_ui *ui, const void *state, void *user)
     }
 }
 
+/* Check a folder (TR5 step 4): the system's Open dialog for a b2sum
+ * list; its folder is checked against it. */
+static void ask_check(struct transfers *t, kui_app *app)
+{
+    if (app == NULL || t->check_request != 0)
+        return;
+    int req = kui_choose(app, MSG_CHOOSER, WM_CHOOSE_OPEN, NULL, NULL, "b2sum");
+    if (req < 0) {
+        tw_notice(t, true, req == -ENOSYS ? "There is no desktop to choose a list with."
+                                          : "The Open dialog can't open: %s.", error_name(req));
+        return;
+    }
+    t->check_request = (uint32_t)req;
+}
+
+static void check_chosen(struct transfers *t, const struct kui_msg *m)
+{
+    t->check_request = 0;
+    if (m->value >= 0 && m->value <= INT32_MAX)
+        handle_close((int)m->value);    /* transferk reads it itself */
+    if (m->value < 0) {
+        if (m->value != -ECANCELED)
+            tw_notice(t, true, "The Open dialog failed: %s.", error_name((int)m->value));
+        return;
+    }
+    char path[TJ_PATH_MAX];
+    if (m->text == NULL || m->text_len == 0 || m->text_len >= sizeof path ||
+        memchr(m->text, '\0', m->text_len) != NULL) {
+        tw_notice(t, true, "Check a folder: the list's path is too long.");
+        return;
+    }
+    memcpy(path, m->text, m->text_len);
+    path[m->text_len] = '\0';
+    tw_check(t, path);
+}
+
 /* Save checksums (TR5): the system's Save dialog, in the job's
  * destination, "<title>.b2sum" suggested. */
 static void ask_save(struct transfers *t, kui_app *app)
@@ -554,8 +601,12 @@ void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     case MSG_UNDO:         tw_undo(t); break;
     case MSG_ASK_CLOSE:    tw_ask(t, TW_ASK_NONE); break;
     case MSG_SAVE_SUMS:    ask_save(t, app); break;
+    case MSG_CHECK:        ask_check(t, app); break;
     case MSG_CHOOSER:
-        if (m->what == KUI_WHAT_CHOSEN)
+        if (m->what == KUI_WHAT_CHOSEN && t->check_request != 0 &&
+            (uint64_t)m->last == t->check_request)
+            check_chosen(t, m);
+        else if (m->what == KUI_WHAT_CHOSEN)
             save_chosen(t, app, m);
         else if (m->what == KUI_WHAT_SAVED)
             save_done(t, m);

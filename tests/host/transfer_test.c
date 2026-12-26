@@ -227,7 +227,23 @@ static void test_hostile(void)
     refuse("KTJ 1\n", 1);                                   /* no job line  */
     refuse("KTJ 2\njob 1 0 0 7 /d\n", 1);
     refuse("KTJ  1\n", 1);                                  /* empty word   */
-    refuse("KTJ 1\njob 4 0 0 7 /d\n", 2);
+    refuse("KTJ 1\njob 5 0 0 7 /d\n", 2);
+    refuse("KTJ 1\njob 4 0 1 7 /d\n", 2);          /* a check takes no flags  */
+    refuse("KTJ 1\njob 4 3 0 7 /d\n", 2);          /* ... nor a rule          */
+    refuse("KTJ 1\njob 4 0 0 7 /\n", 2);           /* its list is a file      */
+    refuse("KTJ 1\njob 4 0 0 7 /l\nsrc /a\nsrc /b\n", 4);   /* one folder */
+    refuse("KTJ 1\njob 4 0 0 7 /l\nsrc /a\nas 0 x\n", 4);   /* no names   */
+    {
+        /* A check's result reads back: a file left as DIFFERS. */
+        const char *ok = "KTJ 1\njob 4 0 0 7 /l\nsrc /a\nitem 4294967295 0 2 0 0 a\n"
+                         "item 0 0 1 1 0 f\nleft 1 12 0\n";
+        struct tj_job cj;
+        bool cut;
+        uint32_t at;
+        CHECK(replay_copy(ok, strlen(ok), &cj, &cut, &at) == 0 && cj.op == TJ_CHECK &&
+              cj.items[1].reason == TJ_REASON_DIFFERS && cj.items[1].state == TJ_DONE);
+        tj_free(&cj);
+    }
     refuse("KTJ 1\njob 1 0 0 7 d\n", 2);
     refuse("KTJ 1\njob 1 0 0 18446744073709551616 /d\n", 2);   /* > u64     */
     refuse("KTJ 1\njob 1 0 0 7 /d%2\n", 2);                 /* bad escape   */
@@ -670,9 +686,106 @@ static void test_sum_lines(void)
     CHECK(tl_line(sum, worst, line, sizeof line) > 0);
 }
 
+/* The parser of a list (TJ_CHECK): every line tl_line writes reads back
+ * as it was; b2sum's other forms; hostile lines refused. */
+static void test_sum_parse(void)
+{
+    uint8_t sum[TJ_SUM_SIZE], got[TJ_SUM_SIZE];
+    for (int i = 0; i < TJ_SUM_SIZE; i++)
+        sum[i] = (uint8_t)(i * 29 + 7);
+    char hex[2 * TJ_SUM_SIZE + 1], HEX[2 * TJ_SUM_SIZE + 1];
+    for (int i = 0; i < TJ_SUM_SIZE; i++) {
+        snprintf(hex + 2 * i, 3, "%02x", sum[i]);
+        snprintf(HEX + 2 * i, 3, "%02X", sum[i]);
+    }
+    char line[TL_READ_MAX + 8], path[TJ_PATH_MAX];
+    static const char *const names[] = { "a.txt", "photos/a b.jpg", "a\\b", "new\nline",
+                                         "cr\r", "x) = y", " lead", "*star" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int n = tl_line(sum, names[i], line, sizeof line);
+        memset(got, 0, sizeof got);
+        CHECK(n > 0 && tl_parse(line, (size_t)n - 1, got, path) == 1 &&
+              memcmp(got, sum, sizeof sum) == 0 && strcmp(path, names[i]) == 0);
+    }
+#define PARSES(text, want) do {                                               \
+        snprintf(line, sizeof line, "%s", text);                              \
+        CHECK(tl_parse(line, strlen(line), got, path) == 1 &&                 \
+              memcmp(got, sum, sizeof sum) == 0 && strcmp(path, want) == 0);  \
+    } while (0)
+#define REFUSED(text, err) do {                                               \
+        snprintf(line, sizeof line, "%s", text);                              \
+        CHECK(tl_parse(line, strlen(line), got, path) == (err));              \
+    } while (0)
+    char text[TL_READ_MAX + 8];
+    snprintf(text, sizeof text, "%s *bin.dat", hex);
+    PARSES(text, "bin.dat");
+    snprintf(text, sizeof text, "%s  upper.txt", HEX);
+    PARSES(text, "upper.txt");
+    snprintf(text, sizeof text, "%s  dos.txt\r", hex);
+    PARSES(text, "dos.txt");
+    snprintf(text, sizeof text, "%s  ./././a/b", hex);
+    PARSES(text, "a/b");
+    snprintf(text, sizeof text, "BLAKE2b (tag form.txt) = %s", hex);
+    PARSES(text, "tag form.txt");
+    snprintf(text, sizeof text, "BLAKE2b-512 (dir/x) = y) = %s", hex);
+    PARSES(text, "dir/x) = y");
+    snprintf(text, sizeof text, "\\BLAKE2b (a\\nb) = %s", hex);
+    PARSES(text, "a\nb");
+    CHECK(tl_parse("", 0, got, path) == 0);
+    CHECK(tl_parse("\r", 1, got, path) == 0);
+    /* Hostile: paths out of the folder, odd sums, bad escapes. */
+    static const char *const bad_paths[] = { "/etc/passwd", "../up", "a/../../b", "a//b",
+                                             "a/", ".", "./", "a/./b", "..", "" };
+    for (size_t i = 0; i < sizeof bad_paths / sizeof bad_paths[0]; i++) {
+        snprintf(text, sizeof text, "%s  %s", hex, bad_paths[i]);
+        REFUSED(text, -EINVAL);
+        snprintf(text, sizeof text, "BLAKE2b (%s) = %s", bad_paths[i], hex);
+        REFUSED(text, -EINVAL);
+    }
+    snprintf(text, sizeof text, "%.64s  short.txt", hex);           /* BLAKE2b-256 */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "BLAKE2b-256 (a) = %.64s", hex);
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "%s a.txt", hex);                   /* one space   */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "%s", hex);                         /* no path     */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "%sg  a", hex + 1);                 /* not hex     */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "\\%s  a\\tb", hex);                /* bad escape  */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "\\%s  ends\\", hex);
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "%s  in\rside", hex);               /* bare CR     */
+    REFUSED(text, -EINVAL);
+    snprintf(text, sizeof text, "BLAKE2b (a) - %s", hex);
+    REFUSED(text, -EINVAL);
+    REFUSED("# a comment", -EINVAL);
+    /* A NUL inside the path. */
+    snprintf(text, sizeof text, "%s  a?b", hex);
+    text[2 * TJ_SUM_SIZE + 3] = '\0';
+    CHECK(tl_parse(text, 2 * TJ_SUM_SIZE + 5, got, path) == -EINVAL);
+    /* Lengths: the longest path fits, one more doesn't; a line past
+     * TL_READ_MAX is refused before it is read. */
+    char longest[TJ_PATH_MAX];
+    for (size_t i = 0; i < TJ_PATH_MAX - 2; i++)
+        longest[i] = i % 100 == 99 ? '/' : 'a';
+    longest[TJ_PATH_MAX - 2] = '\0';
+    snprintf(text, sizeof text, "%s  %s", hex, longest);
+    PARSES(text, longest);
+    snprintf(text, sizeof text, "%s  %sb", hex, longest);
+    REFUSED(text, -ENAMETOOLONG);
+    char huge[TL_READ_MAX + 2];
+    memset(huge, 'a', sizeof huge);
+    CHECK(tl_parse(huge, sizeof huge, got, path) == -ENAMETOOLONG);
+#undef PARSES
+#undef REFUSED
+}
+
 int main(void)
 {
     test_sum_lines();
+    test_sum_parse();
     test_paths();
     test_rules();
     test_round_trip();

@@ -98,7 +98,12 @@
  * escaped (3 bytes each), with room to spare. */
 #define TJ_LINE_MAX      1024
 
-enum tj_op { TJ_COPY = 1, TJ_MOVE = 2, TJ_DELETE = 3 };
+/* TJ_CHECK (TR5): reads each file a checksum list names and compares it
+ * with the list; changes nothing. Its one source is the folder checked,
+ * its `dest` the list (a file, read whole by the walk: sumlist.h); each
+ * file's `sum` is the list's. A file that matches is done FOUND; one that
+ * differs or is missing is `left` (DIFFERS, GONE), the job's result. */
+enum tj_op { TJ_COPY = 1, TJ_MOVE = 2, TJ_DELETE = 3, TJ_CHECK = 4 };
 
 /* What to do when a name is already taken at the destination. */
 enum tj_conflict {
@@ -172,7 +177,9 @@ enum tj_reason {
                                          * job (it is left as it is)        */
     TJ_REASON_NOT_EMPTY = 11,           /* an undo: the folder the job made
                                          * holds things it didn't make      */
-    TJ_REASON_MAX = 11,
+    TJ_REASON_DIFFERS = 12,             /* a check: the file is not as the
+                                         * list says (left, never aside)    */
+    TJ_REASON_MAX = 12,
 };
 
 /* The person's choice for an item set aside. */

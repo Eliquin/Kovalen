@@ -31,6 +31,7 @@
 #include "lib/blake2b.h"
 #include "transfer/undo.h"
 #include "transfer/engine.h"
+#include "transfer/sumlist.h"
 #include "transfer/journal.h"
 #include "transfer/policy.h"
 
@@ -3016,6 +3017,219 @@ static void test_undo_plans(const struct te_fs *fs)
     CHECK(open_handles() == 0);
 }
 
+/* ============================================================ checks */
+
+/* A b2sum line for `text` (as `b2sum` writes it) into `out`. */
+static void list_line(const char *text, const char *path, char *out, size_t size)
+{
+    uint8_t sum[TE_HASH_SIZE];
+    sum_of(text, sum);
+    CHECK(tl_line(sum, path, out, size) > 0);
+}
+
+static uint32_t check_items(const struct tj_job *j, const char *name, uint8_t reason)
+{
+    uint32_t id = item_named(j, name);
+    if (id == TJ_NONE)
+        return 0;
+    const struct tj_item *it = &j->items[id];
+    if (reason == TJ_REASON_NONE)
+        return it->state == TJ_DONE && it->done == TJ_DONE_FOUND && it->reason == 0;
+    return it->state == TJ_DONE && it->reason == reason;
+}
+
+static const char *const photos_only[] = { "/src/photos", NULL };
+
+/* The list for /src/photos: a.jpg right, sub/b.jpg wrong, gone.jpg not
+ * there; a blank line, a line from Windows and the tag form. */
+static void put_photos_list(void)
+{
+    char list[4096] = "", line[TL_LINE_MAX];
+    list_line("AAAA", "a.jpg", line, sizeof line);
+    strcat(list, line);
+    strcat(list, "\n");
+    list_line("not B", "sub/b.jpg", line, sizeof line);
+    line[strlen(line) - 1] = '\0';
+    strcat(list, line);
+    strcat(list, "\r\n");
+    uint8_t sum[TE_HASH_SIZE];
+    sum_of("gone", sum);
+    strcat(list, "BLAKE2b (./gone.jpg) = ");
+    for (int i = 0; i < TE_HASH_SIZE; i++)
+        snprintf(list + strlen(list), 3, "%02x", sum[i]);
+    put_file("/dst/photos.b2sum", list, 1700000400);   /* (no "\n" at the end) */
+}
+
+static enum te_result check_with(const char *list, const char *folder, struct run *r,
+                                 const struct te_fs *fs)
+{
+    put_file("/dst/l.b2sum", list, 1700000400);
+    const char *const src[] = { folder, NULL };
+    CHECK(start_at(r, TJ_CHECK, TJ_ASK, 0, "/dst/l.b2sum", src, NULL, fs) == 0);
+    return te_run(&r->e);
+}
+
+static void test_check(const struct te_fs *fs)
+{
+    struct run r;
+    /* The rules: one folder, no flags, nothing to decide, a list path. */
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_CHECK, TJ_ASK, TJ_VERIFY, 1, "/l", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_CHECK, TJ_REPLACE, 0, 1, "/l", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_CHECK, TJ_ASK, 0, 1, "/", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_CHECK, TJ_ASK, 0, 1, "/l", false) == 0);
+    CHECK(tj_add_source(&j, "/a") == 0 && tj_add_source(&j, "/b") == -EINVAL);
+    CHECK(tj_set_source_name(&j, 0, "x") == -EINVAL);
+    tj_free(&j);
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 1, "/d", false) == 0 && tj_add_source(&j, "/a") == 0);
+    uint32_t id;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_FILE, 1, 0, "a", &id) == 0);
+    CHECK(tj_set_left(&j, id, TJ_REASON_DIFFERS, 0) == -EINVAL);   /* a check's only */
+    CHECK(tj_set_aside(&j, id, TJ_REASON_DIFFERS, 0, 0, 0) == -EINVAL);
+    tj_free(&j);
+
+    /* The check: the matching file done, the others left; nothing on
+     * the disk changed; the progress counts every listed file. */
+    world(false);
+    put_photos_list();
+    CHECK(start_at(&r, TJ_CHECK, TJ_ASK, 0, "/dst/photos.b2sum", photos_only, NULL, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(check_items(&r.job, "a.jpg", TJ_REASON_NONE));
+    CHECK(check_items(&r.job, "b.jpg", TJ_REASON_DIFFERS));
+    CHECK(check_items(&r.job, "gone.jpg", TJ_REASON_GONE));
+    CHECK(item_named(&r.job, "link") == TJ_NONE);       /* only what the list names */
+    CHECK(text_is("/src/photos/a.jpg", "AAAA") && text_is("/src/photos/sub/b.jpg", "BBBBBBBB"));
+    CHECK(r.e.progress.bytes_total == 12 && r.e.progress.bytes_done == 12);
+    CHECK(r.job.aside == 0 && r.job.waiting == 0);
+    /* Read back, the result is the same. */
+    struct tj_job back;
+    CHECK(replay(&back, journal_size) == 0);
+    CHECK(back.op == TJ_CHECK && back.ended == TJ_END_FINISHED);
+    CHECK(check_items(&back, "a.jpg", TJ_REASON_NONE) &&
+          check_items(&back, "b.jpg", TJ_REASON_DIFFERS) &&
+          check_items(&back, "gone.jpg", TJ_REASON_GONE));
+    /* Undo has nothing to plan for it (transferk refuses first). */
+    struct tu_plan plan;
+    int perr = 0;
+    const char *why = tu_plan(&back, &plan, &perr);
+    CHECK(why != NULL && strstr(why, "A check changes nothing") != NULL && perr == -EINVAL &&
+          plan.job_count == 0);
+    tj_free(&back);
+    finish(&r);
+
+    /* A file that can't be read waits for the person (Retry), like any
+     * job's; a folder where the list has a file differs. */
+    world(false);
+    put_photos_list();
+    put_dir("/src/photos/gone.jpg");
+    add_fault(F_OPEN_READ, "a.jpg", -EACCES, 0, 1);
+    CHECK(start_at(&r, TJ_CHECK, TJ_ASK, 0, "/dst/photos.b2sum", photos_only, NULL, fs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    id = item_named(&r.job, "a.jpg");
+    CHECK(id != TJ_NONE && r.job.items[id].state == TJ_ASIDE);
+    CHECK(check_items(&r.job, "gone.jpg", TJ_REASON_DIFFERS));
+    CHECK(tj_set_decision(&r.job, id, TJ_DECIDE_RETRY) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(check_items(&r.job, "a.jpg", TJ_REASON_NONE));
+    finish(&r);
+
+    /* Lists not to trust, and missing things: the job pauses and says
+     * why; nothing is checked. */
+    char good[TL_LINE_MAX], text[2 * TL_LINE_MAX];
+    list_line("AAAA", "a.jpg", good, sizeof good);
+    static const char *const bad[] = { "../x.txt", "/etc/passwd", "sub/../../x.txt", "a//b" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        world(false);
+        char line[TL_LINE_MAX];
+        list_line("x-text", bad[i], line, sizeof line);
+        snprintf(text, sizeof text, "%s%s", good, line);
+        CHECK(check_with(text, "/src/photos", &r, fs) == TE_PAUSED);
+        CHECK(strstr(r.e.pause_text, "Line 2 ") != NULL);
+        CHECK(r.job.done == 0);
+        finish(&r);
+    }
+    world(false);
+    char other[TL_LINE_MAX];
+    list_line("BBBB", "a.jpg", other, sizeof other);
+    snprintf(text, sizeof text, "%s%s", good, other);       /* a.jpg twice, two sums */
+    CHECK(check_with(text, "/src/photos", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "Line 2 ") != NULL);
+    finish(&r);
+    world(false);
+    list_line("x", "sub", other, sizeof other);             /* a folder as a file */
+    list_line("x", "sub/b.jpg", text, sizeof text);
+    strcat(other, text);
+    CHECK(check_with(other, "/src/photos", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "Line 2 ") != NULL);
+    finish(&r);
+    world(false);
+    snprintf(text, sizeof text, "%s%s", good, good);         /* the same line twice: fine */
+    CHECK(check_with(text, "/src/photos", &r, fs) == TE_FINISHED);
+    CHECK(check_items(&r.job, "a.jpg", TJ_REASON_NONE) && r.job.count == 2);
+    finish(&r);
+    world(false);
+    CHECK(check_with("\n\n", "/src/photos", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "no files") != NULL);
+    finish(&r);
+    world(false);
+    char huge[TL_READ_MAX + 64];
+    memset(huge, 'a', sizeof huge - 1);
+    huge[sizeof huge - 1] = '\0';
+    snprintf(text, sizeof text, "%s", good);
+    CHECK(check_with(huge, "/src/photos", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "is too long") != NULL);
+    finish(&r);
+    world(false);
+    CHECK(check_with(good, "/src/nothing", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "not there") != NULL);
+    finish(&r);
+    world(false);
+    CHECK(check_with(good, "/src/x.txt", &r, fs) == TE_PAUSED &&
+          strstr(r.e.pause_text, "Only a folder") != NULL);
+    finish(&r);
+    world(false);
+    const char *const src[] = { "/src/photos", NULL };
+    CHECK(start_at(&r, TJ_CHECK, TJ_ASK, 0, "/dst/none.b2sum", src, NULL, fs) == 0);
+    CHECK(te_run(&r.e) == TE_PAUSED && strstr(r.e.pause_text, "list is not there") != NULL);
+    finish(&r);
+
+    /* A crash at every journal write, then the job read back and run
+     * again: always the same result. */
+    unsigned crashes = 0;
+    for (int n = 1; n < 100; n++) {
+        world(false);
+        put_photos_list();
+        add_fault(F_JOURNAL_WRITE, NULL, -EIO, n, -1);
+        if (start_at(&r, TJ_CHECK, TJ_ASK, 0, "/dst/photos.b2sum", photos_only, NULL, fs) != 0) {
+            finish(&r);
+            continue;
+        }
+        enum te_result res = te_run(&r.e);
+        finish(&r);
+        if (res == TE_FINISHED)
+            break;
+        CHECK(res == TE_PAUSED);
+        crashes++;
+        memset(faults, 0, sizeof faults);
+        bool truncated;
+        uint32_t bad_line;
+        if (tj_replay(&j, journal, journal_synced, &truncated, &bad_line) != 0)
+            continue;
+        j.recording = true;
+        journal_size = journal_synced;
+        struct te_engine e;
+        CHECK(te_open(&e, &j, fs) == 0);
+        e.retry_base_ms = 1000;
+        CHECK(te_run(&e) == TE_FINISHED);
+        CHECK(check_items(&j, "a.jpg", TJ_REASON_NONE) &&
+              check_items(&j, "b.jpg", TJ_REASON_DIFFERS) &&
+              check_items(&j, "gone.jpg", TJ_REASON_GONE));
+        te_close(&e);
+        tj_free(&j);
+    }
+    CHECK(crashes > 3);
+}
+
 int main(void)
 {
     memfs_threads = memfs;
@@ -3066,6 +3280,8 @@ int main(void)
     test_history(&memfs_threads);
     test_undo_plans(&memfs);
     test_undo_plans(&memfs_threads);
+    test_check(&memfs);
+    test_check(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

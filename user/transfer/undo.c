@@ -190,6 +190,8 @@ const char *tu_plan(const struct tj_job *done, struct tu_plan *p, int *err)
         return "An undo can't be undone.";
     if (done->undone_by != 0)
         return "This job was undone already.";
+    if (done->op == TJ_CHECK)
+        return "A check changes nothing: there is nothing to undo.";
     if (done->op == TJ_DELETE)
         return (done->flags & TJ_TRASH)
                    ? "Emptying the Trash is for good: it can't be undone."

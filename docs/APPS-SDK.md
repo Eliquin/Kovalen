@@ -279,7 +279,9 @@ while the rest goes on, and the person sees, pauses, stops and decides
 it in the Transfers window. `transfer/client.h` is the protocol's calls
 (`tc_connect`, `tc_job_new`, `tc_list`, `tc_files`, `tc_control` - also
 `TX_UNDO` and `TX_CANCEL_REMOVE` - `tc_sums`, `tc_left`, `tc_wait`; each tc_client
-is one connection, one per thread);
+is one connection, one per thread; `tc_job_new` with `TJ_CHECK` checks a
+folder, its one source, against a b2sum list, its destination, and
+`tc_left` lists the files that differ or are missing);
 `transfer/batch.h` takes any list of items, splits it into transferk's
 jobs, follows them and says where every item went (`tb_run`), and names
 a copy so nothing waits (`tb_free_name`). Both are in the bridge:

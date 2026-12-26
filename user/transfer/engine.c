@@ -30,6 +30,7 @@
 #endif
 #include "lib/blake2b.h"
 #include "transfer/engine.h"
+#include "transfer/sumlist.h"
 
 #define DEPTH_MAX     128               /* a path of 256 bytes has fewer parts */
 #define KEEP_BOTH_MAX 999               /* "x (999)" is the last name tried */
@@ -450,7 +451,7 @@ static int index_build(struct te_engine *e)
     free(e->index_hash);
     e->index_id = e->index_hash = NULL;
     e->index_size = e->index_used = 0;
-    if (j->op == TJ_DELETE)
+    if (j->op == TJ_DELETE || j->op == TJ_CHECK)
         return 0;
     for (uint32_t id = 0; id < j->count; id++) {
         char rel[TJ_PATH_MAX];
@@ -681,7 +682,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     e->resumed = job->count > 0;
     /* A folder never goes into itself, and a move never onto itself
      * (paste_problem's rules). */
-    for (uint32_t i = 0; i < n && job->op != TJ_DELETE; i++) {
+    for (uint32_t i = 0; i < n && job->op != TJ_DELETE && job->op != TJ_CHECK; i++) {
         char parent[TJ_PATH_MAX];
         parent_of(job->sources[i], parent, sizeof parent);
         if (at_or_below(job->dest, job->sources[i]) ||
@@ -719,7 +720,13 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     if (err == 0 && (job->flags & TJ_RESTORE))
         err = make_folders(fs, job->dest);
     if (err == 0 && job->op != TJ_DELETE) {
-        err = fs->open_base(fs->ctx, job->dest, &e->dest_base);
+        /* A check's `dest` is its list: the folder it is in is opened. */
+        char at[TJ_PATH_MAX];
+        if (job->op == TJ_CHECK)
+            parent_of(job->dest, at, sizeof at);
+        else
+            copy_text(at, sizeof at, job->dest);
+        err = fs->open_base(fs->ctx, at, &e->dest_base);
         if (err == 0)
             err = open_volume(e, e->dest_base, TJ_NONE, job->dest_volume, &e->dest_vol);
     }
@@ -962,6 +969,175 @@ static enum step list_folder(struct te_engine *e, uint32_t id)
     return STEP_ON;
 }
 
+/* ------------------------------------------------------ check's walk -- */
+
+/* A check's items come from its list, not from the folder: one folder
+ * item for the folder checked, and below it the list's paths, a folder
+ * item for each folder on the way (found again by parent and name in
+ * the engine's index, rebuilt by te_run after the walk). */
+static uint32_t child_hash(uint32_t parent, const char *name)
+{
+    uint32_t h = 2166136261u ^ parent;
+    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; p++)
+        h = (h ^ *p) * 16777619u;
+    return h;
+}
+
+static uint32_t find_child(const struct te_engine *e, uint32_t parent, const char *name,
+                           uint32_t hash)
+{
+    const struct tj_job *j = e->job;
+    if (e->index_size == 0)
+        return TJ_NONE;
+    for (uint32_t at = hash & (e->index_size - 1); e->index_id[at] != TJ_NONE;
+         at = (at + 1) & (e->index_size - 1)) {
+        uint32_t id = e->index_id[at];
+        if (e->index_hash[at] == hash && j->items[id].parent == parent &&
+            strcmp(tj_name(j, id), name) == 0)
+            return id;
+    }
+    return TJ_NONE;
+}
+
+static enum step bad_line(struct te_engine *e, uint64_t number, const char *what)
+{
+    char text[sizeof e->pause_text];
+    snprintf(text, sizeof text, "Line %lu of the checksum list %s.", (unsigned long)number, what);
+    return pause_for(e, EINVAL, text);
+}
+
+/* One line of the list into the job (TJ_CHECK). */
+static enum step check_line(struct te_engine *e, uint32_t top, const char *line, size_t len,
+                            uint64_t number, uint32_t *files)
+{
+    struct tj_job *j = e->job;
+    uint8_t sum[TJ_SUM_SIZE];
+    char path[TJ_PATH_MAX];
+    int r = tl_parse(line, len, sum, path);
+    if (r == 0)
+        return STEP_ON;
+    if (r < 0)
+        return bad_line(e, number, r == -ENAMETOOLONG
+                                       ? "is too long"
+                                       : "is not a BLAKE2b-512 line (b2sum's format) for a "
+                                         "file in the folder");
+    uint32_t parent = top;
+    for (char *part = path;;) {
+        char *slash = strchr(part, '/');
+        if (slash != NULL)
+            *slash = '\0';
+        bool last = slash == NULL;
+        uint32_t hash = child_hash(parent, part);
+        uint32_t id = find_child(e, parent, part, hash);
+        if (id == TJ_NONE) {
+            char rel[TJ_PATH_MAX];
+            int err = rel_path(j, parent, false, rel, sizeof rel);
+            if (err == 0)
+                err = join(rel, sizeof rel, rel, part);
+            if (err < 0)
+                return bad_line(e, number, "names a path too long for this folder");
+            /* Its size for the progress bar; a file missing now is found
+             * missing when its turn comes. */
+            struct te_stat st = { 0 };
+            if (!last || walk_lstat(e, e->src_base[0], rel, &st) < 0 || st.kind != TJ_FILE)
+                st.size = 0, st.mtime = 0;
+            err = tj_add_item(j, parent, 0, last ? TJ_FILE : TJ_DIR, st.size, st.mtime, part,
+                              &id);
+            if (err == 0)
+                err = index_insert(e, id, hash);
+            if (err < 0)
+                return walk_failed(e, err);
+        } else if (last || j->items[id].kind != TJ_DIR) {
+            /* The same line twice is harmless; a file named twice with two
+             * checksums, or a name as a file and as a folder, is not a
+             * list to trust. */
+            if (last && j->items[id].kind == TJ_FILE && j->items[id].sum != TJ_NONE &&
+                memcmp(j->sums[j->items[id].sum], sum, TJ_SUM_SIZE) == 0)
+                return STEP_ON;
+            return bad_line(e, number, "names a file an earlier line names differently");
+        }
+        if (last) {
+            int err = tj_set_sum(j, id, sum);
+            if (err < 0)
+                return walk_failed(e, err);
+            (*files)++;
+            return STEP_ON;
+        }
+        parent = id;
+        part = slash + 1;
+    }
+}
+
+static enum step walk_check(struct te_engine *e)
+{
+    struct tj_job *j = e->job;
+    const struct te_fs *fs = e->fs;
+    const char *name = base_name(j->sources[0]);
+    struct te_stat st;
+    int err = walk_lstat(e, e->src_base[0], name, &st);
+    if (err == -ENOENT)
+        return pause_for(e, ENOENT, "The folder to check is not there.");
+    if (err < 0)
+        return walk_failed(e, err);
+    if (st.kind != TJ_DIR)
+        return pause_for(e, ENOTDIR, "Only a folder can be checked against a list.");
+    uint32_t top;
+    if ((err = tj_add_item(j, TJ_NONE, 0, TJ_DIR, 0, st.mtime, name, &top)) < 0)
+        return walk_failed(e, err);
+    free(e->index_id);
+    free(e->index_hash);
+    e->index_id = e->index_hash = NULL;
+    e->index_size = e->index_used = 0;
+    int h;
+    err = fs->open_read(fs->ctx, e->dest_base, base_name(j->dest), false, &h);
+    if (err < 0)
+        return pause_for(e, -err, err == -ENOENT ? "The checksum list is not there."
+                                                 : "The checksum list can't be read.");
+    /* Read in chunks, line by line; a line too long is refused whole. */
+    char *chunk = (char *)e->buffers;
+    char line[TL_READ_MAX + 1];
+    size_t len = 0;
+    uint64_t at = 0, number = 0;
+    uint32_t files = 0;
+    enum step s = STEP_ON;
+    for (bool end = false; s == STEP_ON && !end;) {
+        if (stop_asked(e)) {
+            s = __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) ? STEP_CANCEL : STEP_PAUSE;
+            break;
+        }
+        long n = fs->read(fs->ctx, h, at, chunk, TE_PIPE_CHUNK);
+        if (n < 0) {
+            s = pause_for(e, (int)-n, "The checksum list can't be read.");
+            break;
+        }
+        at += (uint64_t)n;
+        end = n == 0;
+        for (long i = 0; s == STEP_ON && i < (end ? 1 : n); i++) {
+            if (!end && chunk[i] != '\n') {
+                if (len <= TL_READ_MAX)
+                    line[len] = chunk[i];
+                len++;
+                continue;
+            }
+            if (end && len == 0)
+                break;                  /* (the last line had its "\n") */
+            number++;
+            s = check_line(e, top, line, len > TL_READ_MAX ? TL_READ_MAX + 1 : len, number,
+                           &files);
+            len = 0;
+        }
+    }
+    fs->close(fs->ctx, h);
+    if (s != STEP_ON)
+        return s;
+    if (files == 0)
+        return pause_for(e, EINVAL, "The checksum list names no files.");
+    err = tj_set_walked(j);
+    if (err < 0)
+        return journal_ok(e, err);
+    return flush_or_pause(e, true);
+}
+
 static enum step walk(struct te_engine *e)
 {
     struct tj_job *j = e->job;
@@ -977,6 +1153,8 @@ static enum step walk(struct te_engine *e)
             return pause_for(e, -err, "The job's record can't be written.");
         tj_out_clear(j);
     }
+    if (j->op == TJ_CHECK)
+        return walk_check(e);
     for (uint32_t i = 0; i < j->source_count; i++) {
         struct te_stat st;
         const char *name = base_name(j->sources[i]);
@@ -1073,6 +1251,12 @@ static int hash_file(struct te_engine *e, int base, const char *rel, bool from_m
             break;
         blake2b_update(&b, e->buffers, (size_t)n);
         at += (uint64_t)n;
+        if (e->job->op == TJ_CHECK) {
+            /* A check's only reading: its progress. */
+            e->progress.bytes_done += (uint64_t)n;
+            if (e->on_progress != NULL)
+                e->on_progress(e->progress_arg, &e->progress);
+        }
     }
     fs->close(fs->ctx, h);
     if (err == 0) {
@@ -1841,6 +2025,40 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
 }
 
 /* A delete job's file or link (folders come last, emptied). */
+/* A check's item: a file read from the disk (K4) and compared with its
+ * line of the list. A folder only groups the files below it. */
+static enum step check_item(struct te_engine *e, uint32_t id)
+{
+    struct tj_job *j = e->job;
+    const struct tj_item *it = &j->items[id];
+    enum step s;
+    if (it->kind != TJ_FILE) {
+        s = journal_ok(e, tj_set_done(j, id, TJ_DONE_FOUND));
+        return s == STEP_ON ? flush_or_pause(e, false) : s;
+    }
+    char rel[TJ_PATH_MAX];
+    uint8_t got[TE_HASH_SIZE];
+    uint64_t size = 0, before = e->progress.bytes_done;
+    int err = rel_path(j, id, false, rel, sizeof rel);
+    if (err == 0)
+        err = hash_file(e, e->src_base[it->top], rel, true, got, &size);
+    if (err == -ENOENT || err == -ENOTDIR) {
+        s = journal_ok(e, tj_set_left(j, id, TJ_REASON_GONE, -err));
+    } else if (err == -EISDIR) {
+        s = journal_ok(e, tj_set_left(j, id, TJ_REASON_DIFFERS, EISDIR));   /* a folder now */
+    } else if (err < 0) {
+        e->progress.bytes_done = before;
+        return item_failed(e, id, err, false);
+    } else {
+        bool same = it->sum != TJ_NONE && memcmp(j->sums[it->sum], got, TE_HASH_SIZE) == 0;
+        s = journal_ok(e, same ? tj_set_done(j, id, TJ_DONE_FOUND)
+                               : tj_set_left(j, id, TJ_REASON_DIFFERS, 0));
+    }
+    /* The progress bar counts the size the walk saw, whatever was read. */
+    e->progress.bytes_done = before + it->size;
+    return s == STEP_ON ? flush_or_pause(e, false) : s;
+}
+
 static enum step delete_item(struct te_engine *e, uint32_t id)
 {
     struct tj_job *j = e->job;
@@ -1873,7 +2091,7 @@ static enum ready parent_ready(struct te_engine *e, uint32_t id, uint32_t *flags
 {
     struct tj_job *j = e->job;
     uint32_t p = j->items[id].parent;
-    if (j->op == TJ_DELETE || p == TJ_NONE)
+    if (j->op == TJ_DELETE || j->op == TJ_CHECK || p == TJ_NONE)
         return READY;
     const struct tj_item *parent = &j->items[p];
     if (parent->state != TJ_DONE)
@@ -2118,7 +2336,8 @@ enum te_result te_run(struct te_engine *e)
         }
         e->progress.bytes_total = total;
         struct te_volume v;
-        if (e->fs->volume(e->fs->ctx, e->dest_base, &v) == 0 && need > v.free_bytes) {
+        if (j->op != TJ_CHECK && e->fs->volume(e->fs->ctx, e->dest_base, &v) == 0 &&
+            need > v.free_bytes) {
             char text[160];
             uint64_t more = need - v.free_bytes;
             snprintf(text, sizeof text, "The destination is %lu MB too small for what is "
@@ -2205,7 +2424,9 @@ enum te_result te_run(struct te_engine *e)
                 if (s == STEP_ON)
                     s = flush_or_pause(e, false);
             } else {
-                s = j->op == TJ_DELETE ? delete_item(e, id) : transfer_item(e, id);
+                s = j->op == TJ_DELETE  ? delete_item(e, id)
+                  : j->op == TJ_CHECK ? check_item(e, id)
+                                      : transfer_item(e, id);
             }
             __atomic_store_n(&e->item_now, TJ_NONE, __ATOMIC_SEQ_CST);
             /* A stop asked as the file ended: nothing left to stop. */
@@ -2218,7 +2439,7 @@ enum te_result te_run(struct te_engine *e)
                 changed = true;
             tell(e);
         }
-        if (j->op != TJ_COPY) {
+        if (j->op == TJ_MOVE || j->op == TJ_DELETE) {
             uint32_t was_done = j->done, was_aside = j->aside;
             s = remove_folders(e);
             if (s != STEP_ON)
@@ -2247,7 +2468,7 @@ enum te_result te_run(struct te_engine *e)
     /* A resumed job: temporary files a crash left for items that ended
      * another way (skipped, gone, a conflict decided) are removed - they
      * only ever held the job's own partial copies (C1). */
-    if (e->resumed && j->op != TJ_DELETE) {
+    if (e->resumed && (j->op == TJ_COPY || j->op == TJ_MOVE)) {
         for (uint32_t id = 0; id < j->count; id++) {
             char dparent[TJ_PATH_MAX], trel[TJ_PATH_MAX], temp[48];
             if (j->items[id].kind == TJ_DIR || dest_parent_rel(j, id, dparent, sizeof dparent) < 0)

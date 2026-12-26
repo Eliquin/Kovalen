@@ -1104,6 +1104,7 @@ host-tests: transfer-host-test
 # write followed by a resume.
 TRANSFER_ENGINE_SOURCES := user/transfer/engine.c user/transfer/pipeline.c \
                            user/transfer/journal.c user/transfer/policy.c user/transfer/undo.c \
+                           user/transfer/sumlist.c \
                            src/lib/blake2b.c
 build/host/transfer_engine_test: tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) \
                                  user/transfer/engine.h user/transfer/journal.h \

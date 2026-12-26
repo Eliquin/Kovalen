@@ -11,6 +11,7 @@
  *   transfer cancel --remove ID
  *   transfer undo [--wait] ID
  *   transfer sums ID
+ *   transfer check [--wait] LIST [FOLDER]
  *
  * The work is transferk's, the same engine and queue Files and the
  * desktop use: a copy survives a power cut and is picked up again at the
@@ -52,6 +53,13 @@
  * `transfer sums ID` prints an ended job's checksums as a b2sum list
  * (user/transfer/sumlist.h): `transfer sums 12 > list` and, in the job's
  * destination folder, `b2sum -c list` checks the copies anywhere.
+ *
+ * CHECK (TR5 step 4). `transfer check LIST [FOLDER]` reads every file a
+ * b2sum list names (FOLDER: the folder the names are relative to, the
+ * list's own folder if not given) from the disk and compares it with the
+ * list: a job like any other (progress, pause, the Transfers window),
+ * which changes nothing. With --wait the command lists the files that
+ * differ or are missing and exits 1 if there are any.
  */
 #include "command.h"
 #include "fileops/fileops.h"
@@ -73,7 +81,8 @@ static struct command c = {
              "       transfer pause|resume|cancel ID\n"
              "       transfer cancel --remove ID\n"
              "       transfer undo [--wait] ID\n"
-             "       transfer sums ID",
+             "       transfer sums ID\n"
+             "       transfer check [--wait] LIST [FOLDER]",
     .about = "Copies, moves and deletes through the transfer service (transferk): the\n"
              "same queue as Files and the Transfers window. A file that fails is set\n"
              "aside with its reason and the rest goes on; a copy survives a power cut.\n"
@@ -88,7 +97,9 @@ static struct command c = {
              "  --files         show: every file of the job, not only those waiting\n"
              "  --remove        cancel: then undo what the job made\n"
              "undo takes an ended job back (a changed file is left as it is, and\n"
-             "listed); sums prints its checksums as a b2sum list (b2sum -c checks it).",
+             "listed); sums prints its checksums as a b2sum list (b2sum -c checks it);\n"
+             "check reads a folder's files against such a list (FOLDER: the list's own\n"
+             "folder if not given) and lists those that differ or are missing.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
 
@@ -150,6 +161,7 @@ static const char *op_word(unsigned op, uint32_t flags)
     case TJ_COPY:   return "copy";
     case TJ_MOVE:   return "move";
     case TJ_DELETE: return "delete";
+    case TJ_CHECK:  return "check";
     default:        return "?";
     }
 }
@@ -169,6 +181,7 @@ static const char *reason_word(unsigned reason)
     case TJ_REASON_STOPPED:   return "stopped";
     case TJ_REASON_CHANGED:   return "changed";
     case TJ_REASON_NOT_EMPTY: return "not-empty";
+    case TJ_REASON_DIFFERS:   return "differs";
     default:                  return "?";
     }
 }
@@ -488,7 +501,9 @@ static void show_files(struct tc_client *client, uint64_t job)
 
 /* What an ended undo left as it was (TX_LEFT), each with where it is and
  * why: the person decides what to do with them. How many it listed. */
-static uint32_t show_left(struct tc_client *client, uint64_t job)
+/* An ended undo's items left as they were, or a check's files not as its
+ * list says (`title` before the first). */
+static uint32_t show_left(struct tc_client *client, uint64_t job, const char *title)
 {
     uint32_t from = 0, shown = 0;
     if (c.json)
@@ -499,7 +514,7 @@ static uint32_t show_left(struct tc_client *client, uint64_t job)
         struct tx_reply r;
         int err = tc_left(client, job, from, &items, &count, &next, &r);
         if (err < 0) {
-            refused("can't read what the undo left", err, &r);
+            refused("can't read the files left", err, &r);
             break;
         }
         for (uint32_t i = 0; i < count; i++) {
@@ -516,7 +531,7 @@ static uint32_t show_left(struct tc_client *client, uint64_t job)
                 json_end_object(&c);
             } else {
                 if (shown == 0)
-                    command_print(&c, "Left as they were:\n");
+                    command_print(&c, "%s:\n", title);
                 command_print(&c, "  %s%s - %s\n", items[i].path,
                               items[i].kind == TJ_DIR ? "/" : "", why);
             }
@@ -560,7 +575,7 @@ static void do_show(struct tc_client *client, uint64_t job)
         command_print(&c, "Job %llu: %s %s", (unsigned long long)r->job,
                       op_word(r->op, r->flags), r->title);
         if (r->dest[0] != '\0' && r->op != TJ_DELETE)
-            command_print(&c, " to %s", r->dest);
+            command_print(&c, r->op == TJ_CHECK ? " against %s" : " to %s", r->dest);
         command_print(&c, "\n  State: %s, %s", state_word(r->state), done);
         if (r->state == TX_RUNNING && r->bytes_per_s > 0) {
             command_size_text(r->bytes_per_s, speed, sizeof speed);
@@ -569,7 +584,7 @@ static void do_show(struct tc_client *client, uint64_t job)
         command_print(&c, "\n");
         if (r->text[0] != '\0')
             command_print(&c, "  Why: %s\n", r->text);
-        if (r->op != TJ_DELETE)
+        if (r->op != TJ_DELETE && r->op != TJ_CHECK)
             command_print(&c, "  When a name is taken: %s%s\n", conflict_word(r->conflict),
                           r->flags & TJ_VERIFY ? "; copies are read back" : "");
         if (r->items_aside > 0)
@@ -587,14 +602,16 @@ static void do_show(struct tc_client *client, uint64_t job)
             command_print(&c, "  Cancelling; then what it made is removed\n");
     }
     bool waiting = r->items_aside > 0;
-    bool left = r->undoes != 0 && ended_state(r->state) && r->items_left > 0;
+    bool left = (r->undoes != 0 || r->op == TJ_CHECK) && ended_state(r->state) &&
+                r->items_left > 0;
+    bool check = r->op == TJ_CHECK;
     free(recs);
     if (opt.files)
         show_files(client, job);
     else if (waiting || c.json)
         show_waiting(client, job);
     if (left)
-        show_left(client, job);
+        show_left(client, job, check ? "Not as the list says" : "Left as they were");
 }
 
 static void do_control(struct tc_client *client, const char *action, uint64_t job)
@@ -749,7 +766,7 @@ static void do_undo(struct tc_client *client, uint64_t job)
                               u->items_total);
             }
             if (ended_state(u->state) && u->items_left > 0)
-                left += show_left(client, u->job);
+                left += show_left(client, u->job, "Left as they were");
             if (u->state == TX_WAITING && !c.json)
                 command_print(&c, "  %u wait for you in Transfers.\n", u->items_aside);
             if (c.json)
@@ -761,6 +778,131 @@ static void do_undo(struct tc_client *client, uint64_t job)
     if (left > 0)
         command_error(&c, 0, "%u item%s left as %s: not everything was undone", left,
                       left == 1 ? "" : "s", left == 1 ? "it was" : "they were");
+}
+
+/* A check of FOLDER against the b2sum list LIST (TR5 step 4). */
+static void do_check(struct tc_client *client, const char *list_word, const char *folder_word)
+{
+    char list[FILE_PATH_MAX], folder[FILE_PATH_MAX];
+    if (command_path(&c, list_word, list) < 0)
+        return;
+    if (folder_word != NULL) {
+        if (command_path(&c, folder_word, folder) < 0)
+            return;
+    } else {
+        /* The names in a list are relative to where it was made: by
+         * default, the folder it is in. */
+        size_t cut = strlen(list);
+        while (cut > 0 && list[cut - 1] != '/')
+            cut--;
+        if (cut <= 1) {
+            folder[0] = '/';
+            folder[1] = '\0';
+        } else {
+            memcpy(folder, list, cut - 1);
+            folder[cut - 1] = '\0';
+        }
+    }
+    struct file_info info;
+    int err = file_stat(list, &info);
+    if (err < 0) {
+        command_fail(&c, "read", list, err);
+        return;
+    }
+    if (info.type != FILE_TYPE_FILE) {
+        command_error(&c, -EINVAL, "%s is not a file: check needs a b2sum list", list);
+        return;
+    }
+    err = file_stat(folder, &info);
+    if (err < 0) {
+        command_fail(&c, "check", folder, err);
+        return;
+    }
+    if (info.type != FILE_TYPE_DIR || strcmp(folder, "/") == 0) {
+        command_error(&c, -ENOTDIR, "%s: check needs a folder (not \"/\")", folder);
+        return;
+    }
+    if (c.preview) {
+        command_print(&c, "Would check %s against %s.\n", folder, list);
+        return;
+    }
+    const char *src[] = { folder };
+    uint64_t job = 0;
+    struct tx_reply r;
+    err = tc_job_new(client, TJ_CHECK, TJ_ASK, 0, list, src, 1, &job, &r);
+    if (err < 0) {
+        refused("can't start the check", err, &r);
+        return;
+    }
+    if (!opt.wait) {
+        if (c.json)
+            json_uint(&c, "job", job);
+        else
+            command_print(&c, "Checking %s against %s (job %llu); transfer show %llu says what "
+                              "differs.\n", folder, list, (unsigned long long)job,
+                          (unsigned long long)job);
+        return;
+    }
+    if (signal_handle(SIGINT, on_interrupt, 0) < 0)
+        command_error(&c, 0, "Ctrl+C can't be caught: it stops the command");
+    if (tc_watch(client, true, &r) < 0)
+        r.count = 0;                    /* (no events: it reads every second) */
+    struct tx_job_record found;
+    bool have = false;
+    for (;;) {
+        struct tx_job_record *recs = NULL;
+        uint32_t count = 0;
+        if (fetch_jobs(client, &recs, &count) < 0)
+            return;
+        have = false;
+        for (uint32_t i = 0; i < count && !have; i++)
+            if (recs[i].job == job) {
+                found = recs[i];
+                have = true;
+            }
+        free(recs);
+        if (!have || ended_state(found.state) || found.state == TX_WAITING ||
+            found.state == TX_PAUSED)
+            break;
+        if (interrupted) {
+            tc_control(client, TX_CANCEL, job, &r);
+            command_error(&c, -EINTR, "cancelled job %llu", (unsigned long long)job);
+            return;
+        }
+        err = tc_wait(client, 1000);
+        if (err < 0 && err != -ETIMEDOUT && err != -EINTR)
+            return;
+    }
+    if (!have) {
+        command_error(&c, -ENOENT, "job %llu is gone", (unsigned long long)job);
+        return;
+    }
+    if (c.json) {
+        json_uint(&c, "job", job);
+        json_string(&c, "state", state_word(found.state));
+        json_uint(&c, "items_total", found.items_total);
+        json_uint(&c, "items_left", found.items_left);
+        json_uint(&c, "items_waiting", found.items_aside);
+        json_string(&c, "why", found.text);
+    }
+    uint32_t left = 0;
+    if (ended_state(found.state) && found.items_left > 0)
+        left = show_left(client, job, "Not as the list says");
+    if (found.state == TX_FINISHED) {
+        if (!c.json)
+            command_print(&c, "Checked %s against %s: %u of %u items as the list says.\n",
+                          folder, list, found.items_total - left, found.items_total);
+        if (left > 0)
+            command_error(&c, 0, "%u file%s not as the list says", left,
+                          left == 1 ? " is" : "s are");
+    } else if (found.state == TX_WAITING) {
+        command_error(&c, 0, "%u file%s couldn't be read: retry or skip in Transfers (job %llu)",
+                      found.items_aside, found.items_aside == 1 ? "" : "s",
+                      (unsigned long long)job);
+    } else {
+        command_error(&c, 0, "job %llu is %s: %s", (unsigned long long)job,
+                      state_word(found.state), found.text);
+    }
 }
 
 /* An ended job's checksums as a b2sum list, on standard output. */
@@ -1297,6 +1439,39 @@ static int undo_and_sums(const char *dir, const char *service)
         sleep_ms(50);
     COMMAND_CHECK(failures, !exists(dy) && exists(y), "... and the copy goes");
 
+    /* A check of the sources against a list: one differs, exit 1; then
+     * a list that is right, exit 0; nothing changed. */
+    char list[FILE_PATH_MAX], text[2 * TL_LINE_MAX], line[TL_LINE_MAX];
+    snprintf(list, sizeof list, "%s/l.b2sum", src);
+    blake2b("xx", 2, sum);
+    int n1 = tl_line(sum, "x.txt", text, sizeof text);
+    blake2b("not y", 5, sum);
+    int n2 = tl_line(sum, "y.txt", line, sizeof line);
+    COMMAND_CHECK(failures, n1 > 0 && n2 > 0, "check: lines");
+    if (n1 > 0 && n2 > 0) {
+        memcpy(text + n1, line, (size_t)n2 + 1);
+        COMMAND_CHECK(failures, file_save_atomic(list, text, strlen(text)) == 0, "check: list");
+        const char *check[] = { "transfer", service, "check", "--wait", list };
+        COMMAND_CHECK(failures, command_run_capture(check, 5, out, sizeof out) == 1 &&
+                                command_contains(out, "Not as the list says") &&
+                                command_contains(out, y) && command_contains(out, "differs") &&
+                                exists(x) && exists(y),
+                      "check --wait: the file that differs listed, exit 1");
+        blake2b("yyy", 3, sum);
+        n2 = tl_line(sum, "y.txt", line, sizeof line);
+        memcpy(text + n1, line, (size_t)n2 + 1);
+        COMMAND_CHECK(failures, file_save_atomic(list, text, strlen(text)) == 0 &&
+                                command_run_capture(check, 5, out, sizeof out) == 0 &&
+                                command_contains(out, "as the list says"),
+                      "check --wait: all as the list says, exit 0");
+        const char *nowhere[] = { "transfer", service, "check", list, "/no/such/folder" };
+        COMMAND_CHECK(failures, command_run_capture(nowhere, 5, out, sizeof out) == 1,
+                      "check: a folder that isn't there");
+        const char *bare[] = { "transfer", "check" };
+        COMMAND_CHECK(failures, command_run_capture(bare, 2, out, sizeof out) == 2,
+                      "check needs a list");
+    }
+
     /* A delete for good: no undo, no checksums; --remove only with cancel. */
     const char *del[] = { "transfer", service, "--json", "delete", "--wait", dx };
     COMMAND_CHECK(failures, command_run_capture(del, 6, out, sizeof out) == 0 && !exists(dx),
@@ -1526,7 +1701,7 @@ int main(int argc, char **argv)
     if (count == 0) {
         free(words);
         return command_usage(&c, "say what to do: copy, move, delete, list, show, pause, "
-                             "resume, cancel, undo or sums");
+                             "resume, cancel, undo, sums or check");
     }
     const char *action = words[0];
     bool work = strcmp(action, "copy") == 0 || strcmp(action, "move") == 0 ||
@@ -1536,6 +1711,7 @@ int main(int argc, char **argv)
     bool reading = strcmp(action, "list") == 0 || strcmp(action, "show") == 0 ||
                    strcmp(action, "sums") == 0;
     bool undo = strcmp(action, "undo") == 0;
+    bool check = strcmp(action, "check") == 0;
     /* Options that make no sense for the action are refused, not ignored. */
     if (opt.trash_at != NULL && opt.service == NULL) {
         free(words);
@@ -1544,7 +1720,7 @@ int main(int argc, char **argv)
     const char *misplaced = NULL;
     if (!work && opt.conflicts >= 0)
         misplaced = "--conflicts";
-    else if (!work && !undo && opt.wait)
+    else if (!work && !undo && !check && opt.wait)
         misplaced = "--wait";
     else if (opt.remove && strcmp(action, "cancel") != 0)
         misplaced = "--remove";
@@ -1561,7 +1737,7 @@ int main(int argc, char **argv)
         return command_usage(&c, "%s isn't for %s", misplaced, action);
     }
     uint64_t job = 0;
-    if (!work && !control && !reading && !undo) {
+    if (!work && !control && !reading && !undo && !check) {
         free(words);
         return command_usage(&c, "no action \"%s\"", action);
     }
@@ -1575,6 +1751,10 @@ int main(int argc, char **argv)
         return command_usage(&c, "%s needs one job number (transfer list shows them)", action);
     }
 
+    if (check && (count < 2 || count > 3)) {
+        free(words);
+        return command_usage(&c, "check needs a LIST and, if it isn't the list's own, a FOLDER");
+    }
     if (strcmp(action, "delete") == 0 && count < 2) {
         free(words);
         return command_usage(&c, "delete needs at least one PATH");
@@ -1600,6 +1780,8 @@ int main(int argc, char **argv)
                 do_sums(&client, job);
             else if (undo)
                 do_undo(&client, job);
+            else if (check)
+                do_check(&client, words[1], count == 3 ? words[2] : NULL);
             else
                 do_control(&client, action, job);
             tc_close(&client);

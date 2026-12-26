@@ -140,7 +140,11 @@ struct tx_header {
 
 struct tx_job_new {
     struct tx_header header;
-    uint8_t  op;                    /* enum tj_op                        */
+    uint8_t  op;                    /* enum tj_op. TJ_CHECK (TR5): the   */
+                                    /* destination is a b2sum list, the  */
+                                    /* one source the folder it checks;  */
+                                    /* flags 0, conflict TJ_ASK, not     */
+                                    /* named                             */
     uint8_t  conflict;              /* enum tj_conflict (the rule)       */
     uint8_t  named;                 /* 1: names follow the sources (TR4) */
     uint8_t  reserved;

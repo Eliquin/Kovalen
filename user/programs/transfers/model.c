@@ -297,12 +297,13 @@ static bool read_groups(struct transfers *t)
     return true;
 }
 
-/* TX_LEFT (TR5): what the chosen ended undo left as it was, read once
- * (an ended job doesn't change), at most TW_LEFT_MAX. */
+/* TX_LEFT (TR5): what the chosen ended undo left as it was, or the files
+ * of an ended check not as its list says, read once (an ended job doesn't
+ * change), at most TW_LEFT_MAX. */
 static bool read_left(struct transfers *t)
 {
     const struct tx_job_record *job = tw_chosen(t);
-    if (job == NULL || job->undoes == 0 || job->items_left == 0 ||
+    if (job == NULL || (job->undoes == 0 && job->op != TJ_CHECK) || job->items_left == 0 ||
         tw_section_of(job) != TW_HISTORY || t->left_job == job->job)
         return true;
     t->left_count = 0;
@@ -462,6 +463,32 @@ int tw_cancel_remove(struct transfers *t)
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, TX_CANCEL_REMOVE, job->job, &r);
     return after(t, err, &r, "Cancel and remove");
+}
+
+int tw_check(struct transfers *t, const char *path)
+{
+    /* The names in a list are relative to the folder it is in. */
+    char folder[TJ_PATH_MAX];
+    size_t len = strlen(path), cut = len;
+    while (cut > 0 && path[cut - 1] != '/')
+        cut--;
+    if (path[0] != '/' || len >= sizeof folder || cut <= 1 || cut == len) {
+        tw_notice(t, true, "Check a folder: a list in a folder is needed (not one in \"/\").");
+        return -EINVAL;
+    }
+    memcpy(folder, path, cut - 1);
+    folder[cut - 1] = '\0';
+    uint64_t job = 0;
+    struct tx_reply r = { 0 };
+    int err = t->io.check(t->io.user, path, folder, &job, &r);
+    if (err == 0)
+        tw_notice(t, false, "Checking %s against %s: job %llu, in Running.", folder,
+                  path + cut, (unsigned long long)job);
+    else
+        refused(t, err, &r, "Check a folder");
+    if (t->connected)
+        refresh(t);
+    return err;
 }
 
 int tw_undo(struct transfers *t)
@@ -660,15 +687,16 @@ void tw_size_text(uint64_t bytes, char *out, size_t size)
  * undo of a copy is a Restore of an undo's ("Putting back"). */
 static const char *verb(uint8_t op, uint32_t flags, int form)
 {
-    static const char *const words[6][3] = {
+    static const char *const words[7][3] = {
         { "Copying", "copy", "Copied" },
         { "Moving", "move", "Moved" },
         { "Deleting", "delete", "Deleted" },
         { "Restoring", "restore", "Restored" },
         { "Undoing", "undo", "Undone:" },
         { "Putting back", "put back", "Put back" },
+        { "Checking", "check", "Checked" },
     };
-    int o = op == TJ_MOVE ? 1 : op == TJ_DELETE ? 2 : 0;
+    int o = op == TJ_MOVE ? 1 : op == TJ_DELETE ? 2 : op == TJ_CHECK ? 6 : 0;
     if (op == TJ_MOVE && (flags & TJ_RESTORE))
         o = (flags & TJ_UNDO) ? 5 : 3;
     else if (flags & TJ_UNDO)
@@ -715,6 +743,8 @@ void tw_job_line(const struct tx_job_record *job, char *out, size_t size)
                      job->title);
     else if (job->op == TJ_DELETE)
         n = snprintf(out, size, "%s", job->title);
+    else if (job->op == TJ_CHECK)
+        n = snprintf(out, size, "%s against the list %s", job->title, job->dest);
     else
         n = snprintf(out, size, "From %s to %s", job->title, job->dest);
     if (n < 0 || (size_t)n >= size)
@@ -808,6 +838,7 @@ static const char *reason_short(uint8_t reason, int error)
     case TJ_REASON_STOPPED:   return "stopped by you";
     case TJ_REASON_CHANGED:   return "changed since the job";
     case TJ_REASON_NOT_EMPTY: return "holds things the job didn't make";
+    case TJ_REASON_DIFFERS:   return "not as the list says";
     default:                  return "waits for you";
     }
 }
@@ -848,6 +879,16 @@ enum tw_tone tw_file_state(const struct transfers *t, const struct tx_file_recor
         /* An undo left it as it was (TR5): the person should know. */
         snprintf(out, size, "Left: %s", reason_short(f->reason, f->error));
         return TW_TONE_WARN;
+    }
+    if (op == TJ_CHECK) {
+        /* A check's result: as the list says, or not (or missing). */
+        if (f->reason == TJ_REASON_GONE)
+            snprintf(out, size, "Missing");
+        else if (f->reason != TJ_REASON_NONE)
+            snprintf(out, size, "Not as the list says");
+        else
+            snprintf(out, size, f->kind == TJ_DIR ? "Checked" : "As the list says");
+        return f->reason != TJ_REASON_NONE ? TW_TONE_WARN : TW_TONE_GOOD;
     }
     if (f->done & TJ_DONE_SKIPPED) {
         snprintf(out, size, "Skipped");

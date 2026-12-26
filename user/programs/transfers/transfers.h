@@ -47,6 +47,10 @@
  * lists what it left as it was, and why. Save checksums writes the job's
  * checksums as a b2sum list through the system's Save dialog, which
  * opens in the job's destination with "<title>.b2sum" suggested.
+ * Check a folder (in History's side bar: the approved Running look stays
+ * as it was) asks for a b2sum list with the system's Open dialog and
+ * checks the list's folder against it (TJ_CHECK, TR5 step 4); a check
+ * that ended lists the files not as the list says, and why.
  *
  * AGENTS. Every control is named, and the state is honest in the meaning
  * tree (each job's state and numbers, each file's state in words). An
@@ -92,6 +96,7 @@ enum {
     MSG_ASK_CLOSE,          /* Go on / Keep: nothing done                   */
     MSG_SAVE_SUMS,          /* Save checksums: the Save dialog              */
     MSG_CHOOSER,            /* its answers (KUI_WHAT_CHOSEN, _SAVED)        */
+    MSG_CHECK,              /* Check a folder: the Open dialog for a list   */
     /* A nav item or a segment sends 1, not its .value: each has a
      * message of its own. */
     MSG_SECTION_FIRST = 0x100,                       /* + enum tw_section */
@@ -127,6 +132,8 @@ struct tw_io {
                  uint32_t *count, uint32_t *next, struct tx_reply *reply);       /* TR5 */
     int  (*left)(void *user, uint64_t job, uint32_t from, struct tx_item_record **items,
                  uint32_t *count, uint32_t *next, struct tx_reply *reply);       /* TR5 */
+    int  (*check)(void *user, const char *list, const char *folder, uint64_t *job,
+                  struct tx_reply *reply);                                     /* TR5 */
     uint64_t (*now_ms)(void *user);
     void *user;
 };
@@ -176,6 +183,7 @@ struct transfers {
     uint64_t save_job;
     int      save_lines;                    /* written, until it is in place */
     char     save_path[TJ_PATH_MAX];
+    uint32_t check_request;                 /* the Open dialog's; 0 none   */
     /* Notices: what a refusal said, word for word. */
     char     notice[200];
     bool     notice_error;
@@ -220,6 +228,9 @@ int  tw_write_sums(struct transfers *t, uint64_t job,
                    int (*write)(void *ctx, const void *data, size_t size), void *ctx);
 /* The name Save suggests: "<title>.b2sum", the title made a file name. */
 void tw_sums_name(const struct tx_job_record *job, char *out, size_t size);
+/* Check the folder list `path` is in against it (TJ_CHECK): 0 and the
+ * notice says which job, or the refusal as the notice. */
+int  tw_check(struct transfers *t, const char *path);
 int  tw_forget(struct transfers *t);
 int  tw_file_act(struct transfers *t, uint32_t row, uint8_t action);
 int  tw_decide(struct transfers *t, uint32_t row, uint8_t decision);

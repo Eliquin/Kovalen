@@ -25,6 +25,7 @@
 #endif
 #include "transfer_engine_test.c"
 #include "transfer/service.h"
+#include "transfer/sumlist.h"
 
 #ifndef PORT_MESSAGE_MAX
 #define PORT_MESSAGE_MAX 256              /* abi/syscall.h's, on the host */
@@ -2289,6 +2290,69 @@ static void test_undo_in_service(void)
     CHECK(shms_open() == 0);
 }
 
+/* A check (TR5 step 4): made with its rules, it changes nothing, and
+ * its files not as the list says are listed by TX_LEFT (also after a
+ * restart); it can't be undone or cancelled-and-removed. */
+static void test_check_in_service(void)
+{
+    svc_world();
+    uint8_t sum[TJ_SUM_SIZE];
+    char list[2 * TL_LINE_MAX] = "", line[TL_LINE_MAX];
+    blake2b("one", 3, sum);
+    CHECK(tl_line(sum, "one.txt", line, sizeof line) > 0);
+    strcat(list, line);
+    blake2b("not two", 7, sum);
+    CHECK(tl_line(sum, "two.txt", line, sizeof line) > 0);
+    strcat(list, line);
+    put_file("/a/src/src.b2sum", list, 100);            /* in the folder it checks */
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Its rules: no options, one folder, a list that is a file. */
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = TJ_CHECK,
+                            .conflict = TJ_REPLACE };
+    const char *one[] = { "/a/src" }, *two[] = { "/a/src", "/b/dst" };
+    CHECK(ask(&p, &m, sizeof m, paths("/a/src/src.b2sum", one, 1)) == -EINVAL);
+    m.conflict = TJ_ASK;
+    m.flags = TJ_VERIFY;
+    CHECK(ask(&p, &m, sizeof m, paths("/a/src/src.b2sum", one, 1)) == -EINVAL);
+    m.flags = 0;
+    CHECK(ask(&p, &m, sizeof m, paths("/a/src/src.b2sum", two, 2)) == -EINVAL);
+    CHECK(ask(&p, &m, sizeof m, paths("/", one, 1)) == -EINVAL);
+    uint64_t job;
+    CHECK(job_new(&p, TJ_CHECK, TJ_ASK, "/a/src/src.b2sum", "/a/src", &job) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    struct tx_job_record r;
+    CHECK(state_of(&p, job, &r) == TX_FINISHED && r.items_left == 1 && r.op == TJ_CHECK &&
+          !(r.history & TX_HISTORY_UNDOABLE));
+    CHECK(text_is("/a/src/one.txt", "one") && text_is("/a/src/two.txt", "two"));
+    CHECK(job_ref(&p, TX_LEFT, job, 0) == 0 && last.count == 1 && last_attach >= 0);
+    if (last_attach >= 0 && last.count == 1) {
+        struct tx_item_record left;
+        memcpy(&left, shms[last_attach - 1000].data, sizeof left);
+        CHECK(strcmp(left.path, "/a/src/two.txt") == 0 && left.reason == TJ_REASON_DIFFERS);
+    }
+    CHECK(job_ref(&p, TX_UNDO, job, 0) == -EINVAL && last.rule == TX_RULE_UNDO &&
+          strstr(last.text, "nothing to undo or remove") != NULL);
+    CHECK(job_ref(&p, TX_CANCEL_REMOVE, job, 0) == -EINVAL && last.rule == TX_RULE_UNDO &&
+          strstr(last.text, "nothing to undo or remove") != NULL);
+    ts_stop(&s);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, job, &r) == TX_FINISHED && r.items_left == 1);
+    CHECK(job_ref(&p, TX_LEFT, job, 0) == 0 && last.count == 1);
+    /* A list not to trust: the check pauses and says which line. */
+    put_file("/a/src/bad.b2sum", "not a checksum line\n", 100);
+    CHECK(job_new(&p, TJ_CHECK, TJ_ASK, "/a/src/bad.b2sum", "/a/src", &job) == 0);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    CHECK(state_of(&p, job, &r) == TX_PAUSED && strstr(r.text, "Line 1") != NULL);
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
 /* The files a copy replaced come back from the Trash after its undo, and
  * a restart in between still puts them back, once. */
 static void test_undo_puts_back(void)
@@ -2386,6 +2450,7 @@ int main(void)
     test_trash_jobs_beside_copies();
     test_undo_in_service();
     test_undo_puts_back();
+    test_check_in_service();
     fs_reset();
     os_reset();
     if (failures != 0) {

@@ -69,6 +69,10 @@ static struct fake {
     /* TR5: the checksums (two a page) and what an undo left. */
     uint32_t sums_count;
     int      left_calls, sums_calls;
+    /* TR5 step 4: a check asked for; f_left answers as a check's. */
+    int      check_calls, check_err;
+    char     check_list[TJ_PATH_MAX], check_folder[TJ_PATH_MAX];
+    bool     left_check;
 } fake;
 
 static void fake_reset(void)
@@ -266,12 +270,31 @@ static int f_left(void *user, uint64_t job, uint32_t from, struct tx_item_record
     *items = calloc(2, sizeof **items);
     if (*items == NULL)
         return -ENOMEM;
-    (*items)[0] = (struct tx_item_record){ .item = 3, .reason = TJ_REASON_CHANGED,
+    (*items)[0] = (struct tx_item_record){ .item = 3, .reason = fake.left_check
+                                                                    ? TJ_REASON_DIFFERS
+                                                                    : TJ_REASON_CHANGED,
                                            .kind = TJ_FILE };
     strlcpy((*items)[0].path, "/disk/usb0/Photos/beach.jpg", sizeof (*items)[0].path);
     (*items)[1] = (struct tx_item_record){ .item = 1, .reason = TJ_REASON_NOT_EMPTY,
                                            .kind = TJ_DIR };
     strlcpy((*items)[1].path, "/disk/usb0/Photos", sizeof (*items)[1].path);
+    return 0;
+}
+
+static int f_check(void *user, const char *list, const char *folder, uint64_t *job,
+                   struct tx_reply *reply)
+{
+    (void)user;
+    memset(reply, 0, sizeof *reply);
+    fake.check_calls++;
+    strlcpy(fake.check_list, list, sizeof fake.check_list);
+    strlcpy(fake.check_folder, folder, sizeof fake.check_folder);
+    if (fake.check_err != 0) {
+        reply->rule = TX_RULE_BAD_PATH;
+        strlcpy(reply->text, "The list isn't a clean, whole path.", sizeof reply->text);
+        return fake.check_err;
+    }
+    *job = 31;
     return 0;
 }
 
@@ -285,7 +308,7 @@ static const struct tw_io fake_io = {
     .connect = f_connect, .disconnect = f_disconnect, .poll = f_poll, .list = f_list,
     .files = f_files, .items = f_items, .control = f_control, .decide = f_decide,
     .decide_all = f_decide_all, .file_act = f_file_act, .sums = f_sums, .left = f_left,
-    .now_ms = f_now,
+    .check = f_check, .now_ms = f_now,
 };
 
 /* ------------------------------------------------------------ the world -- */
@@ -910,6 +933,68 @@ static void test_undo(void)
     tw_free(&t);
 }
 
+/* Check a folder (TR5 step 4): the person's button in History; the list's
+ * folder is checked; an ended check lists what is not as the list says. */
+static void test_check(void)
+{
+    char s[512];
+    undo_world();
+    struct tx_job_record *j = &fake.jobs[4];             /* an ended check */
+    j->op = TJ_CHECK;
+    j->flags = 0;
+    j->history = 0;
+    j->undoes = 0;
+    j->items_left = 2;
+    strlcpy(j->dest, "/disk/usb0/Photos.b2sum", sizeof j->dest);
+    fake.left_check = true;
+    tw_job_title(j, s, sizeof s);
+    CHECK_STR(s, "Checked 9 items");
+    tw_job_line(j, s, sizeof s);
+    CHECK_STR(s, "Photos against the list /disk/usb0/Photos.b2sum");
+    CHECK(!tw_can_undo(j) && !tw_has_sums(j));
+
+    static struct transfers t;
+    tw_init(&t, &fake_io);
+    struct kui_app_def def = { .size = sizeof def, .state = &t, .user = &t, .view = tw_view,
+                               .update = tw_update };
+    kui_app *a = NULL;
+    CHECK(kui_app_create(&def, &a) == 0);
+    if (a == NULL)
+        return;
+    tw_tick(&t, true);
+    kui_ui *ui = kui_app_ui(a);
+    char meaning[16384];
+    step(a);                                           /* (the first view) */
+    choose(ui, a, TW_HISTORY, 20);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(fake.left_calls == 1 && t.left_count == 2);
+    CHECK(strstr(meaning, "Not as the list says: 2") != NULL &&
+          strstr(meaning, "its checksum differs") != NULL &&
+          strstr(meaning, "Check a folder\xE2\x80\xA6") != NULL);
+    /* The button is the person's; without a desktop, it says so. */
+    static const char *const check[] = { "root", "side", "check" };
+    CHECK(kui_act(ui, id_of(check, 3), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
+    CHECK(kui_act(ui, id_of(check, 3), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.check_calls == 0 && t.notice_error && t.check_request == 0);
+    /* The chosen list: its folder checked against it. */
+    CHECK(tw_check(&t, "/disk/usb0/Photos/Photos.b2sum") == 0 && fake.check_calls == 1);
+    CHECK_STR(fake.check_list, "/disk/usb0/Photos/Photos.b2sum");
+    CHECK_STR(fake.check_folder, "/disk/usb0/Photos");
+    CHECK(!t.notice_error && strstr(t.notice, "job 31") != NULL);
+    CHECK(tw_check(&t, "/top.b2sum") == -EINVAL && fake.check_calls == 1 && t.notice_error);
+    CHECK(tw_check(&t, "/disk/") == -EINVAL && fake.check_calls == 1);
+    fake.check_err = -EINVAL;
+    CHECK(tw_check(&t, "/disk/x.b2sum") == -EINVAL && fake.check_calls == 2 &&
+          strstr(t.notice, "clean, whole path") != NULL);
+    /* Not in Running's side bar (its approved look). */
+    choose(ui, a, TW_RUNNING, 11);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "Check a folder\xE2\x80\xA6") == NULL);
+    kui_app_destroy(a);
+    tw_free(&t);
+}
+
 static void test_pictures(void)
 {
     static struct transfers t;
@@ -945,6 +1030,7 @@ int tw_selftest(void)
     test_model();
     test_window();
     test_undo();
+    test_check();
     test_pictures();
     printf("transfers selftest: %d checks, %d failed\n", checks, failures);
     return failures > 255 ? 255 : failures;

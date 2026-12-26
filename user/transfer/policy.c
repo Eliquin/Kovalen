@@ -151,6 +151,7 @@ bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
         return decision == TJ_DECIDE_RETRY || decision == TJ_DECIDE_SKIP;
     case TJ_REASON_CHANGED:             /* an undo's: left, never decided   */
     case TJ_REASON_NOT_EMPTY:
+    case TJ_REASON_DIFFERS:             /* a check's result: likewise       */
     case TJ_REASON_NONE:
         break;
     }
@@ -204,6 +205,9 @@ void tp_reason_text(enum tj_reason reason, int error, const char *(*error_words)
         return;
     case TJ_REASON_NOT_EMPTY:
         snprintf(out, size, "Undo left this folder: it holds things the job didn't make.");
+        return;
+    case TJ_REASON_DIFFERS:
+        snprintf(out, size, "It is not as the list says: its checksum differs.");
         return;
     case TJ_REASON_NONE:
         break;
