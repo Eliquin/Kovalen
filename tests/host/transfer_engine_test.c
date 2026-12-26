@@ -294,6 +294,21 @@ static int full(int base, const char *rel, char *out)
         snprintf(out, TJ_PATH_MAX, "%s", handles[base].path);
         return 0;
     }
+#ifdef TRANSFER_FUZZ
+    /* The resume fuzzer (tools/fuzz/transfer): the engine must never
+     * make a path that climbs out of its base, whatever the journal says.
+     * Anything of the kind is a finding, not a refusal. */
+    if (rel[0] == '/')
+        abort();
+    for (const char *c = rel; *c != '\0';) {
+        size_t n = strcspn(c, "/");
+        if (n == 0 || (n == 1 && c[0] == '.') || (n == 2 && c[0] == '.' && c[1] == '.'))
+            abort();
+        c += n;
+        if (*c == '/')
+            c++;
+    }
+#endif
     if (strstr(rel, "..") != NULL || rel[0] == '/')
         return -EXDEV;
     const char *b = handles[base].path;
@@ -1951,6 +1966,20 @@ static void test_minor_findings(void)
     tj_free(&j);
 }
 
+/* Found by the resume fuzzer: a root whose volume can't be asked (no
+ * disk there: -ENODEV) fails te_open; it is not taken for "another
+ * volume" with an unopened root and an unset volume name. */
+static void test_root_without_volume(void)
+{
+    world(true);
+    const char *const one[] = { "/src/x.txt", NULL };
+    add_fault(F_VOLUME, "/src", -ENODEV, 0, -1);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == -ENODEV);
+    tj_free(&r.job);
+    CHECK(open_handles() == 0);
+}
+
 static void drop_a_file(void *arg, const struct te_progress *p)
 {
     (void)arg;
@@ -1970,6 +1999,9 @@ static void test_kept_folder_counted_once(void)
     finish(&r);
 }
 
+/* The fuzzer and its seed maker include this file for the in-memory
+ * disk, without the tests' main. */
+#ifndef TRANSFER_FUZZ
 int main(void)
 {
     memfs_threads = memfs;
@@ -2008,6 +2040,7 @@ int main(void)
     test_hostile_and_cut_journals();
     test_minor_findings();
     test_kept_folder_counted_once();
+    test_root_without_volume();
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",
@@ -2017,3 +2050,4 @@ int main(void)
     printf("transfer engine (runs on an in-memory disk): %d checks passed\n", checks);
     return 0;
 }
+#endif /* TRANSFER_FUZZ */

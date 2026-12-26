@@ -1,0 +1,112 @@
+/*
+ * fuzz_journal.c - a transfer job's journal (user/transfer/journal.c)
+ * with hostile bytes. transferk reads a job's journal back after a crash
+ * or a restart (docs/TRANSFERS.md section 4); the file sits in the
+ * person's own folder, so anything the person's programs can write may
+ * be in it.
+ *
+ * Whatever the bytes, tj_replay stays inside them (they are copied into
+ * an exact-size buffer: AddressSanitizer sees one byte past it). When it
+ * accepts them, the job it gives obeys every rule the engine relies on:
+ * sources and the destination are clean absolute paths; every item's
+ * parent comes before it and is a folder of the same source; names are
+ * clean single names; kinds, states, reasons, decisions and done flags
+ * are known values; the counts match the items. And writing the job out
+ * whole and reading that back gives the same job.
+ */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "transfer/journal.h"
+
+#define MUST(c) do { if (!(c)) abort(); } while (0)
+
+static void check_job(const struct tj_job *j)
+{
+    MUST(j->op >= TJ_COPY && j->op <= TJ_DELETE);
+    MUST(j->conflict <= TJ_SKIP);
+    MUST((j->flags & ~TJ_FLAGS_KNOWN) == 0);
+    MUST(j->op == TJ_DELETE || tj_path_ok(j->dest));
+    MUST(j->source_count <= TJ_SOURCES_MAX && j->count <= TJ_ITEMS_MAX);
+    for (uint32_t i = 0; i < j->source_count; i++)
+        MUST(tj_path_ok(j->sources[i]));
+    uint32_t waiting = 0, done = 0, aside = 0;
+    for (uint32_t id = 0; id < j->count; id++) {
+        const struct tj_item *it = &j->items[id];
+        MUST(it->top < j->source_count);
+        if (it->parent != TJ_NONE) {
+            MUST(it->parent < id);
+            MUST(j->items[it->parent].kind == TJ_DIR);
+            MUST(j->items[it->parent].top == it->top);
+        }
+        MUST(it->kind >= TJ_FILE && it->kind <= TJ_LINK);
+        MUST(it->name < j->pool_size && it->dest_name < j->pool_size);
+        MUST(tj_name_ok(tj_name(j, id)) && tj_name_ok(tj_dest_name(j, id)));
+        MUST(it->decision <= TJ_DECIDE_MAX);
+        MUST((it->done & ~TJ_DONE_KNOWN) == 0);
+        switch (it->state) {
+        case TJ_WAITING: waiting++; break;
+        case TJ_DONE:    done++; break;
+        case TJ_ASIDE:   aside++; MUST(it->reason >= 1 && it->reason <= TJ_REASON_MAX); break;
+        default:         abort();
+        }
+        char path[TJ_PATH_MAX];
+        if (tj_source_path(j, id, path, sizeof path) == 0)
+            MUST(tj_path_ok(path));
+        if (j->op != TJ_DELETE && tj_dest_path(j, id, path, sizeof path) == 0)
+            MUST(tj_path_ok(path));
+    }
+    MUST(waiting == j->waiting && done == j->done && aside == j->aside);
+    MUST(j->pool_size == 0 || j->pool[j->pool_size - 1] == '\0');
+}
+
+static void same_job(const struct tj_job *a, const struct tj_job *b)
+{
+    MUST(a->op == b->op && a->conflict == b->conflict && a->flags == b->flags);
+    MUST(a->id == b->id && a->walked == b->walked && a->ended == b->ended);
+    MUST(a->who_set == b->who_set && a->who_uid == b->who_uid && a->who_agent == b->who_agent);
+    MUST(strcmp(a->dest, b->dest) == 0 && strcmp(a->dest_volume, b->dest_volume) == 0);
+    MUST(a->source_count == b->source_count && a->count == b->count);
+    for (uint32_t i = 0; i < a->source_count; i++) {
+        MUST(strcmp(a->sources[i], b->sources[i]) == 0);
+        MUST(strcmp(a->source_volumes[i], b->source_volumes[i]) == 0);
+    }
+    for (uint32_t id = 0; id < a->count; id++) {
+        const struct tj_item *x = &a->items[id], *y = &b->items[id];
+        MUST(x->parent == y->parent && x->top == y->top && x->kind == y->kind);
+        MUST(x->size == y->size && x->mtime == y->mtime);
+        MUST(x->state == y->state && x->done == y->done && x->decision == y->decision);
+        MUST(x->tried == y->tried);
+        MUST(strcmp(tj_name(a, id), tj_name(b, id)) == 0);
+        MUST(strcmp(tj_dest_name(a, id), tj_dest_name(b, id)) == 0);
+        if (x->state == TJ_ASIDE) {
+            MUST(x->reason == y->reason && x->error == y->error);
+            MUST(x->seen_size == y->seen_size && x->seen_mtime == y->seen_mtime);
+        }
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    char *copy = malloc(size > 0 ? size : 1);
+    MUST(copy != NULL);
+    memcpy(copy, data, size);
+    struct tj_job j;
+    bool truncated = false;
+    uint32_t bad = 0;
+    int r = tj_replay(&j, copy, size, &truncated, &bad);
+    free(copy);
+    if (r < 0)
+        return 0;                       /* refused: nothing to free (its contract) */
+    MUST(j.cut == truncated);
+    check_job(&j);
+    MUST(tj_write_all(&j) == 0);
+    struct tj_job back;
+    MUST(tj_replay(&back, j.out.data, j.out.size, &truncated, &bad) == 0);
+    MUST(!truncated);
+    check_job(&back);
+    same_job(&j, &back);
+    tj_free(&back);
+    tj_free(&j);
+    return 0;
+}

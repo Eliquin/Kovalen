@@ -255,6 +255,22 @@ file system and the FAT32 test disk.
 - The Legion: the owner copies a large folder to and from a USB stick,
   pulls the stick, and checks the resume.
 
+**What TR1 has (26 December 2026).** `make transfer-host-test` (the
+journal and the rules) and `make transfer-engine-host-test` (the engine
+on the in-memory disk, 738 checks) with ASan and UBSan; KTEST
+`transfer_engine_works_on_ram_and_fat`; two fuzzers
+(`make fuzz-transfer`, `fuzz-transfer-quick` in `make test`): the
+journal reader, and the engine resuming a hostile journal with a fault,
+checked never to act outside its job. The second found a real bug at
+once: an -ENODEV from asking a root's volume was taken for "another
+volume", and the job went on with an unopened root and an unset volume
+name (fixed; test `test_root_without_volume`). After the fix, a million
+runs in ten minutes found nothing. The benchmark `fs.transfer`
+(docs/BENCHMARKS.md): a big file goes faster through the engine than
+through a plain loop (the reader thread overlaps reading and writing);
+verify costs BLAKE2b twice; small files cost 3.7 times a plain loop's
+time on QEMU (K813).
+
 ## 9. What Kovalen can't honestly offer yet
 
 - Copying inside the disk without reading the data into memory (copy

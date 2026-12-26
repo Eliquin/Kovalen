@@ -995,6 +995,9 @@ include tools/fuzz/wav/fuzz.mk
 include tools/fuzz/notepad/fuzz.mk
 # ... and of a shortcut file's text; adds fuzz-shortcut-quick.
 include tools/fuzz/shortcut/fuzz.mk
+# ... and of the transfer engine's journal, read and resumed (TR1); adds
+# fuzz-transfer-quick.
+include tools/fuzz/transfer/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)

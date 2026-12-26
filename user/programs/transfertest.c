@@ -11,6 +11,13 @@
  *                           given (the test disk, FAT32) between the two:
  *                           a copy with verify, a move across volumes,
  *                           FAT's rules.
+ *   transfertest bench      the engine's speed in /tmp, next to a plain
+ *                           copy loop doing the same work (the same
+ *                           buffer size, a sync per file): one big file
+ *                           with and without verify, many small files,
+ *                           a move by rename, a delete. Lines "transfer
+ *                           bench LABEL VALUE UNIT"; the kernel bench
+ *                           fs.transfer reports them (docs/BENCHMARKS.md).
  *
  * Exit code = number of failures (0 = all passed). The kernel test
  * transfer_engine_works_on_ram_and_fat runs it.
@@ -405,11 +412,146 @@ static void test_refusals(void)
     wipe(dst);
 }
 
+/* ------------------------------------------------------------ bench -- */
+
+#define BENCH_BIG    (32u << 20)        /* one file, bytes                  */
+#define BENCH_FILES  500                /* small files ...                  */
+#define BENCH_SMALL  4096               /* ... of this size                 */
+
+static void fill(const char *path, size_t size, uint8_t seed)
+{
+    static uint8_t chunk[1 << 16];
+    for (size_t i = 0; i < sizeof chunk; i++)
+        chunk[i] = (uint8_t)(i * 31 + seed);
+    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    for (size_t at = 0; h >= 0 && at < size;) {
+        size_t n = size - at < sizeof chunk ? size - at : sizeof chunk;
+        if (file_write(h, chunk, n) != (long)n) {
+            CHECK(!"write");
+            break;
+        }
+        at += n;
+    }
+    if (h >= 0)
+        handle_close(h);
+}
+
+/* What a plain program does: read and write in the engine's chunk size,
+ * sync, close. The yardstick for the engine's own cost. */
+static void plain_copy(const char *from, const char *to)
+{
+    static uint8_t buf[TE_PIPE_CHUNK];
+    int in = file_open(from, FILE_READ);
+    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(in >= 0 && out >= 0);
+    for (;;) {
+        long n = in >= 0 && out >= 0 ? file_read(in, buf, sizeof buf) : -1;
+        if (n <= 0 || file_write(out, buf, (size_t)n) != n)
+            break;
+    }
+    if (out >= 0) {
+        CHECK(file_sync(out) == 0);
+        handle_close(out);
+    }
+    if (in >= 0)
+        handle_close(in);
+}
+
+static uint64_t engine_ms(enum tj_op op, uint32_t flags, const char *source, const char *dest)
+{
+    struct job b;
+    uint64_t t0 = uptime_ns();
+    CHECK(job_start(&b, op, TJ_ASK, flags, source, dest, NULL) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    job_end(&b);
+    return (uptime_ns() - t0) / 1000000;
+}
+
+static void report(const char *label, uint64_t value, const char *unit)
+{
+    printf("transfer bench %s %llu %s\n", label, (unsigned long long)value, unit);
+}
+
+/* MiB/s from bytes and ms (at least 1 ms). */
+static uint64_t mib_s(uint64_t bytes, uint64_t ms)
+{
+    return bytes * 1000 / (ms > 0 ? ms : 1) >> 20;
+}
+
+static int bench(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], x[FILE_PATH_MAX], y[FILE_PATH_MAX];
+    /* One big file. */
+    p(src, root, "big.bin");
+    p(dst, root, "out");
+    fill(src, BENCH_BIG, 7);
+    CHECK(dir_create(dst) == 0);
+    p(x, dst, "plain.bin");
+    uint64_t t0 = uptime_ns();
+    plain_copy(src, x);
+    uint64_t plain = (uptime_ns() - t0) / 1000000;
+    file_delete(x);
+    uint64_t engine = engine_ms(TJ_COPY, 0, src, dst);
+    wipe(dst);
+    CHECK(dir_create(dst) == 0);
+    uint64_t verified = engine_ms(TJ_COPY, TJ_VERIFY, src, dst);
+    wipe(dst);
+    file_delete(src);
+    report("big_plain_copy", mib_s(BENCH_BIG, plain), "MiB/s");
+    report("big_engine_copy", mib_s(BENCH_BIG, engine), "MiB/s");
+    report("big_engine_copy_verified", mib_s(BENCH_BIG, verified), "MiB/s");
+
+    /* Many small files. */
+    p(src, root, "many");
+    CHECK(dir_create(src) == 0);
+    for (int i = 0; i < BENCH_FILES; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "f%04d.dat", i);
+        p(x, src, name);
+        fill(x, BENCH_SMALL, (uint8_t)i);
+    }
+    p(dst, root, "plain");
+    CHECK(dir_create(dst) == 0);
+    t0 = uptime_ns();
+    for (int i = 0; i < BENCH_FILES; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "f%04d.dat", i);
+        p(x, src, name);
+        p(y, dst, name);
+        plain_copy(x, y);
+    }
+    plain = (uptime_ns() - t0) / 1000000;
+    wipe(dst);
+    p(dst, root, "out");
+    CHECK(dir_create(dst) == 0);
+    engine = engine_ms(TJ_COPY, 0, src, dst);
+    report("small_plain_copy", BENCH_FILES * 1000 / (plain > 0 ? plain : 1), "files/s");
+    report("small_engine_copy", BENCH_FILES * 1000 / (engine > 0 ? engine : 1), "files/s");
+
+    /* A move on one volume (one rename) and a delete of 500 files. */
+    p(y, root, "moved");
+    CHECK(dir_create(y) == 0);
+    report("move_rename_500_files", engine_ms(TJ_MOVE, 0, src, y), "ms");
+    p(x, dst, "many");
+    report("delete_500_files", engine_ms(TJ_DELETE, 0, x, root), "ms");
+    wipe(y);
+    wipe(dst);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
     snprintf(root, sizeof root, "/tmp/transfertest-%d", (int)getpid());
     wipe(root);
     CHECK(dir_create(root) == 0);
+    if (argc == 2 && strcmp(argv[1], "bench") == 0) {
+        int failed = bench();
+        wipe(root);
+        if (failed != 0)
+            printf("transfertest: %d FAILED\n", failed);
+        return failed;
+    }
     test_copy(root, root, true);
     test_move(root, root);
     test_conflict(true);

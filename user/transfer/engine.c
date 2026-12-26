@@ -233,6 +233,27 @@ static int volume_check(struct te_engine *e, int base, const char *recorded, str
     return recorded[0] != '\0' && strcmp(recorded, v->id) != 0 ? -ENODEV : 0;
 }
 
+/* A root just opened: its volume, recorded the first time; a different
+ * one than recorded means the job waits for the right disk. Only the
+ * comparison says "wrong volume": an error from opening a root or asking
+ * its volume (-ENODEV included: no disk there) fails te_open, which the
+ * caller shows and tries again later. Before, such an -ENODEV was taken
+ * for a wrong volume and the job went on with an unopened root and an
+ * unset volume name (found by the resume fuzzer). */
+static int open_volume(struct te_engine *e, int base, uint32_t index, const char *recorded,
+                       struct te_volume *v)
+{
+    int err = e->fs->volume(e->fs->ctx, base, v);
+    if (err < 0)
+        return err;
+    v->id[TJ_VOLUME_MAX - 1] = '\0';
+    if (recorded[0] == '\0')
+        return tj_set_volume(e->job, index, v->id);
+    if (strcmp(recorded, v->id) != 0)
+        e->wrong_volume = true;
+    return 0;
+}
+
 /* After an error: are the job's roots still there, and the same volumes
  * (section 10, I3)? If not, the error is the whole job's. */
 static bool roots_gone(struct te_engine *e, uint32_t top)
@@ -544,7 +565,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     e->move_from = malloc(n * sizeof *e->move_from);
     e->move_to = malloc(n * sizeof *e->move_to);
     e->same_volume = malloc(n * sizeof *e->same_volume);
-    e->src_vol = malloc(n * sizeof *e->src_vol);
+    e->src_vol = calloc(n, sizeof *e->src_vol);
     e->buffers = malloc((size_t)TE_PIPE_SLOTS * TE_PIPE_CHUNK);
     int err = 0;
     if (e->src_base == NULL || e->move_base == NULL || e->move_from == NULL ||
@@ -560,26 +581,14 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     if (err == 0 && job->op != TJ_DELETE) {
         err = fs->open_base(fs->ctx, job->dest, &e->dest_base);
         if (err == 0)
-            err = volume_check(e, e->dest_base, job->dest_volume, &e->dest_vol);
-        if (err == -ENODEV) {
-            e->wrong_volume = true;
-            err = 0;
-        }
-        if (err == 0 && job->dest_volume[0] == '\0')
-            err = tj_set_volume(job, TJ_NONE, e->dest_vol.id);
+            err = open_volume(e, e->dest_base, TJ_NONE, job->dest_volume, &e->dest_vol);
     }
     for (uint32_t i = 0; err == 0 && i < n; i++) {
         char parent[TJ_PATH_MAX];
         parent_of(job->sources[i], parent, sizeof parent);
         err = fs->open_base(fs->ctx, parent, &e->src_base[i]);
         if (err == 0)
-            err = volume_check(e, e->src_base[i], job->source_volumes[i], &e->src_vol[i]);
-        if (err == -ENODEV) {
-            e->wrong_volume = true;
-            err = 0;
-        }
-        if (err == 0 && job->source_volumes[i][0] == '\0')
-            err = tj_set_volume(job, i, e->src_vol[i].id);
+            err = open_volume(e, e->src_base[i], i, job->source_volumes[i], &e->src_vol[i]);
         e->same_volume[i] = false;
         /* A move on one volume: one rename, in the folder above both the
          * source and the destination. */
