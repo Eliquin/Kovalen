@@ -367,8 +367,10 @@ static void test_replace_flags(void)
     EXPECT(put_text("r_old", "seen"), 0);
     EXPECT(put_text("r_new", "copied"), 0);
     EXPECT(file_stat("r_old", &seen), 0);
-    struct file_replace_expect wrong = { seen.size + 1, seen.modified };
-    struct file_replace_expect right = { seen.size, seen.modified };
+    struct file_times t;
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_GET, (uint64_t)"r_old", (uint64_t)&t, 0, 0), 0);
+    struct file_replace_expect wrong = { seen.size + 1, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect right = { seen.size, t.modified, t.modified_ns, 0 };
     EXPECT(file_replace_ex("r_new", "r_old", FILE_REPLACE_EXPECT, &wrong), -ESTALE);
     EXPECT(file_stat("r_new", &seen), 0);                   /* still there */
     EXPECT(file_replace_ex("r_new", "r_gone", FILE_REPLACE_EXPECT, &right), -ESTALE);
@@ -431,9 +433,16 @@ static void test_beneath(void)
     EXPECT(info.size, 4);
     EXPECT(put_text("bn/d/y.kpart", "newer"), 0);
     EXPECT(file_rename_beneath(base, "d/y.kpart", "d/x"), -EEXIST);
-    struct file_replace_expect wrong = { info.size + 1, info.modified };
-    struct file_replace_expect right = { info.size, info.modified };
+    /* The time to the nanosecond, from an open of its own (FGET). */
+    struct file_times t;
+    int th = file_open_beneath(base, "d/x", FILE_READ | FILE_NOFOLLOW);
+    EXPECT(th >= 0, 1);
+    EXPECT(syscall5(SYS_FILE_TIMES, FILE_TIMES_FGET, (uint64_t)th, (uint64_t)&t, 0, 0), 0);
+    EXPECT(handle_close(th), 0);
+    struct file_replace_expect wrong = { info.size + 1, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect right = { info.size, t.modified, t.modified_ns, 0 };
     EXPECT(file_replace_beneath(base, "d/y.kpart", "d/x", &wrong), -ESTALE);
+    EXPECT(file_replace_beneath(base, "d/x", "d/x", &wrong), -ESTALE);     /* onto itself */
     EXPECT(file_replace_beneath(base, "d/y.kpart", "d/x", &right), 0);
     EXPECT(file_stat_beneath(base, "d/x", true, &info), 0);
     EXPECT(info.size, 5);

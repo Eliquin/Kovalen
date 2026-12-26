@@ -36,7 +36,10 @@
  * FILE_READ (and FILE_NOFOLLOW): -EINVAL otherwise. Data still waiting in
  * a cache to be written is not seen (sync first: that is the point).
  * Slower than a normal read; for checking, not for everyday use. On a
- * file system in RAM (no disk) it reads the RAM. */
+ * file system in RAM (no disk) it reads the RAM. The file's DATA comes
+ * from the disk; where it lies (FAT, extents) the file system knows from
+ * its cached bookkeeping. FAT, exFAT and ext4 support it; on another file
+ * system on a disk the open is -ENOSYS. Never mapped (-EINVAL). */
 #define FILE_FROM_MEDIA (1u << 9)
 #define FILE_OPEN_FLAGS 0x3FFu
 
@@ -134,15 +137,22 @@ struct file_info {
                                      * 1 on file systems without them     */
 };
 
-/* SYS_FILE_REPLACE's flags and what EXPECT compares (struct file_info's
- * size and modified, as SYS_FILE_STAT gave them; abi/syscall.h,
- * SYS_FILE_REPLACE). */
+/* SYS_FILE_REPLACE's flags and what EXPECT compares: the size (struct
+ * file_info's) and the modified time to the nanosecond (struct
+ * file_times' modified and modified_ns, as FILE_TIMES_GET or FGET gave
+ * them); `reserved` must be 0. A format keeps only the time it can hold
+ * (FAT: 2 seconds, exFAT: 10 ms), so EXPECT there is as fine as that:
+ * the size and that time are what a person deciding sees, and a file
+ * rewritten to the same size within the same tick passes. abi/syscall.h,
+ * SYS_FILE_REPLACE. */
 #define FILE_REPLACE_NOFOLLOW  0x1u
 #define FILE_REPLACE_EXPECT    0x2u
 #define FILE_REPLACE_KNOWN     (FILE_REPLACE_NOFOLLOW | FILE_REPLACE_EXPECT)
 struct file_replace_expect {
     uint64_t size;
     int64_t  modified;
+    uint32_t modified_ns;
+    uint32_t reserved;
 };
 
 /*

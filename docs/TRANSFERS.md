@@ -246,8 +246,12 @@ The owner also decides whether a replaced file goes to the Trash.
 - **K2** (SYS_FILE_REPLACE's third and fourth arguments; every library
   passed 0 there): `FILE_REPLACE_NOFOLLOW` refuses a link as the target
   (-ELOOP). `FILE_REPLACE_EXPECT` replaces only while the target still has
-  the size and time the decision was made on (-ESTALE), checked under the
-  volume's lock.
+  the size and modified time, to the nanosecond, that the decision was made
+  on (-ESTALE), checked under the volume's lock. The engine reads the time
+  with `FILE_TIMES_FGET` on its own confined open of the target. EXPECT is
+  only as fine as the format's clock: FAT keeps 2 seconds, exFAT 10 ms. On
+  those, a file rewritten to the same size within one tick passes. A name
+  replaced onto itself changes nothing but still gets these checks.
 - **K3** (SYS_FILE_BENEATH = 99, abi/file.h "BENEATH"): open, stat,
   mkdir, delete, rename and replace with paths below an open folder,
   never out of it. These are the kernel's confined lookups, plus two new
@@ -256,10 +260,19 @@ The owner also decides whether a replaced file goes to the Trash.
   lock. A replace never follows a link at the target. The engine opens
   the destination folder once and does all its work below it.
 - **K4** (`FILE_FROM_MEDIA`, abi/file.h): an open for reading only whose
-  reads skip the page cache. While the file system reads for it, the
-  thread's block reads go straight to the driver (block.c `transfer`), and
-  any block write by that thread is refused, so stale data is never
-  written back. This closes the open point under "Verify" above: the
-  read-back comes from the disk itself.
+  reads skip the page cache, and whose file DATA comes from the disk itself
+  (`block_read_file_data`, block.h). FAT, exFAT and ext4 call it at their
+  data reads only. Their bookkeeping (FAT sectors, extent blocks, folders)
+  still goes through the block cache, and exFAT does not keep a cluster it
+  read this way. Another volume type on a disk refuses the flag (-ENOSYS);
+  RAM file systems need nothing. Such an open is never mapped
+  (`page_cache_get`: -EINVAL). This closes the open point under "Verify"
+  above: the read-back comes from the disk itself.
+  The first version sent ALL of the thread's block reads around the
+  cache. The fresh review found that the drivers then kept the disk's
+  older copy of their bookkeeping, and could write it back over newer
+  changes. The KTESTs `file_from_media_never_disturbs_{exfat,fat32}_bookkeeping`
+  blank the on-disk FAT while the cache holds it. Under the first version
+  they fail; now they pass.
 
 **The owner's answers (26 December 2026):** all four kernel changes, K1 to K4. Each gets its own tests and a fresh security review. A replaced file goes to the Trash, so Replace can be undone. On ext4 that is a hard link; elsewhere it is a move into the Trash.

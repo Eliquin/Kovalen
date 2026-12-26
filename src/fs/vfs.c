@@ -1202,6 +1202,11 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
         kfree(real);
         return -EROFS;
     }
+    if ((flags & FILE_FROM_MEDIA) && fs->device != NULL && !fs->ops->reads_from_media) {
+        release(fs);
+        kfree(real);
+        return -ENOSYS;
+    }
 
     struct vfs_file *file = kzalloc(sizeof *file);
     if (file == NULL) {
@@ -1443,12 +1448,11 @@ long vfs_pread(struct vfs_file *file, uint64_t offset, void *buffer, size_t size
      * after the last close, so reading it again needs no file system (debt
      * K91). Files in RAM (ramfs, bootfs) are in memory already. */
     /* FILE_FROM_MEDIA (K4): from the disk itself - no page cache, and the
-     * thread's block reads go to the driver while the file system reads
-     * (block.c, transfer). A write by this thread meanwhile is refused
-     * there: the driver must never write back what it read around the
-     * cache. */
+     * file system's DATA reads (block_read_file_data) go to the driver
+     * while it reads; its metadata still goes through the block cache. */
     if (file->flags & FILE_FROM_MEDIA) {
         struct thread *self = thread_current();
+        KASSERT(self != NULL);
         self->reads_from_media++;
         long n = vfs_pread_direct(file, offset, buffer, size);
         self->reads_from_media--;
@@ -2243,7 +2247,8 @@ int vfs_replace_ex(const char *from, const char *to, uint32_t flags,
                    const struct file_replace_expect *expect)
 {
     if ((flags & ~FILE_REPLACE_KNOWN) != 0 ||
-        ((flags & FILE_REPLACE_EXPECT) != 0) != (expect != NULL))
+        ((flags & FILE_REPLACE_EXPECT) != 0) != (expect != NULL) ||
+        (expect != NULL && (expect->reserved != 0 || expect->modified_ns >= 1000000000u)))
         return -EINVAL;
     struct replace_opts opts = { flags, expect };
     bool follow = (flags & FILE_REPLACE_NOFOLLOW) == 0;
@@ -2263,6 +2268,37 @@ int vfs_replace_ex(const char *from, const char *to, uint32_t flags,
 /* Lock held: what replace adds to rename's checks, then the driver. The
  * source must be a file; the target a file, or not there (then it is a
  * rename). */
+/* Lock held: is `path` (stat gave `info`) the file EXPECT describes -
+ * its size and modified time to the nanosecond? 0, -ESTALE or an error. */
+static int expect_matches(struct filesystem *fs, const char *path, const struct file_info *info,
+                          const struct file_replace_expect *expect)
+{
+    struct file_times t;
+    int err = times_locked(fs, path, NULL, &t);
+    if (err < 0)
+        return err;
+    return info->size == expect->size && t.modified == expect->modified &&
+           t.modified_ns == expect->modified_ns ? 0 : -ESTALE;
+}
+
+/* Lock held: a name renamed onto itself. Nothing changes, but the answer
+ * is the rename's: the name must be there, and a replace's NOFOLLOW and
+ * EXPECT apply as in replace_locked - a confined replace of a name onto
+ * itself was 0 without any of that (review of K3). */
+static int same_name_locked(struct filesystem *fs, const char *path,
+                            const struct replace_opts *opts)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, path, &info);
+    if (err < 0 || opts == NULL)
+        return err;
+    if (info.type == FILE_TYPE_LINK && (opts->flags & FILE_REPLACE_NOFOLLOW))
+        return -ELOOP;
+    if (info.type != FILE_TYPE_FILE)
+        return info.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
+    return (opts->flags & FILE_REPLACE_EXPECT) ? expect_matches(fs, path, &info, opts->expect) : 0;
+}
+
 static int replace_locked(struct filesystem *fs, const char *from, const char *to,
                           const struct cred *c, const struct replace_opts *opts)
 {
@@ -2285,9 +2321,11 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
         return -ELOOP;
     if (target.type != FILE_TYPE_FILE)
         return target.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
-    if ((opts->flags & FILE_REPLACE_EXPECT) &&
-        (target.size != opts->expect->size || target.modified != opts->expect->modified))
-        return -ESTALE;
+    if (opts->flags & FILE_REPLACE_EXPECT) {
+        err = expect_matches(fs, to, &target, opts->expect);
+        if (err < 0)
+            return err;
+    }
     /* Replacing deletes the old file: the sticky rule applies to it. */
     if (!cred_is_root(c)) {
         err = check_remove(fs, to, c);
@@ -2307,12 +2345,14 @@ static int rename_once(const char *from, const char *to, const struct replace_op
         err = vfs_realpath(to, replace != NULL && !(replace->flags & FILE_REPLACE_NOFOLLOW), b);
     if (err < 0)
         return err;
-    if (strcmp(a, b) == 0)
-        return 0;
+    /* The same name onto itself goes on to rename_in, which answers as
+     * the rename would (the name there, a replace's checks) and changes
+     * nothing. */
+    bool same = strcmp(a, b) == 0;
     /* A directory can't move into itself. */
-    if (below(b, a) != NULL)
+    if (!same && below(b, a) != NULL)
         return -EINVAL;
-    if (holds_mount_point(a) || holds_mount_point(b))
+    if (!same && (holds_mount_point(a) || holds_mount_point(b)))
         return -EBUSY;
 
     const char *rel_a, *rel_b;
@@ -2350,8 +2390,8 @@ static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b
      * /disk/Kovalen/Config/x), and the check on the paths above can't see
      * that. A directory moved into itself would be cut off from the tree
      * (in ramfs, a loop of nodes nothing can reach or free). */
-    else if (relative_within(rel_b, rel_a, &same))
-        err = same ? 0 : -EINVAL;
+    else if (relative_within(rel_b, rel_a, &same) && !same)
+        err = -EINVAL;
     else {
         struct cred cred = cred_current();
         mutex_lock(&fa->lock);
@@ -2373,8 +2413,9 @@ static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b
         if (err == 0)
             err = security_store_guard(fa, rel_b);
         if (err == 0)
-            err = replace != NULL ? replace_locked(fa, rel_a, rel_b, &cred, replace)
-                                  : fa->ops->rename(fa, rel_a, rel_b);
+            err = same               ? same_name_locked(fa, rel_a, replace)
+                : replace != NULL    ? replace_locked(fa, rel_a, rel_b, &cred, replace)
+                                     : fa->ops->rename(fa, rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     return err;
@@ -3116,9 +3157,13 @@ static int rename_beneath_once(struct vfs_file *base, const char *from, const ch
         else if (holds_mount_point(ga) || holds_mount_point(gb))
             err = -EBUSY;
     }
-    if (err == 0 && !same_name) {
-        drop_cached(ga, replace == NULL);
-        drop_cached(gb, replace == NULL);
+    /* (The same name onto itself goes on too: rename_in answers as a
+     * rename would, under the lock, and changes nothing.) */
+    if (err == 0) {
+        if (!same_name) {
+            drop_cached(ga, replace == NULL);
+            drop_cached(gb, replace == NULL);
+        }
         const char *rel_a, *rel_b;
         struct filesystem *fa, *fb;
         err = resolve(ga, &fa, &rel_a);
@@ -3143,7 +3188,8 @@ static int rename_beneath_once(struct vfs_file *base, const char *from, const ch
 int vfs_rename_beneath(struct vfs_file *base, const char *from, const char *to,
                        bool replace, const struct file_replace_expect *expect)
 {
-    if (expect != NULL && !replace)
+    if ((expect != NULL && !replace) ||
+        (expect != NULL && (expect->reserved != 0 || expect->modified_ns >= 1000000000u)))
         return -EINVAL;
     /* Neither name is followed: `to` a link is -ELOOP for a replace
      * (NOFOLLOW), -EEXIST for a rename (rename never replaces). */

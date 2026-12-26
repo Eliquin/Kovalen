@@ -10,7 +10,11 @@
  * back. A normal open still reads the cached old bytes; a FILE_FROM_MEDIA
  * open reads the new ones - and the block layer counted its reads as
  * having gone around the cache. Also: what may be combined with the flag,
- * and that the thread's mark never outlives the read.
+ * and that the thread's mark never outlives the read; that under the mark
+ * only data reads go around the cache; and (the fresh review's finding)
+ * that the volume's bookkeeping is never read around it - with the FAT
+ * blanked on the disk while the cache holds it, a media read is right
+ * and later writes keep the volume clean, on exFAT and FAT32.
  */
 
 #include "test/ktest.h"
@@ -22,6 +26,8 @@
 #include "mm/kheap.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "mm/page_cache.h"
+#include "lib/format.h"
 
 #define MOUNT  "/tmp/ktmedia"
 #define FILE   MOUNT "/copy.bin"
@@ -156,15 +162,19 @@ KTEST(file_from_media_on_ramfs_reads_the_file)
     if (f != NULL) {
         KCHECK_EQ(vfs_read(f, buf, sizeof buf), 6);
         KCHECK(memcmp(buf, "in ram", 6) == 0);
+        /* Never mapped: a mapping is the page cache's copy. */
+        struct page_cache *pc = NULL;
+        KCHECK_EQ(page_cache_get(f, &pc), -EINVAL);
+        KCHECK(pc == NULL);
         vfs_close(f);
     }
     KCHECK_EQ(vfs_unlink("/tmp/ktmedia.txt"), 0);
 }
 
-/* While a thread reads from the media, its block writes are refused: a
- * driver that read around the cache must never write those bytes back
- * over a newer cached copy. */
-KTEST(a_thread_reading_from_media_may_not_write_blocks)
+/* Under the mark, only file data comes from the disk: the drivers'
+ * bookkeeping (block_read) still sees the cache, and writes work (a FAT
+ * window may be written back in the middle of a read). */
+KTEST(under_the_media_mark_only_file_data_goes_around_the_cache)
 {
     struct block_device *d = ramdisk_create("ktmediaw", 2048);
     KCHECK(d != NULL);
@@ -173,18 +183,211 @@ KTEST(a_thread_reading_from_media_may_not_write_blocks)
     d->ejected = true;
     KCHECK_EQ(block_register(d), 0);
     uint8_t buf[512];
-    memset(buf, 0x5A, sizeof buf);
+    memset(buf, 0x11, sizeof buf);
     KCHECK_EQ(block_write(d, 8, 1, buf), 0);
+    KCHECK_EQ(block_sync(d), 0);                    /* clean, cached        */
+    memset(buf, 0x22, sizeof buf);
+    KCHECK_EQ(d->ops->write(d, 8, 1, buf), 0);      /* the disk changes     */
     struct thread *self = thread_current();
     self->reads_from_media++;
-    int refused = block_write(d, 8, 1, buf);
-    int read = block_read(d, 8, 1, buf);          /* reading still works */
+    uint8_t meta[512], data[512];
+    int a = block_read(d, 8, 1, meta);
+    int b = block_read_file_data(d, 8, 1, data);
+    int c = block_write(d, 9, 1, buf);
+    bool marked = block_reading_from_media();
     self->reads_from_media--;
-    KCHECK_EQ(refused, -EIO);
-    KCHECK_EQ(read, 0);
-    /* (Which copy that read saw - the disk's - is the first test's; here
-     * the flusher may have written the block meanwhile.) */
-    KCHECK_EQ(block_write(d, 8, 1, buf), 0);       /* the mark is gone again */
+    KCHECK_EQ(a, 0);
+    KCHECK_EQ(meta[0], 0x11);                       /* the cache's copy     */
+    KCHECK_EQ(b, 0);
+    KCHECK_EQ(data[0], 0x22);                       /* the disk's           */
+    KCHECK_EQ(c, 0);
+    KCHECK(marked && !block_reading_from_media());
+    KCHECK_EQ(block_read_file_data(d, 8, 1, data), 0);
+    KCHECK_EQ(data[0], 0x11);                       /* unmarked: the cache  */
     block_unregister(d);
     ramdisk_destroy(d);
+}
+
+/*
+ * The review's case (K4): FILE_FROM_MEDIA reads while the volume has
+ * changes not yet on the disk, then more writes. The bypass is for file
+ * DATA only; had the driver's own bookkeeping (exFAT's FAT sector buffer,
+ * FAT's window, ext4's extent blocks) been read around the cache, it
+ * would hold the disk's older copy and later FAT updates would be made
+ * on it and written back - lost or cross-linked chains. Fragmented files
+ * (so reading walks the FAT), dirty FAT sectors, media reads, appends;
+ * then exfat_check must find nothing and every file must read right.
+ */
+#include "fs/exfat.h"
+#include "fs/fat.h"
+
+#define PIECE   4096
+
+static int check_fn(struct filesystem *fs, void *arg)
+{
+    return exfat_check(fs, arg);
+}
+
+static uint8_t byte_of(int file, uint64_t at) { return (uint8_t)(file * 37 + at * 13 + (at >> 8)); }
+
+static int append(const char *path, int file, uint64_t at, size_t n, uint8_t *buf)
+{
+    for (size_t i = 0; i < n; i++)
+        buf[i] = byte_of(file, at + i);
+    struct vfs_file *f = NULL;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE, &f);
+    if (err < 0)
+        return err;
+    long w = vfs_pwrite(f, at, buf, n);
+    vfs_close(f);
+    return w == (long)n ? 0 : (w < 0 ? (int)w : -EIO);
+}
+
+static int remount(void)
+{
+    int err = storage_unmount(MOUNT);
+    return err < 0 ? err : storage_mount(disk, MOUNT, NULL);
+}
+
+static int fat_check_fn(struct filesystem *fs, void *arg)
+{
+    return fat_check(fs, false, arg);
+}
+
+static void bookkeeping_case(struct ktest_context *ktest_ctx, bool fat32)
+{
+    uint8_t *buf = kmalloc(64 * 1024);
+    KCHECK(buf != NULL);
+    disk = ramdisk_create("ktmedia", 40 * 2048);            /* 40 MiB */
+    KCHECK(disk != NULL);
+    if (buf == NULL || disk == NULL) {
+        kfree(buf);
+        return;
+    }
+    disk->ejected = true;
+    struct ktest_exfat_layout geometry;
+    if (fat32) {                    /* fat_format: 512-byte clusters here */
+        KCHECK_EQ(block_register(disk), 0);
+        KCHECK_EQ(fat_format(disk, "KTMEDIA"), 0);
+    } else {                        /* 4 KiB clusters */
+        KCHECK_EQ(ktest_make_exfat(disk, 12, "KTMEDIA", &geometry), 0);
+        KCHECK_EQ(block_register(disk), 0);
+    }
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    /* A, fragmented (B written between its pieces): reading it walks
+     * its chain through the FAT. */
+    uint64_t a = 0, b = 0;
+    for (int round = 0; round < 8; round++) {
+        KCHECK_EQ(append(MOUNT "/a", 1, a, PIECE, buf), 0);
+        a += PIECE;
+        KCHECK_EQ(append(MOUNT "/b", 2, b, PIECE, buf), 0);
+        b += PIECE;
+    }
+    /* A filler, then C and D fragmented too: C's chain lies in a later
+     * FAT sector than A's. */
+    for (uint64_t e = 0; e < 640 * 1024; e += 64 * 1024)
+        KCHECK_EQ(append(MOUNT "/e", 5, e, 64 * 1024, buf), 0);
+    uint64_t c = 0;
+    for (int round = 0; round < 4; round++) {
+        KCHECK_EQ(append(MOUNT "/c", 3, c, PIECE, buf), 0);
+        KCHECK_EQ(append(MOUNT "/d", 4, c, PIECE, buf), 0);
+        c += PIECE;
+    }
+    KCHECK_EQ(remount(), 0);                    /* synced; the driver remembers nothing */
+    /* Where file data starts: everything before it (reserved sectors,
+     * FATs) is the volume's bookkeeping. */
+    KCHECK_EQ(block_read(disk, 0, 1, buf), 0);
+    uint64_t heap = fat32 ? (uint64_t)(buf[14] | buf[15] << 8) +
+                                (uint64_t)buf[16] * (buf[36] | buf[37] << 8 | buf[38] << 16 |
+                                                     (uint64_t)buf[39] << 24)
+                          : (uint64_t)(buf[88] | buf[89] << 8 | buf[90] << 16 |
+                                       (uint64_t)buf[91] << 24);
+    KCHECK(heap > 1 && heap <= 4096);
+    if (heap <= 1 || heap > 4096)
+        goto out;
+    /* The cache holds the bookkeeping (block_read), the disk itself a
+     * blanked copy from sector 1 on: whatever reads it around the cache
+     * sees a FAT of zeros. */
+    uint8_t *saved = kmalloc((size_t)heap * 512);
+    KCHECK(saved != NULL);
+    if (saved == NULL)
+        goto out;
+    KCHECK_EQ(block_read(disk, 0, (size_t)heap, saved), 0);
+    memset(buf, 0, 512);
+    for (uint64_t s = 1; s < heap; s++)
+        KCHECK_EQ(disk->ops->write(disk, s, 1, buf), 0);
+    /* A from the disk: its data comes from the disk, its chain from the
+     * cache - all of it, right. (Through the old whole-thread bypass the
+     * chain ended at the first zero.) */
+    struct vfs_file *f = NULL;
+    bool same = false;
+    KCHECK_EQ(vfs_open(MOUNT "/a", FILE_READ | FILE_FROM_MEDIA, &f), 0);
+    /* Opening A walked its chain, so the driver's FAT copy (one sector
+     * on exFAT, a window on FAT) is A's; a normal read of C moves it on,
+     * so A's read must fetch A's FAT sector again. */
+    struct vfs_file *fc = NULL;
+    KCHECK_EQ(vfs_open(MOUNT "/c", FILE_READ, &fc), 0);
+    if (fc != NULL) {
+        KCHECK_EQ(vfs_pread(fc, 0, buf, c), (long)c);
+        vfs_close(fc);
+    }
+    if (f != NULL) {
+        same = vfs_pread(f, 0, buf, a) == (long)a;
+        for (uint64_t k = 0; k < a && same; k++)
+            same = buf[k] == byte_of(1, k);
+        vfs_close(f);
+    }
+    KCHECK(same);
+    /* B grows: the driver's FAT copy must be the cache's, not the zeros. */
+    KCHECK_EQ(append(MOUNT "/b", 2, b, PIECE, buf), 0);
+    b += PIECE;
+    KCHECK_EQ(vfs_sync_all(), 0);
+    /* The disk back as the cache has it (sectors written since are in the
+     * cache's copy, so it is read again), then a fresh mount checks. */
+    for (uint64_t s = 1; s < heap; s++) {
+        KCHECK_EQ(block_read(disk, s, 1, buf), 0);
+        KCHECK_EQ(disk->ops->write(disk, s, 1, buf), 0);
+    }
+    kfree(saved);
+    KCHECK_EQ(remount(), 0);
+    if (fat32) {
+        struct fat_check_report r;
+        KCHECK_EQ(vfs_with_filesystem(MOUNT, fat_check_fn, &r), 0);
+        KCHECK_EQ(r.lost_clusters + r.bad_chains + r.cross_links + r.size_mismatches +
+                  r.fat_copies_differ, 0u);
+        KCHECK(!r.free_count_wrong);
+    } else {
+        struct exfat_check_report r;
+        KCHECK_EQ(vfs_with_filesystem(MOUNT, check_fn, &r), 0);
+        KCHECK_EQ(r.bad_sets + r.bad_chains + r.cross_links + r.lost_clusters + r.used_but_free,
+                  0u);
+        KCHECK(!r.free_count_wrong);
+    }
+    /* B whole and right, from the disk. */
+    KCHECK_EQ(vfs_open(MOUNT "/b", FILE_READ | FILE_FROM_MEDIA, &f), 0);
+    if (f != NULL) {
+        same = vfs_pread(f, 0, buf, b) == (long)b;
+        for (uint64_t k = 0; k < b && same; k++)
+            same = buf[k] == byte_of(2, k);
+        vfs_close(f);
+        KCHECK(same);
+    }
+    vfs_unlink(MOUNT "/a");
+    vfs_unlink(MOUNT "/b");
+    vfs_unlink(MOUNT "/c");
+    vfs_unlink(MOUNT "/d");
+    vfs_unlink(MOUNT "/e");
+out:
+    KCHECK_EQ(teardown(), 0);
+    kfree(buf);
+}
+
+KTEST(file_from_media_never_disturbs_exfat_bookkeeping)
+{
+    bookkeeping_case(ktest_ctx, false);
+}
+
+KTEST(file_from_media_never_disturbs_fat32_bookkeeping)
+{
+    bookkeeping_case(ktest_ctx, true);
 }

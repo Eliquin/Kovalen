@@ -405,18 +405,23 @@ static long node_read(struct volume *v, struct node *n, uint64_t offset, void *b
                 count++;
             }
             n_bytes = (size_t)count * v->cluster_size;
-            err = block_read(v->dev, cluster_sector(v, cluster),
-                             n_bytes / SECTOR_SIZE, out + done);
+            err = block_read_file_data(v->dev, cluster_sector(v, cluster),
+                                       n_bytes / SECTOR_SIZE, out + done);
             if (err < 0)
                 return err;
         } else {
-            if (v->cluster_loaded != cluster) {
+            /* FILE_FROM_MEDIA (K4): the disk's copy, read into the buffer
+             * but never kept as the loaded cluster - later reads and
+             * writes must not trust bytes read around the cache. */
+            bool media = block_reading_from_media();
+            if (media || v->cluster_loaded != cluster) {
                 v->cluster_loaded = 0;
-                err = block_read(v->dev, cluster_sector(v, cluster),
-                                 v->cluster_size / SECTOR_SIZE, v->cluster);
+                err = block_read_file_data(v->dev, cluster_sector(v, cluster),
+                                           v->cluster_size / SECTOR_SIZE, v->cluster);
                 if (err < 0)
                     return err;
-                v->cluster_loaded = cluster;
+                if (!media)
+                    v->cluster_loaded = cluster;
             }
             memcpy(out + done, v->cluster + within, n_bytes);
         }
@@ -2423,6 +2428,7 @@ static void exfat_unmount(struct filesystem *fs)
 }
 
 static const struct fs_ops exfat_ops = {
+    .reads_from_media = true,       /* file reads: block_read_file_data */
     .open = exfat_open, .close = exfat_close, .read = exfat_read, .write = exfat_write,
     .truncate = exfat_truncate, .readdir = exfat_readdir, .listing_keeps_place = true, .fstat = exfat_fstat,
     .stat = exfat_stat, .mkdir = exfat_mkdir, .unlink = exfat_unlink, .rmdir = exfat_rmdir,

@@ -478,8 +478,14 @@ KTEST(beneath_makes_folders_and_renames_only_inside)
     KCHECK_EQ(info.size, 6u);                                   /* "secret" */
     /* As decided on, or not. */
     KCHECK_EQ(vfs_stat_beneath(base, "made/a", false, &info), 0);
-    struct file_replace_expect wrong = { info.size + 1, info.modified };
-    struct file_replace_expect right = { info.size, info.modified };
+    struct file_times t;
+    KCHECK_EQ(vfs_get_times(BOX "/made/a", false, &t), 0);
+    struct file_replace_expect wrong = { info.size + 1, t.modified, t.modified_ns, 0 };
+    struct file_replace_expect right = { info.size, t.modified, t.modified_ns, 0 };
+    /* Onto itself: checked all the same (it was 0 unchecked). */
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/a", true, &wrong), -ESTALE);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/gone", "made/gone", true, NULL), -ENOENT);
+    KCHECK_EQ(vfs_rename_beneath(base, "made/a", "made/a", true, &right), 0);
     KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &wrong), -ESTALE);
     READS("made/a", "copied");
     KCHECK_EQ(vfs_rename_beneath(base, "made/b.kpart", "made/a", true, &right), 0);

@@ -97,6 +97,10 @@ struct fs_ops {
      * it without that lock - a long read of /dev/urandom then never holds
      * up /dev/null, /dev/zero or a lookup in /dev (K649). */
     bool read_without_lock;
+    /* true: its file reads take their data through block_read_file_data
+     * (block.h), so FILE_FROM_MEDIA works (K4). A file system on a disk
+     * without it refuses that flag (-ENOSYS); one in RAM needs none. */
+    bool reads_from_media;
     long (*write)(struct vfs_file *file, uint64_t offset, const void *buffer, size_t size);
     int  (*truncate)(struct vfs_file *file, uint64_t size);
     /* Next directory entry after *cookie (0 = start), skipping "." and

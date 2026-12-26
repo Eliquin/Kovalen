@@ -605,6 +605,10 @@ int page_cache_get(struct vfs_file *file, struct page_cache **out)
 {
     if (file->type != FILE_TYPE_FILE)
         return -EINVAL;
+    /* FILE_FROM_MEDIA (K4) promises the disk's bytes: a mapping would give
+     * the cache's (and fill the cache from this open) - refused. */
+    if (file->flags & FILE_FROM_MEDIA)
+        return -EINVAL;
     struct page_cache *pc = page_cache_find(file);
     if (pc != NULL) {
         *out = pc;

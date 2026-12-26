@@ -50,7 +50,7 @@ static const char *text_of(const char *path)
 
 static void clean(void)
 {
-    static const char *names[] = { "new", "old", "victim", "link", "other" };
+    static const char *names[] = { "new", "old", "victim", "link", "other", "f" };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         char p[64];
         ksnprintf(p, sizeof p, DIR "/%s", names[i]);
@@ -89,14 +89,28 @@ KTEST(file_replace_nofollow_never_writes_through_a_link)
     clean();
 }
 
+/* What EXPECT takes for `path` as it is now: its size and modified time
+ * to the nanosecond. */
+static int expect_of(const char *path, struct file_replace_expect *out)
+{
+    struct file_info info;
+    struct file_times t;
+    int err = vfs_stat(path, &info);
+    if (err == 0)
+        err = vfs_get_times(path, false, &t);
+    if (err == 0)
+        *out = (struct file_replace_expect){ info.size, t.modified, t.modified_ns, 0 };
+    return err;
+}
+
 KTEST(file_replace_expect_replaces_only_the_file_decided_on)
 {
     clean();
     KCHECK_EQ(vfs_mkdir(DIR), 0);
     KCHECK_EQ(put(DIR "/old", "seen by the person"), 0);
     struct file_info seen;
-    KCHECK_EQ(vfs_stat(DIR "/old", &seen), 0);
-    struct file_replace_expect expect = { seen.size, seen.modified };
+    struct file_replace_expect expect;
+    KCHECK_EQ(expect_of(DIR "/old", &expect), 0);
 
     /* Changed since (another size): refused, both files as they were. */
     KCHECK_EQ(put(DIR "/old", "changed meanwhile, longer"), 0);
@@ -106,12 +120,24 @@ KTEST(file_replace_expect_replaces_only_the_file_decided_on)
     KCHECK(strcmp(text_of(DIR "/new"), "copied") == 0);
 
     /* Another time, same size: refused too. */
-    KCHECK_EQ(vfs_stat(DIR "/old", &seen), 0);
-    struct file_replace_expect older = { seen.size, seen.modified - 10 };
+    KCHECK_EQ(expect_of(DIR "/old", &expect), 0);
+    struct file_replace_expect older = expect;
+    older.modified -= 10;
     KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, &older), -ESTALE);
 
+    /* Another nanosecond: refused (where the format keeps them). */
+    struct file_replace_expect tick = expect;
+    tick.modified_ns = (tick.modified_ns + 1) % 1000000000u;
+    KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, &tick), -ESTALE);
+    /* `reserved` not 0, or a nanosecond count past a second: refused. */
+    struct file_replace_expect odd = expect;
+    odd.reserved = 1;
+    KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, &odd), -EINVAL);
+    odd = expect;
+    odd.modified_ns = 1000000000u;
+    KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, &odd), -EINVAL);
+
     /* As decided on: replaced. */
-    expect = (struct file_replace_expect){ seen.size, seen.modified };
     KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, &expect), 0);
     KCHECK(strcmp(text_of(DIR "/old"), "copied") == 0);
     KCHECK_EQ(vfs_stat(DIR "/new", &seen), -ENOENT);
@@ -124,8 +150,7 @@ KTEST(file_replace_expect_replaces_only_the_file_decided_on)
 
     /* Both flags: a link is refused before anything is compared. */
     KCHECK_EQ(vfs_symlink(DIR "/old", DIR "/link"), 0);
-    KCHECK_EQ(vfs_stat(DIR "/old", &seen), 0);
-    expect = (struct file_replace_expect){ seen.size, seen.modified };
+    KCHECK_EQ(expect_of(DIR "/old", &expect), 0);
     KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/link", FILE_REPLACE_NOFOLLOW | FILE_REPLACE_EXPECT,
                              &expect), -ELOOP);
 
@@ -135,6 +160,29 @@ KTEST(file_replace_expect_replaces_only_the_file_decided_on)
     KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", FILE_REPLACE_EXPECT, NULL), -EINVAL);
     KCHECK_EQ(vfs_replace_ex(DIR "/new", DIR "/old", 0, &expect), -EINVAL);
     KCHECK(strcmp(text_of(DIR "/old"), "copied") == 0);
+    clean();
+}
+
+/* A name renamed or replaced onto itself changes nothing, but answers as
+ * the rename would: missing is -ENOENT, a link with NOFOLLOW -ELOOP, a
+ * file not as EXPECT says -ESTALE (it was 0 for all of these). */
+KTEST(file_rename_onto_itself_still_checks)
+{
+    clean();
+    KCHECK_EQ(vfs_mkdir(DIR), 0);
+    KCHECK_EQ(put(DIR "/f", "kept"), 0);
+    struct file_replace_expect expect;
+    KCHECK_EQ(expect_of(DIR "/f", &expect), 0);
+    struct file_replace_expect wrong = expect;
+    wrong.size++;
+    KCHECK_EQ(vfs_rename(DIR "/gone", DIR "/gone"), -ENOENT);
+    KCHECK_EQ(vfs_replace_ex(DIR "/gone", DIR "/gone", 0, NULL), -ENOENT);
+    KCHECK_EQ(vfs_rename(DIR "/f", DIR "/f"), 0);
+    KCHECK_EQ(vfs_replace_ex(DIR "/f", DIR "/f", FILE_REPLACE_EXPECT, &wrong), -ESTALE);
+    KCHECK_EQ(vfs_replace_ex(DIR "/f", DIR "/f", FILE_REPLACE_EXPECT, &expect), 0);
+    KCHECK_EQ(vfs_symlink(DIR "/f", DIR "/link"), 0);
+    KCHECK_EQ(vfs_replace_ex(DIR "/link", DIR "/link", FILE_REPLACE_NOFOLLOW, NULL), -ELOOP);
+    KCHECK(strcmp(text_of(DIR "/f"), "kept") == 0);
     clean();
 }
 

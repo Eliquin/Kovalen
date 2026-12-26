@@ -281,8 +281,19 @@ bool block_claimed(const struct block_device *dev);
  * so drivers with 4 KiB sectors work). Thread context.
  */
 int  block_read_device(struct block_device *disk, uint64_t lba, size_t count, void *buffer);
-/* How many reads went around the cache for FILE_FROM_MEDIA files (K4,
- * fs/vfs.c) since boot - for the tests. */
+/* A FILE'S DATA, for a file system's read of file contents only (never
+ * its own bookkeeping): block_read - or, while the thread reads a
+ * FILE_FROM_MEDIA file (K4, fs/vfs.c), what the disk itself holds,
+ * around the cache, leaving the cache as it was. A block still dirty in
+ * the cache reads as the disk has it (older): that is the point of a
+ * verify. Metadata must keep going through block_read: drivers keep
+ * copies of it (a FAT window, extent blocks), and a copy read around the
+ * cache could be older than the cache's and be written back later. */
+int  block_read_file_data(struct block_device *dev, uint64_t lba, size_t count, void *buffer);
+/* Is this thread in a FILE_FROM_MEDIA read (block_read_file_data goes to
+ * the disk)? For a driver that keeps a data buffer: not to keep it. */
+bool block_reading_from_media(void);
+/* How many such reads went to the disk since boot - for the tests. */
 uint64_t block_media_reads(void);
 
 /*

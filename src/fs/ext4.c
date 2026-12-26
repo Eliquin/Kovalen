@@ -134,6 +134,17 @@ int ext4_read_blocks(struct volume *v, uint64_t block, uint64_t count, void *buf
                       (size_t)(count * v->sectors_per_block), buffer);
 }
 
+/* A file's contents (ext4_node_read only): as ext4_read_blocks, or from
+ * the disk itself for a FILE_FROM_MEDIA read (K4, block_read_file_data).
+ * Never for the volume's bookkeeping. */
+static int ext4_read_data_blocks(struct volume *v, uint64_t block, uint64_t count, void *buffer)
+{
+    if (block >= v->blocks_count || count > v->blocks_count - block)
+        return -EIO;
+    return block_read_file_data(v->dev, block * v->sectors_per_block,
+                                (size_t)(count * v->sectors_per_block), buffer);
+}
+
 /* A physical block number taken from the disk: inside the volume, and not
  * the boot block or superblock. */
 bool ext4_block_ok(const struct volume *v, uint64_t block, uint64_t count)
@@ -817,7 +828,7 @@ long ext4_node_read(struct volume *v, struct node *n, uint64_t offset, uint8_t *
             if (blocks > 256)
                 blocks = 256;
             chunk = (size_t)blocks * bs;
-            err = ext4_read_blocks(v, m.physical, blocks, out + done);
+            err = ext4_read_data_blocks(v, m.physical, blocks, out + done);
             if (err < 0)
                 return err;
         } else {
@@ -827,7 +838,7 @@ long ext4_node_read(struct volume *v, struct node *n, uint64_t offset, uint8_t *
                     return -ENOMEM;
             }
             n->data_block = UINT64_MAX;     /* the folder cache is reused */
-            err = ext4_read_blocks(v, m.physical, 1, n->data);
+            err = ext4_read_data_blocks(v, m.physical, 1, n->data);
             if (err < 0)
                 return err;
             if (chunk > bs - within)
@@ -1489,6 +1500,7 @@ static void ext4_unmount(struct filesystem *fs)
 }
 
 static const struct fs_ops ext4_ops = {
+    .reads_from_media = true,       /* ext4_node_read: ext4_read_data_blocks */
     .open = ext4_open, .close = ext4_close, .read = ext4_read, .write = ext4_write,
     .truncate = ext4_truncate, .readdir = ext4_readdir, .listing_keeps_place = true, .fstat = ext4_fstat,
     .stat = ext4_stat, .mkdir = ext4_mkdir, .unlink = ext4_unlink, .rmdir = ext4_rmdir,

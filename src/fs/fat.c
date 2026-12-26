@@ -2014,13 +2014,15 @@ static int cluster_io(struct fat_volume *v, uint32_t cluster, uint32_t offset, v
             uint32_t sectors = length / SECTOR;
             chunk = sectors * SECTOR;
             if (!write)
-                err = block_read(v->dev, sector, sectors, p);
+                err = block_read_file_data(v->dev, sector, sectors, p);
             else
                 err = block_write(v->dev, sector, sectors, p ? p : v->zero);
             sector += sectors;
         } else {
             chunk = SECTOR - inside < length ? SECTOR - inside : length;
-            err = block_read(v->dev, sector, 1, v->io);
+            /* (A write's read-modify-write goes through the cache.) */
+            err = write ? block_read(v->dev, sector, 1, v->io)
+                        : block_read_file_data(v->dev, sector, 1, v->io);
             if (err == 0 && write) {
                 if (p)
                     memcpy(v->io + inside, p, chunk);
@@ -2962,6 +2964,7 @@ static void fat_unmount(struct filesystem *fs)
 }
 
 static const struct fs_ops fat_ops = {
+    .reads_from_media = true,       /* cluster_io's reads: block_read_file_data */
     .open = fat_open, .close = fat_close, .read = fat_read, .write = fat_write,
     .truncate = fat_truncate, .readdir = fat_readdir, .listing_keeps_place = true, .fstat = fat_fstat,
     .stat = fat_stat, .mkdir = fat_mkdir, .unlink = fat_unlink, .rmdir = fat_rmdir,
