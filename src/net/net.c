@@ -17,9 +17,14 @@
  *      ARP has no proof of anything: whoever answers first is believed.
  *      So a pair confirmed in the last ARP_FRESH_MS is not overwritten by
  *      another MAC (someone answering for a machine that just answered
- *      for itself: spoofing, or two machines with one address); once it
- *      is older, a new MAC is taken - a replaced card, a router's failover
- *      - and a change of the gateway's MAC is logged each time it happens.
+ *      for itself: spoofing, or two machines with one address). Once it
+ *      is older, the old MAC is asked first (K30): a unicast "who has?"
+ *      straight to it. If it answers within ARP_CHALLENGE_MS it is still
+ *      there and the newcomer is refused; if it stays silent, the new MAC
+ *      is taken - a replaced card, a router's failover - and a change of
+ *      the gateway's MAC is logged each time it happens. What this can't
+ *      tell: who was right first (a cache poisoned before the real
+ *      machine ever answered keeps the impostor, who answers the check).
  *   3. The echo request; then wait until the receiving side marks our
  *      "ping slot" as answered, or the time is up.
  * The waits sleep on one wait queue, woken by every ARP answer and every
@@ -59,6 +64,7 @@
  * that really changed its card is reachable again within half a minute. */
 #define ARP_FRESH_MS        NET_ARP_FRESH_MS
 #define ARP_RETRY_MS        1000
+#define ARP_CHALLENGE_MS    1000    /* the old MAC's time to answer (K30)    */
 #define PING_SLOTS          8
 #define IP_TTL              64
 #define ECHO_REPLIES_PER_S  100     /* pings answered, at most: no amplifier */
@@ -86,6 +92,12 @@ struct arp_entry {
     int64_t updated_ms;                 /* last confirmed (uptime): an ARP packet
                                            said so. Signed: the tests age an
                                            entry to before the boot */
+    /* K30: another MAC claimed the address; the old one was asked at
+     * challenge_ms. Its answer (updated_ms moves) ends the challenge;
+     * ARP_CHALLENGE_MS of silence hands the address to `challenger`. */
+    bool challenged;
+    uint8_t challenger[ETH_ALEN];
+    int64_t challenge_ms;
 };
 static struct arp_entry arp_cache[ARP_ENTRIES];
 
@@ -294,6 +306,16 @@ static struct arp_entry *arp_victim(uint64_t now)
     return e != NULL ? e : &arp_cache[0];       /* (all gateways: can't happen) */
 }
 
+/* K30: a challenge the old MAC let pass unanswered: the challenger has
+ * the address now. Net lock held. */
+static bool arp_challenge_lost(const struct arp_entry *e, uint64_t now)
+{
+    return e->challenged && (int64_t)now - e->challenge_ms >= ARP_CHALLENGE_MS &&
+           e->updated_ms < e->challenge_ms;
+}
+
+static void arp_take(struct arp_entry *e, const uint8_t *mac, uint64_t now, bool release);
+
 static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, bool create)
 {
     uint64_t now = timer_uptime_ms();
@@ -302,7 +324,16 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
         if (!create)
             return;
         e = arp_victim(now);
-    } else if (memcmp(e->mac, mac, ETH_ALEN) != 0) {
+        e->challenged = false;
+    } else if (memcmp(e->mac, mac, ETH_ALEN) == 0) {
+        if (e->challenged && arp_may_warn())
+            klog_warn("%s: " MAC_FORMAT " still answers for %u.%u.%u.%u; " MAC_FORMAT
+                      ", which claimed it, is not believed", dev->ifname, MAC_ARGS(mac),
+                      IP_ARGS(address), MAC_ARGS(e->challenger));
+        if (e->challenged)
+            arp_refused++;
+        e->challenged = false;          /* the old one answered: it stays */
+    } else if (!arp_challenge_lost(e, now)) {
         if (arp_age(e, now) < ARP_FRESH_MS) {
             /* Another MAC for a machine that confirmed its own moments
              * ago: kept. RFC 826 would take the newer; that is exactly
@@ -315,13 +346,24 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
                           IP_ARGS(address), MAC_ARGS(e->mac), arp_age(e, now));
             return;
         }
-        /* The router's MAC address changed. That happens (a new router, a
-         * failover) - and it is also what ARP spoofing looks like: said
-         * every time, not rate limited (at most once per ARP_FRESH_MS). */
-        if (address == dev->ip.gateway)
-            klog_warn("%s: the gateway %u.%u.%u.%u moved from " MAC_FORMAT " to " MAC_FORMAT
-                      " (a new router, or someone pretending to be it)", dev->ifname,
-                      IP_ARGS(address), MAC_ARGS(e->mac), MAC_ARGS(mac));
+        /* Not fresh: is the old one still there? Asked once, straight to
+         * its MAC; until it answers or ARP_CHALLENGE_MS pass, the old
+         * pair stays (K30). */
+        if (!e->challenged) {
+            e->challenged = true;
+            e->challenge_ms = (int64_t)now;
+            memcpy(e->challenger, mac, ETH_ALEN);
+            send_arp(dev, 1, e->mac, address, e->mac);
+        } else {
+            memcpy(e->challenger, mac, ETH_ALEN);       /* the latest claim */
+        }
+        return;
+    } else {
+        memcpy(e->challenger, mac, ETH_ALEN);
+    }
+    if (e->used && e->dev == dev && e->address == address && e->challenged) {
+        arp_take(e, e->challenger, now, true);
+        return;
     }
     e->used = true;
     e->dev = dev;
@@ -330,6 +372,28 @@ static void arp_learn(struct netdev *dev, uint32_t address, const uint8_t *mac, 
     e->updated_ms = (int64_t)now;
     wait_queue_wake_all(&net_events);
     ip_arp_learned(dev, address, mac);          /* packets waiting for it go */
+}
+
+/* The old MAC stayed silent: the address goes to `mac`. The router's MAC
+ * address changing happens (a new router, a failover) - and it is also
+ * what ARP spoofing looks like: said every time, not rate limited (at
+ * most once per challenge). `release`: send the packets waiting for it
+ * (not from net_arp_lookup: its caller is building a frame of its own,
+ * and nothing waits for an address that had a MAC). Net lock held. */
+static void arp_take(struct arp_entry *e, const uint8_t *mac, uint64_t now, bool release)
+{
+    if (e->address == e->dev->ip.gateway)
+        klog_warn("%s: the gateway %u.%u.%u.%u moved from " MAC_FORMAT " to " MAC_FORMAT
+                  " (the old one didn't answer: a new router, or someone pretending to be "
+                  "it)", e->dev->ifname, IP_ARGS(e->address), MAC_ARGS(e->mac), MAC_ARGS(mac));
+    uint8_t taken[ETH_ALEN];
+    memcpy(taken, mac, ETH_ALEN);
+    memcpy(e->mac, taken, ETH_ALEN);
+    e->challenged = false;
+    e->updated_ms = (int64_t)now;
+    wait_queue_wake_all(&net_events);
+    if (release)
+        ip_arp_learned(e->dev, e->address, taken);
 }
 
 /* One ARP packet (Ethernet header off; `length` what the frame held
@@ -695,6 +759,12 @@ int net_route(uint32_t destination, struct netdev **dev, uint32_t *next_hop)
 
 const uint8_t *net_arp_lookup(struct netdev *dev, uint32_t address)
 {
+    /* A challenge the old MAC let pass: the challenger has it now (K30),
+     * also when nobody says so again before the next packet goes. */
+    struct arp_entry *slot = arp_slot(dev, address);
+    uint64_t now = timer_uptime_ms();
+    if (slot != NULL && arp_challenge_lost(slot, now))
+        arp_take(slot, slot->challenger, now, false);
     struct arp_entry *e = arp_find(dev, address);
     return e != NULL ? e->mac : NULL;
 }
@@ -716,8 +786,10 @@ void net_test_arp_age(struct netdev *dev, uint64_t ms)
 {
     uint64_t flags = spin_lock_irqsave(&net_lock);
     for (size_t i = 0; i < ARP_ENTRIES; i++)
-        if (arp_cache[i].used && arp_cache[i].dev == dev)
+        if (arp_cache[i].used && arp_cache[i].dev == dev) {
             arp_cache[i].updated_ms -= (int64_t)ms;
+            arp_cache[i].challenge_ms -= (int64_t)ms;     /* K30: the same clock */
+        }
     spin_unlock_irqrestore(&net_lock, flags);
 }
 
