@@ -103,16 +103,18 @@ static void snapshot_counts(struct mem_snapshot *out)
     struct pmm_stats pages;
     struct kheap_stats heap;
     struct block_cache_stats blocks, blocks_again;
-    uint64_t cached, tables, empty_tables;
+    uint64_t cached, tables, empty_tables, user_tables;
     for (int attempt = 0;; attempt++) {
         cached = page_cache_pages();
+        user_tables = vmm_user_table_pages();
         block_cache_stats(&blocks);
         /* The free pages with the kernel tables, in one hold of the
          * kernel area's lock (vmm.h, K450). */
         vmm_kva_table_census(&tables, &empty_tables, &pages);
         kheap_get_stats(&heap);
         block_cache_stats(&blocks_again);
-        if ((page_cache_pages() == cached && blocks_again.blocks == blocks.blocks) ||
+        if ((page_cache_pages() == cached && blocks_again.blocks == blocks.blocks &&
+             vmm_user_table_pages() == user_tables) ||
             attempt == 9)
             break;
     }
@@ -120,9 +122,10 @@ static void snapshot_counts(struct mem_snapshot *out)
     out->free_pages = pages.free_pages;
     out->cache_pages = cached;
     out->kernel_tables = tables;
+    out->user_tables = user_tables;
     out->empty_kernel_tables = empty_tables;
-    out->comparable_pages = out->free_pages + out->kernel_tables + heap.registry_pages +
-                            heap.slab_pages + cached;
+    out->comparable_pages = out->free_pages + out->kernel_tables + user_tables +
+                            heap.registry_pages + heap.slab_pages + cached;
     out->heap_allocations = heap.live_allocations - cached;
 }
 
