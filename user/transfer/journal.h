@@ -57,7 +57,12 @@
  *                                          the file must still be (TR5)
  *   old ID NAME                            the file this item replaced went to
  *                                          the Trash as NAME (TR5: undo puts it
- *                                          back)
+ *                                          back); in an undo job, given when it
+ *                                          is made: put back once the item went
+ *   keep ID                                an undo's move back: a folder that
+ *                                          was there before the job (TR5)
+ *   undoes JOB                             this undo job undoes job JOB (TR5)
+ *   undone JOB                             after `end`: job JOB undid this one
  *   left ID REASON ERROR                   an undo job left this item as it is
  *                                          (changed since, gone, its old name
  *                                          taken, an error): done, skipped, and
@@ -165,7 +170,9 @@ enum tj_reason {
                                          * is gone; Retry or Skip           */
     TJ_REASON_CHANGED = 10,             /* an undo: the file changed since the
                                          * job (it is left as it is)        */
-    TJ_REASON_MAX = 10,
+    TJ_REASON_NOT_EMPTY = 11,           /* an undo: the folder the job made
+                                         * holds things it didn't make      */
+    TJ_REASON_MAX = 11,
 };
 
 /* The person's choice for an item set aside. */
@@ -203,6 +210,10 @@ struct tj_item {
     uint64_t seen_size;
     int64_t  seen_mtime;
     uint32_t sum;                       /* its slot in j->sums, TJ_NONE      */
+    bool     keep;                      /* an undo's move back: a folder that
+                                         * was there before the job - made
+                                         * again where it goes back to, never
+                                         * removed from where it is (TR5)   */
 };
 
 /* A replaced file's name in the Trash (`old`). */
@@ -250,6 +261,8 @@ struct tj_job {
     uint32_t sum_count, sum_capacity;
     struct tj_old *olds;
     uint32_t old_count, old_capacity;
+    uint64_t undoes;                    /* an undo: the job it undoes (0)   */
+    uint64_t undone_by;                 /* ended: the undo made for it (0)  */
     /* Counts kept up to date by every change. */
     uint32_t waiting, done, aside;
     /* Told of each item whose state changed (set aside, decided, done),
@@ -302,7 +315,8 @@ int  tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE]);
 /* Its checksum, or NULL. */
 const uint8_t *tj_sum(const struct tj_job *j, uint32_t id);
 /* The Trash name of the file item `id` replaced: once, a done item with
- * TJ_DONE_REPLACED. */
+ * TJ_DONE_REPLACED; in an undo job, any item but a folder (the file to
+ * restore once the item is gone). */
 int  tj_set_old(struct tj_job *j, uint32_t id, const char *name);
 /* Its Trash name, or NULL. */
 const char *tj_old_name(const struct tj_job *j, uint32_t id);
@@ -310,6 +324,14 @@ const char *tj_old_name(const struct tj_job *j, uint32_t id);
  * with the reason (TJ_REASON_CONFLICT a name taken, TJ_REASON_GONE,
  * TJ_REASON_CHANGED, TJ_REASON_ERROR with `error`). */
 int  tj_set_left(struct tj_job *j, uint32_t id, enum tj_reason reason, int error);
+/* An undo's move back (TJ_UNDO, TJ_MOVE): folder `id` was there before
+ * the job, so it is made again (or merged into) where it goes back to,
+ * never moved by one rename, and never removed. Once. */
+int  tj_set_keep(struct tj_job *j, uint32_t id);
+/* An undo job's original (once, before its end); an ended job's undo
+ * (once, after its end). Not 0, not the job itself. */
+int  tj_set_undoes(struct tj_job *j, uint64_t job);
+int  tj_set_undone(struct tj_job *j, uint64_t by);
 /* Source `index`'s name at the destination (`as`): once each, after the
  * sources and before any item, not for a delete. */
 int  tj_set_source_name(struct tj_job *j, uint32_t index, const char *name);

@@ -34,6 +34,7 @@
 #endif
 #include "transfer/service.h"
 #include "transfer/policy.h"
+#include "transfer/undo.h"
 
 #define ENDED_KEPT      32              /* ended jobs kept in the list      */
 #define INBOX_SLACK     256             /* decisions queued beyond the files
@@ -126,6 +127,11 @@ struct ts_job {
     char     title[TX_NAME_MAX];
     char     devices[TS_DEVICES_MAX][TS_DEVICE_MAX];
     uint32_t device_count;
+    /* Its history (TR5), main thread: the job an undo undoes, the undo
+     * made for an ended job (an undo's: its put-back, made), and a
+     * cancel-and-remove whose undo follows when it has stopped. */
+    uint64_t undoes, undone_by;
+    bool     remove_after;
 };
 
 static void lock(struct ts_service *s)   { s->os->lock(s->os->ctx); }
@@ -553,6 +559,10 @@ static struct ts_job *find_job(struct ts_service *s, uint64_t id)
 
 static void drop_job(struct ts_service *s, uint32_t index)
 {
+    if (s->sums_job == s->jobs[index]->id) {
+        tj_free(&s->sums);
+        s->sums_job = 0;
+    }
     job_free(s, s->jobs[index]);
     memmove(&s->jobs[index], &s->jobs[index + 1],
             (s->job_count - index - 1) * sizeof s->jobs[0]);
@@ -566,6 +576,8 @@ static int job_describe(struct ts_service *s, struct ts_job *job)
     job->op = j->op;
     job->conflict = j->conflict;
     job->flags = j->flags;
+    job->undoes = j->undoes;
+    job->undone_by = j->undone_by;
     job->agent = j->who_set ? j->who_agent : 0;
     copy_text(job->dest, sizeof job->dest, j->dest);
     if (j->source_count == 0)
@@ -618,18 +630,215 @@ static struct ts_job *job_new(struct ts_service *s, uint64_t id)
     return job;
 }
 
-/* Room for one more job: the oldest ended one goes if the list is full. */
-static bool make_room(struct ts_service *s)
+/* Room for `n` more jobs: the oldest ended ones go if the list is full
+ * (never `keep`: the job being undone). */
+static bool make_room_for(struct ts_service *s, uint32_t n, const struct ts_job *keep)
 {
-    if (s->job_count < TX_JOBS_MAX)
-        return true;
-    for (uint32_t i = 0; i < s->job_count; i++)
-        if (ended(s->jobs[i])) {
+    for (uint32_t i = 0; s->job_count + n > TX_JOBS_MAX && i < s->job_count;) {
+        if (ended(s->jobs[i]) && s->jobs[i] != keep) {
             s->os->journal_remove(s->os->ctx, s->jobs[i]->id);
             drop_job(s, i);
-            return true;
+        } else {
+            i++;
         }
-    return false;
+    }
+    return s->job_count + n <= TX_JOBS_MAX;
+}
+
+static bool make_room(struct ts_service *s)
+{
+    return make_room_for(s, 1, NULL);
+}
+
+/* The next job number: one no journal file has (a file made since we
+ * started, by hand, is never appended to). */
+static uint64_t next_free_id(struct ts_service *s)
+{
+    for (int tries = 0; tries < 16; tries++) {
+        char *old = NULL;
+        size_t old_size = 0;
+        int e = s->os->journal_read(s->os->ctx, s->next_id, &old, &old_size);
+        free(old);
+        if (e == -ENOENT)
+            break;
+        s->next_id++;
+    }
+    return s->next_id;
+}
+
+static bool journal_rules_ok(const struct ts_service *s, const struct tj_job *j);
+
+/* Make a ts_job of a job built here (an undo's, TR5): `built` (recorded:
+ * its journal so far in built->out) becomes the job's. The journal is on
+ * the disk before the job is listed. 0, or a negative errno (`built` is
+ * freed either way). */
+static int queue_built(struct ts_service *s, struct tj_job *built)
+{
+    if (!journal_rules_ok(s, built)) {
+        tj_free(built);
+        return -EINVAL;                 /* (a bug if ever: the rules are ours) */
+    }
+    struct ts_job *job = job_new(s, built->id);
+    if (job == NULL) {
+        tj_free(built);
+        return -ENOMEM;
+    }
+    job->job = *built;
+    memset(built, 0, sizeof *built);
+    job->job_live = true;
+    int err = job_describe(s, job);
+    if (err == 0)
+        err = s->os->job_fs(s->os->ctx, job->id, &job->fs, &job->fs_owner);
+    if (err == 0)
+        err = job->fs->journal_write(job->fs->ctx, job->job.out.data, job->job.out.size);
+    if (err == 0)
+        err = job->fs->journal_sync(job->fs->ctx);
+    tj_out_clear(&job->job);
+    if (err < 0) {
+        s->os->journal_remove(s->os->ctx, job->id);
+        job_free(s, job);
+        return err;
+    }
+    job->job.on_change = mirror_change;
+    job->job.change_arg = job;
+    job->state = TX_QUEUED;
+    s->jobs[s->job_count++] = job;
+    if (job->id >= s->next_id)
+        s->next_id = job->id + 1;
+    return 0;
+}
+
+/* Build and queue every job of plan `p` (made from `from`): the number
+ * of the first in *first. All or nothing: a job that can't be made or
+ * saved takes back the ones before it. */
+static int queue_plan(struct ts_service *s, const struct tj_job *from, const struct tu_plan *p,
+                      const struct ts_job *keep, uint64_t *first)
+{
+    if (!make_room_for(s, p->job_count, keep))
+        return -EBUSY;
+    uint32_t before = s->job_count;
+    int err = 0;
+    for (uint32_t k = 0; err == 0 && k < p->job_count; k++) {
+        struct tj_job built;
+        err = tu_build(from, p, k, next_free_id(s), s->uid, s->trash_files, true, &built);
+        if (err == 0)
+            err = queue_built(s, &built);
+    }
+    if (err < 0) {
+        while (s->job_count > before) {
+            s->os->journal_remove(s->os->ctx, s->jobs[s->job_count - 1]->id);
+            drop_job(s, s->job_count - 1);
+        }
+        return err;
+    }
+    *first = s->jobs[before]->id;
+    return 0;
+}
+
+/* Append record(s) `j` has just made to job `id`'s journal, synced. */
+static int journal_append(struct ts_service *s, uint64_t id, struct tj_job *j)
+{
+    const struct te_fs *fs;
+    void *owner;
+    int err = s->os->job_fs(s->os->ctx, id, &fs, &owner);
+    if (err < 0)
+        return err;
+    err = fs->journal_write(fs->ctx, j->out.data, j->out.size);
+    if (err == 0)
+        err = fs->journal_sync(fs->ctx);
+    s->os->job_fs_free(s->os->ctx, owner);
+    tj_out_clear(j);
+    return err;
+}
+
+/* Undo ended job `job` (TR5): its journal read back and planned
+ * (undo.c), the jobs queued, the job marked undone (in its journal
+ * first). NULL, or why not (*err, *rule). */
+static const char *make_undo(struct ts_service *s, struct ts_job *job, uint64_t *first,
+                             uint32_t *count, int *err, uint32_t *rule)
+{
+    *rule = TX_RULE_UNDO;
+    if (!ended(job)) {
+        *err = -EINVAL;
+        *rule = TX_RULE_NOT_NOW;
+        return "The job hasn't ended yet.";
+    }
+    if (job->undone_by != 0 && !(job->flags & TJ_UNDO)) {
+        *err = -EINVAL;
+        return "This job was undone already.";
+    }
+    char *data = NULL;
+    size_t size = 0;
+    struct tj_job j;
+    bool truncated;
+    uint32_t bad;
+    *err = s->os->journal_read(s->os->ctx, job->id, &data, &size);
+    if (*err == 0) {
+        *err = tj_replay(&j, data, size, &truncated, &bad);
+        free(data);
+    }
+    if (*err < 0) {
+        *rule = TX_RULE_NONE;
+        return "The job's record can't be read.";
+    }
+    struct tu_plan p;
+    const char *why = tu_plan(&j, &p, err);
+    if (why == NULL) {
+        *count = p.job_count;
+        *err = queue_plan(s, &j, &p, job, first);
+        tu_plan_free(&p);
+        if (*err == -EBUSY) {
+            *rule = TX_RULE_TOO_MANY;
+            why = "Too many jobs; let some finish first.";
+        } else if (*err < 0) {
+            *rule = TX_RULE_NONE;
+            why = "The undo can't be made.";
+        }
+    }
+    if (why == NULL) {
+        /* The mark (`undone`) goes in the job's journal: a restart keeps
+         * it, so the job can't be undone twice. If it can't be written,
+         * the undo still runs (its own journal says what it undoes). */
+        j.recording = true;
+        if (tj_set_undone(&j, *first) == 0 && journal_append(s, job->id, &j) < 0)
+            s->refused++;
+        job->undone_by = *first;
+        lock(s);
+        job->gen++;
+        unlock(s);
+    }
+    tj_free(&j);
+    return why;
+}
+
+/* An undo that has ended puts back from the Trash the files the first
+ * job had replaced, now that their replacements have gone (TR5): a
+ * Restore per folder. The undo's own `undone` record says it was done,
+ * so a restart in between does it (once). */
+static void put_back(struct ts_service *s, struct ts_job *job, struct tj_job *j)
+{
+    if (!(j->flags & TJ_UNDO) || (j->flags & TJ_RESTORE) || j->undone_by != 0 ||
+        s->trash_files[0] == '\0')
+        return;
+    struct tu_plan p;
+    if (tu_plan_put_back(j, &p) < 0) {
+        s->refused++;
+        return;
+    }
+    uint64_t first = 0;
+    if (p.job_count > 0 && queue_plan(s, j, &p, job, &first) == 0) {
+        bool was = j->recording;
+        j->recording = true;
+        if (tj_set_undone(j, first) == 0 && journal_append(s, job->id, j) < 0)
+            s->refused++;
+        j->recording = was;
+        job->undone_by = first;
+    } else if (p.job_count > 0) {
+        s->refused++;
+        copy_text(job->text, sizeof job->text,
+                  "The files it replaced are still in the Trash: restore them from there.");
+    }
+    tu_plan_free(&p);
 }
 
 /* An ended job keeps only its summary: the journal's items go. */
@@ -650,8 +859,10 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
         job->fs_owner = NULL;
         job->fs = NULL;
     }
-    if (job->job_live)
+    if (job->job_live) {
+        put_back(s, job, &job->job);
         tops_keep(job);
+    }
     lock(s);
     mirror_clear_locked(job);
     free(job->inbox);
@@ -665,6 +876,16 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
         job->job_live = false;
     }
     s->os->mark_paused(s->os->ctx, job->id, false);
+    /* Cancel and remove (TR5): now that it has stopped, its undo. */
+    if (job->remove_after) {
+        job->remove_after = false;
+        uint64_t first;
+        uint32_t count, rule;
+        int err;
+        const char *why = make_undo(s, job, &first, &count, &err, &rule);
+        if (why != NULL)
+            copy_text(job->text, sizeof job->text, why);
+    }
     /* Keep at most ENDED_KEPT ended jobs. */
     uint32_t kept = 0;
     for (uint32_t i = s->job_count; i-- > 0;)
@@ -892,6 +1113,23 @@ static int share(struct ts_service *s, const void *data, size_t size)
     return handle;
 }
 
+/* TX_HISTORY_* for a job (TR5). */
+static uint8_t history_of(const struct ts_job *job)
+{
+    uint8_t h = 0;
+    bool undo = job->flags & TJ_UNDO;
+    if (undo)
+        h |= TX_HISTORY_UNDO;
+    else if (job->undone_by != 0)
+        h |= TX_HISTORY_UNDONE;
+    if (!undo && job->undone_by == 0 && ended(job) && job->op != TJ_DELETE &&
+        !(job->flags & TJ_RESTORE))
+        h |= TX_HISTORY_UNDOABLE;
+    if (job->remove_after)
+        h |= TX_HISTORY_REMOVE;
+    return h;
+}
+
 static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_record *r)
 {
     memset(r, 0, sizeof *r);
@@ -906,6 +1144,9 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     r->kept_sources = job->kept;
     r->warnings = job->warnings;
     r->specials = job->specials;
+    r->history = history_of(job);
+    r->undoes = job->undoes;
+    r->undone_by = (job->flags & TJ_UNDO) ? 0 : job->undone_by;
     copy_text(r->title, sizeof r->title, job->title);
     copy_text(r->text, sizeof r->text, job->text);
     copy_text(r->dest, sizeof r->dest, job->dest);
@@ -930,7 +1171,7 @@ static bool send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
     struct tx_progress p = {
         .header = { .type = TX_EV_PROGRESS, .version = TX_VERSION },
         .job = job->id, .op = job->op, .state = job->state,
-        .pause_error = job->pause_error, .agent = job->agent,
+        .pause_error = job->pause_error, .agent = job->agent, .history = history_of(job),
     };
     copy_text(p.title, sizeof p.title, job->title);
     lock(s);
@@ -1011,7 +1252,10 @@ static const char *trash_rules(const struct ts_service *s, const struct tx_job_n
     if (flags == (TJ_TRASH | TJ_RESTORE) || (m->op == TJ_COPY) ||
         ((flags & TJ_RESTORE) && m->op != TJ_MOVE))
         return "That isn't a Trash job: Move to Trash, Restore or Empty Trash.";
-    if (m->op == TJ_MOVE && m->conflict != TJ_KEEP_BOTH)
+    /* (An undo's Restore asks: a taken name is left, never doubled. Only
+     * transferk makes those: do_job_new refuses TJ_UNDO.) */
+    bool undo_restore = (m->flags & TJ_UNDO) && (flags & TJ_RESTORE) && m->conflict == TJ_ASK;
+    if (m->op == TJ_MOVE && m->conflict != TJ_KEEP_BOTH && !undo_restore)
         return "The Trash keeps both names: its moves use \"keep both\".";
     for (uint32_t i = 0; i < count; i++) {
         bool inside = directly_in(sources[i], s->trash_files);
@@ -1036,6 +1280,12 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         (m->flags & ~TJ_FLAGS_KNOWN) != 0 || m->reserved != 0 || m->named > 1 ||
         (m->named && m->op == TJ_DELETE) || (!m->named && (m->flags & TJ_RESTORE))) {
         refuse(s, c, rq, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown operation, rule or option.");
+        return;
+    }
+    /* Undo jobs are transferk's own, made from a job's journal (TR5): a
+     * program asks with TX_UNDO, never builds one. */
+    if (m->flags & TJ_UNDO) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_UNDO, "Undo jobs are made by asking to undo a job.");
         return;
     }
     if (attach < 0) {
@@ -1224,6 +1474,67 @@ static void do_items(struct ts_service *s, struct ts_client *c, const struct tx_
     }
     uint32_t next = from + n < total ? from + n : 0;
     reply(s, c, rq, 0, n, job->id, next, TX_RULE_NONE, NULL, h);
+    s->os->close(s->os->ctx, h);
+}
+
+/* TX_SUMS (TR5): an ended job's checksums, a page from item `from` on. */
+static void do_sums(struct ts_service *s, struct ts_client *c, const struct tx_job_ref *m,
+                    struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    settle(s, job);
+    if (!ended(job)) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "The checksums come when the job has ended.");
+        return;
+    }
+    if (s->sums_job != job->id) {
+        if (s->sums_job != 0)
+            tj_free(&s->sums);
+        s->sums_job = 0;
+        char *data = NULL;
+        size_t size = 0;
+        bool truncated;
+        uint32_t bad;
+        int err = s->os->journal_read(s->os->ctx, job->id, &data, &size);
+        if (err == 0) {
+            err = tj_replay(&s->sums, data, size, &truncated, &bad);
+            free(data);
+        }
+        if (err < 0) {
+            refuse(s, c, rq, err, TX_RULE_NONE, "The job's record can't be read.");
+            return;
+        }
+        s->sums_job = job->id;
+    }
+    const struct tj_job *j = &s->sums;
+    struct tx_sum_record *out = calloc(TX_SUMS_PER_CALL, sizeof *out);
+    if (out == NULL) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    uint32_t n = 0, id = m->from;
+    size_t base = strlen(j->dest) + (strcmp(j->dest, "/") == 0 ? 0 : 1);
+    for (; id < j->count && n < TX_SUMS_PER_CALL; id++) {
+        const uint8_t *sum = tj_sum(j, id);
+        char path[TJ_PATH_MAX];
+        if (sum == NULL || tu_item_path(j, id, true, path, sizeof path) < 0 ||
+            strlen(path) <= base)
+            continue;
+        out[n].item = id;
+        memcpy(out[n].sum, sum, TJ_SUM_SIZE);
+        copy_text(out[n].path, sizeof out[n].path, path + base);
+        n++;
+    }
+    /* (the next item with a sum, if any: else 0, "no more") */
+    while (id < j->count && tj_sum(j, id) == NULL)
+        id++;
+    int h = share(s, out, (size_t)n * sizeof *out);
+    free(out);
+    if (h < 0) {
+        refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
+        return;
+    }
+    reply(s, c, rq, 0, n, job->id, id < j->count ? id : 0, TX_RULE_NONE, NULL, h);
     s->os->close(s->os->ctx, h);
 }
 
@@ -1610,6 +1921,32 @@ static void do_control(struct ts_service *s, struct ts_client *c, uint16_t type,
         else
             start(s, job);                      /* ends it, whatever its disk */
         break;
+    case TX_UNDO:
+    case TX_CANCEL_REMOVE: {
+        if (type == TX_CANCEL_REMOVE && !ended(job)) {
+            /* Cancel now; the undo follows when it has stopped (job_ended). */
+            lock(s);
+            job->cancel_wanted = true;
+            unlock(s);
+            job->remove_after = true;
+            if (is_running)
+                te_request_cancel(&job->e);
+            else
+                start(s, job);
+            break;
+        }
+        uint64_t first = 0;
+        uint32_t count = 0, rule = 0;
+        int err = 0;
+        const char *why = make_undo(s, job, &first, &count, &err, &rule);
+        if (why != NULL) {
+            refuse(s, c, rq, err, rule, why);
+            return;
+        }
+        reply(s, c, rq, 0, count, first, 0, TX_RULE_NONE, NULL, -1);
+        ts_tick(s);
+        return;
+    }
     case TX_FORGET:
         if (!ended(job) || is_running) {
             refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only an ended job can be forgotten.");
@@ -1641,7 +1978,10 @@ static size_t size_of(uint16_t type)
     case TX_PAUSE:
     case TX_RESUME:
     case TX_CANCEL:
-    case TX_FORGET:     return sizeof(struct tx_job_ref);
+    case TX_FORGET:
+    case TX_UNDO:
+    case TX_CANCEL_REMOVE:
+    case TX_SUMS:       return sizeof(struct tx_job_ref);
     case TX_DECIDE:
     case TX_DECIDE_ALL: return sizeof(struct tx_decide);
     case TX_WATCH:      return sizeof(struct tx_watch);
@@ -1654,7 +1994,7 @@ static size_t size_of(uint16_t type)
 static bool reads_only(uint16_t type)
 {
     return type == TX_HELLO || type == TX_LIST || type == TX_ITEMS || type == TX_PATHS ||
-           type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES;
+           type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES || type == TX_SUMS;
 }
 
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
@@ -1857,6 +2197,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
     }
     if (h.type == TX_ITEMS)
         do_items(s, c, &m, job);
+    else if (h.type == TX_SUMS)
+        do_sums(s, c, &m, job);
     else if (h.type == TX_PATHS)
         do_paths(s, c, h.request, job);
     else
@@ -2012,6 +2354,9 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
         if (paused)
             s->os->mark_paused(s->os->ctx, id, false);
         job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        /* An undo that ended before a restart took its put-back (TR5):
+         * done now; its `undone` record says when it was done already. */
+        put_back(s, job, &job->job);
         tops_keep(job);
         tj_free(&job->job);
         job->job_live = false;
@@ -2102,6 +2447,9 @@ void ts_stop(struct ts_service *s)
     }
     while (s->job_count > 0)
         drop_job(s, s->job_count - 1);
+    if (s->sums_job != 0)
+        tj_free(&s->sums);
+    s->sums_job = 0;
     for (int i = 0; i < TX_CLIENTS_MAX; i++)
         if (s->clients[i].used)
             client_drop(s, &s->clients[i]);

@@ -102,6 +102,10 @@ struct ts_service {
     uint64_t refused, served;
     /* The person's Trash: its files folder and the folder above (TR4). */
     char     trash_files[TJ_PATH_MAX], trash_root[TJ_PATH_MAX];
+    /* TX_SUMS reads an ended job's journal back once, for all its pages
+     * (TR5): the last one read, by number (0: none). */
+    uint64_t sums_job;
+    struct tj_job sums;
 };
 
 /* Ready the service for account `uid`, whose Trash keeps its items in

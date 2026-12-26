@@ -439,9 +439,40 @@ int tc_decide_all(struct tc_client *c, uint64_t job, uint8_t reason, uint8_t dec
     return call(c, &m, sizeof m, -1, reply, NULL);
 }
 
+int tc_sums(struct tc_client *c, uint64_t job, uint32_t from, struct tx_sum_record **sums,
+            uint32_t *count, uint32_t *next, struct tx_reply *reply)
+{
+    struct tx_reply r;
+    if (reply == NULL)
+        reply = &r;
+    struct tx_job_ref m = { .header = { .type = TX_SUMS }, .job = job, .from = from };
+    int handle;
+    int err = call(c, &m, sizeof m, -1, reply, &handle);
+    *sums = NULL;
+    *count = 0;
+    *next = 0;
+    if (err < 0)
+        return err;
+    if (handle < 0 || reply->count > TX_SUMS_PER_CALL ||
+        (reply->next != 0 && reply->next <= from)) {
+        if (handle >= 0)
+            handle_close(handle);
+        return -EPROTO;                 /* (a `next` that doesn't move on: never ends) */
+    }
+    err = take(handle, (size_t)reply->count * sizeof **sums, (void **)sums);
+    if (err == 0) {
+        for (uint32_t i = 0; i < reply->count; i++)
+            (*sums)[i].path[sizeof (*sums)[i].path - 1] = '\0';
+        *count = reply->count;
+        *next = reply->next;
+    }
+    return err;
+}
+
 int tc_control(struct tc_client *c, uint16_t type, uint64_t job, struct tx_reply *reply)
 {
-    if (type != TX_PAUSE && type != TX_RESUME && type != TX_CANCEL && type != TX_FORGET)
+    if (type != TX_PAUSE && type != TX_RESUME && type != TX_CANCEL && type != TX_FORGET &&
+        type != TX_UNDO && type != TX_CANCEL_REMOVE)
         return -EINVAL;
     struct tx_job_ref m = { .header = { .type = type }, .job = job };
     return call(c, &m, sizeof m, -1, reply, NULL);

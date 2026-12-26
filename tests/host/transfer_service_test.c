@@ -1913,11 +1913,16 @@ static void test_trash_jobs_beside_copies(void)
     put_file("/src/photos/b.jpg", "b", 1);
     put_file("/src/photos/c.jpg", "c", 1);
     put_dir("/src/copies2");
+    /* (the copy has a folder of its own: copying the photos while the
+     * Trash jobs move them away left it waiting for a file gone, at
+     * random - a flaw of this test found in TR5) */
+    put_dir("/src/keep");
+    put_file("/src/keep/k.jpg", "k", 1);
     struct ts_service s;
     CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
-    const char *photos[] = { "/src/photos" };
+    const char *photos[] = { "/src/keep" };
     uint64_t copy, t1, t2, t3;
     gate("/src/copies2");
     CHECK(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/src/copies2", photos, NULL, 1, 0, &copy) == 0);
@@ -2126,6 +2131,197 @@ static void test_tops_live_and_paged(void)
     ts_stop(&s);
 }
 
+/* TR5: undo, cancel-and-remove and checksums, through transferk. */
+static int job_ref(struct prog *p, uint16_t type, uint64_t job, uint32_t from)
+{
+    struct tx_job_ref m = { .header = { .type = type }, .job = job, .from = from };
+    return ask(p, &m, sizeof m, -1);
+}
+
+/* The highest job number listed (0: none). */
+static uint64_t newest_job(struct prog *p)
+{
+    struct tx_header m = { .type = TX_LIST };
+    uint64_t newest = 0;
+    if (ask(p, &m, sizeof m, -1) != 0 || last_attach < 0)
+        return 0;
+    for (uint32_t i = 0; i < last.count; i++) {
+        struct tx_job_record r;
+        memcpy(&r, shms[last_attach - 1000].data + i * sizeof r, sizeof r);
+        newest = r.job > newest ? r.job : newest;
+    }
+    return newest;
+}
+
+static void test_undo_in_service(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    struct tx_job_record r;
+
+    /* Only transferk makes undo jobs. */
+    struct tx_job_new m = { .header = { .type = TX_JOB_NEW }, .op = TJ_DELETE, .conflict = TJ_ASK,
+                            .flags = TJ_UNDO };
+    const char *one[] = { "/a/src/one.txt" };
+    CHECK(ask(&p, &m, sizeof m, paths("", one, 1)) == -EINVAL && last.rule == TX_RULE_UNDO);
+
+    /* A copy, its checksums, its undo. */
+    uint64_t copy;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &copy) == 0);
+    CHECK(reaches(&p, copy, TX_FINISHED));
+    CHECK(state_of(&p, copy, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDOABLE);
+    CHECK(job_ref(&p, TX_SUMS, copy, 0) == 0 && last.count == 2 && last.next == 0 &&
+          last_attach >= 0);
+    if (last_attach >= 0 && last.count == 2) {
+        struct tx_sum_record sums[2];
+        memcpy(sums, shms[last_attach - 1000].data, sizeof sums);
+        uint8_t want[TJ_SUM_SIZE];
+        blake2b("one", 3, want);
+        bool found = false;
+        for (int i = 0; i < 2; i++)
+            if (strcmp(sums[i].path, "src/one.txt") == 0)
+                found = memcmp(sums[i].sum, want, sizeof want) == 0;
+        CHECK(found);
+    }
+    CHECK(job_ref(&p, TX_SUMS, copy, 2) == 0 && last.count == 1);   /* (a page on) */
+    CHECK(job_ref(&p, TX_SUMS, copy, 99) == 0 && last.count == 0 && last.next == 0);
+
+    CHECK(job_ref(&p, TX_UNDO, copy, 0) == 0 && last.count == 1);
+    uint64_t undo = last.job;
+    CHECK(undo > copy && reaches(&p, undo, TX_FINISHED));
+    CHECK(!exists("/b/dst/src") && exists("/a/src/one.txt"));
+    CHECK(state_of(&p, copy, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDONE &&
+          r.undone_by == undo);
+    CHECK(state_of(&p, undo, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDO &&
+          r.undoes == copy);
+    CHECK(job_ref(&p, TX_UNDO, copy, 0) == -EINVAL && last.rule == TX_RULE_UNDO &&
+          strstr(last.text, "already") != NULL);
+    CHECK(job_ref(&p, TX_UNDO, undo, 0) == -EINVAL && last.rule == TX_RULE_UNDO);
+
+    /* A delete can't be undone; an agent can't ask (TR6). */
+    uint64_t del;
+    put_file("/a/src/gone.txt", "g", 1);
+    CHECK(job_new(&p, TJ_DELETE, TJ_ASK, "", "/a/src/gone.txt", &del) == 0);
+    CHECK(control(&p, TX_RESUME, del) == 0 || true);
+    CHECK(reaches(&p, del, TX_FINISHED));
+    CHECK(job_ref(&p, TX_UNDO, del, 0) == -EINVAL && strstr(last.text, "for good") != NULL);
+    struct prog agent = program(&s, ME, 7, PID + 1);
+    CHECK(hello(&agent) == 0);
+    CHECK(job_ref(&agent, TX_UNDO, copy, 0) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+    CHECK(job_ref(&agent, TX_SUMS, copy, 0) == 0);              /* (reading is fine) */
+    ts_stop(&s);
+
+    /* A restart keeps the marks: undone, and what each undo undoes. */
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, copy, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDONE &&
+          r.undone_by == undo);
+    CHECK(state_of(&p, undo, &r) == TX_FINISHED && r.undoes == copy);
+    CHECK(job_ref(&p, TX_UNDO, copy, 0) == -EINVAL && last.rule == TX_RULE_UNDO);
+
+    /* Cancel and remove: held at its second file, cancelled, then what
+     * it had made goes; an undo of a job not ended is refused. */
+    put_file("/a/src/three.txt", "three", 100);
+    gate("two.txt");
+    uint64_t held;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &held) == 0);
+    wait_gate();
+    CHECK(job_ref(&p, TX_UNDO, held, 0) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(job_ref(&p, TX_SUMS, held, 0) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(job_ref(&p, TX_CANCEL_REMOVE, held, 0) == 0);
+    CHECK(state_of(&p, held, &r) != 0 && (r.history & TX_HISTORY_REMOVE));
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, held, TX_CANCELLED));
+    CHECK(state_of(&p, held, &r) == TX_CANCELLED && r.undone_by != 0);
+    uint64_t removal = r.undone_by;
+    CHECK(reaches(&p, removal, TX_FINISHED));
+    CHECK(!exists("/b/dst/src"));
+    /* ... and on an ended job it is an undo. */
+    uint64_t again;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &again) == 0);
+    CHECK(reaches(&p, again, TX_FINISHED));
+    CHECK(job_ref(&p, TX_CANCEL_REMOVE, again, 0) == 0 && last.count == 1);
+    CHECK(reaches(&p, last.job, TX_FINISHED) && !exists("/b/dst/src"));
+    ts_stop(&s);
+    answer(&p, 0);
+    answer(&agent, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* The files a copy replaced come back from the Trash after its undo, and
+ * a restart in between still puts them back, once. */
+static void test_undo_puts_back(void)
+{
+    for (int restart = 0; restart < 2; restart++) {
+        trash_svc_world();
+        trash_dir = TRASH_FILES;
+        add_volume("/other", "A");
+        put_dir("/other");
+        put_file("/other/x.txt", "old", 1600000000);
+        struct ts_service s;
+        CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+        struct prog p = program(&s, ME, 0, PID);
+        CHECK(hello(&p) == 0);
+        uint64_t copy;
+        CHECK(job_new(&p, TJ_COPY, TJ_REPLACE, "/other", "/src/x.txt", &copy) == 0);
+        CHECK(reaches(&p, copy, TX_FINISHED) && text_is("/other/x.txt", "x-text"));
+        CHECK(text_is(TRASH_FILES "/0", "old"));
+        if (restart) {
+            /* The undo ends, but its put-back is lost with a restart: the
+             * next start makes it. */
+            struct tx_job_record r;
+            CHECK(job_ref(&p, TX_UNDO, copy, 0) == 0);
+            uint64_t undo = last.job;
+            CHECK(reaches(&p, undo, TX_FINISHED));
+            CHECK(state_of(&p, undo, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDO);
+            ts_stop(&s);
+            /* (cut the undo's journal back to before its put-back mark) */
+            struct journal_file *f = jfile(undo, false);
+            CHECK(f != NULL);
+            /* (the journal isn't a string: a bounded search) */
+            char *mark = f != NULL ? memmem(f->data, f->size, "\nundone ", 8) : NULL;
+            CHECK(mark != NULL);
+            if (mark != NULL)
+                f->size = (size_t)(mark - f->data) + 1;
+            for (uint32_t k = 0; k < 64; k++)
+                jfile(undo + 1 + k, false) != NULL ? (void)f_journal_remove(NULL, undo + 1 + k)
+                                                   : (void)0;
+            put_file(TRASH_FILES "/0", "old", 1600000000);
+            if (find("/other/x.txt") != NULL)
+                drop(find("/other/x.txt"));
+            CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+            p = program(&s, ME, 0, PID);
+            CHECK(hello(&p) == 0);
+            CHECK(s.job_count == 3);            /* the copy, the undo, the put-back */
+            uint64_t back = newest_job(&p);
+            CHECK(back > undo && reaches(&p, back, TX_FINISHED));
+            CHECK(text_is("/other/x.txt", "old") && !exists(TRASH_FILES "/0"));
+            ts_stop(&s);
+            /* Once: started again, nothing more is made. */
+            CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0 && s.job_count == 3);
+        } else {
+            CHECK(job_ref(&p, TX_UNDO, copy, 0) == 0);
+            uint64_t undo = last.job;
+            CHECK(reaches(&p, undo, TX_FINISHED));
+            struct tx_job_record r;
+            CHECK(state_of(&p, undo, &r) == TX_FINISHED);
+            uint64_t back = undo + 1;
+            CHECK(reaches(&p, back, TX_FINISHED));
+            CHECK(state_of(&p, back, &r) == TX_FINISHED && r.history == TX_HISTORY_UNDO &&
+                  r.undoes == undo && (r.flags & TJ_RESTORE));
+            CHECK(text_is("/other/x.txt", "old") && !exists(TRASH_FILES "/0"));
+        }
+        ts_stop(&s);
+        answer(&p, 0);
+        trash_dir = "/trash";
+        CHECK(shms_open() == 0);
+    }
+}
+
 int main(void)
 {
     test_who_may_ask();
@@ -2151,6 +2347,8 @@ int main(void)
     test_planted_journals_meet_the_rules();
     test_plain_jobs_stay_out_of_the_trash();
     test_trash_jobs_beside_copies();
+    test_undo_in_service();
+    test_undo_puts_back();
     fs_reset();
     os_reset();
     if (failures != 0) {

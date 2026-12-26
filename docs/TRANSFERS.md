@@ -980,8 +980,49 @@ and nothing in it was made by anyone but the person (a file the person
 put in it since goes back with it; that is a rename of their own
 folder, not a loss).
 
+**How transferk undoes** (step 2; user/transfer/undo.c plans,
+service.c queues):
+
+- `TX_UNDO` (a job id) reads the ended job's journal, plans the undo and
+  queues it, all or nothing: a copy is one `TJ_DELETE|TJ_UNDO` job; a
+  move is one `TJ_MOVE|TJ_UNDO` job per folder its sources came from
+  (the job's destination becomes the undo's source, the old folder its
+  destination, each item under its old name); a Move to Trash is a
+  Restore per original folder. The original journal then gets `undone
+  JOB`, the undo's journal `undoes JOB`; both survive a restart, and
+  `tx_job_record.undone_by`/`undoes` and the `TX_HISTORY_*` bits say so.
+  Refused, with `TX_RULE_UNDO` and the reason in words: a job not ended
+  (`TX_RULE_NOT_NOW`), an undo, a job already undone, a delete for good
+  or Empty Trash, a Restore, a job that made or moved nothing. Programs
+  can't build an undo job themselves (`TJ_UNDO` in `TX_JOB_NEW` is
+  refused); agents can't ask yet (TR6).
+- Only what the job did is undone: a copy's delete acts on files it
+  made or replaced (a file it found whole on a resume only if this job
+  tried it); everything else is marked skipped in the undo before it
+  starts. A folder that was already there when a move merged into it
+  is marked `keep ID`: the undo never renames it whole or removes it.
+  A folder the undo would remove that holds anything it didn't make is
+  left with `TJ_REASON_NOT_EMPTY` ("Undo left this folder: it holds
+  things the job didn't make").
+- The put-back: when an undo of a copy ends, the files it replaced and
+  that the undo did delete (their replacements unchanged) come back
+  from the Trash by a Restore job (per folder) under their own names; a
+  replacement the undo left (it changed) keeps the old file in the
+  Trash, and nothing is lost. The undo's own `undone` record marks the
+  put-back as made, so a transferk restart between the two makes it
+  once, at the next start. If the Restore can't be queued, the undo
+  says the old files are still in the Trash.
+- `TX_SUMS` (a job id, an item cursor) pages an ended job's checksums
+  (`tx_sum_record`: item, BLAKE2b-512, path below the destination), 32
+  a call, from the journal; one job's are cached until another is asked
+  for or the job goes.
+
 **Cancel with a choice.** Cancel keeps what is done (today); "Cancel and
-remove what this job made" cancels, then undoes the job.
+remove what this job made" (`TX_CANCEL_REMOVE`) cancels, then undoes the
+job once it has stopped; on a job that has ended it is `TX_UNDO`. The
+wish is held in memory: if transferk itself dies while the job is still
+stopping, the job comes back cancelled and the person asks for the undo
+again (the window offers it, step 3).
 
 **Checksum lists.** "Save checksums" writes an ended job's sums as a
 b2sum list beside the copy (or where the person chooses); `transfer sums
@@ -1000,6 +1041,13 @@ missing listed, with progress and pause like any other job.
    fuzzers' seeds have undo journals, and the in-OS engine test checks
    the Trash's name and note.
 2. transferk: `TX_UNDO`, cancel-and-remove, the undone mark, `TX_SUMS`.
+   Done: see "How transferk undoes" below. Host tests for the planner
+   (every kind and refusal), the journal's new records (hostile ones
+   refused), the service (undo, the marks across a restart, refusals,
+   cancel-and-remove of a running and an ended job, checksums, the
+   put-back, also when a restart came between); each fails without its
+   part. The journal fuzzer plans and builds the undo of every journal
+   it accepts. In-OS transfer tests on 1 and 4 CPUs.
 3. The Transfers window and the `transfer` command: Undo, the cancel
    choice, Save checksums, `transfer undo`, `transfer sums`.
 4. Checking against a list: `TJ_CHECK`, the window's "Check a folder",

@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lib/blake2b.h"
+#include "transfer/undo.h"
 #include "transfer/engine.h"
 #include "transfer/journal.h"
 #include "transfer/policy.h"
@@ -791,6 +792,8 @@ static int m_volume(void *c, int b, struct te_volume *o) { (void)c; return LOCKE
 static char trashed_from[TJ_PATH_MAX];  /* the last name given to the Trash */
 
 static char trashed_as[TJ_PATH_MAX];    /* ... and the real name it gave   */
+static const char *trash_dir = "/trash"; /* where Replace puts the old file
+                                         * (the service test: its Trash)   */
 
 static int m_trash_(int base, const char *rel, const char *as_rel, char *name)
 {
@@ -807,7 +810,7 @@ static int m_trash_(int base, const char *rel, const char *as_rel, char *name)
     if (n == NULL)
         return -ENOENT;
     snprintf(name, TJ_NAME_MAX, "%u", trashed);
-    snprintf(t, sizeof t, "/trash/%u", trashed++);
+    snprintf(t, sizeof t, "%s/%u", trash_dir, trashed++);
     snprintf(n->path, sizeof n->path, "%s", t);
     return 0;
 }
@@ -2481,41 +2484,21 @@ static void trash_world(bool other_volume)
 #endif
 
 #if !defined(TRANSFER_FUZZ) || defined(TRANSFER_UNDO_HELPERS)
-/* The undo of a finished job `done` as transferk builds it (TR5): the
- * same items where the job put them, with their sums; for a move, back
- * into `back_to` under their old names. */
-static int start_undo(struct run *r, const struct tj_job *done, const char *back_to,
+/* The undo of a finished job `done` as transferk builds it (TR5,
+ * user/transfer/undo.c): its first job (every test source is in one
+ * folder, so a move back is one job), or a negative errno. */
+static int start_undo(struct run *r, struct tj_job *done, const char *back_to,
                       const struct te_fs *fs)
 {
+    (void)back_to;
     memset(r, 0, sizeof *r);
-    bool move = done->op == TJ_MOVE;
-    int err = tj_init(&r->job, move ? TJ_MOVE : TJ_DELETE, TJ_ASK, TJ_UNDO, 79,
-                      move ? back_to : "/", true);
-    for (uint32_t s = 0; err == 0 && s < done->source_count; s++) {
-        char path[TJ_PATH_MAX];
-        uint32_t top = TJ_NONE;
-        for (uint32_t i = 0; i < done->count && top == TJ_NONE; i++)
-            if (done->items[i].parent == TJ_NONE && done->items[i].top == s)
-                top = i;
-        if (top == TJ_NONE)
-            return -EINVAL;
-        if ((size_t)snprintf(path, sizeof path, "%s/%s", done->dest, tj_dest_name(done, top)) >=
-            sizeof path)
-            return -ENAMETOOLONG;
-        err = tj_add_source(&r->job, path);
-        if (err == 0 && move)
-            err = tj_set_source_name(&r->job, s, tj_name(done, top));
-    }
-    for (uint32_t i = 0; err == 0 && i < done->count; i++) {
-        const struct tj_item *it = &done->items[i];
-        uint32_t id;
-        err = tj_add_item(&r->job, it->parent, it->top, it->kind, it->size, it->mtime,
-                          tj_dest_name(done, i), &id);
-        if (err == 0 && tj_sum(done, i) != NULL)
-            err = tj_set_sum(&r->job, id, tj_sum(done, i));
-    }
-    if (err == 0)
-        err = tj_set_walked(&r->job);
+    done->ended = done->ended ? done->ended : TJ_END_FINISHED;
+    struct tu_plan p;
+    int err;
+    if (tu_plan(done, &p, &err) != NULL)
+        return err;
+    err = tu_build(done, &p, 0, 79, 0, "/trash", true, &r->job);
+    tu_plan_free(&p);
     if (err == 0)
         err = te_open(&r->e, &r->job, fs);
     if (err == 0)
@@ -2803,7 +2786,7 @@ static void test_history(const struct te_fs *fs)
     CHECK(u.job.items[a].done == TJ_DONE_SKIPPED && u.job.items[a].reason == TJ_REASON_CHANGED);
     CHECK(u.job.items[x].done == TJ_DONE_SKIPPED && u.job.items[x].reason == TJ_REASON_GONE);
     uint32_t sub = item_named(&u.job, "sub");
-    CHECK(u.job.items[sub].reason == TJ_REASON_CHANGED);
+    CHECK(u.job.items[sub].reason == TJ_REASON_NOT_EMPTY);
     CHECK(u.job.aside == 0 && exists("/src/photos/a.jpg"));
     CHECK(strstr(journal, "\nleft ") != NULL);
     finish(&u);
@@ -2880,6 +2863,159 @@ static void test_history(const struct te_fs *fs)
     CHECK(open_handles() == 0);
 }
 
+/* TR5: what undo.c plans, run by the engine. */
+static void test_undo_plans(const struct te_fs *fs)
+{
+    struct run r, u, b;
+    struct tu_plan p;
+    int err;
+    const char *const one[] = { "/src/x.txt", NULL };
+
+    /* A Replace undone: the replacement goes, then the file it replaced
+     * comes back from the Trash under its own name (put back). */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && text_is("/trash/0", "old"));
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(tj_old_name(&u.job, 0) != NULL);
+    CHECK(te_run(&u.e) == TE_FINISHED && !exists("/dst/x.txt"));
+    CHECK(tu_plan_put_back(&u.job, &p) == 0 && p.job_count == 1);
+    CHECK(tu_build(&u.job, &p, 0, 80, 0, "/trash", true, &b.job) == 0);
+    CHECK((b.job.flags & (TJ_RESTORE | TJ_UNDO)) == (TJ_RESTORE | TJ_UNDO) &&
+          strcmp(b.job.dest, "/dst") == 0 && b.job.undoes == 79);
+    CHECK(te_open(&b.e, &b.job, fs) == 0);
+    CHECK(te_run(&b.e) == TE_FINISHED);
+    CHECK(text_is("/dst/x.txt", "old") && !exists("/trash/0") && exists("/src/x.txt"));
+    finish(&b);
+    tu_plan_free(&p);
+    finish(&u);
+    finish(&r);
+
+    /* ... but a replacement changed since stays, and so does the old file
+     * in the Trash: nothing to put back. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    memcpy(find("/dst/x.txt")->data, "X", 1);
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED && exists("/dst/x.txt"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
+    CHECK(tu_plan_put_back(&u.job, &p) == 0 && p.job_count == 0 && text_is("/trash/0", "old"));
+    tu_plan_free(&p);
+    finish(&u);
+    finish(&r);
+
+    /* A copy into a folder that was there: the folder and the person's
+     * file in it stay, the copied files go. */
+    world(true);
+    put_dir("/dst/photos");
+    put_file("/dst/photos/mine.txt", "mine", 1700009999);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(start_undo(&u, &r.job, NULL, fs) == 0);
+    CHECK(u.job.items[0].state == TJ_DONE && u.job.items[0].done == TJ_DONE_SKIPPED);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/dst/photos/mine.txt", "mine") && !exists("/dst/photos/a.jpg") &&
+          !exists("/dst/photos/sub") && !exists("/dst/x.txt"));
+    finish(&u);
+    finish(&r);
+
+    /* A move into a folder that was there, on one volume and across: back,
+     * the folder made again where it was; the folder at the destination
+     * stays (it was there before), with the person's file. */
+    for (int other = 0; other < 2; other++) {
+        world(other);
+        put_dir("/dst/photos");
+        put_file("/dst/photos/mine.txt", "mine", 1700009999);
+        CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED && !exists("/src/photos"));
+        CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+        CHECK(u.job.items[0].keep && u.job.undoes == r.job.id);
+        CHECK(te_run(&u.e) == TE_FINISHED);
+        CHECK(text_is("/src/photos/a.jpg", "AAAA") && text_is("/src/photos/sub/b.jpg", "BBBBBBBB"));
+        CHECK(find("/src/photos/link") != NULL && text_is("/src/x.txt", "x-text"));
+        CHECK(text_is("/dst/photos/mine.txt", "mine") && !exists("/dst/photos/a.jpg") &&
+              !exists("/dst/photos/sub") && !exists("/dst/x.txt"));
+        CHECK(!exists("/src/photos/mine.txt"));
+        CHECK(count_temp() == 0);
+        finish(&u);
+        finish(&r);
+    }
+
+    /* ... and an empty folder that was there before stays too, emptied
+     * again (it is the person's, not the job's). */
+    world(false);
+    put_dir("/dst/photos");
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/photos/a.jpg", "AAAA") && find("/dst/photos") != NULL &&
+          !exists("/dst/photos/a.jpg"));
+    finish(&u);
+    finish(&r);
+
+    /* Keep both: an item that got a new name goes back under its own. */
+    world(false);
+    put_file("/dst/x.txt", "theirs", 1600000000);
+    CHECK(start(&r, TJ_MOVE, TJ_KEEP_BOTH, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && text_is("/dst/x (2).txt", "x-text"));
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && text_is("/dst/x.txt", "theirs") &&
+          !exists("/dst/x (2).txt"));
+    finish(&u);
+    finish(&r);
+
+    /* A Move to Trash undone: a Restore of what it put there, under the
+     * old names, whatever names the Trash gave them. */
+    trash_world(false);
+    put_file(TRASH_FILES "/x.txt", "older", 1);
+    CHECK(start_at(&r, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, TRASH_FILES, both, NULL, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED && text_is(TRASH_FILES "/x (2).txt", "x-text"));
+    r.job.ended = TJ_END_FINISHED;
+    CHECK(tu_plan(&r.job, &p, &err) == NULL && p.kind == TU_RESTORE && p.job_count == 1);
+    CHECK(tu_build(&r.job, &p, 0, 81, 0, TRASH_FILES, true, &u.job) == 0);
+    CHECK(strcmp(u.job.dest, "/src") == 0 && u.job.source_count == 2);
+    CHECK(te_open(&u.e, &u.job, fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/x.txt", "x-text") && text_is("/src/photos/a.jpg", "AAAA"));
+    CHECK(text_is(TRASH_FILES "/x.txt", "older") && !exists(TRASH_FILES "/x (2).txt"));
+    CHECK(!noted("x (2).txt") && !noted("photos"));
+    tu_plan_free(&p);
+    finish(&u);
+    finish(&r);
+
+    /* Refused, each with its reason: a delete, an undo, an undone job, a
+     * Restore, a job that made nothing, one that hasn't ended. */
+    world(false);
+    put_file("/dst/x.txt", "theirs", 1600000000);
+    CHECK(start(&r, TJ_COPY, TJ_SKIP, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    r.job.ended = 0;
+    CHECK(tu_plan(&r.job, &p, &err) != NULL && err == -EINVAL);
+    r.job.ended = TJ_END_FINISHED;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "made nothing") != NULL && p.job_count == 0);
+    r.job.undone_by = 99;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "undone already") != NULL);
+    r.job.undone_by = 0;
+    r.job.flags |= TJ_UNDO;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "undo can't") != NULL);
+    r.job.flags = TJ_RESTORE;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "Restore") != NULL);
+    r.job.flags = 0;
+    r.job.op = TJ_DELETE;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "for good") != NULL);
+    r.job.flags = TJ_TRASH;
+    CHECK(strstr(tu_plan(&r.job, &p, &err), "Trash is for good") != NULL);
+    r.job.op = TJ_COPY;
+    r.job.flags = 0;
+    finish(&r);
+    CHECK(open_handles() == 0);
+}
+
 int main(void)
 {
     memfs_threads = memfs;
@@ -2928,6 +3064,8 @@ int main(void)
     test_trash_crashes();
     test_history(&memfs);
     test_history(&memfs_threads);
+    test_undo_plans(&memfs);
+    test_undo_plans(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

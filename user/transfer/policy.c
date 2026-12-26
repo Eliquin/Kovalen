@@ -150,6 +150,7 @@ bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
     case TJ_REASON_STOPPED:
         return decision == TJ_DECIDE_RETRY || decision == TJ_DECIDE_SKIP;
     case TJ_REASON_CHANGED:             /* an undo's: left, never decided   */
+    case TJ_REASON_NOT_EMPTY:
     case TJ_REASON_NONE:
         break;
     }
@@ -200,6 +201,9 @@ void tp_reason_text(enum tj_reason reason, int error, const char *(*error_words)
         return;
     case TJ_REASON_CHANGED:
         snprintf(out, size, "It changed after the job, so undo left it as it is.");
+        return;
+    case TJ_REASON_NOT_EMPTY:
+        snprintf(out, size, "Undo left this folder: it holds things the job didn't make.");
         return;
     case TJ_REASON_NONE:
         break;

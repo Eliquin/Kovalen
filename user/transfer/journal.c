@@ -221,14 +221,17 @@ int tj_init(struct tj_job *j, enum tj_op op, enum tj_conflict conflict, uint32_t
     /* The Trash flags: the Trash only on a move or a delete, Restore only
      * on a move, never both; into or out of the Trash keeps both names. */
     if (((flags & TJ_TRASH) && op == TJ_COPY) || ((flags & TJ_RESTORE) && op != TJ_MOVE) ||
-        ((flags & TJ_TRASH) && (flags & TJ_RESTORE)) ||
-        ((flags & (TJ_TRASH | TJ_RESTORE)) && op == TJ_MOVE && conflict != TJ_KEEP_BOTH))
+        ((flags & TJ_TRASH) && (flags & TJ_RESTORE)))
         return -EINVAL;
-    /* Undo: a delete or a move, never with the Trash flags; a move back
-     * asks (a taken name is left, never replaced). */
+    /* Undo: a delete or a move, never into the Trash; a move back asks (a
+     * taken name is left, never replaced), and so does a Restore that
+     * undoes a Move to Trash (TJ_RESTORE's own rule, KEEP_BOTH, is for a
+     * person's Restore: an undo puts things back under their own names). */
     if ((flags & TJ_UNDO) &&
-        (op == TJ_COPY || (flags & (TJ_TRASH | TJ_RESTORE)) ||
-         (op == TJ_MOVE && conflict != TJ_ASK)))
+        (op == TJ_COPY || (flags & TJ_TRASH) || (op == TJ_MOVE && conflict != TJ_ASK)))
+        return -EINVAL;
+    if ((flags & (TJ_TRASH | TJ_RESTORE)) && op == TJ_MOVE && conflict != TJ_KEEP_BOTH &&
+        !((flags & TJ_RESTORE) && (flags & TJ_UNDO)))
         return -EINVAL;
     j->op = (uint8_t)op;
     j->conflict = (uint8_t)conflict;
@@ -600,6 +603,43 @@ int tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE])
     return 0;
 }
 
+int tj_set_keep(struct tj_job *j, uint32_t id)
+{
+    if (!(j->flags & TJ_UNDO) || j->op != TJ_MOVE || id >= j->count ||
+        j->items[id].kind != TJ_DIR || j->items[id].keep)
+        return -EINVAL;
+    j->items[id].keep = true;
+    struct line l = { .size = 0 };
+    put_word(&l, "keep");
+    put_u64(&l, id);
+    emit(j, &l);
+    return 0;
+}
+
+int tj_set_undoes(struct tj_job *j, uint64_t job)
+{
+    if (!(j->flags & TJ_UNDO) || job == 0 || job == j->id || j->undoes != 0 || j->ended != 0)
+        return -EINVAL;
+    j->undoes = job;
+    struct line l = { .size = 0 };
+    put_word(&l, "undoes");
+    put_u64(&l, job);
+    emit(j, &l);
+    return 0;
+}
+
+int tj_set_undone(struct tj_job *j, uint64_t by)
+{
+    if (j->ended == 0 || by == 0 || by == j->id || j->undone_by != 0)
+        return -EINVAL;
+    j->undone_by = by;
+    struct line l = { .size = 0 };
+    put_word(&l, "undone");
+    put_u64(&l, by);
+    emit(j, &l);
+    return 0;
+}
+
 const uint8_t *tj_sum(const struct tj_job *j, uint32_t id)
 {
     return id < j->count && j->items[id].sum != TJ_NONE ? j->sums[j->items[id].sum] : NULL;
@@ -607,9 +647,12 @@ const uint8_t *tj_sum(const struct tj_job *j, uint32_t id)
 
 int tj_set_old(struct tj_job *j, uint32_t id, const char *name)
 {
-    if (id >= j->count || j->items[id].state != TJ_DONE ||
-        !(j->items[id].done & TJ_DONE_REPLACED) || !tj_name_ok(name) ||
-        tj_old_name(j, id) != NULL)
+    /* A job's own: a file it replaced. An undo's: given when it is made,
+     * the file to put back from the Trash once this item has gone. */
+    bool undo = j->flags & TJ_UNDO;
+    if (id >= j->count || !tj_name_ok(name) || tj_old_name(j, id) != NULL ||
+        (undo ? j->items[id].kind == TJ_DIR
+              : j->items[id].state != TJ_DONE || !(j->items[id].done & TJ_DONE_REPLACED)))
         return -EINVAL;
     if (j->old_count == j->old_capacity) {
         uint32_t want = j->old_capacity == 0 ? 16 : j->old_capacity * 2;
@@ -842,6 +885,20 @@ int tj_write_all(struct tj_job *j)
         put_hex(&l, j->sums[j->items[id].sum], TJ_SUM_SIZE);
         emit(j, &l);
     }
+    for (uint32_t id = 0; id < j->count; id++) {
+        if (!j->items[id].keep)
+            continue;
+        struct line l = { .size = 0 };
+        put_word(&l, "keep");
+        put_u64(&l, id);
+        emit(j, &l);
+    }
+    if (j->undoes != 0) {
+        struct line l = { .size = 0 };
+        put_word(&l, "undoes");
+        put_u64(&l, j->undoes);
+        emit(j, &l);
+    }
     for (uint32_t id = 0; id < j->count; id++)
         record_state(j, id);
     for (uint32_t i = 0; i < j->old_count; i++) {
@@ -855,6 +912,12 @@ int tj_write_all(struct tj_job *j)
         struct line l = { .size = 0 };
         put_word(&l, "end");
         put_u64(&l, j->ended);
+        emit(j, &l);
+    }
+    if (j->undone_by != 0) {
+        struct line l = { .size = 0 };
+        put_word(&l, "undone");
+        put_u64(&l, j->undone_by);
         emit(j, &l);
     }
     j->recording = was;
@@ -1051,6 +1114,16 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))
             return -EINVAL;
         return tj_set_old(j, (uint32_t)a, text);
+    }
+    if (strcmp(w[0], "keep") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
+            return -EINVAL;
+        return tj_set_keep(j, (uint32_t)a);
+    }
+    if (strcmp(w[0], "undoes") == 0 || strcmp(w[0], "undone") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT64_MAX, &a))
+            return -EINVAL;
+        return strcmp(w[0], "undoes") == 0 ? tj_set_undoes(j, a) : tj_set_undone(j, a);
     }
     if (strcmp(w[0], "left") == 0) {
         if (n != 4 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_REASON_MAX, &b) ||

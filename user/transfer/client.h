@@ -82,7 +82,13 @@ int  tc_file_act(struct tc_client *c, uint64_t job, uint32_t item, uint8_t actio
                  struct tx_reply *reply);
 int  tc_decide_all(struct tc_client *c, uint64_t job, uint8_t reason, uint8_t decision,
                    struct tx_reply *reply);
-/* TX_PAUSE, TX_RESUME, TX_CANCEL or TX_FORGET. */
+/* An ended job's checksums (TR5): up to TX_SUMS_PER_CALL from item
+ * `from` on (start at 0); *next is where the next call starts (0: no
+ * more). Free *sums. */
+int  tc_sums(struct tc_client *c, uint64_t job, uint32_t from, struct tx_sum_record **sums,
+             uint32_t *count, uint32_t *next, struct tx_reply *reply);
+/* TX_PAUSE, TX_RESUME, TX_CANCEL, TX_FORGET, TX_UNDO (reply->job the
+ * first undo job, reply->count how many) or TX_CANCEL_REMOVE (TR5). */
 int  tc_control(struct tc_client *c, uint16_t type, uint64_t job, struct tx_reply *reply);
 int  tc_watch(struct tc_client *c, bool on, struct tx_reply *reply);
 /* Wait up to `ms` for progress events (to on_progress): 0 when one came,

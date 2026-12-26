@@ -1102,10 +1102,11 @@ host-tests: transfer-host-test
 # 10, with and without the reader thread, and a crash at every journal
 # write followed by a resume.
 TRANSFER_ENGINE_SOURCES := user/transfer/engine.c user/transfer/pipeline.c \
-                           user/transfer/journal.c user/transfer/policy.c src/lib/blake2b.c
+                           user/transfer/journal.c user/transfer/policy.c user/transfer/undo.c \
+                           src/lib/blake2b.c
 build/host/transfer_engine_test: tests/host/transfer_engine_test.c $(TRANSFER_ENGINE_SOURCES) \
                                  user/transfer/engine.h user/transfer/journal.h \
-                                 user/transfer/policy.h GNUmakefile
+                                 user/transfer/policy.h user/transfer/undo.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -Isrc -iquote user -Wall -Wextra -Werror -DTRANSFER_HOST \

@@ -132,6 +132,7 @@ static bool same_job(const struct tj_job *a, const struct tj_job *b)
         a->source_count != b->source_count || a->walked != b->walked || a->ended != b->ended ||
         a->waiting != b->waiting || a->done != b->done || a->aside != b->aside ||
         a->who_set != b->who_set || a->who_uid != b->who_uid || a->who_agent != b->who_agent ||
+        a->undoes != b->undoes || a->undone_by != b->undone_by ||
         strcmp(a->dest_volume, b->dest_volume) != 0)
         return false;
     for (uint32_t s = 0; s < a->source_count; s++)
@@ -143,7 +144,8 @@ static bool same_job(const struct tj_job *a, const struct tj_job *b)
         if (x->parent != y->parent || x->top != y->top || x->kind != y->kind ||
             x->size != y->size || x->mtime != y->mtime || x->state != y->state ||
             x->done != y->done || x->reason != y->reason || x->decision != y->decision ||
-            x->error != y->error || x->tried != y->tried || x->seen_size != y->seen_size ||
+            x->error != y->error || x->tried != y->tried || x->keep != y->keep ||
+            x->seen_size != y->seen_size ||
             x->seen_mtime != y->seen_mtime || strcmp(tj_name(a, i), tj_name(b, i)) != 0 ||
             strcmp(tj_dest_name(a, i), tj_dest_name(b, i)) != 0)
             return false;
@@ -249,7 +251,7 @@ static void test_hostile(void)
     refuse(buf, 6);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndone 0 128\n", head);
     refuse(buf, 5);
-    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 11 0 0 0\n", head);   /* TJ_REASON_MAX + 1 */
+    snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\naside 0 12 0 0 0\n", head);   /* TJ_REASON_MAX + 1 */
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sitem 4294967295 0 1 5 0 a\ndecide 0 1\n", head);
     refuse(buf, 5);                                         /* not aside    */
@@ -514,10 +516,15 @@ static void test_sums_and_undo(void)
           j.items[a].reason == TJ_REASON_CHANGED);
     CHECK(tj_set_left(&j, a, TJ_REASON_GONE, 0) == -EINVAL);        /* done   */
     CHECK(tj_set_left(&j, b, TJ_REASON_NONE, 0) == -EINVAL);
-    CHECK(tj_set_left(&j, b, 11, 0) == -EINVAL);
+    CHECK(tj_set_left(&j, b, 12, 0) == -EINVAL);
     CHECK(tj_set_left(&j, b, TJ_REASON_ERROR, -1) == -EINVAL);
     CHECK(tj_set_left(&j, b, TJ_REASON_ERROR, EACCES) == 0);
     CHECK(j.done == 2 && j.waiting == 0);
+    CHECK(tj_set_keep(&j, a) == -EINVAL);                   /* a delete's   */
+    CHECK(tj_set_old(&j, b, "b") == 0);                     /* (an undo's: given) */
+    CHECK(tj_set_undoes(&j, 0) == -EINVAL && tj_set_undoes(&j, 5) == -EINVAL);
+    CHECK(tj_set_undoes(&j, 4) == 0 && tj_set_undoes(&j, 3) == -EINVAL);
+    CHECK(tj_set_undone(&j, 9) == -EINVAL);                 /* not ended    */
     CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
     CHECK(!truncated && same_job(&j, &back));
     tj_free(&back);
@@ -525,8 +532,40 @@ static void test_sums_and_undo(void)
     CHECK(strstr(j.out.data, "\nleft 0 10 0\n") != NULL &&
           strstr(j.out.data, "\nleft 1 2 13\n") != NULL);
     CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
-    CHECK(!truncated && same_job(&j, &back));
+    CHECK(!truncated && same_job(&j, &back) && back.undoes == 4);
     tj_free(&back);
+    tj_free(&j);
+
+    /* An undo's move back: a Restore that asks, folders kept; an ended
+     * job's undone mark comes after its end. */
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, TJ_RESTORE, 5, "/dst", false) == -EINVAL);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, TJ_UNDO | TJ_RESTORE, 5, "/dst", false) == 0);
+    tj_free(&j);
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, TJ_UNDO, 6, "/src", true) == 0);
+    CHECK(tj_add_source(&j, "/dst/photos") == 0);
+    uint32_t d, f;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_DIR, 0, 5, "photos", &d) == 0);
+    CHECK(tj_add_item(&j, d, 0, TJ_FILE, 4, 6, "a.jpg", &f) == 0);
+    CHECK(tj_set_keep(&j, f) == -EINVAL && tj_set_keep(&j, 9) == -EINVAL);
+    CHECK(tj_set_keep(&j, d) == 0 && tj_set_keep(&j, d) == -EINVAL);
+    CHECK(tj_set_old(&j, d, "photos") == -EINVAL && tj_set_old(&j, f, "a (2).jpg") == 0);
+    CHECK(tj_set_walked(&j) == 0);
+    CHECK(tj_set_undoes(&j, 2) == 0);
+    CHECK(tj_set_done(&j, d, TJ_DONE_MERGED) == 0);
+    CHECK(tj_set_done(&j, f, TJ_DONE_MOVED) == 0);
+    CHECK(tj_set_end(&j, TJ_END_FINISHED) == 0);
+    CHECK(tj_set_undoes(&j, 3) == -EINVAL);
+    CHECK(tj_set_undone(&j, 0) == -EINVAL && tj_set_undone(&j, 6) == -EINVAL);
+    CHECK(tj_set_undone(&j, 8) == 0 && tj_set_undone(&j, 9) == -EINVAL);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1)
+            CHECK(tj_write_all(&j) == 0);
+        CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+        CHECK(!truncated && same_job(&j, &back) && back.items[d].keep &&
+              back.undone_by == 8 && back.undoes == 2 &&
+              strcmp(tj_old_name(&back, f), "a (2).jpg") == 0);
+        tj_free(&back);
+    }
     tj_free(&j);
 
     /* Hostile records. */
@@ -566,7 +605,7 @@ static void test_sums_and_undo(void)
     const char *uhead = "KTJ 1\njob 3 0 8 7 /d\nsrc /s/a\nitem 4294967295 0 1 5 0 a\n";
     snprintf(buf, sizeof buf, "%sleft 0 0 0\n", uhead);
     refuse(buf, 5);                                         /* no reason    */
-    snprintf(buf, sizeof buf, "%sleft 0 11 0\n", uhead);
+    snprintf(buf, sizeof buf, "%sleft 0 12 0\n", uhead);
     refuse(buf, 5);
     snprintf(buf, sizeof buf, "%sleft 0 2 4096\n", uhead);
     refuse(buf, 5);                                         /* errno range  */
@@ -574,6 +613,33 @@ static void test_sums_and_undo(void)
     refuse(buf, 5);                                         /* a word short */
     refuse("KTJ 1\njob 1 0 8 7 /d\n", 2);                 /* an undo copy */
     refuse("KTJ 1\njob 2 1 8 7 /d\n", 2);                 /* undo keep-both */
+    refuse("KTJ 1\njob 2 0 2 7 /d\n", 2);                 /* Restore asks: an undo's only */
+    {
+        const char *mhead = "KTJ 1\njob 2 0 8 7 /d\nsrc /s/a\nitem 4294967295 0 2 0 0 a\n"
+                            "item 0 0 1 5 0 f\n";
+        snprintf(buf, sizeof buf, "%skeep 1\n", mhead);
+        refuse(buf, 6);                                     /* keep a file  */
+        snprintf(buf, sizeof buf, "%skeep 0\nkeep 0\n", mhead);
+        refuse(buf, 7);                                     /* twice        */
+        snprintf(buf, sizeof buf, "%skeep 0\n", uhead);
+        refuse(buf, 5);                                     /* a delete's   */
+        snprintf(buf, sizeof buf, "%sold 0 x\n", mhead);
+        refuse(buf, 6);                                     /* a folder's   */
+        snprintf(buf, sizeof buf, "%sundoes 0\n", mhead);
+        refuse(buf, 6);
+        snprintf(buf, sizeof buf, "%sundoes 7\n", mhead);
+        refuse(buf, 6);                                     /* itself       */
+        snprintf(buf, sizeof buf, "%sundoes 3\nundoes 4\n", mhead);
+        refuse(buf, 7);
+        snprintf(buf, sizeof buf, "%sundoes 3\n", head);
+        refuse(buf, 5);                                     /* not an undo  */
+        snprintf(buf, sizeof buf, "%sundone 9\n", head);
+        refuse(buf, 5);                                     /* not ended    */
+        snprintf(buf, sizeof buf, "%send 1\nundone 9\nundone 10\n", head);
+        refuse(buf, 7);
+        snprintf(buf, sizeof buf, "%send 1\nundone 7\n", head);
+        refuse(buf, 6);                                     /* itself       */
+    }
 }
 
 int main(void)

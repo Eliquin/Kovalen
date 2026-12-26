@@ -45,6 +45,7 @@ static void refused(struct transfers *t, int err, const struct tx_reply *r, cons
         [TX_RULE_NO_JOB] = "no such job or file", [TX_RULE_NOT_NOW] = "not now",
         [TX_RULE_NOT_ALLOWED] = "not offered", [TX_RULE_NO_HELLO] = "not connected",
         [TX_RULE_TRASH] = "your Trash only", [TX_RULE_FOLDERS] = "one job per folder",
+        [TX_RULE_UNDO] = "undo",
     };
     _Static_assert(sizeof rules / sizeof rules[0] == TX_RULE_LAST + 1, "a rule without a name");
     const char *rule = r->rule < sizeof rules / sizeof rules[0] ? rules[r->rule] : NULL;

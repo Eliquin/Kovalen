@@ -4,7 +4,8 @@
 # bytes are hostile. Two targets:
 #   fuzz-transfer-journal  the journal reader (user/transfer/journal.c):
 #                          what it accepts obeys the engine's rules, and
-#                          writes out and reads back the same;
+#                          writes out and reads back the same; its undo
+#                          (undo.c, TR5) builds only such jobs;
 #   fuzz-transfer-resume   the engine resuming such a journal on the host
 #                          test's in-memory disk, with a fault: it never
 #                          acts outside the job (tools/fuzz/transfer/
@@ -24,7 +25,8 @@
 
 FUZZ_TRANSFER_SRC  := tools/fuzz/transfer
 FUZZ_TRANSFER_LIB  := user/transfer/engine.c user/transfer/pipeline.c \
-                      user/transfer/journal.c user/transfer/policy.c src/lib/blake2b.c
+                      user/transfer/journal.c user/transfer/policy.c user/transfer/undo.c \
+                      src/lib/blake2b.c
 FUZZ_TRANSFER_DEPS := $(wildcard user/transfer/*.h) $(FUZZ_TRANSFER_LIB) \
                       tests/host/transfer_engine_test.c $(FUZZ_TRANSFER_SRC)/fuzz.mk
 FUZZ_TRANSFER_CFLAGS := -Wextra -Werror -Wno-unused-variable -DTRANSFER_HOST -iquote user -pthread
@@ -36,7 +38,7 @@ $(FUZZ_DIR)/fuzz-transfer-journal: $(FUZZ_TRANSFER_SRC)/fuzz_journal.c $(FUZZ_TR
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@"
 	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) $(FUZZ_TRANSFER_CFLAGS) \
-	    $(FUZZ_TRANSFER_SRC)/fuzz_journal.c user/transfer/journal.c \
+	    $(FUZZ_TRANSFER_SRC)/fuzz_journal.c user/transfer/journal.c user/transfer/undo.c \
 	    $(FUZZ_DIR)/obj/driver.o -o $@
 
 $(FUZZ_DIR)/fuzz-transfer-resume: $(FUZZ_TRANSFER_SRC)/fuzz_resume.c $(FUZZ_TRANSFER_DEPS) \
@@ -63,7 +65,8 @@ $(FUZZ_DIR)/make-transfer-service-seeds: $(FUZZ_TRANSFER_SRC)/make_service_seeds
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@"
 	@$(FUZZ_CC) -g -O1 -std=gnu11 -Isrc -Wall -Wno-unused-function $(FUZZ_TRANSFER_CFLAGS) \
-	    $(FUZZ_TRANSFER_SRC)/make_service_seeds.c user/transfer/journal.c src/lib/blake2b.c -o $@
+	    $(FUZZ_TRANSFER_SRC)/make_service_seeds.c user/transfer/journal.c user/transfer/undo.c \
+	    src/lib/blake2b.c -o $@
 
 $(FUZZ_DIR)/seeds-transfer-service/.done: $(FUZZ_DIR)/make-transfer-service-seeds
 	@echo "  GEN  $(FUZZ_DIR)/seeds-transfer-service"

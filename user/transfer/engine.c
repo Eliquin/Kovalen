@@ -1818,7 +1818,10 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
         if (!go)
             return s;
     }
-    if (j->op == TJ_MOVE && e->same_volume[it->top]) {
+    /* (A folder an undo keeps was there before the job: it is made again
+     * here and its contents go back one by one; renamed away whole, it
+     * would leave the place it was in before the job.) */
+    if (j->op == TJ_MOVE && e->same_volume[it->top] && !it->keep) {
         enum step s = move_rename(e, id, action);
         if (s != STEP_COPY_INSTEAD)
             return s;
@@ -1940,7 +1943,14 @@ static enum step remove_folders(struct te_engine *e)
         struct tj_item *it = &j->items[id];
         if (it->kind != TJ_DIR)
             continue;
-        if (left[id] != 0) {
+        /* (An undo's items it doesn't act on are structure: most aren't
+         * there at all - files the job never reached. So an undo tries
+         * the folder once nothing in it is still to do, and rmdir says
+         * whether anything is in it.) */
+        bool undo = j->flags & TJ_UNDO;
+        if (undo && open[id] != 0 && j->op == TJ_DELETE)
+            continue;
+        if (left[id] != 0 && !undo) {
             /* A delete job's folder that keeps something the person
              * skipped (or that couldn't be removed) is kept: done. */
             if (j->op == TJ_DELETE && it->state == TJ_WAITING && open[id] == 0) {
@@ -1951,7 +1961,7 @@ static enum step remove_folders(struct te_engine *e)
             continue;
         }
         bool want = j->op == TJ_MOVE ? it->state == TJ_DONE && !(it->done & TJ_DONE_MOVED) &&
-                                           !(it->done & TJ_DONE_SKIPPED) &&
+                                           !(it->done & TJ_DONE_SKIPPED) && !it->keep &&
                                            e->retry_at[id] != UINT64_MAX
                                      : it->state == TJ_WAITING && e->retry_at[id] <= now(e);
         if (!want)
@@ -1970,8 +1980,8 @@ static enum step remove_folders(struct te_engine *e)
             }
         } else if (j->op == TJ_DELETE && (j->flags & TJ_UNDO) &&
                    (err == -ENOTEMPTY || err == -EEXIST)) {
-            /* An undo: something new is in the folder the job made. */
-            s = journal_ok(e, tj_set_left(j, id, TJ_REASON_CHANGED, 0));
+            /* An undo: something it didn't make is in the folder. */
+            s = journal_ok(e, tj_set_left(j, id, TJ_REASON_NOT_EMPTY, 0));
             if (s == STEP_ON && it->parent != TJ_NONE)
                 open[it->parent]--;
         } else if (j->op == TJ_DELETE) {

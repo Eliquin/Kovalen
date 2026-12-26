@@ -90,7 +90,21 @@ enum tx_request {
                            -EINVAL, TX_RULE_NOT_NOW (TR3)               */
     TX_FILE_ACT,        /* struct tx_file_act: the person's per-file
                            button (enum tx_file_action) (TR3)           */
-    TX_REQUEST_LAST = TX_FILE_ACT,
+    TX_UNDO,            /* struct tx_job_ref: undo an ended job (TR5;
+                           docs/TRANSFERS.md 15): jobs of their own,
+                           queued. Answer: count jobs made, `job` the
+                           first. Refused with TX_RULE_UNDO and the
+                           reason (a delete, an undo, undone already,
+                           nothing to undo)                             */
+    TX_CANCEL_REMOVE,   /* struct tx_job_ref: cancel, then undo what the
+                           job made (an ended job: undo). Answer: 0; the
+                           undo's jobs appear in the list (TR5)         */
+    TX_SUMS,            /* struct tx_job_ref (job, from): an ended job's
+                           files' checksums, from item `from` on.
+                           Answer: count, `next` the item to ask from
+                           next (0: no more), attach:
+                           shm of struct tx_sum_record[count] (TR5)     */
+    TX_REQUEST_LAST = TX_SUMS,
 };
 
 /* transferk -> program. */
@@ -225,7 +239,10 @@ enum tx_rule {
     TX_RULE_FOLDERS,                /* sources from more than
                                        TX_SOURCE_FOLDERS_MAX folders: one
                                        job per folder (TR4)              */
-    TX_RULE_LAST = TX_RULE_FOLDERS,
+    TX_RULE_UNDO,                   /* that job can't be undone, `text`
+                                       says why; only transferk makes
+                                       undo jobs (TR5)                   */
+    TX_RULE_LAST = TX_RULE_UNDO,
 };
 
 /* A job's state, as transferk shows it. */
@@ -244,7 +261,7 @@ struct tx_progress {
     struct tx_header header;        /* type TX_EV_PROGRESS, request 0    */
     uint64_t job;
     uint8_t  op, state;             /* enum tj_op, enum tx_state         */
-    uint16_t reserved;
+    uint16_t history;               /* TX_HISTORY_* (TR5)                */
     int32_t  pause_error;           /* why it paused itself (errno), 0   */
     uint32_t items_total, items_done, items_aside;
     uint32_t agent;                 /* the agent that asked (0: the person) */
@@ -257,11 +274,20 @@ struct tx_progress {
     uint64_t current_size, current_done;
 };
 
+/* A job's place in the history (TR5): */
+#define TX_HISTORY_UNDONE    1u     /* an undo was made for it           */
+#define TX_HISTORY_UNDO      2u     /* it is an undo (of `undoes`)       */
+#define TX_HISTORY_UNDOABLE  4u     /* ended, of a kind that can be undone
+                                       (a copy or move, not undone yet);
+                                       TX_UNDO says for sure             */
+#define TX_HISTORY_REMOVE    8u     /* cancel-and-remove: its undo follows
+                                       when it has stopped               */
+
 /* TX_LIST's records: a job, whole. */
 struct tx_job_record {
     uint64_t job;
     uint8_t  op, state, conflict;
-    uint8_t  reserved;
+    uint8_t  history;               /* TX_HISTORY_* (TR5)                */
     uint32_t flags;
     int32_t  pause_error;
     uint32_t items_total, items_done, items_aside;
@@ -275,6 +301,18 @@ struct tx_job_record {
     uint32_t current;               /* as in struct tx_progress (TR3)    */
     uint32_t reserved2;
     uint64_t current_size, current_done;
+    uint64_t undoes;                /* an undo: the job it undoes (TR5)  */
+    uint64_t undone_by;             /* undone: its (first) undo job      */
+};
+
+/* TX_SUMS' records (TR5): a file's BLAKE2b-512 as the job read it, and
+ * where it is now, under the job's destination (a b2sum list's path). */
+#define TX_SUMS_PER_CALL    32
+struct tx_sum_record {
+    uint32_t item;
+    uint32_t reserved;
+    uint8_t  sum[TJ_SUM_SIZE];
+    char     path[TJ_PATH_MAX];     /* relative to the job's destination */
 };
 
 /* TX_ITEMS' records: one waiting file. */
