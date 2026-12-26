@@ -181,7 +181,11 @@ struct te_engine {
     int  error;                             /* TE_FAILED                    */
     unsigned dest_failures;                 /* in a row (the breaker)       */
     bool wrong_volume;                      /* te_open found another volume */
-    bool rewrite_journal;                   /* the walk starts over         */
+    /* Where each item lands, by its path below the destination (C5: the
+     * job never replaces or merges into what it made itself). */
+    bool resumed;                           /* opened on a job with items   */
+    uint32_t *index_id, *index_hash;
+    uint32_t index_size, index_used;
     uint32_t specials;                      /* devices and such: not copied */
     uint32_t kept_sources;                  /* a move left these sources (changed, or
                                              * their deletion failed)       */

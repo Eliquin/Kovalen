@@ -262,6 +262,51 @@ KTEST(beneath_allows_what_stays_inside)
     teardown(base);
 }
 
+/* A base opened FILE_NO_LINKS (a copy's, a tree delete's) never follows
+ * a link: on the way, at the end when it would be followed, inside the
+ * base or not; names without links work as before. */
+KTEST(beneath_with_no_links_never_follows_a_link)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct vfs_file *strict = NULL;
+    KCHECK_EQ(vfs_open(BOX, FILE_READ | FILE_DIRECTORY | FILE_NO_LINKS, &strict), 0);
+    if (strict == NULL) {
+        teardown(base);
+        return;
+    }
+    struct vfs_file *f = NULL;
+    struct file_info info;
+    /* Plain names: as before. */
+    KCHECK_EQ(vfs_open_beneath(strict, "sub/deep", FILE_READ, &f), 0);
+    if (f != NULL)
+        vfs_close(f);
+    KCHECK_EQ(vfs_stat_beneath(strict, "file", true, &info), 0);
+    /* A link to a folder inside, on the way: refused. */
+    KCHECK_EQ(vfs_open_beneath(strict, "insub/deep", FILE_READ, &f), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "insub/deep", false, &info), -ELOOP);
+    KCHECK_EQ(vfs_unlink_beneath(strict, "insub/deep"), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(strict, "insub/deep", "x", false, NULL), -ELOOP);
+    KCHECK_EQ(vfs_rename_beneath(strict, "file", "insub/x", false, NULL), -ELOOP);
+    /* At the end, when it would be followed: refused; looked at itself: fine. */
+    KCHECK_EQ(vfs_open_beneath(strict, "in", FILE_READ, &f), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "in", true, &info), -ELOOP);
+    KCHECK_EQ(vfs_stat_beneath(strict, "in", false, &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);
+    /* The file is still there (nothing was done through the link). */
+    KCHECK_EQ(vfs_stat(BOX "/sub/deep", &info), 0);
+    /* Only on a folder opened to read, nothing that writes. */
+    KCHECK_EQ(vfs_open(BOX "/file", FILE_READ | FILE_NO_LINKS, &f), -EINVAL);
+    KCHECK_EQ(vfs_open(BOX, FILE_READ | FILE_WRITE | FILE_DIRECTORY | FILE_NO_LINKS, &f),
+              -EINVAL);
+    vfs_close(strict);
+    teardown(base);
+}
+
 KTEST(beneath_refuses_every_way_out)
 {
     struct vfs_file *base = NULL;

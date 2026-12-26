@@ -87,7 +87,10 @@ static int kv_open_base(void *ctx, const char *abs_path, int *out)
     memcpy(copy, abs_path, n + 1);
     /* A folder, read only (the confined calls need FILE_READ), and not
      * a link in its last part: the person chose this very folder. */
-    int h = file_open(abs_path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
+    /* FILE_NO_LINKS: no lookup through it ever follows a link, so a
+     * folder of the job swapped for a link by someone else fails
+     * (-ELOOP) instead of leading the job elsewhere. */
+    int h = file_open(abs_path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
     if (h < 0) {
         free(copy);
         return h;
@@ -208,7 +211,14 @@ static int kv_set_mtime(void *ctx, int handle, int64_t seconds, uint32_t ns)
 
 static int kv_close(void *ctx, int handle)
 {
-    (void)ctx;
+    struct te_kovalen *k = self_of(ctx);
+    /* A base closed leaves the table: its number may be given out again. */
+    for (uint32_t i = 0; i < k->bases; i++)
+        if (k->base[i].handle == handle) {
+            free(k->base[i].path);
+            k->base[i] = k->base[--k->bases];
+            break;
+        }
     return handle_close(handle);
 }
 
@@ -302,14 +312,37 @@ static int kv_volume(void *ctx, int base, struct te_volume *out)
     return 0;
 }
 
-/* The Trash takes a path; the engine has just looked at this very name
- * (place(): the size and time the person decided on). */
+/* Two paths on one volume (the Trash renames, never copies: a Replace on
+ * a USB stick doesn't fill the home disk with the old files). */
+static bool same_volume(const char *a, const char *b)
+{
+    struct fs_info x, y;
+    return fs_info(a, &x) == 0 && fs_info(b, &y) == 0 &&
+           memcmp(x.type, y.type, sizeof x.type) == 0 &&
+           memcmp(x.label, y.label, sizeof x.label) == 0 &&
+           memcmp(x.device, y.device, sizeof x.device) == 0 && x.total_bytes == y.total_bytes;
+}
+
+/*
+ * The Trash works by path. The engine gives it only the job's own hidden
+ * name (.kt-JOB-ITEM.old), which it has just put there by a confined
+ * rename and checked (replace_to_trash): so even if a folder was swapped
+ * meanwhile, the path can only name a file of that job's making. Any
+ * other name is refused here too.
+ */
 static int kv_trash(void *ctx, int base, const char *rel)
 {
     struct te_kovalen *k = self_of(ctx);
     const char *root = base_path(k, base);
     if (root == NULL || k->trash[0] == '\0')
         return -ENOSYS;
+    const char *last = strrchr(rel, '/');
+    last = last != NULL ? last + 1 : rel;
+    size_t n = strlen(last);
+    if (strncmp(last, ".kt-", 4) != 0 || n < 8 || strcmp(last + n - 4, ".old") != 0)
+        return -EINVAL;
+    if (!same_volume(root, k->trash))
+        return -EXDEV;
     char path[FILE_PATH_MAX];
     if ((size_t)snprintf(path, sizeof path, "%s/%s", strcmp(root, "/") == 0 ? "" : root, rel) >=
         sizeof path)

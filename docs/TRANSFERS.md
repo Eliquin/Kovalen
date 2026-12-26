@@ -142,8 +142,30 @@ followed by a resume. Rules that the tests settled:
   from the disk; the same target for a link); otherwise it is kept and
   counted.
 - After a crash, a file at the destination is the job's own only if the
-  journal says the job tried that name (`try`) and it has the same size
-  and time (C2); for a move it is also compared by checksum.
+  journal says the job tried that name (`try`), it has the same size
+  and time (C2), and it has the same checksum as the source (for copies
+  too: someone else's file of the same size and time is a conflict).
+- A job never replaces what it made itself: two sources with one name
+  (a.txt from two folders) make the second wait as "same name", where
+  only Keep both or Skip are offered, and its source is never deleted.
+- Replace with the Trash: the old file is first renamed, confined, to
+  the job's hidden name `.kt-JOB-ITEM.old` in the same folder, checked
+  against what the person decided on, and only that name is given to
+  the Trash. A Trash on another volume is not used (the old file is
+  removed once the new one is in place), so a Replace on a USB stick
+  never fills the home disk. A file changed at the last instant is put
+  back and asked about again. A link is placed the same way.
+- A move whose source can't be removed, or whose destination folder
+  can't be synced, never fails the job: a passing error is tried again,
+  a lasting one keeps the source and counts it once.
+- A delete finishes when what remains is what the person skipped: the
+  folders that hold it are kept.
+- A source missing when the job starts waits alone ("no longer there");
+  the other sources go on.
+- A journal read back is checked for meaning as well as form: each
+  source has one top item bearing its own name. A journal whose last
+  line a power cut cut short is written whole before anything is added
+  to it; so is the journal of a walk started again.
 - Device files and other special files are not copied; they are
   counted and shown.
 
@@ -152,7 +174,12 @@ goes through SYS_FILE_BENEATH (K3; DETAILS gives the times to the
 nanosecond that EXPECT compares), Replace is SYS_FILE_REPLACE with
 NOFOLLOW and EXPECT (K2), the verify read-back opens the copy with
 FILE_FROM_MEDIA (K4). A job's bases are opened once, as folders and
-without following a link. The kernel test
+without following a link, with FILE_NO_LINKS: every confined lookup
+through them refuses a symbolic link anywhere in the path (-ELOOP, as
+Linux's RESOLVE_NO_SYMLINKS), so a link someone plants in a folder the
+job reaches can't send a write elsewhere inside the base (the kernel's
+tree delete opens its base the same way). Links the job copies are
+read with lstat/readlink and made, never followed. The kernel test
 `transfer_engine_works_on_ram_and_fat` runs `transfertest` on the RAM
 file system and the FAT32 test disk.
 
@@ -273,6 +300,44 @@ Minor points, now part of the design:
 - **"Same disk"** means the physical disk of either the source or the destination.
 - **Hard links** inside a job are kept as hard links where the destination allows them.
 - **Unicode:** names are compared byte for byte (no normalisation; this is written down so it is a known rule).
+
+## 10b. The fresh security review of the engine (26 December 2026)
+
+A fresh agent that hadn't seen the design reviewed engine.c,
+pipeline.c, journal.c and engine_kovalen.c. Each claim was checked
+against the code:
+
+- C-1, a link inside a base followed in the middle of a path: **true.**
+  FILE_NO_LINKS (above); KTEST
+  `beneath_with_no_links_never_follows_a_link`.
+- C-2, the job replacing its own output when two sources share a
+  name: **true.** An index of the destination names the job placed;
+  such a name waits as "same name".
+- I-1, the Trash given a path, and a USB stick's old files moved to the
+  home disk: **true.** The hidden `.old` name and its check; kv_trash
+  takes only that name and refuses another volume (-EXDEV).
+- I-2, a link's Replace unchecked: **true.** Links are placed like files.
+- I-3, I-7, a move's last steps failing the job or deleting the source
+  of a link first: **true.** Tried again or kept and counted.
+- I-4, a delete with a skipped child never finishing: **true.**
+- I-5, waiting files counted in the free space needed: **true.**
+- I-6, a same-volume move with no `try` record: **true.** Written and
+  synced before the rename; the crash test now runs on one volume too.
+- I-8, a hostile journal's top names: **true.** Checked in te_open.
+- I-9, records appended to a cut last line: **true.** Rewritten whole.
+- I-10, the doc behind the code: **true.** This section.
+- Minor ones, all true and fixed with tests: a pause needing two
+  resumes; `try` written after `aside` by tj_write_all; a missing
+  source pausing the whole job; a vanished name tried forever; a source
+  swapped for a device read; error numbers above 4095; the temporary
+  name's length; a moved folder counted twice; stale base entries; left
+  `.kpart` files of a resumed job (removed when it finishes). Debt
+  (needs file identity in the kernel): the verify reads the copy back
+  by name, not by the handle it wrote; and two identical sticks (same
+  label and size) look like one volume (K811, K812).
+
+Each fix has a host test (736 checks) and the kernel tests ran on 1 and
+4 CPUs.
 
 ## 11. Kernel changes and choices for the owner
 

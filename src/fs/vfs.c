@@ -1169,6 +1169,12 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
     if ((flags & FILE_UNNAMED) &&
         (!(flags & FILE_WRITE) || (flags & ~(FILE_UNNAMED | FILE_READ | FILE_WRITE))))
         return -EINVAL;
+    /* FILE_NO_LINKS: a folder, read only (it is a base, not a file). */
+    if ((flags & FILE_NO_LINKS) &&
+        ((flags & (FILE_READ | FILE_DIRECTORY)) != (FILE_READ | FILE_DIRECTORY) ||
+         (flags & (FILE_WRITE | FILE_CREATE | FILE_TRUNCATE | FILE_APPEND | FILE_EXCLUSIVE |
+                   FILE_UNNAMED | FILE_FROM_MEDIA))))
+        return -EINVAL;
     /* FILE_FROM_MEDIA (K4): for reading only. */
     if ((flags & FILE_FROM_MEDIA) &&
         (!(flags & FILE_READ) || (flags & ~(FILE_FROM_MEDIA | FILE_READ | FILE_NOFOLLOW))))
@@ -2737,7 +2743,9 @@ int vfs_read_whole(const char *path, size_t max_size, void **data_out, size_t *s
  *     takes every ".." in Kovalen (not Linux's walk up the real parent);
  *   - a relative link whose target, put in the link's place, leaves the
  *     base (Linux's RESOLVE_BENEATH too). Links inside are followed as
- *     usual (LINK_FOLLOW_MAX, protected links). Not RESOLVE_IN_ROOT,
+ *     usual (LINK_FOLLOW_MAX, protected links) - unless the base was
+ *     opened FILE_NO_LINKS: then any link met is -ELOOP
+ *     (RESOLVE_NO_SYMLINKS). Not RESOLVE_IN_ROOT,
  *     which would read "/" in a link as the base: a link meant for the
  *     whole system would quietly name some other file inside the folder;
  *     refused, it is plain to see;
@@ -2930,6 +2938,10 @@ static int beneath_walk(struct vfs_file *base, const char *path, bool follow_las
          *joined = work + 3 * FILE_PATH_MAX;          /* 2 * FILE_PATH_MAX */
     struct cred cred = cred_current();
     unsigned followed = 0;
+    /* A base opened FILE_NO_LINKS: every link met is refused, the last
+     * part's too when it would be followed. (One swapped in after this
+     * walk fails in the driver, which never follows a link.) */
+    bool no_links = (base->flags & FILE_NO_LINKS) != 0;
     err = beneath_normalize(path, rel);
     /* rel[0..pos) is checked: no link, no mount point; pos starts a name. */
     size_t pos = 0;
@@ -2955,6 +2967,10 @@ static int beneath_walk(struct vfs_file *base, const char *path, bool follow_las
         if (found == 0) {
             pos = last ? next : next + 1;
             continue;
+        }
+        if (no_links) {
+            err = -ELOOP;
+            break;
         }
         if (++followed > LINK_FOLLOW_MAX) {
             err = -ELOOP;

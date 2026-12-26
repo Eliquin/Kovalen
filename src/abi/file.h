@@ -41,7 +41,17 @@
  * its cached bookkeeping. FAT, exFAT and ext4 support it; on another file
  * system on a disk the open is -ENOSYS. Never mapped (-EINVAL). */
 #define FILE_FROM_MEDIA (1u << 9)
-#define FILE_OPEN_FLAGS 0x3FFu
+/* A folder opened as a BASE for confined lookups (FILE_BENEATH_*) in which
+ * no link is ever followed, on the way or at the end: every lookup
+ * through this handle that meets a link fails with -ELOOP (Linux's
+ * RESOLVE_NO_SYMLINKS, kept on the handle so whoever it is passed to
+ * keeps the rule). For programs that walk a tree by the names they listed
+ * themselves (a copy, a tree delete): a folder of the tree swapped for a
+ * link by someone else then fails instead of leading elsewhere. Only on a
+ * folder opened with FILE_READ | FILE_DIRECTORY, nothing that writes:
+ * -EINVAL otherwise. */
+#define FILE_NO_LINKS   (1u << 10)
+#define FILE_OPEN_FLAGS 0x7FFu
 
 #define FILE_TYPE_FILE  1
 #define FILE_TYPE_DIR   2

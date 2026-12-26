@@ -194,6 +194,9 @@ struct tj_job {
     bool     walked;
     uint8_t  ended;                     /* enum tj_end, or 0                */
     bool     recording;                 /* changes go to `out` as records   */
+    bool     cut;                       /* tj_replay: the last line was cut
+                                         * (a power cut): write it whole
+                                         * before appending again           */
     struct tj_out out;
     /* Counts kept up to date by every change. */
     uint32_t waiting, done, aside;

@@ -562,6 +562,14 @@ static void record_state(struct tj_job *j, uint32_t id)
         emit(j, &l);
         return;
     }
+    /* `try` first: it is only taken by an item still waiting (replay
+     * refuses it once the item is set aside). */
+    if (it->tried) {
+        put_word(&l, "try");
+        put_u64(&l, id);
+        emit(j, &l);
+        l.size = 0;
+    }
     if (it->state == TJ_ASIDE || it->decision != TJ_DECIDE_NONE) {
         put_word(&l, "aside");
         put_u64(&l, id);
@@ -569,12 +577,6 @@ static void record_state(struct tj_job *j, uint32_t id)
         put_u64(&l, (uint64_t)(it->error >= 0 ? it->error : 0));
         put_u64(&l, it->seen_size);
         put_i64(&l, it->seen_mtime);
-        emit(j, &l);
-    }
-    if (it->state == TJ_WAITING && it->tried) {
-        l.size = 0;
-        put_word(&l, "try");
-        put_u64(&l, id);
         emit(j, &l);
     }
     if (it->decision != TJ_DECIDE_NONE) {
@@ -863,6 +865,7 @@ int tj_replay(struct tj_job *j, const char *data, size_t size, bool *truncated,
         if (number == 0)
             number = 1;
     }
+    j->cut = *truncated;
     if (err < 0) {
         *bad_line = number;
         tj_free(j);
