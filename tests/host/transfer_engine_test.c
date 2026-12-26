@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "lib/blake2b.h"
 #include "transfer/undo.h"
 #include "transfer/engine.h"
@@ -2845,6 +2846,41 @@ static void test_history(const struct te_fs *fs)
     finish(&u);
     finish(&r);
 
+    /* The fresh review (TR5, finding 2): a folder moved whole by one
+     * rename is moved back file by file, each checked: one changed
+     * inside it, and one put in since, stay where they are (the folder
+     * with them), never moved along unchecked. */
+    world(false);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(exists("/dst/photos/a.jpg") && !exists("/src/photos"));
+    find("/dst/photos/a.jpg")->mtime = 1700000302;
+    put_file("/dst/photos/new.txt", "since", 1700000400);
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(text_is("/src/photos/sub/b.jpg", "BBBBBBBB") && !exists("/dst/photos/sub"));
+    CHECK(exists("/dst/photos/a.jpg") && !exists("/src/photos/a.jpg"));
+    CHECK(text_is("/dst/photos/new.txt", "since") && !exists("/src/photos/new.txt"));
+    CHECK(u.job.items[item_named(&u.job, "a.jpg")].reason == TJ_REASON_CHANGED);
+    CHECK(exists("/dst/photos") && u.e.kept_sources == 1);     /* kept, and said so */
+    finish(&u);
+    finish(&r);
+
+    /* The fresh review (finding 6): across volumes, an item without a sum
+     * (a move found whole after a crash) is still checked, by size and
+     * time, before it is copied back and deleted. */
+    world(true);
+    CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, one, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    r.job.items[0].sum = TJ_NONE;
+    find("/dst/x.txt")->mtime = 1700000303;
+    CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+    CHECK(te_run(&u.e) == TE_FINISHED);
+    CHECK(exists("/dst/x.txt") && !exists("/src/x.txt"));
+    CHECK(u.job.items[0].reason == TJ_REASON_CHANGED);
+    finish(&u);
+    finish(&r);
+
     /* Two volumes: copied with sums, so undone by sum: a file changed but
      * the same size and time is caught, and never copied back. */
     world(true);
@@ -2862,6 +2898,68 @@ static void test_history(const struct te_fs *fs)
     finish(&u);
     finish(&r);
     CHECK(open_handles() == 0);
+}
+
+/* The fresh review of TR5 (findings 3 and 4): a journal naming many
+ * replaced files is read back and planned in near-linear time, and the
+ * deepest paths a job may have are in its checksum list and put-back. */
+static double seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void test_review_limits(void)
+{
+    enum { N = 200000 };
+    struct tj_job j;
+    double t0 = seconds();
+    CHECK(tj_init(&j, TJ_COPY, TJ_REPLACE, 0, 7, "/dst", true) == 0);
+    CHECK(tj_set_who(&j, 1000, 0) == 0 && tj_add_source(&j, "/src/big") == 0);
+    uint32_t id, top;
+    CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_DIR, 0, 0, "big", &top) == 0);
+    char name[32];
+    for (uint32_t i = 0; i < N; i++) {
+        snprintf(name, sizeof name, "f%u", i);
+        if (tj_add_item(&j, top, 0, TJ_FILE, 1, 0, name, &id) != 0)
+            break;
+    }
+    CHECK(j.count == N + 1);
+    CHECK(tj_set_walked(&j) == 0);
+    for (uint32_t i = 1; i <= N; i++)
+        if (tj_set_done(&j, i, TJ_DONE_CREATED | TJ_DONE_REPLACED) != 0)
+            break;
+    /* Old names given last item first: the worst order. */
+    uint32_t bad = 0;
+    for (uint32_t i = N; i >= 1; i--) {
+        snprintf(name, sizeof name, "o%u", i);
+        bad += tj_set_old(&j, i, name) != 0;
+    }
+    CHECK(bad == 0);
+    struct tj_job back;
+    bool cut;
+    uint32_t line;
+    CHECK(tj_replay(&back, j.out.data, j.out.size, &cut, &line) == 0);
+    CHECK(back.old_count == N && tj_old_name(&back, 1) != NULL &&
+          strcmp(tj_old_name(&back, 1), "o1") == 0 &&
+          strcmp(tj_old_name(&back, N), "o200000") == 0 && tj_old_name(&back, 0) == NULL);
+    double took = seconds() - t0;
+    CHECK(took < 20.0);                 /* quadratic: many minutes          */
+    tj_free(&back);
+    tj_free(&j);
+
+    /* As deep as a job may go: 120 folders below the source. */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 8, "/d", true) == 0);
+    CHECK(tj_set_who(&j, 1000, 0) == 0 && tj_add_source(&j, "/s") == 0);
+    uint32_t at = TJ_NONE;
+    for (int i = 0; i < 120; i++)
+        CHECK(tj_add_item(&j, at, 0, TJ_DIR, 0, 0, "a", &at) == 0);
+    CHECK(tj_add_item(&j, at, 0, TJ_FILE, 1, 0, "z", &id) == 0);
+    char path[TJ_PATH_MAX];
+    CHECK(tu_item_path(&j, id, false, path, sizeof path) == 0 && strlen(path) == 2 + 119 * 2 + 2);   /* (the top is the source) */
+    CHECK(tu_item_path(&j, id, true, path, sizeof path) == 0);
+    tj_free(&j);
 }
 
 /* TR5: what undo.c plans, run by the engine. */
@@ -3280,6 +3378,7 @@ int main(void)
     test_history(&memfs_threads);
     test_undo_plans(&memfs);
     test_undo_plans(&memfs_threads);
+    test_review_limits();
     test_check(&memfs);
     test_check(&memfs_threads);
     fs_reset();

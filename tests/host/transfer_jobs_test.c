@@ -41,9 +41,13 @@ static void test_basics(void)
     CHECK(t.count == 3 && tjobs_active(&t) == 2 && tjobs_waiting(&t));
     tjobs_told(&t, 2, TX_RUNNING);                  /* told again: same place */
     CHECK(t.count == 3 && !tjobs_waiting(&t) && has(&t, 2, TX_RUNNING));
-    for (uint8_t s = 0; s <= TX_FAILED + 1; s++)
+    for (uint8_t s = 0; s <= TX_ASKING + 1; s++)
         CHECK(tjobs_active_state(s) ==
-              (s == TX_QUEUED || s == TX_RUNNING || s == TX_PAUSED || s == TX_WAITING));
+              (s == TX_QUEUED || s == TX_RUNNING || s == TX_PAUSED || s == TX_WAITING ||
+               s == TX_ASKING));
+    /* An agent's job waiting for the person's yes (TR6) wants them too. */
+    tjobs_told(&t, 4, TX_ASKING);
+    CHECK(tjobs_waiting(&t) && tjobs_active(&t) == 3);
 }
 
 static void test_seed(void)

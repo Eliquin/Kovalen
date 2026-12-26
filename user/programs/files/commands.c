@@ -1725,6 +1725,7 @@ static void run_transfer(void)
                                         /* across, it's checked as it goes      */
         /* The person's choice for a name that is taken, read now (TR4). */
         j->rename_clashes = system_name_clash_load() == SYSTEM_CLASH_RENAME;
+        j->verify_copies = system_verify_copies_load();
     }
     job_from_clipboard = transfer.from_clipboard;
     job_clip_sequence = transfer.sequence;

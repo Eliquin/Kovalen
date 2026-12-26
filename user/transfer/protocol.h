@@ -109,7 +109,14 @@ enum tx_request {
                            taken), from item `from` on. Answer: count,
                            `next` as TX_SUMS, attach: shm of struct
                            tx_item_record[count] (path: where it is)   */
-    TX_REQUEST_LAST = TX_LEFT,
+    TX_ALLOW,           /* struct tx_job_ref: the person's yes to a job
+                           an agent asked for (TX_ASKING, TR6): its
+                           paths and the agent's grants are checked
+                           again, its journal written, and it is queued.
+                           Only the person; an agent gets TX_RULE_AGENT */
+    TX_DENY,            /* struct tx_job_ref: the person's no: the job
+                           ends cancelled ("You said no."), nothing done */
+    TX_REQUEST_LAST = TX_DENY,
 };
 
 /* transferk -> program. */
@@ -232,7 +239,10 @@ struct tx_reply {
 enum tx_rule {
     TX_RULE_NONE = 0,
     TX_RULE_NOT_YOURS,              /* another account's request         */
-    TX_RULE_AGENT_LATER,            /* agents may only read (until TR6)  */
+    TX_RULE_AGENT,                  /* not for an agent: the person's own
+                                       (allow, decide, undo; the Trash;
+                                       another's job; or the person's
+                                       setting says agents may not ask) */
     TX_RULE_BAD_MESSAGE,            /* wrong size, version or values     */
     TX_RULE_BAD_PATH,               /* a path that isn't clean and absolute */
     TX_RULE_INTO_ITSELF,            /* a folder into itself              */
@@ -251,7 +261,10 @@ enum tx_rule {
     TX_RULE_UNDO,                   /* that job can't be undone, `text`
                                        says why; only transferk makes
                                        undo jobs (TR5)                   */
-    TX_RULE_LAST = TX_RULE_UNDO,
+    TX_RULE_GRANTS,                 /* an agent's job outside its folder
+                                       grants, or a path through a link
+                                       (TR6; docs/AGENTS.md section 2) */
+    TX_RULE_LAST = TX_RULE_GRANTS,
 };
 
 /* A job's state, as transferk shows it. */
@@ -264,6 +277,10 @@ enum tx_state {
     TX_FINISHED,
     TX_CANCELLED,
     TX_FAILED,
+    TX_ASKING,                      /* an agent asked for it; it waits for
+                                       the person's yes (TX_ALLOW) or no
+                                       (TX_DENY), held in memory only
+                                       (TR6)                            */
 };
 
 struct tx_progress {

@@ -8,6 +8,7 @@
  *   transfer list
  *   transfer show [--files] ID
  *   transfer pause|resume|cancel ID
+ *   transfer allow|deny ID
  *   transfer cancel --remove ID
  *   transfer undo [--wait] ID
  *   transfer sums ID
@@ -24,6 +25,13 @@
  * `cp` and `mv` stay the plain commands that copy by themselves (they
  * also work where there is no desktop, in the rescue console); this one
  * needs the person's session, since transferk is a session service.
+ *
+ * AGENTS (TR6; docs/TRANSFERS.md section 16). Run by an agent (`agents
+ * start NAME -- transfer copy ...`), a job is asked for: transferk checks
+ * it against the agent's folder grants, and it waits ("asking") for the
+ * person's `transfer allow ID` (or Allow in the Transfers window) or
+ * `transfer deny ID`. An agent can't allow; it may pause, resume and
+ * cancel its own jobs.
  *
  * --json gives every job, file and reason as data (docs/AI.md 3.1:
  * honest machine-readable state). A name that is taken follows
@@ -79,6 +87,7 @@ static struct command c = {
              "       transfer list\n"
              "       transfer show [--files] ID\n"
              "       transfer pause|resume|cancel ID\n"
+             "       transfer allow|deny ID\n"
              "       transfer cancel --remove ID\n"
              "       transfer undo [--wait] ID\n"
              "       transfer sums ID\n"
@@ -99,7 +108,8 @@ static struct command c = {
              "undo takes an ended job back (a changed file is left as it is, and\n"
              "listed); sums prints its checksums as a b2sum list (b2sum -c checks it);\n"
              "check reads a folder's files against such a list (FOLDER: the list's own\n"
-             "folder if not given) and lists those that differ or are missing.",
+             "folder if not given) and lists those that differ or are missing.\n"
+             "A job an agent asks for waits (\"asking\") until you allow or deny it.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
 
@@ -144,6 +154,7 @@ static const char *state_word(unsigned state)
     case TX_FINISHED:  return "finished";
     case TX_CANCELLED: return "cancelled";
     case TX_FAILED:    return "failed";
+    case TX_ASKING:    return "asking";
     default:           return "?";
     }
 }
@@ -618,9 +629,12 @@ static void do_control(struct tc_client *client, const char *action, uint64_t jo
 {
     uint16_t type = strcmp(action, "pause") == 0    ? TX_PAUSE
                     : strcmp(action, "resume") == 0 ? TX_RESUME
+                    : strcmp(action, "allow") == 0  ? TX_ALLOW
+                    : strcmp(action, "deny") == 0   ? TX_DENY
                     : opt.remove                    ? TX_CANCEL_REMOVE
                                                     : TX_CANCEL;
-    const char *done = type == TX_PAUSE ? "Paused" : type == TX_RESUME ? "Resumed" : "Cancelled";
+    const char *done = type == TX_PAUSE ? "Paused" : type == TX_RESUME ? "Resumed"
+                       : type == TX_ALLOW ? "Allowed" : type == TX_DENY ? "Denied" : "Cancelled";
     if (c.preview) {
         command_print(&c, "Would %s job %llu%s.\n", action, (unsigned long long)job,
                       opt.remove ? " and then undo what it made" : "");
@@ -1701,13 +1715,14 @@ int main(int argc, char **argv)
     if (count == 0) {
         free(words);
         return command_usage(&c, "say what to do: copy, move, delete, list, show, pause, "
-                             "resume, cancel, undo, sums or check");
+                             "resume, cancel, allow, deny, undo, sums or check");
     }
     const char *action = words[0];
     bool work = strcmp(action, "copy") == 0 || strcmp(action, "move") == 0 ||
                 strcmp(action, "delete") == 0;
     bool control = strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0 ||
-                   strcmp(action, "cancel") == 0;
+                   strcmp(action, "cancel") == 0 || strcmp(action, "allow") == 0 ||
+                   strcmp(action, "deny") == 0;
     bool reading = strcmp(action, "list") == 0 || strcmp(action, "show") == 0 ||
                    strcmp(action, "sums") == 0;
     bool undo = strcmp(action, "undo") == 0;

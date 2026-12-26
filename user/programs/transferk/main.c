@@ -13,7 +13,9 @@
  * only, to programs that ask (WM_TRANSFER_CONNECT). No name is published:
  * a name is first come, first served. Every message is then checked here
  * by who the KERNEL says sent it (SYS_PORT_RECEIVE_WHO): the person's own
- * account only, agents only looking (until TR6).
+ * account only. An agent of the person may look, ask for a job inside
+ * its folder grants (it waits for the person's yes in the Transfers
+ * window), and pause or cancel its own (TR6; docs/TRANSFERS.md 16).
  *
  * WHERE THINGS ARE. Journals: /config/transfers/N.ktj (the person's own
  * configuration folder), N.paused beside a job the person paused (kept
@@ -32,6 +34,11 @@
 #include "transfer/engine_kovalen.h"
 #include "transfer/service.h"
 #include "wm/protocol.h"
+#include "security.h"
+#include "settings.h"
+#include "system_prefs.h"
+
+#define AGENTS_LISTED       32          /* = the kernel's AGENTS_MAX       */
 
 #define TICK_MS             (1000u / TX_PROGRESS_HZ)
 #define DESKTOP_PING_MS     2000        /* is the desktop still there?     */
@@ -313,6 +320,82 @@ static void os_lock(void *ctx) { (void)ctx; mutex_lock(&st.lock); }
 static void os_unlock(void *ctx) { (void)ctx; mutex_unlock(&st.lock); }
 static uint64_t os_now(void *ctx) { (void)ctx; return uptime_ms(); }
 
+/* --------------------------------------------------- agents (TR6) -- */
+
+/* An agent's folder grants, if it is one of the person's and running
+ * (an agent paused or stopped asks for nothing, and its jobs are held). */
+static int os_agent_folders(void *ctx, uint32_t agent, struct ts_grant *out, size_t max,
+                            size_t *count)
+{
+    (void)ctx;
+    static struct agent_info agents[AGENTS_LISTED];
+    long n = agent_list(agents, AGENTS_LISTED);
+    if (n < 0)
+        return (int)n;
+    bool active = false;
+    for (long i = 0; i < n && i < AGENTS_LISTED; i++)
+        if (agents[i].id == agent &&   /* (AGENT_LIST: only the person's own) */
+            agents[i].state == AGENT_STATE_ACTIVE)
+            active = true;
+    if (!active)
+        return -ESRCH;
+    static struct agent_grant grants[AGENT_GRANTS_MAX];
+    long g = agent_grants(agent, grants, AGENT_GRANTS_MAX);
+    if (g < 0)
+        return (int)g;
+    size_t k = 0;
+    for (long i = 0; i < g && i < AGENT_GRANTS_MAX && k < max; i++) {
+        if (grants[i].kind != AGENT_GRANT_FOLDER || !(grants[i].rights & AGENT_RIGHT_READ))
+            continue;
+        /* A timed grant that has ended still shows until the kernel's next
+         * round removes it; the kernel's own checks compare the time, so
+         * do we (fresh review of TR6). */
+        if (grants[i].expires_ms != 0 && grants[i].expires_ms <= uptime_ms())
+            continue;
+        grants[i].path[FILE_PATH_MAX - 1] = '\0';      /* (the kernel's; still) */
+        if (strlcpy(out[k].path, grants[i].path, sizeof out[k].path) >= sizeof out[k].path)
+            continue;
+        out[k].write = (grants[i].rights & AGENT_RIGHT_WRITE) != 0;
+        k++;
+    }
+    *count = k;
+    return 0;
+}
+
+/* Is `path` reached from the folder `grant` as the kernel judges a
+ * grant? The grant is opened without following a link and with
+ * FILE_NO_LINKS, and `path` looked up beneath it: the kernel's BENEATH
+ * lookup refuses a link (-ELOOP) and a mount point (-EXDEV) on the way,
+ * as the engine's own lookups do. */
+static int os_beneath(void *ctx, const char *grant, const char *path)
+{
+    (void)ctx;
+    size_t n = strlen(grant);
+    const char *rel = strcmp(grant, "/") == 0 ? path + 1 : path + n;
+    while (*rel == '/')
+        rel++;
+    if (*rel == '\0')
+        rel = ".";
+    int h = file_open(grant, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
+    if (h < 0)
+        return h;
+    struct file_details d;
+    int err = file_details_beneath(h, rel, false, &d);
+    handle_close(h);
+    return err;
+}
+
+/* The person's [agents] requests setting, read each time (it may change). */
+static bool os_agents_may_ask(void *ctx)
+{
+    (void)ctx;
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    return p.agent_requests != SYSTEM_AGENTS_NEVER;
+}
+
 static const struct ts_os the_os = {
     .send = os_send, .close = os_close, .share = os_share, .read_shared = os_read_shared,
     .journals = os_journals, .journal_read = os_journal_read,
@@ -320,6 +403,8 @@ static const struct ts_os the_os = {
     .job_fs = os_job_fs, .job_fs_free = os_job_fs_free, .device_of = os_device_of,
     .thread_start = os_thread_start, .thread_join = os_thread_join,
     .lock = os_lock, .unlock = os_unlock, .now_ms = os_now,
+    .agent_folders = os_agent_folders, .beneath = os_beneath,
+    .agents_may_ask = os_agents_may_ask,
 };
 
 /* -------------------------------------------------------------- set up -- */
@@ -663,7 +748,7 @@ static int selftest(void)
                                              .request = 5 }, .job = job };
     ts_message(&s, &forget, sizeof forget, &agent, -1);
     CHECK(pump(&s, svc, mine, 5, 2000) && last_reply.status == -EPERM &&
-          last_reply.rule == TX_RULE_AGENT_LATER, "an agent can't forget a job");
+          last_reply.rule == TX_RULE_AGENT, "an agent can't forget a job");
     /* Another account is refused. */
     struct ts_who other = { .pid = getpid(), .uid = me.uid + 1 };
     forget.header.request = 6;

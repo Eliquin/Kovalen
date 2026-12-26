@@ -51,6 +51,13 @@
  *                                  are copied); rename: the copy gets
  *                                  "name (2)", "(3)" ... at once (TR4;
  *                                  owner, 26 December 2026)   (ask)
+ *   [files]         verify_copies  yes | no: Files and the desktop read
+ *                                  each copy back and compare its
+ *                                  BLAKE2b with the original's (moves
+ *                                  always are; owner's choice for TR5:
+ *                                  copies opt-in). The `transfer`
+ *                                  command takes --verify itself, so a
+ *                                  script does the same everywhere  (no)
  *
  * RESERVED (written down so the names are not used for anything else;
  * not shown in Settings until something follows them): [appearance]
@@ -120,6 +127,7 @@ struct system_prefs {
     uint8_t  temperature;           /* enum system_temperature           */
     uint8_t  agent_requests;        /* enum system_agent_requests        */
     uint8_t  name_clash;            /* enum system_name_clash (TR4)      */
+    bool     verify_copies;         /* [files] verify_copies (TR6)       */
 };
 
 /* What programs follow, worked out by the desktop: the same, with
@@ -278,6 +286,9 @@ void system_choices_load(struct system_choices *out);
 /* [files] name_clash, read from the file now (enum system_name_clash):
  * Files and the desktop ask at each paste or drop. */
 uint8_t system_name_clash_load(void);
+/* [files] verify_copies, read from the file now: Files and the desktop
+ * ask at each paste or drop (a copy gets TJ_VERIFY). */
+bool system_verify_copies_load(void);
 
 /* ------------------------------------------------------------ the sums -- */
 

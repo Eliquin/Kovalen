@@ -44,6 +44,17 @@ struct ts_who {
     uint32_t agent;
 };
 
+/* An agent's folder grant, as the kernel holds it (AGENT_GRANTS, TR6):
+ * the folder (resolved when it was granted) and whether it may write. */
+#define TS_GRANTS_MAX       16          /* = AGENT_GRANTS_MAX              */
+#define TS_ASKING_PER_AGENT 4           /* an agent's jobs waiting for yes */
+#define TS_ASKING_MAX       16          /* every agent's together: the rest
+                                         * of the table stays the person's */
+struct ts_grant {
+    char path[TJ_PATH_MAX];
+    bool write;
+};
+
 /* The system, for the service. Every call returns 0 or a negative errno. */
 struct ts_os {
     void *ctx;
@@ -78,6 +89,19 @@ struct ts_os {
     void (*lock)(void *ctx);
     void (*unlock)(void *ctx);
     uint64_t (*now_ms)(void *ctx);
+    /* Agents (TR6; docs/TRANSFERS.md section 16). NULL: an agent's job
+     * is refused. agent_folders: the agent's folder grants, at most
+     * `max` (-ESRCH: no such agent of the person's, or not active).
+     * beneath: 0 if `path` (`grant` itself, or inside it) is reached
+     * from the folder `grant` as the kernel judges a grant: no link on
+     * the way (-ELOOP) and no other file system mounted on the way
+     * (-EXDEV; another disk inside a granted folder isn't granted,
+     * docs/AGENTS.md section 2), and there (-ENOENT). agents_may_ask:
+     * the person's [agents] requests setting (false: never). */
+    int  (*agent_folders)(void *ctx, uint32_t agent, struct ts_grant *out, size_t max,
+                          size_t *count);
+    int  (*beneath)(void *ctx, const char *grant, const char *path);
+    bool (*agents_may_ask)(void *ctx);
 };
 
 struct ts_job;

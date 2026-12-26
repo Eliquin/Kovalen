@@ -612,6 +612,7 @@ struct desk_job {
     volatile uint32_t items_done;       /* transferk's count, every level  */
     volatile uint32_t items_total;
     bool              rename_clashes;   /* [files] name_clash = rename     */
+    bool              verify_copies;    /* [files] verify_copies (TR6)     */
     uint32_t          waiting;          /* results: set aside for the      */
     bool              paused;           /* person in Transfers; a job      */
     char              paused_why[96];   /* that paused, and why            */
@@ -625,9 +626,10 @@ struct desk_job {
 };
 /* A new job (copied lists): started at once if fewer than JOBS_AT_ONCE
  * run, else queued. `rename_clashes`: a taken name gets "x (2)" at once
- * (else those files wait for the person). NULL only without memory. */
+ * (else those files wait for the person); `verify_copies`: a copy is
+ * read back (a move always is). NULL only without memory. */
 struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
-                          bool rename_clashes);
+                          bool rename_clashes, bool verify_copies);
 /* Delete: the items to the Trash, by transferk (the Trash's only writer,
  * TR4 review). Started at once, beside a copy: transferk runs Trash jobs
  * beside the disk's other jobs. NULL only without memory. */

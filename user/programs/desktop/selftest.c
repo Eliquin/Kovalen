@@ -459,7 +459,7 @@ static void jobs_checks(const char *root, const char *service)
     uint32_t id[6];
     for (int i = 0; i < 6; i++) {
         const char *one[] = { file[i] };
-        job[i] = jobs_add(one, 1, dest, false, false);
+        job[i] = jobs_add(one, 1, dest, false, false, false);
         CHECK(job[i] != NULL, "job %d added", i + 1);
         if (job[i] == NULL) {
             jobs_hold(false);
@@ -509,7 +509,7 @@ static void jobs_checks(const char *root, const char *service)
     /* A taken name is never overwritten. The person's "ask" (the
      * default): it waits for them in Transfers. */
     const char *again[] = { file[0] };
-    jobs_add(again, 1, dest, false, false);
+    jobs_add(again, 1, dest, false, false, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].waiting == 1 && h[0].items == 0 && !there(dest, "f1 (2).txt"),
           "copied again with \"ask\": waits (%u waiting, %u done: %s)",
@@ -524,7 +524,7 @@ static void jobs_checks(const char *root, const char *service)
         }
     }
     /* "rename": "f1 (2).txt" at once. */
-    jobs_add(again, 1, dest, false, true);
+    jobs_add(again, 1, dest, false, true, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].items == 1 && there(dest, "f1 (2).txt"),
           "copied again with \"rename\" as \"f1 (2).txt\"");
@@ -532,19 +532,19 @@ static void jobs_checks(const char *root, const char *service)
     char inside[FILE_PATH_MAX];
     path_join(dest, "f3.txt", inside);
     const char *own[] = { inside };
-    jobs_add(own, 1, dest, false, false);
+    jobs_add(own, 1, dest, false, false, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].items == 1 && there(dest, "f3 - Copy.txt"),
           "a copy into its own folder: \"f3 - Copy.txt\"");
     const char *move[] = { file[5] };
-    jobs_add(move, 1, dest, true, false);
+    jobs_add(move, 1, dest, true, false, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && there(dest, "f6.txt") && !there(src, "f6.txt"), "moved");
     /* Delete: a transferk Trash job (the Trash's only writer, TR4
      * review), started at once even while copies wait their turn. */
     jobs_hold(true);
-    struct desk_job *c1 = jobs_add(again, 1, dest, false, true);
-    struct desk_job *c2 = jobs_add(again, 1, dest, false, true);
+    struct desk_job *c1 = jobs_add(again, 1, dest, false, true, false);
+    struct desk_job *c2 = jobs_add(again, 1, dest, false, true, false);
     char moved[FILE_PATH_MAX];
     path_join(dest, "f6.txt", moved);
     const char *gone[] = { moved };
@@ -564,7 +564,7 @@ static void jobs_checks(const char *root, const char *service)
     /* Without transferk nothing is done, and the job says so. */
     jobs_use_service("desktop-selftest-nobody");
     const char *none[] = { file[2] };
-    jobs_add(none, 1, src, false, true);
+    jobs_add(none, 1, src, false, true, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && h[0].items == 0 && !there(src, "f3 - Copy.txt"),
           "no transferk: nothing done");

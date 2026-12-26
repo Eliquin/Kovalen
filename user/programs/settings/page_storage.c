@@ -38,6 +38,8 @@
  * What a paste or drop does when a name is taken, for Files and the
  * desktop ([files] name_clash, system_prefs.h): ask (the clashing files
  * wait in Transfers, the rest are copied) or rename ("name (2)" at once).
+ * Verify copies ([files] verify_copies, TR6): each copy is read back and
+ * compared with the original (moves always are; the owner's TR5 choice).
  *
  * DISKS
  * Volumes are what is ON the disks. The disks themselves - partitions,
@@ -48,7 +50,7 @@
 #define MAX_VOLUMES 12
 #define REFRESH_MS  3000
 
-enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN, ID_NAME_CLASH };
+enum { ID_DISKS = 1, ID_KEEP, ID_KEEP_ASK_AGAIN, ID_NAME_CLASH, ID_VERIFY_COPIES };
 
 struct volume {
     char           path[FILE_PATH_MAX];
@@ -348,6 +350,10 @@ static void view(kui_ui *ui)
                      ? "The copy is named \"name (2)\", \"name (3)\" ... at once"
                      : "Those files wait in Transfers: Replace, Keep both or Skip, each",
                  ID_NAME_CLASH, clashes, 2, p.name_clash, true);
+    part_line(ui);
+    part_switch(ui, "Verify copies",
+                "Read each copy back and compare it with the original (slower; moves "
+                "are always verified)", ID_VERIFY_COPIES, p.verify_copies, true);
     part_close(ui);
 
     /* The disks themselves: the Disks app. */
@@ -366,6 +372,15 @@ static void update(int id, int value, const struct kui_msg *m)
         app_system_prefs(&p);
         if (p.name_clash != value) {
             p.name_clash = (uint8_t)value;
+            app_save_system(&p);
+        }
+        return;
+    }
+    if (id == ID_VERIFY_COPIES) {
+        struct system_prefs p;
+        app_system_prefs(&p);
+        if (p.verify_copies != (value != 0)) {
+            p.verify_copies = value != 0;
             app_save_system(&p);
         }
         return;

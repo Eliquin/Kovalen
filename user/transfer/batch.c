@@ -54,7 +54,7 @@ static void on_progress(void *arg, const struct tx_progress *p)
 static bool settled(uint8_t state)
 {
     return state == TX_WAITING || state == TX_FINISHED || state == TX_CANCELLED ||
-           state == TX_FAILED || state == TX_PAUSED;
+           state == TX_FAILED || state == TX_PAUSED || state == TX_ASKING;
 }
 
 /* The job's whole record (TX_LIST). -ENOENT: it was forgotten. */
@@ -181,7 +181,7 @@ static int run_job(struct tc_client *c, struct tb_batch *b, struct tb_item **at,
         b->was_cancelled = true;
     if (rec.state == TX_FAILED)
         note(b, "The job failed", rec.text[0] != '\0' ? rec.text : "(no reason given)");
-    if (rec.state == TX_PAUSED && !b->paused) {
+    if ((rec.state == TX_PAUSED || rec.state == TX_ASKING) && !b->paused) {
         b->paused = true;
         snprintf(b->paused_why, sizeof b->paused_why, "%s",
                  rec.text[0] != '\0' ? rec.text : "paused");

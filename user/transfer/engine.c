@@ -1990,10 +1990,12 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return item_failed(e, id, err, true);
     }
     if ((j->flags & TJ_UNDO) && it->kind == TJ_FILE && j->op == TJ_MOVE &&
-        e->same_volume[it->top]) {
+        (e->same_volume[it->top] || tj_sum(j, id) == NULL)) {
         /* Moving back by rename: only a file that is still what the job
          * moved. (A copy back across volumes compares what it reads as it
-         * copies: copy_file, without reading the file twice.) */
+         * copies: copy_file, without reading the file twice - when there
+         * is a sum to compare with; without one, by size and time here,
+         * the fresh review's finding 6.) */
         char srel[TJ_PATH_MAX];
         if (rel_path(j, id, false, srel, sizeof srel) < 0)
             return journal_ok(e, set_aside(j, id, TJ_REASON_ERROR, ENAMETOOLONG, 0, 0));
@@ -2005,7 +2007,12 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
     /* (A folder an undo keeps was there before the job: it is made again
      * here and its contents go back one by one; renamed away whole, it
      * would leave the place it was in before the job.) */
-    if (j->op == TJ_MOVE && e->same_volume[it->top] && !it->keep) {
+    /* Nor does an undo move a folder back whole (the fresh review,
+     * finding 2): files changed or put in it since would go along
+     * unchecked. It is made, its files go back one by one, each checked,
+     * and what is left keeps the folder where it is (a kept source). */
+    if (j->op == TJ_MOVE && e->same_volume[it->top] && !it->keep &&
+        !((j->flags & TJ_UNDO) && it->kind == TJ_DIR)) {
         enum step s = move_rename(e, id, action);
         if (s != STEP_COPY_INSTEAD)
             return s;

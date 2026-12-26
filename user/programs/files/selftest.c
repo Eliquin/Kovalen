@@ -1615,6 +1615,29 @@ static void test_jobs(void)
           j != NULL && j->made_count > 0 ? j->made[0] : "nothing");
     file_job_free(j);
 
+    /* The setting "verify copies" (TR6): the copy asks transferk to read
+     * it back; transferk's record of the job says so. */
+    j = transfer_job(at("jobs/in"), at("jobs/out"), false);
+    if (j != NULL) {
+        j->rename_clashes = true;
+        j->verify_copies = true;
+    }
+    CHECK(run_job(j) && j->made_count == 1 && j->tx_job != 0 && strcmp(j->made[0], "in (3)") == 0,
+          "a verified copy ran: %s", j != NULL && j->made_count > 0 ? j->made[0] : "nothing");
+    bool verified = false;
+    struct tx_job_record *records = NULL;
+    uint32_t record_count = 0;
+    if (j != NULL && tc_connect_name(&c, tk_name) == 0) {
+        if (tc_list(&c, &records, &record_count, &reply) == 0)
+            for (uint32_t r = 0; r < record_count; r++)
+                if (records[r].job == j->tx_job)
+                    verified = (records[r].flags & TJ_VERIFY) != 0;
+        free(records);
+        tc_close(&c);
+    }
+    CHECK(verified, "transferk was asked to verify the copy");
+    file_job_free(j);
+
     /* Into its own folder: "in - Copy", whatever the setting. */
     j = transfer_job(at("jobs/out/in"), at("jobs/out"), false);
     CHECK(run_job(j) && j->made_count == 1 && j->waiting == 0 &&
@@ -1628,7 +1651,7 @@ static void test_jobs(void)
         file_job_cancel(j);
         CHECK(file_job_cancelling(j), "the cancel is seen");
         CHECK(file_job_run(j) == -ECANCELED && j->report.cancelled && j->made_count == 0 &&
-              !exists(at("jobs/out/in (3)")), "a cancelled job did nothing");
+              !exists(at("jobs/out/in (4)")), "a cancelled job did nothing");
     }
     CHECK(j != NULL, "made the job to cancel");
     file_job_free(j);

@@ -15,7 +15,7 @@
 #include "transfer/journal.h"
 
 #define ERROR_MAX 4095                  /* errno values are small           */
-#define DEPTH_MAX 128                   /* "/x" per level in 256 bytes      */
+#define DEPTH_MAX TJ_DEPTH_MAX           /* "/x" per level in 256 bytes      */
 
 /* ------------------------------------------------------------ the rules -- */
 
@@ -658,7 +658,7 @@ int tj_set_old(struct tj_job *j, uint32_t id, const char *name)
     /* A job's own: a file it replaced. An undo's: given when it is made,
      * the file to put back from the Trash once this item has gone. */
     bool undo = j->flags & TJ_UNDO;
-    if (id >= j->count || !tj_name_ok(name) || tj_old_name(j, id) != NULL ||
+    if (id >= j->count || !tj_name_ok(name) || j->items[id].has_old ||
         (undo ? j->items[id].kind == TJ_DIR
               : j->items[id].state != TJ_DONE || !(j->items[id].done & TJ_DONE_REPLACED)))
         return -EINVAL;
@@ -678,7 +678,10 @@ int tj_set_old(struct tj_job *j, uint32_t id, const char *name)
     int err = pool_add(j, name, &offset);
     if (err < 0)
         return err;
+    if (j->old_count > 0 && id < j->olds[j->old_count - 1].id)
+        j->olds_unsorted = true;        /* (put right at the end of a replay) */
     j->olds[j->old_count++] = (struct tj_old){ id, offset };
+    j->items[id].has_old = true;
     struct line l = { .size = 0 };
     put_word(&l, "old");
     put_u64(&l, id);
@@ -687,12 +690,63 @@ int tj_set_old(struct tj_job *j, uint32_t id, const char *name)
     return 0;
 }
 
+/* O(1) for most items (has_old), O(log n) for the rest: called per item
+ * by the undo planner, and a journal may name a million old files (the
+ * fresh review found the scan quadratic). */
 const char *tj_old_name(const struct tj_job *j, uint32_t id)
 {
+    if (id >= j->count || !j->items[id].has_old)
+        return NULL;
+    if (!j->olds_unsorted) {
+        uint32_t lo = 0, hi = j->old_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (j->olds[mid].id < id)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo < j->old_count && j->olds[lo].id == id ? j->pool + j->olds[lo].name : NULL;
+    }
     for (uint32_t i = 0; i < j->old_count; i++)
         if (j->olds[i].id == id)
             return j->pool + j->olds[i].name;
     return NULL;
+}
+
+/* Sorted once a replay is done (ids are unique: tj_set_old). A heap
+ * sort: in place, O(n log n), and Kovalen's libc has no qsort. */
+static void sift_down(struct tj_old *o, uint32_t at, uint32_t n)
+{
+    for (;;) {
+        uint32_t big = at, l = 2 * at + 1, r = l + 1;
+        if (l < n && o[l].id > o[big].id)
+            big = l;
+        if (r < n && o[r].id > o[big].id)
+            big = r;
+        if (big == at)
+            return;
+        struct tj_old t = o[at];
+        o[at] = o[big];
+        o[big] = t;
+        at = big;
+    }
+}
+
+static void olds_sort(struct tj_job *j)
+{
+    uint32_t n = j->old_count;
+    if (j->olds_unsorted && n > 1) {
+        for (uint32_t i = n / 2; i-- > 0;)
+            sift_down(j->olds, i, n);
+        for (uint32_t end = n - 1; end > 0; end--) {
+            struct tj_old t = j->olds[0];
+            j->olds[0] = j->olds[end];
+            j->olds[end] = t;
+            sift_down(j->olds, 0, end);
+        }
+    }
+    j->olds_unsorted = false;
 }
 
 int tj_set_left(struct tj_job *j, uint32_t id, enum tj_reason reason, int error)
@@ -1198,5 +1252,6 @@ int tj_replay(struct tj_job *j, const char *data, size_t size, bool *truncated,
         tj_free(j);
         return err;
     }
+    olds_sort(j);
     return 0;
 }

@@ -97,6 +97,8 @@ enum {
     MSG_SAVE_SUMS,          /* Save checksums: the Save dialog              */
     MSG_CHOOSER,            /* its answers (KUI_WHAT_CHOSEN, _SAVED)        */
     MSG_CHECK,              /* Check a folder: the Open dialog for a list   */
+    MSG_ALLOW,              /* an agent's job: the person's yes (TR6)       */
+    MSG_DENY,               /* ... and no                                   */
     /* A nav item or a segment sends 1, not its .value: each has a
      * message of its own. */
     MSG_SECTION_FIRST = 0x100,                       /* + enum tw_section */
@@ -210,6 +212,9 @@ void tw_set_filter(struct transfers *t, uint8_t filter);
  * the notice (its words and which rule). 0 or the request's error. */
 int  tw_pause_resume(struct transfers *t);
 int  tw_cancel(struct transfers *t);
+/* An agent's job (TX_ASKING, TR6): the person's yes or no to the chosen
+ * job. -EINVAL: the chosen job doesn't wait for one. */
+int  tw_answer(struct transfers *t, bool allow);
 /* TR5. tw_ask asks `what` about the chosen job (nothing sent); tw_cancel_
  * remove cancels it and undoes what it made; tw_undo undoes an ended job.
  * Each closes the question. */

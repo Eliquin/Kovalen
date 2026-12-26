@@ -45,6 +45,7 @@ void system_prefs_read(struct settings *s, struct system_prefs *p)
                              SYSTEM_AGENTS_ASK);
     p->name_clash = pick(s, "files", "name_clash", system_name_clash_names, 2,
                          SYSTEM_CLASH_ASK);
+    p->verify_copies = s != NULL && settings_get_bool(s, "files", "verify_copies", false);
 }
 
 /* The index of `day` (an ISO weekday) in system_week_start_days; 0
@@ -89,6 +90,7 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
     PUT(settings_set_string(s, "agents", "requests",
                             system_agent_requests_names[p->agent_requests]));
     PUT(settings_set_string(s, "files", "name_clash", system_name_clash_names[p->name_clash]));
+    PUT(settings_set_bool(s, "files", "verify_copies", p->verify_copies));
 #undef PUT
     return err;
 }
@@ -117,4 +119,13 @@ uint8_t system_name_clash_load(void)
     system_prefs_read(s, &p);           /* NULL reads as the defaults */
     settings_close(s);
     return p.name_clash;
+}
+
+bool system_verify_copies_load(void)
+{
+    struct system_prefs p;
+    struct settings *s = settings_open(SYSTEM_PREFS_DOMAIN);
+    system_prefs_read(s, &p);           /* NULL reads as the defaults */
+    settings_close(s);
+    return p.verify_copies;
 }

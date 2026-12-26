@@ -1097,7 +1097,7 @@ static struct desk_job *transfer(const char *const *paths, size_t count, const c
     }
     /* The person's choice for a name that is taken, read now (TR4). */
     bool rename = system_name_clash_load() == SYSTEM_CLASH_RENAME;
-    struct desk_job *j = jobs_add(paths, count, dest, move, rename);
+    struct desk_job *j = jobs_add(paths, count, dest, move, rename, system_verify_copies_load());
     if (j == NULL) {
         message_box(what, "There isn't enough memory to start the copy.", "info");
         return NULL;

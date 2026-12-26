@@ -136,6 +136,14 @@ static void head_view(kui_ui *ui, struct transfers *t, const struct tx_job_recor
             kui_button(ui, "Remove from history", KUI_KEY("forget"), .msg = MSG_FORGET,
                        .width = KUI_FIT, .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
                        .tooltip = "Its record goes; the files stay as they are");
+        } else if (job->state == TX_ASKING) {
+            /* An agent's job: only the person answers (TR6). */
+            kui_button(ui, "Allow", KUI_KEY("allow"), .msg = MSG_ALLOW, .width = KUI_FIT,
+                       .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
+                       .tooltip = "Let it run, with your rights, on exactly these paths");
+            kui_button(ui, "Deny", KUI_KEY("deny"), .msg = MSG_DENY, .width = KUI_FIT,
+                       .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY,
+                       .tooltip = "It won't run; nothing is done");
         } else {
             if (s != TW_WAITING)
                 kui_button(ui, job->state == TX_PAUSED ? "Resume" : "Pause", KUI_KEY("pause"),
@@ -175,6 +183,12 @@ static void head_view(kui_ui *ui, struct transfers *t, const struct tx_job_recor
         card(ui, kui_key("items"), "Items", items);
         card(ui, kui_key("size"), "Size", size);
     }
+    if (job->state == TX_ASKING)
+        kui_text(ui, "Nothing has been done yet: an agent asked for this job. It is inside "
+                 "the agent's folder grants, and is checked against them again when you "
+                 "allow it; it then runs with your rights on exactly these paths.",
+                 KUI_KEY("asking"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .color = KUI_TOKEN(KUI_C_AGENT));
     if (job->state == TX_PAUSED && job->text[0] != '\0')
         kui_text(ui, job->text, KUI_KEY("why"), .width = KUI_GROW, .flags = KUI_WRAP,
                  .color = KUI_TOKEN(job->pause_error != 0 ? KUI_C_WARNING : KUI_C_TEXT_2));
@@ -595,6 +609,8 @@ void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
     switch (m->msg) {
     case MSG_PAUSE:        tw_pause_resume(t); break;
     case MSG_CANCEL:       tw_cancel(t); break;
+    case MSG_ALLOW:        tw_answer(t, true); break;
+    case MSG_DENY:         tw_answer(t, false); break;
     case MSG_ASK_CANCEL:   tw_ask(t, TW_ASK_CANCEL); break;
     case MSG_CANCEL_REMOVE: tw_cancel_remove(t); break;
     case MSG_ASK_UNDO:     tw_ask(t, TW_ASK_UNDO); break;

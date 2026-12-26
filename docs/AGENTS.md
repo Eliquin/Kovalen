@@ -552,7 +552,12 @@ entry has the numbers.
   all of those stay shut.
 - **Approvals for one operation**: today an agent asks for a grant (section
   2.4), not for a single operation as it happens (FR-06's "ask before
-  this delete"); that waits for named tools (K429).
+  this delete"); that waits for named tools (K429). The first service
+  ready for it is transferk (docs/TRANSFERS.md section 16, TR6): an
+  agent's copy, move, delete or check is checked against its FOLDER
+  grants, waits as "asking" until the person presses Allow or Deny in
+  Transfers, and runs paused after a restart. It is reachable once an
+  agent can be given transferk's port as a tool.
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
 - **The records' chain is anchored only for the current start** (G8c,

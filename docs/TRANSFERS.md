@@ -206,19 +206,20 @@ file system and the FAT32 test disk.
 - **Apps** use a small client library (`user/transfer/client.h`, TR2;
   in the SDK with TR4): start a job, watch it, decide, pause, cancel.
   The same calls are bound for Lua, C# and Rust like kui's.
-- **Settings > Files > Transfers:** verify copies by default; the
-  default rule for conflicts; "when all jobs are done: nothing / notify".
+- **Settings > Storage > Copying and moving** (TR4, TR6; section 16):
+  what a taken name does, and "Verify copies". "When all jobs are done:
+  notify" is left out on purpose (K821).
 
 ## 6. A home for people and AI (docs/AI.md 3.1)
 
 - **Honest machine-readable state.** Every job, file and reason can be
   read as JSON (`transfer list --json`, the client library).
-- **Narrow permissions.** An agent may queue a job only for paths its
-  grants cover (docs/AGENTS.md). Anything that destroys or replaces
-  (Replace, delete, the original of a move) needs the person's yes,
-  unless a grant names it. Each agent's job is marked with the agent's
-  name in the window. The person can pause or stop it, and it is in the
-  action records.
+- **Narrow permissions.** An agent may ask for a job only for paths its
+  grants cover (docs/AGENTS.md), and every agent's job waits for the
+  person's yes before anything is done (section 16). Each agent's job
+  is marked with the agent in the window. The person can pause or stop
+  it; the agent can't resume what the person paused. Action records in
+  the kernel's agent log are later (K818).
 - **Clear refusals.** A refused job or file says which rule refused it.
 - **Undo** (section 4).
 
@@ -231,8 +232,9 @@ file system and the FAT32 test disk.
 - Requests come over a port. The kernel records each message's sender:
   its pid, account and agent (K1, `SYS_PORT_RECEIVE_WHO`), taken when the
   message is sent, so a program can't claim to be someone else. transferk
-  serves only its own account; an agent of the person may only look
-  until TR6 (section 12). Its port is never published by name: the
+  serves only its own account; an agent of the person may look, ask
+  for a job (which waits for the person's yes) and control its own
+  jobs (TR6, section 16). Its port is never published by name: the
   desktop hands it out (section 12).
 - Paths are canonicalised (`path_resolve`). A folder is never copied into
   itself. A volume is never moved. Every `paste_problem` rule stays.
@@ -1128,4 +1130,143 @@ differ or are missing listed, with progress and pause like any other job.
    every handle and changes nothing), the journal fuzzer with check
    rules; fourteen mutations caught.
 5. A fresh review.
+   Done (26 December 2026): a fresh agent that hadn't seen the plan
+   read steps 1-4 (journal, engine, undo.c, the service, the window).
+   Each claim was checked against the code:
 
+   | # | Claim | Verdict | What changed |
+   |---|-------|---------|--------------|
+   | 1 | Reading the journals at start can add a 65th job (an ended undo put back) past the table | True (UBSan showed the write past `jobs[64]`) | The ended job is placed in the table before its put-back starts; a host test plants 63 journals beside it and checks the table stays at 64 |
+   | 2 | The undo of a move renames a folder back whole, so a file changed inside it since goes back unchecked | True | An undo moves folders back by their files, each checked; a folder that keeps something new stays (a kept source). Host test: a folder moved whole, a file in it changed and one added |
+   | 3 | The put-back planner allocates a 256-byte key per item and `tj_old_name` scans: a big job is 256 MiB and quadratic | True | One key per member, a merge sort, and old names found by a flag per item and a binary search (sorted once after a replay, a heap sort in place). Host test: 200 000 replaced files given in the worst order read back and found in under 20 s (over 20 s before) |
+   | 4 | `tu_item_path` stops at 64 levels, but a job may have 128: the deepest files drop silently out of checksum lists and put-backs | True | The chain is as deep as the journal allows (`TJ_DEPTH_MAX`, shared now); a deeper one is refused loudly. Host test at 120 levels |
+   | 5 | Cancel-and-remove of a move across disks leaves a copy made just before the cancel | True, narrow: only a file between its copy and the deletion of its source, or a source that couldn't be deleted | Debt K819 |
+   | 6 | An undo across disks of a file with no checksum (made before sums) moves it back unchecked | True | Without a sum, the size and time are checked; a changed file is left as CHANGED. Host test |
+   | 7 | Between the check and the delete or move back, a program can still change the file | True, low: the same window as any check-then-act on a file system without file identity | Debt K820 (with K4's identity work) |
+   | 8 | An agent reading `TX_SUMS` / `TX_LEFT` of a big job costs the service time | True but harmless: both are paged (`TX_ITEMS_PER_CALL`) and read-only | Noted here |
+   | 9 | The window's Undo and "Remove what it made" act on the job chosen when pressed, which may not be the one the question was about | True | They act only on the job asked about; otherwise "the question was about another job. Ask again." (`-ESTALE`). Window self-test |
+   | 10 | The `undone` mark on a job is kept in memory only | True but harmless: the undo's own journal names the job it undoes, so a restart finds it again | Noted here |
+
+   Every fix has a test that fails without it (mutation-checked).
+
+
+## 16. Agents' jobs and the settings (TR6)
+
+Decided while the owner was away (26 December 2026), as fits
+docs/AI.md 3.1 and docs/AGENTS.md: an agent asks, the person decides.
+
+**Reachable when tools come.** Today the kernel refuses an agent's
+`port_lookup` (docs/AGENTS.md section 8: a service's port is a named
+tool, K429), so no agent process can reach transferk yet: the desktop
+hands out transferk's port, and an agent can't reach the desktop.
+What follows is the service's side, complete and tested, ready for the
+day an agent is granted the transfer tool. It fails closed until then.
+
+**What an agent may ask.** A copy, move, delete or check
+(`TX_JOB_NEW` from a process the kernel marks as an agent,
+`SYS_PORT_RECEIVE_WHO`). Refused at once, each with its rule:
+- the Trash and Restore flags: the Trash is the person's
+  (`TX_RULE_AGENT`);
+- the person's setting `[agents] requests = never` (Settings > AI and
+  agents; `TX_RULE_AGENT`);
+- more than 4 jobs of one agent, or 16 of all agents together, waiting
+  for the person (`TX_RULE_TOO_MANY`); the rest of the 64-job table stays
+  the person's, and an agent's ask never pushes the person's history (and
+  its undo) out of it;
+- an agent that isn't one of the person's, running
+  (`AGENT_LIST` must show it `AGENT_STATE_ACTIVE`; `TX_RULE_GRANTS`);
+- a path its folder grants don't cover (`TX_RULE_GRANTS`). transferk
+  reads the agent's FOLDER grants (`AGENT_GRANTS`): every source needs
+  read; a move's or delete's sources need write; the destination needs
+  write; a check's list needs read. A grant covers its folder and what
+  is beneath it ("/" covers all; "/a/src" doesn't cover "/a/srcx").
+  Each path is looked up from the grant as the kernel judges a grant:
+  transferk opens the granted folder with FILE_NO_LINKS and looks the
+  path up beneath it, so no link and no other disk mounted inside the
+  grant may be on the way (each source's folder and a source that is
+  another disk's top, the destination, the list's folder). A grant that
+  has run out (a timed one the kernel hasn't removed yet) counts for
+  nothing.
+
+**The person's yes.** An accepted request becomes a job in the new
+state `TX_ASKING`: nothing is done, no journal is written, the panel
+counts it and the Transfers window shows "An agent asks to copy ..."
+with Allow and Deny (person-only controls, `KUI_PERSON_ONLY`). The
+answers are the new requests `TX_ALLOW` and `TX_DENY`, which only the
+person (not an agent) may send:
+- Allow checks the grants again (one may have been taken away since),
+  then writes and syncs the journal and queues the job. If they no
+  longer cover it, the job ends "Not started: ..." with the reason.
+- Deny ends it "You said no." Nothing was done, so it can't be undone.
+- The agent may withdraw its own asking job (`TX_CANCEL`): "The agent
+  withdrew it."
+Asking jobs are kept in memory only: a restart forgets them, and the
+agent asks again.
+
+**After the yes.** The job runs with the person's rights (transferk is
+the person's), marked with the agent everywhere it is shown. The agent
+may pause, resume and cancel its own jobs, never another's and never
+the person's; its resume checks its grants again. Forgetting a job is
+the person's: what an agent did stays on record, with its undo, until
+the person forgets it. What the person paused, the agent can't resume.
+Every few seconds transferk holds (pauses) the running or queued jobs
+of an agent that is no longer running (stopped, or no longer the
+person's); only the person resumes those. A grant taken away from a
+running agent is caught at the yes, not mid-job (K818). A journal of an agent's job read back after
+a restart loads paused ("an agent's job waits for you after a
+restart"), and no agent may control it, or an ended one, any more
+(agent numbers come again after a boot). If a file with an asking job's
+number appears in the transfers folder before the yes, Allow refuses
+and leaves the file alone.
+
+**What is left for later.** transferk checks the paths when the agent
+asks and again at the yes, then works as the person. The stronger form
+- the worker acting as the agent, so the kernel judges every path as
+it does for the agent itself - needs handles passed between processes
+(K818). transferk doesn't write the kernel's action records yet (a
+reviewed kernel call is needed, K818); the job's own record keeps the
+agent, and the window and `transfer list --json` show it.
+
+**The fresh review of TR6** (26 December 2026; a fresh agent that hadn't
+seen the plan; each claim checked against the code):
+
+| # | Claim | Verdict | What changed |
+|---|-------|---------|--------------|
+| 1 | Grants were checked by name, but the kernel's grant covers one file system: a disk mounted inside a granted folder passed | True | Paths are looked up beneath the granted folder (FILE_NO_LINKS, the kernel refuses a mount point on the way); host test with a disk mounted inside the grant |
+| 2 | An agent asking and withdrawing again and again pushed the person's ended jobs, and their undo, out of the table; asking jobs of many agents could fill it | True | An agent's ask never removes the person's jobs (only never-started asks go first); 16 asks of all agents at most; host tests (a full table; four agents) |
+| 3 | An ended agent job read back after a restart wasn't marked, so a new agent with the same number could act on it | True | Ended ones are marked too; host test |
+| 4 | An agent could forget its own ended jobs, removing the only record of what it did and the person's undo | True (a design point) | Forget is the person's; host test |
+| 5 | A timed grant that had run out still counted until the kernel's next round | True | transferk skips it (built; no host test: it is transferk's own code) |
+| 6 | An agent's resume checked nothing | True | Its grants are checked again; host test |
+| 7 | A file with an asking job's number, made before the yes, was appended to (and removed on an error); the hold paused a stopping job again each tick | True, low; the second harmless (pausing is idempotent) | Allow refuses and leaves the file; host test |
+
+Each fix but 5 has a test that fails without it (mutation-checked).
+
+**Settings.** Settings > Storage > Copying and moving has:
+- "When a name is taken": ask or rename (`[files] name_clash`, TR4);
+- "Verify copies" (`[files] verify_copies`, off by default, the
+  owner's TR5 choice "moves always, copies opt-in"): Files and the
+  desktop read each copy back and compare its BLAKE2b with the
+  original's. The `transfer` command keeps its own `--verify`, so a
+  script does the same on every machine.
+"When all jobs are done: nothing / notify" from section 5 is left out
+on purpose: the panel badge and the window already show it, and
+Kovalen has no notification centre yet (K821).
+
+**Tests.** Host: the service's agent rules (68 checks: grants, write
+rights, links on the destination and on a source, a prefix that isn't
+a folder, the setting, the 4-job limit, Allow and Deny by the person
+only, a grant taken away before the yes, withdraw, the person's pause,
+the hold, ownership, a restart, and the review's points); twenty
+mutations caught (the person's
+pause, ownership, the reloaded mark, the re-check at Allow, the limit,
+the hold, the setting, the Trash flag, source and destination grants,
+the write right, a source's links). The window's self-test (Allow and
+Deny refused to an agent, sent for the person, a refusal's rule shown,
+a job that doesn't ask). Settings' self-test (the setting written and
+read back); Files' self-test (a verified copy: transferk's record of
+it has `TJ_VERIFY`). Not run in the OS: an agent process asking
+transferk end to end (no agent can reach it yet, above); the rules are the service library's, tested on
+the host with a fake system, and transferk's hooks (AGENT_LIST,
+AGENT_GRANTS, the links check, the setting) are new code that only the
+build checks.

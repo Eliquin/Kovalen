@@ -61,10 +61,13 @@ int tu_item_path(const struct tj_job *j, uint32_t id, bool dest, char *out, size
 {
     if (id >= j->count)
         return -EINVAL;
-    uint32_t chain[64];
+    /* As deep as the journal lets a job go (TJ_DEPTH_MAX): a deeper
+     * chain can't be in an accepted journal (the fresh review: 64 left
+     * the deepest files out of checksum lists and put-backs). */
+    uint32_t chain[TJ_DEPTH_MAX + 1];
     unsigned n = 0;
     for (uint32_t at = id; at != TJ_NONE; at = j->items[at].parent) {
-        if (n == 64)
+        if (n == TJ_DEPTH_MAX + 1)
             return -ENAMETOOLONG;
         chain[n++] = at;
     }
@@ -151,16 +154,32 @@ static int plan_add(struct tu_plan *p, const char *dest, uint32_t m, uint32_t *j
     return 0;
 }
 
-/* Members grouped by folder: sorted so each folder's members are one run
- * (a stable insertion sort by key; the lists are short). */
+/* Members grouped by folder: sorted so each folder's members are one run,
+ * in the order they came within it (a stable merge sort by key: a
+ * put-back may have a million members - the fresh review found the
+ * insertion sort here quadratic). */
 static int plan_grouped(struct tu_plan *p, char (*keys)[TJ_PATH_MAX], uint32_t *order, uint32_t n)
 {
-    for (uint32_t i = 1; i < n; i++)
-        for (uint32_t k = i; k > 0 && strcmp(keys[order[k]], keys[order[k - 1]]) < 0; k--) {
-            uint32_t t = order[k];
-            order[k] = order[k - 1];
-            order[k - 1] = t;
+    uint32_t *tmp = malloc((n ? n : 1) * sizeof *tmp);
+    if (tmp == NULL)
+        return -ENOMEM;
+    for (uint32_t width = 1; width < n; width *= 2) {
+        for (uint32_t lo = 0; lo < n; lo += 2 * width) {
+            uint32_t mid = lo + width < n ? lo + width : n;
+            uint32_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+            uint32_t a = lo, b = mid, o = lo;
+            while (a < mid && b < hi)
+                tmp[o++] = strcmp(keys[order[b]], keys[order[a]]) < 0 ? order[b++] : order[a++];
+            while (a < mid)
+                tmp[o++] = order[a++];
+            while (b < hi)
+                tmp[o++] = order[b++];
         }
+        memcpy(order, tmp, (size_t)n * sizeof *order);
+        if (width > n / 2)
+            break;
+    }
+    free(tmp);
     p->members = malloc((n ? n : 1) * sizeof *p->members);
     if (p->members == NULL)
         return -ENOMEM;
@@ -263,27 +282,38 @@ int tu_plan_put_back(const struct tj_job *undo, struct tu_plan *p)
             n++;
     if (n == 0)
         return 0;
-    char (*keys)[TJ_PATH_MAX] = malloc((size_t)undo->count * sizeof *keys);
+    /* One key per member, not per item (the fresh review: a million
+     * items' keys for one replaced file was 256 MiB). */
+    char (*keys)[TJ_PATH_MAX] = malloc((size_t)n * sizeof *keys);
     uint32_t *order = malloc((size_t)n * sizeof *order);
-    if (keys == NULL || order == NULL) {
+    uint32_t *item_of = malloc((size_t)n * sizeof *item_of);
+    if (keys == NULL || order == NULL || item_of == NULL) {
         free(keys);
         free(order);
+        free(item_of);
         return -ENOMEM;
     }
     uint32_t k = 0;
-    for (uint32_t i = 0; i < undo->count; i++) {
+    int err = 0;
+    for (uint32_t i = 0; i < undo->count && err == 0; i++) {
         if (tj_old_name(undo, i) == NULL || undo->items[i].state != TJ_DONE ||
             !(undo->items[i].done & (TJ_DONE_DELETED | TJ_DONE_MOVED)))
             continue;
         char path[TJ_PATH_MAX];
-        if (tu_item_path(undo, i, false, path, sizeof path) < 0)
-            continue;                   /* (can't be: the job used this path) */
-        folder_of(path, keys[i], TJ_PATH_MAX);
-        order[k++] = i;
+        err = tu_item_path(undo, i, false, path, sizeof path);  /* (the job used it) */
+        if (err == 0) {
+            folder_of(path, keys[k], TJ_PATH_MAX);
+            order[k] = k;
+            item_of[k++] = i;
+        }
     }
-    int err = plan_grouped(p, keys, order, k);
+    if (err == 0)
+        err = plan_grouped(p, keys, order, k);
+    for (uint32_t m = 0; err == 0 && m < p->member_count; m++)
+        p->members[m] = item_of[p->members[m]];
     free(keys);
     free(order);
+    free(item_of);
     if (err < 0)
         tu_plan_free(p);
     return err;

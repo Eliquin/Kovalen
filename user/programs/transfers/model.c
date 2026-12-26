@@ -40,7 +40,7 @@ void tw_notice(struct transfers *t, bool error, const char *format, ...)
 static void refused(struct transfers *t, int err, const struct tx_reply *r, const char *what)
 {
     static const char *const rules[] = {
-        [TX_RULE_NOT_YOURS] = "not yours", [TX_RULE_AGENT_LATER] = "agents may only look",
+        [TX_RULE_NOT_YOURS] = "not yours", [TX_RULE_AGENT] = "the person's to decide", [TX_RULE_GRANTS] = "outside the agent's grants",
         [TX_RULE_BAD_MESSAGE] = "bad request", [TX_RULE_BAD_PATH] = "bad path",
         [TX_RULE_INTO_ITSELF] = "into itself", [TX_RULE_TOO_MANY] = "too many",
         [TX_RULE_NO_JOB] = "no such job or file", [TX_RULE_NOT_NOW] = "not now",
@@ -60,7 +60,8 @@ enum tw_section tw_section_of(const struct tx_job_record *job)
 {
     switch (job->state) {
     case TX_RUNNING: return TW_RUNNING;
-    case TX_WAITING: return TW_WAITING;
+    case TX_WAITING:
+    case TX_ASKING:  return TW_WAITING;
     case TX_QUEUED:
     case TX_PAUSED:  return TW_QUEUED;
     default:         return TW_HISTORY;
@@ -416,6 +417,34 @@ int tw_pause_resume(struct transfers *t)
     return after(t, err, &r, type == TX_PAUSE ? "Pause" : "Resume");
 }
 
+int tw_answer(struct transfers *t, bool allow)
+{
+    t->ask = TW_ASK_NONE;
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job == NULL)
+        return -ENOENT;
+    if (job->state != TX_ASKING) {
+        tw_notice(t, true, "That job doesn't wait for your yes.");
+        return -EINVAL;
+    }
+    uint64_t id = job->job;
+    struct tx_reply r = { 0 };
+    int err = t->io.control(t->io.user, allow ? TX_ALLOW : TX_DENY, id, &r);
+    if (err < 0) {
+        refused(t, err, &r, allow ? "Allow" : "Deny");
+        if (t->connected)
+            refresh(t);
+        return err;
+    }
+    if (allow)
+        tw_notice(t, false, "Allowed: job %llu goes in the queue.", (unsigned long long)id);
+    else
+        tw_notice(t, false, "Denied: job %llu won't run.", (unsigned long long)id);
+    if (t->connected)
+        refresh(t);
+    return 0;
+}
+
 int tw_cancel(struct transfers *t)
 {
     t->ask = TW_ASK_NONE;
@@ -454,12 +483,30 @@ void tw_ask(struct transfers *t, enum tw_ask what)
     t->ask_job = job != NULL ? job->job : 0;
 }
 
-int tw_cancel_remove(struct transfers *t)
+/* The job a question was asked about, if it is still the one chosen: a
+ * destructive answer goes to that job only, never to one chosen since
+ * (the fresh review of TR5: the answer went to whatever was chosen). */
+static const struct tx_job_record *asked_about(struct transfers *t, enum tw_ask what,
+                                               const char *action, int *err)
 {
+    enum tw_ask asked = t->ask;
+    uint64_t about = t->ask_job;
     t->ask = TW_ASK_NONE;
     const struct tx_job_record *job = tw_chosen(t);
+    *err = job == NULL ? -ENOENT : 0;
+    if (job != NULL && (asked != what || about != job->job)) {
+        tw_notice(t, true, "%s: the question was about another job. Ask again.", action);
+        *err = -ESTALE;
+    }
+    return *err == 0 ? job : NULL;
+}
+
+int tw_cancel_remove(struct transfers *t)
+{
+    int asked;
+    const struct tx_job_record *job = asked_about(t, TW_ASK_CANCEL, "Cancel and remove", &asked);
     if (job == NULL)
-        return -ENOENT;
+        return asked;
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, TX_CANCEL_REMOVE, job->job, &r);
     return after(t, err, &r, "Cancel and remove");
@@ -493,10 +540,10 @@ int tw_check(struct transfers *t, const char *path)
 
 int tw_undo(struct transfers *t)
 {
-    t->ask = TW_ASK_NONE;
-    const struct tx_job_record *job = tw_chosen(t);
+    int asked;
+    const struct tx_job_record *job = asked_about(t, TW_ASK_UNDO, "Undo", &asked);
     if (job == NULL)
-        return -ENOENT;
+        return asked;
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, TX_UNDO, job->job, &r);
     if (err == 0)
@@ -729,6 +776,9 @@ void tw_job_title(const struct tx_job_record *job, char *out, size_t size)
     case TX_CANCELLED:
         snprintf(out, size, "Cancelled: %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
+    case TX_ASKING:
+        snprintf(out, size, "An agent asks to %s %s %s", verb(job->op, job->flags, 1), n, items);
+        break;
     default:
         snprintf(out, size, "Failed: %s %s %s", verb(job->op, job->flags, 1), n, items);
         break;
@@ -785,6 +835,7 @@ void tw_job_status(const struct tx_job_record *job, char *out, size_t size)
     case TX_WAITING:   snprintf(out, size, "%u wait for you", job->items_aside); return;
     case TX_FINISHED:  snprintf(out, size, "finished"); return;
     case TX_CANCELLED: snprintf(out, size, "cancelled"); return;
+    case TX_ASKING:    snprintf(out, size, "waits for your yes"); return;
     default:           snprintf(out, size, "failed"); return;
     }
 }

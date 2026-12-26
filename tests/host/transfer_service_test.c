@@ -607,8 +607,8 @@ static void test_who_may_ask(void)
     CHECK(hello(&agent) == 0);
     CHECK(ask(&agent, &list, sizeof list, -1) == 0);
     CHECK(job_new(&agent, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", NULL) == -EPERM &&
-          last.rule == TX_RULE_AGENT_LATER);
-    CHECK(control(&agent, TX_PAUSE, 1) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+          last.rule == TX_RULE_AGENT);
+    CHECK(control(&agent, TX_ALLOW, 1) == -EPERM && last.rule == TX_RULE_AGENT);
     struct tx_decide d = { .header = { .type = TX_DECIDE }, .job = 1, .decision = 4 };
     CHECK(ask(&agent, &d, sizeof d, -1) == -EPERM);
 
@@ -1038,7 +1038,8 @@ static void test_hostile_journals_at_start(void)
     CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 7, "/a/dst", true) == 0);
     CHECK(tj_add_source(&j, "/a/src") == 0);
     plant(7, &j, false);
-    /* 8: "an agent asked" - agents can't start jobs; a planted order. */
+    /* 8: "an agent asked": since TR6 an allowed agent's job has a
+     * journal; after a restart it waits for the person, like a delete. */
     CHECK(tj_init(&j, TJ_DELETE, TJ_ASK, 0, 8, "/", true) == 0);
     CHECK(tj_set_who(&j, ME, 7) == 0 && tj_add_source(&j, "/a/src") == 0);
     plant(8, &j, false);
@@ -1053,8 +1054,8 @@ static void test_hostile_journals_at_start(void)
 
     struct ts_service s;
     CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
-    CHECK(s.refused == 5);
-    CHECK(s.job_count == 1);
+    CHECK(s.refused == 4);
+    CHECK(s.job_count == 2);
     CHECK(s.next_id == 41);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
@@ -1065,7 +1066,8 @@ static void test_hostile_journals_at_start(void)
     struct tx_job_record r;
     CHECK(state_of(&p, 9, &r) == TX_PAUSED && marked_paused(9));
     CHECK(exists("/a/src/one.txt"));            /* nothing deleted by itself */
-    CHECK(state_of(&p, 8, NULL) == 0 && exists("/a/src"));
+    CHECK(state_of(&p, 8, &r) == TX_PAUSED && marked_paused(8) && exists("/a/src") &&
+          strstr(r.text, "an agent's job waits for you") != NULL);
     /* A journal made after the start is never appended to either. */
     size_t before40 = journal_bytes(40);
     f = jfile(41, true);
@@ -1390,7 +1392,7 @@ static void test_per_file_buttons(void)
     CHECK(folder != TJ_NONE && first != TJ_NONE && others == 2);
     CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == 0);         /* agents may look */
     /* Refusals, each with its rule. */
-    CHECK(file_act(&agent, job, first, TX_FILE_STOP) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+    CHECK(file_act(&agent, job, first, TX_FILE_STOP) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(file_act(&p, job, folder, TX_FILE_SKIP) == -EINVAL && last.rule == TX_RULE_NOT_ALLOWED);
     CHECK(file_act(&p, job, other[0], TX_FILE_STOP) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(file_act(&p, job, other[0], TX_FILE_UNDO) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
@@ -2211,7 +2213,7 @@ static void test_undo_in_service(void)
     CHECK(job_ref(&p, TX_UNDO, del, 0) == -EINVAL && strstr(last.text, "for good") != NULL);
     struct prog agent = program(&s, ME, 7, PID + 1);
     CHECK(hello(&agent) == 0);
-    CHECK(job_ref(&agent, TX_UNDO, copy, 0) == -EPERM && last.rule == TX_RULE_AGENT_LATER);
+    CHECK(job_ref(&agent, TX_UNDO, copy, 0) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(job_ref(&agent, TX_SUMS, copy, 0) == 0);              /* (reading is fine) */
     ts_stop(&s);
 
@@ -2404,6 +2406,49 @@ static void test_undo_puts_back(void)
             ts_stop(&s);
             /* Once: started again, nothing more is made. */
             CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0 && s.job_count == 3);
+            ts_stop(&s);
+            /* The fresh review (TR5, finding 1): the put-back made while
+             * the list is all but full at the start. The undo's journal,
+             * cut again and given the number 100, comes after 63 paused
+             * jobs: the list must never hold more than TX_JOBS_MAX. */
+            f = jfile(undo, false);
+            mark = f != NULL ? memmem(f->data, f->size, "\nundone ", 8) : NULL;
+            char *jobline = f != NULL ? memmem(f->data, f->size, "\njob ", 5) : NULL;
+            CHECK(mark != NULL && jobline != NULL);
+            if (mark != NULL && jobline != NULL) {
+                f->size = (size_t)(mark - f->data) + 1;
+                unsigned op, conflict, flags;
+                unsigned long long old_id;
+                int used = 0;
+                CHECK(sscanf(jobline + 1, "job %u %u %u %llu %n", &op, &conflict, &flags,
+                             &old_id, &used) == 4 && used > 0);
+                size_t head = (size_t)(jobline + 1 - f->data);
+                const char *rest = jobline + 1 + used;
+                size_t tail = f->size - (size_t)(rest - f->data);
+                char *data = malloc(f->size + 32);
+                CHECK(data != NULL);
+                if (data != NULL) {
+                    memcpy(data, f->data, head);
+                    int n = sprintf(data + head, "job %u %u %u 100 ", op, conflict, flags);
+                    memcpy(data + head + (size_t)n, rest, tail);
+                    for (uint64_t k = 1; k < 100; k++)
+                        (void)f_journal_remove(NULL, k);
+                    struct journal_file *g = jfile(100, true);
+                    g->data = data;
+                    g->size = head + (size_t)n + tail;
+                }
+            }
+            for (uint64_t k = 30; k < 30 + TX_JOBS_MAX - 1; k++) {
+                struct tj_job pj;
+                CHECK(tj_init(&pj, TJ_COPY, TJ_ASK, 0, k, "/other", true) == 0);
+                CHECK(tj_set_who(&pj, ME, 0) == 0 && tj_add_source(&pj, "/src/x.txt") == 0);
+                plant(k, &pj, true);
+            }
+            put_file(TRASH_FILES "/0", "old", 1600000000);
+            CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+            p = program(&s, ME, 0, PID);
+            CHECK(hello(&p) == 0);
+            CHECK(s.job_count == TX_JOBS_MAX && state_of(&p, 100, NULL) != 0);
         } else {
             CHECK(job_ref(&p, TX_UNDO, copy, 0) == 0);
             uint64_t undo = last.job;
@@ -2421,6 +2466,319 @@ static void test_undo_puts_back(void)
         trash_dir = "/trash";
         CHECK(shms_open() == 0);
     }
+}
+
+/* ------------------------------------------------ agents' jobs (TR6) -- */
+
+static struct ts_grant agent_table[4];
+static size_t agent_table_n;
+static bool agent_alive, agents_ask;
+
+static int f_agent_folders(void *ctx, uint32_t agent, struct ts_grant *out, size_t max,
+                           size_t *count)
+{
+    (void)ctx;
+    if (agent < 9 || agent > 13 || !agent_alive)
+        return -ESRCH;
+    size_t n = agent_table_n < max ? agent_table_n : max;
+    memcpy(out, agent_table, n * sizeof *out);
+    *count = agent_table_n;
+    return 0;
+}
+
+/* Another disk mounted here (as the kernel's BENEATH lookup sees it). */
+static const char *mount_point = "";
+
+static int f_beneath(void *ctx, const char *grant, const char *path)
+{
+    (void)ctx;
+    char part[TJ_PATH_MAX];
+    size_t n = strlen(path), from = strcmp(grant, "/") == 0 ? 1 : strlen(grant);
+    if (find(grant) == NULL)
+        return -ENOENT;
+    for (size_t i = from; i <= n; i++) {
+        if (path[i] != '/' && path[i] != '\0')
+            continue;
+        memcpy(part, path, i);
+        part[i] = '\0';
+        struct node *nd = find(part);
+        if (nd == NULL)
+            return -ENOENT;
+        if (nd->kind == TJ_LINK)
+            return -ELOOP;
+        if (i > strlen(grant) && strcmp(part, mount_point) == 0)
+            return -EXDEV;
+    }
+    return 0;
+}
+
+static bool f_agents_may_ask(void *ctx)
+{
+    (void)ctx;
+    return agents_ask;
+}
+
+static void grants_are(const char *read, const char *write)
+{
+    agent_table_n = 0;
+    if (read != NULL) {
+        snprintf(agent_table[agent_table_n].path, TJ_PATH_MAX, "%s", read);
+        agent_table[agent_table_n++].write = false;
+    }
+    if (write != NULL) {
+        snprintf(agent_table[agent_table_n].path, TJ_PATH_MAX, "%s", write);
+        agent_table[agent_table_n++].write = true;
+    }
+}
+
+static void test_agent_jobs(void)
+{
+    svc_world();
+    struct ts_os os = fake_os;
+    os.agent_folders = f_agent_folders;
+    os.beneath = f_beneath;
+    os.agents_may_ask = f_agents_may_ask;
+    agent_alive = true;
+    agents_ask = true;
+    grants_are("/a/src", NULL);
+    struct ts_service s;
+    CHECK(ts_init(&s, &os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    struct prog a = program(&s, ME, 9, PID + 1);
+    struct prog other = program(&s, ME, 5, PID + 2);
+    CHECK(hello(&p) == 0 && hello(&a) == 0 && hello(&other) == 0);
+    struct tx_job_record r;
+    uint64_t job = 0;
+
+    /* Outside its grants: the destination isn't written by any. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EACCES &&
+          last.rule == TX_RULE_GRANTS && strstr(last.text, "write grants") != NULL);
+    /* A move takes its source away: a read grant is not enough. */
+    grants_are("/a/src", "/a/dst");
+    CHECK(job_new(&a, TJ_MOVE, TJ_ASK, "/a/dst", "/a/src/one.txt", &job) == -EACCES &&
+          last.rule == TX_RULE_GRANTS);
+    CHECK(job_new(&a, TJ_DELETE, TJ_ASK, "", "/a/src/one.txt", &job) == -EACCES &&
+          last.rule == TX_RULE_GRANTS);
+    /* An agent that isn't running, or the person's setting: no. */
+    CHECK(job_new(&other, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -ESRCH &&
+          last.rule == TX_RULE_GRANTS);
+    agents_ask = false;
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EPERM &&
+          last.rule == TX_RULE_AGENT && strstr(last.text, "setting") != NULL);
+    agents_ask = true;
+    /* A path through a link: a grant is a real folder, so is the path. */
+    struct node *ln = make("/a/dst/ln", TJ_LINK);
+    CHECK(ln != NULL);
+    if (ln != NULL)
+        snprintf(ln->target, TJ_PATH_MAX, "%s", "/b");
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst/ln", "/a/src", &job) == -ELOOP &&
+          last.rule == TX_RULE_GRANTS && strstr(last.text, "link") != NULL);
+    drop(find("/a/dst/ln"));
+    /* An item reached through a link, inside a read grant: no either. */
+    ln = make("/a/src/ln", TJ_LINK);
+    CHECK(ln != NULL);
+    if (ln != NULL)
+        snprintf(ln->target, TJ_PATH_MAX, "%s", "/b");
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/ln/one.txt", &job) == -ELOOP &&
+          last.rule == TX_RULE_GRANTS && strstr(last.text, "item's path") != NULL);
+    drop(find("/a/src/ln"));
+    /* Another disk mounted inside a grant isn't granted (fresh review of
+     * TR6: the kernel's grant covers one file system). */
+    put_dir("/a/src/usb");
+    put_file("/a/src/usb/secret.txt", "s", 1700000000);
+    mount_point = "/a/src/usb";
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/usb/secret.txt", &job) == -EXDEV &&
+          last.rule == TX_RULE_GRANTS && strstr(last.text, "another disk") != NULL);
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/usb", &job) == -EXDEV);
+    mount_point = "";
+    drop(find("/a/src/usb/secret.txt"));
+    drop(find("/a/src/usb"));
+    /* A prefix is not a folder: /a/srcx is not inside /a/src. */
+    put_dir("/a/srcx");
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/srcx", &job) == -EACCES);
+
+    /* Inside: it waits for the person, and nothing happens meanwhile. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    for (int i = 0; i < 10; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    CHECK(state_of(&p, job, &r) == TX_ASKING && r.agent == 9 &&
+          strstr(r.text, "waits for your yes") != NULL);
+    CHECK(!exists("/a/dst/src") && jfile(job, false) == NULL);   /* memory only */
+    /* Only the person answers; nothing else moves it. */
+    CHECK(control(&a, TX_ALLOW, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(control(&p, TX_RESUME, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(job_ref(&p, TX_CANCEL_REMOVE, job, 0) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    CHECK(job_ref(&p, TX_SUMS, job, 0) == -EINVAL);
+    struct tx_decide d = { .header = { .type = TX_DECIDE }, .job = job, .decision = 1 };
+    CHECK(ask(&p, &d, sizeof d, -1) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+    /* A file planted with its number meanwhile: not appended to, not
+     * removed; still asking (fresh review of TR6). */
+    struct journal_file *planted = jfile(job, true);
+    planted->data = malloc(4);
+    memcpy(planted->data, "odd\n", 4);
+    planted->size = 4;
+    CHECK(control(&p, TX_ALLOW, job) == -EEXIST && state_of(&p, job, NULL) == TX_ASKING);
+    CHECK(jfile(job, false) != NULL && jfile(job, false)->size == 4 &&
+          memcmp(jfile(job, false)->data, "odd\n", 4) == 0);
+    (void)f_journal_remove(NULL, job);
+    CHECK(control(&p, TX_ALLOW, job) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(exists("/a/dst/src/one.txt") && jfile(job, false) != NULL);
+    CHECK(control(&p, TX_ALLOW, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
+
+    /* The person's no: cancelled, nothing done, nothing to undo. */
+    drop(find("/a/dst/src/one.txt"));
+    drop(find("/a/dst/src/two.txt"));
+    drop(find("/a/dst/src"));
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    CHECK(control(&p, TX_DENY, job) == 0);
+    CHECK(state_of(&p, job, &r) == TX_CANCELLED && strcmp(r.text, "You said no.") == 0 &&
+          !(r.history & TX_HISTORY_UNDOABLE));
+    CHECK(job_ref(&p, TX_UNDO, job, 0) < 0);
+    CHECK(!exists("/a/dst/src") && jfile(job, false) == NULL);
+    CHECK(control(&p, TX_FORGET, job) == 0 && state_of(&p, job, NULL) == 0);
+    /* Withdrawn by the agent itself. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    CHECK(control(&a, TX_CANCEL, job) == 0);
+    CHECK(state_of(&p, job, &r) == TX_CANCELLED && strstr(r.text, "withdrew") != NULL);
+    /* What an agent did stays on record until the person forgets it. */
+    CHECK(control(&a, TX_FORGET, job) == -EPERM && state_of(&p, job, NULL) == TX_CANCELLED);
+
+    /* At most 4 asks at once per agent. */
+    uint64_t asks[4];
+    for (int i = 0; i < 4; i++) {
+        CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &asks[i]) == 0);
+        asks[i] = last.job;
+    }
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EBUSY &&
+          last.rule == TX_RULE_TOO_MANY);
+    /* At most 16 asks of every agent together. */
+    struct prog more[4];
+    uint64_t asked_more[12];
+    int got = 0;
+    for (int k = 0; k < 4; k++) {
+        more[k] = program(&s, ME, 10 + (uint32_t)k, PID + 10 + k);
+        CHECK(hello(&more[k]) == 0);
+    }
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < 4; i++) {
+            CHECK(job_new(&more[k], TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+            asked_more[got++] = last.job;
+        }
+    CHECK(job_new(&more[3], TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EBUSY &&
+          last.rule == TX_RULE_TOO_MANY && strstr(last.text, "16") != NULL);
+    for (int i = 0; i < got; i++)
+        CHECK(control(&p, TX_DENY, asked_more[i]) == 0);
+    /* A grant taken back before the yes: checked again, not started. */
+    grants_are("/a/src", NULL);
+    CHECK(control(&p, TX_ALLOW, asks[0]) == -EACCES && last.rule == TX_RULE_GRANTS);
+    CHECK(state_of(&p, asks[0], &r) == TX_CANCELLED && strstr(r.text, "Not started") != NULL);
+    CHECK(!exists("/a/dst/src") && jfile(asks[0], false) == NULL);
+    for (int i = 1; i < 4; i++)
+        CHECK(control(&p, TX_DENY, asks[i]) == 0);
+    grants_are("/a/src", "/a/dst");
+
+    /* The person pauses an agent's job: the agent can't resume it. */
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    CHECK(control(&p, TX_ALLOW, job) == 0);
+    wait_gate();
+    CHECK(control(&p, TX_PAUSE, job) == 0);
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    CHECK(control(&a, TX_RESUME, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(control(&p, TX_RESUME, job) == 0 && reaches(&p, job, TX_FINISHED));
+    drop(find("/a/dst/src/one.txt"));
+    drop(find("/a/dst/src/two.txt"));
+    drop(find("/a/dst/src"));
+
+    /* The agent paused or stopped (Ctrl+Alt+Pause): its job is held. */
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    CHECK(control(&p, TX_ALLOW, job) == 0);
+    wait_gate();
+    agent_alive = false;
+    now += 1000;
+    ts_tick(&s);
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    CHECK(!exists("/a/dst/src/one.txt"));
+    agent_alive = true;
+    CHECK(control(&a, TX_RESUME, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    /* Its own job it may pause and cancel; not another's. */
+    uint64_t mine = job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    CHECK(control(&a, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(control(&a, TX_CANCEL, mine) == 0 && reaches(&p, mine, TX_CANCELLED));
+    /* The agent pauses its own job; its grant is taken back; its resume
+     * is checked again (fresh review of TR6). */
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
+    job = last.job;
+    CHECK(control(&p, TX_ALLOW, job) == 0);
+    wait_gate();
+    CHECK(control(&a, TX_PAUSE, job) == 0);
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    grants_are("/a/src", NULL);
+    CHECK(control(&a, TX_RESUME, job) == -EACCES && last.rule == TX_RULE_GRANTS);
+    grants_are("/a/src", "/a/dst");
+    CHECK(control(&a, TX_RESUME, job) == 0 && reaches(&p, job, TX_FINISHED));
+    drop(find("/a/dst/src/one.txt"));
+    drop(find("/a/dst/src/two.txt"));
+    drop(find("/a/dst/src"));
+
+    /* After a restart an agent's job waits for the person, and is no
+     * agent's to control (agents' numbers come again after a boot). */
+    ts_stop(&s);
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 60, "/b/dst", true) == 0);
+    CHECK(tj_set_who(&j, ME, 9) == 0 && tj_add_source(&j, "/a/srcx") == 0);
+    plant(60, &j, false);
+    /* An ended job of an agent: no agent's after a restart either. */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 61, "/b/dst", true) == 0);
+    CHECK(tj_set_who(&j, ME, 9) == 0 && tj_add_source(&j, "/a/srcx") == 0 &&
+          tj_set_walked(&j) == 0 && tj_set_end(&j, TJ_END_FINISHED) == 0);
+    plant(61, &j, false);
+    /* The rest of the table: the person's ended jobs (and their undo). */
+    for (uint64_t id = 100; id < 100 + TX_JOBS_MAX - 2; id++) {
+        CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, id, "/b/dst", true) == 0);
+        CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/a/srcx") == 0 &&
+              tj_set_walked(&j) == 0 && tj_set_end(&j, TJ_END_FINISHED) == 0);
+        plant(id, &j, false);
+    }
+    CHECK(ts_init(&s, &os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    a = program(&s, ME, 9, PID + 1);
+    CHECK(hello(&p) == 0 && hello(&a) == 0);
+    for (int i = 0; i < 5; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    CHECK(state_of(&p, 60, &r) == TX_PAUSED && r.agent == 9 && marked_paused(60));
+    CHECK(control(&a, TX_CANCEL, 61) == -EPERM && last.rule == TX_RULE_AGENT &&
+          strstr(last.text, "isn't this agent's") != NULL);
+    /* The table is full: an agent's ask pushes out none of the person's
+     * history (fresh review of TR6); the person's own new job does. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) < 0);
+    CHECK(jfile(61, false) != NULL && jfile(100, false) != NULL);
+    CHECK(control(&a, TX_RESUME, 60) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(control(&p, TX_RESUME, 60) == 0 && reaches(&p, 60, TX_FINISHED));
+    ts_stop(&s);
+    answer(&p, 0);
+    CHECK(shms_open() == 0);
 }
 
 int main(void)
@@ -2451,6 +2809,7 @@ int main(void)
     test_undo_in_service();
     test_undo_puts_back();
     test_check_in_service();
+    test_agent_jobs();
     fs_reset();
     os_reset();
     if (failures != 0) {

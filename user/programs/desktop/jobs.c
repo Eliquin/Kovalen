@@ -120,6 +120,7 @@ static void work(struct desk_job *j)
         }
         it->dest = j->dest;
         it->op = j->move ? TJ_MOVE : TJ_COPY;
+        it->flags = !j->move && j->verify_copies ? TJ_VERIFY : 0;      /* (moves always are) */
         if (tb_free_name(j->paths[i], j->dest, j->rename_clashes, picked[i])) {
             it->name = picked[i];       /* "x - Copy", or "x (2)" by the setting */
             it->conflict = TJ_KEEP_BOTH;
@@ -197,21 +198,21 @@ static void start_waiting(void)
 }
 
 static struct desk_job *add(const char *const *paths, size_t count, const char *dest,
-                           bool move, bool trash, bool rename_clashes);
+                           bool move, bool trash, bool rename_clashes, bool verify_copies);
 
 struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
-                          bool rename_clashes)
+                          bool rename_clashes, bool verify_copies)
 {
-    return add(paths, count, dest, move, false, rename_clashes);
+    return add(paths, count, dest, move, false, rename_clashes, verify_copies);
 }
 
 struct desk_job *jobs_add_trash(const char *const *paths, size_t count)
 {
-    return add(paths, count, "", true, true, false);
+    return add(paths, count, "", true, true, false, false);
 }
 
 static struct desk_job *add(const char *const *paths, size_t count, const char *dest,
-                           bool move, bool trash, bool rename_clashes)
+                           bool move, bool trash, bool rename_clashes, bool verify_copies)
 {
     if (count == 0)
         return NULL;
@@ -230,6 +231,7 @@ static struct desk_job *add(const char *const *paths, size_t count, const char *
     j->move = move;
     j->trash = trash;
     j->rename_clashes = rename_clashes;
+    j->verify_copies = verify_copies;
     report_init(&j->report);
     j->id = jobs.next_id++;
     if (jobs.next_id == 0)

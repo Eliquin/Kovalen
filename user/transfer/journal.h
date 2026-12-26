@@ -221,6 +221,7 @@ struct tj_item {
                                          * was there before the job - made
                                          * again where it goes back to, never
                                          * removed from where it is (TR5)   */
+    bool     has_old;                   /* an `old` record names it          */
 };
 
 /* A replaced file's name in the Trash (`old`). */
@@ -229,6 +230,8 @@ struct tj_old {
     uint32_t name;                      /* in the pool                      */
 };
 
+#define TJ_DEPTH_MAX  128               /* levels below a source ("/x" each
+                                         * in a 256-byte path)              */
 #define TJ_VOLUME_MAX 96                /* a volume's identity text, with '\0' */
 
 /* Records waiting to be written: the engine appends them to the file. */
@@ -268,6 +271,7 @@ struct tj_job {
     uint32_t sum_count, sum_capacity;
     struct tj_old *olds;
     uint32_t old_count, old_capacity;
+    bool     olds_unsorted;             /* not by id (tj_old_name scans)    */
     uint64_t undoes;                    /* an undo: the job it undoes (0)   */
     uint64_t undone_by;                 /* ended: the undo made for it (0)  */
     /* Counts kept up to date by every change. */

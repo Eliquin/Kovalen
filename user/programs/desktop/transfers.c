@@ -133,7 +133,7 @@ void transfers_read(void)
         if (h.type == TX_EV_PROGRESS && size == (long)sizeof(struct tx_progress)) {
             struct tx_progress p;
             memcpy(&p, data, sizeof p);
-            if (p.state < TX_QUEUED || p.state > TX_FAILED)
+            if (p.state < TX_QUEUED || p.state > TX_ASKING)
                 continue;               /* (hostile or newer: not shown) */
             tjobs_told(&tw.list, p.job, p.state);
             changed = true;

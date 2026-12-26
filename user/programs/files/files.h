@@ -210,6 +210,8 @@ struct file_job {
     char   (*dests)[FILE_PATH_MAX];     /* a transfer (an undo): each path's */
                                         /* own folder instead of dest; NULL: */
                                         /* dest for all (the job frees it)   */
+    bool     verify_copies;             /* a copy: read back ([files]
+                                         * verify_copies, TR6)               */
     bool     rename_clashes;            /* a transfer: a taken name gets     */
                                         /* "(2)" at once ([files] name_clash */
                                         /* = rename); false: those wait      */

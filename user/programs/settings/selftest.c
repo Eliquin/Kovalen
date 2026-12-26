@@ -455,12 +455,15 @@ static void test_system_prefs(void)
     p.temperature = SYSTEM_TEMP_FAHRENHEIT;
     p.agent_requests = SYSTEM_AGENTS_NEVER;
     p.name_clash = SYSTEM_CLASH_RENAME;
+    CHECK(!p.verify_copies);                        /* (copies opt-in) */
+    p.verify_copies = true;
     CHECK_EQ(system_prefs_write(st, &p), 0);
     system_prefs_read(st, &back);
     CHECK(memcmp(&p, &back, sizeof p) == 0);
     CHECK(strcmp(settings_get_string(st, "appearance", "accent", ""), "graphite") == 0);
     CHECK(strcmp(settings_get_string(st, "regional", "week_start", ""), "sunday") == 0);
     CHECK(strcmp(settings_get_string(st, "files", "name_clash", ""), "rename") == 0);
+    CHECK(settings_get_bool(st, "files", "verify_copies", false));
 
     /* each bad field refused, and nothing of it written */
     struct system_prefs bad[9];

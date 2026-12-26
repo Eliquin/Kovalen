@@ -218,6 +218,7 @@ static void run_transfer(struct file_job *job, struct tc_client *c)
         it->source = job->paths[i];
         it->dest = dest;
         it->op = job->move ? TJ_MOVE : TJ_COPY;
+        it->flags = !job->move && job->verify_copies ? TJ_VERIFY : 0;   /* (moves always are) */
         /* An Undo: the old names. A copy into its own folder ("x - Copy")
          * or the person's "rename" setting: a free name picked now (a
          * folder too: "x (2)", never merged into the one there). Those

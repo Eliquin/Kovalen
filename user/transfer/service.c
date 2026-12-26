@@ -122,6 +122,13 @@ struct ts_job {
     uint8_t  op, conflict;
     uint32_t flags;
     uint32_t agent;
+    bool     asked;                     /* an agent's, never allowed: no
+                                         * journal, nothing done (TR6)    */
+    bool     reloaded;                  /* an agent's, read back after a
+                                         * restart: no agent's any more  */
+    bool     person_paused;             /* paused by the person, or held
+                                         * with its agent: an agent may
+                                         * not resume it                  */
     char     dest[TJ_PATH_MAX];
     char   (*sources)[TJ_PATH_MAX];
     uint32_t source_count;
@@ -633,22 +640,30 @@ static struct ts_job *job_new(struct ts_service *s, uint64_t id)
 
 /* Room for `n` more jobs: the oldest ended ones go if the list is full
  * (never `keep`: the job being undone). */
-static bool make_room_for(struct ts_service *s, uint32_t n, const struct ts_job *keep)
+/* Room for `n` more jobs: ended ones go, oldest first - first those an
+ * agent asked for that never ran (no journal, nothing done), then, for
+ * the person (`for_agent` false), any ended job. An agent's ask never
+ * pushes out the person's history and its undo (fresh review of TR6). */
+static bool make_room_for(struct ts_service *s, uint32_t n, const struct ts_job *keep,
+                          bool for_agent)
 {
-    for (uint32_t i = 0; s->job_count + n > TX_JOBS_MAX && i < s->job_count;) {
-        if (ended(s->jobs[i]) && s->jobs[i] != keep) {
-            s->os->journal_remove(s->os->ctx, s->jobs[i]->id);
-            drop_job(s, i);
-        } else {
-            i++;
+    for (int pass = 0; pass < (for_agent ? 1 : 2); pass++)
+        for (uint32_t i = 0; s->job_count + n > TX_JOBS_MAX && i < s->job_count;) {
+            struct ts_job *job = s->jobs[i];
+            if (ended(job) && job != keep && (pass == 1 || job->asked)) {
+                if (!job->asked)
+                    s->os->journal_remove(s->os->ctx, job->id);
+                drop_job(s, i);
+            } else {
+                i++;
+            }
         }
-    }
     return s->job_count + n <= TX_JOBS_MAX;
 }
 
-static bool make_room(struct ts_service *s)
+static bool make_room(struct ts_service *s, bool for_agent)
 {
-    return make_room_for(s, 1, NULL);
+    return make_room_for(s, 1, NULL, for_agent);
 }
 
 /* The next job number: one no journal file has (a file made since we
@@ -715,7 +730,7 @@ static int queue_built(struct ts_service *s, struct tj_job *built)
 static int queue_plan(struct ts_service *s, const struct tj_job *from, const struct tu_plan *p,
                       const struct ts_job *keep, uint64_t *first)
 {
-    if (!make_room_for(s, p->job_count, keep))
+    if (!make_room_for(s, p->job_count, keep, false))
         return -EBUSY;
     uint32_t before = s->job_count;
     int err = 0;
@@ -1135,7 +1150,7 @@ static uint8_t history_of(const struct ts_job *job)
         h |= TX_HISTORY_UNDO;
     else if (job->undone_by != 0)
         h |= TX_HISTORY_UNDONE;
-    if (!undo && job->undone_by == 0 && ended(job) && job->op != TJ_DELETE &&
+    if (!undo && job->undone_by == 0 && ended(job) && !job->asked && job->op != TJ_DELETE &&
         job->op != TJ_CHECK && !(job->flags & TJ_RESTORE))
         h |= TX_HISTORY_UNDOABLE;
     if (job->remove_after)
@@ -1286,8 +1301,175 @@ static const char *trash_rules(const struct ts_service *s, const struct tx_job_n
     return NULL;
 }
 
+/* ------------------------------------------------------ agents (TR6) -- */
+
+/* Is `path` the folder `grant` or beneath it? (Both clean and absolute.) */
+static bool covered_by(const char *grant, const char *path)
+{
+    if (strcmp(grant, "/") == 0)
+        return true;
+    size_t n = strlen(grant);
+    return strncmp(grant, path, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+/* Does a grant with the right cover `path` (by name alone)? */
+static bool covered_by_any(const struct ts_grant *g, size_t count, const char *path, bool write)
+{
+    for (size_t i = 0; i < count; i++)
+        if ((g[i].write || !write) && covered_by(g[i].path, path))
+            return true;
+    return false;
+}
+
+/* Is `path` inside a grant with the right (`write` too, if asked), and
+ * reached from it as the kernel would judge (no link, no other disk on
+ * the way)? Every covering grant is tried: a folder on another disk may
+ * have a grant of its own. 0, or why not: -EACCES (no grant covers it),
+ * else the last grant's refusal (-ELOOP, -EXDEV, -ENOENT). */
+static int granted(struct ts_service *s, const struct ts_grant *g, size_t count,
+                   const char *path, bool write)
+{
+    int err = -EACCES;
+    for (size_t i = 0; i < count; i++) {
+        if ((!g[i].write && write) || !covered_by(g[i].path, path))
+            continue;
+        err = s->os->beneath(s->os->ctx, g[i].path, path);
+        if (err == 0)
+            return 0;
+    }
+    return err;
+}
+
+/* The folder `path` is in ("/" for "/x"). */
+static void folder_of(const char *path, char *out, size_t size)
+{
+    copy_text(out, size, path);
+    char *slash = strrchr(out, '/');
+    if (slash == out)
+        slash[1] = '\0';
+    else if (slash != NULL)
+        *slash = '\0';
+}
+
+/* An agent's job, against its folder grants (docs/AGENTS.md section 2):
+ * every source read (written for a move or a delete: it goes), the
+ * destination written (a check's list read). A grant is a resolved
+ * folder, so each path must be its real one: no link on the way (the
+ * last part of a source may be one: it is copied or deleted as a link,
+ * never followed). NULL, or why not (and *rule, *err). */
+static const char *agent_grants_cover(struct ts_service *s, uint32_t agent, uint8_t op,
+                                      const char *dest, const char *const *sources,
+                                      uint32_t n, uint32_t *rule, int *err)
+{
+    static struct ts_grant grants[TS_GRANTS_MAX];       /* (main thread only) */
+    size_t count = 0;
+    *rule = TX_RULE_GRANTS;
+    *err = s->os->agent_folders(s->os->ctx, agent, grants, TS_GRANTS_MAX, &count);
+    if (*err < 0)
+        return "The agent isn't one of yours that is running.";
+    if (count > TS_GRANTS_MAX)
+        count = TS_GRANTS_MAX;
+    char folder[TJ_PATH_MAX];
+    bool goes = op == TJ_MOVE || op == TJ_DELETE;
+    /* A source's folder is checked (the source itself may be a link: it
+     * is copied as one); the destination itself; a check's list's folder. */
+    for (uint32_t i = 0; i < n; i++) {
+        folder_of(sources[i], folder, sizeof folder);
+        /* (a source that is a granted folder itself: that folder) */
+        const char *at = covered_by_any(grants, count, folder, goes) ? folder : sources[i];
+        int e = covered_by_any(grants, count, sources[i], goes) ? granted(s, grants, count, at, goes)
+                                                               : -EACCES;
+        /* The source itself may be another disk's top (it may be a link:
+         * copied as one, so only another disk refuses it here). */
+        if (e == 0 && at != sources[i] && granted(s, grants, count, sources[i], goes) == -EXDEV)
+            e = -EXDEV;
+        if (e < 0) {
+            *err = e;
+            return e == -EACCES ? (goes ? "An item to move or delete is outside the agent's write grants."
+                                        : "An item to copy is outside the agent's read grants.")
+                 : e == -ELOOP  ? "An item's path goes through a link: give its real path."
+                 : e == -EXDEV  ? "An item is on another disk inside the grant: that disk isn't granted."
+                                : "An item's folder isn't there.";
+        }
+    }
+    if (op == TJ_DELETE)
+        return NULL;
+    if (op == TJ_CHECK)
+        folder_of(dest, folder, sizeof folder);
+    else
+        copy_text(folder, sizeof folder, dest);
+    if (!covered_by_any(grants, count, folder, op != TJ_CHECK))
+        copy_text(folder, sizeof folder, dest);
+    int e = covered_by_any(grants, count, dest, op != TJ_CHECK)
+                ? granted(s, grants, count, folder, op != TJ_CHECK) : -EACCES;
+    if (e < 0) {
+        *err = e;
+        return e == -EACCES ? (op == TJ_CHECK ? "The checksum list is outside the agent's read grants."
+                                              : "The destination is outside the agent's write grants.")
+             : e == -ELOOP  ? "The destination's path goes through a link: give its real path."
+             : e == -EXDEV  ? "The destination is on another disk inside the grant: that disk isn't granted."
+                            : "The destination isn't there.";
+    }
+    return NULL;
+}
+
+/* May an agent ask for this job at all? NULL, or why not. */
+static const char *agent_may_ask(struct ts_service *s, uint32_t agent,
+                                 const struct tx_job_new *m, uint32_t *rule, int *err)
+{
+    *rule = TX_RULE_AGENT;
+    *err = -EPERM;
+    if (s->os->agent_folders == NULL || s->os->beneath == NULL ||
+        s->os->agents_may_ask == NULL)
+        return "This transfer service doesn't take agents' jobs.";
+    if (!s->os->agents_may_ask(s->os->ctx))
+        return "The person's setting says agents may not ask (Settings > AI and agents).";
+    if (m->flags & (TJ_TRASH | TJ_RESTORE))
+        return "The Trash is the person's: an agent's job can't use it.";
+    uint32_t asking = 0, everyones = 0;
+    for (uint32_t i = 0; i < s->job_count; i++)
+        if (s->jobs[i]->state == TX_ASKING) {
+            everyones++;
+            asking += s->jobs[i]->agent == agent;
+        }
+    if (asking >= TS_ASKING_PER_AGENT) {
+        *rule = TX_RULE_TOO_MANY;
+        *err = -EBUSY;
+        return "This agent already has 4 jobs waiting for the person's yes.";
+    }
+    if (everyones >= TS_ASKING_MAX) {
+        *rule = TX_RULE_TOO_MANY;
+        *err = -EBUSY;
+        return "Agents already have 16 jobs waiting for the person's yes.";
+    }
+    return NULL;
+}
+
+/* An agent's job that never ran ends: denied, withdrawn, or its grants
+ * no longer cover it. It had no journal; nothing was done. */
+/* An agent's job against its grants as they are now (at the yes, and at
+ * the agent's resume). */
+static const char *grants_still_cover(struct ts_service *s, struct ts_job *job,
+                                      uint32_t *rule, int *err)
+{
+    const char *sources[TJ_SOURCES_MAX];
+    for (uint32_t i = 0; i < job->job.source_count && i < TJ_SOURCES_MAX; i++)
+        sources[i] = job->job.sources[i];
+    return agent_grants_cover(s, job->agent, job->op, job->job.dest, sources,
+                              job->job.source_count, rule, err);
+}
+
+static void end_asking(struct ts_job *job, const char *why)
+{
+    if (job->job_live)
+        tj_free(&job->job);
+    job->job_live = false;
+    job->state = TX_CANCELLED;
+    copy_text(job->text, sizeof job->text, why);
+}
+
 static void do_job_new(struct ts_service *s, struct ts_client *c, const struct tx_job_new *m,
-                       int attach)
+                       int attach, uint32_t agent)
 {
     uint32_t rq = m->header.request;
     if (m->op < TJ_COPY || m->op > TJ_CHECK || m->conflict > TJ_SKIP ||
@@ -1387,7 +1569,19 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
             return;
         }
     }
-    if (!make_room(s)) {
+    if (agent != 0) {
+        uint32_t rule = 0;
+        int aerr = 0;
+        const char *why = agent_may_ask(s, agent, m, &rule, &aerr);
+        if (why == NULL)
+            why = agent_grants_cover(s, agent, m->op, dest, paths + 1, head.count, &rule, &aerr);
+        if (why != NULL) {
+            free(text);
+            refuse(s, c, rq, aerr, rule, why);
+            return;
+        }
+    }
+    if (!make_room(s, agent != 0)) {
         free(text);
         refuse(s, c, rq, -EBUSY, TX_RULE_TOO_MANY, "Too many jobs; let some finish first.");
         return;
@@ -1410,9 +1604,9 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
     if (job != NULL && err == 0)
         job->job_live = true;
     /* Who asked comes first in the journal (tj_set_who: before the
-     * sources). Agents can't get here until TR6, so it is the person. */
+     * sources): the person, or one of their agents (TR6). */
     if (err == 0)
-        err = tj_set_who(&job->job, s->uid, 0);
+        err = tj_set_who(&job->job, s->uid, agent);
     for (uint32_t i = 1; err == 0 && i <= head.count; i++)
         err = tj_add_source(&job->job, paths[i]);
     for (uint32_t i = 0; err == 0 && names != NULL && i < head.count; i++)
@@ -1427,6 +1621,18 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
         refuse(s, c, rq, err, err == -EINVAL || err == -E2BIG ? TX_RULE_BAD_PATH : TX_RULE_NONE,
                err == -EINVAL ? "A source isn't a clean, whole path (\"/\" can't be one)."
                               : "The job can't be made.");
+        return;
+    }
+    /* An agent's job waits for the person's yes, in memory only: its
+     * journal (kept in job.out) is written when it is allowed (TR6). An
+     * ask that a restart loses is lost, like an agent's question. */
+    if (agent != 0) {
+        job->asked = true;
+        job->state = TX_ASKING;
+        copy_text(job->text, sizeof job->text, "Asked by an agent: it waits for your yes.");
+        s->jobs[s->job_count++] = job;
+        s->next_id++;
+        reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
         return;
     }
     /* Its journal reaches the disk before the program hears "made": a
@@ -1451,6 +1657,69 @@ static void do_job_new(struct ts_service *s, struct ts_client *c, const struct t
     s->next_id++;
     reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
     ts_tick(s);                                 /* start it now if it may  */
+}
+
+/* The person's answer to an agent's job (TX_ALLOW, TX_DENY). */
+static void do_answer(struct ts_service *s, struct ts_client *c, uint16_t type,
+                      const struct tx_job_ref *m, struct ts_job *job)
+{
+    uint32_t rq = m->header.request;
+    if (job->state != TX_ASKING) {
+        refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only a job an agent asked for waits for a yes.");
+        return;
+    }
+    if (type == TX_DENY) {
+        end_asking(job, "You said no.");
+        reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
+        return;
+    }
+    /* Again, now: a grant may have been taken back, a folder swapped for
+     * a link, since the agent asked. */
+    uint32_t rule = 0;
+    int err = 0;
+    const char *why = grants_still_cover(s, job, &rule, &err);
+    if (why != NULL) {
+        char text[TX_TEXT_MAX];
+        snprintf(text, sizeof text, "Not started: %s", why);
+        end_asking(job, text);
+        refuse(s, c, rq, err, rule, why);
+        return;
+    }
+    /* The number was taken at the ask; a file with it made since (by
+     * hand, or by a program of the person's) is never appended to, nor
+     * removed (fresh review of TR6). */
+    char *there = NULL;
+    size_t there_size = 0;
+    err = s->os->journal_read(s->os->ctx, job->id, &there, &there_size);
+    free(there);
+    if (err != -ENOENT) {
+        refuse(s, c, rq, err < 0 ? err : -EEXIST, TX_RULE_NONE,
+               "A file with this job's number is in the transfers folder: it isn't started.");
+        return;
+    }
+    err = s->os->job_fs(s->os->ctx, job->id, &job->fs, &job->fs_owner);
+    if (err == 0)
+        err = job->fs->journal_write(job->fs->ctx, job->job.out.data, job->job.out.size);
+    if (err == 0)
+        err = job->fs->journal_sync(job->fs->ctx);
+    if (err < 0) {
+        /* Still asking: the person may try again. */
+        s->os->journal_remove(s->os->ctx, job->id);
+        if (job->fs_owner != NULL)
+            s->os->job_fs_free(s->os->ctx, job->fs_owner);
+        job->fs = NULL;
+        job->fs_owner = NULL;
+        refuse(s, c, rq, err, TX_RULE_NONE, "The job's record can't be saved.");
+        return;
+    }
+    tj_out_clear(&job->job);
+    job->asked = false;
+    job->job.on_change = mirror_change;
+    job->job.change_arg = job;
+    job->state = TX_QUEUED;
+    copy_text(job->text, sizeof job->text, "");
+    reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
+    ts_tick(s);
 }
 
 static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq)
@@ -1954,35 +2223,73 @@ static void do_file_act(struct ts_service *s, struct ts_client *c, const struct 
     ts_tick(s);
 }
 
+/* Pause a running or queued job (false: it is neither). */
+static bool pause_job(struct ts_service *s, struct ts_job *job, const char *text)
+{
+    if (running(s, job)) {
+        lock(s);
+        job->pause_wanted = true;           /* te_open may be clearing it */
+        unlock(s);
+        te_request_pause(&job->e);
+    } else if (job->state == TX_QUEUED) {
+        job->state = TX_PAUSED;
+        job->pause_error = 0;
+        copy_text(job->text, sizeof job->text, text);
+    } else {
+        return false;
+    }
+    s->os->mark_paused(s->os->ctx, job->id, true);
+    return true;
+}
+
 static void do_control(struct ts_service *s, struct ts_client *c, uint16_t type,
-                       const struct tx_job_ref *m, struct ts_job *job)
+                       const struct tx_job_ref *m, struct ts_job *job, uint32_t agent)
 {
     uint32_t rq = m->header.request;
     settle(s, job);
     bool is_running = running(s, job);
+    if (job->state == TX_ASKING) {
+        /* Nothing has run: cancel is a no (the agent's own: withdrawn). */
+        if (type == TX_CANCEL) {
+            end_asking(job, agent != 0 ? "The agent withdrew it." : "You said no.");
+            reply(s, c, rq, 0, 0, job->id, 0, TX_RULE_NONE, NULL, -1);
+        } else {
+            refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "It waits for the person's yes.");
+        }
+        return;
+    }
     switch (type) {
     case TX_PAUSE:
-        if (is_running) {
-            lock(s);
-            job->pause_wanted = true;       /* te_open may be clearing it */
-            unlock(s);
-            te_request_pause(&job->e);
-            s->os->mark_paused(s->os->ctx, job->id, true);
-        } else if (job->state == TX_QUEUED) {
-            job->state = TX_PAUSED;
-            job->pause_error = 0;
-            copy_text(job->text, sizeof job->text, "Paused.");
-            s->os->mark_paused(s->os->ctx, job->id, true);
-        } else {
+        if (!pause_job(s, job, "Paused.")) {
             refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only a running or queued job pauses.");
             return;
         }
+        /* What the person paused, only the person resumes (TR6). */
+        if (agent == 0)
+            job->person_paused = true;
         break;
     case TX_RESUME:
         if (is_running || job->state != TX_PAUSED) {
             refuse(s, c, rq, -EINVAL, TX_RULE_NOT_NOW, "Only a paused job resumes.");
             return;
         }
+        if (agent != 0 && job->person_paused) {
+            refuse(s, c, rq, -EPERM, TX_RULE_AGENT,
+                   "The person paused it (or its agent was held): the person resumes it.");
+            return;
+        }
+        if (agent != 0) {
+            /* A resume is a fresh start the agent controls: its grants
+             * are checked again (fresh review of TR6). */
+            uint32_t rule = 0;
+            int gerr = 0;
+            const char *why = grants_still_cover(s, job, &rule, &gerr);
+            if (why != NULL) {
+                refuse(s, c, rq, gerr, rule, why);
+                return;
+            }
+        }
+        job->person_paused = false;
         job->state = TX_QUEUED;
         job->text[0] = '\0';
         job->pause_error = 0;
@@ -2067,7 +2374,9 @@ static size_t size_of(uint16_t type)
     case TX_UNDO:
     case TX_CANCEL_REMOVE:
     case TX_SUMS:
-    case TX_LEFT:       return sizeof(struct tx_job_ref);
+    case TX_LEFT:
+    case TX_ALLOW:
+    case TX_DENY:       return sizeof(struct tx_job_ref);
     case TX_DECIDE:
     case TX_DECIDE_ALL: return sizeof(struct tx_decide);
     case TX_WATCH:      return sizeof(struct tx_watch);
@@ -2082,6 +2391,16 @@ static bool reads_only(uint16_t type)
     return type == TX_HELLO || type == TX_LIST || type == TX_ITEMS || type == TX_PATHS ||
            type == TX_WATCH || type == TX_GOODBYE || type == TX_FILES || type == TX_SUMS ||
            type == TX_LEFT;
+}
+
+/* What an agent may send beyond reading (TR6): ask for a job, and pause,
+ * resume, cancel or forget its own. Deciding a file, allowing, undoing
+ * are the person's. */
+static bool agent_may_send(uint16_t type)
+{
+    /* Not TX_FORGET: what an agent did stays on record, with its undo,
+     * until the person forgets it (docs/AI.md 3.1; fresh review of TR6). */
+    return type == TX_JOB_NEW || type == TX_PAUSE || type == TX_RESUME || type == TX_CANCEL;
 }
 
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
@@ -2203,9 +2522,10 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         refuse(s, c, h.request, -EINVAL, TX_RULE_BAD_MESSAGE, "Unknown or malformed request.");
         goto out;
     }
-    if (who->agent != 0 && !reads_only(h.type)) {
-        refuse(s, c, h.request, -EPERM, TX_RULE_AGENT_LATER,
-               "Agents may look at transfers, not start or change them (yet).");
+    if (who->agent != 0 && !reads_only(h.type) && !agent_may_send(h.type)) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_AGENT,
+               "Only the person may do that (an agent may ask for a job and pause, "
+               "resume or cancel its own).");
         goto out;
     }
     if (h.type == TX_GOODBYE) {
@@ -2215,7 +2535,7 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
     if (h.type == TX_JOB_NEW) {
         struct tx_job_new m;
         memcpy(&m, msg, sizeof m);
-        do_job_new(s, c, &m, attach);
+        do_job_new(s, c, &m, attach, who->agent);
         goto out;
     }
     if (h.type == TX_LIST) {
@@ -2252,6 +2572,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         struct ts_job *job = find_job(s, m.job);
         if (job == NULL)
             refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
+        else if (job->state == TX_ASKING)
+            refuse(s, c, h.request, -EINVAL, TX_RULE_NOT_NOW, "It waits for the person's yes.");
         else
             do_decide(s, c, &m, job, h.type == TX_DECIDE_ALL);
         goto out;
@@ -2266,6 +2588,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
             struct tx_files m;
             memcpy(&m, msg, sizeof m);
             do_files(s, c, &m, job);
+        } else if (job->state == TX_ASKING) {
+            refuse(s, c, h.request, -EINVAL, TX_RULE_NOT_NOW, "It waits for the person's yes.");
         } else {
             struct tx_file_act m;
             memcpy(&m, msg, sizeof m);
@@ -2282,8 +2606,17 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                job == NULL ? "No such job." : "Malformed request.");
         goto out;
     }
+    /* An agent changes only its own jobs (reading is open to it). */
+    if (who->agent != 0 && !reads_only(h.type) && (job->agent != who->agent || job->reloaded)) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_AGENT, "That job isn't this agent's.");
+        goto out;
+    }
     if (h.type == TX_ITEMS)
         do_items(s, c, &m, job);
+    else if (h.type == TX_ALLOW || h.type == TX_DENY)
+        do_answer(s, c, h.type, &m, job);
+    else if (job->state == TX_ASKING && (h.type == TX_SUMS || h.type == TX_LEFT))
+        refuse(s, c, h.request, -EINVAL, TX_RULE_NOT_NOW, "It waits for the person's yes.");
     else if (h.type == TX_SUMS)
         do_sums(s, c, &m, job);
     else if (h.type == TX_LEFT)
@@ -2291,13 +2624,33 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
     else if (h.type == TX_PATHS)
         do_paths(s, c, h.request, job);
     else
-        do_control(s, c, h.type, &m, job);
+        do_control(s, c, h.type, &m, job, who->agent);
 out:
     if (attach >= 0)
         s->os->close(s->os->ctx, attach);
 }
 
 /* ------------------------------------------------------------ ticks -- */
+
+/* The person can pause or stop an agent (`agents pause`, Ctrl+Alt+Pause):
+ * its programs stop in the kernel, and its jobs here with them, a few
+ * times a second (TR6). A held job waits for the person to resume it. */
+static void hold_agents_jobs(struct ts_service *s)
+{
+    if (s->os->agent_folders == NULL)
+        return;
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        if (job->agent == 0 || job->reloaded ||
+            (job->state != TX_QUEUED && !running(s, job)))
+            continue;
+        static struct ts_grant grants[TS_GRANTS_MAX];   /* (main thread only) */
+        size_t count = 0;
+        if (s->os->agent_folders(s->os->ctx, job->agent, grants, TS_GRANTS_MAX, &count) < 0 &&
+            pause_job(s, job, "Paused: its agent was paused or stopped."))
+            job->person_paused = true;
+    }
+}
 
 void ts_tick(struct ts_service *s)
 {
@@ -2349,8 +2702,10 @@ void ts_tick(struct ts_service *s)
         if (job->state != job->sent_state || (news && due))
             send_progress(s, job, NULL);
     }
-    if (due)
+    if (due) {
         s->last_tick_ms = now;
+        hold_agents_jobs(s);
+    }
 }
 
 bool ts_busy(struct ts_service *s)
@@ -2417,12 +2772,6 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
         job_free(s, job);
         return -EINVAL;
     }
-    /* Agents can't start jobs (TR6): a journal that says one did wasn't
-     * written by this service. */
-    if (job->job.who_agent != 0) {
-        job_free(s, job);
-        return -EPERM;
-    }
     /* The rules a request meets, again: the journal may have been
      * planted, and a job read back runs without the person (TR4 review):
      * a Move to Trash only into the Trash, Restore and Empty Trash only
@@ -2444,28 +2793,43 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
         if (paused)
             s->os->mark_paused(s->os->ctx, id, false);
         job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        /* An agent's, ended or not, is no agent's after a restart: agent
+         * numbers come again each boot (fresh review of TR6). */
+        job->reloaded = job->job.who_agent != 0;
         /* An undo that ended before a restart took its put-back (TR5):
-         * done now; its `undone` record says when it was done already. */
+         * done now; its `undone` record says when it was done already.
+         * The job is listed first, so the put-back's room counts it (the
+         * fresh review: the list could take one job past TX_JOBS_MAX). */
         job->left = left_count(&job->job);
+        s->jobs[s->job_count++] = job;
+        if (id >= s->next_id)
+            s->next_id = id + 1;
         put_back(s, job, &job->job);
         tops_keep(job);
         tj_free(&job->job);
         job->job_live = false;
+        return 0;
     } else {
         job->job.on_change = mirror_change;
         job->job.change_arg = job;
         mirror_rebuild(job);
         /* A delete never goes on by itself after a restart: the person
          * resumes it (TRANSFERS.md, C4). */
-        if (!paused && job->job.op == TJ_DELETE) {
+        /* Nor does an agent's (TR6): the person allowed it in this
+         * transferk's life, and agents last the boot (their numbers come
+         * again); the person resumes it. */
+        bool agents = job->job.who_agent != 0;
+        job->reloaded = agents;
+        if (!paused && (job->job.op == TJ_DELETE || agents)) {
             paused = true;
             s->os->mark_paused(s->os->ctx, id, true);
         }
         job->state = paused ? TX_PAUSED : TX_QUEUED;
         if (paused)
             copy_text(job->text, sizeof job->text,
-                      job->job.op == TJ_DELETE ? "Paused; a delete waits for you after a restart."
-                                               : "Paused.");
+                      agents ? "Paused; an agent's job waits for you after a restart."
+                      : job->job.op == TJ_DELETE ? "Paused; a delete waits for you after a restart."
+                                                 : "Paused.");
     }
     s->jobs[s->job_count++] = job;
     if (id >= s->next_id)

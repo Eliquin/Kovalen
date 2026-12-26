@@ -14,7 +14,7 @@
 bool tjobs_active_state(uint8_t state)
 {
     return state == TX_QUEUED || state == TX_RUNNING || state == TX_PAUSED ||
-           state == TX_WAITING;
+           state == TX_WAITING || state == TX_ASKING;
 }
 
 void tjobs_seed_begin(struct tjobs *t)
@@ -75,7 +75,7 @@ uint32_t tjobs_active(const struct tjobs *t)
 bool tjobs_waiting(const struct tjobs *t)
 {
     for (uint32_t i = 0; i < t->count; i++)
-        if (t->jobs[i].state == TX_WAITING)
-            return true;
+        if (t->jobs[i].state == TX_WAITING || t->jobs[i].state == TX_ASKING)
+            return true;                /* (an agent's job waits for a yes, TR6) */
     return false;
 }

@@ -890,6 +890,16 @@ static void test_undo(void)
     CHECK(kui_act(ui, id_of(do_undo, 5), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.control_type == TX_UNDO && fake.act_job == 9);
+    /* The answer goes to the job asked about, or nowhere (the fresh
+     * review): asked about 9, then 8 chosen behind the question. */
+    acts = fake.acts;
+    tw_choose_job(&t, 9);
+    tw_ask(&t, TW_ASK_UNDO);
+    tw_choose_job(&t, 8);
+    CHECK(tw_undo(&t) == -ESTALE && fake.acts == acts);
+    CHECK(tw_undo(&t) == -ESTALE && fake.acts == acts);   /* (closed) */
+    tw_ask(&t, TW_ASK_UNDO);
+    CHECK(tw_cancel_remove(&t) == -ESTALE && fake.acts == acts);
     /* The question closes if another job is chosen (it was about that one). */
     CHECK(kui_act(ui, id_of(undo, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
     step(a);
@@ -995,6 +1005,67 @@ static void test_check(void)
     tw_free(&t);
 }
 
+/* An agent's job waits for the person's yes (TR6). */
+static void test_asking(void)
+{
+    char s[512];
+    world();
+    struct tx_job_record *j = &fake.jobs[2];
+    j->state = TX_ASKING;
+    j->agent = 3;
+    j->items_aside = 0;
+    tw_job_title(j, s, sizeof s);
+    CHECK(strncmp(s, "An agent asks to ", 17) == 0);
+    tw_job_status(j, s, sizeof s);
+    CHECK_STR(s, "waits for your yes");
+    CHECK(tw_section_of(j) == TW_WAITING);
+
+    static struct transfers t;
+    tw_init(&t, &fake_io);
+    struct kui_app_def def = { .size = sizeof def, .state = &t, .user = &t, .view = tw_view,
+                               .update = tw_update };
+    kui_app *a = NULL;
+    CHECK(kui_app_create(&def, &a) == 0);
+    if (a == NULL)
+        return;
+    tw_tick(&t, true);
+    kui_ui *ui = kui_app_ui(a);
+    char meaning[16384];
+    step(a);
+    choose(ui, a, TW_WAITING, j->job);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK(strstr(meaning, "Allow") != NULL);
+    CHECK(strstr(meaning, "Deny") != NULL);
+    CHECK(strstr(meaning, "Nothing has been done yet") != NULL);   /* (first: names are cut at 200) */
+    /* Only the person's press counts; an agent's is refused by kui. */
+    static const char *const allow[] = { "root", "main", "head", "allow" };
+    static const char *const deny[] = { "root", "main", "head", "deny" };
+    fake.control_type = 0;
+    CHECK(kui_act(ui, id_of(allow, 4), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
+    step(a);
+    CHECK(fake.control_type == 0);
+    CHECK(kui_act(ui, id_of(allow, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.control_type == TX_ALLOW && fake.act_job == j->job &&
+          strstr(t.notice, "Allowed") != NULL);
+    CHECK(kui_act(ui, id_of(deny, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(fake.control_type == TX_DENY && strstr(t.notice, "Denied") != NULL);
+    /* A refusal says the rule (a grant taken back meanwhile). */
+    fake.refuse = -EACCES;
+    fake.refuse_rule = TX_RULE_GRANTS;
+    CHECK(tw_answer(&t, true) == -EACCES && t.notice_error &&
+          strstr(t.notice, "outside the agent's grants") != NULL);
+    /* Not for a job that doesn't wait for a yes. */
+    j->state = TX_WAITING;
+    j->items_aside = 2;
+    tw_tick(&t, true);
+    fake.control_type = 0;
+    CHECK(tw_answer(&t, true) == -EINVAL && fake.control_type == 0);
+    kui_app_destroy(a);
+    tw_free(&t);
+}
+
 static void test_pictures(void)
 {
     static struct transfers t;
@@ -1031,6 +1102,7 @@ int tw_selftest(void)
     test_window();
     test_undo();
     test_check();
+    test_asking();
     test_pictures();
     printf("transfers selftest: %d checks, %d failed\n", checks, failures);
     return failures > 255 ? 255 : failures;
