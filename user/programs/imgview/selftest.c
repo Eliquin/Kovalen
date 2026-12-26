@@ -28,8 +28,13 @@
  */
 #include "selftest.h"
 #include "golden.h"
+#include "fileops/fileops.h"
+#include "transfer/client.h"
 
 #define TEST_DIR "/tmp/photos-selftest"
+
+static bool write_file(const char *path, const void *data, size_t size);
+static bool trash_checks(void);
 
 static unsigned checks;
 
@@ -1367,7 +1372,7 @@ static bool test_sort(void)
     char message[300];
     CHECK(!action_delete(TEST_DIR "/no such picture.png", message, sizeof message));
     CHECK(strstr(message, "no longer exists") != NULL);
-    return true;
+    return trash_checks();
 }
 
 /* -------------------------------------------------------------- window -- */
@@ -1635,4 +1640,61 @@ int photos_bench(void)
 {
     bool ok = test_speed_big() && speed_render();
     return ok ? 0 : 1;
+}
+
+/* Delete goes to the Trash by transferk, the Trash's only writer (TR4
+ * review): through a transferk of the test's own, with its Trash in the
+ * test's folder. Without transferk nothing moves, and the message says
+ * why. (Only with a home: without one Photos deletes after asking.) */
+static bool trash_checks(void)
+{
+    if (!action_trash_available()) {
+        printf("photos selftest: no home, so no Trash to check\n");
+        return true;
+    }
+    char message[300];
+    CHECK(dir_create(TEST_DIR "/t") == 0);
+    CHECK(write_file(TEST_DIR "/t/gone.png", "x", 1));
+    photos_transfer_service = "photos-selftest-nobody";
+    CHECK(!action_delete(TEST_DIR "/t/gone.png", message, sizeof message) &&
+          strstr(message, "transfer service") != NULL);
+    struct file_info info;
+    CHECK(file_stat(TEST_DIR "/t/gone.png", &info) == 0);   /* still there */
+    char name[48];
+    snprintf(name, sizeof name, "photos-selftest-%lld", (long long)getpid());
+    const char *argv[] = { "/bin/transferk", "--test-port", name, "--config",
+                           TEST_DIR "/tk", "--trash", TEST_DIR "/tk-trash" };
+    int64_t pid = spawn("/bin/transferk", argv, 7);
+    CHECK(pid > 0);
+    bool up = false;
+    for (uint64_t until = uptime_ms() + 5000; pid > 0 && !up && uptime_ms() < until;) {
+        struct tc_client c;
+        if (tc_connect_name(&c, name) == 0) {
+            tc_close(&c);
+            up = true;
+        } else {
+            sleep_ms(10);
+        }
+    }
+    CHECK(up);
+    if (up) {
+        photos_transfer_service = name;
+        CHECK(action_delete(TEST_DIR "/t/gone.png", message, sizeof message) &&
+              strstr(message, "moved to the Trash") != NULL);
+        CHECK(file_stat(TEST_DIR "/t/gone.png", &info) == -ENOENT);
+        CHECK(file_stat(TEST_DIR "/tk-trash/files/gone.png", &info) == 0);
+    }
+    photos_transfer_service = NULL;
+    if (pid > 0) {
+        (void)kill(pid);
+        int code;
+        (void)wait_child(pid, &code);
+    }
+    (void)file_delete(TEST_DIR "/t/gone.png");
+    (void)dir_delete(TEST_DIR "/t");
+    struct op_report r;                 /* the test transferk's folders */
+    report_init(&r);
+    (void)delete_tree(TEST_DIR "/tk", &r, NULL);
+    (void)delete_tree(TEST_DIR "/tk-trash", &r, NULL);
+    return true;
 }

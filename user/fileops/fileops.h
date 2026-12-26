@@ -357,7 +357,14 @@ int  trash_folder(char *out);
 int  trash_files_folder(const char *trash, char *out);
 /* Make the folders if they don't exist yet. */
 int  trash_prepare(const char *trash);
-/* Move `path` (a file or a whole folder) to the Trash, noting where it
+/* The Trash has one writer in a running system: transferk (TR4 review;
+ * two writers could pick the same free name, and trash_put's rename
+ * replaces). Programs put things in, restore and erase by transferk jobs
+ * (TJ_TRASH, TJ_RESTORE); trash_put, trash_restore, trash_erase and
+ * trash_tidy below are transferk's engine's and the tests' own (a test
+ * Trash in a test folder).
+ *
+ * Move `path` (a file or a whole folder) to the Trash, noting where it
  * came from. Its name in the Trash goes to `trashed_name` (NULL: not
  * needed). 0, or an error with the reason in the report (the original is
  * kept unless everything got there). */
@@ -441,7 +448,7 @@ uint32_t drop_decide(const char *const *paths, size_t count, const char *dest, b
 
 /*
  * A drop on the Trash (Files' sidebar place): always "move to the Trash"
- * (trash_put, as Delete does), whatever Ctrl and Shift say. Refused, with
+ * (a transferk Trash job, as Delete), whatever Ctrl and Shift say. Refused, with
  * the sentences Delete gives: a volume (the folders right under /), the
  * Trash itself or anything in it, an item on a read-only volume (or in a
  * folder that can't be changed), a source that is gone, and a source

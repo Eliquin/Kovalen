@@ -811,10 +811,9 @@ folder's selection.
    at a time: all of them write to the desktop's disk, where transferk
    runs one at a time anyway); files that wait for the person (a taken
    name, with "ask") are said and the Transfers window opens; the setting
-   is read when the job is made. Delete on the desktop stays a rename into
-   the Trash on the spot (trash_put, whose notes are durable since step
-   1): it is one rename in the home, and the desktop's main thread never
-   waits on transferk. Found by the desktop's self-test: transferk knew a
+   is read when the job is made. (Delete on the desktop first stayed a
+   rename into the Trash on the spot; the review in 14b moved it onto
+   transferk too.) Found by the desktop's self-test: transferk knew a
    program by its process only, so a second connection from the same
    program (a copy's worker beside the panel's watch) replaced the first.
    The header now carries the program's connection number
@@ -850,3 +849,67 @@ folder's selection.
    wrong paths and options, no transferk), KTESTs on 1 and 4 CPUs; a
    musl program calling `tc_connect`, `tb_run` and `tb_free_name` links
    against the bridge (checked by hand).
+
+### 14b. The fresh review of TR4 (26 December 2026)
+
+A fresh agent, not told the plan, reviewed TR4 (cc2098c to 467fe05:
+engine, service, client, batch library, Files, the desktop, the command)
+for correctness, security and concurrency. No outside review was given.
+Each finding was checked against the code; all nine were true, and each
+fix has a test that fails without it.
+
+1. **Ctrl+C didn't cancel a `--wait` job.** The client's wait took the
+   signal's `-EINTR` for "transferk is gone", so the command ended and
+   the job ran on. True. The client's calls now wait through a signal,
+   `tc_wait` returns `-EINTR`, and the batch library looks at its
+   `cancelled` callback then. Test: the command's self-test copies 1,500
+   files as a separate process, sends SIGINT once the job runs, and
+   expects exit 1 and the job cancelled.
+2. **One program could take all 32 client places.** True. A program
+   has at most 8 connections (`TX_CONNS_PER_PROGRAM`), an agent's at
+   most 2 (`TX_CONNS_PER_AGENT`); at the limit transferk first probes
+   that program's places (`TX_EV_ALIVE`) and frees the dead, then
+   refuses with `TX_RULE_TOO_MANY`. Test: service host test.
+3. **Two writers in the Trash.** The desktop's Delete and Photos' Delete
+   used fileops' `trash_put`, beside transferk's Trash jobs; both could
+   pick one free name, and `trash_put`'s rename replaces, so an item in
+   the Trash could be lost. Files' own tidy on an empty Trash could also
+   remove the note of an item transferk was moving in. True, and worse
+   than reported. The Trash now has one writer: the desktop's Delete is
+   a job of its queue (`jobs_add_trash`, started at once), Photos' Delete
+   a transferk job followed for at most 2 s (later: "is going to the
+   Trash", Transfers has it), and Files no longer tidies by itself
+   (transferk does after each delete in the Trash). So that a Delete
+   doesn't wait behind a long copy, transferk runs the Trash's jobs
+   (`TJ_TRASH`, `TJ_RESTORE`) beside the copies on their disk, one at a
+   time among themselves. `trash_put` and its kin are for transferk's
+   engine and the tests now (fileops.h says so). Tests: service host
+   test (a Trash job ends beside a held copy; a second Trash job waits
+   for the first; each half failing when its rule is switched off), the
+   desktop's self-test (Delete starts beside a running copy and ahead of
+   a waiting one, and lands in its transferk's Trash), Photos' self-test
+   (no transferk: nothing moves, and it says why; with one: in its
+   Trash).
+4. **Journals skipped the rules when loaded.** A planted journal could
+   carry a job the protocol would refuse. True. `journal_rules_ok` checks
+   on load what a new job is checked for (sources, the Trash flags and
+   their Trash, folders, into itself); one that fails is refused and
+   counted. Test: four planted journals refused, a real Trash move kept.
+5. **A plain job could write into the Trash.** True. Only Move to Trash
+   puts things there (`TX_RULE_TRASH`, "Only Move to Trash puts things in
+   the Trash."). Test: service host test.
+6. **A version 1 client got silence.** True. Every protocol version
+   keeps type, version and request as its first 8 bytes; a hello of
+   another version is answered `EPROTO`, "Another protocol version."
+   Test: an 8-byte v1 hello answered, a 6-byte one refused.
+7. **An agent could open the Transfers window.** True, a nuisance. The
+   desktop reads each message's sender agent (`port_receive_who`) and
+   ignores `WM_TRANSFER_SHOW` from an agent. Test: the desktop's
+   self-test (`transfers_show_allowed`).
+8. **`transfer delete` of an item in the Trash left its note.** True,
+   harmless. A delete in the Trash's files folder is an erase
+   (`TJ_TRASH`, as Files does), so the note goes; `--trash-at=DIR` names
+   a test transferk's Trash. Test: the command's self-test.
+9. **A job forgotten before its end was read stopped the batch** as if
+   transferk had gone. True, unlikely (32 ended jobs are kept). The
+   batch notes it and goes on. Checked by reading.

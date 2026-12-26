@@ -112,6 +112,12 @@ static void work(struct desk_job *j)
     for (size_t i = 0; i < j->count; i++) {
         struct tb_item *it = &items[i];
         it->source = j->paths[i];
+        if (j->trash) {
+            it->op = TJ_MOVE;           /* a Move to Trash (protocol.h)   */
+            it->conflict = TJ_KEEP_BOTH;
+            it->flags = TJ_TRASH;
+            continue;
+        }
         it->dest = j->dest;
         it->op = j->move ? TJ_MOVE : TJ_COPY;
         if (tb_free_name(j->paths[i], j->dest, j->rename_clashes, picked[i])) {
@@ -163,32 +169,49 @@ static int job_thread(void *argument)
 
 /* ------------------------------------------------------------- the queue -- */
 
+/* Copies and moves running (a Delete's Trash job isn't counted). */
 static size_t running_count(void)
 {
     size_t n = 0;
     for (struct desk_job *j = jobs.first; j != NULL; j = j->next)
-        n += j->started;
+        n += j->started && !j->trash;
     return n;
 }
 
-/* Give waiting jobs a worker, oldest first, while fewer than
- * JOBS_AT_ONCE run. */
+/* Give waiting jobs a worker, oldest first: copies and moves while fewer
+ * than JOBS_AT_ONCE run, a Delete at once. */
 static void start_waiting(void)
 {
     size_t running = running_count();
-    for (struct desk_job *j = jobs.first; j != NULL && running < JOBS_AT_ONCE; j = j->next) {
+    for (struct desk_job *j = jobs.first; j != NULL; j = j->next) {
         if (j->started || __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE))
+            continue;
+        if (!j->trash && running >= JOBS_AT_ONCE)
             continue;
         if (thread_create(&j->thread, job_thread, j) < 0)
             return;                     /* no thread now: the next poll   */
         j->started = true;
         j->start_order = ++jobs.sequence;
-        running++;
+        running += !j->trash;
     }
 }
 
+static struct desk_job *add(const char *const *paths, size_t count, const char *dest,
+                           bool move, bool trash, bool rename_clashes);
+
 struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
                           bool rename_clashes)
+{
+    return add(paths, count, dest, move, false, rename_clashes);
+}
+
+struct desk_job *jobs_add_trash(const char *const *paths, size_t count)
+{
+    return add(paths, count, "", true, true, false);
+}
+
+static struct desk_job *add(const char *const *paths, size_t count, const char *dest,
+                           bool move, bool trash, bool rename_clashes)
 {
     if (count == 0)
         return NULL;
@@ -205,6 +228,7 @@ struct desk_job *jobs_add(const char *const *paths, size_t count, const char *de
     j->count = count;
     strlcpy(j->dest, dest, sizeof j->dest);
     j->move = move;
+    j->trash = trash;
     j->rename_clashes = rename_clashes;
     report_init(&j->report);
     j->id = jobs.next_id++;

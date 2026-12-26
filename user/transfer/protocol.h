@@ -29,7 +29,8 @@
  * (TX_JOB_NEW's paths) is copied by transferk before it is read: the
  * sender could change it while it is read.
  *
- * LIMITS. TX_CLIENTS_MAX programs at once; TX_JOBS_MAX jobs kept (running,
+ * LIMITS. TX_CLIENTS_MAX connections at once, TX_CONNS_PER_PROGRAM of one
+ * program (TX_CONNS_PER_AGENT of an agent's); TX_JOBS_MAX jobs kept (running,
  * waiting, paused and the last finished ones); a job's paths at most
  * TJ_SOURCES_MAX sources. A program whose port is full loses events
  * (never answers: transferk waits for no program); it can ask again.
@@ -42,6 +43,8 @@
 
 #define TX_VERSION          2u      /* 2: tx_header.conn (TR4)          */
 #define TX_CLIENTS_MAX      32
+#define TX_CONNS_PER_PROGRAM 8          /* connections of one program        */
+#define TX_CONNS_PER_AGENT  2           /* ... of one agent's program        */
 #define TX_JOBS_MAX         64
 #define TX_ITEMS_PER_CALL   1024        /* TX_ITEMS: records per answer     */
 #define TX_TEXT_MAX         96          /* a short sentence (why paused)    */
@@ -102,6 +105,9 @@ enum tx_event {
 
 #define TX_PROGRESS_HZ  4
 
+/* Every version keeps type, version and request as its first 8 bytes, so
+ * a hello of another version (even one with a shorter header) is
+ * answered EPROTO, "Another protocol version.", not left to time out. */
 struct tx_header {
     uint16_t type;                  /* enum tx_request / tx_event        */
     uint16_t version;               /* TX_VERSION                        */

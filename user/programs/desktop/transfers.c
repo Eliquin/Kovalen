@@ -266,6 +266,15 @@ static void answer(int port, int status)
                     status == 0 ? RIGHT_SEND : 0);
 }
 
+/* WM_TRANSFER_SHOW: well formed, and not from an agent - a window popping
+ * up is the person's to cause (TR4 review). */
+bool transfers_show_allowed(uint32_t sender_agent, const void *data, size_t size)
+{
+    const struct wm_transfer_connect *m = data;
+    return sender_agent == 0 && size == sizeof *m && m->header.type == WM_TRANSFER_SHOW &&
+           m->reserved[0] == 0 && m->reserved[1] == 0;
+}
+
 bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
 {
     const struct wm_header *h = data;
@@ -292,7 +301,11 @@ bool transfers_message(int64_t pid, const void *data, size_t size, int handle)
     }
     if (h->type == WM_TRANSFER_SHOW) {
         const struct wm_transfer_connect *m = data;
-        if (size == sizeof *m && m->reserved[0] == 0 && m->reserved[1] == 0)
+        (void)m;
+        if (desktop.sender_agent != 0)
+            program_log(LOG_PROBLEM, "desktop: WM_TRANSFER_SHOW from agent %u: ignored",
+                        desktop.sender_agent);
+        if (transfers_show_allowed(desktop.sender_agent, data, size))
             transfers_open_window();
         if (handle >= 0)
             handle_close(handle);

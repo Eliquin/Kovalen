@@ -605,6 +605,7 @@ struct desk_job {
     size_t            count;
     char              dest[FILE_PATH_MAX];
     bool              move;
+    bool              trash;            /* Delete: a Move to Trash (dest "") */
     struct op_report  report;
     volatile uint32_t cancel;           /* main thread -> worker           */
     volatile uint32_t finished;         /* worker -> main thread           */
@@ -627,6 +628,10 @@ struct desk_job {
  * (else those files wait for the person). NULL only without memory. */
 struct desk_job *jobs_add(const char *const *paths, size_t count, const char *dest, bool move,
                           bool rename_clashes);
+/* Delete: the items to the Trash, by transferk (the Trash's only writer,
+ * TR4 review). Started at once, beside a copy: transferk runs Trash jobs
+ * beside the disk's other jobs. NULL only without memory. */
+struct desk_job *jobs_add_trash(const char *const *paths, size_t count);
 /* Stop it: a waiting one at once, a running one at its next file. */
 void   jobs_cancel(struct desk_job *j);
 /* A finished job (once each; NULL: none now), its worker joined; free it
@@ -657,6 +662,9 @@ struct desktop {
     struct gfx_display display;         /* frame = the back buffer         */
     int                input;
     int                port;            /* published as WM_PORT_NAME       */
+    uint32_t           sender_agent;    /* the message being handled: its
+                                         * sender's agent (0: none), as the
+                                         * kernel took it (port_receive_who) */
     int32_t            width, height;   /* the screen                      */
     enum desktop_layout layout;         /* Pantheon (panel) or Classic (taskbar) */
     struct gfx_rect    work;            /* where windows go: the screen less the bar */
@@ -1146,6 +1154,7 @@ void magnify_state(struct magnify_state *out);
  * "TRANSFERS"). transfers_message takes WM_TRANSFER_PORT/CONNECT (true:
  * handled, handle taken); transfers_tick restarts it when it ended. */
 bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
+bool     transfers_show_allowed(uint32_t sender_agent, const void *data, size_t size);
 uint64_t transfers_tick(void);
 void     transfers_stop(void);
 /* The panel's Transfers item (TR3): the port transferk's events come to

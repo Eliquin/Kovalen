@@ -1428,7 +1428,9 @@ _Static_assert(sizeof(struct wm_ev_magnifier) == 128, "message layout");
  * One transferk per person: it holds a lock on its journal folder.
  * WM_TRANSFER_SHOW (TR4): Files' "N wait for you" opens the Transfers
  * window the desktop starts (the window it trusts by pid); it only shows
- * a window the person can close, so anyone may ask.
+ * a window the person can close, so any of the person's programs may
+ * ask - but not an agent (the kernel's sender agent): a window popping up
+ * on its own is the person's to cause (TR4 review).
  * Who may use the service is transferk's own check, per message
  * (port_receive_who: the person's account only; agents may only look,
  * until TR6), so the desktop hands the port to anyone who asks.

@@ -683,6 +683,16 @@ static bool shares_disk(const struct ts_job *a, const struct ts_job *b)
     return false;
 }
 
+/* The Trash's own jobs (Move to Trash, Restore, Empty Trash): renames and
+ * deletes in the person's home. They run beside the disk's copies, so a
+ * Delete doesn't wait for a long copy to finish, but one at a time among
+ * themselves: the Trash's names and notes have one writer (TR4 review;
+ * Files, the desktop and Photos all put things there through transferk). */
+static bool trash_class(const struct ts_job *job)
+{
+    return job->job_live && (job->job.flags & (TJ_TRASH | TJ_RESTORE)) != 0;
+}
+
 static bool start(struct ts_service *s, struct ts_job *job)
 {
     if (job->fs == NULL) {
@@ -990,8 +1000,14 @@ static const char *trash_rules(const struct ts_service *s, const struct tx_job_n
                                const char *const *names, uint32_t count)
 {
     uint32_t flags = m->flags & (TJ_TRASH | TJ_RESTORE);
-    if (flags == 0)
+    if (flags == 0) {
+        /* Nothing goes into the Trash but by its own jobs: a plain copy
+         * or move there could plant a note (a .trashinfo) that a Restore
+         * then follows (TR4 review). */
+        if (m->op != TJ_DELETE && s->trash_root[0] != '\0' && at_or_below(dest, s->trash_root))
+            return "Only Move to Trash puts things in the Trash.";
         return NULL;
+    }
     if (flags == (TJ_TRASH | TJ_RESTORE) || (m->op == TJ_COPY) ||
         ((flags & TJ_RESTORE) && m->op != TJ_MOVE))
         return "That isn't a Trash job: Move to Trash, Restore or Empty Trash.";
@@ -1646,6 +1662,22 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
 {
     struct tx_header h;
     if (size < sizeof h) {
+        /* A shorter header: an older protocol (version 1's was 8 bytes).
+         * type, version and request are the first 8 bytes in every
+         * version, so a hello is told it speaks another version rather
+         * than left to time out. */
+        struct { uint16_t type, version; uint32_t request; } old;
+        if (size >= sizeof old && attach >= 0) {
+            memcpy(&old, msg, sizeof old);
+            if (old.type == TX_HELLO && old.version != TX_VERSION) {
+                struct ts_client tmp = { .used = true, .pid = who->pid, .port = attach };
+                reply(s, &tmp, old.request, -EPROTO, 0, 0, 0, TX_RULE_BAD_MESSAGE,
+                      "Another protocol version.", -1);
+                if (tmp.used)
+                    s->os->close(s->os->ctx, attach);
+                return;
+            }
+        }
         s->refused++;
         goto out;
     }
@@ -1679,6 +1711,30 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         if (c != NULL) {
             s->os->close(s->os->ctx, c->port);  /* a new port for the same connection */
         } else {
+            /* One program may have a few connections (a worker each), not
+             * every place: an agent's fewer. */
+            unsigned mine = 0, most = who->agent != 0 ? TX_CONNS_PER_AGENT
+                                                      : TX_CONNS_PER_PROGRAM;
+            for (int pass = 0; pass < 2; pass++) {
+                mine = 0;
+                for (int i = 0; i < TX_CLIENTS_MAX; i++)
+                    mine += s->clients[i].used && s->clients[i].pid == who->pid;
+                if (mine < most || pass == 1)
+                    break;
+                /* Its connections whose port is gone give their place
+                 * back (a send to them fails), then count again. */
+                struct tx_header alive = { .type = TX_EV_ALIVE, .version = TX_VERSION };
+                for (int i = 0; i < TX_CLIENTS_MAX; i++)
+                    if (s->clients[i].used && s->clients[i].pid == who->pid)
+                        send_to(s, &s->clients[i], &alive, sizeof alive, -1);
+            }
+            if (mine >= most) {
+                reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
+                      "This program has too many connections.", -1);
+                if (tmp.used)
+                    s->os->close(s->os->ctx, attach);
+                return;
+            }
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
                     c = &s->clients[i];
@@ -1834,7 +1890,8 @@ void ts_tick(struct ts_service *s)
             continue;
         bool free_disks = true;
         for (uint32_t k = 0; k < s->job_count && free_disks; k++)
-            if (s->jobs[k] != job && running(s, s->jobs[k]) && shares_disk(job, s->jobs[k]))
+            if (s->jobs[k] != job && running(s, s->jobs[k]) && shares_disk(job, s->jobs[k]) &&
+                trash_class(job) == trash_class(s->jobs[k]))
                 free_disks = false;
         if (free_disks)
             start(s, job);
@@ -1875,6 +1932,32 @@ bool ts_busy(struct ts_service *s)
 
 /* -------------------------------------------------------------- start -- */
 
+static bool journal_rules_ok(const struct ts_service *s, const struct tj_job *j)
+{
+    uint32_t n = j->source_count;
+    if (n == 0 || n > TJ_SOURCES_MAX)
+        return false;
+    const char *sources[TJ_SOURCES_MAX], *names[TJ_SOURCES_MAX];
+    for (uint32_t i = 0; i < n; i++) {
+        sources[i] = j->sources[i];
+        names[i] = j->source_as != NULL ? j->source_as[i] : "";
+    }
+    bool to_trash = j->op == TJ_MOVE && (j->flags & TJ_TRASH);
+    if ((j->flags & (TJ_TRASH | TJ_RESTORE)) && s->trash_files[0] == '\0')
+        return false;
+    if (to_trash && strcmp(j->dest, s->trash_files) != 0)
+        return false;
+    if (source_folders(sources, n) > TX_SOURCE_FOLDERS_MAX)
+        return false;
+    struct tx_job_new m = { .op = j->op, .conflict = j->conflict, .flags = j->flags };
+    if (trash_rules(s, &m, j->dest, sources, names, n) != NULL)
+        return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (j->op != TJ_DELETE && !to_trash && at_or_below(j->dest, sources[i]))
+            return false;
+    return true;
+}
+
 static int load(struct ts_service *s, uint64_t id, bool paused)
 {
     char *data = NULL;
@@ -1907,6 +1990,15 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
     if (job->job.who_agent != 0) {
         job_free(s, job);
         return -EPERM;
+    }
+    /* The rules a request meets, again: the journal may have been
+     * planted, and a job read back runs without the person (TR4 review):
+     * a Move to Trash only into the Trash, Restore and Empty Trash only
+     * of items in it, nothing else into it, sources from at most 8
+     * folders, no folder into itself. */
+    if (!journal_rules_ok(s, &job->job)) {
+        job_free(s, job);
+        return -EINVAL;
     }
     job->job.recording = true;
     err = job_describe(s, job);

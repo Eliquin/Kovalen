@@ -90,6 +90,8 @@ static int follow_job(struct tc_client *c, struct follow *f, struct tx_job_recor
             next_look = 0;
         }
         int err = tc_wait(c, FOLLOW_STEP_MS);
+        if (err == -EINTR)
+            continue;                   /* a signal: look at `cancelled` */
         if (err < 0 && err != -ETIMEDOUT)
             return err;                 /* transferk has gone */
         uint64_t now = uptime_ms();
@@ -160,6 +162,14 @@ static int run_job(struct tc_client *c, struct tb_batch *b, struct tb_item **at,
     struct tx_job_record rec;
     err = follow_job(c, &f, &rec);
     c->on_progress = NULL;
+    if (err == -ENOENT) {
+        /* transferk answers, but the job is no longer listed: it ended
+         * and was dropped (transferk keeps the last 32 ended jobs)
+         * before we looked. Its results can't be read; the rest goes on. */
+        note(b, "A job ended, but its record was gone before it could be read",
+             "many other jobs ended meanwhile; the Transfers window has the history");
+        return 0;
+    }
     if (err < 0) {
         note(b, "Transfers stopped answering", error_name(err));
         return err;

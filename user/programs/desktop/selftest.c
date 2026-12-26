@@ -430,6 +430,14 @@ void jobs_selftest(const char *root)
     jobs_use_service(name);
     jobs_checks(root, name);
     stop_transferk(pid);
+    /* "Show Transfers": the person's programs may ask, an agent may not
+     * (TR4 review); a malformed one is ignored. */
+    struct wm_transfer_connect show = { .header = { .type = WM_TRANSFER_SHOW } };
+    CHECK(transfers_show_allowed(0, &show, sizeof show), "Show Transfers from a program");
+    CHECK(!transfers_show_allowed(3, &show, sizeof show), "Show Transfers from an agent: no");
+    CHECK(!transfers_show_allowed(0, &show, sizeof show - 4), "a short Show Transfers: no");
+    show.reserved[1] = 1;
+    CHECK(!transfers_show_allowed(0, &show, sizeof show), "reserved set: no");
 }
 
 static void jobs_checks(const char *root, const char *service)
@@ -532,6 +540,27 @@ static void jobs_checks(const char *root, const char *service)
     jobs_add(move, 1, dest, true, false);
     n = hand_back(h, 8);
     CHECK(n == 1 && there(dest, "f6.txt") && !there(src, "f6.txt"), "moved");
+    /* Delete: a transferk Trash job (the Trash's only writer, TR4
+     * review), started at once even while copies wait their turn. */
+    jobs_hold(true);
+    struct desk_job *c1 = jobs_add(again, 1, dest, false, true);
+    struct desk_job *c2 = jobs_add(again, 1, dest, false, true);
+    char moved[FILE_PATH_MAX];
+    path_join(dest, "f6.txt", moved);
+    const char *gone[] = { moved };
+    struct desk_job *del = jobs_add_trash(gone, 1);
+    uint32_t del_id = del != NULL ? del->id : 0;
+    CHECK(c1 != NULL && c2 != NULL && del != NULL && c1->started && !c2->started &&
+          del->started, "Delete starts at once, beside a copy, ahead of a waiting one");
+    jobs_hold(false);
+    n = hand_back(h, 8);
+    char tk_trash[FILE_PATH_MAX], trashed[FILE_PATH_MAX];
+    path_join(root, "tk-trash", tk_trash);
+    path_join(tk_trash, "files", trashed);
+    const struct handed *d = del != NULL ? find(h, n, del_id) : NULL;
+    CHECK(n == 3 && d != NULL && d->items == 1, "Delete handed back done (%lu back): %s",
+          (unsigned long)n, d != NULL ? d->why : "not handed back");
+    CHECK(!there(dest, "f6.txt") && there(trashed, "f6.txt"), "Delete: in transferk's Trash");
     /* Without transferk nothing is done, and the job says so. */
     jobs_use_service("desktop-selftest-nobody");
     const char *none[] = { file[2] };

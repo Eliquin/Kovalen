@@ -762,11 +762,13 @@ static void read_messages(void)
     /* Messages are at most PORT_MESSAGE_MAX bytes; align for the structs. */
     _Alignas(8) uint8_t data[PORT_MESSAGE_MAX];
     for (int n = 0; n < MESSAGE_BATCH; n++) {
-        struct port_message_info info;
-        long size = port_receive(desktop.port, data, sizeof data, &info, 0);
+        struct port_message_who info;
+        long size = port_receive_who(desktop.port, data, sizeof data, &info, 0);
         if (size < 0)
             return;                     /* -ETIMEDOUT/-EAGAIN: no more */
+        desktop.sender_agent = info.sender_agent;
         on_message(info.sender_pid, data, (size_t)size, info.handle);
+        desktop.sender_agent = 0;
     }
 }
 

@@ -338,8 +338,11 @@ static void run_empty(struct file_job *job, struct tc_client *c)
         return;
     }
     if (l.count == 0) {
+        /* Nothing to empty. Stray notes (a crash half-way) are tidied by
+         * transferk at the end of its next Empty or delete in the Trash:
+         * a tidy here could remove the note of an item transferk is
+         * moving in right now (the Trash has one writer, TR4 review). */
         listing_free(&l);
-        trash_tidy(job->trash);         /* notes left by a crash */
         return;
     }
     free(job->paths);

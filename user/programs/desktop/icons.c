@@ -44,7 +44,7 @@
  *                        to FILE_NAME_MAX - 1 bytes, Shift and the mouse
  *                        select, a click places the caret (look/edit.h,
  *                        the shared field editing; look_field draws it)
- *   Delete               to the Trash (fileops' trash_put, as Files)
+ *   Delete               to the Trash (a transferk Trash job, as Files)
  *   Ctrl+C / X / V, A    copy, cut, paste (the system clipboard, as
  *                        Files), select all
  *   arrows, Home, End    move the selection (Shift: extend it)
@@ -508,11 +508,27 @@ bool icons_available(void)
 
 /* A job finished: its box goes, and what went wrong is said (not for
  * one called off before it started: nothing happened). */
+/* A job's words: its title, what was done, what it does, what it is. */
+static const char *job_title(const struct desk_job *j)
+{
+    return j->trash ? "Delete" : j->move ? "Move" : "Copy";
+}
+
+static const char *job_done(const struct desk_job *j)
+{
+    return j->trash ? "went to the Trash" : j->move ? "were moved" : "were copied";
+}
+
+static const char *job_doing(const struct desk_job *j)
+{
+    return j->trash ? "Moving to the Trash" : j->move ? "Moving" : "Copying";
+}
+
 static void job_finish(struct desk_job *j)
 {
     if (j->box != 0 && j->box != UINT32_MAX)
         dialog_close_id(j->box);
-    if (j->move && j->clip_clear && j->report.failures == 0 && !j->report.cancelled &&
+    if (j->move && !j->trash && j->clip_clear && j->report.failures == 0 && !j->report.cancelled &&
         j->waiting == 0 && !j->paused)
         clipboard_clear(j->clip_sequence);
     const struct op_report *r = &j->report;
@@ -522,24 +538,24 @@ static void job_finish(struct desk_job *j)
         char text[300];
         if (j->paused)
             snprintf(text, sizeof text, "The %s paused: %.120s.\n\nIt goes on from Transfers.",
-                     j->move ? "move" : "copy", j->paused_why);
+                     j->trash ? "move to the Trash" : j->move ? "move" : "copy",
+                     j->paused_why);
         else
             snprintf(text, sizeof text, "%u of %lu items %s; %u wait%s for you in Transfers "
                      "(a name that is taken, or a file that couldn't be done).", r->items,
-                     (unsigned long)j->count, j->move ? "were moved" : "were copied",
+                     (unsigned long)j->count, job_done(j),
                      j->waiting, j->waiting == 1 ? "s" : "");
-        message_box(j->move ? "Move" : "Copy", text, "info");
+        message_box(job_title(j), text, "info");
         transfers_open_window();
     } else if ((r->failures > 0 || r->cancelled) && j->started) {
         char text[400];
         size_t n = (size_t)snprintf(text, sizeof text, "%s %u of %lu items %s.",
                                     r->cancelled ? "Cancelled:" : "Not everything went:",
-                                    r->items, (unsigned long)j->count,
-                                    j->move ? "were moved" : "were copied");
+                                    r->items, (unsigned long)j->count, job_done(j));
         for (int i = 0; i < REPORT_LINES && n < sizeof text; i++)
             if (r->lines[i][0] != '\0')
                 n += (size_t)snprintf(text + n, sizeof text - n, "\n\n%s", r->lines[i]);
-        message_box(j->move ? "Move" : "Copy", text, "info");
+        message_box(job_title(j), text, "info");
     }
     jobs_free(j);
     reload();
@@ -553,11 +569,11 @@ static void job_text(const struct desk_job *j, char *text, size_t size)
         uint32_t total = __atomic_load_n(&j->items_total, __ATOMIC_ACQUIRE);
         if (total == 0)
             snprintf(text, size, "%s %.120s%s ...\n\nCancel stops it.",
-                     j->move ? "Moving" : "Copying", path_name(j->paths[0]),
+                     job_doing(j), path_name(j->paths[0]),
                      j->count > 1 ? " and the rest" : "");
         else
             snprintf(text, size, "%s: %u of %u items done.\n\nCancel stops it.",
-                     j->move ? "Moving" : "Copying", done, total);
+                     job_doing(j), done, total);
         return;
     }
     size_t ahead = jobs_waiting_before(j);
@@ -1016,36 +1032,29 @@ static void rename_key(const struct input_event *e)
         damage(gfx_rect_inset(rename_rect(icons.rename_index), 8));
 }
 
-/* Delete: to the Trash, as Files does. Desktop and Trash are both in the
- * home, so this is a rename each - done here, at once. */
+/* Delete: to the Trash, as Files does - by transferk, the Trash's only
+ * writer (two writers could pick one free name there: TR4 review). A
+ * job of jobs.c, on a worker, started at once (transferk runs Trash jobs
+ * beside a copy); the icons go when it ends (job_finish reloads). */
 static void trash_selected(void)
 {
     size_t count;
     char (*paths)[FILE_PATH_MAX] = selected_paths(&count);
     if (paths == NULL)
         return;
-    char trash[FILE_PATH_MAX];
-    if (trash_folder(trash) < 0) {
-        message_box("Delete", "There is no Trash (no home folder): use Files to delete.",
-                    "info");
-        free(paths);
-        return;
+    const char **list = malloc(count * sizeof *list);
+    struct desk_job *j = NULL;
+    if (list != NULL) {
+        for (size_t i = 0; i < count; i++)
+            list[i] = paths[i];
+        j = jobs_add_trash(list, count);
     }
-    struct op_report r;
-    report_init(&r);
-    for (size_t i = 0; i < count; i++)
-        trash_put(trash, paths[i], NULL, 0, &r, NULL);
+    free(list);
     free(paths);
-    reload();
-    if (r.failures > 0) {
-        char text[400];
-        size_t n = (size_t)snprintf(text, sizeof text, "Not everything could be moved to the "
-                                    "Trash.");
-        for (int i = 0; i < REPORT_LINES && n < sizeof text; i++)
-            if (r.lines[i][0] != '\0')
-                n += (size_t)snprintf(text + n, sizeof text - n, "\n\n%s", r.lines[i]);
-        message_box("Delete", text, "info");
-    }
+    if (j == NULL)
+        message_box("Delete", "Not enough memory to move them to the Trash.", "info");
+    else
+        j->added = desktop.now;
 }
 
 static void clipboard_set(bool cut)

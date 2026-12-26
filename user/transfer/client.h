@@ -86,7 +86,9 @@ int  tc_decide_all(struct tc_client *c, uint64_t job, uint8_t reason, uint8_t de
 int  tc_control(struct tc_client *c, uint16_t type, uint64_t job, struct tx_reply *reply);
 int  tc_watch(struct tc_client *c, bool on, struct tx_reply *reply);
 /* Wait up to `ms` for progress events (to on_progress): 0 when one came,
- * -ETIMEDOUT when none. */
+ * -ETIMEDOUT when none, -EINTR when a signal came (look at its flag, e.g.
+ * Ctrl+C, and wait again). The other calls wait through a signal: their
+ * answer would be lost otherwise. */
 int  tc_wait(struct tc_client *c, uint64_t ms);
 /* Take what has come, without waiting (progress to on_progress): how
  * many messages, or a negative errno (the port is gone). (TR3: a window

@@ -432,6 +432,7 @@ bool action_save_turn(const char *path, const struct picture *p, struct turn t, 
 /* For the self-test: make step N of action_save_turn fail (1 = the sync of
  * the new file, 2 = the replace that puts it in place; 0 = none). */
 extern int photos_save_fail_step;
+extern const char *photos_transfer_service;   /* the self-test's transferk, or NULL */
 bool action_spawn(const char *program, const char *option, const char *argument, char *message,
                   size_t size);
 void action_reap_children(void);

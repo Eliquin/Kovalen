@@ -1852,6 +1852,123 @@ static void test_trash_jobs_in_service(void)
 
 /* TX_FILTER_TOPS while the job runs (the mirror's names at the
  * destination, a kept-both one too), and paged. */
+/* TR4 review: a journal read back at start meets the rules a request
+ * meets (it runs without the person): planted Trash jobs that aren't, a
+ * plain copy into the Trash, sources from 9 folders - refused; a real
+ * Move to Trash journal is taken. */
+static void test_planted_journals_meet_the_rules(void)
+{
+    trash_svc_world();
+    struct tj_job j;
+    /* 11: a "Move to Trash" whose destination isn't the Trash. */
+    put_dir("/src/elsewhere");
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, 11, "/src/elsewhere", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/src/photos/a.jpg") == 0);
+    plant(11, &j, false);
+    /* 12: a plain copy into the Trash (a planted note). */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 12, "/dst", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/src/photos/a.jpg") == 0);
+    plant(12, &j, false);
+    /* 13: a "Restore" of something that isn't in the Trash. */
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_RESTORE, 13, "/src/elsewhere", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/src/photos/a.jpg") == 0 &&
+          tj_set_source_name(&j, 0, "a.jpg") == 0);
+    plant(13, &j, false);
+    /* 14: sources from 9 folders (the handle limit). */
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 14, "/src/elsewhere", true) == 0);
+    bool ok = tj_set_who(&j, ME, 0) == 0;
+    for (int i = 0; i < 9; i++) {
+        char src[32];
+        snprintf(src, sizeof src, "/src/f%d/x", i);
+        ok &= tj_add_source(&j, src) == 0;
+    }
+    CHECK(ok);
+    plant(14, &j, false);
+    /* 15: a real Move to Trash, cut short: taken. */
+    CHECK(tj_init(&j, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, 15, TRASH_FILES, true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/src/photos/b.jpg") == 0);
+    plant(15, &j, true);
+
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    CHECK(s.refused == 4);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(s.job_count == 1 && state_of(&p, 15, NULL) == TX_PAUSED);
+    for (int i = 0; i < 20; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    CHECK(exists("/src/photos/a.jpg") && !exists("/src/elsewhere/a.jpg"));
+    ts_stop(&s);
+    answer(&p, 0);
+}
+
+/* TR4 review: the Trash's jobs run beside a copy on their disk (a
+ * Delete doesn't wait for it), but one at a time among themselves (the
+ * Trash's names and notes have one writer). */
+static void test_trash_jobs_beside_copies(void)
+{
+    trash_svc_world();
+    put_file("/src/photos/b.jpg", "b", 1);
+    put_file("/src/photos/c.jpg", "c", 1);
+    put_dir("/src/copies2");
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    const char *photos[] = { "/src/photos" };
+    uint64_t copy, t1, t2, t3;
+    gate("/src/copies2");
+    CHECK(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/src/copies2", photos, NULL, 1, 0, &copy) == 0);
+    for (int i = 0; i < 5 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++)
+        ts_tick(&s);
+    wait_gate();                                /* the copy is held running */
+    const char *b[] = { "/src/photos/b.jpg" };
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", b, NULL, 1, 0, &t1) == 0);
+    CHECK(reaches(&p, t1, TX_FINISHED));        /* beside the held copy     */
+    CHECK(state_of(&p, copy, NULL) == TX_RUNNING);
+    /* Two Trash jobs: the second waits for the first. */
+    gate(TRASH_FILES);
+    const char *a[] = { "/src/photos/a.jpg" }, *c[] = { "/src/photos/c.jpg" };
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", a, NULL, 1, 0, &t2) == 0);
+    for (int i = 0; i < 5 && !__atomic_load_n(&gate_hit, __ATOMIC_ACQUIRE); i++)
+        ts_tick(&s);
+    wait_gate();
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", c, NULL, 1, 0, &t3) == 0);
+    for (int i = 0; i < 10; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    CHECK(state_of(&p, t3, NULL) == TX_QUEUED);
+    __atomic_store_n(&gate_path, NULL, __ATOMIC_RELEASE);
+    CHECK(reaches(&p, t2, TX_FINISHED) && reaches(&p, t3, TX_FINISHED) &&
+          reaches(&p, copy, TX_FINISHED));
+    ts_stop(&s);
+    answer(&p, 0);
+}
+
+/* A plain job can't put anything into the Trash (a note Restore would
+ * follow); the Trash's own jobs still can. */
+static void test_plain_jobs_stay_out_of_the_trash(void)
+{
+    trash_svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    const char *one[] = { "/src/photos/a.jpg" };
+    const char *note[] = { "foo.trashinfo" };
+    CHECK(trash_refused(trash_job(&p, TJ_COPY, TJ_ASK, 0, NOTES, one, note, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_MOVE, TJ_ASK, 0, TRASH_FILES, one, NULL, 1, 0, NULL)));
+    CHECK(trash_refused(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/dst", one, NULL, 1, 0, NULL)));
+    uint64_t job;
+    CHECK(trash_job(&p, TJ_MOVE, TJ_KEEP_BOTH, TJ_TRASH, "", one, NULL, 1, 0, &job) == 0);
+    CHECK(reaches(&p, job, TX_FINISHED) && !exists("/src/photos/a.jpg"));
+    ts_stop(&s);
+    answer(&p, 0);
+}
+
 /* One program, several connections (TR4: the desktop's panel watches
  * transferk while its copies run): each answered on its own port, a
  * goodbye ends only its own, a hello again replaces only its own. */
@@ -1890,10 +2007,62 @@ static void test_connections_of_one_program(void)
     ts_stop(&s);
 }
 
+/* TR4 review: one program can't take every place (it chose the
+ * connection numbers), an agent's even fewer; and a hello of an older,
+ * shorter header is told so rather than left to time out. */
+static void test_connection_limits(void)
+{
+    svc_world();
+    last_attach = -1;                   /* (freed by svc_world)            */
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p[TX_CONNS_PER_PROGRAM + 1];
+    for (unsigned i = 0; i <= TX_CONNS_PER_PROGRAM; i++) {
+        p[i] = program(&s, ME, 0, PID);
+        p[i].conn = 100 + i;
+    }
+    bool all = true;
+    for (unsigned i = 0; i < TX_CONNS_PER_PROGRAM; i++)
+        all &= hello(&p[i]) == 0;
+    CHECK(all);
+    CHECK(hello(&p[TX_CONNS_PER_PROGRAM]) == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+    /* Another program still gets in. */
+    struct prog other = program(&s, ME, 0, PID + 1);
+    CHECK(hello(&other) == 0);
+    /* A goodbye gives a place back. */
+    struct tx_header bye = { .type = TX_GOODBYE, .version = TX_VERSION, .conn = p[0].conn };
+    ts_message(&s, &bye, sizeof bye, &p[0].who, -1);
+    CHECK(hello(&p[TX_CONNS_PER_PROGRAM]) == 0);
+    /* An agent's program: fewer. */
+    struct prog a[TX_CONNS_PER_AGENT + 1];
+    for (unsigned i = 0; i <= TX_CONNS_PER_AGENT; i++) {
+        a[i] = program(&s, ME, 7, PID + 2);
+        a[i].conn = 200 + i;
+    }
+    all = true;
+    for (unsigned i = 0; i < TX_CONNS_PER_AGENT; i++)
+        all &= hello(&a[i]) == 0;
+    CHECK(all);
+    CHECK(hello(&a[TX_CONNS_PER_AGENT]) == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+    /* Version 1's 8-byte hello: answered EPROTO. */
+    struct prog old = program(&s, ME, 0, PID + 3);
+    struct { uint16_t type, version; uint32_t request; } v1 = { TX_HELLO, 1, 4242 };
+    memset(&last, 0, sizeof last);
+    ts_message(&s, &v1, sizeof v1, &old.who, alias_of(old.port));
+    CHECK(answer(&old, 4242) && last.status == -EPROTO);
+    /* Too short to be any hello: nothing. */
+    uint8_t tiny[6] = { TX_HELLO, 0, 1, 0, 0, 0 };
+    uint64_t refused = s.refused;
+    ts_message(&s, tiny, sizeof tiny, &old.who, alias_of(old.port));
+    CHECK(s.refused == refused + 1);
+    ts_stop(&s);
+}
+
 static void test_tops_live_and_paged(void)
 {
     trash_svc_world();
-    put_file("/dst/a.jpg", "there", 1);
+    put_dir("/src/copies");                    /* (/dst holds the test's Trash) */
+    put_file("/src/copies/a.jpg", "there", 1);
     struct ts_service s;
     CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
     struct prog p = program(&s, ME, 0, PID);
@@ -1902,7 +2071,7 @@ static void test_tops_live_and_paged(void)
      * for the person with its top items still in the mirror. */
     const char *two[] = { "/src/photos/a.jpg", "/src/missing" };
     uint64_t job;
-    CHECK(trash_job(&p, TJ_COPY, TJ_KEEP_BOTH, 0, "/dst", two, NULL, 2, 0, &job) == 0);
+    CHECK(trash_job(&p, TJ_COPY, TJ_KEEP_BOTH, 0, "/src/copies", two, NULL, 2, 0, &job) == 0);
     CHECK(reaches(&p, job, TX_WAITING));
     CHECK(strcmp(tops_of(&p, job), "0:a (2).jpg|1:missing") == 0);
     CHECK(files_head.all == 2 && files_head.aside == 1);
@@ -1919,7 +2088,7 @@ static void test_tops_live_and_paged(void)
         put_file(names[i], "x", 1);
         many[i] = names[i];
     }
-    CHECK(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/dst", many, NULL, 300, 0, &job) == 0);
+    CHECK(trash_job(&p, TJ_COPY, TJ_ASK, 0, "/src/copies", many, NULL, 300, 0, &job) == 0);
     /* (300 sources in one folder share its handles: the in-memory disk,
      * like a Kovalen program, has 128.) */
     CHECK(reaches(&p, job, TX_FINISHED));
@@ -1978,6 +2147,10 @@ int main(void)
     test_trash_jobs_in_service();
     test_tops_live_and_paged();
     test_connections_of_one_program();
+    test_connection_limits();
+    test_planted_journals_meet_the_rules();
+    test_plain_jobs_stay_out_of_the_trash();
+    test_trash_jobs_beside_copies();
     fs_reset();
     os_reset();
     if (failures != 0) {

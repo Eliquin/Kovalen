@@ -62,6 +62,10 @@ static int await(struct tc_client *c, uint32_t request, struct tx_reply *reply, 
         long n = port_receive(c->port, buf, sizeof buf, &info, until - now);
         if (n == -ETIMEDOUT)
             return -ETIMEDOUT;
+        if (n == -EINTR)
+            continue;                   /* a signal (Ctrl+C): the answer
+                                           still comes; the caller looks
+                                           at its flag after the call   */
         if (n < 0)
             return (int)n;
         struct tx_header h;

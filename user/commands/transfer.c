@@ -31,7 +31,12 @@
  * Permission is transferk's and the kernel's: the command has no power
  * of its own, and a refusal comes back with the rule that decided.
  * --service=NAME talks to a transferk published under NAME (transferk
- * --test-port) instead of the session's: for tests.
+ * --test-port) instead of the session's, and --trash-at=DIR names that
+ * transferk's Trash (its --trash): for tests.
+ *
+ * A delete of things in the Trash's files folder is an erase from the
+ * Trash (TJ_TRASH, as Files does), so their notes of where they came from
+ * go too (TR4 review).
  */
 #include "command.h"
 #include "fileops/fileops.h"
@@ -69,6 +74,7 @@ static struct {
     bool wait, verify, trash, files;
     int  conflicts;                     /* enum tj_conflict, -1: the setting */
     const char *service;                /* --service=NAME, NULL: the session's */
+    const char *trash_at;               /* --trash-at=DIR (tests), NULL: home's */
 } opt = { .conflicts = -1 };
 
 static volatile bool interrupted;
@@ -636,6 +642,15 @@ static void do_work(const char *action, char **words, int count)
         conflict = TJ_KEEP_BOTH;
         flags |= TJ_TRASH;
     }
+    /* The Trash's files folder: a delete there is an erase (its notes go). */
+    char trash_files[FILE_PATH_MAX] = "";
+    if (op == TJ_DELETE) {
+        char trash[FILE_PATH_MAX];
+        int err = opt.trash_at != NULL ? command_path(&c, opt.trash_at, trash)
+                                       : trash_folder(trash);
+        if (err < 0 || trash_files_folder(trash, trash_files) < 0)
+            trash_files[0] = '\0';     /* no Trash: nothing in it to erase */
+    }
 
     struct run *run = calloc(1, sizeof *run);
     struct tb_item *items = calloc((size_t)sources, sizeof *items);
@@ -672,6 +687,8 @@ static void do_work(const char *action, char **words, int count)
         it->op = op;
         it->conflict = conflict;
         it->flags = flags;
+        if (op == TJ_DELETE && trash_files[0] != '\0' && strcmp(parent, trash_files) == 0)
+            it->flags |= TJ_TRASH;      /* an erase from the Trash         */
         /* "Rename" and a copy into its own folder: a free name now, so a
          * taken folder becomes "x (2)", not merged (as Files does). */
         if (op == TJ_COPY || (op == TJ_MOVE && !(flags & TJ_TRASH) && rename)) {
@@ -866,6 +883,73 @@ static bool appears(const char *path)
     return true;
 }
 
+/* Ctrl+C during --wait cancels the job, not only the command (TR4
+ * review: the wait used to swallow the signal). A copy of many small
+ * files, the command run as its own process, SIGINT once its job runs:
+ * exit 1 and the job cancelled. The number of failures. */
+#define CTRL_C_FILES 1500
+
+static int ctrl_c_cancels(const char *dir, const char *name, const char *service)
+{
+    int failures = 0;
+    char big[FILE_PATH_MAX], to[FILE_PATH_MAX], path[FILE_PATH_MAX];
+    snprintf(big, sizeof big, "%s/many", dir);
+    snprintf(to, sizeof to, "%s/many-to", dir);
+    bool made = dir_create(big) == 0 && dir_create(to) == 0;
+    for (int i = 0; made && i < CTRL_C_FILES; i++) {
+        snprintf(path, sizeof path, "%s/f%04d", big, i);
+        made = file_save_atomic(path, "x", 1) == 0;
+    }
+    COMMAND_CHECK(failures, made, "made the files to copy");
+    if (!made)
+        return failures;
+    struct tc_client t;
+    COMMAND_CHECK(failures, tc_connect_name(&t, name) == 0, "connect to watch");
+    if (t.service < 0)
+        return failures;
+    const char *argv[] = { "/bin/transfer", service, "copy", "--wait", big, to };
+    int64_t pid = spawn("/bin/transfer", argv, 6);
+    COMMAND_CHECK(failures, pid > 0, "started the command");
+    uint64_t job = 0;
+    for (uint64_t until = uptime_ms() + 10000; pid > 0 && job == 0 && uptime_ms() < until;) {
+        struct tx_job_record *recs = NULL;
+        uint32_t n = 0;
+        struct tx_reply r;
+        if (tc_list(&t, &recs, &n, &r) == 0)
+            for (uint32_t i = 0; i < n; i++)
+                if (recs[i].op == TJ_COPY && recs[i].state == TX_RUNNING &&
+                    recs[i].items_done > 0)
+                    job = recs[i].job;
+        free(recs);
+        if (job == 0)
+            sleep_ms(2);
+    }
+    COMMAND_CHECK(failures, job != 0, "the copy is running");
+    if (pid > 0) {
+        if (job != 0)
+            (void)signal_send(pid, SIGINT);
+        else
+            (void)kill(pid);
+        int code = -1;
+        (void)wait_child(pid, &code);
+        if (job != 0)
+            COMMAND_CHECK(failures, code == 1, "Ctrl+C: exit 1");
+    }
+    uint8_t state = 0;
+    struct tx_job_record *recs = NULL;
+    uint32_t n = 0;
+    struct tx_reply r;
+    if (job != 0 && tc_list(&t, &recs, &n, &r) == 0)
+        for (uint32_t i = 0; i < n; i++)
+            if (recs[i].job == job)
+                state = recs[i].state;
+    free(recs);
+    if (job != 0)
+        COMMAND_CHECK(failures, state == TX_CANCELLED, "Ctrl+C cancelled the job");
+    tc_close(&t);
+    return failures;
+}
+
 static int selftest(void)
 {
     int failures = 0;
@@ -993,6 +1077,15 @@ static int selftest(void)
         COMMAND_CHECK(failures, command_run_capture(trash, 6, out, sizeof out) == 0 &&
                                 command_contains(out, "Moved 1 item to the Trash") &&
                                 !exists(path), "delete --trash");
+        /* A delete in the Trash is an erase: its note goes too. */
+        char trash_at[FILE_PATH_MAX + 16], note[FILE_PATH_MAX];
+        snprintf(trash_at, sizeof trash_at, "--trash-at=%s/trash", dir);
+        snprintf(path, sizeof path, "%s/trash/files/b.txt", dir);
+        snprintf(note, sizeof note, "%s/trash/info/b.txt.trashinfo", dir);
+        COMMAND_CHECK(failures, exists(path) && exists(note), "in the test's Trash, noted");
+        const char *erase[] = { "transfer", service, trash_at, "delete", "--wait", path };
+        COMMAND_CHECK(failures, command_run_capture(erase, 6, out, sizeof out) == 0 &&
+                                !exists(path) && !exists(note), "an erase from the Trash");
         /* Wrong paths: said, the job not made. */
         snprintf(path, sizeof path, "%s/nothing", dir);
         const char *gone[] = { "transfer", service, "copy", path, dst };
@@ -1004,6 +1097,7 @@ static int selftest(void)
         const char *itself[] = { "transfer", service, "copy", src, sub };
         COMMAND_CHECK(failures, command_run_capture(itself, 5, out, sizeof out) == 1 &&
                                 command_contains(out, "into itself"), "not into itself");
+        failures += ctrl_c_cancels(dir, name, service);
         stop_transferk();
     }
     command_scratch_remove(dir);
@@ -1053,6 +1147,8 @@ int main(int argc, char **argv)
             }
         } else if (options && strncmp(w, "--service=", 10) == 0 && w[10] != '\0') {
             opt.service = w + 10;
+        } else if (options && strncmp(w, "--trash-at=", 11) == 0 && w[11] != '\0') {
+            opt.trash_at = w + 11;
         } else if (options && w[0] == '-' && w[1] != '\0') {
             free(words);
             return command_usage(&c, "no option %s", w);
@@ -1072,6 +1168,10 @@ int main(int argc, char **argv)
                    strcmp(action, "cancel") == 0;
     bool reading = strcmp(action, "list") == 0 || strcmp(action, "show") == 0;
     /* Options that make no sense for the action are refused, not ignored. */
+    if (opt.trash_at != NULL && opt.service == NULL) {
+        free(words);
+        return command_usage(&c, "--trash-at goes with --service (for tests)");
+    }
     const char *misplaced = NULL;
     if (!work && (opt.wait || opt.conflicts >= 0))
         misplaced = opt.wait ? "--wait" : "--conflicts";
