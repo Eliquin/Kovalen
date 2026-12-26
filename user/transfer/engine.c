@@ -139,8 +139,7 @@ static uint64_t now(const struct te_engine *e)
 
 static bool stop_asked(const struct te_engine *e)
 {
-    return __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE) != 0 ||
-           __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) != 0;
+    return te_stopping(e);
 }
 
 void te_request_pause(struct te_engine *e)
@@ -151,6 +150,46 @@ void te_request_pause(struct te_engine *e)
 void te_request_cancel(struct te_engine *e)
 {
     __atomic_store_n(&e->cancel_request, 1, __ATOMIC_RELEASE);
+}
+
+void te_request_stop(struct te_engine *e, uint32_t id, bool skip)
+{
+    if (id == TJ_NONE)
+        return;
+    __atomic_store_n(&e->stop_skip, skip ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->stop_item, id + 1, __ATOMIC_RELEASE);
+}
+
+void te_request_actions(struct te_engine *e)
+{
+    __atomic_store_n(&e->actions_pending, 1, __ATOMIC_RELEASE);
+}
+
+int te_set_later(struct te_engine *e, uint32_t id)
+{
+    const struct tj_job *j = e->job;
+    if (j == NULL || id >= j->count || j->items[id].state != TJ_WAITING ||
+        j->items[id].kind == TJ_DIR)
+        return -EINVAL;
+    if (id >= e->later_size) {
+        uint32_t want = j->count;
+        uint8_t *bigger = realloc(e->later, want);
+        if (bigger == NULL)
+            return -ENOMEM;
+        memset(bigger + e->later_size, 0, want - e->later_size);
+        e->later = bigger;
+        e->later_size = want;
+    }
+    e->later[id] = 1;
+    e->later_any = true;
+    return 0;
+}
+
+/* Was item `id` asked to stop (and is it still the one worked on)? */
+static bool own_stop(const struct te_engine *e, uint32_t id)
+{
+    return __atomic_load_n(&e->stop_item, __ATOMIC_ACQUIRE) == id + 1 &&
+           __atomic_load_n(&e->item_now, __ATOMIC_ACQUIRE) == id;
 }
 
 static void tell(struct te_engine *e)
@@ -278,8 +317,20 @@ static enum step item_failed(struct te_engine *e, uint32_t id, int err, bool at_
     struct tj_job *j = e->job;
     struct tj_item *it = &j->items[id];
     int code = err < 0 ? -err : err;
-    if (code == EINTR && stop_asked(e))
-        return __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) ? STEP_CANCEL : STEP_PAUSE;
+    if (code == EINTR && __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE))
+        return STEP_CANCEL;
+    if (code == EINTR && __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE))
+        return STEP_PAUSE;
+    if (code == EINTR && own_stop(e, id)) {
+        /* The person stopped this file (its partial copy is already gone):
+         * set aside, or skipped; the job goes on with the next. */
+        bool skip = __atomic_load_n(&e->stop_skip, __ATOMIC_ACQUIRE) != 0;
+        __atomic_store_n(&e->stop_item, 0, __ATOMIC_RELEASE);
+        int r = skip ? tj_set_done(j, id, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)
+                     : tj_set_aside(j, id, TJ_REASON_STOPPED, 0, 0, 0);
+        enum step s = journal_ok(e, r);
+        return s == STEP_ON ? flush_or_pause(e, false) : s;
+    }
     /* The breaker counts items, not attempts: a file tried again counts
      * once, so two files with a passing error don't stop the job. */
     if (at_dest && it->tries == 0)
@@ -517,8 +568,10 @@ void te_close(struct te_engine *e)
     free(e->buffers);
     free(e->index_id);
     free(e->index_hash);
+    free(e->later);
     memset(e, 0, sizeof *e);
     e->dest_base = -1;
+    e->item_now = TJ_NONE;
 }
 
 int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
@@ -529,6 +582,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
     e->fs = fs;
     e->retry_base_ms = TP_RETRY_BASE_MS;
     e->progress.current = TJ_NONE;
+    e->item_now = TJ_NONE;
     uint32_t n = job->source_count;
     if (n == 0 || job->ended != 0)
         return -EINVAL;
@@ -1784,14 +1838,33 @@ enum te_result te_run(struct te_engine *e)
             if (s != STEP_ON)
                 return stopped(e, s);
         }
+        /* Files sent to the end run once nothing else that can run is
+         * left (a folder's contents wait for it; a delete's folders go
+         * last anyway: neither keeps them back). */
+        uint32_t others = 0;
+        if (e->later_any)
+            for (uint32_t id = 0; id < j->count; id++) {
+                const struct tj_item *it = &j->items[id];
+                uint32_t f = 0;
+                if (it->state == TJ_WAITING && !(id < e->later_size && e->later[id]) &&
+                    !(j->op == TJ_DELETE && it->kind == TJ_DIR) &&
+                    parent_ready(e, id, &f) != NOT_YET)
+                    others++;
+            }
         for (uint32_t id = 0; id < j->count; id++) {
             if ((s = take_request(e)) != STEP_ON)
                 return stopped(e, s);
+            /* The person's per-file choices, between files (TR3). */
+            if (__atomic_exchange_n(&e->actions_pending, 0, __ATOMIC_ACQ_REL) &&
+                e->at_pass != NULL && e->at_pass(e->pass_arg))
+                changed = true;
             struct tj_item *it = &j->items[id];
             if (it->state != TJ_WAITING)
                 continue;
             if (j->op == TJ_DELETE && it->kind == TJ_DIR)
                 continue;               /* removed last, when empty */
+            if (others > 0 && id < e->later_size && e->later[id])
+                continue;               /* sent to the end */
             uint64_t t = now(e);
             if (e->retry_at[id] > t) {
                 if (e->retry_at[id] < next)
@@ -1805,6 +1878,9 @@ enum te_result te_run(struct te_engine *e)
             uint32_t was_done = j->done, was_aside = j->aside;
             uint64_t was_retry = e->retry_at[id];
             e->progress.current = id;
+            e->progress.current_size = it->kind == TJ_FILE ? it->size : 0;
+            e->progress.current_base = e->progress.bytes_done;
+            __atomic_store_n(&e->item_now, id, __ATOMIC_RELEASE);
             if (r == DONE_WITH_PARENT) {
                 if ((flags & TJ_DONE_MOVED) && it->kind == TJ_FILE)
                     e->progress.bytes_done += it->size;     /* went with its folder */
@@ -1814,6 +1890,11 @@ enum te_result te_run(struct te_engine *e)
             } else {
                 s = j->op == TJ_DELETE ? delete_item(e, id) : transfer_item(e, id);
             }
+            __atomic_store_n(&e->item_now, TJ_NONE, __ATOMIC_RELEASE);
+            /* A stop asked as the file ended: nothing left to stop. */
+            uint32_t want = id + 1;
+            __atomic_compare_exchange_n(&e->stop_item, &want, 0, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE);
             if (s != STEP_ON)
                 return stopped(e, s);
             if (j->done != was_done || j->aside != was_aside || e->retry_at[id] != was_retry)
@@ -1839,6 +1920,7 @@ enum te_result te_run(struct te_engine *e)
         break;
     }
     e->progress.current = TJ_NONE;
+    e->progress.current_size = e->progress.current_base = 0;
     s = flush_or_pause(e, true);
     if (s != STEP_ON)
         return stopped(e, s);

@@ -155,6 +155,9 @@ struct te_progress {
     uint64_t bytes_total, bytes_done;
     uint32_t items_total, items_done, items_aside;
     uint32_t current;       /* the item being worked on, or TJ_NONE        */
+    /* The current file: its size, and bytes_done when it began (so its
+     * own progress is bytes_done - current_base). */
+    uint64_t current_size, current_base;
 };
 
 struct te_engine {
@@ -196,13 +199,39 @@ struct te_engine {
     struct te_progress progress;
     void (*on_progress)(void *arg, const struct te_progress *p);
     void *progress_arg;
-    /* At the start of every pass over the items, in te_run's thread: the
-     * one place where its owner may change the job while it runs (apply
-     * the person's decisions, tj_set_decision). True: it changed
-     * something, so another pass follows. NULL: nothing. */
+    /* At the start of every pass over the items, and before the next
+     * item after te_request_actions, in te_run's thread: the one place
+     * where its owner may change the job while it runs (the person's
+     * decisions, tj_set_decision; per-file Skip, Undo and Last, TR3).
+     * True: it changed something, so another pass follows. NULL:
+     * nothing. */
     bool (*at_pass)(void *arg);
     void *pass_arg;
+    /* One file, from any thread (TR3, the window's per-file buttons):
+     * stop_item is the item asked to stop + 1 (0: none), honoured only
+     * while that item is item_now (TJ_NONE between items): its copy ends
+     * at the next piece, its partial copy is removed, and it is set aside
+     * as TJ_REASON_STOPPED - or skipped (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)
+     * with stop_skip. actions_pending: at_pass is called again before the
+     * next item, not only at the next pass. */
+    volatile uint32_t item_now, stop_item, stop_skip, actions_pending;
+    /* Files the person sent to the end ("Last"): run after every other
+     * item that can run. In memory only: after a restart the walk's order
+     * holds again. */
+    uint8_t *later;
+    uint32_t later_size;
+    bool later_any;
 };
+
+/* A pause, a cancel, or a stop of the file being worked on: the copy
+ * loops end at the next piece with -EINTR. */
+static inline bool te_stopping(const struct te_engine *e)
+{
+    uint32_t s = __atomic_load_n(&e->stop_item, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE) != 0 ||
+           __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) != 0 ||
+           (s != 0 && s - 1 == __atomic_load_n(&e->item_now, __ATOMIC_ACQUIRE));
+}
 
 /* Ready an engine for `job` (made with tj_init, with its sources, or read
  * back with tj_replay) on `fs`: opens the folders, reads the volumes,
@@ -219,6 +248,16 @@ void te_close(struct te_engine *e);
  * file). te_run then returns TE_PAUSED (pause_error 0) or TE_CANCELLED. */
 void te_request_pause(struct te_engine *e);
 void te_request_cancel(struct te_engine *e);
+/* From any thread: stop item `id` if it is the one being worked on
+ * (skip: skip it rather than set it aside). Ignored if it isn't, or
+ * when it has ended by the time the copy looks. */
+void te_request_stop(struct te_engine *e, uint32_t id, bool skip);
+/* From any thread: call at_pass before the next item. */
+void te_request_actions(struct te_engine *e);
+/* In te_run's thread (from at_pass) or while it doesn't run: send a
+ * waiting file to the end of the queue. 0, -EINVAL (no such waiting
+ * file or link), -ENOMEM. */
+int  te_set_later(struct te_engine *e, uint32_t id);
 
 /* The temporary name of item `id` of job `job_id` (".kt-JOB-ITEM.kpart"). */
 void te_temp_name(uint64_t job_id, uint32_t id, char *out, size_t size);

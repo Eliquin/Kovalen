@@ -147,6 +147,8 @@ bool tp_decision_allowed(enum tj_reason reason, uint8_t kind, uint8_t seen_kind,
     case TJ_REASON_BAD_NAME:
     case TJ_REASON_UNREAD:
         return decision == TJ_DECIDE_SKIP;
+    case TJ_REASON_STOPPED:
+        return decision == TJ_DECIDE_RETRY || decision == TJ_DECIDE_SKIP;
     case TJ_REASON_NONE:
         break;
     }
@@ -191,6 +193,9 @@ void tp_reason_text(enum tj_reason reason, int error, const char *(*error_words)
     case TJ_REASON_UNREAD:
         snprintf(out, size, "This folder couldn't be read (%s), so what is in it was not "
                             "copied. Skip it, or copy it again later.", words);
+        return;
+    case TJ_REASON_STOPPED:
+        snprintf(out, size, "You stopped this file while it was copied. Retry it, or skip it.");
         return;
     case TJ_REASON_NONE:
         break;

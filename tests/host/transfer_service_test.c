@@ -836,12 +836,13 @@ static void test_restart_resumes(void)
     CHECK(ts_init(&s, &fake_os, ME) == 0);
     struct prog p = program(&s, ME, 0, PID);
     CHECK(hello(&p) == 0);
+    /* (Before a job runs: the in-memory disk isn't for two threads.) */
+    put_dir("/b/src");
+    put_file("/b/src/y.txt", "y", 1);
     /* Jobs made, then transferk stops before they start (no tick). */
     uint64_t a, b;
     CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &a) == 0);
     CHECK(control(&p, TX_PAUSE, a) == 0);    /* running or queued: either pauses */
-    put_dir("/b/src");
-    put_file("/b/src/y.txt", "y", 1);
     ts_stop(&s);
     /* b: written by hand as another account's job, in our folder. */
     struct tj_job other;

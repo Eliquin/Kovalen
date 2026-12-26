@@ -321,6 +321,7 @@ int tj_add_item(struct tj_job *j, uint32_t parent, uint32_t top, enum tj_kind ki
     j->waiting++;
     if (id_out != NULL)
         *id_out = id;
+    changed(j, id);                     /* (a new item: its owner may mirror it) */
     struct line l = { .size = 0 };
     put_word(&l, "item");
     put_u64(&l, parent);
@@ -466,6 +467,24 @@ int tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision)
     put_word(&l, "decide");
     put_u64(&l, id);
     put_u64(&l, decision);
+    emit(j, &l);
+    changed(j, id);
+    return 0;
+}
+
+int tj_unskip(struct tj_job *j, uint32_t id)
+{
+    const uint8_t by_you = TJ_DONE_SKIPPED | TJ_DONE_BY_YOU;
+    if (j->ended != 0 || id >= j->count || j->items[id].state != TJ_DONE ||
+        j->items[id].done != by_you || j->items[id].kind == TJ_DIR)
+        return -EINVAL;
+    struct tj_item *it = &j->items[id];
+    move_state(j, it, TJ_WAITING);
+    it->done = 0;
+    it->tries = 0;
+    struct line l = { .size = 0 };
+    put_word(&l, "unskip");
+    put_u64(&l, id);
     emit(j, &l);
     changed(j, id);
     return 0;
@@ -821,6 +840,11 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_u64(w[2], TJ_DECIDE_MAX, &b))
             return -EINVAL;
         return tj_set_decision(j, (uint32_t)a, (enum tj_decision)b);
+    }
+    if (strcmp(w[0], "unskip") == 0) {
+        if (n != 2 || !read_u64(w[1], UINT32_MAX, &a))
+            return -EINVAL;
+        return tj_unskip(j, (uint32_t)a);
     }
     if (strcmp(w[0], "name") == 0) {
         if (n != 3 || !read_u64(w[1], UINT32_MAX, &a) || !read_text(w[2], text, TJ_NAME_MAX))

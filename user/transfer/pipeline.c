@@ -30,8 +30,7 @@
 
 static bool stop_asked(const struct te_engine *e)
 {
-    return __atomic_load_n(&e->pause_request, __ATOMIC_ACQUIRE) != 0 ||
-           __atomic_load_n(&e->cancel_request, __ATOMIC_ACQUIRE) != 0;
+    return te_stopping(e);
 }
 
 /* Read exactly `want` bytes at `offset` (a read may return less than

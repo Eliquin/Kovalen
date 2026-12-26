@@ -2094,6 +2094,221 @@ static void test_kept_folder_counted_once(void)
     finish(&r);
 }
 
+
+/* ===================================================== per-file (TR3) */
+
+struct per_file {
+    struct te_engine *e;
+    struct tj_job *job;
+    uint32_t stop_id;                   /* stop this one when it is half way */
+    bool stop_skip, stopped;
+    uint32_t skip_id, undo_id, later_id; /* applied by at_pass (TJ_NONE: no) */
+    uint32_t dir_id;                    /* a folder: "Last" must refuse it   */
+    uint32_t late_skip;                 /* asked once the first item has begun */
+    unsigned passes;
+    uint32_t order[64];                 /* items in the order they were begun */
+    unsigned begun;
+};
+
+static void per_file_progress(void *arg, const struct te_progress *p)
+{
+    struct per_file *f = arg;
+    if (p->current != TJ_NONE &&
+        (f->begun == 0 || f->order[f->begun - 1] != p->current) && f->begun < 64)
+        f->order[f->begun++] = p->current;
+    if (!f->stopped && f->stop_id != TJ_NONE && p->current == f->stop_id &&
+        p->bytes_done > p->current_base) {
+        CHECK(p->current_size == 3 * TE_PIPE_CHUNK);
+        te_request_stop(f->e, f->stop_id, f->stop_skip);
+        f->stopped = true;
+    }
+    if (f->late_skip != TJ_NONE && f->begun >= 1) {
+        f->skip_id = f->late_skip;
+        f->late_skip = TJ_NONE;
+        te_request_actions(f->e);
+    }
+    /* The undo comes once the skip has been taken: between files. */
+    if (f->undo_id != TJ_NONE && f->skip_id == TJ_NONE)
+        te_request_actions(f->e);
+}
+
+static bool per_file_pass(void *arg)
+{
+    struct per_file *f = arg;
+    f->passes++;
+    bool any = false;
+    if (f->skip_id != TJ_NONE) {
+        CHECK(tj_set_done(f->job, f->skip_id, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU) == 0);
+        f->skip_id = TJ_NONE;
+        any = true;
+    } else if (f->undo_id != TJ_NONE) {
+        CHECK(tj_unskip(f->job, f->undo_id) == 0);
+        f->undo_id = TJ_NONE;
+        any = true;
+    }
+    if (f->dir_id != TJ_NONE && f->dir_id < f->job->count &&
+        f->job->items[f->dir_id].state == TJ_WAITING) {
+        CHECK(te_set_later(f->e, f->dir_id) == -EINVAL);
+        f->dir_id = TJ_NONE;
+    }
+    if (f->later_id != TJ_NONE) {
+        CHECK(te_set_later(f->e, f->later_id) == 0);
+        f->later_id = TJ_NONE;
+    }
+    return any;
+}
+
+static uint32_t item_named(const struct tj_job *j, const char *name)
+{
+    for (uint32_t id = 0; id < j->count; id++)
+        if (strcmp(tj_name(j, id), name) == 0)
+            return id;
+    return TJ_NONE;
+}
+
+static void test_per_file_actions(const struct te_fs *fs)
+{
+    /* Stop the big file half way: set aside as stopped, its partial copy
+     * gone, the other files copied; Retry then copies it. */
+    for (int skip = 0; skip < 2; skip++) {
+        world(true);
+        put_big("/src/big", 3 * TE_PIPE_CHUNK);
+        const char *const list[] = { "/src/big", "/src/x.txt", NULL };
+        struct run r;
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, list, fs) == 0);
+        struct per_file f = { .e = &r.e, .job = &r.job, .stop_id = 0, .stop_skip = skip,
+                              .skip_id = TJ_NONE, .undo_id = TJ_NONE, .later_id = TJ_NONE,
+                              .dir_id = TJ_NONE, .late_skip = TJ_NONE };
+        r.e.on_progress = per_file_progress;
+        r.e.progress_arg = &f;
+        enum te_result res = te_run(&r.e);
+        uint32_t big = item_named(&r.job, "big");
+        CHECK(f.stopped && big == 0);
+        CHECK(!exists("/dst/big") && count_temp() == 0);
+        CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+        if (!skip) {
+            CHECK(res == TE_WAITING_FOR_YOU);
+            CHECK(r.job.items[big].state == TJ_ASIDE &&
+                  r.job.items[big].reason == TJ_REASON_STOPPED);
+            CHECK(tp_decision_allowed(TJ_REASON_STOPPED, TJ_FILE, TJ_FILE, TJ_DECIDE_RETRY));
+            CHECK(!tp_decision_allowed(TJ_REASON_STOPPED, TJ_FILE, TJ_FILE, TJ_DECIDE_REPLACE));
+            /* Read back after a crash: still stopped. */
+            struct tj_job back;
+            CHECK(replay(&back, journal_size) == 0);
+            CHECK(back.items[big].state == TJ_ASIDE &&
+                  back.items[big].reason == TJ_REASON_STOPPED);
+            tj_free(&back);
+            CHECK(tj_set_decision(&r.job, big, TJ_DECIDE_RETRY) == 0);
+            CHECK(te_run(&r.e) == TE_FINISHED);
+            CHECK(exists("/dst/big") && find("/dst/big")->size == 3 * TE_PIPE_CHUNK);
+        } else {
+            CHECK(res == TE_FINISHED);
+            CHECK(r.job.items[big].state == TJ_DONE &&
+                  r.job.items[big].done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
+            CHECK(tj_unskip(&r.job, big) == -EINVAL);   /* the job has ended */
+        }
+        finish(&r);
+        CHECK(open_handles() == 0);
+    }
+
+    /* A stop for a file that isn't the one being copied does nothing. */
+    world(true);
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    te_request_stop(&r.e, 3, false);
+    CHECK(te_run(&r.e) == TE_FINISHED && r.job.aside == 0 && r.job.done == r.job.count);
+    finish(&r);
+
+    /* Skip a waiting file, send another to the end, then take the skip
+     * back: every file is copied, the "last" one after all the others. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);         /* (only to learn the ids) */
+    uint32_t a = item_named(&r.job, "a.jpg"), x = item_named(&r.job, "x.txt");
+    uint32_t photos = item_named(&r.job, "photos");
+    finish(&r);
+    CHECK(a != TJ_NONE && x != TJ_NONE && photos != TJ_NONE);
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    struct per_file f = { .e = &r.e, .job = &r.job, .stop_id = TJ_NONE, .skip_id = a,
+                          .undo_id = a, .later_id = TJ_NONE, .dir_id = photos,
+                          .late_skip = TJ_NONE };
+    r.e.on_progress = per_file_progress;
+    r.e.progress_arg = &f;
+    r.e.at_pass = per_file_pass;
+    r.e.pass_arg = &f;
+    /* A folder can't be sent to the end (its contents wait for it). */
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(f.dir_id == TJ_NONE);                 /* (it was tried) */
+    CHECK(exists("/dst/photos/a.jpg"));         /* the skip was taken back */
+    {
+        /* Read back: the "unskip" line replays to the same end. */
+        struct tj_job back;
+        CHECK(replay(&back, journal_size) == 0);
+        CHECK(back.items[a].state == TJ_DONE && (back.items[a].done & TJ_DONE_SKIPPED) == 0);
+        tj_free(&back);
+    }
+    finish(&r);
+
+    /* Undo only takes back the person's own Skip of a file. */
+    {
+        struct tj_job j;
+        uint32_t d, f1, f2;
+        CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 5, "/dst", false) == 0);
+        CHECK(tj_add_source(&j, "/src/photos") == 0);
+        CHECK(tj_add_item(&j, TJ_NONE, 0, TJ_DIR, 0, 0, "photos", &d) == 0);
+        CHECK(tj_add_item(&j, d, 0, TJ_FILE, 4, 0, "a", &f1) == 0);
+        CHECK(tj_add_item(&j, d, 0, TJ_FILE, 4, 0, "b", &f2) == 0);
+        CHECK(tj_set_walked(&j) == 0);
+        CHECK(tj_unskip(&j, f1) == -EINVAL);                    /* waiting */
+        CHECK(tj_set_done(&j, f1, TJ_DONE_SKIPPED) == 0);       /* skipped by a rule */
+        CHECK(tj_unskip(&j, f1) == -EINVAL);
+        CHECK(tj_set_done(&j, d, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU) == 0);
+        CHECK(tj_unskip(&j, d) == -EINVAL);                     /* a folder */
+        CHECK(tj_set_done(&j, f2, TJ_DONE_SKIPPED | TJ_DONE_BY_YOU) == 0);
+        CHECK(tj_unskip(&j, f2) == 0 && j.items[f2].state == TJ_WAITING && j.waiting == 1);
+        CHECK(tj_unskip(&j, f2) == -EINVAL);
+        CHECK(tj_unskip(&j, 99) == -EINVAL);
+        tj_free(&j);
+    }
+
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    struct per_file g = { .e = &r.e, .job = &r.job, .stop_id = TJ_NONE, .skip_id = a,
+                          .undo_id = TJ_NONE, .later_id = x, .dir_id = TJ_NONE,
+                          .late_skip = TJ_NONE };
+    r.e.on_progress = per_file_progress;
+    r.e.progress_arg = &g;
+    r.e.at_pass = per_file_pass;
+    r.e.pass_arg = &g;
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/dst/photos/a.jpg") && exists("/dst/x.txt"));
+    CHECK(r.job.items[a].done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
+    CHECK(g.begun >= 2 && g.order[g.begun - 1] == x);   /* x.txt went last */
+    /* The journal read back: the skip by the person is kept. */
+    struct tj_job back;
+    CHECK(replay(&back, journal_size) == 0);
+    CHECK(back.items[a].done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU));
+    tj_free(&back);
+    finish(&r);
+
+    /* A Skip asked while the job runs takes effect before the next file,
+     * not only at the next pass: x.txt is never copied. */
+    world(true);
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+    struct per_file h = { .e = &r.e, .job = &r.job, .stop_id = TJ_NONE, .skip_id = TJ_NONE,
+                          .undo_id = TJ_NONE, .later_id = TJ_NONE, .dir_id = TJ_NONE,
+                          .late_skip = x };
+    r.e.on_progress = per_file_progress;
+    r.e.progress_arg = &h;
+    r.e.at_pass = per_file_pass;
+    r.e.pass_arg = &h;
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(h.late_skip == TJ_NONE && !exists("/dst/x.txt") && exists("/dst/photos/a.jpg"));
+    finish(&r);
+    CHECK(open_handles() == 0);
+}
+
 /* The fuzzer and its seed maker include this file for the in-memory
  * disk, without the tests' main. */
 #ifndef TRANSFER_FUZZ
@@ -2137,6 +2352,8 @@ int main(void)
     test_kept_folder_counted_once();
     test_root_without_volume();
     test_hooks_for_transferk();
+    test_per_file_actions(&memfs);
+    test_per_file_actions(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

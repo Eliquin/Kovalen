@@ -109,7 +109,11 @@ enum tj_state {
 #define TJ_DONE_MOVED     (1u << 4)     /* a move: the source is gone       */
 #define TJ_DONE_FOUND     (1u << 5)     /* already there whole (a resume)   */
 #define TJ_DONE_DELETED   (1u << 6)     /* a delete job removed it          */
-#define TJ_DONE_KNOWN     0x7Fu
+#define TJ_DONE_BY_YOU    (1u << 7)     /* with SKIPPED: the person skipped this
+                                         * one file in the window (TR3); a file
+                                         * so skipped may be taken back
+                                         * (tj_unskip) while the job runs  */
+#define TJ_DONE_KNOWN     0xFFu
 
 /* Why an item was set aside. */
 enum tj_reason {
@@ -127,7 +131,10 @@ enum tj_reason {
                                          * contents are not in the job, so it
                                          * can only be skipped (run the job
                                          * again for them)                  */
-    TJ_REASON_MAX = 8,
+    TJ_REASON_STOPPED = 9,              /* the person stopped this file while it
+                                         * was copied (TR3): its partial copy
+                                         * is gone; Retry or Skip           */
+    TJ_REASON_MAX = 9,
 };
 
 /* The person's choice for an item set aside. */
@@ -238,6 +245,10 @@ int  tj_set_aside(struct tj_job *j, uint32_t id, enum tj_reason reason, int erro
                   uint64_t seen_size, int64_t seen_mtime);
 int  tj_set_decision(struct tj_job *j, uint32_t id, enum tj_decision decision);
 int  tj_set_dest_name(struct tj_job *j, uint32_t id, const char *name);
+/* The person takes back their Skip of one file (TJ_DONE_SKIPPED |
+ * TJ_DONE_BY_YOU, not a folder) while the job hasn't ended: it waits
+ * again. -EINVAL otherwise. */
+int  tj_unskip(struct tj_job *j, uint32_t id);
 int  tj_set_end(struct tj_job *j, enum tj_end end);
 /* Forget every item (a walk that was cut short is done again). Not a
  * record: the journal is written whole afterwards (tj_write_all). */
